@@ -374,6 +374,7 @@ function createRunContextDb(
   chatBindings: Array<{ id: string; companyId: string; issueId: string; state: string }> = [],
   emptyWakeQueue = false,
   humanInboxFixture?: { userId: string },
+  runStatus: string = "running",
 ) {
   const chatBindingQueries: ReturnType<PgDialect["sqlToQuery"]>[] = [];
   const runRows = Array.isArray(runAgentOrRows)
@@ -383,6 +384,7 @@ function createRunContextDb(
         companyId,
         agentId: runAgentOrRows,
         agentCompanyId: companyId,
+        status: runStatus,
         contextSnapshot,
       }];
   const firstRun = runRows[0] ?? {};
@@ -1531,6 +1533,42 @@ describe("agent issue mutation checkout ownership", () => {
     expect(mockIssueService.createChild).toHaveBeenCalledWith(
       issueId,
       expect.objectContaining({ title: "Peer-created child" }),
+    );
+  });
+
+  it("does not inherit the run workspace when the creating run has already finished", async () => {
+    mockProjectService.getById.mockResolvedValue({
+      id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", companyId, visibility: "open",
+    } as never);
+    const app = await createApp(
+      ownerActor(),
+      createRunContextDb(
+        {
+          issueId,
+          executionWorkspaceId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        },
+        ownerAgentId,
+        ownerRunId,
+        [],
+        false,
+        undefined,
+        "succeeded",
+      ),
+    );
+
+    const res = await request(app)
+      .post(`/api/companies/${companyId}/issues`)
+      .send({
+        title: "Created from a stale console run id",
+        projectId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(mockIssueService.create).toHaveBeenCalledWith(
+      companyId,
+      expect.not.objectContaining({
+        inheritExecutionWorkspaceFromIssueId: issueId,
+      }),
     );
   });
 

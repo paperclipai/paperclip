@@ -4399,6 +4399,7 @@ export function issueRoutes(
     const run = await db
       .select({
         agentId: heartbeatRuns.agentId,
+        status: heartbeatRuns.status,
         contextSnapshot: heartbeatRuns.contextSnapshot,
       })
       .from(heartbeatRuns)
@@ -4410,6 +4411,7 @@ export function issueRoutes(
       )
       .then((rows) => rows[0] ?? null);
     if (!run || run.agentId !== actor.agentId) return null;
+    if (run.status !== "queued" && run.status !== "running") return null;
     const context =
       run.contextSnapshot && typeof run.contextSnapshot === "object"
         ? (run.contextSnapshot as Record<string, unknown>)
