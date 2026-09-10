@@ -261,6 +261,13 @@ function canonicalize(value: unknown): string {
   return `{${entries.join(",")}}`;
 }
 
+/**
+ * Statuses the Fetch spec defines as null-body. The `Response` constructor
+ * throws "Invalid response status code" when one of them carries a body, so
+ * the http.fetch shim must rebuild them with an explicit `null` body.
+ */
+const NULL_BODY_STATUSES: ReadonlySet<number> = new Set([101, 204, 205, 304]);
+
 export function isWorkerEntrypoint(entry: string, moduleUrl: string): boolean {
   const thisFile = realpathOrResolvedPath(fileURLToPath(moduleUrl));
   const entryPath = realpathOrResolvedPath(entry);
@@ -663,8 +670,12 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
             init: Object.keys(serializedInit).length > 0 ? serializedInit : undefined,
           });
 
-          // Reconstruct a Response-like object from the serialized result
-          return new Response(result.body, {
+          // Reconstruct a Response-like object from the serialized result.
+          // The Fetch spec forbids a body on null-body statuses (101, 204,
+          // 205, 304), so `new Response("")` would throw for a successful
+          // 204 No Content and the plugin would report a landed write as
+          // failed. Pass `null` for those statuses, matching global fetch.
+          return new Response(NULL_BODY_STATUSES.has(result.status) ? null : result.body ?? null, {
             status: result.status,
             statusText: result.statusText,
             headers: result.headers,
