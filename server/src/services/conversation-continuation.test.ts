@@ -314,3 +314,13 @@ describePostgres("execution identity query contracts", () => {
     expect(await getExecutionBlocker(db, f.companyId, unconfirmedIssueId)).toMatchObject({ recoveryActionId: unconfirmedHold!.id });
   });
 });
+
+describe("isConversationAdapter", () => {
+  it("treats devin_local as a conversation adapter", () => {
+    expect(isConversationAdapter("devin_local")).toBe(true);
+  });
+
+  it("does not treat process as a conversation adapter", () => {
+    expect(isConversationAdapter("process")).toBe(false);
+  });
+});

@@ -10,7 +10,7 @@ import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidenc
 
 const LOCAL_CONVERSATION_ADAPTER_TYPES = [
   "claude_local", "codex_local", "cursor", "gemini_local", "opencode_local",
-  "pi_local", "grok_local", "kimi_local", "hermes_local",
+  "pi_local", "grok_local", "kimi_local", "hermes_local", "devin_local",
 ] as const;
 
 // These adapters accept a conversation turn. Retrying a process or webhook can

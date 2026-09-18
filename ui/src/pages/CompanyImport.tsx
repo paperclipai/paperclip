@@ -46,6 +46,8 @@ import { defaultCreateValues } from "../components/agent-config-defaults";
 import { getUIAdapter, listUIAdapters } from "../adapters";
 import { isPaperclipRunnerProvider, PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES, type CreateConfigValues } from "@paperclipai/adapter-utils";
 import { resolveCodexLocalCliPolicy } from "@paperclipai/adapter-codex-local";
+import { fusionSelectionError } from "@paperclipai/adapter-devin-local/ui";
+import type { DevinModelDraftStatus } from "../adapters/devin-local/model-selection";
 import {
   type FileTreeNode,
   type FrontmatterData,
@@ -655,6 +657,8 @@ function AdapterPickerList({
   onChangeAdapter,
   onToggleExpand,
   onChangeConfig,
+  modelScopeKeyFor,
+  onModelDraftStatusChange,
 }: {
   agents: AdapterPickerItem[];
   adapterOptions: { value: string; label: string }[];
@@ -664,6 +668,8 @@ function AdapterPickerList({
   onChangeAdapter: (slug: string, adapterType: string) => void;
   onToggleExpand: (slug: string) => void;
   onChangeConfig: (slug: string, patch: Partial<CreateConfigValues>) => void;
+  modelScopeKeyFor: (slug: string, adapterType: string) => string;
+  onModelDraftStatusChange: (slug: string, scopeKey: string, status: DevinModelDraftStatus) => void;
 }) {
   const cloud = Boolean(useCloudInstance());
   const harnessPolicy = useCloudHarnessPolicy();
@@ -756,6 +762,10 @@ function AdapterPickerList({
                       showCreateRunPolicySection={false}
                       hideInstructionsFile
                       sectionLayout="cards"
+                      modelScopeKey={modelScopeKeyFor(agent.slug, selectedType)}
+                      onModelDraftStatusChange={(status) =>
+                        onModelDraftStatusChange(agent.slug, modelScopeKeyFor(agent.slug, selectedType), status)
+                      }
                     />
                   </div>
                 )}
@@ -977,6 +987,10 @@ export function CompanyImport() {
   const [adapterExpandedSlugs, setAdapterExpandedSlugs] = useState<Set<string>>(new Set());
   const [adapterConfigValues, setAdapterConfigValues] = useState<Record<string, CreateConfigValues>>({});
   const [adapterConfigEditedSlugs, setAdapterConfigEditedSlugs] = useState<Set<string>>(new Set());
+  // Unfinished Devin model picker drafts, keyed by agent slug. A draft only
+  // counts while its scope (slug, adapter, preview) is current.
+  const [modelScopeResetRevision, setModelScopeResetRevision] = useState(0);
+  const [modelDraftStatuses, setModelDraftStatuses] = useState<Record<string, { scopeKey: string; status: DevinModelDraftStatus }>>({});
 
   // Post-import success / activation state
   const [pauseAutomations, setPauseAutomations] = useState(true);
@@ -1219,6 +1233,8 @@ export function CompanyImport() {
       setAdapterExpandedSlugs(new Set());
       setAdapterConfigValues({});
       setAdapterConfigEditedSlugs(new Set());
+      setModelDraftStatuses({});
+      setModelScopeResetRevision((revision) => revision + 1);
 
       // Check all files by default, then uncheck COMPANY.md for existing company
       const allFiles = new Set(Object.keys(result.files));
@@ -1449,6 +1465,8 @@ export function CompanyImport() {
 
   function resetImportFlowState() {
     previewGenerationRef.current += 1;
+    setModelDraftStatuses({});
+    setModelScopeResetRevision((revision) => revision + 1);
     setImportPreview(null);
     resetMutationState();
   }
@@ -1600,8 +1618,25 @@ export function CompanyImport() {
     });
   }
 
+  function importModelScopeKey(slug: string, adapterType: string) {
+    return JSON.stringify(["import", slug, adapterType, modelScopeResetRevision]);
+  }
+
+  function dropModelDraftStatus(slug: string) {
+    setModelDraftStatuses((prev) => {
+      if (!(slug in prev)) return prev;
+      const { [slug]: _dropped, ...rest } = prev;
+      return rest;
+    });
+  }
+
+  function handleModelDraftStatusChange(slug: string, scopeKey: string, status: DevinModelDraftStatus) {
+    setModelDraftStatuses((prev) => ({ ...prev, [slug]: { scopeKey, status } }));
+  }
+
   function handleAdapterChange(slug: string, adapterType: string) {
     resetMutationState();
+    dropModelDraftStatus(slug);
     const source = adapterAgents.find(agent => agent.slug === slug);
     const resetCloudProfile = cloud && source && !harnessPolicy.isCloudHarnessAllowed(source.adapterType, source.adapterConfig);
     setAdapterOverrides((prev) => ({ ...prev, [slug]: adapterType }));
@@ -1631,6 +1666,8 @@ export function CompanyImport() {
   }
 
   function handleAdapterToggleExpand(slug: string) {
+    // Collapsing unmounts the model picker and discards its unfinished draft.
+    if (adapterExpandedSlugs.has(slug)) dropModelDraftStatus(slug);
     setAdapterExpandedSlugs((prev) => {
       const next = new Set(prev);
       if (next.has(slug)) next.delete(slug);
@@ -1761,6 +1798,16 @@ export function CompanyImport() {
     for (const agent of adapterAgents) {
       const selectedType = effectiveAdapterType(agent);
       const configVals = adapterConfigValues[agent.slug];
+      if (selectedType === "devin_local" && selectedImportAgentSlugs.has(agent.slug)) {
+        const manifestModel = selectedType === agent.adapterChoice ? agent.adapterConfig.model : undefined;
+        const effectiveModel = configVals?.model ?? (typeof manifestModel === "string" ? manifestModel : "");
+        const draft = modelDraftStatuses[agent.slug];
+        const pendingDraft = draft && draft.scopeKey === importModelScopeKey(agent.slug, selectedType) && draft.status.pending
+          ? draft.status.message ?? "Complete the model selection before continuing."
+          : null;
+        const modelError = fusionSelectionError(effectiveModel) ?? pendingDraft;
+        if (modelError) throw new Error(`${agent.slug}: ${modelError}`);
+      }
       if (selectedType === agent.adapterChoice && !adapterConfigEditedSlugs.has(agent.slug)
         && (!configVals || configVals.runner === importAdapterValues(selectedType, agent.adapterConfig, agent.adapterType, agent.runner).runner)) continue;
       const retainsNativeHarness = agent.adapterType === "paperclip_runner"
@@ -2268,6 +2315,8 @@ export function CompanyImport() {
             onChangeAdapter={handleAdapterChange}
             onToggleExpand={handleAdapterToggleExpand}
             onChangeConfig={handleAdapterConfigChange}
+            modelScopeKeyFor={importModelScopeKey}
+            onModelDraftStatusChange={handleModelDraftStatusChange}
           />
 
           {/* Import button — below renames */}
