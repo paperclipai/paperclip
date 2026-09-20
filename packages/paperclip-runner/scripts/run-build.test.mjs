@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
 import { buildRunnerBuildPlan } from "./run-build.mjs";
 import { RELEASE_ARTIFACTS_VARIABLE } from "./build-runner-binary.mjs";
@@ -71,4 +72,15 @@ test("buildRunnerBuildPlan skips redundant cargo build when prebuilt release dae
   assert.ok(!compilePhase.chains.some((chain) => chain.name === "cargo-release-runnerd"));
   const stagePhase = phases.find((phase) => phase.name === "stage-dist-assets");
   assert.ok(stagePhase.steps.some((step) => step.label === "build:runner-binary"));
+});
+
+test("runner scripts import built modules through file URLs", async () => {
+  const directory = new URL("./", import.meta.url);
+  const scripts = (await readdir(directory)).filter((name) => name.endsWith(".mjs") && !name.endsWith(".test.mjs"));
+  const withBarePath = [];
+  for (const name of scripts) {
+    const source = await readFile(new URL(name, directory), "utf8");
+    if (/\bimport\(\s*(?:path\.)?(?:resolve|join)\(/.test(source)) withBarePath.push(name);
+  }
+  assert.deepEqual(withBarePath, []);
 });
