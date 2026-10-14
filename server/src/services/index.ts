@@ -39,6 +39,7 @@ export {
   ISSUE_LIST_DEFAULT_LIMIT,
   ISSUE_LIST_MAX_LIMIT,
   issueService,
+  parseStatusFilter,
   type IssueFilters,
   type IssueListOptions,
 } from "./issues.js";
