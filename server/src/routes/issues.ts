@@ -282,7 +282,6 @@ import {
   documentService,
   documentAnnotationService,
   logActivity,
-  parseStatusFilter,
   publishActivity,
   projectService,
   routineService,
@@ -310,6 +309,7 @@ import {
   dedupeSchemaBlocks,
   scanSchemaFences,
 } from "../services/schema-fence-scanner.js";
+import { parseStatusFilter } from "../services/issue-status-filter.js";
 import {
   runnerGoalService,
   RunnerGoalActionError,
