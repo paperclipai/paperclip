@@ -228,7 +228,7 @@ describeEmbeddedPostgres("chat channels: slack setup and registration", () => {
           if (state.timeoutWelcome) throw new Error(`DM timeout ${token} ${clientSecret}`);
           return Response.json(state.failWelcome ? { ok: false, error: "not_allowed", detail: token } : { ok: true, channel: "DWELCOME", ts: "1.000001" });
         }
-        if (url.includes("conversations.list") && state.failInventory) throw new Error(`Inventory failed ${token}`);
+        if (url.includes("users.conversations") && state.failInventory) throw new Error(`Inventory failed ${token}`);
         return fallback(input, init);
       });
       const sdk = new FakeChatSdkRuntime();

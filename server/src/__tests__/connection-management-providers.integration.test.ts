@@ -101,7 +101,7 @@ describe("connection management Slack, GitHub, email, activity, and local-login 
         if (revokeDuringAuth) await accessService(server.db).ensureMembership(f.companyId, "user", f.userId, "operator", "suspended");
         return Response.json({ ok: true, team_id: "TFIXTURE", team: "Fixture workspace", user_id: botId, user: "fixture-bot" }, { headers: { "x-oauth-scopes": scopes.join(",") } });
       }
-      if (url.includes("conversations.list")) return Response.json({ ok: true, channels: [], response_metadata: { next_cursor: "" } });
+      if (url.includes("users.conversations")) return Response.json({ ok: true, channels: [], response_metadata: { next_cursor: "" } });
       if (url.endsWith("users.info")) return Response.json({ ok: true, user: { id: new URLSearchParams(String(init?.body)).get("user") ?? "UHUMAN", team_id: "TFIXTURE", name: "Fixture user", is_bot: false, deleted: false } });
       if (url.endsWith("chat.postMessage")) { sent++; return Response.json({ ok: true, channel: "DTEST", ts: "1.000001" }); }
       if (url.endsWith("agents.sessions.setStatus") || url.endsWith("assistant.threads.setStatus")) return Response.json({ ok: true });
@@ -262,7 +262,7 @@ describe("connection management Slack, GitHub, email, activity, and local-login 
       const scopes = [...SLACK_CHAT_BOT_SCOPES, ...SLACK_BOT_TOOL_SCOPES];
       provider = async (url, init) => {
         if (url.endsWith("auth.test")) return Response.json({ ok: true, team_id: workspaceId, team: "Delegated fixture", user_id: `U${target.id.replaceAll("-", "").toUpperCase()}`, user: "fixture-bot" }, { headers: { "x-oauth-scopes": scopes.join(",") } });
-        if (url.includes("conversations.list")) return Response.json({ ok: true, channels: [], response_metadata: { next_cursor: "" } });
+        if (url.includes("users.conversations")) return Response.json({ ok: true, channels: [], response_metadata: { next_cursor: "" } });
         if (url.endsWith("users.info")) return Response.json({ ok: true, user: { id: new URLSearchParams(String(init?.body)).get("user"), team_id: workspaceId, name: "Fixture user", is_bot: false, deleted: false } });
         if (url.endsWith("chat.postMessage")) { sends++; return Response.json({ ok: true, channel: "DTEST", ts: "1.000001" }); }
         if (url.endsWith("agents.sessions.setStatus") || url.endsWith("assistant.threads.setStatus")) return Response.json({ ok: true });
