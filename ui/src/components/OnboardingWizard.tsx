@@ -1,5 +1,7 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { selectOnboardingModel } from "../lib/onboarding-model-selection";
+import { claimOnboardingOffer } from "../lib/onboarding-auto-open";
+import { canContinueWithoutAgent, continueWithoutAgentPath } from "../lib/onboarding-continue-without-agent";
 import { useQueryView } from "@/components/QueryView";
 import type { AgentRunner, AgentRunnerChoice, AiConnectionBinding } from "@paperclipai/shared";
 import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualify-claude-setup";
@@ -1625,6 +1627,18 @@ function OnboardingWizardInner({
     // effectiveOnboardingOpen stays true and the wizard re-renders instead of
     // handing off to the launcher card (PAP-52).
     setRouteDismissed(true);
+  }
+
+  function handleContinueWithoutAgent() {
+    if (!createdCompanyId || !canContinueWithoutAgent({ step, createdCompanyId, createdAgentId, loading })) return;
+    const companyId = createdCompanyId;
+    const prefix = createdCompanyPrefix;
+    claimOnboardingOffer(companyId);
+    setSelectedCompanyId(companyId, { source: "route_sync" });
+    handleClose();
+    if (routeOnboardingOptions !== null) {
+      navigate(continueWithoutAgentPath(prefix));
+    }
   }
 
   /**
@@ -3437,6 +3451,9 @@ function OnboardingWizardInner({
                   ProviderAuthStep owns the footer directly. */}
               {(isAgentArcStep || step === 1) && !(step === 4 && sourceSelected) && (
                 <FooterNav
+                  onSkip={canContinueWithoutAgent({ step, createdCompanyId, createdAgentId, loading })
+                    ? handleContinueWithoutAgent
+                    : undefined}
                   onBack={
                     canGoBackFromOnboardingStep({ currentStep: step, entryStep })
                       ? () => navigateToStep(backStepFrom(step), "back_button")
