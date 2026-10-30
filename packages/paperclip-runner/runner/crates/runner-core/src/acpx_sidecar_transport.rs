@@ -145,7 +145,7 @@ pub struct AcpxSidecarTransport {
 // A cold Claude session.open exceeded 30 s on a loaded host; it shares Pi's
 // 60 s bound, matching the controller's cold admission budget.
 fn session_open_timeout(agent: &str, ordinary: Duration) -> Duration {
-    if agent == "pi" || agent == "claude" {
+    if matches!(agent, "pi" | "claude" | "dsh") {
         Duration::from_secs(60)
     } else {
         ordinary
@@ -1597,15 +1597,15 @@ mod tests {
     }
 
     #[test]
-    fn only_pi_and_claude_cold_open_get_the_longer_admission_budget() {
+    fn pi_claude_and_dsh_cold_open_get_the_longer_admission_budget() {
         let ordinary = Duration::from_secs(30);
-        for agent in ["pi", "claude"] {
+        for agent in ["pi", "claude", "dsh"] {
             assert_eq!(
                 session_open_timeout(agent, ordinary),
                 Duration::from_secs(60)
             );
         }
-        for agent in ["codex", "grok", "cursor", "copilot", "dsh"] {
+        for agent in ["codex", "grok", "cursor", "copilot"] {
             assert_eq!(session_open_timeout(agent, ordinary), ordinary);
         }
     }
