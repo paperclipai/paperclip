@@ -4,6 +4,20 @@ export const ACPX_DRIVER_KIND = "acpx_runtime" as const;
 export const ACPX_DRIVER_PROTOCOL_VERSION = 1 as const;
 
 export const QUALIFIED_ACPX_PROFILE_DATA = {
+  "dsh": {
+    "driverKind": "acpx_runtime",
+    "protocolVersion": 1,
+    "acpxVersion": "0.22.0",
+    "agent": "dsh",
+    "agentProfileVersion": 1,
+    "agentServerPackage": "builtin:dsh-acp",
+    "agentServerVersion": "1",
+    "agentRuntimePackage": "@deepseek-ai/dsh",
+    "agentRuntimeVersion": "0.2.1-rc.5",
+    "commandDigest": "sha256:8e237622e1adcfe83b842115b3affdea260626694bca5f99e358c92a76978e02",
+    "qualificationStatus": "pending",
+    "permissionPolicy": "interactive"
+  },
   "antigravity": {
     "driverKind": "acpx_runtime",
     "protocolVersion": 1,
