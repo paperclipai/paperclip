@@ -36,6 +36,8 @@ export type {
   HarnessRuntimeRequestResolution,
   LinuxProcessStartOptions,
   NativeAcpxAgent,
+  AcpxCandidateAgent,
+  AcpxProviderPolicyAgent,
   NativeAcpxPermissionMode,
   NativeCodexApprovalPolicy,
   NativeExecutionInput,
@@ -199,6 +201,7 @@ export const runnerProviderLaunchRequirements = runner.runnerProviderLaunchRequi
 export const createRunnerProviderLaunch = runner.createRunnerProviderLaunch;
 export const parseAcpxCandidateAdmission = runner.parseAcpxCandidateAdmission;
 export const isAntigravityNativeTarget = runner.isAntigravityNativeTarget;
+export const isAcpxCandidateAgent = runner.isAcpxCandidateAgent;
 export const resolveClaudeEffort = runner.resolveClaudeEffort;
 export const resolveGrokEffort = runner.resolveGrokEffort;
 export const QUALIFIED_ACPX_PROFILES = runner.QUALIFIED_ACPX_PROFILES;
