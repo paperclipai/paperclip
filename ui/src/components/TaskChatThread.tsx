@@ -67,6 +67,7 @@ import {
 import { createPortal } from "react-dom";
 import { IssueAssigneePausedNotice } from "@/components/IssueAssigneePausedNotice";
 import type { IssueChatThread } from "@/components/IssueChatThread";
+import { useStableEvent } from "@/hooks/useStableEvent";
 import {
   useLiveRunTranscripts,
   type RunTranscriptSource,
@@ -904,6 +905,8 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     feedbackDataSharingPreference = "prompt",
     feedbackTermsUrl = null,
     onVote,
+    onDeleteComment,
+    canDeleteAgentComments,
     draftKey,
     onInterruptQueued,
     onCancelQueued,
@@ -3799,6 +3802,8 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   // copy · 👍 · 👎 cluster for an agent bubble's footer line (PAP-413). Human
   // and system bubbles get nothing; copy is always available, and the feedback
   // buttons render only when the host wired a vote handler.
+  const hasDeleteHandler = Boolean(onDeleteComment);
+  const stableOnDeleteComment = useStableEvent((commentId: string) => onDeleteComment?.(commentId));
   const renderMessageActions = useCallback(
     (item: TaskChatMessageItem) => {
       if (item.author !== "agent" || item.optimistic || item.hasContinuation) return null;
@@ -3807,6 +3812,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           copyText={replyCopyText(item)}
           message={item.origin === "fast_response" ? undefined : item}
           fastResponse={item.origin === "fast_response" || Boolean(item.fastReplyText)}
+          onDelete={
+            hasDeleteHandler && canDeleteAgentComments && item.agentAuthored
+              ? () => void Promise.resolve(stableOnDeleteComment?.(item.id)).catch(() => {})
+              : undefined
+          }
           feedback={
             onVote && item.origin !== "fast_response"
               ? {
@@ -3825,6 +3835,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
       feedbackVoteByTargetId,
       feedbackDataSharingPreference,
       feedbackTermsUrl,
+      stableOnDeleteComment,
+      hasDeleteHandler,
+      canDeleteAgentComments,
     ],
   );
 
