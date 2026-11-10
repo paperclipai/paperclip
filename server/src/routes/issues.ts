@@ -26,6 +26,7 @@ import { listIssueStatusBlockerAttention } from "../services/issue-status-presen
 import { assertNoCaseHandoffMutation } from "../services/heartbeat/case-handoff-lifecycle.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { recordNativeHumanSelfHandoff } from "../services/native-runtime/native-human-self-handoff.js";
+import { recordLegacyAgentSelfHandoff } from "../services/agent-run-self-handoff.js";
 import { recordChildTaskRead, recordChildTaskReads } from "../services/native-runtime/native-child-completion-delivery.js";
 import { recordCompletedHandoffRead, recordCompletedHandoffReads } from "../services/chat-completion-delivery.js";
 import { recordDeclinedInteractionRead } from "../services/chat-interaction-outcome-report.js";
@@ -5975,9 +5976,10 @@ export function issueRoutes(
       res.status(403).json({ error: "Agent authentication required" });
       return false;
     }
-    if (req.actor.source === "agent_jwt" && req.actor.runId &&
-        issue.assigneeAgentId === null && issue.assigneeUserId) {
-      const run = await heartbeat.getRun(req.actor.runId);
+    if (req.actor.source === "agent_jwt" && req.actor.runId && issue.assigneeAgentId !== actorAgentId &&
+        (issue.assigneeAgentId !== null || issue.assigneeUserId)) {
+      // The evidence projection carries the run's agent hand-off record.
+      const run = await heartbeat.getRun(req.actor.runId, { includeExecutionEvidence: true });
       if (run?.agentId === actorAgentId) assertHandedOffRunTaskOwnership(run, issue);
     }
     // Task-watchdog runs receive a scoped *grant* to mutate issues inside the
@@ -15693,7 +15695,25 @@ export function issueRoutes(
             runId: runToStopForReassignment.id,
           });
         }
-        if (runToStopForReassignment && !isHumanSelfHandoff) {
+        // The legacy run handing its own task to another agent also finishes its
+        // turn. Stopping it here would wait on the run that sent this request.
+        // The run-scoped record fences its later mutations of the task. When the
+        // run is no longer running, nothing is recorded and the stop path below
+        // settles it like any other run.
+        const isAgentSelfHandoff =
+          req.actor.type === "agent" &&
+          req.actor.source === "agent_jwt" &&
+          typeof nextAssigneeAgentId === "string" &&
+          nextAssigneeAgentId !== req.actor.agentId &&
+          req.actor.agentId === existing.assigneeAgentId &&
+          runToStopForReassignment?.runtimeMode === "legacy" &&
+          runToStopForReassignment.id === req.actor.runId &&
+          runToStopForReassignment.agentId === req.actor.agentId &&
+          runToStopForReassignment.companyId === existing.companyId &&
+          runToStopForReassignment.contextSnapshot?.issueId === existing.id &&
+          await recordLegacyAgentSelfHandoff(db, { companyId: existing.companyId, runId: runToStopForReassignment.id,
+            agentId: runToStopForReassignment.agentId, issueId: existing.id, assigneeAgentId: nextAssigneeAgentId });
+        if (runToStopForReassignment && !isHumanSelfHandoff && !isAgentSelfHandoff) {
           let cancelled: Awaited<ReturnType<typeof heartbeat.cancelRun>> = null;
           try {
             cancelled = await heartbeat.cancelRun(
