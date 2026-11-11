@@ -873,10 +873,11 @@ type BlockedWorkEdge = {
  * Per-root visited sets make corrupt cycles harmless; the blocker analyzer's
  * existing traversal caps bound unusually large graphs.
  */
-async function blockedWorkCountMap(db: Db, companyId: string, blockerIssueIds: string[]) {
+/** Open work transitively blocked by each blocker, as issue-id sets. */
+async function blockedWorkMap(db: Db, companyId: string, blockerIssueIds: string[]) {
   const rootIds = [...new Set(blockerIssueIds)];
   const seenByRoot = new Map(rootIds.map((rootId) => [rootId, new Set<string>()]));
-  if (rootIds.length === 0) return new Map<string, number>();
+  if (rootIds.length === 0) return seenByRoot;
 
   const loadEdges = async (fromIssueIds: string[], includeChildren: boolean) => {
     const rows: BlockedWorkEdge[] = [];
@@ -947,7 +948,7 @@ async function blockedWorkCountMap(db: Db, companyId: string, blockerIssueIds: s
     rootsByFrontierId = nextRootsByFrontierId;
   }
 
-  return new Map([...seenByRoot].map(([rootId, seen]) => [rootId, seen.size]));
+  return seenByRoot;
 }
 
 /**
@@ -965,6 +966,7 @@ async function blockedWorkCountMap(db: Db, companyId: string, blockerIssueIds: s
 type TerminalBlockerAgent = { name: string; status: string };
 type TerminalBlockerFacts = {
   status: string;
+  monitorNextCheckAt: Date | null;
   assigneeAgent: TerminalBlockerAgent | null;
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
@@ -987,6 +989,7 @@ async function terminalBlockerFactsMap(db: Db, companyId: string, issueIds: stri
     assigneeAgentId: string | null;
     assigneeUserId: string | null;
     unblockDescriptor: IssueUnblockDescriptor | null;
+    monitorNextCheckAt: Date | null;
   }> = [];
   for (const chunk of chunkValues(ids, ATTENTION_GRAPH_QUERY_CHUNK_SIZE)) {
     rows.push(...await db
@@ -996,6 +999,7 @@ async function terminalBlockerFactsMap(db: Db, companyId: string, issueIds: stri
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
         unblockDescriptor: issues.unblockDescriptor,
+        monitorNextCheckAt: issues.monitorNextCheckAt,
       })
       .from(issues)
       .where(and(eq(issues.companyId, companyId), inArray(issues.id, chunk))));
@@ -1020,6 +1024,7 @@ async function terminalBlockerFactsMap(db: Db, companyId: string, issueIds: stri
     const agentOwnerId = ownerAgentId(row);
     facts.set(row.id, {
       status: row.status,
+      monitorNextCheckAt: row.monitorNextCheckAt,
       assigneeAgentId: row.assigneeAgentId,
       assigneeAgent: row.assigneeAgentId ? agentById.get(row.assigneeAgentId) ?? null : null,
       assigneeUserId: row.assigneeUserId,
@@ -1046,7 +1051,7 @@ function terminalBlockerAgentLabel(agent: TerminalBlockerAgent | null) {
 
 const TERMINAL_BLOCKER_UNASSIGNED_CAUSE = "Has no assignee.";
 
-function terminalBlockerCause(facts: TerminalBlockerFacts | undefined) {
+function terminalBlockerCause(facts: TerminalBlockerFacts | undefined, now: number) {
   if (!facts) return "No live owner, run, or wake path.";
   switch (facts.status) {
     case "blocked":
@@ -1054,7 +1059,11 @@ function terminalBlockerCause(facts: TerminalBlockerFacts | undefined) {
     case "cancelled":
       return "Cancelled while open work still depends on it.";
     case "in_review":
-      return "In review with no reviewer, active run, or scheduled monitor.";
+      // Only claim facts this card checked: a saved future monitor is named,
+      // not denied.
+      return facts.monitorNextCheckAt && facts.monitorNextCheckAt.getTime() > now
+        ? `In review with no reviewer or active run; its monitor is next due ${facts.monitorNextCheckAt.toISOString()}.`
+        : "In review with no reviewer, active run, or scheduled monitor.";
     case "backlog":
       return "Parked in backlog.";
   }
@@ -1683,8 +1692,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const blockedOwnerByDedupKey = new Map<string, { id: string; identifier: string | null }>();
       const terminalBlockerStateByDedupKey = new Map<string, "stalled" | "needs_attention">();
       // Blocked issues that resolved to each terminal blocker. A child blocks
-      // its blocked parent, which the relation-only work count below does not
-      // walk, so keep these as a floor for the count.
+      // its blocked parent, which the relation-only work walk below does not
+      // follow, so the count is the union of both sets.
       const blockedRootIdsByTerminal = new Map<string, Set<string>>();
 
       const add = (
@@ -2638,21 +2647,21 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           : [],
       );
       if (visibleTerminalBlockerIds.length > 0) {
-        const [blockedWorkCounts, terminalFacts] = await timing.time("blocked_work_counts", () => Promise.all([
-          blockedWorkCountMap(readDb, companyId, visibleTerminalBlockerIds),
+        const [blockedWork, terminalFacts] = await timing.time("blocked_work_counts", () => Promise.all([
+          blockedWorkMap(readDb, companyId, visibleTerminalBlockerIds),
           terminalBlockerFactsMap(readDb, companyId, visibleTerminalBlockerIds),
         ]));
         for (const item of visibleItems) {
           const state = terminalBlockerStateByDedupKey.get(item.dedupKey);
           if (!state || item.sourceKind !== "blocker_attention") continue;
-          const blockedTaskCount = Math.max(
-            blockedWorkCounts.get(item.subject.id) ?? 0,
-            blockedRootIdsByTerminal.get(item.subject.id)?.size ?? 0,
-          );
+          const blockedTaskCount = new Set([
+            ...(blockedWork.get(item.subject.id) ?? []),
+            ...(blockedRootIdsByTerminal.get(item.subject.id) ?? []),
+          ]).size;
           const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
           const facts = terminalFacts.get(item.subject.id);
           const ownerLine = terminalBlockerOwnerLine(facts, options.userId);
-          const cause = terminalBlockerCause(facts);
+          const cause = terminalBlockerCause(facts, now);
           // Say why the card exists (cause), who owns the next step and what it
           // is, then how much work waits on it.
           item.whyNow = [
