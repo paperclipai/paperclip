@@ -90,6 +90,9 @@ function buildDeps(db: Db): HeartbeatRunCompletionDependencies {
     scheduleInteractionContinuationInfrastructureRetryIfEligible: vi.fn<
       HeartbeatRunCompletionDependencies["scheduleInteractionContinuationInfrastructureRetryIfEligible"]
     >(async () => null),
+    scheduleTransientSpawnLikeFailureRetryIfEligible: vi.fn<
+      HeartbeatRunCompletionDependencies["scheduleTransientSpawnLikeFailureRetryIfEligible"]
+    >(async () => null),
     timerClaimWasFirstHeartbeat: vi.fn<HeartbeatRunCompletionDependencies["timerClaimWasFirstHeartbeat"]>(
       () => undefined,
     ),
