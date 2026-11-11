@@ -95,6 +95,7 @@ import { loadRunBoundIssue } from "./issue-creation-source.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import type { ExecutionProjection } from "@paperclipai/shared";
 import type { IssueParentAdjustment } from "@paperclipai/shared";
+import type { IssueUnblockDescriptor } from "@paperclipai/shared";
 import {
   confirmPlacement,
   planIssueParentChange,
@@ -4783,17 +4784,8 @@ async function readIssueBlockerAttentionBatch(
     const remainingGraphRoots: IssueBlockerAttentionInputNode[] = [];
     for (const root of admittedRoots) {
       const probe = probeById.get(root.id);
-      if (probe && !probe.has_blocker_edge) {
-        attentionMap.set(
-          root.id,
-          probe.has_active_work
-            ? createIssueBlockerAttention({ state: "covered", blockingTreeLive: true })
-            : createIssueBlockerAttention({
-                state: "needs_attention",
-                reason: "attention_required",
-                terminalBlockerIssueId: root.id,
-              }),
-        );
+      if (probe && !probe.has_blocker_edge && probe.has_active_work) {
+        attentionMap.set(root.id, createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }));
         continue;
       }
       remainingGraphRoots.push(root);
@@ -5038,14 +5030,22 @@ async function readIssueBlockerAttentionBatch(
     if (node.executionRunId)
       issueIdByExecutionRunId.set(node.executionRunId, node.id);
   }
-  for (const node of observedNodes.values()) {
+  // `classifyPath` and `pathHasLiveWork` only inspect downstream blocker/child
+  // nodes (`observedNodes`). A root with no open blocker is judged by its own
+  // waiting path, so its wait/recovery/agent evidence is read too. Roots that
+  // still have an open blocker add no queries.
+  const ownPathNodes = new Map(observedNodes);
+  for (const root of roots) {
+    const node = evidenceNodes.get(root.id);
+    if (!node || deferredRootIds.has(root.id)) continue;
+    const hasOpenBlocker = (edgesByIssueId.get(root.id) ?? [])
+      .some((edge) => nodesById.get(edge.blockerIssueId)?.status !== "done");
+    if (!hasOpenBlocker) ownPathNodes.set(root.id, node);
+  }
+  for (const node of ownPathNodes.values()) {
     if (node.assigneeAgentId) agentIds.add(node.assigneeAgentId);
   }
-
-  // `classifyPath` and `pathHasLiveWork` only inspect downstream blocker/child
-  // nodes (`observedNodes`). When `edgeCount === 0` (`observedNodes.size === 0`),
-  // roots only check `activeIssueIds`, so all wait/recovery/agent queries skip.
-  const explicitWaitCandidateIds = [...observedNodes.values()]
+  const explicitWaitCandidateIds = [...ownPathNodes.values()]
     .filter((node) => node.status !== "done")
     .map((node) => node.id);
   const explicitWaitingIssueIds = new Set<string>();
@@ -5432,7 +5432,43 @@ async function readIssueBlockerAttentionBatch(
     }
   }
 
+  // A blocked issue whose unblockDescriptor names an agent owner has been
+  // routed to that agent (see routable-blocked.ts): the owner is woken with the
+  // unblock action and resumes the issue itself. Treat that as a waiting path
+  // while the owner can still be invoked, so the board is not asked to act on
+  // work an agent has explicitly taken responsibility for.
+  const agentUnblockOwnerByIssueId = new Map<string, string>();
+  for (const chunk of chunkList(explicitWaitCandidateIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+    const descriptorRows: Array<{ id: string; unblockDescriptor: IssueUnblockDescriptor | null }> = await dbOrTx
+      .select({ id: issues.id, unblockDescriptor: issues.unblockDescriptor })
+      .from(issues)
+      .where(and(
+        eq(issues.companyId, companyId),
+        inArray(issues.id, chunk),
+        eq(issues.status, "blocked"),
+        isNotNull(issues.unblockDescriptor),
+      ));
+    for (const row of descriptorRows) {
+      const owner = row.unblockDescriptor?.owner;
+      if (!owner || typeof owner !== "object" || !("agentId" in owner) || typeof owner.agentId !== "string") continue;
+      agentUnblockOwnerByIssueId.set(row.id, owner.agentId);
+    }
+  }
+
+  // Unblock owners need not be assignees in the tree; load the ones the
+  // assignee read above did not cover.
+  const unloadedAgentIds = [...new Set(agentUnblockOwnerByIssueId.values())].filter((id) => !agentIds.has(id));
+  for (const chunk of chunkList(unloadedAgentIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+    agentRows.push(...await dbOrTx.select({ id: agents.id, companyId: agents.companyId, status: agents.status })
+      .from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, chunk))));
+  }
   const agentsById = new Map(agentRows.map((agent) => [agent.id, agent]));
+  for (const [issueId, ownerAgentId] of agentUnblockOwnerByIssueId) {
+    const owner = agentsById.get(ownerAgentId);
+    if (owner?.companyId === companyId && BLOCKER_ATTENTION_INVOKABLE_AGENT_STATUSES.has(owner.status)) {
+      explicitWaitingIssueIds.add(issueId);
+    }
+  }
 
   type PathClassification = {
     covered: boolean;
@@ -5652,16 +5688,38 @@ async function readIssueBlockerAttentionBatch(
     return null;
   };
 
-  for (const root of roots) {
-    if (attentionMap.has(root.id)) continue;
-    const traversal = traversals.get(root.id)!;
-    const topLevelEdges = (edgesByIssueId.get(root.id) ?? []).filter((edge) => {
+  const unresolvedTopLevelEdges = (rootId: string) =>
+    (edgesByIssueId.get(rootId) ?? []).filter((edge) => {
       const blocker = nodesById.get(edge.blockerIssueId);
       return (
         blocker?.status !== "done" ||
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
+  // When the last blocker closes, the blocked issue's owner is woken with a
+  // fresh run that may wait in the agent's queue behind other work. That run
+  // is not the issue's executionRunId yet, so look it up by its context.
+  const rootIdsWithQueuedRun = new Set<string>();
+  const unblockedRootIds = roots
+    .filter((root) => !attentionMap.has(root.id) && unresolvedTopLevelEdges(root.id).length === 0)
+    .map((root) => root.id);
+  for (const chunk of chunkList(unblockedRootIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+    const runIssueId = sql<string>`coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`;
+    const runRows: Array<{ issueId: string | null }> = await dbOrTx
+      .select({ issueId: runIssueId })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.companyId, companyId),
+        inArray(heartbeatRuns.status, BLOCKER_ATTENTION_ACTIVE_RUN_STATUSES),
+        inArray(runIssueId, chunk),
+      ));
+    for (const row of runRows) if (row.issueId) rootIdsWithQueuedRun.add(row.issueId);
+  }
+
+  for (const root of roots) {
+    if (attentionMap.has(root.id)) continue;
+    const traversal = traversals.get(root.id)!;
+    const topLevelEdges = unresolvedTopLevelEdges(root.id);
     if (topLevelEdges.length === 0) {
       if (activeIssueIds.has(root.id)) {
         attentionMap.set(
@@ -5670,13 +5728,20 @@ async function readIssueBlockerAttentionBatch(
         );
         continue;
       }
+      // With no open blocker the issue's own waiting path decides: a pending
+      // interaction or approval, a healthy recovery, an invokable agent
+      // unblock owner, or a queued/running run for the issue means someone
+      // resumes it without the board.
+      const rootHasWaitingPath = explicitWaitingIssueIds.has(root.id) || rootIdsWithQueuedRun.has(root.id);
       attentionMap.set(
         root.id,
-        createIssueBlockerAttention({
-          state: "needs_attention",
-          reason: "attention_required",
-          terminalBlockerIssueId: root.id,
-        }),
+        rootHasWaitingPath
+          ? createIssueBlockerAttention({ state: "covered", reason: null, blockingTreeLive: true })
+          : createIssueBlockerAttention({
+            state: "needs_attention",
+            reason: "attention_required",
+            terminalBlockerIssueId: root.id,
+          }),
       );
       continue;
     }
