@@ -69,7 +69,7 @@ import { DOT_SUBSCRIPTION_EXPIRED, dotSubscriptionExpiredConfiguration, isDotSub
 import { McpOAuthError } from "../public-mcp/oauth.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { ChatControlRecoveryUnresolvedError } from "./queue.js";
-import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode } from "./retries.js";
+import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode, isSpawnLikeFailureMessage } from "./retries.js";
 import { isInteractionOwnedTransientSetupCode } from "../failed-preparation-retry.js";
 import {
   CHAT_COMPLETION_SUPERSEDED_CODE,
@@ -1414,10 +1414,20 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         outcome === "failed" &&
         !(await legacyExecutionNeedsReconciliationWithEvidence(db, livenessRun))
       ) {
-        const retry = await scheduleInteractionContinuationInfrastructureRetryIfEligible(
+        let retry = await scheduleInteractionContinuationInfrastructureRetryIfEligible(
           livenessRun,
           agent,
         );
+        if (retry === null) {
+          // The adapter can return a failed result instead of throwing (the
+          // `process` adapter does this when its command cannot start), so
+          // this ordinary-completion path needs the same spawn-like fallback
+          // as the thrown-error paths in failRun/failRunSetup.
+          retry = await scheduleTransientSpawnLikeFailureRetryIfEligible(
+            livenessRun,
+            agent,
+          );
+        }
         autoRetryScheduled = retry?.outcome === "scheduled";
       }
       const issueCommentPolicyResult = await finalizeIssueCommentPolicy(
@@ -2047,7 +2057,17 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             {}),
           ...(stoppedDuringFailure ? controllerLeaseLossResultJson(signal) : {}),
           ...nativePreDispatchFailure,
-          ...(!legacyAdapterEntered && run.runtimeMode !== "native"
+          // A spawn-like thrown error (binary missing from PATH, ENOENT,
+          // "failed to start command") proves no provider work started even
+          // when legacyAdapterEntered is already true — entering the adapter
+          // call is not the same as a child process actually launching. This
+          // lets scheduleTransientSpawnLikeFailureRetryIfEligible's
+          // scheduleBoundedRetryForRun call clear the legacy-reconciliation
+          // gate (legacyExecutionNeedsReconciliationWithEvidence) instead of
+          // falling into terminal reconciliation on the very failure class
+          // this retry lane exists for.
+          ...(run.runtimeMode !== "native" &&
+            (!legacyAdapterEntered || isSpawnLikeFailureMessage(thrownMessage))
             ? {
                 executionRecovery: {
                   kind: "bootstrap",
