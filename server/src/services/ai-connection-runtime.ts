@@ -6,7 +6,8 @@ import type { ManagedAiCredentialWritebackBinding } from "./managed-ai-credentia
 import { OPENROUTER_ATTRIBUTION_HEADERS, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { createHash, randomUUID } from "node:crypto";
 import { HttpError, unprocessable } from "../errors.js";
-import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, realpath } from "node:fs/promises";
+import { removeManagedHome } from "./managed-home-removal.js";
 import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
@@ -740,7 +741,7 @@ export async function prepareManagedAiRuntime(
       }
       if (!homeRemoved) {
         await releaseFoundryProxy?.();
-        if (home) await rm(home, { recursive: true, force: true });
+        if (home) await removeManagedHome(home);
         homeRemoved = true;
         releaseCredentialHome?.();
       }
@@ -954,7 +955,7 @@ export async function prepareManagedAiRuntime(
   } catch (error) {
     await releaseFoundryProxy?.();
     await releasePluginAi?.();
-    if (home) await rm(home, { recursive: true, force: true });
+    if (home) await removeManagedHome(home);
     releaseCredentialHome?.();
     throw error;
   }
