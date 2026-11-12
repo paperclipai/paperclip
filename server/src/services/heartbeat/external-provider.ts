@@ -1,5 +1,6 @@
 import type { ProviderApiRunnerProvider } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
+import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { parseNativeExecutionInput, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 
 /** Provider placement is distinct from access to a task's workspace. */
@@ -20,6 +21,16 @@ export function isControllerOnlyPlacement(
   providerApiPlacement: { provider: ProviderApiRunnerProvider } | null,
 ): boolean {
   return externalProvider !== null || providerApiPlacement !== null;
+}
+
+/** True when a run is placed with an external controller or a provider API and
+ * so never adopts the task's workspace files. Run setup skips task workspace
+ * access for such runs, and assignment admission follows the same rule. */
+export function heartbeatRunIsControllerOnly(input: {
+  run: { runtimeMode: string | null; runnerProfileJson: unknown; driverKind?: string | null };
+  agent: { adapterType: string; adapterConfig: unknown };
+}): boolean {
+  return isControllerOnlyPlacement(heartbeatExternalProvider(input), resolveProviderApiPlacement(input));
 }
 
 export function nativeRuntimeHasInstructionFilesystem(backend: string): boolean {
