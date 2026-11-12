@@ -551,6 +551,57 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     expect(container.querySelector('[data-testid="archive-result"]')?.textContent).toBe("[]");
   });
 
+  it("shows Archive beside More task actions on desktop when the task was opened from the inbox", async () => {
+    testState.isMobile = false;
+    await act(async () => {
+      root.render(
+        <Harness initialEntry="/PAP/issues/PAP-6794?from=inbox">
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+            <Route path="/inbox" element={<div data-testid="inbox-page" />} />
+          </Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+
+    const titleActions = container.querySelector('[data-slot="task-title-actions"]');
+    expect(titleActions).not.toBeNull();
+    const archiveButton = titleActions!.querySelector<HTMLButtonElement>('button[aria-label="Archive from inbox"]');
+    expect(archiveButton).not.toBeNull();
+    expect(titleActions!.querySelector('button[aria-label="More task actions"]')).not.toBeNull();
+
+    await act(async () => {
+      archiveButton!.click();
+    });
+    await flush();
+
+    const archiveCall = vi.mocked(globalThis.fetch).mock.calls.find(([input]) => {
+      const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      return new URL(rawUrl, "http://localhost").pathname === `/api/issues/${BASE_ISSUE.id}/inbox-archive`;
+    });
+    expect(archiveCall).toBeDefined();
+  });
+
+  it("does not show Archive in the desktop task header when the task was not opened from the inbox", async () => {
+    testState.isMobile = false;
+    await act(async () => {
+      root.render(
+        <Harness initialEntry="/PAP/issues/PAP-6794">
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+
+    const titleActions = container.querySelector('[data-slot="task-title-actions"]');
+    expect(titleActions).not.toBeNull();
+    expect(titleActions!.querySelector('button[aria-label="More task actions"]')).not.toBeNull();
+    expect(titleActions!.querySelector('button[aria-label="Archive from inbox"]')).toBeNull();
+  });
+
   it("opens the mobile properties Sheet when clicking Show properties on mobile AgentChat", async () => {
     testState.issue = CHAT_ISSUE;
 
