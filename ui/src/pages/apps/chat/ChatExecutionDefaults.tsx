@@ -27,11 +27,12 @@ function visibleDefaults(value: Defaults | null | undefined, allowWorkspace: boo
   return rest;
 }
 
-export function ChatExecutionDefaults({ companyId, value, resource = false, allowWorkspace = true, onSave }: {
+export function ChatExecutionDefaults({ companyId, value, resource = false, allowWorkspace = true, disabled = false, onSave }: {
   companyId: string;
   value: Defaults | null | undefined;
   resource?: boolean;
   allowWorkspace?: boolean;
+  disabled?: boolean;
   onSave: (defaults: Defaults | null) => Promise<void>;
 }) {
   const id = useId();
@@ -131,7 +132,7 @@ export function ChatExecutionDefaults({ companyId, value, resource = false, allo
   const loadError = projects.isError || (allowWorkspace && workspaces.isError);
   return <form className="space-y-3" aria-labelledby={`${id}-title`} onSubmit={async (event) => {
     event.preventDefault();
-    if (pending || !dirty) return;
+    if (pending || disabled || !dirty) return;
     setPending(true); setError(null); setSavedFrom(null);
     const payload = visibleDefaults(current, allowWorkspace);
     try { await onSave(Object.keys(payload).length ? payload : null); setSavedFrom(valueKey); }
@@ -167,7 +168,7 @@ export function ChatExecutionDefaults({ companyId, value, resource = false, allo
         openOnFocus={false}
         searchPlaceholder="Search projects..."
         emptyMessage="No projects found."
-        disabled={pending || projects.isPending}
+        disabled={pending || disabled || projects.isPending}
         className="h-9 w-full justify-start gap-2 bg-background px-3 font-normal hover:bg-accent/50"
         contentClassName="w-(--radix-popover-trigger-width) min-w-(--sz-calc-6)"
         onChange={handleProjectChange}
@@ -249,7 +250,7 @@ export function ChatExecutionDefaults({ companyId, value, resource = false, allo
     {allowWorkspace && (
       <div className="space-y-2">
         <label htmlFor={`${id}-workspace`} className="text-sm font-medium">Workspace</label>
-        <NativeSelect id={`${id}-workspace`} value={workspaceValue} disabled={pending || projects.isPending || workspaces.isPending} onChange={(event) => {
+        <NativeSelect id={`${id}-workspace`} value={workspaceValue} disabled={pending || disabled || projects.isPending || workspaces.isPending} onChange={(event) => {
           const key = event.target.value;
           const { workspace: _previous, ...rest } = current;
           if (key === "inherit") change(rest);
@@ -275,7 +276,7 @@ export function ChatExecutionDefaults({ companyId, value, resource = false, allo
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     <div className="flex items-center justify-between gap-3">
       <div>{dirty ? <Button type="button" variant="ghost" disabled={pending} onClick={() => { setDraft(null); setError(null); }}>Cancel</Button> : saved ? <span role="status" className="text-sm text-muted-foreground">Saved for new tasks.</span> : null}</div>
-      <Button type="submit" disabled={!dirty || pending}>{pending ? "Saving…" : "Save defaults"}</Button>
+      <Button type="submit" disabled={!dirty || pending || disabled}>{pending ? "Saving…" : "Save defaults"}</Button>
     </div>
   </form>;
 }
