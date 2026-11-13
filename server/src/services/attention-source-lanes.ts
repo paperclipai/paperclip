@@ -592,6 +592,7 @@ async function loadCompanyAgents(readDb: Db, companyId: string) {
   return readDb.select({
     id: agents.id, companyId: agents.companyId, name: agents.name,
     role: agents.role, reportsTo: agents.reportsTo, status: agents.status,
+    runtimeConfig: agents.runtimeConfig,
   }).from(agents).where(eq(agents.companyId, companyId));
 }
 
