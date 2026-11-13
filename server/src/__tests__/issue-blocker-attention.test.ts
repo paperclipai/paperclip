@@ -1839,7 +1839,7 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       pendingOrRevisionApprovals: [],
       livenessEscalationIssues: [],
       activeRecoveryActions: [],
-      agents: [{ id: agentId, companyId, status: "idle" }],
+      agents: [{ id: agentId, companyId, status: "idle", runtimeConfig: {} }],
     };
 
     const countQueries = async (fn: () => ReturnType<typeof svc.listBlockerAttentionBatch>) => {
@@ -2080,6 +2080,24 @@ describeEmbeddedPostgres("issue blocker attention", () => {
         status: "blocked",
         assigneeAgentId: agentId,
         unblockDescriptor: { owner: { agentId }, action: "Resume when the outside reply arrives." },
+      });
+
+      const issue = (await svc.list(companyId, { status: "blocked" })).find((row) => row.id === issueId);
+
+      expect(issue?.blockerAttention).toMatchObject({ state: "needs_attention", blockingTreeLive: false });
+    });
+
+    it("keeps surfacing an agent-owned unblock path whose owner skips on-demand wakes", async () => {
+      const { companyId, agentId } = await createCompany("PBD");
+      await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: false } } }).where(eq(agents.id, agentId));
+      const issueId = await insertIssue({
+        companyId,
+        identifier: "PBD-1",
+        title: "Unblock wake was skipped",
+        status: "blocked",
+        assigneeAgentId: agentId,
+        unblockDescriptor: { owner: { agentId }, action: "Resume when the outside reply arrives." },
+        ownerNotified: true,
       });
 
       const issue = (await svc.list(companyId, { status: "blocked" })).find((row) => row.id === issueId);
