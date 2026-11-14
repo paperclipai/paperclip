@@ -3,9 +3,10 @@ import { and, eq, sql as sqlTag } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { enableReattachPhase, joinReattachPhase, resetReattachPhaseForTests, settleReattachRun } from "../services/heartbeat/run-admission.js";
 import {
-  activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, companies, createDb, heartbeatRuns, issueApprovals,
-  issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
+  activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, companies, createDb, executionWorkspaces, heartbeatRuns,
+  issueApprovals, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
 } from "@paperclipai/db";
+import { REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../services/remote-workspace-writer-hold.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION, ASSIGNED_WORK_REPAIRS_PER_MINUTE } from "../services/recovery/assigned-work-sweep.js";
@@ -304,6 +305,51 @@ describePostgres("assigned-work invariant sweep", () => {
       expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, left.hold.id)))[0].status).toBe("active");
     }
     expect(queue.calls).toHaveLength(1);
+  }, 60_000);
+
+  it("leaves a board escalation behind its workspace's refused writer hold to the released-writer pass, then continues it once", async () => {
+    const f = await seedCompany();
+    const issueId = await f.issue({ status: "blocked" });
+    const writer = await f.run(issueId, { status: "failed", errorCode: "native_finalization_superseded", livenessState: "failed",
+      startedAt: new Date(Date.now() - 10 * HOUR), finishedAt: new Date(Date.now() - 9 * HOUR), createdAt: new Date(Date.now() - 10 * HOUR) });
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId: f.companyId, sourceIssueId: issueId, name: "Task workspace",
+      mode: "isolated_workspace", strategyType: "project_primary", status: "active", providerType: "cloud_sandbox",
+      metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 3, snapshotId: randomUUID(),
+        source: { kind: "empty" }, writerRunId: writer.id, dirty: true, location: null } } }).returning();
+    const endedAt = new Date(Date.now() - 20 * 60_000);
+    const blockedAt = new Date(endedAt.getTime() + 1_000);
+    await db.update(issues).set({ executionWorkspaceId: workspace!.id, blockedTransitionAt: blockedAt, updatedAt: blockedAt })
+      .where(eq(issues.id, issueId));
+    const failed = await f.run(issueId, { status: "failed", errorCode: "setup_failed", livenessState: "failed",
+      error: REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      startedAt: new Date(endedAt.getTime() - 5_000), finishedAt: endedAt, createdAt: new Date(endedAt.getTime() - 5_000) });
+    const [hold] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: issueId,
+      kind: "stranded_assigned_issue", status: "active", ownerType: "board", cause: "stranded_assigned_issue",
+      fingerprint: `source_scoped_recovery:${f.companyId}:${issueId}:stranded_assigned_issue`,
+      evidence: { previousStatus: "in_progress", latestRunId: failed.id, latestRunErrorCode: "setup_failed",
+        routingPolicy: "board_escalation_no_takeover_v1" },
+      nextAction: "Board operator: inspect the evidence.", attemptCount: 1, createdAt: blockedAt, updatedAt: blockedAt }).returning();
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "system", actorId: "system", action: "issue.updated",
+      entityType: "issue", entityId: issueId, details: { status: "blocked", previousStatus: "in_progress",
+        source: "recovery.reconcile_stranded_assigned_issue" }, createdAt: blockedAt });
+    const queue = wakeQueue();
+    const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+
+    expect(await recovery.assignedWork.checkIssue({ companyId: f.companyId, issueId }))
+      .toMatchObject({ outcome: "left_to_hold_owner", verdict: { reason: "recovery_block" } });
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].status).toBe("blocked");
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id)))[0])
+      .toMatchObject({ status: "active", ownerType: "board" });
+    expect(queue.calls).toHaveLength(0);
+
+    await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 4,
+      snapshotId: randomUUID(), source: { kind: "empty" }, writerRunId: null, dirty: false, location: null } } })
+      .where(eq(executionWorkspaces.id, workspace!.id));
+    expect(await recovery.assignedWork.checkIssue({ companyId: f.companyId, issueId }))
+      .toMatchObject({ outcome: "repaired", verdict: { reason: "recovery_block" } });
+    expect(queue.calls).toEqual([{ agentId: f.agentId, issueId, source: "issue.assigned_work_invariant" }]);
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id)))[0])
+      .toMatchObject({ status: "resolved", outcome: "restored", ownerType: "system" });
   }, 60_000);
 
   it("continues a chat-channel task blocked by a legacy setup failure before provider work, with or without a hold", async () => {
