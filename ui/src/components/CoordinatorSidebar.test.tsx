@@ -246,6 +246,16 @@ vi.mock("./SidebarCompanyMenu", () => ({
   SidebarCompanyMenu: () => <div data-testid="company-menu">Paperclip</div>,
 }));
 
+vi.mock("@/plugins/slots", () => ({
+  PluginSlotOutlet: ({ slotTypes, context }: { slotTypes: string[]; context: { companyPrefix: string | null } }) =>
+    <div data-testid="plugin-slot" data-slot-types={slotTypes.join(",")} data-company-prefix={context.companyPrefix ?? ""} />,
+}));
+
+vi.mock("@/plugins/launchers", () => ({
+  PluginLauncherOutlet: ({ placementZones }: { placementZones: string[] }) =>
+    <div data-testid="plugin-launcher" data-zones={placementZones.join(",")} />,
+}));
+
 describe("CoordinatorSidebar pinned and recents deduplication", () => {
   let container: HTMLDivElement;
   let root: Root | null = null;
@@ -336,6 +346,15 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     });
     expect(container.querySelector('button[aria-label="Unpin Speko"]')).toBeTruthy();
     expect(recentsText()).not.toContain("Speko");
+  });
+
+  it("renders plugin sidebar slots and launchers in the primary navigation", () => {
+    renderSidebar("/PAP/issues");
+    const navigation = container.querySelector('nav[aria-label="Workspace navigation"]');
+    const slot = navigation?.querySelector("[data-testid='plugin-slot']");
+    expect(slot?.getAttribute("data-slot-types")).toBe("sidebar");
+    expect(slot?.getAttribute("data-company-prefix")).toBe("PAP");
+    expect(navigation?.querySelector("[data-testid='plugin-launcher']")?.getAttribute("data-zones")).toBe("sidebar");
   });
 
   it("hides the Recents section when every recent item is pinned", () => {
