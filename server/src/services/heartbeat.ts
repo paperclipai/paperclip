@@ -1133,10 +1133,11 @@ export function heartbeatService(
   const budgetHooks = {
     cancelWorkForScope: cancelBudgetScopeWork,
   };
+  /** This server still executes, stops or settles the run's process. */
+  const isRunExecutionLive = (id: string) => activeRunExecutions.has(id) || runningProcesses.has(id)
+    || adapterExecutionControls.has(id) || processRunCancellationSettlements.has(id) || failedProcessRunCancellations.has(id);
   const recoverLegacyAccountingReceipt = (companyId: string, runId: string) =>
-    recoverLegacyProcessSettlement(db, companyId, runId, id =>
-      !activeRunExecutions.has(id) && !runningProcesses.has(id) && !adapterExecutionControls.has(id)
-      && !processRunCancellationSettlements.has(id) && !failedProcessRunCancellations.has(id));
+    recoverLegacyProcessSettlement(db, companyId, runId, id => !isRunExecutionLive(id));
   const accountingRecoveryDb = accountingDb(db);
   const reconcileCostAccounting = createCostAccountingReconciler(accountingRecoveryDb, budgetHooks, async () => {
     const outcomes = await Promise.allSettled([
@@ -5943,6 +5944,7 @@ export function heartbeatService(
 
   return {
     recoverLegacyAccountingReceipt,
+    isRunExecutionLive,
     stopInvocationsForAgents,
     agentInvocationStopBlocker,
     prewarmAgent: (input: AgentPrewarmRequest) => agentPrewarm.request(input),

@@ -13,6 +13,8 @@ import type {
   FinanceByKind,
   FinanceEvent,
   ProviderQuotaResult,
+  RunAccountingSettlementPreview,
+  SettleRunAccounting,
 } from "@paperclipai/shared";
 import { api, type RequestOptions } from "./client";
 
@@ -26,6 +28,11 @@ function dateParams(from?: string, to?: string): string {
 }
 
 export const costsApi = {
+  runSettlement: (companyId: string, runId: string) =>
+    api.get<RunAccountingSettlementPreview>(`/companies/${companyId}/costs/runs/${runId}/settlement`),
+  settleRun: (companyId: string, runId: string, input: SettleRunAccounting) =>
+    api.post<{ accounted: boolean; settledBy: "owner_estimate" | "recovered_receipt" }>(
+      `/companies/${companyId}/costs/runs/${runId}/settlement`, input),
   dataQuality: (companyId: string, from?: string, to?: string, options?: RequestOptions) =>
     api.get<CostDataQualityReport>(`/companies/${companyId}/costs/data-quality${dateParams(from, to)}`, options),
   retryAccounting: (companyId: string, runId: string) =>
