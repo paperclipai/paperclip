@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
   approvals,
+  connectionIntentDeliveries,
   heartbeatRuns,
   issueApprovals,
   issueRelations,
@@ -102,6 +103,7 @@ export type DurableWaitingFacts = {
   hasBlocker: boolean;
   hasPendingInteraction: boolean;
   hasPendingApproval: boolean;
+  hasPendingConnectionDelivery: boolean;
 };
 
 export type ActiveRecoveryReadinessTarget = {
@@ -129,7 +131,9 @@ function dispositionRepairDurablePathReason(issue: DispositionRepairIssue, facts
             ? "interaction"
             : facts.hasPendingApproval
               ? "approval"
-              : null;
+              : facts.hasPendingConnectionDelivery
+                ? "connection_delivery"
+                : null;
 }
 
 export function resolveDispositionRepairDurableWaitingState(
@@ -198,6 +202,14 @@ export async function readActiveRecoveryReadinessBatch(
         and ${approvals.status} in ('pending', 'revision_requested')
     ) as "hasPendingApproval",
     exists (
+      select 1 from ${connectionIntentDeliveries}
+      inner join ${issueThreadInteractions} on ${issueThreadInteractions.id} = ${connectionIntentDeliveries.interactionId}
+        and ${issueThreadInteractions.companyId} = ${connectionIntentDeliveries.companyId}
+      where ${connectionIntentDeliveries.companyId} = target.company_id
+        and ${issueThreadInteractions.issueId} = target.issue_id
+        and ${connectionIntentDeliveries.deliveredAt} is null
+    ) as "hasPendingConnectionDelivery",
+    exists (
       select 1 from ${issues}
       where ${issues.companyId} = target.company_id
         and ${issues.parentId} = target.issue_id
@@ -243,7 +255,7 @@ export async function collectDispositionRepairSourceState(
   },
 ): Promise<DispositionRepairSourceState> {
   const issue = input.issue;
-  const [blockers, children, interactions, linkedApprovals, workProducts, activeRuns, queuedWakes] =
+  const [blockers, children, interactions, linkedApprovals, workProducts, activeRuns, queuedWakes, pendingDeliveries] =
     await Promise.all([
       db
         .select({ id: issues.id, status: issues.status, assigneeAgentId: issues.assigneeAgentId })
@@ -345,12 +357,33 @@ export async function collectDispositionRepairSourceState(
               : sql`true`,
           ),
         ),
+      // A resolved connection intent hands its continuation to the delivery
+      // worker. Until that wake exists, the undelivered row is the next step.
+      db
+        .select({ interactionId: connectionIntentDeliveries.interactionId })
+        .from(connectionIntentDeliveries)
+        .innerJoin(
+          issueThreadInteractions,
+          and(
+            eq(issueThreadInteractions.id, connectionIntentDeliveries.interactionId),
+            eq(issueThreadInteractions.companyId, connectionIntentDeliveries.companyId),
+          ),
+        )
+        .where(
+          and(
+            eq(connectionIntentDeliveries.companyId, issue.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+            isNull(connectionIntentDeliveries.deliveredAt),
+          ),
+        )
+        .limit(1),
     ]);
 
   const durablePathReason = dispositionRepairDurablePathReason(issue, {
     hasBlocker: blockers.length > 0,
     hasPendingInteraction: interactions.some((row) => row.status === "pending"),
     hasPendingApproval: linkedApprovals.some((row) => row.status === "pending" || row.status === "revision_requested"),
+    hasPendingConnectionDelivery: pendingDeliveries.length > 0,
   });
 
   const durableState = {
