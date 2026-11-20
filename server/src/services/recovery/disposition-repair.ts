@@ -118,6 +118,12 @@ export type ActiveRecoveryReadinessFacts = DurableWaitingFacts & {
   hasNewSourcePath: boolean;
 };
 
+// The delivery worker only continues issues in these statuses, and retries an
+// unsettled row without end. A row is a wait only while the worker can still
+// settle it soon; after the bound, recovery owns the issue again.
+const CONNECTION_DELIVERY_ISSUE_STATUSES = new Set(["in_progress", "in_review"]);
+const connectionDeliveryIsFresh = sql`${connectionIntentDeliveries.createdAt} > now() - interval '5 minutes'`;
+
 function dispositionRepairDurablePathReason(issue: DispositionRepairIssue, facts: DurableWaitingFacts) {
   return issue.assigneeUserId
     ? "user_owner"
@@ -131,7 +137,7 @@ function dispositionRepairDurablePathReason(issue: DispositionRepairIssue, facts
             ? "interaction"
             : facts.hasPendingApproval
               ? "approval"
-              : facts.hasPendingConnectionDelivery
+              : facts.hasPendingConnectionDelivery && CONNECTION_DELIVERY_ISSUE_STATUSES.has(issue.status)
                 ? "connection_delivery"
                 : null;
 }
@@ -208,6 +214,7 @@ export async function readActiveRecoveryReadinessBatch(
       where ${connectionIntentDeliveries.companyId} = target.company_id
         and ${issueThreadInteractions.issueId} = target.issue_id
         and ${connectionIntentDeliveries.deliveredAt} is null
+        and ${connectionDeliveryIsFresh}
     ) as "hasPendingConnectionDelivery",
     exists (
       select 1 from ${issues}
@@ -358,7 +365,7 @@ export async function collectDispositionRepairSourceState(
           ),
         ),
       // A resolved connection intent hands its continuation to the delivery
-      // worker. Until that wake exists, the undelivered row is the next step.
+      // worker. Until that wake exists, a fresh undelivered row is the next step.
       db
         .select({ interactionId: connectionIntentDeliveries.interactionId })
         .from(connectionIntentDeliveries)
@@ -374,6 +381,7 @@ export async function collectDispositionRepairSourceState(
             eq(connectionIntentDeliveries.companyId, issue.companyId),
             eq(issueThreadInteractions.issueId, issue.id),
             isNull(connectionIntentDeliveries.deliveredAt),
+            connectionDeliveryIsFresh,
           ),
         )
         .limit(1),
