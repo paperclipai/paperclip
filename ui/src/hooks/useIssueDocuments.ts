@@ -16,7 +16,7 @@ export function useIssueDocuments(
 ) {
   const enabled = (options?.enabled ?? true) && Boolean(issueId) && !issueId?.startsWith("chat:");
   return useQuery<IssueDocument[]>({
-    queryKey: [...queryKeys.issues.documents(issueId ?? ""), "list"],
+    queryKey: queryKeys.issues.documentList(issueId ?? ""),
     enabled,
     queryFn: () => issuesApi.listDocuments(issueId!),
   });

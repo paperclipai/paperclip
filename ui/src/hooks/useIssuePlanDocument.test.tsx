@@ -159,7 +159,7 @@ it("skips a cold 404 plan fetch when live cached documentSummaries or documents 
   });
 });
 it("skips a cold 404 plan fetch when live cached documents list has no plan key", async () => {
-  client.setQueryData([...queryKeys.issues.documents(issue.id), "list"], [{ key: "notes" }]);
+  client.setQueryData(queryKeys.issues.documentList(issue.id), [{ key: "notes" }]);
   await mount();
   await vi.waitFor(() => {
     expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
@@ -167,7 +167,7 @@ it("skips a cold 404 plan fetch when live cached documents list has no plan key"
   expect(issuesApi.getDocument).not.toHaveBeenCalled();
 });
 it("still fetches the plan when documents list lacks plan but fresh detail documentSummaries contains plan", async () => {
-  client.setQueryData([...queryKeys.issues.documents(issue.id), "list"], [{ key: "notes" }]);
+  client.setQueryData(queryKeys.issues.documentList(issue.id), [{ key: "notes" }]);
   client.setQueryData(queryKeys.issues.detail(issue.id), { ...issue, documentSummaries: [{ key: "plan" }] });
   await mount();
   await vi.waitFor(() => {
@@ -709,7 +709,7 @@ it("bypasses metadata deferral and fetches /documents/plan immediately when fres
   const staleAt = Date.now() - 60_000;
   const targetPlanKey = [...queryKeys.issues.documents(uuid), "plan"];
   client.setQueryData(targetPlanKey, null, { updatedAt: staleAt });
-  client.setQueryData([...queryKeys.issues.documents(uuid), "list"], [{ key: "plan" }]);
+  client.setQueryData(queryKeys.issues.documentList(uuid), [{ key: "plan" }]);
 
   let resolveCore!: (value: Issue) => void;
   const corePromise = client.fetchQuery({
