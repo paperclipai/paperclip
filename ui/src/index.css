@@ -2487,6 +2487,7 @@ html[data-fixed-task-viewport] #root {
   transition: none;
   transform: none;
 }
+.properties-panel-docked:has(> .pane-resize-handle:focus) { transition-property: opacity; }
 .sidebar-shell[data-width-resetting="true"],
 .sidebar-shell[data-width-resetting="true"] > .sidebar-shell-panel { transition: width var(--motion-pane-width-reset) var(--motion-ease-pane-width-reset); }
 .design-page-aside[data-width-resetting="true"] { transition: flex-basis var(--motion-pane-width-reset) var(--motion-ease-pane-width-reset); }
