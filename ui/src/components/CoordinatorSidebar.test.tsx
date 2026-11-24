@@ -246,6 +246,14 @@ vi.mock("./SidebarCompanyMenu", () => ({
   SidebarCompanyMenu: () => <div data-testid="company-menu">Paperclip</div>,
 }));
 
+vi.mock("@/plugins/slots", () => ({
+  PluginSlotOutlet: () => null,
+}));
+
+vi.mock("@/plugins/launchers", () => ({
+  PluginLauncherOutlet: () => null,
+}));
+
 describe("CoordinatorSidebar pinned and recents deduplication", () => {
   let container: HTMLDivElement;
   let root: Root | null = null;
