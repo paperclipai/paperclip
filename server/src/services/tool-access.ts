@@ -143,6 +143,7 @@ import {
   unprocessable,
 } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 
 import { forgetMcpHttpSessions } from "./mcp-http.js";
 import { type RemoteHttpEndpointLookup } from "./remote-http-endpoint-guard.js";
@@ -4560,7 +4561,7 @@ export function toolAccessService(
     };
   }
 
-  async function listConnectionsSnapshot(
+  async function readConnectionsSnapshot(
     companyId: string,
     viewerUserId?: string,
   ): Promise<{ connections: ToolConnection[]; total: number }> {
@@ -4627,6 +4628,13 @@ export function toolAccessService(
       connection.lastUsedAt = lastUsedByConnection.get(connection.id) ?? null;
     }
     return { connections, total };
+  }
+
+  function listConnectionsSnapshot(
+    companyId: string,
+    viewerUserId?: string,
+  ): Promise<{ connections: ToolConnection[]; total: number }> {
+    return retryIdempotentDatabaseOperation(() => readConnectionsSnapshot(companyId, viewerUserId));
   }
 
   const listGitHubRepositories = async (
@@ -5740,7 +5748,7 @@ export function toolAccessService(
       return toConnection(row);
     },
 
-    getConnection: async (connectionId: string, companyId?: string, viewerUserId?: string): Promise<ToolConnection> => {
+    getConnection: async (connectionId: string, companyId?: string, viewerUserId?: string): Promise<ToolConnection> => retryIdempotentDatabaseOperation(async () => {
       const row = await getConnectionRow(connectionId, companyId);
       const connection = toConnection(row);
       const [installs, annotationGrants] = await Promise.all([
@@ -5765,7 +5773,7 @@ export function toolAccessService(
       ]);
       connection.installs = installs;
       return connection;
-    },
+    }),
     getConnectionRow,
     ...connectionGrantsService,
     ...toolActivity,
