@@ -90,12 +90,14 @@ function readProposalPaneWidth(fallback: number): number {
   return readCssPxToken("--design-page-aside-width", fallback);
 }
 
+function getMaximumPaneWidth(): number | undefined {
+  return typeof window === "undefined"
+    ? undefined
+    : Math.max(MIN_PANE_WIDTH, window.innerWidth - RESERVED_LAYOUT_WIDTH);
+}
+
 function clampPaneWidth(width: number, fittedMax: number | null = null): number {
-  const max =
-    fittedMax ??
-    (typeof window === "undefined"
-      ? Number.POSITIVE_INFINITY
-      : Math.max(MIN_PANE_WIDTH, window.innerWidth - RESERVED_LAYOUT_WIDTH));
+  const max = fittedMax ?? getMaximumPaneWidth() ?? Number.POSITIVE_INFINITY;
   return Math.min(Math.max(Math.round(width), MIN_PANE_WIDTH), max);
 }
 
@@ -190,6 +192,7 @@ function ResizablePropertiesPanel({
   const [width, setWidth] = useState(() =>
     clampPaneWidth(readStoredPaneWidth(widthStorageKey, defaultPaneWidth)),
   );
+  const [maximumPaneWidth, setMaximumPaneWidth] = useState(getMaximumPaneWidth);
   const [dragging, setDragging] = useState(false);
   const [maximized, setMaximized] = useState(false);
   const [fixedPane, setFixedPane] = useState<FixedPane | null>(null);
@@ -197,7 +200,14 @@ function ResizablePropertiesPanel({
   // The host can outlive a viewport change while its content is loading.
   // Clamp before revealing it, without overwriting the user's saved width.
   useLayoutEffect(() => {
-    if (panelVisible) setWidth(clampPaneWidth);
+    if (!panelVisible) return;
+    function syncPaneWidth() {
+      setMaximumPaneWidth(getMaximumPaneWidth());
+      setWidth(clampPaneWidth);
+    }
+    syncPaneWidth();
+    window.addEventListener("resize", syncPaneWidth);
+    return () => window.removeEventListener("resize", syncPaneWidth);
   }, [panelVisible]);
 
   const paneId = useId();
@@ -325,7 +335,7 @@ function ResizablePropertiesPanel({
   }
 
   const handleGripDoubleClick = useCallback(() => {
-    setWidth(designSandbox ? clampPaneWidth(readProposalPaneWidth(productionPaneWidth)) : defaultPaneWidth);
+    setWidth(clampPaneWidth(designSandbox ? readProposalPaneWidth(productionPaneWidth) : defaultPaneWidth));
     clearStoredPaneWidth(widthStorageKey);
   }, [defaultPaneWidth, designSandbox, productionPaneWidth, widthStorageKey]);
 
@@ -446,7 +456,7 @@ function ResizablePropertiesPanel({
             aria-label="Resize panel"
             aria-controls={paneId}
             aria-valuemin={MIN_PANE_WIDTH}
-            aria-valuemax={typeof window === "undefined" ? undefined : Math.max(width, clampPaneWidth(window.innerWidth))}
+            aria-valuemax={maximumPaneWidth}
             aria-valuenow={width}
             tabIndex={0}
             onKeyDown={handleGripKeyDown}
