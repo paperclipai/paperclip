@@ -67,7 +67,7 @@
     "packages/shared/src/aggregator-app-catalog.ts": "6439f0328c83af7b3e4489c9ab39719882db1e63",
     "packages/shared/src/aggregator-apps.ts": "2a69a54ee0cb305170275b6f4e97689c107defb1",
     "packages/shared/src/ai-connection-router.ts": "9fbd89c385a4d5827bc68e1c7f6a66e00453d413",
-    "packages/shared/src/ai-connection-usage.ts": "3af07226dcd1005c8ca6e9008c4def32ec0331ce",
+    "packages/shared/src/ai-connection-usage.ts": "49f14054c6a1fe74810b0554e7acb32080d51746",
     "packages/shared/src/ai-connections.ts": "fd59cbb782b204ddf101d0a13b36d1d5ea6580a8",
     "packages/shared/src/ai-provider-plugin.ts": "b105d03145d04780f83addadc173bd2424929976",
     "packages/shared/src/ai-provider-routing.ts": "0765b9173de8322a229409465813b21a44d3791f",
