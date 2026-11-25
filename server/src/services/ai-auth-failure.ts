@@ -86,6 +86,10 @@ export function isAiAuthenticationFailureSql(errorCodeExpr: SQL): SQL {
   return sql`(${errorCodeExpr} in (${codes}) or ${errorCodeExpr} ~* ${AI_AUTH_REQUIRED_PROVIDER_SQL_REGEX})`;
 }
 
+export function isAiAuthenticationFailureRun(run: AuthenticationFailure): boolean {
+  return isAiAuthenticationFailure(run.errorCode) || Boolean(authenticationProvider(run));
+}
+
 /** Only a persisted blocked classification confirms that an inline repair owns recovery. */
 export function isAiAuthenticationBlocked(run: (AuthenticationFailure & { livenessState?: string | null }) | null | undefined): boolean {
   return run?.livenessState === "blocked" && isAiAuthenticationRepairable(run);
