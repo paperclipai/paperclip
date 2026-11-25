@@ -182,6 +182,8 @@ import {
 } from "./onboarding/Stepper";
 import { AgentPreview } from "./onboarding/AgentPreview";
 import { ModelSourceTiles, type CredentialMode } from "./onboarding/ModelSourceTiles";
+import { MobileDesktopNudge, useMobileOnboardingViewport } from "./onboarding/MobileDesktopNudge";
+import { cloudDesktopOnboardingUrl } from "../lib/cloud-onboarding-handoff";
 import { CredentialModeLink } from "./onboarding/CredentialModeLink";
 import { FooterNav, type FooterPrimaryIcon } from "./onboarding/FooterNav";
 import { OnboardingHeading } from "./onboarding/OnboardingPrimitives";
@@ -495,6 +497,7 @@ function OnboardingWizardInner({
   // Managed stacks create organizations on Cloud, so the route below never
   // resolves into the create wizard there — see resolveRouteOnboardingOptions.
   const cloudInstance = useCloudInstance();
+  const mobileOnboardingViewport = useMobileOnboardingViewport();
 
   // Support opening the wizard from a route (e.g. /onboarding or an existing
   // company's "add agent" entry point) in addition to the dialog context.
@@ -622,6 +625,8 @@ function OnboardingWizardInner({
    * whether the row has been *answered* on this visit.
    */
   const [sourcePicked, setSourcePicked] = useState(false);
+  const [desktopNudgeDismissedFor, setDesktopNudgeDismissedFor] = useState<string | null>(null);
+  const modelSourceContainer = useRef<HTMLDivElement>(null);
   const [setupNameConflict, setSetupNameConflict] = useState<string | null>(null);
   const [gatewayConnection, setGatewayConnection] = useState<{
     companyId: string; adapterType: string; binding: AiConnectionBinding;
@@ -1390,6 +1395,13 @@ function OnboardingWizardInner({
     && !selectedSavedKey && (restoredSetup.adapterConfig.env as Record<string, unknown> | undefined)?.[apiKeyEnvKeyFor(adapterType)];
   const connectStepReady = Boolean(setupPrepared || createdAgentId) && sourceSelected && !adapterEnvLoading && !savedKeys.loading && runnerDiscoveryReady && !browserSignInUnavailable && connectionModelReady;
 
+  const desktopOnboardingDestination = cloudInstance && mobileOnboardingViewport
+    ? cloudDesktopOnboardingUrl(cloudInstance, window.location.origin)
+    : null;
+  const mobileDesktopNudgeVisible = Boolean(desktopOnboardingDestination
+    && createdCompanyId && !sourcePicked && !setupAgentId && !createdAgentId
+    && desktopNudgeDismissedFor !== createdCompanyId);
+
   useEffect(() => {
     if (step !== 3 || !createdCompanyId || !setupAgentId || createdAgentId || setupPrepared
       || preparingSetup.current.has(createdCompanyId) || setupError) return;
@@ -1442,6 +1454,7 @@ function OnboardingWizardInner({
 
   useEffect(() => {
     if (step !== 4 || !createdCompanyId || !agentName.trim() || !adapterRegistryLoaded
+      || mobileDesktopNudgeVisible
       || createdAgentId || setupPrepared || preparingSetup.current.has(createdCompanyId) || setupError
       || (!sourceSelected && setupNameConflict === JSON.stringify([createdCompanyId, agentName.trim().toLowerCase()]))) return;
     const companyId = createdCompanyId;
@@ -1524,7 +1537,7 @@ function OnboardingWizardInner({
       preparingSetup.current.delete(companyId);
       setSetupAttempt(attempt => attempt + 1);
     });
-  }, [step, createdCompanyId, agentName, adapterRegistryLoaded, sourceSelected, setupNameConflict, runnerDiscoveryReady, createdAgentId, setupPrepared, setupAttempt]);
+  }, [step, createdCompanyId, agentName, adapterRegistryLoaded, sourceSelected, setupNameConflict, runnerDiscoveryReady, createdAgentId, setupPrepared, setupAttempt, mobileDesktopNudgeVisible]);
 
   /**
    * Whether this step has a sign-in to do before it can hire.
@@ -3307,7 +3320,13 @@ function OnboardingWizardInner({
                       </div>
                     </div>
                   )}
-                  <div>
+                  {mobileDesktopNudgeVisible && createdCompanyId && desktopOnboardingDestination && (
+                    <MobileDesktopNudge key={createdCompanyId} destination={desktopOnboardingDestination} onDismiss={() => {
+                      setDesktopNudgeDismissedFor(createdCompanyId);
+                      modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
+                    }} />
+                  )}
+                  <div ref={modelSourceContainer}>
                     <ModelSourceTiles
                       label="Model source"
                       sources={recommendedAdapters.map((opt) => ({
