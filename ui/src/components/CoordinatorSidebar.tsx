@@ -511,7 +511,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   </>;
   const pinnedAndMoreItems = <>
     <PluginSlotOutlet slotTypes={["sidebar"]} context={pluginContext} className="flex flex-col gap-0.5" itemClassName="design-sidebar-plugin-item" missingBehavior="placeholder" />
-    <PluginLauncherOutlet placementZones={["sidebar"]} context={pluginContext} className="flex flex-col gap-0.5" itemClassName="design-sidebar-plugin-item mx-2" />
+    <PluginLauncherOutlet placementZones={["sidebar"]} context={pluginContext} className="flex flex-col gap-0.5" itemClassName="design-sidebar-plugin-item mx-2" onNavigate={isMobile ? () => setSidebarOpen(false) : undefined} />
     {orderedPins.length > 0 && <PinnedNavigationList
       key={`${companyId}:${userId}`}
       items={orderedPins}
