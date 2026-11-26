@@ -3116,14 +3116,24 @@ function resolveRepoManagedWorkspaceCommand(command: string, repoRoot: string) {
  */
 export class WorkspaceCommandExitError extends Error {
   readonly exitCode: number | null;
+  /** The configured setup step and command, so the task page can name the setting that broke. */
+  readonly step: WorkspaceCommandPhase | null;
+  readonly command: string | null;
+  readonly output: string | null;
 
-  constructor(message: string, exitCode: number | null) {
+  constructor(message: string, exitCode: number | null, failure?: { step: WorkspaceCommandPhase; command: string; output: string }) {
     super(message);
     this.exitCode = exitCode;
+    this.step = failure?.step ?? null;
+    this.command = failure?.command ?? null;
+    this.output = failure?.output || null;
   }
 }
 
+type WorkspaceCommandPhase = "workspace_provision" | "workspace_seed" | "workspace_runtime_provision" | "workspace_teardown";
+
 async function runWorkspaceCommand(input: {
+  phase?: WorkspaceCommandPhase;
   command: string;
   resolvedCommand?: string;
   cwd: string;
@@ -3148,6 +3158,7 @@ async function runWorkspaceCommand(input: {
       ? `${input.label} failed: ${details}`
       : `${input.label} failed with exit code ${proc.code ?? -1}`,
     proc.code,
+    input.phase ? { step: input.phase, command: input.command, output: details } : undefined,
   );
 }
 
@@ -3185,32 +3196,13 @@ function isGitConfigLockFailure(result: { code: number | null; stderr: string })
 
 async function executeGitCommand(args: string[], cwd: string) {
   if (args[0] !== "worktree" || args[1] !== "add") return executeProcess({ command: "git", args, cwd });
-  return withRepositoryWorktreeLock(cwd, async () => {
-    const branchIndex = args.indexOf("-b");
-    const branch = branchIndex > 0 ? args[branchIndex + 1] : undefined;
-    const startPoint = branch ? args[branchIndex + 3] : undefined;
-    const baseCommit = branch && startPoint ? await executeProcess({ command: "git",
-      args: ["rev-parse", "--verify", "--quiet", `${startPoint}^{commit}`], cwd }).then(result => result.code === 0 ? result.stdout.trim() : null)
-      .catch(() => null) : null;
-    for (let attempt = 0; ; attempt += 1) {
-      const result = await executeProcess({ command: "git", args, cwd, timeoutMs: worktreeCreateLimits.timeoutMs });
-      if (!isGitConfigLockFailure(result)) return result;
-      // `worktree add -b` creates the branch, then fails writing its upstream,
-      // and adds no worktree. The branch did not exist before (otherwise git
-      // refuses with "already exists" first), so this command created it.
-      // Remove it, also after the last attempt, so a retry creates it again
-      // with its upstream. A branch that moved off the base commit belongs to
-      // someone else meanwhile (a same-issue retry elsewhere) and is kept.
-      if (branch && baseCommit) {
-        const tip = await executeProcess({ command: "git", args: ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], cwd })
-          .then(found => found.code === 0 ? found.stdout.trim() : null).catch(() => null);
-        if (tip === baseCommit) await executeProcess({ command: "git", args: ["branch", "-D", branch], cwd }).catch(() => undefined);
-      }
-      const delayMs = WORKTREE_CONFIG_LOCK_RETRY_DELAYS_MS[attempt];
-      if (delayMs === undefined) return result;
-      await new Promise(resolve => setTimeout(resolve, delayMs));
-    }
-  });
+  for (let attempt = 0; ; attempt += 1) {
+    const result = await executeProcess({ command: "git", args, cwd, timeoutMs: worktreeCreateLimits.timeoutMs });
+    if (!isGitConfigLockFailure(result)) return result;
+    const delayMs = WORKTREE_CONFIG_LOCK_RETRY_DELAYS_MS[attempt];
+    if (delayMs === undefined) return result;
+    await new Promise(resolve => setTimeout(resolve, delayMs));
+  }
 }
 
 async function recordGitOperation(
@@ -3276,7 +3268,7 @@ async function recordGitOperation(
 async function recordWorkspaceCommandOperation(
   recorder: WorkspaceOperationRecorder | null | undefined,
   input: {
-    phase: "workspace_provision" | "workspace_seed" | "workspace_runtime_provision" | "workspace_teardown";
+    phase: WorkspaceCommandPhase;
     command: string;
     resolvedCommand?: string;
     cwd: string;
@@ -3345,6 +3337,7 @@ async function recordWorkspaceCommandOperation(
       ? `${input.label} failed: ${details}`
       : `${input.label} failed with exit code ${code ?? -1}`,
     code,
+    { step: input.phase, command: input.command, output: details },
   );
 }
 
@@ -3438,31 +3431,6 @@ async function resolveGitRepoRootForWorkspaceCleanup(
   if (!gitDir) return null;
   const resolvedGitDir = path.resolve(worktreePath, gitDir);
   return path.dirname(resolvedGitDir);
-}
-
-const repositoryMutationTails = new Map<string, Promise<void>>();
-
-// The queue key is the Git common directory. Checkouts that share Git metadata,
-// such as a primary checkout and a linked checkout with separate metadata,
-// write the same Git config, so they share one queue.
-async function resolveRepositoryMutationKey(repoRoot: string): Promise<string> {
-  const commonDir = await runGit(["rev-parse", "--git-common-dir"], repoRoot).catch(() => null);
-  return resolvePathForWorktreeComparison(commonDir ? path.resolve(repoRoot, commonDir) : repoRoot);
-}
-
-async function withRepositoryMutation<T>(repoRoot: string, run: () => Promise<T>): Promise<T> {
-  const key = await resolveRepositoryMutationKey(repoRoot);
-  const previous = repositoryMutationTails.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>(resolve => { release = resolve; });
-  repositoryMutationTails.set(key, current);
-  await previous;
-  try {
-    return await run();
-  } finally {
-    release();
-    if (repositoryMutationTails.get(key) === current) repositoryMutationTails.delete(key);
-  }
 }
 
 async function ensureGitBranchUpstream(
@@ -3610,7 +3578,7 @@ export async function realizeExecutionWorkspace(input: {
   }
 
   const repoRoot = await resolveGitOwnerRepoRoot(input.base.baseCwd);
-  return withRepositoryMutation(repoRoot, () => realizeGitWorktree(input, rawStrategy, requestedExistingBranch, repoRoot));
+  return withRepositoryWorktreeLock(repoRoot, () => realizeGitWorktree(input, rawStrategy, requestedExistingBranch, repoRoot));
 }
 
 async function realizeGitWorktree(
@@ -4087,7 +4055,7 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
     );
   }
   const repoRoot = await runGit(["rev-parse", "--show-toplevel"], baseCwd);
-  return withRepositoryMutation(repoRoot, () =>
+  return withRepositoryWorktreeLock(repoRoot, () =>
     restoreGitWorktree(input, realized, cwd, provisionCommand, repoRoot));
 }
 
@@ -4514,7 +4482,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
     )
     : null;
   const cleanup = () => cleanupWorkspaceArtifacts(input, repoRoot, workspacePath, isolatedSource, warnings);
-  return repoRoot ? withRepositoryMutation(repoRoot, cleanup) : cleanup();
+  return repoRoot ? withRepositoryWorktreeLock(repoRoot, cleanup) : cleanup();
 }
 
 async function cleanupWorkspaceArtifacts(
@@ -4707,8 +4675,13 @@ async function cleanupWorkspaceArtifacts(
     }
   }
 
+  // A local directory the runtime did not create is never removed here (operator-owned or
+  // retained, such as an isolated task directory). Closing such a record has nothing left to
+  // clean, so its surviving directory is the intended outcome, not a failed cleanup.
+  const retainedByDesign = input.workspace.providerType === "local_fs" && !createdByRuntime;
   const cleaned =
     !workspacePath ||
+    retainedByDesign ||
     !(await directoryExists(workspacePath));
   if (cleaned) warnings.push(...await releaseNestedRepositoryWorktrees(nestedWorktrees));
 
