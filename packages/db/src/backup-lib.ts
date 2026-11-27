@@ -104,6 +104,7 @@ const DEFAULT_BACKUP_MIN_FREE_BYTES = 1024 * 1024 * 1024; // 1 GiB host safety f
 const DEFAULT_BACKUP_MAX_BYTES = 8 * 1024 * 1024 * 1024; // 8 GiB compressed
 const DEFAULT_BACKUP_MAX_SECONDS = 60 * 60; // 1 hour
 const BACKUP_GUARD_CHECK_INTERVAL_MS = 5_000;
+const BACKUP_FORCE_KILL_GRACE_MS = 5_000;
 const BACKUP_VERIFY_TAIL_BYTES = 8 * 1024;
 const PG_DUMP_COMPLETION_MARKER = "-- PostgreSQL database dump complete";
 const PAPERCLIP_COMPLETION_MARKER = "-- Paperclip database backup complete";
@@ -578,6 +579,29 @@ async function verifyBackupArchive(partialFile: string): Promise<void> {
   }
 }
 
+/**
+ * Cancel the dump's in-flight statements from a side connection. Closing the
+ * client socket rejects the JavaScript await, but a backend that is waiting on
+ * a table lock does not notice the socket until the lock is granted.
+ */
+async function cancelBackendQueries(
+  connectionString: string,
+  connectTimeout: number,
+  backendPids: number[],
+): Promise<void> {
+  if (backendPids.length === 0) return;
+  const canceller = postgres(connectionString, { max: 1, connect_timeout: connectTimeout, onnotice: () => {} });
+  try {
+    for (const pid of backendPids) {
+      await canceller`SELECT pg_cancel_backend(${pid})`;
+    }
+  } catch {
+    // Best effort: the guard error is what the caller must see.
+  } finally {
+    await canceller.end({ timeout: 0 }).catch(() => {});
+  }
+}
+
 async function publishBackupArchive(partialFile: string, backupFile: string): Promise<void> {
   await verifyBackupArchive(partialFile);
   await renameFile(partialFile, backupFile);
@@ -613,19 +637,25 @@ async function runPgDumpBackup(opts: {
     throw new Error("pg_dump did not expose stdout");
   }
 
+  // `child.killed` turns true as soon as a signal is sent, not when the child
+  // exits, so it cannot decide whether a SIGTERM was ignored.
+  let childExited = false;
+  child.once("exit", () => {
+    childExited = true;
+  });
+
   let guardError: BackupGuardError | null = null;
   const watchdog = createBackupWatchdog({
     partialFile: opts.partialFile,
     guard: opts.guard,
     onAbort: (reason) => {
       guardError = reason;
-      if (!child.killed) {
-        child.kill("SIGTERM");
-        const forceKill = setTimeout(() => {
-          if (!child.killed) child.kill("SIGKILL");
-        }, 5_000);
-        forceKill.unref?.();
-      }
+      if (childExited) return;
+      child.kill("SIGTERM");
+      const forceKill = setTimeout(() => {
+        if (!childExited) child.kill("SIGKILL");
+      }, BACKUP_FORCE_KILL_GRACE_MS);
+      forceKill.unref?.();
     },
   });
 
@@ -640,8 +670,11 @@ async function runPgDumpBackup(opts: {
 
   try {
     await Promise.all([archiveWrite, waitForChildExit(child, pgDumpBin)]);
+    // A dump that finishes between two polls was never measured at its final
+    // size. Check the closed archive before the caller publishes it.
+    watchdog.check();
   } catch (error) {
-    child.kill("SIGKILL");
+    if (!childExited) child.kill("SIGKILL");
     await archiveWrite.catch(() => {});
     throw guardError ?? error;
   } finally {
@@ -906,6 +939,8 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   let writer: BufferedTextWriter | null = null;
   let gzipPipeline: Promise<void> | null = null;
   let watchdog: BackupWatchdog | null = null;
+  let jsAbortReason: BackupGuardError | null = null;
+  let jsQueryCancel: Promise<void> | null = null;
 
   try {
     await sql`SELECT 1`;
@@ -921,7 +956,6 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           connectTimeout,
           guard,
         });
-        await publishBackupArchive(partialFile, backupFile);
         dumped = true;
       } catch (error) {
         if (existsSync(partialFile)) {
@@ -940,6 +974,10 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         sqlClosed = false;
       }
       if (dumped) {
+        // Publish outside the fallback catch: pg_dump already exported the
+        // database, so a verify or rename failure must surface as itself
+        // instead of starting a second full export through JavaScript.
+        await publishBackupArchive(partialFile, backupFile);
         const sizeBytes = statSync(backupFile).size;
         await opts.verifyBeforePrune?.(backupFile);
         const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
@@ -948,6 +986,12 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     }
 
     await sql`SELECT 1`;
+    // Backends serving this dump. The watchdog cancels their statements on
+    // abort, so a query queued behind a table lock cannot outlast the limit.
+    const dumpBackendPids = new Set<number>();
+    const [mainBackend] = await sql<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+    if (mainBackend) dumpBackendPids.add(mainBackend.pid);
+    let activeCopySql: ReturnType<typeof postgres> | null = null;
 
     // JavaScript fallback: compress while producing SQL. The old path wrote a
     // full plain .sql file first, which is what consumed 16.6 GB in 3 minutes.
@@ -961,8 +1005,15 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     const jsWatchdog = createBackupWatchdog({
       partialFile,
       guard,
-      onAbort: () => {
+      onAbort: (reason) => {
+        jsAbortReason = reason;
         gzipStream.destroy();
+        const pids = [...dumpBackendPids];
+        // Closing the clients rejects the pending await now; the cancel stops
+        // the server-side statement now instead of when its lock is granted.
+        void sql.end({ timeout: 0 }).catch(() => {});
+        void activeCopySql?.end({ timeout: 0 }).catch(() => {});
+        jsQueryCancel = cancelBackendQueries(opts.connectionString, connectTimeout, pids);
       },
     });
     watchdog = jsWatchdog;
@@ -1360,7 +1411,15 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         emit(`COPY ${qualifiedTableName} (${colNames}) FROM stdin;`);
         await jsWriter.writeRaw("\n");
         const copySql = postgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+        activeCopySql = copySql;
+        let copyBackendPid: number | null = null;
         try {
+          const [copyBackend] = await copySql<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+          if (copyBackend) {
+            copyBackendPid = copyBackend.pid;
+            dumpBackendPids.add(copyBackendPid);
+          }
+          checkGuard();
           const copyStream = await copySql
             .unsafe(`COPY ${qualifiedTableName} (${colNames}) TO STDOUT`)
             .readable();
@@ -1369,6 +1428,8 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
             await jsWriter.writeRaw(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
           }
         } finally {
+          activeCopySql = null;
+          if (copyBackendPid !== null) dumpBackendPids.delete(copyBackendPid);
           await copySql.end();
         }
         await jsWriter.writeRaw("\\.\n");
@@ -1445,6 +1506,9 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
 
     await jsWriter.close();
     await gzipPipeline;
+    // gzip writes its last block and trailer on close, after the final
+    // in-stream check. Measure the finished archive before it is published.
+    jsWatchdog.check();
     jsWatchdog.stop();
     await publishBackupArchive(partialFile, backupFile);
 
@@ -1463,13 +1527,16 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       await gzipPipeline.catch(() => {});
     }
     watchdog?.stop();
+    await jsQueryCancel;
     if (existsSync(partialFile)) {
       try { unlinkSync(partialFile); } catch { /* ignore */ }
     }
     if (existsSync(backupFile)) {
       try { unlinkSync(backupFile); } catch { /* ignore */ }
     }
-    throw error;
+    // A watchdog abort closes the dump's connections, so the pending query
+    // rejects with a connection error. Report the limit that fired instead.
+    throw jsAbortReason ?? error;
   } finally {
     await closeSql();
   }
