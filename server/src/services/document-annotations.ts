@@ -43,6 +43,7 @@ import {
 import { placeNewThread, remapThreadAnchor } from "./document-annotation-anchors.js";
 import { acceptSuggestions, changeSuggestion } from "./document-suggestions.js";
 import { conflict, notFound, unprocessable } from "../errors.js";
+import { detachOtherAuthorsAnnotationComments } from "./document-annotation-linked-comments.js";
 
 const ANNOTATION_QUESTION_WAKE_WINDOW_MS = 10 * 60 * 1000;
 const ANNOTATION_QUESTION_WAKE_MAX_PER_WINDOW = 3;
@@ -674,22 +675,22 @@ export function documentAnnotationService(db: Db) {
       options: { onlyByCommentAuthor?: boolean } = {},
     ) => {
       const runCleanup = async (tx: any) => {
-        const linkedComments: Array<Pick<DocumentAnnotationComment, "id" | "threadId">> = await tx
-          .select({
-            id: documentAnnotationComments.id,
-            threadId: documentAnnotationComments.threadId,
-          })
-          .from(documentAnnotationComments)
-          .where(and(
-            eq(documentAnnotationComments.issueId, issueId),
-            inUuidArray(documentAnnotationComments.issueCommentId, [issueCommentIds].flat()),
-            options.onlyByCommentAuthor
-              ? sql`exists (select 1 from ${issueComments} linked_comment
-                  where linked_comment.id = ${documentAnnotationComments.issueCommentId}
-                    and linked_comment.author_agent_id is not distinct from ${documentAnnotationComments.authorAgentId}
-                    and linked_comment.author_user_id is not distinct from ${documentAnnotationComments.authorUserId})`
-              : undefined,
-          ));
+        const linkedComments: Array<Pick<DocumentAnnotationComment, "id" | "threadId">> = options.onlyByCommentAuthor
+          ? await tx
+            .select({
+              id: documentAnnotationComments.id,
+              threadId: documentAnnotationComments.threadId,
+            })
+            .from(documentAnnotationComments)
+            .where(and(
+              eq(documentAnnotationComments.issueId, issueId),
+              inUuidArray(documentAnnotationComments.issueCommentId, [issueCommentIds].flat()),
+              sql`exists (select 1 from ${issueComments} linked_comment
+                    where linked_comment.id = ${documentAnnotationComments.issueCommentId}
+                      and linked_comment.author_agent_id is not distinct from ${documentAnnotationComments.authorAgentId}
+                      and linked_comment.author_user_id is not distinct from ${documentAnnotationComments.authorUserId})`,
+            ))
+          : await detachOtherAuthorsAnnotationComments(tx, issueId, [issueCommentIds].flat());
         if (linkedComments.length === 0) {
           return { deletedCommentIds: [], resolvedThreadIds: [] };
         }
