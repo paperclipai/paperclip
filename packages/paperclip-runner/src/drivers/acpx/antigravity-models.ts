@@ -35,7 +35,13 @@ export class AntigravityModelDiscoveryCleanupError extends Error {
   }
 }
 
-function retainCatalogCleanup(child: ChildProcessWithoutNullStreams | undefined, closed: Promise<void> | undefined, lease: VerifiedAcpxCommandLease): Promise<void> {
+function retainCatalogCleanup(
+  child: ChildProcessWithoutNullStreams | undefined,
+  closed: Promise<void> | undefined,
+  lease: VerifiedAcpxCommandLease,
+  home: string,
+  staged: { canonical: string; cliTokenPath: string } | null,
+): Promise<void> {
   let observedClose = child === undefined;
   void closed?.then(() => { observedClose = true; });
   return (async () => {
@@ -43,6 +49,7 @@ function retainCatalogCleanup(child: ChildProcessWithoutNullStreams | undefined,
       try {
         if (child && closed) await retireAntigravityProcess(child, closed);
         await lease.close();
+        await syncAndCleanCliToken(home, staged);
         return;
       } catch {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -94,26 +101,33 @@ async function stageCliTokenFromAcpHome(home: string): Promise<{ canonical: stri
   return { canonical, cliTokenPath };
 }
 
-/** Copy back any rotated refresh token from `antigravity-oauth-token` to `acp_token.json` and remove the CLI token. */
+/** Copy back any rotated refresh token from `antigravity-oauth-token` to `acp_token.json`
+ * durably before removing the temporary CLI token. Never deletes the CLI token if saving
+ * a rotated refresh token fails. */
 async function syncAndCleanCliToken(home: string, staged: { canonical: string; cliTokenPath: string } | null): Promise<void> {
   if (!staged) return;
+  let raw: string | null = null;
   try {
-    const raw = await readFile(staged.cliTokenPath, "utf8").catch(() => null);
-    if (raw) {
-      const refreshed = canonicalAntigravityCredentialFromCliToken(raw, staged.canonical).credential;
-      if (refreshed !== staged.canonical) {
-        const acpDir = join(home, "antigravity-acp");
-        const tmp = join(acpDir, `acp_token.json.${randomUUID()}.tmp`);
-        const handle = await open(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-        try { await handle.writeFile(refreshed); await handle.sync(); }
-        catch (error) { await handle.close(); await rm(tmp, { force: true }); throw error; }
-        await handle.close();
-        await rename(tmp, join(acpDir, "acp_token.json"));
-      }
-    }
-  } finally {
-    await rm(staged.cliTokenPath, { force: true }).catch(() => undefined);
+    raw = await readFile(staged.cliTokenPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
   }
+  const refreshed = canonicalAntigravityCredentialFromCliToken(raw, staged.canonical).credential;
+  if (refreshed !== staged.canonical) {
+    const acpDir = join(home, "antigravity-acp");
+    const tmp = join(acpDir, `acp_token.json.${randomUUID()}.tmp`);
+    const handle = await open(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    try { await handle.writeFile(refreshed); await handle.sync(); }
+    catch (error) { await handle.close(); await rm(tmp, { force: true }); throw error; }
+    await handle.close();
+    await rename(tmp, join(acpDir, "acp_token.json"));
+    if (process.platform !== "win32") {
+      const dirHandle = await open(acpDir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+      try { await dirHandle.sync(); } finally { await dirHandle.close(); }
+    }
+  }
+  await rm(staged.cliTokenPath, { force: true });
 }
 
 /** Read-only account catalog discovery through the pinned `agy acp` binary.
@@ -201,13 +215,17 @@ export async function discoverAntigravityModels(
       await lease?.close();
     } catch (error) {
       if (lease) cleanupError = new AntigravityModelDiscoveryCleanupError(
-        retainCatalogCleanup(child, closed, lease), failure,
+        retainCatalogCleanup(child, closed, lease, home, staged), failure,
         error instanceof Error ? error : new Error("Antigravity process retirement or command lease release could not be confirmed"),
       );
       else failure ??= new Error(ERROR);
     }
     if (!cleanupError) {
-      await syncAndCleanCliToken(home, staged).catch(() => undefined);
+      try {
+        await syncAndCleanCliToken(home, staged);
+      } catch (error) {
+        failure ??= error instanceof Error ? error : new Error(ERROR);
+      }
     }
     clearTimeout(timer);
   }

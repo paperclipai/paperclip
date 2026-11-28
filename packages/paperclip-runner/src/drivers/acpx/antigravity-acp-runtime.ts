@@ -1,9 +1,13 @@
 import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
-import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { AcpRuntimeEvent, AcpRuntimeTurnResult } from "acpx/runtime";
+import type { AcpPermissionRequest, AcpRuntimeTurnResult } from "acpx/runtime";
 import { createProviderFailure } from "../provider-failure.js";
 import { acpRuntimeEventFromValidatedSessionUpdate } from "./acp-session-update-event.js";
+import {
+  AntigravityAcpConnection, AntigravityAcpEventQueue, AntigravityRpcError,
+  addAntigravityUsage, jsonRecord, type Json,
+} from "./antigravity-acp-connection.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { neutralizeAntigravityNativeCommands } from "./antigravity-native-commands.js";
 import { ANTIGRAVITY_PAPERCLIP_MCP_SERVER, antigravityPlanModeAllows } from "./antigravity-plan-mode.js";
@@ -13,6 +17,7 @@ import { ANTIGRAVITY_CLI_AGENT_NAME, antigravitySelections, classifyAntigravityR
 import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
 import { awaitVerifiedAcpxProviderOwnership } from "./installation-integrity.js";
 import type { AcpxModelStatus } from "./model-verification.js";
+import { decideAcpxPermission } from "./permission-policy.js";
 import type {
   AcpxMcpServerBinding, AcpxRuntimePort, AcpxRuntimePortIdentity, AcpxRuntimePortOpenOptions,
   AcpxRuntimeTurn, AcpxRuntimeTurnInput,
@@ -20,19 +25,16 @@ import type {
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 const DEFAULT_CANCEL_GRACE_MS = 5_000;
-const EXIT_OUTPUT_GRACE_MS = 200;
+const DEFAULT_READBACK_TIMEOUT_MS = 5_000;
 const SESSION_RECORD_FILE = "antigravity-session.json";
 const PROCESS_LOST_CODE = "ACPX_PROVIDER_PROCESS_LOST";
 const PROCESS_LOST_MESSAGE = "The Antigravity process exited unexpectedly.";
 const WORD_JOINER = "\u2060";
 
-type Json = Record<string, unknown>;
-const record = (value: unknown): Json =>
-  value !== null && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
-
 export interface AntigravityAcpRuntimeDependencies {
   requestTimeoutMs?: number;
   cancelGraceMs?: number;
+  readbackTimeoutMs?: number;
   awaitProviderOwnership?: (child: ChildProcess) => Promise<void>;
   lineageSampleIntervalMs?: number;
   readProcessTable?: () => Promise<ProcessTableRead>;
@@ -41,12 +43,6 @@ export interface AntigravityAcpRuntimeDependencies {
 class ProcessLostError extends Error {
   readonly code = PROCESS_LOST_CODE;
   constructor() { super(PROCESS_LOST_MESSAGE); }
-}
-
-class RpcError extends Error {
-  constructor(readonly method: string, readonly error: Json) {
-    super(`${method} failed: ${typeof error.message === "string" ? error.message.slice(0, 500) : "provider error"}`);
-  }
 }
 
 export class AntigravityAcpError extends Error {
@@ -60,122 +56,6 @@ export class AntigravityAcpError extends Error {
     super(message);
     this.name = "AntigravityAcpError";
     this.providerFailure = createProviderFailure({ provider: "antigravity", phase: "startup", message, category });
-  }
-}
-
-class Connection {
-  #next = 1;
-  #pending = new Map<number, { method: string; resolve: (value: Json) => void; reject: (error: Error) => void }>();
-  #buffer = "";
-  #queue: Promise<void> = Promise.resolve();
-  #lost: Error | null = null;
-  readonly exited: Promise<void>;
-  onNotification: (method: string, params: Json) => void = () => {};
-  onRequest: (method: string, params: Json) => Promise<unknown> = async () => { throw new Error("unsupported"); };
-  onLost: () => void = () => {};
-
-  constructor(readonly child: ChildProcessWithoutNullStreams) {
-    this.exited = new Promise(resolve => child.once("exit", () => {
-      if (child.stdout.readableEnded || child.stdout.destroyed) { resolve(); return; }
-      const timer = setTimeout(resolve, EXIT_OUTPUT_GRACE_MS);
-      child.stdout.once("close", () => { clearTimeout(timer); resolve(); });
-    }));
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      this.#buffer += chunk;
-      if (this.#buffer.length > 16 * 1024 * 1024) { this.#fail(new Error("Antigravity CLI output exceeded its bound")); return; }
-      for (let index = this.#buffer.indexOf("\n"); index >= 0; index = this.#buffer.indexOf("\n")) {
-        const line = this.#buffer.slice(0, index);
-        this.#buffer = this.#buffer.slice(index + 1);
-        if (line.trim()) {
-          this.#queue = this.#queue.then(() => new Promise<void>(resolve => setImmediate(() => {
-            try { this.#line(line); } catch (error) {
-              this.#fail(error instanceof Error ? error : new Error("Antigravity CLI message could not be handled"));
-            }
-            resolve();
-          })));
-        }
-      }
-    });
-    child.stderr.resume();
-    child.stdin.on("error", () => undefined);
-    void this.exited.then(() => { void this.#queue.then(() => this.#fail(new ProcessLostError())); });
-  }
-
-  get lost(): Error | null { return this.#lost; }
-
-  async drain(): Promise<void> {
-    await new Promise(resolve => setImmediate(resolve));
-    await this.#queue;
-  }
-
-  #fail(error: Error): void {
-    if (this.#lost) return;
-    this.#lost = error;
-    for (const pending of this.#pending.values()) pending.reject(error);
-    this.#pending.clear();
-    this.onLost();
-  }
-
-  #line(line: string): void {
-    let message: Json;
-    try { message = record(JSON.parse(line)); } catch { return; }
-    const { id, method } = message;
-    if (typeof method === "string") {
-      if (id === undefined) { this.onNotification(method, record(message.params)); return; }
-      void this.onRequest(method, record(message.params)).then(
-        result => this.#write({ jsonrpc: "2.0", id, result }),
-        () => this.#write({ jsonrpc: "2.0", id, error: { code: -32601, message: "Not supported by Paperclip" } }),
-      );
-      return;
-    }
-    if (typeof id !== "number") return;
-    const pending = this.#pending.get(id);
-    if (!pending) return;
-    this.#pending.delete(id);
-    if (message.error !== undefined) pending.reject(new RpcError(pending.method, record(message.error)));
-    else pending.resolve(record(message.result));
-  }
-
-  #write(message: Json): void {
-    if (this.#lost || this.child.stdin.destroyed) return;
-    this.child.stdin.write(`${JSON.stringify(message)}\n`);
-  }
-
-  request(method: string, params: Json, timeoutMs: number | null): Promise<Json> {
-    if (this.#lost) return Promise.reject(this.#lost);
-    const id = this.#next++;
-    return new Promise<Json>((resolve, reject) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const settle = <T>(fn: (value: T) => void) => (value: T) => { if (timer) clearTimeout(timer); fn(value); };
-      this.#pending.set(id, { method, resolve: settle(resolve), reject: settle(reject) });
-      if (timeoutMs !== null) {
-        timer = setTimeout(() => {
-          this.#pending.delete(id);
-          reject(new AntigravityAcpError("ANTIGRAVITY_RPC_TIMEOUT", `Antigravity did not answer ${method} in time.`));
-        }, timeoutMs);
-      }
-      this.#write({ jsonrpc: "2.0", id, method, params });
-    });
-  }
-
-  notify(method: string, params: Json): void { this.#write({ jsonrpc: "2.0", method, params }); }
-}
-
-class EventQueue implements AsyncIterable<AcpRuntimeEvent> {
-  #items: AcpRuntimeEvent[] = [];
-  #waiter: (() => void) | null = null;
-  #ended = false;
-  push(event: AcpRuntimeEvent): void { if (this.#ended) return; this.#items.push(event); this.#waiter?.(); }
-  end(): void { this.#ended = true; this.#waiter?.(); }
-  async *[Symbol.asyncIterator](): AsyncIterator<AcpRuntimeEvent> {
-    for (;;) {
-      const item = this.#items.shift();
-      if (item) { yield item; continue; }
-      if (this.#ended) return;
-      await new Promise<void>(resolve => { this.#waiter = resolve; });
-      this.#waiter = null;
-    }
   }
 }
 
@@ -206,10 +86,10 @@ function neutralizeOrdinaryAntigravityPrompt(text: string): string {
 }
 
 function extractAvailableModelIds(sessionResult: Json): string[] {
-  const available = record(sessionResult.models).availableModels;
+  const available = jsonRecord(sessionResult.models).availableModels;
   if (!Array.isArray(available)) return [];
   return available.flatMap(entry => {
-    const id = record(entry).modelId;
+    const id = jsonRecord(entry).modelId;
     return typeof id === "string" && id ? [id] : [];
   });
 }
@@ -222,14 +102,8 @@ function confirmedModelMatches(selections: Map<string, string>, requested: strin
   return typeof level === "string" && `${family}-${level}` === requested;
 }
 
-function addUsage(total: Json | null, usage: unknown): Json | null {
-  const value = record(usage);
-  if (Object.keys(value).length === 0) return total;
-  const next: Json = { ...(total ?? {}) };
-  for (const key of ["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens", "thoughtTokens", "totalTokens"]) {
-    if (typeof value[key] === "number") next[key] = (typeof next[key] === "number" ? next[key] as number : 0) + (value[key] as number);
-  }
-  return next;
+function replyConfirmsModel(reply: Json | undefined, requested: string): boolean {
+  return jsonRecord(jsonRecord(reply).models).currentModelId === requested;
 }
 
 interface SavedAntigravitySession {
@@ -241,7 +115,7 @@ interface SavedAntigravitySession {
 
 async function readSavedSession(stateDirectory: string): Promise<SavedAntigravitySession | null> {
   try {
-    const parsed = record(JSON.parse(await readFile(join(stateDirectory, SESSION_RECORD_FILE), "utf8")));
+    const parsed = jsonRecord(JSON.parse(await readFile(join(stateDirectory, SESSION_RECORD_FILE), "utf8")));
     if (typeof parsed.sessionId !== "string" || !parsed.sessionId || typeof parsed.cwd !== "string") return null;
     return {
       sessionId: parsed.sessionId,
@@ -262,11 +136,14 @@ async function writeSavedSession(stateDirectory: string, saved: SavedAntigravity
 }
 
 async function applyModelSelection(
-  connection: Connection,
+  connection: AntigravityAcpConnection,
   sessionId: string,
   model: string,
   timeoutMs: number,
+  readbackTimeoutMs: number,
   selections: Map<string, string>,
+  mergeSelections: (source: unknown) => void,
+  waitForSelection: (predicate: () => boolean, limitMs: number) => Promise<boolean>,
 ): Promise<void> {
   let reply: Json | undefined;
   try {
@@ -278,9 +155,13 @@ async function applyModelSelection(
       reply = undefined;
     }
   }
-  if (reply) for (const [k, v] of antigravitySelections(reply)) selections.set(k, v);
+  if (reply) mergeSelections(reply);
   await connection.drain();
-  if (selections.size > 0 && !confirmedModelMatches(selections, model)) {
+  const isConfirmed = () => confirmedModelMatches(selections, model) || replyConfirmsModel(reply, model);
+  if (!isConfirmed() && reply !== undefined) {
+    await waitForSelection(isConfirmed, readbackTimeoutMs);
+  }
+  if (!isConfirmed()) {
     // Some models may require setting family and thought_level separately.
     const cut = model.lastIndexOf("-");
     if (cut > 0) {
@@ -288,16 +169,19 @@ async function applyModelSelection(
       const level = model.slice(cut + 1);
       try {
         const r1 = await connection.request("session/set_config_option", { sessionId, configId: "model", value: family }, timeoutMs);
-        for (const [k, v] of antigravitySelections(r1)) selections.set(k, v);
+        mergeSelections(r1);
         const r2 = await connection.request("session/set_config_option", { sessionId, configId: "thought_level", value: level }, timeoutMs);
-        for (const [k, v] of antigravitySelections(r2)) selections.set(k, v);
+        mergeSelections(r2);
         await connection.drain();
+        if (!confirmedModelMatches(selections, model)) {
+          await waitForSelection(() => confirmedModelMatches(selections, model), readbackTimeoutMs);
+        }
       } catch {
-        // Handled by confirmation check below.
+        // Handled by fail-closed confirmation check below.
       }
     }
   }
-  if (selections.size > 0 && !confirmedModelMatches(selections, model)) {
+  if (!isConfirmed()) {
     throw new AntigravityAcpError(
       "ANTIGRAVITY_MODEL_UNAVAILABLE",
       `Antigravity could not select model ${model}. Choose an available model for this agent and try again.`,
@@ -319,6 +203,7 @@ export async function openAntigravityAcpRuntime(
   }
   options.signal?.throwIfAborted();
   const requestTimeoutMs = dependencies.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const readbackTimeoutMs = dependencies.readbackTimeoutMs ?? DEFAULT_READBACK_TIMEOUT_MS;
   let currentModel = options.profile.reportedModelId?.trim() ?? "";
   if (!currentModel) {
     throw new AntigravityAcpError("ANTIGRAVITY_MODEL_REQUIRED", "Antigravity requires an explicit model.", "invalid_request");
@@ -329,7 +214,10 @@ export async function openAntigravityAcpRuntime(
     ? { credentialFenceFds: options.credentialFenceFds, activateCredentialFenceOwner: options.activateCredentialFenceOwner }
     : undefined;
   const child = options.command.spawn([], { cwd: options.cwd, env: { ...options.launchEnvironment } }, lifetime) as ChildProcessWithoutNullStreams;
-  const connection = new Connection(child);
+  const connection = new AntigravityAcpConnection(child, {
+    createProcessLostError: () => new ProcessLostError(),
+    createTimeoutError: method => new AntigravityAcpError("ANTIGRAVITY_RPC_TIMEOUT", `Antigravity did not answer ${method} in time.`),
+  });
   const lineage = trackAntigravityProcessLineage(child.pid, {
     sampleIntervalMs: dependencies.lineageSampleIntervalMs,
     readTable: dependencies.readProcessTable,
@@ -340,14 +228,52 @@ export async function openAntigravityAcpRuntime(
     .catch((error: unknown) => { retirement = null; throw error; });
 
   const selections = new Map<string, string>();
+  const selectionWaiters = new Set<() => void>();
+  let readOnlyModeBound = false;
+  let modeDriftError: AntigravityAcpError | null = null;
+  let onModeDrift: ((error: AntigravityAcpError) => void) | null = null;
+  const notifySelectionWaiters = () => { for (const waiter of selectionWaiters) waiter(); };
+  const mergeSelections = (source: unknown) => {
+    const updates = antigravitySelections(source);
+    const currentModeId = jsonRecord(source).currentModeId;
+    if (typeof currentModeId === "string" && currentModeId) updates.set("mode", currentModeId);
+    for (const [k, v] of updates) selections.set(k, v);
+    if (readOnlyModeBound && selections.get("mode") !== "plan" && !modeDriftError) {
+      modeDriftError = new AntigravityAcpError("ANTIGRAVITY_MODE_DRIFT", "Antigravity left read-only plan mode.", "unknown");
+      onModeDrift?.(modeDriftError);
+      void retire().catch(() => undefined);
+    }
+    notifySelectionWaiters();
+  };
+  const waitForSelection = (predicate: () => boolean, limitMs: number): Promise<boolean> => {
+    if (predicate()) return Promise.resolve(true);
+    if (connection.lost || options.signal?.aborted) return Promise.resolve(false);
+    return new Promise<boolean>(resolve => {
+      let done = false;
+      const finish = (matched: boolean) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        selectionWaiters.delete(check);
+        options.signal?.removeEventListener("abort", onAbort);
+        resolve(matched);
+      };
+      const check = () => { if (predicate()) finish(true); else if (connection.lost) finish(false); };
+      const onAbort = () => finish(false);
+      const timer = setTimeout(() => finish(predicate()), limitMs);
+      timer.unref?.();
+      selectionWaiters.add(check);
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  };
+  connection.onLost = notifySelectionWaiters;
+
   let updateListener: ((params: Json) => void) | null = null;
   connection.onNotification = (method, params) => {
     if (method !== "session/update") return;
-    const update = record(params.update);
-    if (update.sessionUpdate === "config_option_update") {
-      for (const [k, v] of antigravitySelections(update)) selections.set(k, v);
-    } else if (update.sessionUpdate === "current_mode_update" && typeof update.currentModeId === "string") {
-      selections.set("mode", update.currentModeId);
+    const update = jsonRecord(params.update);
+    if (update.sessionUpdate === "config_option_update" || update.sessionUpdate === "current_mode_update") {
+      mergeSelections(update);
     }
     updateListener?.(params);
   };
@@ -356,6 +282,8 @@ export async function openAntigravityAcpRuntime(
     paperclipServerOwned: options.mcpServers.some(server => server.runnerOwned && server.name === ANTIGRAVITY_PAPERCLIP_MCP_SERVER),
     paperclipTools: new Set(options.paperclipTools ?? []),
   };
+  const runnerOwnedMcpServerNames = new Set(options.mcpServers.filter(server => server.runnerOwned).map(server => server.name));
+  const allConfiguredMcpServersAreRunnerOwned = options.mcpServers.length > 0 && options.mcpServers.every(server => server.runnerOwned);
 
   const abortAdmission = () => { void retire().catch(() => undefined); };
   options.signal?.addEventListener("abort", abortAdmission, { once: true });
@@ -373,11 +301,11 @@ export async function openAntigravityAcpRuntime(
       clientInfo: { name: "paperclip-runner", version: "1" },
     }, requestTimeoutMs);
     options.signal?.throwIfAborted();
-    const info = record(initialized.agentInfo);
+    const info = jsonRecord(initialized.agentInfo);
     if (info.name !== ANTIGRAVITY_CLI_AGENT_NAME || info.version !== ANTIGRAVITY_RUNTIME_VERSION) {
       throw new AntigravityAcpError("ANTIGRAVITY_IDENTITY_MISMATCH", "Antigravity runtime did not report its pinned version.");
     }
-    const appendCap = record(record(record(record(initialized.agentCapabilities)._meta).antigravity).systemPrompt).append;
+    const appendCap = jsonRecord(jsonRecord(jsonRecord(jsonRecord(initialized.agentCapabilities)._meta).antigravity).systemPrompt).append;
     if (appendCap !== true) {
       throw new AntigravityAcpError("ANTIGRAVITY_CAPABILITY_MISMATCH", "Antigravity runtime does not support Paperclip system instructions.");
     }
@@ -404,7 +332,7 @@ export async function openAntigravityAcpRuntime(
         }, requestTimeoutMs);
         sessionId = typeof opened.sessionId === "string" && opened.sessionId ? opened.sessionId : saved.sessionId;
       } catch (error) {
-        if (error instanceof RpcError && (error.error.code === -32000 || /auth/i.test(String(error.error.message)))) {
+        if (error instanceof AntigravityRpcError && (error.error.code === -32000 || /auth/i.test(String(error.error.message)))) {
           throw new AntigravityAcpError("ANTIGRAVITY_AUTH_REQUIRED", "Google Antigravity sign-in is required. Reconnect your Google account and try again.", "authentication");
         }
         throw new AntigravitySavedStateIncompatibleError("the saved Antigravity conversation could not be resumed");
@@ -417,7 +345,7 @@ export async function openAntigravityAcpRuntime(
           ...(sessionMeta ? { _meta: sessionMeta } : {}),
         }, requestTimeoutMs);
       } catch (error) {
-        if (error instanceof RpcError && (error.error.code === -32000 || /auth/i.test(String(error.error.message)))) {
+        if (error instanceof AntigravityRpcError && (error.error.code === -32000 || /auth/i.test(String(error.error.message)))) {
           throw new AntigravityAcpError("ANTIGRAVITY_AUTH_REQUIRED", "Google Antigravity sign-in is required. Reconnect your Google account and try again.", "authentication");
         }
         throw error;
@@ -429,7 +357,7 @@ export async function openAntigravityAcpRuntime(
     }
 
     options.signal?.throwIfAborted();
-    for (const [k, v] of antigravitySelections(opened)) selections.set(k, v);
+    mergeSelections(opened);
     availableModelIds = extractAvailableModelIds(opened);
     if (availableModelIds.length > 0 && !availableModelIds.includes(currentModel)) {
       throw new AntigravityAcpError(
@@ -439,19 +367,32 @@ export async function openAntigravityAcpRuntime(
       );
     }
     if (options.readOnly === true) {
-      await connection.request("session/set_mode", { sessionId, modeId: "plan" }, requestTimeoutMs);
+      const modeReply = await connection.request("session/set_mode", { sessionId, modeId: "plan" }, requestTimeoutMs);
+      mergeSelections(modeReply);
+      await connection.drain();
+      const confirmedPlan = await waitForSelection(() => selections.get("mode") === "plan", readbackTimeoutMs);
+      if (!confirmedPlan || selections.get("mode") !== "plan") {
+        throw new AntigravityAcpError(
+          "ANTIGRAVITY_MODE_UNAVAILABLE",
+          "Antigravity could not enter read-only plan mode.",
+          "unknown",
+        );
+      }
+      readOnlyModeBound = true;
     }
-    await applyModelSelection(connection, sessionId, currentModel, requestTimeoutMs, selections);
+    await applyModelSelection(
+      connection, sessionId, currentModel, requestTimeoutMs, readbackTimeoutMs,
+      selections, mergeSelections, waitForSelection,
+    );
+    options.signal?.throwIfAborted();
     await writeSavedSession(options.stateDirectory, {
       sessionId,
       cwd: options.cwd,
       model: currentModel,
       readOnly: options.readOnly === true,
     }).catch(() => undefined);
-    options.signal?.throwIfAborted();
   } catch (error) {
     options.signal?.removeEventListener("abort", abortAdmission);
-    await rm(join(options.stateDirectory, SESSION_RECORD_FILE), { force: true }).catch(() => undefined);
     const cleanup = retire();
     options.retainFailedAdmissionCleanup(cleanup);
     await cleanup.catch(() => undefined);
@@ -465,21 +406,22 @@ export async function openAntigravityAcpRuntime(
   let active: { cancel(reason?: string): Promise<void>; result: Promise<AcpRuntimeTurnResult> } | null = null;
   let closed = false;
 
-  const runTurn = async (input: AcpxRuntimeTurnInput, events: EventQueue, started: () => void): Promise<AcpRuntimeTurnResult> => {
+  const runTurn = async (input: AcpxRuntimeTurnInput, events: AntigravityAcpEventQueue, started: () => void): Promise<AcpRuntimeTurnResult> => {
     let cancelled = false;
     let wake: (() => void) | null = null;
     active!.cancel = async () => { cancelled = true; connection.notify("session/cancel", { sessionId }); wake?.(); };
     status.lastRequestId = input.requestId;
     let transcript = "";
     let streamedUsage: Json | null = null;
+    onModeDrift = () => { wake?.(); };
 
     updateListener = params => {
       if (params.sessionId !== sessionId) return;
-      const update = record(params.update);
+      const update = jsonRecord(params.update);
       const event = acpRuntimeEventFromValidatedSessionUpdate({ method: "session/update", params });
       if (!event) return;
       if (update.sessionUpdate === "usage_update") {
-        const breakdown = record(record(event).breakdown);
+        const breakdown = jsonRecord(jsonRecord(event).breakdown);
         if (Object.keys(breakdown).length > 0) streamedUsage = breakdown;
       }
       if (event.type === "text_delta" && event.stream === "output") transcript += event.text;
@@ -488,36 +430,55 @@ export async function openAntigravityAcpRuntime(
 
     connection.onRequest = async (method, params) => {
       if (method !== "session/request_permission" || params.sessionId !== sessionId) throw new Error("unsupported");
-      const choices = Array.isArray(params.options) ? params.options.map(record) : [];
+      const choices = Array.isArray(params.options) ? params.options.map(jsonRecord) : [];
       const pick = (outcome: "allow_once" | "reject_once" | "allow_always" | "reject_always") => {
         const fallbackKind = outcome.startsWith("allow") ? "allow_once" : "reject_once";
         const option = choices.find(choice => choice.kind === outcome) ?? choices.find(choice => choice.kind === fallbackKind);
         return option ? { outcome: { outcome: "selected", optionId: option.optionId } } : { outcome: { outcome: "cancelled" } };
       };
+      const toolCall = jsonRecord(params.toolCall);
+      const inferredKind = typeof toolCall.kind === "string"
+        ? toolCall.kind as AcpPermissionRequest["inferredKind"]
+        : undefined;
+      const permissionRequest: AcpPermissionRequest = {
+        sessionId,
+        raw: params as unknown as AcpPermissionRequest["raw"],
+        inferredKind,
+      };
       if (options.readOnly === true) {
-        return pick(antigravityPlanModeAllows({ raw: params }, planPolicy) ? "allow_once" : "reject_once");
+        return pick(antigravityPlanModeAllows(permissionRequest, planPolicy) ? "allow_once" : "reject_once");
       }
+      const disposition = decideAcpxPermission("antigravity", options.permissionMode, permissionRequest, {
+        runnerOwnedMcpServerNames,
+        allConfiguredMcpServersAreRunnerOwned,
+      });
+      if (disposition === "allow_once") return pick("allow_once");
+      if (disposition === "reject_once") return pick("reject_once");
       if (input.onPermissionRequest) {
         try {
           const permAbort = new AbortController();
           const decision = await input.onPermissionRequest(
-            params as Parameters<NonNullable<AcpxRuntimeTurnInput["onPermissionRequest"]>>[0],
+            permissionRequest,
             { signal: input.signal ?? permAbort.signal, responseDelivery: Promise.resolve() },
           );
-          const outcome = decision?.outcome;
-          const choiceKind = outcome === "allow_once" || outcome === "allow_always" || outcome === "reject_once" || outcome === "reject_always"
-            ? outcome : "reject_once";
-          return pick(choiceKind);
+          if (!decision || decision.outcome === "cancel") {
+            return { outcome: { outcome: "cancelled" } };
+          }
+          if (decision.outcome === "selected") {
+            const matched = choices.find(choice => choice.optionId === decision.optionId);
+            return matched ? { outcome: { outcome: "selected", optionId: matched.optionId } } : { outcome: { outcome: "cancelled" } };
+          }
+          return pick(decision.outcome);
         } catch {
           return pick("reject_once");
         }
       }
-      return pick(options.permissionMode === "approve-all" ? "allow_once" : "reject_once");
+      return pick("reject_once");
     };
 
     const keepUsage = (reported: unknown) => {
-      const answered = record(reported);
-      const usage = Object.keys(answered).length > 0 ? addUsage(null, answered) : streamedUsage ? addUsage(null, streamedUsage) : null;
+      const answered = jsonRecord(reported);
+      const usage = Object.keys(answered).length > 0 ? addAntigravityUsage(null, answered) : streamedUsage ? addAntigravityUsage(null, streamedUsage) : null;
       if (usage) {
         status.terminalPromptUsage = {
           requestId: input.requestId,
@@ -529,12 +490,14 @@ export async function openAntigravityAcpRuntime(
 
     const dispatch = input.dispatchJournal?.markReceived() ? input.dispatchJournal : null;
     try {
+      if (modeDriftError) throw modeDriftError;
       dispatch?.markDispatched();
       const promptText = neutralizeOrdinaryAntigravityPrompt(input.text);
       const response = connection.request("session/prompt", { sessionId, prompt: [{ type: "text", text: promptText }] }, null);
       started();
       const interrupted = new Promise<"interrupted">(resolve => { wake = () => resolve("interrupted"); });
       const outcome = await Promise.race([response, interrupted]);
+      if (modeDriftError) throw modeDriftError;
       if (outcome === "interrupted") {
         const grace = dependencies.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
         const settled = await Promise.race([
@@ -560,6 +523,9 @@ export async function openAntigravityAcpRuntime(
       return { status: "completed", stopReason };
     } catch (error) {
       keepUsage(undefined);
+      if (modeDriftError) {
+        return { status: "failed", error: { code: modeDriftError.code, message: modeDriftError.message, retryable: false } };
+      }
       if (connection.lost instanceof ProcessLostError || error instanceof ProcessLostError) {
         return cancelled
           ? { status: "cancelled", stopReason: "cancelled" }
@@ -575,6 +541,7 @@ export async function openAntigravityAcpRuntime(
       };
     } finally {
       updateListener = null;
+      onModeDrift = null;
       wake = null;
     }
   };
@@ -600,7 +567,10 @@ export async function openAntigravityAcpRuntime(
     async setModel(nextModel: string): Promise<void> {
       const normalized = nextModel.trim();
       if (!normalized || normalized === currentModel) return;
-      await applyModelSelection(connection, sessionId, normalized, requestTimeoutMs, selections);
+      await applyModelSelection(
+        connection, sessionId, normalized, requestTimeoutMs, readbackTimeoutMs,
+        selections, mergeSelections, waitForSelection,
+      );
       currentModel = normalized;
       await writeSavedSession(options.stateDirectory, {
         sessionId,
@@ -612,7 +582,7 @@ export async function openAntigravityAcpRuntime(
     startTurn(input: AcpxRuntimeTurnInput): AcpxRuntimeTurn {
       if (closed) throw new Error("The Antigravity session is closed");
       if (active) throw new Error("An Antigravity turn is already running");
-      const events = new EventQueue();
+      const events = new AntigravityAcpEventQueue();
       let markStarted!: () => void;
       const promptStarted = new Promise<void>(resolve => { markStarted = resolve; });
       const turn = { cancel: async (_reason?: string) => {}, result: Promise.resolve() as unknown as Promise<AcpRuntimeTurnResult> };

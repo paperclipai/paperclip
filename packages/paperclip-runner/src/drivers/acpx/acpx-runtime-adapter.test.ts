@@ -291,7 +291,7 @@ describe("Codex ACPX runtime adapter", () => {
       created.spawnAgent?.({ command: "ignored", args: [], options: {} });
       const guard = created.protocolGuardFactory!();
       guard("outbound", { id: 0, method: "initialize", params: {} });
-      guard("inbound", { id: 0, result: { agentInfo: { name: "antigravity-acp", version: "1.5.2" },
+      guard("inbound", { id: 0, result: { agentInfo: { name: "antigravity-acp", version: "1.5.19" },
         agentCapabilities: { _meta: { antigravity: { paperclipAdmission: 1 } } } } });
       const open = { id: 1, method: "session/new", params: { cwd: "/workspace" } as Record<string, any> };
       guard("outbound", open);

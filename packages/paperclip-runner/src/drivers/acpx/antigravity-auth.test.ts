@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const setup = vi.hoisted(() => ({ spawn: vi.fn(), close: vi.fn(async () => undefined), verify: vi.fn(), spec: vi.fn((..._args: unknown[]) => ({ pinned: true })) }));
 vi.mock("./antigravity-installation.js", () => ({ antigravityNativeDistributionSpec: setup.spec }));
 vi.mock("./installation-integrity.js", () => ({ verifyNativeAcpxInstallation: setup.verify }));
+import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
 import {
   ANTIGRAVITY_CLI_TOKEN_DIR,
   ANTIGRAVITY_CLI_TOKEN_FILE,
@@ -191,6 +192,70 @@ describe("Antigravity setup-only Google authentication (agy acp --login)", () =>
     expect(JSON.parse(await readFile(token, "utf8")).refresh_token).toBe("fixture-newest-rotation");
     expect(fetch).toHaveBeenCalledTimes(2);
   });
+
+  it("verifies and persists rotated consumer credentials without a pre-existing antigravity-cli directory", async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), "paperclip-antigravity-consumer-verify-")));
+    roots.push(home);
+    await mkdir(join(home, "antigravity-acp"), { mode: 0o700 });
+    const token = join(home, "antigravity-acp", "acp_token.json");
+    await writeFile(token, JSON.stringify(CONSUMER_CREDENTIAL), { mode: 0o600 });
+
+    // Fake `agy acp` peer that refreshes the staged CLI token on `session/new` without running any prompt.
+    const peer = join(home, "refresh-peer.cjs");
+    await writeFile(peer, `
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const home = process.argv[2];
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: ${JSON.stringify(ANTIGRAVITY_RUNTIME_VERSION)} } },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'session/new') {
+    const cliTokenPath = path.join(home, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_DIR)}, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_FILE)});
+    const staged = JSON.parse(fs.readFileSync(cliTokenPath, 'utf8'));
+    if (staged.token.refresh_token !== 'fixture-cli-refresh-token') process.exit(2);
+    fs.writeFileSync(cliTokenPath, JSON.stringify({
+      token: {
+        access_token: 'fixture-refreshed-access-token',
+        token_type: 'Bearer',
+        refresh_token: 'fixture-rotated-consumer-refresh',
+        expiry: '2099-01-01T00:00:00Z',
+      },
+      auth_method: 'consumer',
+    }), { mode: 0o600 });
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-refresh' } }) + '\\n');
+    return;
+  }
+});
+`);
+    setup.verify.mockResolvedValue({ openCommand: async () => ({ spawn: setup.spawn, close: setup.close }) });
+    setup.spawn.mockImplementation((_args, options) => {
+      const child = spawn(process.execPath, [peer, home], { ...options, detached: true });
+      children.push(child);
+      return child;
+    });
+    const fetch = googleUserinfo(true, "fixture-refreshed-access-token");
+    vi.stubGlobal("fetch", fetch);
+
+    const verified = await verifyAntigravityCredential(home);
+    expect(verified.accountEmail).toBe("person@example.test");
+    expect(JSON.parse(verified.credential)).toEqual({
+      ...CONSUMER_CREDENTIAL,
+      refresh_token: "fixture-rotated-consumer-refresh",
+    });
+    expect(JSON.parse(await readFile(token, "utf8")).refresh_token).toBe("fixture-rotated-consumer-refresh");
+    await expect(access(join(home, ANTIGRAVITY_CLI_TOKEN_DIR, ANTIGRAVITY_CLI_TOKEN_FILE))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(setup.close).toHaveBeenCalledOnce();
+  }, 15_000);
 
   it("relays a validated callback URL to agy acp --login, converts the CLI token to canonical acp_token.json, and caches verification", async () => {
     const stateToken = `callback_state_${Date.now()}`;

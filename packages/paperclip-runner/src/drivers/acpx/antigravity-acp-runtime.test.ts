@@ -3,6 +3,7 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { normalizeAcpxPermission } from "./acp-permission-adapter.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { AntigravityAcpError, openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
 import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
@@ -92,6 +93,10 @@ rl.on('line', line => {
     return;
   }
   if (method === 'session/resume') {
+    if (scenario === 'resume-auth-fail') {
+      write({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Authentication required' } });
+      return;
+    }
     if (scenario === 'resume-incompatible') {
       write({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Session not found' } });
       return;
@@ -110,12 +115,20 @@ rl.on('line', line => {
     return;
   }
   if (method === 'session/set_mode') {
+    if (scenario === 'plan-unconfirmed') {
+      write({ jsonrpc: '2.0', id, result: {} });
+      return;
+    }
     currentMode = params.modeId;
     write({ jsonrpc: '2.0', id, result: {} });
     write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'current_mode_update', currentModeId: currentMode } } });
     return;
   }
   if (method === 'session/set_model') {
+    if (scenario === 'model-unconfirmed') {
+      write({ jsonrpc: '2.0', id, result: {} });
+      return;
+    }
     const match = /^(.*)-(low|medium|high)$/.exec(params.modelId);
     if (!match) {
       write({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Unsupported model' } });
@@ -127,10 +140,22 @@ rl.on('line', line => {
     write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'config_option_update', configOptions: configOptions() } } });
     return;
   }
+  if (method === 'session/set_config_option') {
+    if (scenario === 'model-unconfirmed') {
+      write({ jsonrpc: '2.0', id, result: {} });
+      return;
+    }
+    write({ jsonrpc: '2.0', id, result: { configOptions: configOptions() } });
+    return;
+  }
   if (method === 'session/prompt') {
     const text = params.prompt?.[0]?.text ?? '';
     if (scenario === 'crash') {
       process.exit(9);
+    }
+    if (scenario === 'plan-drift') {
+      write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' } } });
+      return;
     }
     if (scenario === 'cancel') {
       cancelPrompt = () => write({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } } });
@@ -141,14 +166,17 @@ rl.on('line', line => {
       write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
       return;
     }
-    if (scenario === 'plan-permission') {
+    if (scenario === 'plan-permission' || scenario === 'interactive-permission') {
       const permPromise = new Promise(resolve => { pendingPerm = { id: 901, resolve }; });
       write({
         jsonrpc: '2.0', id: 901, method: 'session/request_permission',
         params: {
           sessionId: params.sessionId,
           toolCall: { toolCallId: 'tc_edit', title: 'Write file', kind: 'edit' },
-          options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }],
+          options: [
+            { optionId: 'allow', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+          ],
         },
       });
       permPromise.then(res => {
@@ -176,12 +204,15 @@ rl.on('line', line => {
     stateDirectory,
     providerSessionKey: "sess-key-1",
     permissionMode: "approve-all",
+    permissionPolicy: { defaultAction: "approve" },
+    credentialFenceFds: null,
+    activateCredentialFenceOwner: null,
     launchEnvironment: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
     mcpServers: [{ name: "paperclip", url: "http://127.0.0.1:41234/mcp", bearerToken: "tok-123", runnerOwned: true }],
     paperclipTools: ["get_task_context"],
     systemInstructions: "Follow Paperclip instructions.",
     command: {
-      spawn: (_args, opts) => spawn(process.execPath, [peer, scenario, logFile], { cwd: opts.cwd, env: opts.env, stdio: "pipe", detached: true }),
+      spawn: (_args, opts) => spawn(process.execPath, [peer, scenario, logFile], { cwd: opts?.cwd, env: opts?.env, stdio: "pipe", detached: true }),
       close: async () => undefined,
     } as AcpxRuntimePortOpenOptions["command"],
     retainFailedAdmissionCleanup: () => undefined,
@@ -209,7 +240,7 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       expect(chunks1.join("")).toContain("\u2060/swarm");
       expect(chunks1.join("")).toContain("model:gemini-4-argon-medium");
 
-      await runtime.setModel("gemini-3.8-flash-high");
+      await runtime.setModel!("gemini-3.8-flash-high");
       const status = await runtime.getStatus();
       expect(status.models?.currentModelId).toBe("gemini-3.8-flash-high");
       expect(status.models?.availableModelIds).toContain("gemini-4-argon-medium");
@@ -240,7 +271,7 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
         headers: [{ name: "Authorization", value: "Bearer tok-123" }],
       }]);
     } finally {
-      await runtime.close();
+      await runtime.close({ reason: "test" });
     }
   });
 
@@ -250,7 +281,7 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       openOptions({ launchEnvironment: { PATH: process.env.PATH ?? "/usr/bin:/bin", GEMINI_API_KEY: "AIza-test-key" } }),
       { awaitProviderOwnership: async () => undefined },
     );
-    await runtime.close();
+    await runtime.close({ reason: "test" });
     const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
     expect(rpc.slice(0, 3).map(m => m.method)).toEqual(["initialize", "authenticate", "session/new"]);
     expect(rpc[1].params).toEqual({ methodId: "gemini-api-key" });
@@ -259,11 +290,11 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
   it("resumes saved sessions and rejects incompatible saved state", async () => {
     const { stateDirectory, logFile, openOptions } = await makeFixture("ok");
     const runtime1 = await openAntigravityAcpRuntime(openOptions(), { awaitProviderOwnership: async () => undefined });
-    await runtime1.close();
+    await runtime1.close({ reason: "test" });
 
     const runtime2 = await openAntigravityAcpRuntime(openOptions({ restoringSession: true }), { awaitProviderOwnership: async () => undefined });
     expect((await runtime2.identity()).backendSessionId).toBe("sess-ordinary-1");
-    await runtime2.close();
+    await runtime2.close({ reason: "test" });
 
     const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
     expect(rpc.some(m => m.method === "session/resume" && m.params.sessionId === "sess-ordinary-1")).toBe(true);
@@ -299,7 +330,7 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
       expect(rpc.some(m => m.method === "session/set_mode" && m.params.modeId === "plan")).toBe(true);
     } finally {
-      await runtime.close();
+      await runtime.close({ reason: "test" });
     }
   });
 
@@ -312,7 +343,7 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     const quotaRes = await quotaTurn.result;
     expect(quotaRes.status).toBe("failed");
     expect(onTerminalSessionFailure).toHaveBeenCalledWith(expect.objectContaining({ category: "limit" }));
-    await quotaRt.close();
+    await quotaRt.close({ reason: "test" });
 
     const cancelFx = await makeFixture("cancel");
     const cancelRt = await openAntigravityAcpRuntime(cancelFx.openOptions(), { awaitProviderOwnership: async () => undefined });
@@ -320,13 +351,13 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     await cancelTurn.promptStarted;
     await cancelTurn.cancel();
     expect(await cancelTurn.result).toEqual({ status: "cancelled", stopReason: "cancelled" });
-    await cancelRt.close();
+    await cancelRt.close({ reason: "test" });
 
     const crashFx = await makeFixture("crash");
     const crashRt = await openAntigravityAcpRuntime(crashFx.openOptions(), { awaitProviderOwnership: async () => undefined });
     const crashTurn = crashRt.startTurn({ requestId: "req-crash", text: "boom" });
     expect(await crashTurn.result).toMatchObject({ status: "failed", error: { code: "ACPX_PROVIDER_PROCESS_LOST", retryable: true } });
-    await crashRt.close();
+    await crashRt.close({ reason: "test" });
   });
 
   it("fails closed on version mismatch, missing systemPrompt capability, or auth error during session/new", async () => {
@@ -341,5 +372,75 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     const authReq = await makeFixture("auth-required");
     await expect(openAntigravityAcpRuntime(authReq.openOptions(), { awaitProviderOwnership: async () => undefined }))
       .rejects.toMatchObject({ code: "ANTIGRAVITY_AUTH_REQUIRED" });
+  });
+
+  it("wraps interactive approval requests as AcpPermissionRequest compatible with normalizeAcpxPermission", async () => {
+    const { openOptions } = await makeFixture("interactive-permission");
+    const runtime = await openAntigravityAcpRuntime(
+      openOptions({ permissionMode: "approve-reads", permissionPolicy: { defaultAction: "escalate" } }),
+      { awaitProviderOwnership: async () => undefined },
+    );
+    try {
+      const seenTitles: string[] = [];
+      const turn = runtime.startTurn({
+        requestId: "req-approve",
+        text: "edit file",
+        onPermissionRequest: async request => {
+          const normalized = normalizeAcpxPermission(request, { provider: "antigravity" });
+          seenTitles.push(normalized.title);
+          return normalized.resolve({ action: "accept" });
+        },
+      });
+      const chunks: string[] = [];
+      for await (const event of turn.events) {
+        if (event.type === "text_delta" && event.stream === "output") chunks.push(event.text);
+      }
+      expect(await turn.result).toEqual({ status: "completed", stopReason: "end_turn" });
+      expect(seenTitles).toEqual(["Write file"]);
+      expect(chunks.join("")).toBe("plan-checked:allow");
+    } finally {
+      await runtime.close({ reason: "test" });
+    }
+  });
+
+  it("fails closed when model selection or read-only plan mode is not confirmed, and aborts on plan-mode drift", async () => {
+    const modelFx = await makeFixture("model-unconfirmed");
+    await expect(openAntigravityAcpRuntime(
+      modelFx.openOptions({ profile: { ...QUALIFIED_ACPX_PROFILES.antigravity, reportedModelId: "gemini-3.8-flash-high", qualificationModel: "gemini-3.8-flash-high" } }),
+      { awaitProviderOwnership: async () => undefined, readbackTimeoutMs: 100 },
+    )).rejects.toMatchObject({ code: "ANTIGRAVITY_MODEL_UNAVAILABLE" });
+
+    const planFx = await makeFixture("plan-unconfirmed");
+    await expect(openAntigravityAcpRuntime(
+      planFx.openOptions({ readOnly: true }),
+      { awaitProviderOwnership: async () => undefined, readbackTimeoutMs: 100 },
+    )).rejects.toMatchObject({ code: "ANTIGRAVITY_MODE_UNAVAILABLE" });
+
+    const driftFx = await makeFixture("plan-drift");
+    const driftRt = await openAntigravityAcpRuntime(
+      driftFx.openOptions({ readOnly: true }),
+      { awaitProviderOwnership: async () => undefined, readbackTimeoutMs: 500 },
+    );
+    try {
+      const turn = driftRt.startTurn({ requestId: "req-drift", text: "inspect" });
+      expect(await turn.result).toMatchObject({ status: "failed", error: { code: "ANTIGRAVITY_MODE_DRIFT", retryable: false } });
+    } finally {
+      await driftRt.close({ reason: "test" });
+    }
+  });
+
+  it("preserves an existing saved antigravity-session.json when restore startup fails", async () => {
+    const { openOptions, stateDirectory } = await makeFixture("resume-auth-fail");
+    const saved = {
+      sessionId: "sess-preserved-1",
+      cwd: openOptions().cwd,
+      model: "gemini-4-argon-medium",
+      readOnly: false,
+    };
+    await writeFile(join(stateDirectory, "antigravity-session.json"), JSON.stringify(saved));
+    await expect(openAntigravityAcpRuntime(openOptions({ restoringSession: true }), { awaitProviderOwnership: async () => undefined }))
+      .rejects.toMatchObject({ code: "ANTIGRAVITY_AUTH_REQUIRED" });
+    const after = JSON.parse(await readFile(join(stateDirectory, "antigravity-session.json"), "utf8"));
+    expect(after).toEqual(saved);
   });
 });

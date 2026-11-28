@@ -34,19 +34,21 @@ export async function stageManagedAntigravityCredential(input: {
   const canonical = inline ? sanitizeAntigravityCredential(inline) : undefined;
   const acpDirectory = join(input.agentHomeDirectory, "antigravity-acp");
   const cliDirectory = join(input.agentHomeDirectory, ANTIGRAVITY_CLI_TOKEN_DIR);
+  const cliToken = join(cliDirectory, ANTIGRAVITY_CLI_TOKEN_FILE);
+  const legacyToken = join(acpDirectory, "acp_token.json");
+  const cliLog = join(input.agentHomeDirectory, "cli.log");
+  const refresh = join(acpDirectory, "auth-refresh.json");
   await ensurePrivateSubdir(acpDirectory);
   await ensurePrivateSubdir(cliDirectory);
-  // Reuse the established crash scrub, cleanup intent, and inherited quorum.
-  // The extra native token filename is scrubbed while that quorum is held.
+  // Reuse the established crash scrub, durable cleanup intent, crash quarantine,
+  // and inherited quorum, extending them to cover the CLI token and log paths.
   const lease = await stageManagedCodexCredential({
     agentHomeDirectory: acpDirectory,
     environment: canonical ? { PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET: canonical } : { OPENAI_API_KEY: key },
+    additionalCleanupPaths: [cliToken, legacyToken, cliLog],
   });
-  const cliToken = join(cliDirectory, ANTIGRAVITY_CLI_TOKEN_FILE);
-  const legacyToken = join(acpDirectory, "acp_token.json");
-  const refresh = join(acpDirectory, "auth-refresh.json");
   try {
-    for (const filename of [cliToken, legacyToken, refresh, `${refresh}.tmp`]) await rm(filename, { force: true });
+    for (const filename of [cliToken, legacyToken, cliLog, refresh, `${refresh}.tmp`]) await rm(filename, { force: true });
     if (canonical) {
       await writeFile(cliToken, antigravityCliStoredTokenFromCanonical(canonical), { flag: "wx", mode: 0o600 });
     }
@@ -100,6 +102,7 @@ export async function stageManagedAntigravityCredential(input: {
         }
         await rm(cliToken, { force: true });
         await rm(legacyToken, { force: true });
+        await rm(cliLog, { force: true });
         await rm(join(acpDirectory, "logs"), { recursive: true, force: true });
         await lease.close();
         closed = true;

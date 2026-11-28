@@ -7,6 +7,7 @@ import { StringDecoder } from "node:string_decoder";
 import { antigravityPrivateEnvironment, checkAntigravityPrivateHome, retireAntigravityProcess } from "./antigravity-process.js";
 import { antigravityNativeDistributionSpec } from "./antigravity-installation.js";
 import { AntigravityRuntimeUnavailableError } from "./antigravity-runtime-unavailable.js";
+import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
 import { verifyNativeAcpxInstallation, type VerifiedAcpxCommandLease } from "./installation-integrity.js";
 
 const CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
@@ -217,6 +218,10 @@ async function writeCanonicalCredentialFile(home: string, credential: string): P
   catch (error) { await handle.close(); await rm(tmp, { force: true }); throw error; }
   await handle.close();
   await rename(tmp, join(parent, "acp_token.json"));
+  if (process.platform !== "win32") {
+    const dirHandle = await open(parent, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try { await dirHandle.sync(); } finally { await dirHandle.close(); }
+  }
 }
 
 async function googleJson(url: string, options: RequestInit): Promise<Record<string, unknown>> {
@@ -248,6 +253,136 @@ async function fetchGoogleAccountEmail(accessToken: string, signal?: AbortSignal
   return email;
 }
 
+/** Refresh a client-secret-less consumer credential via the pinned `agy acp` binary
+ * without calling any model API (`initialize` + `session/new` only), verify Google
+ * account identity via userinfo, persist any rotated refresh token durably to
+ * `acp_token.json`, and scrub the temporary CLI token file. */
+async function refreshConsumerCredentialWithAgy(
+  home: string,
+  credential: string,
+  outerSignal?: AbortSignal,
+): Promise<{ credential: string; accountEmail: string }> {
+  const deadline = new AbortController();
+  const deadlineTimer = setTimeout(() => deadline.abort(), 30_000);
+  const signal = outerSignal ? AbortSignal.any([outerSignal, deadline.signal]) : deadline.signal;
+  const cliDir = join(home, ANTIGRAVITY_CLI_TOKEN_DIR);
+  const cliTokenPath = join(cliDir, ANTIGRAVITY_CLI_TOKEN_FILE);
+  let lease: VerifiedAcpxCommandLease | undefined;
+  let child: ChildProcessWithoutNullStreams | undefined;
+  let closed: Promise<void> | undefined;
+  let stagedTemporary = false;
+  let rotationSaved = false;
+  try {
+    signal.throwIfAborted();
+    await mkdir(cliDir, { recursive: true, mode: 0o700 });
+    const dirStat = await lstat(cliDir);
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink() || dirStat.uid !== process.getuid?.() || (dirStat.mode & 0o077) !== 0) {
+      throw new Error("Invalid Antigravity credential");
+    }
+    await rm(cliTokenPath, { force: true });
+    await writeFile(cliTokenPath, antigravityCliStoredTokenFromCanonical(credential), { flag: "wx", mode: 0o600 });
+    stagedTemporary = true;
+    signal.throwIfAborted();
+    let installation;
+    try {
+      installation = await verifyNativeAcpxInstallation(
+        antigravityNativeDistributionSpec(process.platform, process.arch, ["--gemini-dir", home, "--disable-telemetry"]),
+      );
+    } catch {
+      throw new AntigravityRuntimeUnavailableError();
+    }
+    signal.throwIfAborted();
+    lease = await installation.openCommand({ signal });
+    const environment = await antigravityPrivateEnvironment(home);
+    const workspace = join(home, "tmp");
+    signal.throwIfAborted();
+    child = lease.spawn([], { cwd: workspace, stdio: "pipe", detached: process.platform !== "win32", env: environment }) as ChildProcessWithoutNullStreams;
+    const peer = child;
+    closed = new Promise(resolve => peer.once("close", () => resolve()));
+    await new Promise<void>((resolve, reject) => {
+      let phase = 1, stdout = "", outputBytes = 0, errorBytes = 0, settled = false;
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      const fail = () => { if (!settled) { settled = true; reject(new Error(LOGIN_ERROR)); } };
+      const done = () => { if (!settled) { settled = true; resolve(); } };
+      const onAbort = () => fail();
+      signal.addEventListener("abort", onAbort, { once: true });
+      const send = (id: 1 | 2) => peer.stdin.write(`${JSON.stringify(id === 1
+        ? { jsonrpc: "2.0", id, method: "initialize", params: { protocolVersion: 1, clientInfo: { name: "paperclip-runner", version: "1" }, clientCapabilities: {} } }
+        : { jsonrpc: "2.0", id, method: "session/new", params: { cwd: workspace, mcpServers: [] } })}\n`);
+      peer.stdout.on("data", (chunk: Buffer) => {
+        outputBytes += chunk.length;
+        if (outputBytes > 2 * 1024 * 1024) { fail(); return; }
+        try { stdout += decoder.decode(chunk, { stream: true }); } catch { fail(); return; }
+        while (stdout.includes("\n") && !settled) {
+          const end = stdout.indexOf("\n"), line = stdout.slice(0, end); stdout = stdout.slice(end + 1);
+          if (!line.trim()) continue;
+          let message: Record<string, unknown>;
+          try { message = record(JSON.parse(line)); } catch { fail(); return; }
+          if ("method" in message) {
+            if ("id" in message && message.id !== undefined) {
+              peer.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "unsupported" } })}\n`);
+            }
+            continue;
+          }
+          if (phase > 2 || message.jsonrpc !== "2.0" || message.id !== phase || "error" in message || !Object.hasOwn(message, "result")) { fail(); return; }
+          if (phase === 1) {
+            const initialized = record(message.result), info = record(initialized.agentInfo);
+            if (initialized.protocolVersion !== 1 || info.name !== "Antigravity ACP Server" || info.version !== ANTIGRAVITY_RUNTIME_VERSION) {
+              fail();
+              return;
+            }
+            phase = 2;
+            send(2);
+          } else {
+            phase = 3;
+            signal.removeEventListener("abort", onAbort);
+            done();
+          }
+        }
+      });
+      peer.stderr.on("data", (chunk: Buffer) => { errorBytes += chunk.length; if (errorBytes > 2 * 1024 * 1024) fail(); });
+      peer.once("error", fail);
+      peer.once("close", () => { signal.removeEventListener("abort", onAbort); if (phase !== 3) fail(); });
+      peer.stdin.on("error", () => { if (phase !== 3) fail(); });
+      if (signal.aborted) fail(); else send(1);
+    });
+    await retireAntigravityProcess(peer, closed); child = undefined;
+    await lease.close(); lease = undefined;
+    const rawCli = await readPrivateTokenFile(cliDir, ANTIGRAVITY_CLI_TOKEN_FILE);
+    const parsedCli = canonicalAntigravityCredentialFromCliToken(rawCli, credential);
+    if (parsedCli.credential !== credential) {
+      await writeCanonicalCredentialFile(home, parsedCli.credential);
+    }
+    rotationSaved = true;
+    await rm(cliTokenPath, { force: true });
+    stagedTemporary = false;
+    if (!parsedCli.accessToken || parsedCli.accessToken === "expired") throw new Error(LOGIN_ERROR);
+    const accountEmail = await fetchGoogleAccountEmail(parsedCli.accessToken, outerSignal);
+    return { credential: parsedCli.credential, accountEmail };
+  } finally {
+    clearTimeout(deadlineTimer);
+    if (child && closed) await retireAntigravityProcess(child, closed).catch(() => undefined);
+    if (lease) await lease.close().catch(() => undefined);
+    if (stagedTemporary) {
+      // If `agy` rotated the refresh token before failing later, preserve it durably before scrubbing.
+      try {
+        const rawCli = await readPrivateTokenFile(cliDir, ANTIGRAVITY_CLI_TOKEN_FILE);
+        const parsedCli = canonicalAntigravityCredentialFromCliToken(rawCli, credential);
+        if (parsedCli.credential !== credential && !rotationSaved) {
+          await writeCanonicalCredentialFile(home, parsedCli.credential);
+        }
+        await rm(cliTokenPath, { force: true }).catch(() => undefined);
+      } catch (cleanupError) {
+        if ((cleanupError as NodeJS.ErrnoException).code === "ENOENT") {
+          // Already absent.
+        } else if (rotationSaved) {
+          await rm(cliTokenPath, { force: true }).catch(() => undefined);
+        }
+      }
+    }
+  }
+}
+
 /** Refresh and check Google identity privately; this never calls a model API. */
 export async function verifyAntigravityCredential(home: string, options: { signal?: AbortSignal } = {}): Promise<{ credential: string; accountEmail: string }> {
   options.signal?.throwIfAborted();
@@ -255,12 +390,31 @@ export async function verifyAntigravityCredential(home: string, options: { signa
   if (cached?.credential === credential) return { ...cached };
   const value = record(JSON.parse(credential));
   if (typeof value.client_secret !== "string" || !value.client_secret) {
-    // `agy acp --login` writes a token without exposing client_secret; verify via CLI token file if still staged.
-    const rawCli = await readPrivateTokenFile(join(home, ANTIGRAVITY_CLI_TOKEN_DIR), ANTIGRAVITY_CLI_TOKEN_FILE);
-    const parsedCli = canonicalAntigravityCredentialFromCliToken(rawCli, credential);
-    if (!parsedCli.accessToken || parsedCli.accessToken === "expired") throw new Error(LOGIN_ERROR);
-    const accountEmail = await fetchGoogleAccountEmail(parsedCli.accessToken, options.signal);
-    const verified = { credential: parsedCli.credential, accountEmail };
+    // `agy acp --login` writes a consumer token without exposing client_secret.
+    // Fast path: verify directly if a live CLI token is still staged in this home.
+    let rawCli: string | null = null;
+    try {
+      rawCli = await readPrivateTokenFile(join(home, ANTIGRAVITY_CLI_TOKEN_DIR), ANTIGRAVITY_CLI_TOKEN_FILE);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (rawCli !== null) {
+      const parsedCli = canonicalAntigravityCredentialFromCliToken(rawCli, credential);
+      if (parsedCli.accessToken && parsedCli.accessToken !== "expired") {
+        try {
+          const accountEmail = await fetchGoogleAccountEmail(parsedCli.accessToken, options.signal);
+          if (parsedCli.credential !== credential) {
+            await writeCanonicalCredentialFile(home, parsedCli.credential);
+          }
+          const verified = { credential: parsedCli.credential, accountEmail };
+          if (activeBrowserHomes.has(home)) verifiedCredentials.set(home, verified);
+          return { ...verified };
+        } catch {
+          // Fall through to prompt-free `agy` refresh when the cached access token expired.
+        }
+      }
+    }
+    const verified = await refreshConsumerCredentialWithAgy(home, credential, options.signal);
     if (activeBrowserHomes.has(home)) verifiedCredentials.set(home, verified);
     return { ...verified };
   }

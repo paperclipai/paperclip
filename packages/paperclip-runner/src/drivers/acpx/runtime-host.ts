@@ -583,7 +583,7 @@ export class AcpxRuntimeHost {
           reportFailure: (failure) =>
             dependencies.reportRetainedCleanupFailure(failure),
         });
-      } else if (options.agent === "antigravity" && !swarmRoute) {
+      } else if (options.agent === "antigravity") {
         credential = await acquireAbortableAdmissionResource({
           signal: options.signal,
           acquire: () => stageManagedAntigravityCredential({ agentHomeDirectory: sandbox.agentHomeDirectory,
@@ -723,7 +723,7 @@ export class AcpxRuntimeHost {
               preserveToolNames: options.assignedMcpTransport === "prp",
               preloadClaudeTaskTools: options.agent === "claude",
               // The Antigravity CLI checks tool schemas with RE2 and refuses its whole toolbox otherwise.
-              ...(swarmRoute ? { schemaPatternDialect: "re2" as const } : {}),
+              ...(options.agent === "antigravity" ? { schemaPatternDialect: "re2" as const } : {}),
             }),
             resource: "tool_bridge",
             releaseLate: (lateToolBridge) => lateToolBridge.close(),
