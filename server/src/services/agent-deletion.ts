@@ -11,7 +11,7 @@ import { notifyScheduledRetryCancellation } from "./scheduled-retry-cancellation
 import { and, eq, or, sql } from "drizzle-orm";
 import { agents, agentApiKeys, agentRuntimeState, agentTaskSessions, agentWakeupRequests, activityLog,
   budgetReservations, costEvents, financeEvents, heartbeatRunEvents, heartbeatRuns, issueExecutionDecisions, issues, issueComments,
-  caseHandoffs, principalPermissionGrants, type Db } from "@paperclipai/db";
+  caseHandoffs, principalPermissionGrants, routines, type Db } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { deleteAgentAdmissionHistory } from "../modules/execution-admission/index.js";
@@ -25,6 +25,11 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
   )).limit(1);
   if (retainedHandoff) throw conflict("Saved case handoff history requires this agent record. Keep the agent terminated instead of permanently deleting it", {
     code: "agent_case_history_retained",
+  });
+  const assignedRoutines = await tx.select({ id: routines.id, title: routines.title, status: routines.status })
+    .from(routines).where(eq(routines.assigneeAgentId, id));
+  if (assignedRoutines.length > 0) throw conflict("Routines are still assigned to this agent. Reassign them or clear their default agent before permanently deleting it", {
+    code: "agent_routine_assignee", routines: assignedRoutines,
   });
   const [decisionHold] = await tx.select({ id: budgetReservations.id }).from(budgetReservations).where(and(
     eq(budgetReservations.companyId, companyId), eq(budgetReservations.agentId, id),
