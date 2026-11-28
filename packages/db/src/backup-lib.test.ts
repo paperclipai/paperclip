@@ -316,6 +316,63 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
     expect(fs.readdirSync(backupDir).filter((name) => name.startsWith("paperclip-"))).toEqual([]);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
+  it.skipIf(process.getuid?.() === 0)(
+    "fails the backup instead of the process when the archive cannot be read back",
+    async () => {
+      const connectionString = await createTempDatabase();
+      const backupDir = createTempDir("paperclip-db-verify-read-error-");
+      // The archive stays writable through the open descriptor, but the
+      // verification read gets EACCES when it opens the file.
+      const script = [
+        "#!/bin/sh",
+        `while ! ls '${backupDir}'/paperclip-*.partial >/dev/null 2>&1; do sleep 0.05; done`,
+        `chmod 000 '${backupDir}'/paperclip-*.partial`,
+        "printf 'SELECT 1;\\n-- PostgreSQL database dump complete\\n'",
+        "",
+      ].join("\n");
+      await withPgDumpFixture(backupDir, script, async () => {
+        await expect(runDatabaseBackup({
+          connectionString,
+          backupDir,
+          retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+          backupEngine: "pg_dump",
+          freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+        })).rejects.toThrow(/Backup archive verification failed .*EACCES/);
+      });
+      expect(fs.readdirSync(backupDir).filter((name) => name.startsWith("paperclip-"))).toEqual([]);
+    },
+    EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  );
+
+  it("removes abandoned partial archives before the free-space check and keeps live ones", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-abandoned-partial-");
+    const abandoned = path.join(backupDir, "paperclip-20200101-000000.sql.gz.partial");
+    const live = path.join(backupDir, "paperclip-20200101-000001.sql.gz.partial");
+    const otherPrefix = path.join(backupDir, "other-20200101-000000.sql.gz.partial");
+    fs.writeFileSync(abandoned, Buffer.alloc(1024));
+    fs.writeFileSync(live, Buffer.alloc(1024));
+    fs.writeFileSync(otherPrefix, Buffer.alloc(1024));
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    fs.utimesSync(abandoned, twoHoursAgo, twoHoursAgo);
+    fs.utimesSync(otherPrefix, twoHoursAgo, twoHoursAgo);
+
+    const result = await runDatabaseBackup({
+      connectionString,
+      backupDir,
+      retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      backupEngine: "javascript",
+      maxDurationSeconds: 60,
+      // The abandoned archive is what leaves too little room for a new dump.
+      freeSpaceBytes: async () => (fs.existsSync(abandoned) ? 1024 : 10 * 1024 * 1024 * 1024),
+    });
+
+    expect(fs.existsSync(abandoned)).toBe(false);
+    expect(fs.existsSync(live)).toBe(true);
+    expect(fs.existsSync(otherPrefix)).toBe(true);
+    expect(fs.existsSync(result.backupFile)).toBe(true);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
   it("preserves a post-pg_dump verification error without falling back or pruning", async () => {
     const connectionString = await createTempDatabase();
     const backupDir = createTempDir("checkpoint-pg-dump-");

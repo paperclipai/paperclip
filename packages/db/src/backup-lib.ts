@@ -105,6 +105,7 @@ const DEFAULT_BACKUP_MAX_BYTES = 8 * 1024 * 1024 * 1024; // 8 GiB compressed
 const DEFAULT_BACKUP_MAX_SECONDS = 60 * 60; // 1 hour
 const BACKUP_GUARD_CHECK_INTERVAL_MS = 5_000;
 const BACKUP_FORCE_KILL_GRACE_MS = 5_000;
+const ABANDONED_PARTIAL_GRACE_MS = 10 * 60 * 1000;
 const BACKUP_VERIFY_TAIL_BYTES = 8 * 1024;
 const PG_DUMP_COMPLETION_MARKER = "-- PostgreSQL database dump complete";
 const PAPERCLIP_COMPLETION_MARKER = "-- Paperclip database backup complete";
@@ -229,6 +230,34 @@ function pruneOldBackups(backupDir: string, retention: BackupRetentionPolicy, fi
   }
 
   return toDelete.length;
+}
+
+/**
+ * Delete `.sql.gz.partial` files left by a process that stopped mid-backup.
+ * Retention never matches them, so without this they accumulate until the
+ * free-space preflight refuses every new backup. A live dump keeps writing
+ * and its own watchdog stops it at the duration limit, so a partial that has
+ * not been written for longer than that limit (never less than the default)
+ * plus a grace period has no owner.
+ */
+function removeAbandonedPartialBackups(backupDir: string, filenamePrefix: string, guard: BackupGuardConfig): number {
+  if (!existsSync(backupDir)) return 0;
+  const staleAfterMs = Math.max(guard.maxDurationSeconds, DEFAULT_BACKUP_MAX_SECONDS) * 1000
+    + ABANDONED_PARTIAL_GRACE_MS;
+  const now = Date.now();
+  let removed = 0;
+  for (const name of readdirSync(backupDir)) {
+    if (!name.startsWith(`${filenamePrefix}-`) || !name.endsWith(".sql.gz.partial")) continue;
+    const fullPath = resolve(backupDir, name);
+    try {
+      if (now - statSync(fullPath).mtimeMs <= staleAfterMs) continue;
+      unlinkSync(fullPath);
+      removed++;
+    } catch {
+      // Best effort: another process may have published or removed it.
+    }
+  }
+  return removed;
 }
 
 function formatBackupSize(sizeBytes: number): string {
@@ -555,6 +584,9 @@ function createBackupWatchdog(opts: {
 async function verifyBackupArchive(partialFile: string): Promise<void> {
   const raw = createReadStream(partialFile);
   const gunzip = createGunzip();
+  // `pipe` does not forward source errors. An open or read failure (EACCES,
+  // EIO, EMFILE) would otherwise be an uncaught exception that stops the server.
+  raw.once("error", (error) => gunzip.destroy(error));
   let tail = "";
   try {
     for await (const chunk of raw.pipe(gunzip)) {
@@ -944,6 +976,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
 
   try {
     await sql`SELECT 1`;
+    removeAbandonedPartialBackups(opts.backupDir, filenamePrefix, guard);
     await assertBackupHasFreeSpace(sql, opts.backupDir, guard);
 
     if (backupEngine === "pg_dump" || (backupEngine === "auto" && canUsePgDump)) {
