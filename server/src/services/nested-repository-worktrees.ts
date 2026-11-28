@@ -170,6 +170,8 @@ export async function withNestedRepositoryBaseLock<T>(base: string, action: () =
   ]).finally(() => clearTimeout(timer));
   if (!acquired) {
     release();
+    // Later callers chain on `current`, so it must stay in the map until the holder ahead of it finishes.
+    void current.then(() => { if (baseLocks.get(key) === current) baseLocks.delete(key); });
     const blocking = baseLockHolders.get(key);
     throw new NestedRepositoryBaseBusy(key, Date.now() - startedAt,
       blocking ? { site: blocking.site, heldMs: Date.now() - blocking.since } : null);
@@ -183,6 +185,10 @@ export async function withNestedRepositoryBaseLock<T>(base: string, action: () =
     release();
     if (baseLocks.get(key) === current) baseLocks.delete(key);
   }
+}
+
+export function queuedNestedRepositoryBaseLocksForTests(): number {
+  return baseLocks.size;
 }
 
 export async function removeStaleNestedRegistrations(base: string, checkout: string) {

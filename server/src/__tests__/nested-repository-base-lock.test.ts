@@ -2,7 +2,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { NestedRepositoryBaseBusy, withNestedRepositoryBaseLock } from "../services/nested-repository-worktrees.js";
+import {
+  NestedRepositoryBaseBusy,
+  queuedNestedRepositoryBaseLocksForTests,
+  withNestedRepositoryBaseLock,
+} from "../services/nested-repository-worktrees.js";
 
 describe("withNestedRepositoryBaseLock", () => {
   let base: string;
@@ -46,6 +50,36 @@ describe("withNestedRepositoryBaseLock", () => {
     releaseHolder();
     await Promise.all([holding, later]);
     expect(order).toEqual(["holder:start", "expired:busy", "holder:end", "later"]);
+  });
+
+  it("drops the queue entry of the last expired wait once the holder finishes", async () => {
+    let releaseHolder!: () => void;
+    const holding = withNestedRepositoryBaseLock(base, () => new Promise<void>(resolve => { releaseHolder = resolve; }));
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await expect(withNestedRepositoryBaseLock(base, async () => {}, { waitMs: 20 }))
+      .rejects.toBeInstanceOf(NestedRepositoryBaseBusy);
+    expect(queuedNestedRepositoryBaseLocksForTests()).toBe(1);
+    releaseHolder();
+    await holding;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(queuedNestedRepositoryBaseLocksForTests()).toBe(0);
+  });
+
+  it("makes a caller after an expired wait still wait for the holder", async () => {
+    const order: string[] = [];
+    let releaseHolder!: () => void;
+    const holding = withNestedRepositoryBaseLock(base, async () => {
+      await new Promise<void>(resolve => { releaseHolder = resolve; });
+      order.push("holder:end");
+    });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await withNestedRepositoryBaseLock(base, async () => {}, { waitMs: 20 }).catch(() => order.push("expired:busy"));
+    const later = withNestedRepositoryBaseLock(base, async () => { order.push("later"); });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    releaseHolder();
+    await Promise.all([holding, later]);
+    expect(order).toEqual(["expired:busy", "holder:end", "later"]);
+    expect(queuedNestedRepositoryBaseLocksForTests()).toBe(0);
   });
 
   it("still lets a holder take the same base again without waiting", async () => {
