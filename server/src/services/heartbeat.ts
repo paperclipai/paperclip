@@ -4448,12 +4448,16 @@ export function heartbeatService(
         });
       }
       if (latestRun?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(latestRun.status)) {
-        const [pending] = await db.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
-          eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+        // A wake that another agent saved behind this run (the next participant of a handoff) is released
+        // here too. The release drain still decides which saved wakes it promotes.
+        const [pending] = await db.select({
+          id: agentWakeupRequests.id, agentId: agentWakeupRequests.agentId, payload: agentWakeupRequests.payload,
+        }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, run.companyId),
           eq(agentWakeupRequests.status, "deferred_issue_execution"),
           sql`${agentWakeupRequests.payload}->>'issueId' = ${String(latestRun.contextSnapshot?.issueId)}`,
-        )).limit(1);
-        if (pending) await (pending.payload?.queuedCommentInterrupt
+        )).orderBy(sql`(${agentWakeupRequests.agentId} = ${run.agentId}) desc`).limit(1);
+        if (pending) await (pending.agentId === run.agentId && pending.payload?.queuedCommentInterrupt
           ? resumeQueuedCommentInterrupt(run.companyId, pending.id)
           : releaseIssueExecutionAndPromote(latestRun, { suppressImmediateRecovery: true })).catch(err => {
           logger.error({ err, runId: run.id }, "failed to promote legacy comment queue after cleanup");
