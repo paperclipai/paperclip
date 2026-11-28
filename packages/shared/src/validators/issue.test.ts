@@ -558,6 +558,59 @@ describe("issue validators", () => {
     expect(document.body).toBe("# Plan\n\nShip it");
   });
 
+  it("preserves compact JSON document bytes and embedded newline and path escapes", () => {
+    const payload = {
+      lf: "first\nsecond",
+      crlf: "first\r\nsecond",
+      cr: "first\rsecond",
+      path: "C:\\new\\report",
+      literal: "\\n\\r",
+    };
+    const body = JSON.stringify(payload);
+    const result = upsertIssueDocumentSchema.parse({ format: "markdown", body }).body;
+
+    expect(result).toBe(body);
+    expect(JSON.parse(result)).toEqual(payload);
+  });
+
+  it("preserves noncanonical JSON document text without reserialization", () => {
+    const body = ' { "text" : "\\u0061\\n" } ';
+    expect(upsertIssueDocumentSchema.parse({ format: "markdown", body }).body).toBe(body);
+  });
+
+  it("preserves top-level JSON string document bodies", () => {
+    const body = '"first\\nsecond"';
+    expect(upsertIssueDocumentSchema.parse({ format: "markdown", body }).body).toBe(body);
+  });
+
+  it("normalizes invalid JSON and legacy escaped markdown document bodies", () => {
+    for (const [body, expected] of [
+      ['{"text":"first\\nsecond",}', '{"text":"first\nsecond",}'],
+      ["# Plan\\r\\n\\r\\nShip it\\rDone", "# Plan\n\nShip it\nDone"],
+    ]) {
+      expect(upsertIssueDocumentSchema.parse({ format: "markdown", body }).body).toBe(expected);
+    }
+  });
+
+  it("preserves real multiline document bodies and their literal escapes", () => {
+    const body = "# Plan\r\nWrite C:\\new\\report and \\n literally.\nDone";
+    expect(upsertIssueDocumentSchema.parse({ format: "markdown", body }).body).toBe(body);
+  });
+
+  it("applies the document length limit after normalization and to valid JSON", () => {
+    const max = 524_288;
+    const normalizedAtLimit = "x".repeat(max - 1) + "\\n";
+    expect(upsertIssueDocumentSchema.parse({ format: "markdown", body: normalizedAtLimit }).body)
+      .toBe("x".repeat(max - 1) + "\n");
+    expect(upsertIssueDocumentSchema.safeParse({ format: "markdown", body: "x".repeat(max) + "\\n" }).success)
+      .toBe(false);
+
+    const jsonAtLimit = `"${"x".repeat(max - 2)}"`;
+    expect(upsertIssueDocumentSchema.parse({ format: "markdown", body: jsonAtLimit }).body).toBe(jsonAtLimit);
+    expect(upsertIssueDocumentSchema.safeParse({ format: "markdown", body: `"${"x".repeat(max - 1)}"` }).success)
+      .toBe(false);
+  });
+
   it("clamps oversized requestDepth values on create", () => {
     const parsed = createIssueSchema.parse({
       title: "Clamp request depth",

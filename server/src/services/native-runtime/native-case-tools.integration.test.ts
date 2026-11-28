@@ -1,13 +1,21 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, caseAccessSources, caseDocuments, caseEvents, caseHandoffs, caseIssueLinks, cases, documents, heartbeatRuns, issues, pipelineCases, pipelines, pipelineStages, workflows } from "@paperclipai/db";
-import { SYSTEM_ISSUE_DOCUMENT_KEYS } from "@paperclipai/shared";
+import { handoffCaseSchema, SYSTEM_ISSUE_DOCUMENT_KEYS } from "@paperclipai/shared";
+import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { documentService } from "../documents.js";
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object") return `{${Object.entries(value).filter(([, item]) => item !== undefined)
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, item]) => `${JSON.stringify(key)}:${canonical(item)}`).join(",")}}`;
+  return JSON.stringify(value) ?? "null";
+}
 
 describe("native case tools through authenticated production routes", () => {
   let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
@@ -300,6 +308,46 @@ describe("native case tools through authenticated production routes", () => {
     await server.db.insert(caseAccessSources).values({ companyId: f.companyId, caseId: receipt.caseId, sourceKind: "issue", sourceId: f.blockerId });
     await server.db.update(issues).set({ visibility: "private", assigneeAgentId: null }).where(eq(issues.id, f.blockerId));
     await expect(later.execute({ tool: "create_case", callId: randomUUID(), arguments: input })).rejects.toThrow("Case not found");
+  });
+  it.each(["create_case", "handoff_case"])("replays oversized legacy JSON through %s without admitting new writes", async tool => {
+    const f = await fixture();
+    const body = JSON.stringify("x\n".repeat(70_000)), legacyBody = normalizeEscapedLineBreaks(body);
+    expect(body.length).toBe(210_002);
+    expect(legacyBody.length).toBe(140_002);
+    const handoff = (documentBody: string, idempotencyKey = "oversized-legacy") => ({
+      idempotencyKey, case: { create: { caseType: "receipt", title: "Check receipt", summary: "Validate the brief" } },
+      toAgentId: f.agentId, phase: "triage", instructions: "Read the brief", workflow_document_text: "Triage then verify.",
+      initialDocuments: [{ key: " BRIEF ", title: " Brief ", body: documentBody }],
+    });
+    const argumentsFor = (request: ReturnType<typeof handoff>) => tool === "handoff_case" ? request : {
+      idempotencyKey: request.idempotencyKey, ...request.case.create,
+      kickoff: { toAgentId: request.toAgentId, phase: request.phase, instructions: request.instructions },
+      workflow_document_text: request.workflow_document_text, initialDocuments: request.initialDocuments,
+    };
+    expect(handoffCaseSchema.safeParse(handoff(body)).success).toBe(false);
+    const fingerprint = createHash("sha256").update(canonical(handoffCaseSchema.parse(handoff(legacyBody)))).digest("hex");
+    const receipt = await f.call(tool, argumentsFor(handoff(legacyBody))) as { caseId: string; taskId: string; handoffId: string };
+    const oldDocument = await documentService(server.db).getIssueDocumentByKey(receipt.taskId, "brief");
+    expect(oldDocument).toMatchObject({ body: legacyBody, latestRevisionNumber: 1 });
+    const [versioned] = await server.db.select().from(caseHandoffs).where(eq(caseHandoffs.id, receipt.handoffId));
+    expect(versioned!.inputFingerprint).toBe(`v2:${fingerprint}`);
+    const snapshot = async () => ({ ...await f.snapshot(),
+      cases: await server.db.select().from(cases).where(eq(cases.companyId, f.companyId)),
+      handoffs: await server.db.select().from(caseHandoffs).where(eq(caseHandoffs.companyId, f.companyId)),
+      events: await server.db.select().from(caseEvents).where(eq(caseEvents.companyId, f.companyId)),
+      wakes: await server.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)),
+    });
+    const versionedSnapshot = await snapshot();
+    await expect(f.call(tool, argumentsFor(handoff(body)))).rejects.toMatchObject({ name: "ZodError" });
+    expect(await snapshot()).toEqual(versionedSnapshot);
+
+    await server.db.update(caseHandoffs).set({ inputFingerprint: fingerprint }).where(eq(caseHandoffs.id, receipt.handoffId));
+    const legacySnapshot = await snapshot();
+    expect(await f.call(tool, argumentsFor(handoff(body)))).toMatchObject({ ...receipt, replayed: true });
+    await expect(f.call(tool, argumentsFor(handoff(body, "oversized-fresh")))).rejects.toMatchObject({ name: "ZodError" });
+    expect(await documentService(server.db).getIssueDocumentByKey(receipt.taskId, "brief"))
+      .toMatchObject({ body: legacyBody, latestRevisionId: oldDocument!.latestRevisionId, latestRevisionNumber: 1 });
+    expect(await snapshot()).toEqual(legacySnapshot);
   });
   it("rejects unsupported fields and reads only explicit standalone cases in the authorized company", async () => {
     const f = await fixture();

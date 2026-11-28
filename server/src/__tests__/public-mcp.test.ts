@@ -18,6 +18,7 @@ import { activityLog, mcpEventAdmissions, mcpEventDeliveries, mcpEventSubscripti
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { createPublicMcpOAuth, publicMcpConfig, hashMcpSecret, DEVICE_GRANT, McpOAuthError } from "../services/public-mcp/oauth.js";
 import { McpApiError, createMcpApiDispatch, createPublicMcpExecutor, publicMcpCapabilities } from "../services/public-mcp/capabilities.js";
+import { stable } from "../services/public-mcp/contracts.js";
 import { publicMcpIngressRoutes, publicMcpManagementRoutes } from "../routes/public-mcp.js";
 import { authorizationService } from "../services/authorization.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -843,6 +844,89 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       expect(await f.call("paperclip_write_document", { ...a, requestId: randomUUID() })).toMatchObject({ outcome: "rejected", status: 409 });
       expect(await f.call("paperclip_read_document", { taskId: f.issue.id, key: "report" })).toHaveProperty("document.body", "Second revision");
       expect(await f.call("paperclip_list_document_revisions", { taskId: f.issue.id, key: "report" })).toHaveProperty("revisions");
+    } finally { await f.cleanup(); }
+  });
+
+  it("replays pre-upgrade document receipts without writing another revision", async () => {
+    const f = await expandedFixture();
+    try {
+      const body = JSON.stringify({ text: "First\nSecond" });
+      const legacyBody = body.replace(/\\n/g, "\n");
+      const args = { companyId: f.company.id, taskId: f.issue.id, requestId: randomUUID(), key: "legacy-json",
+        document: { format: "markdown", body, baseRevisionId: null } };
+      const legacyArgs = { ...args, document: { ...args.document, body: legacyBody } };
+      const first = await f.call("paperclip_write_document", legacyArgs);
+      await db.update(mcpMutationReceipts).set({ argumentsHash: hashMcpSecret(stable(legacyArgs)) })
+        .where(eq(mcpMutationReceipts.requestId, args.requestId));
+
+      expect(await f.call("paperclip_call_api", { operationId: "paperclip_write_document", arguments: args }))
+        .toEqual(first);
+      const saved = await documentService(db).getIssueDocumentByKey(f.issue.id, args.key);
+      expect(saved).toMatchObject({ body: legacyBody, latestRevisionNumber: 1 });
+      await expect(f.call("paperclip_write_document", {
+        ...args, document: { ...args.document, body: JSON.stringify({ text: "Different" }) },
+      })).rejects.toThrow("different arguments");
+    } finally { await f.cleanup(); }
+  });
+
+  it("keeps new literal JSON document retries strict even when legacy decoding would collide", async () => {
+    const f = await expandedFixture();
+    try {
+      const body = JSON.stringify({ text: "First\nSecond" });
+      const args = { taskId: f.issue.id, requestId: randomUUID(), key: "literal-json",
+        document: { format: "markdown", body, baseRevisionId: null } };
+      const first = await f.call("paperclip_write_document", args);
+      expect(first).toHaveProperty("document.body", body);
+      expect(await f.call("paperclip_write_document", args)).toEqual(first);
+      await expect(f.call("paperclip_write_document", {
+        ...args, document: { ...args.document, body: JSON.stringify({ text: "First\rSecond" }) },
+      })).rejects.toThrow("different arguments");
+      expect(await documentService(db).getIssueDocumentByKey(f.issue.id, args.key))
+        .toMatchObject({ body, latestRevisionNumber: 1 });
+    } finally { await f.cleanup(); }
+  });
+
+  it("replays an old document receipt above the new literal-size limit but rejects a fresh write", async () => {
+    const f = await expandedFixture();
+    try {
+      const body = JSON.stringify("x\n".repeat(180_000));
+      const legacyBody = body.replace(/\\n/g, "\n");
+      expect(body.length).toBeGreaterThan(524_288);
+      expect(legacyBody.length).toBeLessThan(524_288);
+      const args = { companyId: f.company.id, taskId: f.issue.id, requestId: randomUUID(), key: "legacy-limit",
+        document: { format: "markdown", body, baseRevisionId: null } };
+      const legacyArgs = { ...args, document: { ...args.document, body: legacyBody } };
+      const first = await f.call("paperclip_write_document", legacyArgs);
+      await db.update(mcpMutationReceipts).set({ argumentsHash: hashMcpSecret(stable(legacyArgs)) })
+        .where(eq(mcpMutationReceipts.requestId, args.requestId));
+      expect(await f.call("paperclip_write_document", args)).toEqual(first);
+      expect(await documentService(db).getIssueDocumentByKey(f.issue.id, args.key))
+        .toMatchObject({ body: legacyBody, latestRevisionNumber: 1 });
+
+      const freshId = randomUUID();
+      await expect(f.call("paperclip_write_document", { ...args, requestId: freshId })).rejects.toThrow();
+      expect(await db.select().from(mcpMutationReceipts).where(eq(mcpMutationReceipts.requestId, freshId)))
+        .toHaveLength(0);
+    } finally { await f.cleanup(); }
+  });
+
+  it.each(["versioned", "legacy", "oversized legacy"])("rechecks task access before a %s document receipt replay", async kind => {
+    const f = await expandedFixture();
+    try {
+      const body = JSON.stringify("x\n".repeat(kind === "oversized legacy" ? 180_000 : 2));
+      const legacy = kind !== "versioned", legacyBody = body.replace(/\\n/g, "\n");
+      const args = { companyId: f.company.id, taskId: f.issue.id, requestId: randomUUID(), key: "private-receipt",
+        document: { format: "markdown", body, baseRevisionId: null } };
+      const storedArgs = legacy ? { ...args, document: { ...args.document, body: legacyBody } } : args;
+      const first = await f.call("paperclip_write_document", storedArgs);
+      if (legacy) await db.update(mcpMutationReceipts).set({ argumentsHash: hashMcpSecret(stable(storedArgs)) })
+        .where(eq(mcpMutationReceipts.requestId, args.requestId));
+      expect(await f.call("paperclip_write_document", args)).toEqual(first);
+      await makePrivate(f);
+      await expect(f.call("paperclip_read_task", { taskId: f.issue.id })).rejects.toMatchObject({ status: 404 });
+      expect(await f.call("paperclip_write_document", args).then(() => 200, error => error.status)).toBe(404);
+      expect(await documentService(db).getIssueDocumentByKey(f.issue.id, args.key))
+        .toMatchObject({ body: storedArgs.document.body, latestRevisionNumber: 1 });
     } finally { await f.cleanup(); }
   });
 

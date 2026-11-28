@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import express from "express";
@@ -6,6 +6,8 @@ import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { activityLog, agentApiKeys, agentWakeupRequests, agents, authSessions, authUsers, boardApiKeys, companyMemberships, principalPermissionGrants, caseAccessSources, caseEvents, caseHandoffs, caseIssueLinks, cases, companies, createDb, documentRevisions, documents, dotAgentBindings, heartbeatRuns, issueComments, issueDocuments, issues, issueWorkProducts } from "@paperclipai/db";
+import { handoffCaseSchema } from "@paperclipai/shared";
+import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { caseHandoffRoutes } from "../routes/case-handoffs.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -26,6 +28,14 @@ import type { AuthorizationActor } from "./authorization.js";
 import { recoveryService } from "./recovery/service.js";
 import { enrichCaseWork } from "./case-work-summary.js";
 import { workflowService } from "./workflows.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "./delivery-work-notifications.js";
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object") return `{${Object.entries(value).filter(([, item]) => item !== undefined)
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, item]) => `${JSON.stringify(key)}:${canonical(item)}`).join(",")}}`;
+  return JSON.stringify(value) ?? "null";
+}
 
 describe("durable same-task case handoffs", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -352,6 +362,93 @@ describe("durable same-task case handoffs", () => {
     expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "issue.document_created")))).toHaveLength(3);
     await expect(f.service.handoff(f.companyId, board, { ...input,
       initialDocuments: [{ key: "brief", title: "Brief", body: "Changed" }] })).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("replays legacy receipts using the original initial-document normalization without repeating writes", async () => {
+    const f = await fixture();
+    const body = '{"text":"first\\nsecond"}';
+    const input = { ...f.input, initialDocuments: [{ key: " Brief ", title: " Brief ", body }] };
+    const parsed = handoffCaseSchema.parse(input);
+    if (parsed.to === "done") throw new Error("Expected agent handoff");
+    const legacyInput = { ...parsed, initialDocuments: parsed.initialDocuments!.map(doc => ({
+      ...doc, body: normalizeEscapedLineBreaks(doc.body),
+    })) };
+    const legacyFingerprint = createHash("sha256").update(canonical(legacyInput)).digest("hex");
+    expect(legacyFingerprint).not.toBe(createHash("sha256").update(canonical(parsed)).digest("hex"));
+
+    const first = await f.service.handoff(f.companyId, board, { ...input,
+      initialDocuments: [{ ...input.initialDocuments[0]!, body: normalizeEscapedLineBreaks(body) }] });
+    const oldDocument = await documentService(db).getIssueDocumentByKey(first.taskId, "brief");
+    expect(oldDocument).toMatchObject({ body: normalizeEscapedLineBreaks(body), latestRevisionNumber: 1 });
+    await db.update(caseHandoffs).set({ inputFingerprint: legacyFingerprint }).where(eq(caseHandoffs.id, first.handoffId));
+    expect(await f.service.handoff(f.companyId, board, input))
+      .toMatchObject({ handoffId: first.handoffId, taskId: first.taskId, replayed: true });
+    expect(await documentService(db).getIssueDocumentByKey(first.taskId, "brief"))
+      .toMatchObject({ body: oldDocument!.body, latestRevisionId: oldDocument!.latestRevisionId, latestRevisionNumber: 1 });
+    await expect(f.service.handoff(f.companyId, board, { ...input, instructions: "Different" }))
+      .rejects.toMatchObject({ status: 409 });
+    expect((await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, first.handoffId)))[0]!.inputFingerprint).toBe(legacyFingerprint);
+    expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.companyId, f.companyId))).toHaveLength(1);
+    expect(await db.select().from(documentRevisions).where(eq(documentRevisions.companyId, f.companyId))).toHaveLength(2);
+  });
+
+  it("replays an oversized legacy JSON body through REST without admitting fresh or versioned writes", async () => {
+    const f = await fixture();
+    const body = JSON.stringify("x\n".repeat(70_000));
+    const legacyBody = normalizeEscapedLineBreaks(body);
+    const input = { ...f.input, initialDocuments: [{ key: "brief", title: "Brief", body }] };
+    const legacyInput = { ...input, initialDocuments: [{ key: "brief", title: "Brief", body: legacyBody }] };
+    expect(body.length).toBe(210_002);
+    expect(legacyBody.length).toBe(140_002);
+    expect(handoffCaseSchema.safeParse(input).success).toBe(false);
+    const legacyFingerprint = createHash("sha256").update(canonical(handoffCaseSchema.parse(legacyInput))).digest("hex");
+    const first = await f.service.handoff(f.companyId, board, legacyInput);
+    const oldDocument = await documentService(db).getIssueDocumentByKey(first.taskId, "brief");
+    expect(oldDocument).toMatchObject({ body: legacyBody, latestRevisionNumber: 1 });
+
+    const app = express(); app.use(express.json({ limit: "1mb" })); app.use((req, _res, next) => { req.actor = board; next(); });
+    app.use("/api", caseHandoffRoutes(db)); app.use(errorHandler);
+    const endpoint = `/api/companies/${f.companyId}/case-handoffs`;
+    const wake = vi.fn();
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.caseHandoffs, wake);
+    try {
+      await request(app).post(endpoint).send(input).expect(400);
+      await db.update(caseHandoffs).set({ inputFingerprint: legacyFingerprint }).where(eq(caseHandoffs.id, first.handoffId));
+      const replay = await request(app).post(endpoint).send(input).expect(200);
+      expect(replay.body).toMatchObject({ handoffId: first.handoffId, taskId: first.taskId, replayed: true });
+      expect(await documentService(db).getIssueDocumentByKey(first.taskId, "brief"))
+        .toMatchObject({ body: legacyBody, latestRevisionId: oldDocument!.latestRevisionId, latestRevisionNumber: 1 });
+      expect((await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, first.handoffId)))[0]!.inputFingerprint).toBe(legacyFingerprint);
+      expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.companyId, f.companyId))).toHaveLength(1);
+      expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toHaveLength(1);
+      expect(await db.select().from(documentRevisions).where(eq(documentRevisions.companyId, f.companyId))).toHaveLength(2);
+
+      const fresh = await fixture();
+      await request(app).post(`/api/companies/${fresh.companyId}/case-handoffs`)
+        .send({ ...input, idempotencyKey: randomUUID(), toAgentId: fresh.triage }).expect(400);
+      expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.companyId, fresh.companyId))).toHaveLength(0);
+      expect(await db.select().from(issues).where(eq(issues.companyId, fresh.companyId))).toHaveLength(0);
+      expect(wake).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("uses strict versioned fingerprints for new JSON document bodies", async () => {
+    const f = await fixture();
+    const body = '{"text":"first\\nsecond"}', differentBody = '{"text":"first\\r\\nsecond"}';
+    expect(JSON.parse(body)).not.toEqual(JSON.parse(differentBody));
+    expect(normalizeEscapedLineBreaks(body)).toBe(normalizeEscapedLineBreaks(differentBody));
+    const input = { ...f.input, initialDocuments: [{ key: "brief", title: "Brief", body }] };
+    const first = await f.service.handoff(f.companyId, board, input);
+    const [receipt] = await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, first.handoffId));
+    expect(receipt!.inputFingerprint).toBe(`v2:${createHash("sha256").update(canonical(handoffCaseSchema.parse(input))).digest("hex")}`);
+    expect(await documentService(db).getIssueDocumentByKey(first.taskId, "brief")).toMatchObject({ body, latestRevisionNumber: 1 });
+    expect(await f.service.handoff(f.companyId, board, input)).toMatchObject({ handoffId: first.handoffId, replayed: true });
+    await expect(f.service.handoff(f.companyId, board, { ...input, initialDocuments: [{ ...input.initialDocuments[0]!, body: differentBody }] }))
+      .rejects.toMatchObject({ status: 409 });
+    expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.companyId, f.companyId))).toHaveLength(1);
+    expect(await db.select().from(documentRevisions).where(eq(documentRevisions.companyId, f.companyId))).toHaveLength(2);
   });
 
   it("starts a passive case with documents without making another case", async () => {

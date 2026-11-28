@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
 import { mcpAgentModelConfig } from "./agent-config.js";
 import {
   updateIssueSchema, upsertIssueDocumentSchema, updateAgentSchema, upsertAgentInstructionsFileSchema,
@@ -77,6 +78,17 @@ export const expandedMcpCapabilities: Capability[] = [
     name: "paperclip_write_document", write: true, destructive: true,
     description: "Create or update a durable Markdown task document. Read it first and supply latestRevisionId as baseRevisionId; use null only for a new document. A stale revision is rejected. For videos or binary files use paperclip_get_upload_url.",
     schema: z.object({ ...task, requestId, key, document: upsertIssueDocumentSchema.extend({ baseRevisionId: z.uuid().nullable() }).strict() }).strict(),
+    receiptIdentity: {
+      version: "document-json-v2",
+      legacyInput: input => {
+        const args = object(input);
+        const document = object(args.document);
+        return typeof document.body === "string"
+          ? { ...args, document: { ...document, body: normalizeEscapedLineBreaks(document.body) } }
+          : input;
+      },
+      authorizeReplay: (p, a, api) => api(p, "GET", `/issues/${pathId(a.taskId)}`),
+    },
     run: async (p, a, api) => ({ document: pick(await api(p, "PUT", `/issues/${pathId(a.taskId)}/documents/${pathId(a.key)}`, a.document), documentFields) }),
   },
   {

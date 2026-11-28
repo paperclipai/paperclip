@@ -37,5 +37,7 @@ export const stable = (v: unknown): string => JSON.stringify(v, (_k, value) => {
 
 export type Capability = {
   name: string; description: string; schema: z.ZodObject; write?: boolean; configure?: boolean; destructive?: boolean; ephemeral?: boolean;
+  receiptIdentity?: { version: string; legacyInput: (input: unknown) => unknown;
+    authorizeReplay: (p: McpPrincipal, args: Record<string, unknown>, api: ApiDispatch) => Promise<unknown> };
   run: (p: McpPrincipal, args: Record<string, unknown>, api: ApiDispatch, origin: string, transfers?: PublicMcpTransfers) => Promise<Record<string, unknown>>;
 };

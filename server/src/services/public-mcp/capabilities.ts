@@ -188,7 +188,13 @@ export function createPublicMcpExecutor(db: Db, oauth: PublicMcpOAuth, api: ApiD
     }
     const capability = publicMcpCapabilities.find((c) => c.name === name);
     if (!capability) throw new McpCapabilityError("Unknown Paperclip operation.");
-    const args = capability.schema.parse(input);
+    const parsed = capability.schema.safeParse(input);
+    const identity = capability.receiptIdentity;
+    const legacy = identity ? capability.schema.safeParse(identity.legacyInput(input)) : undefined;
+    let args: Record<string, unknown>;
+    if (parsed.success) args = parsed.data;
+    else if (legacy?.success && !capability.ephemeral && (capability.write || capability.configure)) args = legacy.data;
+    else throw parsed.error;
     if (args.companyId !== undefined && args.companyId !== principal.grant.companyId) throw new McpCapabilityError("Company does not match the authorized connection.");
     if (!principal.grant.scopes.includes("paperclip:read")) throw new McpCapabilityError("Read permission is required.");
     if (!capability.write && !capability.configure) return capability.run(principal, args, api, oauth.config.origin, transfers);
@@ -197,11 +203,23 @@ export function createPublicMcpExecutor(db: Db, oauth: PublicMcpOAuth, api: ApiD
     if (capability.ephemeral) return capability.run(principal, args, api, oauth.config.origin, transfers);
 
     const key = { grantId: principal.grant.id, userId: principal.grant.userId, operation: name, requestId: String(args.requestId) };
-    const argumentsHash = hashMcpSecret(stable(args));
+    if (!parsed.success) {
+      const [existing] = await db.select().from(mcpMutationReceipts).where(and(eq(mcpMutationReceipts.companyId, principal.grant.companyId), eq(mcpMutationReceipts.userId, principal.grant.userId), eq(mcpMutationReceipts.operation, name), eq(mcpMutationReceipts.requestId, key.requestId)));
+      if (!existing || !/^[a-f0-9]{64}$/.test(existing.argumentsHash)
+        || existing.argumentsHash !== hashMcpSecret(stable(args))) throw parsed.error;
+      await identity!.authorizeReplay(principal, args, api);
+      if (existing.status === "completed" && existing.result) return existing.result;
+      return { outcome: "unknown", requestId: key.requestId, message: "This action is in progress or its outcome is unknown. Inspect tasks/comments in Paperclip before taking another action. Do not retry with a new requestId." };
+    }
+    const digest = hashMcpSecret(stable(args));
+    const argumentsHash = identity ? `${identity.version}:${digest}` : digest;
     const [receipt] = await db.insert(mcpMutationReceipts).values({ ...key, companyId: principal.grant.companyId, argumentsHash }).onConflictDoNothing().returning();
     if (!receipt) {
       const [existing] = await db.select().from(mcpMutationReceipts).where(and(eq(mcpMutationReceipts.companyId, principal.grant.companyId), eq(mcpMutationReceipts.userId, principal.grant.userId), eq(mcpMutationReceipts.operation, name), eq(mcpMutationReceipts.requestId, key.requestId)));
-      if (!existing || existing.argumentsHash !== argumentsHash) throw new McpCapabilityError("requestId was already used with different arguments.");
+      const legacyMatch = existing && legacy?.success && /^[a-f0-9]{64}$/.test(existing.argumentsHash)
+        && existing.argumentsHash === hashMcpSecret(stable(legacy.data));
+      if (!existing || (existing.argumentsHash !== argumentsHash && !legacyMatch)) throw new McpCapabilityError("requestId was already used with different arguments.");
+      await identity?.authorizeReplay(principal, args, api);
       if (existing.status === "completed" && existing.result) return existing.result;
       return { outcome: "unknown", requestId: key.requestId, message: "This action is in progress or its outcome is unknown. Inspect tasks/comments in Paperclip before taking another action. Do not retry with a new requestId." };
     }

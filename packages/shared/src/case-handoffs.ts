@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { issueDocumentKeySchema, upsertIssueDocumentSchema } from "./validators/issue.js";
+import { normalizeEscapedLineBreaks } from "./validators/text.js";
 
 /** Preserve the author's workflow text; blank text cannot define a workflow. */
 export const caseWorkflowDocumentTextSchema = z.string().min(1).max(200_000).regex(/\S/, "Workflow document text must not be blank")
@@ -22,6 +23,17 @@ export const caseInitialDocumentsSchema = z.array(caseInitialDocumentSchema).max
   }
   if (bodyCharacters > 200_000) ctx.addIssue({ code: "custom", message: "Initial document bodies must total at most 200000 characters" });
 });
+
+export function normalizeLegacyCaseInitialDocumentBodies(input: unknown): unknown {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  const value = input as Record<string, unknown>;
+  if (!Array.isArray(value.initialDocuments)) return input;
+  return { ...value, initialDocuments: value.initialDocuments.map(document => {
+    if (!document || typeof document !== "object" || Array.isArray(document)) return document;
+    const item = document as Record<string, unknown>;
+    return typeof item.body === "string" ? { ...item, body: normalizeEscapedLineBreaks(item.body) } : document;
+  }) };
+}
 export type CaseInitialDocument = z.infer<typeof caseInitialDocumentSchema>;
 
 export const CASE_HANDOFF_STATES = ["awaiting_release", "pending_dispatch", "delivered", "awaiting_completion", "completed", "cancelled"] as const;
