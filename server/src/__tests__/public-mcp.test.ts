@@ -8,7 +8,7 @@ import { projectRoutes } from "../routes/projects.js";
 import { agentRoutes } from "../routes/agents.js";
 import { companySkillRoutes } from "../routes/company-skills.js";
 import { MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
-import { mcpAttachmentUploads, mcpFileTickets, principalPermissionGrants, heartbeatRuns, issueAccessGrants } from "@paperclipai/db";
+import { mcpAttachmentUploads, mcpFileTickets, principalPermissionGrants, heartbeatRuns, issueAccessGrants, issueRecoveryActions } from "@paperclipai/db";
 import { createHmac, createHash, randomBytes, randomUUID } from "node:crypto";
 import express, { type Request } from "express";
 import request from "supertest";
@@ -921,7 +921,14 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       const first = await f.call("paperclip_write_document", storedArgs);
       if (legacy) await db.update(mcpMutationReceipts).set({ argumentsHash: hashMcpSecret(stable(storedArgs)) })
         .where(eq(mcpMutationReceipts.requestId, args.requestId));
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issue.id));
+      const [recovery] = await db.insert(issueRecoveryActions).values({ companyId: f.company.id, sourceIssueId: f.issue.id,
+        kind: "active_run_watchdog", ownerType: "board", cause: "execution_requires_reconciliation",
+        fingerprint: randomUUID(), nextAction: "Inspect the original execution." }).returning();
+      const activity = await db.select().from(activityLog).where(eq(activityLog.entityId, f.issue.id));
       expect(await f.call("paperclip_write_document", args)).toEqual(first);
+      expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, recovery!.id))).toEqual([recovery]);
+      expect(await db.select().from(activityLog).where(eq(activityLog.entityId, f.issue.id))).toEqual(activity);
       await makePrivate(f);
       await expect(f.call("paperclip_read_task", { taskId: f.issue.id })).rejects.toMatchObject({ status: 404 });
       expect(await f.call("paperclip_write_document", args).then(() => 200, error => error.status)).toBe(404);

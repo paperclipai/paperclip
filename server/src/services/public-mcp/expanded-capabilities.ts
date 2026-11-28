@@ -87,7 +87,7 @@ export const expandedMcpCapabilities: Capability[] = [
           ? { ...args, document: { ...document, body: normalizeEscapedLineBreaks(document.body) } }
           : input;
       },
-      authorizeReplay: (p, a, api) => api(p, "GET", `/issues/${pathId(a.taskId)}`),
+      authorizeReplay: (p, a, api) => api(p, "GET", `/issues/${pathId(a.taskId)}?view=core`),
     },
     run: async (p, a, api) => ({ document: pick(await api(p, "PUT", `/issues/${pathId(a.taskId)}/documents/${pathId(a.key)}`, a.document), documentFields) }),
   },
