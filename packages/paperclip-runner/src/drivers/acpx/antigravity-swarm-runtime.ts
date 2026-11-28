@@ -10,7 +10,7 @@ import { antigravityOutsideChange } from "./antigravity-swarm-paths.js";
 import { antigravityAccountDigest, antigravitySwarmChannelLabel, antigravitySwarmLogFile } from "./antigravity-swarm-route.js";
 import {
   ANTIGRAVITY_CLI_SESSION_MODE, ANTIGRAVITY_SWARM_MCP_SERVER, ANTIGRAVITY_SWARM_MODE, AntigravitySwarmError,
-  antigravitySwarmWorkspaceEscape, classifyAntigravityRefusalText, createAntigravitySwarmGuard,
+  antigravitySelections, antigravitySwarmWorkspaceEscape, classifyAntigravityRefusalText, createAntigravitySwarmGuard,
   type AntigravitySwarmReceipt,
 } from "./antigravity-swarm-guard.js";
 import { GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL, GENERATED_ANTIGRAVITY_SWARM_ENVELOPE_SCHEMA, GENERATED_ANTIGRAVITY_SWARM_REQUEST_FIELD, GENERATED_ANTIGRAVITY_SWARM_REQUEST_MAX_CHARS } from "./generated-sidecar-contract.js";
@@ -374,7 +374,13 @@ export async function openAntigravitySwarmRuntime(
   const home = options.launchEnvironment.HOME ?? userInfo().homedir;
   const instructions = [options.systemInstructions, ANTIGRAVITY_SWARM_INSTRUCTIONS].filter(Boolean).join("\n\n");
   const channel = options.antigravitySwarm?.channel ?? GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL;
-  const guard = createAntigravitySwarmGuard({ model, instructions, workspace: options.cwd, channel });
+  const guard = createAntigravitySwarmGuard({
+    model,
+    instructions,
+    workspace: options.cwd,
+    channel,
+    allowSkipPermissionsDefaultMode: options.permissionMode === "approve-all",
+  });
 
   options.assertWorkspaceHeld?.();
   const lifetime = options.credentialFenceFds && options.activateCredentialFenceOwner
@@ -461,7 +467,10 @@ export async function openAntigravitySwarmRuntime(
     }
     await stage("session");
     sessionId = guard.sessionResult(opened);
-    await connection.request("session/set_mode", { sessionId, modeId: ANTIGRAVITY_CLI_SESSION_MODE }, requestTimeoutMs);
+    const targetMode = guard.targetMode();
+    if (targetMode !== "default" || antigravitySelections(opened).get("mode") !== "default") {
+      await connection.request("session/set_mode", { sessionId, modeId: targetMode }, requestTimeoutMs);
+    }
     await waitForReadback(() => guard.bindMode());
     await stage("mode");
     await connection.request("session/set_model", { sessionId, modelId: model }, requestTimeoutMs);

@@ -711,11 +711,11 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
         <p className="px-2 text-xs text-muted-foreground">
           {optionalHostedGoogleRedirect
             ? <>Finish signing in in the Antigravity browser window, then return here. If your browser is on another machine and the <code className="font-mono">127.0.0.1</code> redirect page won’t load, copy the full URL from your address bar and paste it below.</>
-            : <>After signing in to Antigravity, your browser will redirect to a <code className="font-mono">127.0.0.1</code> page that won’t load. Copy the full URL from your browser’s address bar and paste it below.</>}
+            : <>After signing in to Antigravity, copy the authorization code or full callback URL from your browser and paste it below.</>}
         </p>
         <OnboardingCardField
-          label="Antigravity redirect URL"
-          placeholder="Paste http://127.0.0.1:... URL here"
+          label="Antigravity authorization code or callback URL"
+          placeholder="Paste authorization code or callback URL here"
           className={cn(ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS)}
           value={browserCode}
           onChange={(value) => {

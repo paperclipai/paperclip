@@ -54,6 +54,7 @@ import { createCursorInstructionAdmission } from "./cursor-instructions.js";
 import { antigravitySavedStateIncompatible, createAntigravityAdmission } from "./antigravity-admission.js";
 import { ANTIGRAVITY_PAPERCLIP_MCP_SERVER, antigravityPlanModeAllows } from "./antigravity-plan-mode.js";
 import { createAcpxModeBinding } from "./provider-mode.js";
+import { openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
 import { openAntigravitySwarmRuntime } from "./antigravity-swarm-runtime.js";
 import { isAntigravitySwarmRoute } from "./antigravity-swarm-route.js";
 import { isAcpPromptRequest, type AcpxTurnDispatchJournal } from "./turn-dispatch-journal.js";
@@ -226,9 +227,11 @@ export async function openQualifiedAcpxRuntime(
   // tree when Node cannot safely signal a verified provider process group.
   assertVerifiedAcpxProviderPlatform(dependencies.platform ?? process.platform);
   options.signal?.throwIfAborted();
-  // A trusted /swarm turn runs the pinned Antigravity CLI through its own
-  // verified ACP client (antigravity-swarm-runtime.ts), never through ACPX.
+  // Antigravity runs Google's pinned `agy acp` CLI directly (never through ACPX):
+  // trusted `/swarm` turns use `antigravity-swarm-runtime.ts`, and ordinary turns
+  // use `antigravity-acp-runtime.ts`.
   if (isAntigravitySwarmRoute(options.profile.agent, options.mode)) return openAntigravitySwarmRuntime(options);
+  if (options.profile.agent === "antigravity" && !dependencies.createRuntime) return openAntigravityAcpRuntime(options);
   const credentialFenceFds = options.credentialFenceFds;
   if (
     !Array.isArray(credentialFenceFds) ||

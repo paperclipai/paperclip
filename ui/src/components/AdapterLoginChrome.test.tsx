@@ -312,9 +312,9 @@ describe("session replay", () => {
     expect(link!.getAttribute("target")).toBe("_blank");
     expect(link!.getAttribute("rel")).toBe("noreferrer noopener");
     expect(container.textContent).toContain("Sign in to Antigravity");
-    expect(container.textContent).toContain("127.0.0.1");
+    expect(container.textContent).toContain("authorization code or full callback URL");
 
-    const input = container.querySelector('input[aria-label="Antigravity redirect URL"]') as HTMLInputElement | null;
+    const input = container.querySelector('input[aria-label="Antigravity authorization code or callback URL"]') as HTMLInputElement | null;
     expect(input).not.toBeNull();
     expect(input!.getAttribute("autocomplete")).toBe("off");
     expect(input!.getAttribute("spellcheck")).toBe("false");
@@ -330,7 +330,7 @@ describe("session replay", () => {
     await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("does not match"));
     expect(submitCode).toHaveBeenCalledWith("http://127.0.0.1:41234/?state=bad&code=abc");
     // Input stays open after a retryable bad paste.
-    const retryInput = container.querySelector('input[aria-label="Antigravity redirect URL"]') as HTMLInputElement | null;
+    const retryInput = container.querySelector('input[aria-label="Antigravity authorization code or callback URL"]') as HTMLInputElement | null;
     expect(retryInput).not.toBeNull();
 
     await act(async () => {
@@ -354,7 +354,7 @@ describe("session replay", () => {
         }}
       />,
     );
-    expect(container.querySelector('input[aria-label="Antigravity redirect URL"]')).toBeNull();
+    expect(container.querySelector('input[aria-label="Antigravity authorization code or callback URL"]')).toBeNull();
     expect(container.textContent).toContain("Finish signing in in the Antigravity browser window");
   });
 

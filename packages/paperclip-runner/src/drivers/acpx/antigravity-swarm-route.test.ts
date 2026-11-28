@@ -42,11 +42,14 @@ describe("Antigravity swarm route selection", () => {
       "--gemini-dir", "/home/run/antigravity-cli", "--log-file", "/home/run/antigravity-cli/cli.log",
       "--cloud_code_endpoint", "https://cloudcode-pa.googleapis.com", "--disable-telemetry",
     ]);
+    expect(antigravitySwarmArguments("/home/run/antigravity-cli", "provider_default", { dangerouslySkipPermissions: true })).toEqual([
+      "--dangerously-skip-permissions", "--gemini-dir", "/home/run/antigravity-cli", "--log-file", "/home/run/antigravity-cli/cli.log", "--disable-telemetry",
+    ]);
     const environment = antigravitySwarmLaunchEnvironment(
       { HOME: "/private/home", GEMINI_HOME: "/private", AGY_ACP_FORCE_FILE_STORAGE: "1", PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: "s", GEMINI_API_KEY: "k", PATH: "/usr/bin" },
       { agentHomeDirectory: "/private", platform: "linux" });
-    expect(environment).toEqual({ HOME: "/private/home", PATH: "/usr/bin", AGY_CLI_DISABLE_AUTO_UPDATE: "1" });
-    expect(antigravitySwarmLaunchEnvironment({ HOME: "/private/home" }, { agentHomeDirectory: "/private", platform: "darwin", realHome: "/Users/owner" }).HOME).toBe("/Users/owner");
+    expect(environment).toEqual({ HOME: "/private/home", PATH: "/usr/bin", AGY_CLI_DISABLE_AUTO_UPDATE: "1", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" });
+    expect(antigravitySwarmLaunchEnvironment({ HOME: "/private/home" }, { agentHomeDirectory: "/private", platform: "darwin", realHome: "/Users/owner" }).HOME).toBe("/private/home");
   });
 
   it("reads the channel and the connection account digest the controller bound to the credential, defaulting safely", () => {
