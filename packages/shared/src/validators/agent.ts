@@ -72,13 +72,14 @@ export const createAgentInstructionsBundleSchema = z.object({
   }),
 });
 
-export const agentRuntimeConfigSchema = z.object({
-  aiConnection: aiConnectionBindingSchema.optional(),
+const agentRuntimeConfigFields = {
   cloudTrialInference: z.boolean().optional(),
   debug: z.object({
     providerTrace: z.literal("raw").optional(),
   }).strict().optional(),
-}).catchall(z.unknown()).superRefine((value, ctx) => {
+};
+
+function rejectRuntimeConfigModelProfiles(value: Record<string, unknown>, ctx: z.RefinementCtx) {
   if (Object.prototype.hasOwnProperty.call(value, "modelProfiles")) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -86,7 +87,17 @@ export const agentRuntimeConfigSchema = z.object({
       message: "runtimeConfig.modelProfiles is no longer supported",
     });
   }
-});
+}
+
+export const agentRuntimeConfigSchema = z.object({
+  aiConnection: aiConnectionBindingSchema.optional(),
+  ...agentRuntimeConfigFields,
+}).catchall(z.unknown()).superRefine(rejectRuntimeConfigModelProfiles);
+
+const agentRuntimeConfigPatchSchema = z.object({
+  aiConnection: aiConnectionBindingSchema.nullable().optional(),
+  ...agentRuntimeConfigFields,
+}).catchall(z.unknown()).superRefine(rejectRuntimeConfigModelProfiles);
 
 export const createAgentSchema = z.object({
   setupId: z.string().guid().optional(),
@@ -177,6 +188,7 @@ export const updateAgentSchema = objectWithoutDefaults(
   .partial()
   .extend({
     permissions: z.never().optional(),
+    runtimeConfig: agentRuntimeConfigPatchSchema.optional(),
     runtimeSettings: agentRuntimeSettingsPatchSchema.optional(),
     replaceAdapterConfig: z.boolean().optional(),
     expectedConfigurationRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),

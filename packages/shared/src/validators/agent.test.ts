@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resetAgentSessionSchema, updateAgentSchema } from "./agent.js";
+import { agentRuntimeConfigSchema, createAgentSchema, resetAgentSessionSchema, updateAgentSchema } from "./agent.js";
 
 describe("agent update schema", () => {
   it.each(["paused", "idle", "terminated"])("accepts lifecycle status request %s", status => {
@@ -21,6 +21,19 @@ describe("agent update schema", () => {
   });
   it("accepts profile and budget limit changes", () => {
     expect(updateAgentSchema.parse({ name: "Renamed", budgetMonthlyCents: 100 })).toEqual({ name: "Renamed", budgetMonthlyCents: 100 });
+  });
+  it("accepts an explicit null aiConnection so a pin can be cleared", () => {
+    const result = updateAgentSchema.safeParse({ runtimeConfig: { aiConnection: null } });
+    expect(result.success).toBe(true);
+    if (result.success) expect(result.data.runtimeConfig?.aiConnection).toBeNull();
+  });
+  it("rejects a non-object aiConnection value", () => {
+    const result = updateAgentSchema.safeParse({ runtimeConfig: { aiConnection: "anthropic" } });
+    expect(result.success).toBe(false);
+  });
+  it("keeps a null aiConnection out of create and stored runtime configs", () => {
+    expect(createAgentSchema.safeParse({ name: "New", adapterType: "process", runtimeConfig: { aiConnection: null } }).success).toBe(false);
+    expect(agentRuntimeConfigSchema.safeParse({ aiConnection: null }).success).toBe(false);
   });
 });
 
