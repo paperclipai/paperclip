@@ -1085,8 +1085,10 @@ describe("grok_local execute", () => {
       const root = await makeTempRoot();
       const fixture = createPromptContextFixture();
       let deliveredPrompt = "";
-      runProcessMock.mockImplementation(async (_runId, _target, _command, args) => {
-        deliveredPrompt = String(args.at(-1) ?? "");
+      let seenArgs: string[] = [];
+      runProcessMock.mockImplementation(async (_runId, _target, _command, args, options) => {
+        seenArgs = args as string[];
+        deliveredPrompt = String(options?.stdin ?? "");
         return makeSuccessfulRunResult();
       });
 
@@ -1095,6 +1097,8 @@ describe("grok_local execute", () => {
 
       await execute(ctx);
 
+      expect(seenArgs.at(-1)).toBe("--single");
+      expect(seenArgs).not.toContain(fixture.paperclipTaskMarkdownAssignment);
       expect(deliveredPrompt).toContain(fixture.paperclipTaskMarkdownAssignment);
       expect(deliveredPrompt.indexOf("Append the same ledger entry.")).toBeLessThan(
         deliveredPrompt.lastIndexOf("Append the same ledger entry."),
@@ -1108,12 +1112,34 @@ describe("grok_local execute", () => {
       expect(deliveredPrompt).toContain("Change the final scope to the launch checklist.");
     });
 
+    it("pipes a prompt larger than Linux MAX_ARG_STRLEN on stdin instead of argv", async () => {
+      const root = await makeTempRoot();
+      const oversized = "H".repeat(140 * 1024);
+      let seenArgs: string[] = [];
+      let seenStdin = "";
+      runProcessMock.mockImplementation(async (_runId, _target, _command, args, options) => {
+        seenArgs = args as string[];
+        seenStdin = String(options?.stdin ?? "");
+        return makeSuccessfulRunResult();
+      });
+
+      const ctx = await makeCtx("run-e2big-stdin", root);
+      ctx.context = { paperclipSessionHandoffMarkdown: oversized };
+      await execute(ctx);
+
+      expect(seenArgs.at(-1)).toBe("--single");
+      expect(seenArgs.some((value) => value.length >= 64 * 1024)).toBe(false);
+      expect(seenArgs).not.toContain(oversized);
+      expect(seenStdin).toContain(oversized);
+    });
+
     it("retries a stale session with the full assignment and wake context", async () => {
       const root = await makeTempRoot();
       const fixture = createPromptContextFixture();
       const prompts: string[] = [];
-      runProcessMock.mockImplementation(async (_runId, _target, _command, args) => {
-        prompts.push(String(args.at(-1) ?? ""));
+      runProcessMock.mockImplementation(async (_runId, _target, _command, args, options) => {
+        expect((args as string[]).at(-1)).toBe("--single");
+        prompts.push(String(options?.stdin ?? ""));
         if (prompts.length === 1) {
           return { exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: "unknown session sess-stale" };
         }

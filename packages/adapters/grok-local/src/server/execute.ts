@@ -541,7 +541,9 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     }
 
     const commandNotes = (() => {
-      const notes: string[] = ["Prompt is passed to Grok via --single in headless mode."];
+      const notes: string[] = [
+        "Prompt is passed to Grok on stdin with grok --single (no argv prompt) so Linux MAX_ARG_STRLEN cannot reject the assembled Paperclip prompt.",
+      ];
       if (alwaysApprove) notes.push("Added --always-approve for unattended execution.");
       if (stagedAssets.stagedInstructionsPath) {
         notes.push(`Staged project instructions at ${stagedAssets.stagedInstructionsPath} for native Grok discovery.`);
@@ -568,7 +570,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     const paperclipEnvNote = renderPaperclipEnvNote(env);
     const apiAccessNote = renderApiAccessNote(env);
 
-    const buildArgs = (resumeSessionId: string | null, prompt: string) => {
+    const buildArgs = (resumeSessionId: string | null) => {
       const args = ["--cwd", effectiveExecutionCwd, "--output-format", "streaming-json"];
       if (resumeSessionId) args.push("--resume", resumeSessionId);
       if (model && model !== DEFAULT_GROK_LOCAL_MODEL) args.push("--model", model);
@@ -585,7 +587,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         return asStringArray(config.args);
       })();
       if (extraArgs.length > 0) args.push(...extraArgs);
-      args.push("--single", prompt);
+      args.push("--single");
       return args;
     };
 
@@ -621,16 +623,14 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         runtimeNoteChars: paperclipEnvNote.length + apiAccessNote.length,
         heartbeatPromptChars: attemptRenderedPrompt.length,
       };
-      const args = buildArgs(resumeSessionId, prompt);
+      const args = buildArgs(resumeSessionId);
       if (onMeta) {
         await onMeta({
           adapterType: "grok_local",
           command: resolvedCommand,
           cwd: effectiveExecutionCwd,
           commandNotes,
-          commandArgs: args.map((value, index) => (
-            index === args.length - 1 ? `<prompt ${prompt.length} chars>` : value
-          )),
+          commandArgs: [...args, `<stdin: prompt ${prompt.length} chars>`],
           env: loggedEnv,
           prompt,
           promptMetrics: { ...promptMetrics, promptChars: prompt.length },
@@ -642,6 +642,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         onProcessStopped: providerStop.beginInvocation(),
         cwd,
         env,
+        stdin: prompt,
         timeoutSec,
         graceSec,
         onSpawn,
