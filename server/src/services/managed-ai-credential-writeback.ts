@@ -13,6 +13,8 @@ import { aiConnectionService } from "./ai-connections.js";
 import { secretService } from "./secrets.js";
 import { logActivity } from "./activity-log.js";
 import { sanitizeAntigravityCredential } from "../vendor/paperclip-runner/index.js";
+import { readLocalAiCredentialFile } from "./local-ai-credential-file.js";
+import { reconcileRetainedGoogleCleanup, retainGoogleCredentialCleanup } from "./retained-google-credential-cleanup.js";
 import { AntigravityAccountMismatchError, prepareAntigravityCredentialWriteback } from "./native-runtime/antigravity-runner-credentials.js";
 
 export const managedAiCredentialWritebackBindingSchema = z.object({
@@ -109,6 +111,7 @@ export async function syncManagedAntigravityCredential(
 ) {
   const base = managedAiCredentialWritebackBindingSchema.parse(binding).google?.credentialSha256;
   if (!base) throw new Error("Managed credential binding is not a Google sign-in");
+  await reconcileRetainedGoogleCleanup({ companyId, accountKey: binding.grantId });
   const account = async (database: Db) => {
     const [grant] = await database.select().from(connectionGrants).where(and(
       eq(connectionGrants.companyId, companyId), eq(connectionGrants.id, binding.grantId),
@@ -152,32 +155,65 @@ export async function syncManagedAntigravityCredential(
   };
   if (!accountEmail) return refuse("This Google connection has no saved account to compare the refreshed sign-in with, so it was not saved. Reconnect the Google account.");
   const home = await realpath(await mkdtemp(join(tmpdir(), "paperclip-google-writeback-")));
-  let verified: string;
+  const tokenPath = join(home, "antigravity-acp", "acp_token.json");
   try {
     await mkdir(join(home, "antigravity-acp"), { mode: 0o700 });
-    await writeFile(join(home, "antigravity-acp", "acp_token.json"), incoming, { flag: "wx", mode: 0o600 });
-    verified = await prepareAntigravityCredentialWriteback({ originalCredential: current.stored, refreshedCredential: incoming, managedHome: home, accountEmail });
+    await writeFile(tokenPath, incoming, { flag: "wx", mode: 0o600 });
   } catch (error) {
-    if (!(error instanceof AntigravityAccountMismatchError)) throw error;
-    return refuse("The refreshed Google sign-in belongs to a different Google account than this connection, so it was not saved.");
-  } finally {
     await rm(home, { recursive: true, force: true });
+    throw error;
   }
-  const writeBack = () => mutate(async database => {
-    const selected = await account(database);
-    if (!selected || selected.grant.providerTenant?.name?.toLowerCase() !== accountEmail.toLowerCase()) return "binding_changed" as const;
-    if (verified === selected.stored) return "unchanged" as const;
-    await secretService(database).rotate(binding.secretId, { value: verified, preserveAiSessionEpoch: true }, { userId: selected.grant.subjectUserId });
-    await logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
-      action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: selected.connection.id,
-      details: { provider: "google", grantId: selected.grant.id } });
-    return "rotated" as const;
-  });
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await writeBack();
-    } catch (error) {
-      if (attempt >= 2 || (error as NodeJS.ErrnoException)?.code !== WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE) throw error;
+  const persistVerified = async (verified: string) => {
+    const writeBack = () => mutate(async database => {
+      const selected = await account(database);
+      if (!selected || selected.grant.providerTenant?.name?.toLowerCase() !== accountEmail.toLowerCase()) return "binding_changed" as const;
+      if (verified === selected.stored) return "unchanged" as const;
+      await secretService(database).rotate(binding.secretId, { value: verified, preserveAiSessionEpoch: true }, { userId: selected.grant.subjectUserId });
+      await logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
+        action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: selected.connection.id,
+        details: { provider: "google", grantId: selected.grant.id } });
+      return "rotated" as const;
+    });
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await writeBack();
+      } catch (error) {
+        if (attempt >= 2 || (error as NodeJS.ErrnoException)?.code !== WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE) throw error;
+      }
     }
+  };
+  const verifyAndPersist = async (): Promise<"rotated" | "unchanged" | "binding_changed" | "account_refused"> => {
+    // Re-read the private home's current credential on every retry: a failed
+    // verification may have rotated the refresh token inside `home` before
+    // throwing (e.g., transient userinfo failure).
+    const latest = await readLocalAiCredentialFile(tokenPath);
+    let verified: string;
+    try {
+      verified = await prepareAntigravityCredentialWriteback({
+        originalCredential: current.stored,
+        refreshedCredential: latest,
+        managedHome: home,
+        accountEmail,
+      });
+    } catch (error) {
+      if (error instanceof AntigravityAccountMismatchError) {
+        await rm(home, { recursive: true, force: true });
+        return refuse("The refreshed Google sign-in belongs to a different Google account than this connection, so it was not saved.");
+      }
+      throw error;
+    }
+    const outcome = await persistVerified(verified);
+    await rm(home, { recursive: true, force: true });
+    return outcome;
+  };
+  try {
+    return await verifyAndPersist();
+  } catch (error) {
+    retainGoogleCredentialCleanup({
+      scope: { companyId, accountKey: current.grant.id },
+      home,
+      cleanup: async () => { await verifyAndPersist(); },
+    });
+    throw error;
   }
 }

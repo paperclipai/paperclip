@@ -166,7 +166,7 @@ rl.on('line', line => {
       write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
       return;
     }
-    if (scenario === 'plan-permission' || scenario === 'interactive-permission') {
+    if (scenario === 'plan-permission' || scenario === 'interactive-permission' || scenario === 'permission-exit') {
       const permPromise = new Promise(resolve => { pendingPerm = { id: 901, resolve }; });
       write({
         jsonrpc: '2.0', id: 901, method: 'session/request_permission',
@@ -179,6 +179,10 @@ rl.on('line', line => {
           ],
         },
       });
+      if (scenario === 'permission-exit') {
+        setTimeout(() => process.exit(7), 30);
+        return;
+      }
       permPromise.then(res => {
         log({ permissionReply: res });
         write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'plan-checked:' + (res?.outcome?.optionId ?? 'none') } } } });
@@ -382,10 +386,16 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     );
     try {
       const seenTitles: string[] = [];
+      let deliveredBeforeDecision = false;
+      let deliveryPromise: Promise<void> | undefined;
       const turn = runtime.startTurn({
         requestId: "req-approve",
         text: "edit file",
-        onPermissionRequest: async request => {
+        onPermissionRequest: async (request, context) => {
+          deliveryPromise = context.responseDelivery;
+          void context.responseDelivery?.then(() => { deliveredBeforeDecision = true; });
+          await new Promise(resolve => setTimeout(resolve, 15));
+          expect(deliveredBeforeDecision).toBe(false);
           const normalized = normalizeAcpxPermission(request, { provider: "antigravity" });
           seenTitles.push(normalized.title);
           return normalized.resolve({ action: "accept" });
@@ -396,10 +406,34 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
         if (event.type === "text_delta" && event.stream === "output") chunks.push(event.text);
       }
       expect(await turn.result).toEqual({ status: "completed", stopReason: "end_turn" });
+      await expect(deliveryPromise).resolves.toBeUndefined();
       expect(seenTitles).toEqual(["Write file"]);
       expect(chunks.join("")).toBe("plan-checked:allow");
     } finally {
       await runtime.close({ reason: "test" });
+    }
+
+    // Rejects responseDelivery when the CLI exits before the approval reply can be sent.
+    const exitFx = await makeFixture("permission-exit");
+    const exitRt = await openAntigravityAcpRuntime(
+      exitFx.openOptions({ permissionMode: "approve-reads", permissionPolicy: { defaultAction: "escalate" } }),
+      { awaitProviderOwnership: async () => undefined },
+    );
+    try {
+      let exitDelivery: Promise<void> | undefined;
+      const turn = exitRt.startTurn({
+        requestId: "req-approve-lost",
+        text: "edit file",
+        onPermissionRequest: async (_request, context) => {
+          exitDelivery = context.responseDelivery;
+          await new Promise(resolve => setTimeout(resolve, 100));
+          return { outcome: "allow_once" };
+        },
+      });
+      expect(await turn.result).toMatchObject({ status: "failed", error: { code: "ACPX_PROVIDER_PROCESS_LOST" } });
+      await expect(exitDelivery).rejects.toThrow();
+    } finally {
+      await exitRt.close({ reason: "test" });
     }
   });
 

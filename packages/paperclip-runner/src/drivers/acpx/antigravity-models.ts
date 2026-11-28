@@ -38,17 +38,19 @@ export class AntigravityModelDiscoveryCleanupError extends Error {
 function retainCatalogCleanup(
   child: ChildProcessWithoutNullStreams | undefined,
   closed: Promise<void> | undefined,
-  lease: VerifiedAcpxCommandLease,
+  lease: VerifiedAcpxCommandLease | undefined,
   home: string,
   staged: { canonical: string; cliTokenPath: string } | null,
 ): Promise<void> {
   let observedClose = child === undefined;
+  let retired = !child || !closed;
+  let leaseClosed = !lease;
   void closed?.then(() => { observedClose = true; });
   return (async () => {
     while (true) {
       try {
-        if (child && closed) await retireAntigravityProcess(child, closed);
-        await lease.close();
+        if (!retired) { await retireAntigravityProcess(child!, closed!); retired = true; }
+        if (!leaseClosed) { await lease!.close(); leaseClosed = true; }
         await syncAndCleanCliToken(home, staged);
         return;
       } catch {
@@ -210,21 +212,27 @@ export async function discoverAntigravityModels(
     });
   } catch (error) { failure ??= error instanceof AntigravityRuntimeUnavailableError ? error : new Error(ERROR); }
   finally {
+    let retired = !child || !closed;
+    let leaseClosed = !lease;
     try {
-      if (child && closed) await retireAntigravityProcess(child, closed);
-      await lease?.close();
+      if (!retired) { await retireAntigravityProcess(child!, closed!); retired = true; }
+      if (!leaseClosed) { await lease!.close(); leaseClosed = true; }
+      await syncAndCleanCliToken(home, staged);
     } catch (error) {
-      if (lease) cleanupError = new AntigravityModelDiscoveryCleanupError(
-        retainCatalogCleanup(child, closed, lease, home, staged), failure,
-        error instanceof Error ? error : new Error("Antigravity process retirement or command lease release could not be confirmed"),
-      );
-      else failure ??= new Error(ERROR);
-    }
-    if (!cleanupError) {
-      try {
-        await syncAndCleanCliToken(home, staged);
-      } catch (error) {
-        failure ??= error instanceof Error ? error : new Error(ERROR);
+      if (lease || staged) {
+        cleanupError = new AntigravityModelDiscoveryCleanupError(
+          retainCatalogCleanup(
+            retired ? undefined : child,
+            retired ? undefined : closed,
+            leaseClosed ? undefined : lease,
+            home,
+            staged,
+          ),
+          failure,
+          error instanceof Error ? error : new Error("Antigravity process retirement, command lease release, or credential sync could not be confirmed"),
+        );
+      } else {
+        failure ??= new Error(ERROR);
       }
     }
     clearTimeout(timer);

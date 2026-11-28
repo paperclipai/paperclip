@@ -428,7 +428,7 @@ export async function openAntigravityAcpRuntime(
       events.push(event);
     };
 
-    connection.onRequest = async (method, params) => {
+    connection.onRequest = async (method, params, { responseDelivery }) => {
       if (method !== "session/request_permission" || params.sessionId !== sessionId) throw new Error("unsupported");
       const choices = Array.isArray(params.options) ? params.options.map(jsonRecord) : [];
       const pick = (outcome: "allow_once" | "reject_once" | "allow_always" | "reject_always") => {
@@ -459,7 +459,7 @@ export async function openAntigravityAcpRuntime(
           const permAbort = new AbortController();
           const decision = await input.onPermissionRequest(
             permissionRequest,
-            { signal: input.signal ?? permAbort.signal, responseDelivery: Promise.resolve() },
+            { signal: input.signal ?? permAbort.signal, responseDelivery },
           );
           if (!decision || decision.outcome === "cancel") {
             return { outcome: { outcome: "cancelled" } };

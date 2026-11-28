@@ -35,10 +35,11 @@ export class AntigravityAcpConnection {
   #buffer = "";
   #queue: Promise<void> = Promise.resolve();
   #lost: Error | null = null;
+  #pendingDeliveries = new Set<(error: Error) => void>();
   readonly #options: AntigravityAcpConnectionOptions;
   readonly exited: Promise<void>;
   onNotification: (method: string, params: Json) => void = () => {};
-  onRequest: (method: string, params: Json) => Promise<unknown> = async () => { throw new Error("unsupported"); };
+  onRequest: (method: string, params: Json, context: { responseDelivery: Promise<void> }) => Promise<unknown> = async () => { throw new Error("unsupported"); };
   onLost: () => void = () => {};
 
   constructor(readonly child: ChildProcessWithoutNullStreams, options: AntigravityAcpConnectionOptions) {
@@ -93,6 +94,8 @@ export class AntigravityAcpConnection {
       pending.reject(error);
     }
     this.#pending.clear();
+    for (const rejectDelivery of this.#pendingDeliveries) rejectDelivery(error);
+    this.#pendingDeliveries.clear();
     this.onLost();
   }
 
@@ -102,9 +105,31 @@ export class AntigravityAcpConnection {
     const { id, method } = message;
     if (typeof method === "string") {
       if (id === undefined) { this.onNotification(method, jsonRecord(message.params)); return; }
-      void this.onRequest(method, jsonRecord(message.params)).then(
-        result => this.#write({ jsonrpc: "2.0", id, result }),
-        () => this.#write({ jsonrpc: "2.0", id, error: { code: -32601, message: "Not supported by Paperclip" } }),
+      let deliverySettled = false;
+      let resolveDelivery!: () => void;
+      let rejectDelivery!: (error: Error) => void;
+      const responseDelivery = new Promise<void>((resolve, reject) => {
+        resolveDelivery = () => {
+          if (deliverySettled) return;
+          deliverySettled = true;
+          this.#pendingDeliveries.delete(rejectDelivery);
+          resolve();
+        };
+        rejectDelivery = (error: Error) => {
+          if (deliverySettled) return;
+          deliverySettled = true;
+          this.#pendingDeliveries.delete(rejectDelivery);
+          reject(error);
+        };
+      });
+      responseDelivery.catch(() => undefined);
+      this.#pendingDeliveries.add(rejectDelivery);
+      void this.onRequest(method, jsonRecord(message.params), { responseDelivery }).then(
+        result => this.#writeDelivered({ jsonrpc: "2.0", id, result }, resolveDelivery, rejectDelivery),
+        error => {
+          rejectDelivery(error instanceof Error ? error : new Error("Antigravity request handler failed"));
+          this.#write({ jsonrpc: "2.0", id, error: { code: -32601, message: "Not supported by Paperclip" } });
+        },
       );
       return;
     }
@@ -120,6 +145,22 @@ export class AntigravityAcpConnection {
   #write(message: Json): void {
     if (this.#lost || this.child.stdin.destroyed) return;
     this.child.stdin.write(`${JSON.stringify(message)}\n`);
+  }
+
+  #writeDelivered(message: Json, resolveDelivery: () => void, rejectDelivery: (error: Error) => void): void {
+    if (this.#lost || this.child.stdin.destroyed || !this.child.stdin.writable) {
+      rejectDelivery(this.#lost ?? new Error("Antigravity process input closed before reply was delivered"));
+      return;
+    }
+    try {
+      this.child.stdin.write(`${JSON.stringify(message)}\n`, error => {
+        if (error) rejectDelivery(error);
+        else if (this.#lost) rejectDelivery(this.#lost);
+        else resolveDelivery();
+      });
+    } catch (error) {
+      rejectDelivery(error instanceof Error ? error : new Error("Antigravity reply write failed"));
+    }
   }
 
   request(method: string, params: Json, timeoutMs: number | null): Promise<Json> {
