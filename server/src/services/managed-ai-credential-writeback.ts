@@ -182,29 +182,40 @@ export async function syncManagedAntigravityCredential(
       }
     }
   };
+  let settledOutcome: "rotated" | "unchanged" | "binding_changed" | "account_refused" | undefined;
+  let accountMismatched = false;
   const verifyAndPersist = async (): Promise<"rotated" | "unchanged" | "binding_changed" | "account_refused"> => {
-    // Re-read the private home's current credential on every retry: a failed
-    // verification may have rotated the refresh token inside `home` before
-    // throwing (e.g., transient userinfo failure).
-    const latest = await readLocalAiCredentialFile(tokenPath);
-    let verified: string;
-    try {
-      verified = await prepareAntigravityCredentialWriteback({
-        originalCredential: current.stored,
-        refreshedCredential: latest,
-        managedHome: home,
-        accountEmail,
-      });
-    } catch (error) {
-      if (error instanceof AntigravityAccountMismatchError) {
-        await rm(home, { recursive: true, force: true });
-        return refuse("The refreshed Google sign-in belongs to a different Google account than this connection, so it was not saved.");
+    if (settledOutcome === undefined) {
+      if (accountMismatched) {
+        settledOutcome = await refuse("The refreshed Google sign-in belongs to a different Google account than this connection, so it was not saved.");
+      } else {
+        // Re-read the private home's current credential on every retry: a failed
+        // verification may have rotated the refresh token inside `home` before
+        // throwing (e.g., transient userinfo failure).
+        const latest = await readLocalAiCredentialFile(tokenPath);
+        let verified: string | undefined;
+        try {
+          verified = await prepareAntigravityCredentialWriteback({
+            originalCredential: current.stored,
+            refreshedCredential: latest,
+            managedHome: home,
+            accountEmail,
+          });
+        } catch (error) {
+          if (error instanceof AntigravityAccountMismatchError) {
+            accountMismatched = true;
+            settledOutcome = await refuse("The refreshed Google sign-in belongs to a different Google account than this connection, so it was not saved.");
+          } else {
+            throw error;
+          }
+        }
+        if (settledOutcome === undefined) {
+          settledOutcome = await persistVerified(verified!);
+        }
       }
-      throw error;
     }
-    const outcome = await persistVerified(verified);
     await rm(home, { recursive: true, force: true });
-    return outcome;
+    return settledOutcome;
   };
   try {
     return await verifyAndPersist();
