@@ -22,9 +22,15 @@ const updateGuide = "https://docs.paperclip.ing/how-to/update-paperclip/";
 const updateMethods = [
   {
     id: "managed",
-    label: "Managed CLI",
+    label: "Managed CLI (npm)",
     instruction: "Run on the Paperclip host. On Windows with WSL 2, run it inside the same Linux distribution as Paperclip.",
     command: "paperclipai update --latest",
+  },
+  {
+    id: "managed-git",
+    label: "Managed CLI (Git)",
+    instruction: "Update the configured Git ref on the Paperclip host. The command keeps the same ref instead of switching to the npm release. A pinned commit or unchanged tag stays on its current build.",
+    command: "paperclipai update",
   },
   {
     id: "npm",
