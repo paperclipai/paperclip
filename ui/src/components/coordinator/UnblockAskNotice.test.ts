@@ -17,6 +17,11 @@ describe("openHeldUpTasks", () => {
     expect(listed.map((entry) => entry.identifier)).toEqual(["PAP-1"]);
   });
 
+  it("leaves out hidden tasks, as the card's own count does", () => {
+    const hidden = { ...task("PAP-4", "critical"), hidden: true } as IssueRelationIssueSummary;
+    expect(openHeldUpTasks([task("PAP-1", "medium"), hidden]).map((entry) => entry.identifier)).toEqual(["PAP-1"]);
+  });
+
   it("reads each task's sort keys once, even for hundreds of held-up tasks", () => {
     const size = 600;
     let reads = 0;

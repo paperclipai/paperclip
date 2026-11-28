@@ -36,14 +36,15 @@ const identifierNumber = (identifier: string | null) => Number(identifier?.match
 /**
  * The held-up tasks to list: open ones the viewer can read, in the card's
  * order (highest priority first, then the oldest, lowest-numbered task).
- * A private task comes back as a locked reference with no status; it is
- * left out, as the card's own count leaves it out. Each task's sort keys are
+ * A private task comes back as a locked reference with no status, and a
+ * hidden task comes back marked hidden; both are left out, as the card's own
+ * count leaves them out. Each task's sort keys are
  * read once, before sorting, so a task holding up hundreds stays cheap.
  */
 export function openHeldUpTasks(tasks: ReadonlyArray<IssueRelationIssueSummary | IssueLockedStub>): IssueRelationIssueSummary[] {
   const keyed: Array<{ task: IssueRelationIssueSummary; rank: number; number: number }> = [];
   for (const entry of tasks) {
-    if (isLockedIssueStub(entry) || !isOpen(entry.status)) continue;
+    if (isLockedIssueStub(entry) || entry.hidden || !isOpen(entry.status)) continue;
     keyed.push({ task: entry, rank: priorityRank(entry.priority), number: identifierNumber(entry.identifier) });
   }
   keyed.sort((left, right) => left.rank - right.rank || left.number - right.number);
