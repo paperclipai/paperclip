@@ -5,10 +5,10 @@ export const AGENT_SELF_HANDOFF_KEY = "agentSelfHandoff";
 
 /** The run handed this task to another agent, and the run's agent no longer owns it. */
 export function runHandedOffTaskToAgent(
-  run: { agentId?: string | null; resultJson?: Record<string, unknown> | null } | null | undefined,
+  run: { agentId?: string | null; contextSnapshot?: Record<string, unknown> | null } | null | undefined,
   issue: { id: string; assigneeAgentId: string | null },
 ): boolean {
-  const record = run?.resultJson?.[AGENT_SELF_HANDOFF_KEY];
+  const record = run?.contextSnapshot?.[AGENT_SELF_HANDOFF_KEY];
   return Boolean(run?.agentId) && Boolean(record) && typeof record === "object" &&
     (record as Record<string, unknown>).issueId === issue.id && issue.assigneeAgentId !== run!.agentId;
 }
@@ -25,7 +25,6 @@ export function assertHandedOffRunTaskOwnership(
     runtimeMode: string;
     agentId?: string | null;
     contextSnapshot?: Record<string, unknown> | null;
-    resultJson?: Record<string, unknown> | null;
   } | null | undefined,
   issue: {
     id: string;

@@ -334,8 +334,7 @@ const heartbeatRunExecutionEvidenceColumn = sql<Record<string, unknown> | null>`
     'conversationContinuation', ${heartbeatRuns.resultJson} -> 'conversationContinuation',
     'cancellation', ${heartbeatRuns.resultJson} -> 'cancellation',
     'acpToolInventoryComplete', ${heartbeatRuns.resultJson} -> 'acpToolInventoryComplete',
-    'acpPendingToolCount', ${heartbeatRuns.resultJson} -> 'acpPendingToolCount',
-    'agentSelfHandoff', ${heartbeatRuns.resultJson} -> 'agentSelfHandoff'
+    'acpPendingToolCount', ${heartbeatRuns.resultJson} -> 'acpPendingToolCount'
   ) end
 `.as("resultJson");
 

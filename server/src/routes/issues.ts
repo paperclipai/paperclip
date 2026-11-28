@@ -5978,8 +5978,7 @@ export function issueRoutes(
     }
     if (req.actor.source === "agent_jwt" && req.actor.runId && issue.assigneeAgentId !== actorAgentId &&
         (issue.assigneeAgentId !== null || issue.assigneeUserId)) {
-      // The evidence projection carries the run's agent hand-off record.
-      const run = await heartbeat.getRun(req.actor.runId, { includeExecutionEvidence: true });
+      const run = await heartbeat.getRun(req.actor.runId);
       if (run?.agentId === actorAgentId) assertHandedOffRunTaskOwnership(run, issue);
     }
     // Task-watchdog runs receive a scoped *grant* to mutate issues inside the

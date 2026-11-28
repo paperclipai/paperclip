@@ -6934,8 +6934,12 @@ describeEmbeddedPostgres("issueService.assertCheckoutOwner stale checkout adopti
       status,
       fromStatuses: ["running"],
       reconcileIfNeeded: true,
-      patch: { finishedAt: new Date(), ...(status === "failed" ? { errorCode: "process_lost" } : {}) },
+      // Like normal legacy completion, replace the run result with the adapter result.
+      patch: { finishedAt: new Date(), resultJson: { summary: "adapter result" },
+        ...(status === "failed" ? { errorCode: "process_lost" } : {}) },
     });
+    const [finished] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.actorRunId));
+    expect(finished).toMatchObject({ status, resultJson: { summary: "adapter result" } });
     await expect(svc.update(seeded.issueId, {
       status: "done",
       actorAgentId: seeded.actorAgentId,
@@ -6967,7 +6971,7 @@ describeEmbeddedPostgres("issueService.assertCheckoutOwner stale checkout adopti
       .where(eq(heartbeatRuns.id, seeded.actorRunId));
     await expect(recordLegacyAgentSelfHandoff(db, input)).resolves.toBe(false);
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.actorRunId));
-    expect(run!.resultJson?.agentSelfHandoff).toBeUndefined();
+    expect(run!.contextSnapshot?.agentSelfHandoff).toBeUndefined();
   });
 
   it("lets the current assignee adopt a stale terminal checkout owner", async () => {

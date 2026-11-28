@@ -3138,7 +3138,7 @@ describe("agent issue mutation checkout ownership", () => {
       expect(handedOff.status, JSON.stringify(handedOff.body)).toBe(200);
       mockIssueService.getById.mockResolvedValue(makeIssue(agentHandoff));
       mockHeartbeatService.getRun.mockResolvedValue({
-        ...runningRun, resultJson: { agentSelfHandoff: { issueId, assigneeAgentId: peerAgentId } } });
+        ...runningRun, contextSnapshot: { issueId, agentSelfHandoff: { issueId, assigneeAgentId: peerAgentId } } });
       mockIssueService.update.mockClear();
 
       const res = await request(app).patch(`/api/issues/${issueId}`).send(
