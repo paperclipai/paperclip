@@ -508,6 +508,7 @@ describe("openapi routes", () => {
     ["get", "/api/agents/{id}/runtime-state"],
     ["post", "/api/agents/{id}/runtime-state/reset-session"],
     ["get", "/api/agents/{id}/task-sessions"],
+    ["post", "/api/issues/{id}/stalled-review-decision"],
   ])("documents %s %s as board-only", (method, path) => {
     const spec = buildOpenApiSpec() as any;
     const operation = spec.paths[path][method];
