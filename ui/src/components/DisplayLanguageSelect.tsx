@@ -1,6 +1,6 @@
+import { useId, useState } from "react";
 import { Languages } from "lucide-react";
 
-import { cn } from "@/lib/utils";
 import {
   DISPLAY_LOCALES,
   getDisplayLocale,
@@ -27,29 +27,45 @@ function reloadPage() {
 }
 
 export function DisplayLanguageSelect({ className, onLocaleChange = reloadPage }: DisplayLanguageSelectProps) {
+  const [locale, setLocale] = useState(getDisplayLocale);
+  const [saveFailed, setSaveFailed] = useState(false);
+  const errorId = useId();
   return (
-    <label className={cn("flex items-center gap-2 text-sm text-muted-foreground", className)}>
-      <span className="flex size-5 shrink-0 items-center justify-center">
-        <Languages className="size-4" aria-hidden />
-      </span>
-      <span className="min-w-0 flex-1 truncate">Language</span>
-      <select
-        data-no-translate
-        defaultValue={getDisplayLocale()}
-        onChange={(event) => {
-          const locale = event.target.value;
-          if (!isDisplayLocale(locale)) return;
-          setDisplayLocale(locale);
-          onLocaleChange(locale);
-        }}
-        className="rounded-md border border-border bg-background px-2 py-1 text-sm text-foreground"
-      >
-        {DISPLAY_LOCALES.map((locale) => (
-          <option key={locale} value={locale} lang={locale}>
-            {LANGUAGE_NAMES[locale]}
-          </option>
-        ))}
-      </select>
-    </label>
+    <div className={className}>
+      <label className="flex items-center gap-2 text-sm text-muted-foreground">
+        <span className="flex size-5 shrink-0 items-center justify-center">
+          <Languages className="size-4" aria-hidden />
+        </span>
+        <span className="min-w-0 flex-1 truncate">Language</span>
+        <select
+          data-no-translate
+          value={locale}
+          aria-describedby={saveFailed ? errorId : undefined}
+          onChange={(event) => {
+            const nextLocale = event.target.value;
+            if (!isDisplayLocale(nextLocale)) return;
+            if (!setDisplayLocale(nextLocale)) {
+              setSaveFailed(true);
+              return;
+            }
+            setLocale(nextLocale);
+            setSaveFailed(false);
+            onLocaleChange(nextLocale);
+          }}
+          className="rounded-md border border-border bg-background px-2 py-1 text-sm text-foreground"
+        >
+          {DISPLAY_LOCALES.map((locale) => (
+            <option key={locale} value={locale} lang={locale}>
+              {LANGUAGE_NAMES[locale]}
+            </option>
+          ))}
+        </select>
+      </label>
+      {saveFailed && (
+        <p id={errorId} role="alert" className="mt-1 text-xs text-destructive">
+          Your browser could not save the language choice. Check its storage settings and try again.
+        </p>
+      )}
+    </div>
   );
 }
