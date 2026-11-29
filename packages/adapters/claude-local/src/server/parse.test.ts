@@ -83,12 +83,17 @@ describe("detectClaudeLoginRequired", () => {
     expect(
       detectClaudeLoginRequired({ parsed, stdout: "", stderr: "" }).requiresLogin,
     ).toBe(true);
-    expect(claudeSubscriptionTokenRejection({ parsed, subscriptionToken: true })).toMatchObject({
-      provider: "anthropic", category: "authentication", retryability: "requires_action",
+    const refused = { ...parsed, api_error_status: 401 };
+    expect(claudeSubscriptionTokenRejection({ parsed: refused, subscriptionToken: true })).toMatchObject({
+      provider: "anthropic", category: "authentication", retryability: "requires_action", httpStatus: 401,
       message: "Claude refused the subscription token of this run.",
     });
-    expect(claudeSubscriptionTokenRejection({ parsed, subscriptionToken: false })).toBeNull();
+    expect(claudeSubscriptionTokenRejection({ parsed: refused, subscriptionToken: false })).toBeNull();
     expect(claudeSubscriptionTokenRejection({ parsed: { ...parsed, api_error_status: 503 }, subscriptionToken: true })).toBeNull();
+    expect(claudeSubscriptionTokenRejection({ parsed: { is_error: true, result: "Failed to authenticate. API Error: 403 Forbidden" }, subscriptionToken: true })).toMatchObject({ httpStatus: 403 });
+    for (const result of [parsed.result, "Failed to authenticate with the MCP server", "Failed to authenticate. API Error: 503 Service Unavailable"]) {
+      expect(claudeSubscriptionTokenRejection({ parsed: { is_error: true, result }, subscriptionToken: true })).toBeNull();
+    }
   });
 
   it("does not classify a successful probe whose assistant text repeats a token phrase", () => {

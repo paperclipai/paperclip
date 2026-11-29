@@ -105,7 +105,7 @@ describe("claude_local failure classification precedence", () => {
 
   it("adds the typed provider rejection only for a refused subscription token", async () => {
     mockExecutionResult(buildProcResult({ is_error: true, api_error_status: 401, result: "Failed to authenticate. API Error: 401 Invalid bearer token" }));
-    for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]) vi.stubEnv(key, "");
+    for (const key of ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]) vi.stubEnv(key, "");
     const withToken = { ...buildContext(), config: { engine: "cli", env: { CLAUDE_CODE_OAUTH_TOKEN: "fixture-token" } } };
     const refused = await execute(withToken as never);
     expect(refused.errorCode).toBe("claude_auth_required");

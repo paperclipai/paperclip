@@ -281,15 +281,16 @@ export function claudeSubscriptionTokenRejection(input: {
 }): ProviderFailure | null {
   const { parsed } = input;
   if (!input.subscriptionToken || parsed === null || !claudeTerminalTokenFailure(parsed)) return null;
-  const status = asNumber(parsed.api_error_status, 0) || asNumber(parsed.error_status, 0);
-  if (status && status !== 401 && status !== 403) return null;
+  const status = asNumber(parsed.api_error_status, 0) || asNumber(parsed.error_status, 0) ||
+    Number(/\bAPI Error: (\d{3})\b/.exec(collectClaudeTerminalText(parsed))?.[1] ?? 0);
+  if (status !== 401 && status !== 403) return null;
   return {
     schema: "paperclip.provider-failure.v1",
     provider: "anthropic",
     phase: "turn",
     category: "authentication",
     message: "Claude refused the subscription token of this run.",
-    ...(status ? { httpStatus: status } : {}),
+    httpStatus: status,
     retryability: "requires_action",
   };
 }
