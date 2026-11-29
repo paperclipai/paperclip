@@ -69,11 +69,17 @@ describe("navigatePopupWindow", () => {
       },
     } as unknown as Window;
 
-    const reopened = { closed: false } as unknown as Window;
+    const reopened = { closed: false, opener: window } as unknown as Window;
     const openSpy = vi.spyOn(window, "open").mockReturnValue(reopened);
     expect(navigatePopupWindow(popup, "https://example.com/auth")).toBe(reopened);
     expect(openSpy).toHaveBeenCalledWith("https://example.com/auth", "oauth-popup");
+    expect(reopened.opener).toBeNull();
     expect(close).toHaveBeenCalledTimes(1);
+
+    const taskBoundReopened = { closed: false, opener: window } as unknown as Window;
+    openSpy.mockReturnValue(taskBoundReopened);
+    expect(navigatePopupWindow(popup, "https://example.com/auth", { preserveOpener: true })).toBe(taskBoundReopened);
+    expect(taskBoundReopened.opener).toBe(window);
 
     const sameWindowPopup = {
       closed: false,

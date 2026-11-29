@@ -922,7 +922,7 @@ function StandardConnectionSetupFlow({
 
   const openAuthorization = useCallback((url: string) => {
     setAuthorizationFallbackUrl(url);
-    const navigatedPopup = navigatePopupWindow(oauthPopupRef.current, url);
+    const navigatedPopup = navigatePopupWindow(oauthPopupRef.current, url, { preserveOpener: Boolean(connectionIntentId) });
     if (!navigatedPopup) {
       setOAuthPhase("error");
       setOAuthError("Paperclip couldn’t open the sign-in window. Open sign-in in a new tab to continue.");
@@ -931,7 +931,7 @@ function StandardConnectionSetupFlow({
     }
     oauthPopupRef.current = navigatedPopup;
     focusPopupWindow(navigatedPopup);
-  }, [host, onPhaseChange]);
+  }, [host, connectionIntentId, onPhaseChange]);
 
   const openAuthorizationTab = useCallback(() => {
     // Let a real link own navigation. Some embedded browsers return a window
@@ -1284,7 +1284,7 @@ function StandardConnectionSetupFlow({
       return;
     }
     setEnrollmentAuthorizationUrl(target.url);
-    const navigatedPopup = navigatePopupWindow(oauthPopupRef.current, target.url);
+    const navigatedPopup = navigatePopupWindow(oauthPopupRef.current, target.url, { preserveOpener: Boolean(connectionIntentId) });
     if (navigatedPopup) {
       oauthPopupRef.current = navigatedPopup;
       focusPopupWindow(navigatedPopup);
@@ -1293,7 +1293,7 @@ function StandardConnectionSetupFlow({
       oauthPopupRef.current = null;
       setConnectorEnrollmentError("Open authorization in a new tab to continue.");
     }
-  }, [host, closeEnrollmentPopup]);
+  }, [host, connectionIntentId, closeEnrollmentPopup]);
   useEffect(() => {
     if (!enrollmentAuthorizationUrl || connectorEnrollmentQuery.data?.status !== "active") return;
     // Enrollment is only a prerequisite. Re-read the server catalog and keep

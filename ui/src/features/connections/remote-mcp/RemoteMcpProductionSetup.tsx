@@ -267,7 +267,7 @@ export function RemoteMcpProductionSetup({ providerId, connection, host = "page"
         if (!target.ok) throw new Error(target.message);
         authorizationUrl.current = target.url;
         edit({ connectStatus: "sign_in", token: "", headers: [] });
-        const navigatedPopup = navigatePopupWindow(popup.current, target.url);
+        const navigatedPopup = navigatePopupWindow(popup.current, target.url, { preserveOpener: Boolean(interactionId) });
         if (navigatedPopup) {
           popup.current = navigatedPopup;
           focusPopupWindow(navigatedPopup);

@@ -10,7 +10,16 @@
  * by the HTML Living Standard. If location writes still fail and `window.open` opens
  * a replacement handle, that new handle is returned so callers track and focus it.
  */
-export function navigatePopupWindow(popup: Window | null | undefined, target: string): Window | null {
+export interface NavigatePopupWindowOptions {
+  /** Preserve `window.opener` for task-bound same-origin postMessage callbacks; defaults to severing `opener`. */
+  preserveOpener?: boolean;
+}
+
+export function navigatePopupWindow(
+  popup: Window | null | undefined,
+  target: string,
+  options?: NavigatePopupWindowOptions,
+): Window | null {
   if (!popup || popup.closed) return null;
   try {
     popup.location.assign(target);
@@ -38,6 +47,13 @@ export function navigatePopupWindow(popup: Window | null | undefined, target: st
         }
         const opened = window.open(target, targetName);
         if (!opened) return null;
+        if (!options?.preserveOpener) {
+          try {
+            opened.opener = null;
+          } catch {
+            // Ignore cross-origin opener restrictions on reopened handles.
+          }
+        }
         if (opened !== popup) {
           try {
             popup.close();
