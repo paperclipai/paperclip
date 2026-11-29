@@ -288,7 +288,7 @@ export function claudeSubscriptionTokenRejection(input: {
     provider: "anthropic",
     phase: "turn",
     category: "authentication",
-    message: "Claude refused the subscription token of this run.",
+    message: "Anthropic rejected authentication for this run.",
     httpStatus: status,
     retryability: "requires_action",
   };

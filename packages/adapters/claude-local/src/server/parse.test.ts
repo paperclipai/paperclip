@@ -94,7 +94,7 @@ describe("detectClaudeLoginRequired", () => {
     };
     expect(claudeSubscriptionTokenRejection({ parsed: refused, subscriptionToken: true })).toMatchObject({
       provider: "anthropic", category: "authentication", retryability: "requires_action", httpStatus: 401,
-      message: "Claude refused the subscription token of this run.",
+      message: "Anthropic rejected authentication for this run.",
     });
     expect(claudeSubscriptionTokenRejection({ parsed: refused, subscriptionToken: false })).toBeNull();
     expect(claudeSubscriptionTokenRejection({ parsed: { ...refused, api_error_status: 503 }, subscriptionToken: true })).toBeNull();
