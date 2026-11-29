@@ -178,6 +178,26 @@ describe("managed install commands", () => {
     expect(installCall?.[1].filter((arg) => arg.endsWith(".tgz"))).toHaveLength(4);
   });
 
+  it("prepares server UI before staging bundled workspace packages", async () => {
+    const runCommand = createGitCheckoutRunCommand("e".repeat(40));
+    await installGitPayload("paperclipai/paperclip", "e".repeat(40), runCommand, resolveInstallStorePaths());
+    const calls = runCommand.mock.calls;
+    const prepare = calls.findIndex(([file, args]) => file === "corepack" && args.includes("prepare:ui-dist"));
+    const stage = calls.findIndex(([file, args]) => file === process.execPath && args[0]?.endsWith("prepare-bundled-package.mjs"));
+    expect(prepare).toBeGreaterThan(-1);
+    expect(prepare).toBeLessThan(stage);
+  });
+
+  it("stops before packaging when server UI preparation fails", async () => {
+    const base = createGitCheckoutRunCommand("f".repeat(40));
+    const runCommand = vi.fn(async (...args: Parameters<typeof base>) => {
+      if (args[0] === "corepack" && args[1].includes("prepare:ui-dist")) throw new Error("UI build failed");
+      return base(...args);
+    });
+    await expect(installGitPayload("paperclipai/paperclip", "f".repeat(40), runCommand, resolveInstallStorePaths())).rejects.toThrow("UI build failed");
+    expect(runCommand.mock.calls.some(([file, args]) => file === process.execPath && args[0]?.endsWith("prepare-bundled-package.mjs"))).toBe(false);
+  });
+
   it("builds git checkouts with NODE_ENV cleared so ambient production mode keeps devDependencies", async () => {
     process.env.NODE_ENV = "production";
     const sha = "d".repeat(40);
@@ -188,7 +208,7 @@ describe("managed install commands", () => {
       file === "corepack" ||
       (file === "npm" && args[0] === "pack") ||
       (file === process.execPath && args[0]?.endsWith("prepare-bundled-package.mjs")));
-    expect(buildCalls).toHaveLength(9);
+    expect(buildCalls).toHaveLength(10);
     for (const call of buildCalls) {
       const env = call[2]?.env;
       expect(env, `${call[0]} ${call[1].join(" ")} must run with an explicit env`).toBeDefined();
