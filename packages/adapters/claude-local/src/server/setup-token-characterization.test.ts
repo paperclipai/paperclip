@@ -122,7 +122,8 @@ run("claude setup-token live characterization", () => {
       // The live CLI emits one of the two accepted origin-and-path pairs. The
       // installed version decides which pair the run records.
       expect(SETUP_TOKEN_AUTH_URLS).toContain(`${url.origin}${url.pathname}`);
-      expect([...url.searchParams.keys()].sort()).toEqual([...SETUP_TOKEN_URL_QUERY_KEYS].sort());
+      const shortLink = /^\?[A-Za-z0-9_-]{32,128}$/.test(url.search);
+      if (!shortLink) expect([...url.searchParams.keys()].sort()).toEqual([...SETUP_TOKEN_URL_QUERY_KEYS].sort());
       expect(url.hash).toBe("");
       expect(parsed!.prompt).toBe(SETUP_TOKEN_PROMPT);
 
@@ -136,8 +137,8 @@ run("claude setup-token live characterization", () => {
       // eslint-disable-next-line no-console
       console.log(
         `[characterization] Claude Code v${version}: prompt "${SETUP_TOKEN_PROMPT}", ` +
-          `URL ${url.origin}${url.pathname} with query keys ` +
-          `[${[...SETUP_TOKEN_URL_QUERY_KEYS].join(", ")}].`,
+          `URL ${url.origin}${url.pathname} with ` +
+          (shortLink ? "one opaque handle." : `query keys [${[...SETUP_TOKEN_URL_QUERY_KEYS].join(", ")}].`),
       );
     },
     60_000,

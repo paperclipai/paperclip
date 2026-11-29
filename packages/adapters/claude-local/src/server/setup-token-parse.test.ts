@@ -187,7 +187,7 @@ describe("parseSetupTokenPrompt", () => {
     const short = `https://claude.ai/oauth/authorize?${handle}`;
     const withLink = (url: string) => text.replace(osc8Hyperlink(CLAUDE_COM_URL, wrappedDisplay), osc8Hyperlink(url, url));
     expect(parseSetupTokenPrompt(withLink(short))).toEqual({ url: short, prompt: SETUP_TOKEN_PROMPT });
-    for (const bad of [`https://claude.ai/oauth/authorize?short`, `${short}&next=x`, `${short}=1`, `https://example.com/oauth/authorize?${handle}`]) {
+    for (const bad of [`https://claude.ai/oauth/authorize?short`, `${short}&next=x`, `${short}=1`, `https://example.com/oauth/authorize?${handle}`, `https://claude.com/cai/oauth/authorize?${handle}`]) {
       expect(parseSetupTokenPrompt(withLink(bad))).toBeNull();
     }
   });

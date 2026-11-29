@@ -279,7 +279,7 @@ function isValidRedirectUri(value: string): boolean {
  * characters. It rejects an API-key prefix in any decoded value.
  */
 function hasValidQuery(parsed: URL): boolean {
-  if (SHORT_LINK_QUERY_RE.test(parsed.search)) return !API_KEY_RE.test(parsed.search);
+  if (SHORT_LINK_QUERY_RE.test(parsed.search)) return parsed.hostname === "claude.ai" && !API_KEY_RE.test(parsed.search);
   // Collect the values of each key, so the parser can reject a duplicate key and
   // read the one decoded value of each key.
   const byKey = new Map<string, string[]>();
