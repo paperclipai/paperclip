@@ -152,6 +152,12 @@ describe("classifyRow", () => {
     if (result.kind === "missing_jsonl") {
       expect(result.jsonlPath).toBe(expectedJsonl);
     }
+    expect(
+      classifyRow(
+        { sessionId, cwd, isRemote: false },
+        { claudeConfigDir, agentClaudeConfigDir: "/srv/agent-a", readJsonl: () => null },
+      ),
+    ).toEqual({ kind: "missing_jsonl", jsonlPath: expectedJsonl });
   });
 
   it("flags rows whose JSONL last assistant id is non-msg_", () => {
@@ -178,5 +184,18 @@ describe("classifyRow", () => {
       { claudeConfigDir, readJsonl: () => jsonl },
     );
     expect(result.kind).toBe("healthy");
+    const relativeAgentJsonl = jsonlPathFor({ claudeConfigDir: path.join(cwd, ".claude-profile"), cwd, sessionId });
+    for (const found of [relativeAgentJsonl, expectedJsonl]) {
+      expect(
+        classifyRow(
+          { sessionId, cwd, isRemote: false },
+          {
+            claudeConfigDir,
+            agentClaudeConfigDir: ".claude-profile",
+            readJsonl: (filePath) => (filePath === found ? jsonl : null),
+          },
+        ).kind,
+      ).toBe("healthy");
+    }
   });
 });

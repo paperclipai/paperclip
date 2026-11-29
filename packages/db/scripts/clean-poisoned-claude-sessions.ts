@@ -119,11 +119,18 @@ export function jsonlPathFor(input: { claudeConfigDir: string; cwd: string; sess
 
 export function classifyRow(
   row: ClaudeSessionRowInput,
-  opts: { claudeConfigDir: string; readJsonl: (filePath: string) => string | null },
+  opts: { claudeConfigDir: string; agentClaudeConfigDir?: string; readJsonl: (filePath: string) => string | null },
 ): SessionClassification & { jsonlPath?: string } {
   if (!row.sessionId) return { kind: "skipped_no_session_id" };
   if (row.isRemote) return { kind: "skipped_remote" };
   if (!row.cwd) return { kind: "skipped_no_session_id" };
+  if (opts.agentClaudeConfigDir) {
+    const own = classifyRow(row, {
+      claudeConfigDir: path.resolve(row.cwd, opts.agentClaudeConfigDir),
+      readJsonl: opts.readJsonl,
+    });
+    if (own.kind !== "missing_jsonl") return own;
+  }
   const jsonlPath = jsonlPathFor({
     claudeConfigDir: opts.claudeConfigDir,
     cwd: row.cwd,
@@ -362,7 +369,8 @@ async function main(argv: string[]): Promise<void> {
       summary.scanned += 1;
       const input = extractSessionParams(row);
       const classification = classifyRow(input, {
-        claudeConfigDir: claudeConfigDirByAgent.get(row.agentId) ?? claudeConfigDir,
+        claudeConfigDir,
+        agentClaudeConfigDir: claudeConfigDirByAgent.get(row.agentId),
         readJsonl: readJsonlSafe,
       });
       switch (classification.kind) {
