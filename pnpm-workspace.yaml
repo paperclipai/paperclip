@@ -46,3 +46,20 @@ overrides:
   # Parsers and highlighters must share NodeProp IDs from one Lezer instance.
   # Mixed copies can interpret unrelated node metadata as highlighting tags.
   "@lezer/common": "^1.5.2"
+
+allowBuilds:
+  '@embedded-postgres/windows-x64': set this to true or false
+  cpu-features: set this to true or false
+  esbuild: set this to true or false
+  opencode-ai: set this to true or false
+  protobufjs: set this to true or false
+  ssh2: set this to true or false
+
+onlyBuiltDependencies:
+  - esbuild
+  - '@embedded-postgres/windows-x64'
+  - cpu-features
+  - protobufjs
+  - ssh2
+  - opencode-ai
+verifyDepsBeforeRun: false
