@@ -94,7 +94,7 @@ const CODE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/;
 const STATE_RE = /^[A-Za-z0-9_-]{16,256}$/;
 // One `scope` token. The `scope` value is one to eight space-separated tokens.
 const SCOPE_TOKEN_RE = /^[A-Za-z0-9:._-]{1,64}$/;
-const SHORT_LINK_QUERY_RE = /^\?[A-Za-z0-9_-]{32,128}$/;
+export const SHORT_LINK_QUERY_RE = /^\?[A-Za-z0-9_-]{32,128}$/;
 
 // The name of an added query key. An added key is any key that is not a required
 // key. The parser accepts at most four added keys, each with a name that matches
@@ -279,7 +279,7 @@ function isValidRedirectUri(value: string): boolean {
  * characters. It rejects an API-key prefix in any decoded value.
  */
 function hasValidQuery(parsed: URL): boolean {
-  if (SHORT_LINK_QUERY_RE.test(parsed.search)) return parsed.hostname === "claude.ai" && !API_KEY_RE.test(parsed.search);
+  if (SHORT_LINK_QUERY_RE.test(parsed.search)) return parsed.hostname === "claude.ai";
   // Collect the values of each key, so the parser can reject a duplicate key and
   // read the one decoded value of each key.
   const byKey = new Map<string, string[]>();
