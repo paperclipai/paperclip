@@ -2615,6 +2615,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     const directory = path.join(home, "instances", "ai-connection-fixture", "ai-local-logins", id);
     const read = async () => (await db.select().from(adapterAuthSessions).where(eq(adapterAuthSessions.id, id)))[0]!;
     const remove = vi.spyOn(claudeServer, "deleteIsolatedClaudeKeychainCredential").mockResolvedValue(false);
+    const reader = vi.spyOn(localCredentials, "readVerifiedLocalAiCredentialDetails");
     try {
       const login = localAiLoginService(db);
       await mkdir(directory, { recursive: true });
@@ -2630,7 +2631,14 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       await login.reapExpired();
       expect(await read()).toMatchObject({ status: "timed_out", expiresAt: null });
       await expect(stat(directory)).rejects.toThrow();
-    } finally { remove.mockRestore(); await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.id, id)); }
+      await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+      const replaced = await login.start(companyId, owner, { ...intent, agentIds: [] });
+      const completed = await login.start(companyId, owner, { ...intent, agentIds: [] }, true);
+      expect(remove).toHaveBeenLastCalledWith(path.join(path.dirname(directory), replaced.sessionId));
+      reader.mockResolvedValue({ credential: "fixture-local-token", accountLabel: undefined });
+      await login.complete(companyId, owner, completed.sessionId, { ...intent, agentIds: [] });
+      expect(remove).toHaveBeenLastCalledWith(path.join(path.dirname(directory), completed.sessionId));
+    } finally { remove.mockRestore(); reader.mockRestore(); await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.startedByUserId, owner)); }
   });
   it("reaches later expired sign-ins while older ones continue to fail their cleanup", async () => {
     const [environment] = await db.select().from(environments).where(eq(environments.driver, "local")).limit(1);
