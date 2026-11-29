@@ -60,6 +60,14 @@ Open Approvals → Pending or All (`/approvals/pending`, `/approvals/all`). Use 
 card action or open `/approvals/:approvalId` for details, comments, revision
 request, and resubmission. These are formal approvals, not ordinary questions.
 
+Task descriptions can embed a read-only expanded approval card by putting an internal
+approval Markdown link in its own paragraph. Inline references keep meaningful labels;
+generic matching ID labels use the saved approval title. Properties → Approvals lists
+persisted linked requests and their current status, with pending requests first and a
+bounded preview. The separate reviewer restriction is labeled Approval policy. Both
+surfaces follow existing authorization and refresh on decision/link events; rendering
+Markdown does not create a relationship or decide a request.
+
 ### `app-review`
 
 In a task, open **Review request** for an Ask first app call. The same request
@@ -150,6 +158,14 @@ Manual: create disposable formal approval requests; approve one from the list,
 reject another from details, and request revision on a third. Resubmit that
 third request and verify Pending/All and detail history after reload. Confirm
 the recorded decision and its governed effect, not just a success toast.
+
+Task descriptions can embed a read-only expanded approval card by putting an internal
+approval Markdown link in its own paragraph. Inline references keep meaningful labels;
+generic matching ID labels use the saved approval title. Properties → Approvals lists
+persisted linked requests and their current status, with pending requests first and a
+bounded preview. The separate reviewer restriction is labeled Approval policy. Both
+surfaces follow existing authorization and refresh on decision/link events; rendering
+Markdown does not create a relationship or decide a request.
 
 ### `app-review`
 

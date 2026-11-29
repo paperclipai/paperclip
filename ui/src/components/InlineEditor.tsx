@@ -31,6 +31,7 @@ interface InlineEditorProps {
    * `MarkdownBody` so resolved URLs render with the inline status icon prefix.
    */
   externalReferences?: MarkdownExternalReferenceMap;
+  embedApprovals?: boolean;
   /**
    * Mount the multiline editor already in edit mode, focused — for hosts whose
    * own affordance opens the editor (the description bubble's pencil, PAP-375).
@@ -91,6 +92,7 @@ function OwnedInlineEditor({
   mentions,
   foldable = false,
   externalReferences,
+  embedApprovals = false,
   defaultEditing = false,
   onEditingChange,
   draftKey,
@@ -419,6 +421,7 @@ function OwnedInlineEditor({
           }}
           onDragEnter={() => enterEditMode()}
           onKeyDown={(event) => {
+            if (event.target !== event.currentTarget) return;
             if (event.key !== "Enter" && event.key !== " ") return;
             event.preventDefault();
             enterEditMode();
@@ -433,6 +436,7 @@ function OwnedInlineEditor({
               <MarkdownBody
                 className={cn("paperclip-edit-in-place-content", className)}
                 externalReferences={externalReferences}
+              embedApprovals={embedApprovals}
               >
                 {previewValue}
               </MarkdownBody>
@@ -441,6 +445,7 @@ function OwnedInlineEditor({
             <MarkdownBody
               className={cn("paperclip-edit-in-place-content", className)}
               externalReferences={externalReferences}
+              embedApprovals={embedApprovals}
             >
               {previewValue}
             </MarkdownBody>
