@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   claudeModelUsageTotals,
+  claudeSubscriptionTokenRejection,
   parseClaudeStreamJson,
   detectClaudeLoginRequired,
   extractClaudeRetryNotBefore,
@@ -82,6 +83,10 @@ describe("detectClaudeLoginRequired", () => {
     expect(
       detectClaudeLoginRequired({ parsed, stdout: "", stderr: "" }).requiresLogin,
     ).toBe(true);
+    expect(claudeSubscriptionTokenRejection({ parsed, subscriptionToken: true })).toMatchObject({
+      provider: "anthropic", category: "authentication", retryability: "requires_action",
+    });
+    expect(claudeSubscriptionTokenRejection({ parsed, subscriptionToken: false })).toBeNull();
   });
 
   it("does not classify a successful probe whose assistant text repeats a token phrase", () => {
@@ -114,6 +119,7 @@ describe("detectClaudeLoginRequired", () => {
     expect(
       detectClaudeLoginRequired({ parsed, stdout: "", stderr: "" }).requiresLogin,
     ).toBe(false);
+    expect(claudeSubscriptionTokenRejection({ parsed, subscriptionToken: true })).toBeNull();
   });
 
   it("keeps a transient failure with an assistant token phrase on the transient lane", () => {
