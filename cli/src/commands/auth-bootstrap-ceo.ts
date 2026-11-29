@@ -1,11 +1,14 @@
 import { createHash, randomBytes } from "node:crypto";
+import path from "node:path";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
 import { and, eq, gt, isNull } from "drizzle-orm";
 import { createDb, instanceUserRoles, invites } from "@paperclipai/db";
+import { readPidFilePort, readRunningPostmasterPid } from "@paperclipai/db/migration-runtime";
 import { inferBindModeFromHost } from "@paperclipai/shared";
 import { loadPaperclipEnvFile } from "../config/env.js";
 import { readConfig, resolveConfigPath } from "../config/store.js";
+import { resolveRuntimeLikePath } from "../utils/path-resolver.js";
 
 function hashToken(token: string) {
   return createHash("sha256").update(token).digest("hex");
@@ -15,7 +18,7 @@ function createInviteToken() {
   return `pcp_bootstrap_${randomBytes(24).toString("hex")}`;
 }
 
-function resolveDbUrl(configPath?: string, explicitDbUrl?: string) {
+export function resolveDbUrl(configPath?: string, explicitDbUrl?: string) {
   if (explicitDbUrl) return explicitDbUrl;
   const config = readConfig(configPath);
   if (process.env.DATABASE_URL) return process.env.DATABASE_URL;
@@ -23,7 +26,12 @@ function resolveDbUrl(configPath?: string, explicitDbUrl?: string) {
     return config.database.connectionString;
   }
   if (config?.database.mode === "embedded-postgres") {
-    const port = config.database.embeddedPostgresPort ?? 54329;
+    const postmasterPidFile = path.resolve(
+      resolveRuntimeLikePath(config.database.embeddedPostgresDataDir, resolveConfigPath(configPath)),
+      "postmaster.pid",
+    );
+    const livePort = readRunningPostmasterPid(postmasterPidFile) ? readPidFilePort(postmasterPidFile) : null;
+    const port = livePort ?? config.database.embeddedPostgresPort ?? 54329;
     return `postgres://paperclip:paperclip@127.0.0.1:${port}/paperclip`;
   }
   return null;

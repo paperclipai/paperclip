@@ -2,6 +2,7 @@ import path from "node:path";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
 import { formatDatabaseBackupResult, runDatabaseBackup } from "@paperclipai/db";
+import { readPidFilePort, readRunningPostmasterPid } from "@paperclipai/db/migration-runtime";
 import {
   expandHomePrefix,
   resolveDefaultBackupDir,
@@ -9,6 +10,7 @@ import {
 } from "../config/home.js";
 import { readConfig, resolveConfigPath } from "../config/store.js";
 import { printPaperclipCliBanner } from "../utils/banner.js";
+import { resolveRuntimeLikePath } from "../utils/path-resolver.js";
 
 type DbBackupOptions = {
   config?: string;
@@ -18,7 +20,7 @@ type DbBackupOptions = {
   json?: boolean;
 };
 
-function resolveConnectionString(configPath?: string): { value: string; source: string } {
+export function resolveConnectionString(configPath?: string): { value: string; source: string } {
   const envUrl = process.env.DATABASE_URL?.trim();
   if (envUrl) return { value: envUrl, source: "DATABASE_URL" };
 
@@ -27,7 +29,11 @@ function resolveConnectionString(configPath?: string): { value: string; source: 
     return { value: config.database.connectionString.trim(), source: "config.database.connectionString" };
   }
 
-  const port = config?.database.embeddedPostgresPort ?? 54329;
+  const postmasterPidFile = config
+    ? path.resolve(resolveRuntimeLikePath(config.database.embeddedPostgresDataDir, resolveConfigPath(configPath)), "postmaster.pid")
+    : null;
+  const livePort = postmasterPidFile && readRunningPostmasterPid(postmasterPidFile) ? readPidFilePort(postmasterPidFile) : null;
+  const port = livePort ?? config?.database.embeddedPostgresPort ?? 54329;
   return {
     value: `postgres://paperclip:paperclip@127.0.0.1:${port}/paperclip`,
     source: `embedded-postgres@${port}`,

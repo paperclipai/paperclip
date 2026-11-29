@@ -29,7 +29,7 @@ export type MigrationConnection = {
   stop: () => Promise<void>;
 };
 
-function readRunningPostmasterPid(postmasterPidFile: string): number | null {
+export function readRunningPostmasterPid(postmasterPidFile: string): number | null {
   if (!existsSync(postmasterPidFile)) return null;
   try {
     const pid = Number(readFileSync(postmasterPidFile, "utf8").split("\n")[0]?.trim());
@@ -41,7 +41,7 @@ function readRunningPostmasterPid(postmasterPidFile: string): number | null {
   }
 }
 
-function readPidFilePort(postmasterPidFile: string): number | null {
+export function readPidFilePort(postmasterPidFile: string): number | null {
   if (!existsSync(postmasterPidFile)) return null;
   try {
     const lines = readFileSync(postmasterPidFile, "utf8").split("\n");
