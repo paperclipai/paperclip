@@ -354,7 +354,7 @@ async function main(argv: string[]): Promise<void> {
     }
 
     log(
-      `Scanning ${rows.length} claude_local rows; claudeConfigDir=${claudeConfigDir}; dryRun=${args.dryRun}`,
+      `Scanning ${rows.length} claude_local rows; claudeConfigDir=${claudeConfigDir}; agentClaudeConfigDirs=${claudeConfigDirByAgent.size}; dryRun=${args.dryRun}`,
     );
 
     const toDelete: HealedPair[] = [];
