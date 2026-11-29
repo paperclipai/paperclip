@@ -97,6 +97,9 @@ export type OwnerProofReason =
   /** The owner's server boot stopped cleanly, or a newer boot fenced it after its lease expired. */
   | "controller_stopped"
   | "controller_fenced"
+  /** Legacy single-host proof: the owner boot's controller lease expired past
+   * its grace (or the boot was stopped/fenced) and the recorded PID is gone. */
+  | "controller_lease_expired"
   /** This process owns the record and is not executing its run. Only a
    * caller that knows this process's executions may conclude it
    * (`settleOwnableKind` with `currentProcessIdle`); the prover never does. */
@@ -282,6 +285,18 @@ async function proveLocalProcessGone(stamp: LocalOwnerStamp, probe: ProcessProbe
     return proof.verdict === "gone" ? { ...proof, legacyHostFallback: true } : proof;
   }
   if (stamp.processSpace === UNKNOWN_PROCESS_SPACE || probe.processSpace === UNKNOWN_PROCESS_SPACE) {
+    // Legacy single-host reconciliation (XBO-600/RC2): a stamp recorded before
+    // process spaces existed carries no identity, but on a single-host server we
+    // still have two independent proofs of death: the owner boot's controller
+    // lease expired past its grace, and the recorded child PID no longer exists.
+    // Fail closed unless BOTH hold, so a missing identity alone never releases a
+    // record, while a provably dead boot+pid pair gets its supported repair path.
+    if (stamp.bootId && probe.controllerInstance) {
+      const instance = await probe.controllerInstance(stamp.bootId, stamp.touchedAt ? new Date(stamp.touchedAt) : null);
+      const bootGone = instance === "expired" || instance === "fenced" || instance === "stopped";
+      const pidDead = validPid(stamp.pid) && !probe.pidExists(stamp.pid);
+      if (bootGone && pidDead) return { verdict: "gone", reason: "controller_lease_expired" };
+    }
     return { verdict: "unprovable", reason: "unknown_process_space" };
   }
   if (stamp.host && stamp.host !== probe.host) return { verdict: "unprovable", reason: "different_host" };
