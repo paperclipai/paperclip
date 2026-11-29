@@ -137,7 +137,8 @@ describe("agent lifecycle commands", () => {
     await run(["agent", "instructions-bundle", AGENT_ID]);
     await run(["agent", "instructions-bundle:update", AGENT_ID, "--payload-json", JSON.stringify({ mode: "managed" })]);
     await run(["agent", "instructions-file:get", AGENT_ID, "--path", "AGENTS.md"]);
-    await run(["agent", "instructions-file:put", AGENT_ID, "--path", "AGENTS.md", "--content", "hello"]);
+    await run(["agent", "instructions-file:put", AGENT_ID, "--path", "AGENTS.md", "--content", "hello", "--base-revision-id", REVISION_ID]);
+    await run(["agent", "instructions-file:put", AGENT_ID, "--path", "notes.md", "--content", "hi", "--base-hash", "null"]);
     await run(["agent", "instructions-file:delete", AGENT_ID, "--path", "AGENTS.md", "--yes"]);
 
     expect(fetchMock.mock.calls.map((call) => [call[1]?.method ?? "GET", call[0]])).toEqual([
@@ -156,8 +157,11 @@ describe("agent lifecycle commands", () => {
       ["PATCH", `http://localhost:3100/api/agents/${AGENT_ID}/instructions-bundle`],
       ["GET", `http://localhost:3100/api/agents/${AGENT_ID}/instructions-bundle/file?path=AGENTS.md`],
       ["PUT", `http://localhost:3100/api/agents/${AGENT_ID}/instructions-bundle/file`],
+      ["PUT", `http://localhost:3100/api/agents/${AGENT_ID}/instructions-bundle/file`],
       ["DELETE", `http://localhost:3100/api/agents/${AGENT_ID}/instructions-bundle/file?path=AGENTS.md`],
     ]);
+    const putBodies = fetchMock.mock.calls.filter((call) => call[1]?.method === "PUT").map((call) => JSON.parse(call[1].body));
+    expect(putBodies).toMatchObject([{ baseRevisionId: REVISION_ID }, { baseHash: null }]);
   });
 
   it("grants and revokes one permission without replacing the grant list", async () => {
