@@ -10,9 +10,11 @@ import {
   renderLaunchdPlist,
   renderSystemdUnit,
 } from "../services/service-manager.js";
-import { resolveRestartExpectedVersion, withHotRestartLock } from "../commands/service.js";
+import { resolveRestartExpectedVersion, waitForHealth, withHotRestartLock } from "../commands/service.js";
+import { setStoredBoardCredential } from "../client/board-auth.js";
+import { resolveInstallStorePaths, writeInstallManifestAtomic } from "../install-store.js";
 import type { PaperclipConfig } from "../config/schema.js";
-import { buildLocalHealthUrl } from "../utils/health-url.js";
+import { buildLocalHealthUrl, probeLocalHealth } from "../utils/health-url.js";
 
 const config = {
   server: { host: "127.0.0.1", port: 3100 },
@@ -251,5 +253,97 @@ describe("definition executable extraction", () => {
     expect(extractExecutableFromSystemdUnit(unit)).toBe(hostile);
     const plist = renderLaunchdPlist({ instanceId: "default", shimPath: hostile, homeDir: "/home/x/.paperclip", stdoutPath: "/tmp/o.log", stderrPath: "/tmp/e.log" });
     expect(extractExecutableFromLaunchdPlist(plist)).toBe(hostile);
+  });
+});
+
+describe("authenticated health and version probes", () => {
+  it("sends stored local board credentials when probing /api/health and captures deploymentMode", async () => {
+    setStoredBoardCredential({
+      apiBase: "http://127.0.0.1:3100",
+      token: "board-secret-token",
+    });
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      status: "ok",
+      deploymentMode: "authenticated",
+      serverVersion: "2026.1117.0",
+    }), { status: 200 }));
+
+    const result = await probeLocalHealth("127.0.0.1", 3100, { fetchImpl: fetchMock as unknown as typeof fetch });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://127.0.0.1:3100/api/health",
+      expect.objectContaining({
+        headers: { Authorization: "Bearer board-secret-token" },
+      }),
+    );
+    expect(result).toEqual({
+      ok: true,
+      serverVersion: "2026.1117.0",
+      deploymentMode: "authenticated",
+    });
+  });
+
+  it("waitForHealth accepts healthy authenticated responses whose serverVersion is redacted", async () => {
+    const probe = vi.fn(async () => ({
+      ok: true,
+      serverVersion: null,
+      deploymentMode: "authenticated",
+    }));
+
+    const result = await waitForHealth("default", "2026.1117.0", 50, probe, 1);
+    expect(result).toEqual({
+      ok: true,
+      serverVersion: null,
+      deploymentMode: "authenticated",
+    });
+  });
+
+  it("waitForHealth still rejects explicit version mismatches or missing versions in local_trusted mode", async () => {
+    await expect(
+      waitForHealth("default", "2026.1117.0", 15, async () => ({
+        ok: true,
+        serverVersion: "2026.1106.0",
+        deploymentMode: "authenticated",
+      }), 1),
+    ).rejects.toThrow("did not become healthy at version 2026.1117.0: reported 2026.1106.0");
+
+    await expect(
+      waitForHealth("default", "2026.1117.0", 15, async () => ({
+        ok: true,
+        serverVersion: null,
+        deploymentMode: "local_trusted",
+      }), 1),
+    ).rejects.toThrow("did not become healthy at version 2026.1117.0: reported no version");
+  });
+
+  it("serviceHealthChecks passes when authenticated mode redacts serverVersion, and fails on real mismatches", async () => {
+    const paths = resolveInstallStorePaths();
+    writeInstallManifestAtomic({
+      schemaVersion: 1,
+      version: "2026.1117.0",
+      channel: "latest",
+      source: "npm",
+      installedAt: "2026-11-29T00:00:00.000Z",
+      payloadPath: path.join(paths.installsRoot, "2026.1117.0"),
+      previous: [],
+    }, paths);
+
+    const manager = managerFixture(true);
+    const redactedResults = await serviceHealthChecks(config, {
+      detect: vi.fn(async () => ({ supported: true as const, manager })),
+      probe: vi.fn(async () => ({ ok: true, version: null, deploymentMode: "authenticated" })),
+    });
+    expect(redactedResults.find((r) => r.name === "Service health")?.status).toBe("pass");
+    expect(redactedResults.find((r) => r.name === "Service version")).toBeUndefined();
+
+    const mismatchResults = await serviceHealthChecks(config, {
+      detect: vi.fn(async () => ({ supported: true as const, manager })),
+      probe: vi.fn(async () => ({ ok: true, version: "2026.1106.0", deploymentMode: "authenticated" })),
+    });
+    expect(mismatchResults.find((r) => r.name === "Service version")).toEqual(
+      expect.objectContaining({
+        status: "fail",
+        message: "Running 2026.1106.0; managed install is 2026.1117.0",
+      }),
+    );
   });
 });
