@@ -279,7 +279,7 @@ export function readJsonlSafe(filePath: string): string | null {
       if (bytesRead === 0) break;
       total += bytesRead;
     }
-    if (total > stat.size) throw new Error(`changed while reading: ${filePath}`);
+    if (total !== stat.size) throw new Error(`changed while reading: ${filePath}`);
     return buffer.toString("utf8", 0, total);
   } finally {
     fs.closeSync(fd);

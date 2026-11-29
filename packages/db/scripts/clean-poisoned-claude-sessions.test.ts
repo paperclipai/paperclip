@@ -138,8 +138,10 @@ describe("readJsonlSafe", () => {
       expect(() => readJsonlSafe(path.join(dir, "link.jsonl"))).toThrow();
       expect(() => readJsonlSafe(path.join(dir, "fifo.jsonl"))).toThrow();
       const fstatSync = fs.fstatSync;
-      vi.spyOn(fs, "fstatSync").mockImplementation((fd) => Object.assign(fstatSync(fd), { size: 2 }));
-      expect(() => readJsonlSafe(file)).toThrow("changed while reading");
+      for (const size of [2, 100]) {
+        vi.spyOn(fs, "fstatSync").mockImplementation((fd) => Object.assign(fstatSync(fd), { size }));
+        expect(() => readJsonlSafe(file)).toThrow("changed while reading");
+      }
     } finally {
       vi.restoreAllMocks();
       fs.rmSync(dir, { recursive: true, force: true });
