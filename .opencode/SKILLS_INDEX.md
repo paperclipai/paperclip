@@ -36,7 +36,7 @@ the file and when to read it.
 | Shared contracts | Types, constants, zod validators, API path constants | `packages/shared/src/` (`constants.ts`, `validators/`, `types/`) | consumed by `server`, `ui`, `cli` | Contract synchronization is mandatory (`AGENTS.md` §5.2) |
 | Task / issue domain | Issues (= tasks), relations, checkout, comments, documents, work products, interactions, execution policy | `server/src/routes/issues.ts`, `packages/db/src/schema/issues.ts`, `issue_documents.ts`, `issue_work_products.ts`, `docs/api/issues.md` | REST `/api/issues/*`; `npx paperclipai issue --help` | Single-assignee, atomic checkout (`AGENTS.md` §5.3) |
 | Agent lifecycle | Hire, prepare, verify, ready, pause, resume, terminate | `server/src/modules/agent-lifecycle/`, `server/src/services/agent-lifecycle.ts`, `doc/AGENT-LIFECYCLE.md` | `GET/POST /api/agents*`, `docs/api/agents.md` | Lifecycle commands own their transactions |
-| Heartbeat / scheduling | Queue admission, coalescing, dispatch, run lifecycle, retries, recovery, timers | `server/src/services/heartbeat.ts`, `server/src/services/heartbeat/`, `server/src/modules/wake-queue/`, `server/src/modules/run-dispatch/` | `paperclipai heartbeat-run`, `docs/api/agents.md` wake/stop | `heartbeat.ts` is a coordinator; behavior belongs in modules (`rules/heartbeat-execution-boundaries.mdc`) |
+| Heartbeat / scheduling | Queue admission, coalescing, dispatch, run lifecycle, retries, recovery, timers | `server/src/services/heartbeat.ts`, `server/src/services/heartbeat/`, `server/src/modules/wake-queue/`, `server/src/modules/run-dispatch/` | `paperclipai heartbeat run`, `docs/api/agents.md` wake/stop | `heartbeat.ts` is a coordinator; behavior belongs in modules (`rules/heartbeat-execution-boundaries.mdc`) |
 | Routines | Recurring timed/webhook/API work that creates runs | `server/src/services/routines.ts`, `server/src/services/routine-*`, `packages/db/src/schema/routines.ts`, `docs/api/routines.md` | `/api/companies/:companyId/routines`, `paperclipai routine*` | Agents may only create routines assigned to themselves |
 | Background work | Shared scheduler, delivery-work coordinator, idle sleep, watchdogs | `server/src/services/work-scheduler.ts`, `delivery-work-coordinator.ts`, `packages/db/src/work-signals.ts`, `server/src/modules/active-run-watchdog/` | — | No new idle polling (`rules/sleep-aware-background-work.mdc`) |
 | Agent runtimes | Legacy adapter execution and native runner runtime, sessions, environments, workspaces | `server/src/adapters/`, `server/src/services/native-runtime/`, `server/src/services/heartbeat/runtime-execution.ts`, `packages/paperclip-runner/` | — | Runtime mode is recorded per run (`heartbeat_runs.runtime_mode`) |
@@ -146,7 +146,7 @@ Load a skill explicitly with `@paperclip-issues`, or ask a question whose intent
 were actually executed, and the environment limits that prevented heavier verification (no pnpm or
 `node_modules` in the authoring sandbox; Node 22 versus the repo's `>=24.11.0` policy).
 
-Summary of the final run: 13 skills, 27 reference files, 467 cited repository paths, 27 relative links,
+Summary of the final run: 13 skills, 27 reference files, 469 cited repository paths, 27 relative links,
 and 220 command lines validated with 0 errors. Six read-only repository checks ran successfully
 (`check-no-git-push`, `check-node-version-policy`, `check-forbidden-tokens`, `check-token-gates`,
 `check-module-boundaries`, `check-maps`). No skill content lives outside `.opencode/`.

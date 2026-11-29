@@ -73,8 +73,8 @@ pnpm verify
 ```
 
 Some heartbeat suites need embedded Postgres and take longer; use the shared runner rather than a custom
-loop. `docs/api/agents.md` documents wake and stop endpoints (`POST /api/agents/{id}/heartbeat`,
-`POST /api/runs/{id}/stop`).
+loop. `docs/api/agents.md` documents the wake and stop endpoints (`POST /api/agents/{id}/wakeup`, and the
+board-only `POST /api/heartbeat-runs/{runId}/cancel`); both are registered in `server/src/routes/agents.ts`.
 
 ## Execution workflow
 

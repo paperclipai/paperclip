@@ -16,7 +16,7 @@ Static and dry-run validation of the OpenCode skill collection in `.opencode/`.
 | Skills | 13 |
 | `SKILL.md` files | 13 |
 | Reference files | 27 |
-| Cited repository paths checked | 467 |
+| Cited repository paths checked | 469 |
 | Relative links checked | 27 |
 | Command lines checked | 220 |
 | Unresolved paths or links | 0 |
@@ -78,13 +78,35 @@ references shows concrete code-level anchors rather than prose summaries:
 The reference filenames are domain-shaped (`run-lifecycle.md`, `scheduling-and-idle.md`) rather than the
 generic `workflows.md` / `implementation.md` placeholders; the latter do not exist in this collection.
 
-## 3. Path validation
+## 3. Greptile P2 accuracy fixes
+
+All six findings were re-verified against the source before editing, and every change is inside
+`.opencode/`.
+
+| # | Finding | Applied fix | Ground truth |
+| --- | --- | --- | --- |
+| 1 | Invalid run-control HTTP routes | Replaced the invalid agent-heartbeat and run-stop POST routes with `POST /api/agents/{id}/wakeup` and board-only `POST /api/heartbeat-runs/{runId}/cancel` | `server/src/routes/agents.ts:6603`, `server/src/routes/agents.ts:7466`, `docs/api/agents.md` |
+| 2 | Plugin manifest omitted granted capabilities and job | Added `secrets.read-ref`, `http.outbound`, `jobs.schedule`, and declared `nightly-sync` with a cron schedule matching `ctx.jobs.register` | `packages/shared/src/types/plugin.ts:78`, `:719`, `:752` |
+| 3 | `config.tokenRef` is `unknown`, so `ctx.secrets.resolve` fails typecheck | Added an `EnvSecretRefBinding` guard (`readSecretRef`) and a matching `secret_ref` config example | `packages/plugins/sdk/src/types.ts:737`, `packages/shared/src/types/secrets.ts:35` |
+| 4 | Drizzle example used index columns it never defined | Added `scopeId`, `metric`, `windowKind`, `isActive` with the schema's exact column types; aligned the unique index name | `packages/db/src/schema/budget_policies.ts` |
+| 5 | Route-test snippet had the wrong path, an invalid actor-header call, and no imports | Changed the request to `/api/companies/${companyId}/mine`, removed the header-setting call, and added `supertest`, `vitest`, harness, and router imports | `server/src/__tests__/helpers/route-test-harness.ts:122` |
+| 6 | Quickstart comment named the wrong embedded database engine | Changed it to embedded PostgreSQL; the compose file runs one container with the embedded database | `docker/docker-compose.quickstart.yml` |
+
+Post-fix audit:
+
+- 13/13 `SKILL.md` files retain `name` + `description`, the six-section order, and 102–122 lines.
+- 469 cited paths and 27 relative links resolve; 220 command lines match manifests/scripts/CLI groups.
+- `grep` finds zero occurrences of the four stale forms above in `.opencode/skills/` and
+  `.opencode/SKILLS_INDEX.md`.
+- `git diff --name-only HEAD` lists only `.opencode/` files.
+
+## 4. Path validation
 
 Method: extract inline-code tokens that look like repository paths, strip `:line` suffix, expand globs,
 then require the file or directory to exist. Also resolve every relative Markdown link against its own
 file's directory.
 
-- **467** repository paths checked across `SKILL.md`, frontmatter descriptions, and `references/` files.
+- **469** repository paths checked across `SKILL.md`, frontmatter descriptions, and `references/` files.
 - **0** missing.
 - **27** relative links checked; **0** broken.
 - `.opencode/SKILLS_INDEX.md`: **140** additional path citations checked; **0** missing.
@@ -101,7 +123,7 @@ Fixes made during validation (all inside `.opencode/`):
 - Removed build-output paths (`ui/dist`, `server/ui-dist`) as source citations; they are generated and
   not committed.
 
-## 4. Command validation
+## 5. Command validation
 
 Method:
 
@@ -118,7 +140,7 @@ Read-only dry runs actually executed (no dependencies required):
 
 | Command | Result |
 | --- | --- |
-| `node --version` | `v22.22.3` (below the repo policy, see §6) |
+| `node --version` | `v22.22.3` (below the repo policy, see §7) |
 | `node scripts/check-no-git-push.mjs` | pass — no unapproved `git push` in adapter/runtime code |
 | `node scripts/check-node-version-policy.mjs` | pass — policy is Node >= 24.11.0, `@types/node` 24.x |
 | `node scripts/check-forbidden-tokens.mjs` | pass — no forbidden tokens |
@@ -129,7 +151,7 @@ Read-only dry runs actually executed (no dependencies required):
 These checks exercise the repository, not the skills. They confirm the repository state the skills
 describe is internally consistent (contracts, tokens, maps, module boundaries).
 
-## 5. Coverage mapping
+## 6. Coverage mapping
 
 | Capability | Skill |
 | --- | --- |
@@ -151,7 +173,7 @@ No capability in the Phase 1 inventory is left without an owning skill, and no s
 ownership. Explicitly excluded: features that do not exist in this checkout (for example a public plugin
 marketplace), and a copy of `skills/paperclip/` runtime content.
 
-## 6. Known limitations and environment constraints
+## 7. Known limitations and environment constraints
 
 1. **No package manager or dependencies.** The sandbox has Node `v22.22.3`, no `pnpm`, and no
    `node_modules`. The repo requires Node `>=24.11.0` and pnpm 9+. Therefore these could not run:
@@ -178,13 +200,13 @@ marketplace), and a copy of `skills/paperclip/` runtime content.
    prefixes. Symbols, table names, environment variable names, and prose references are validated by
    inspection, not by the path checker.
 
-## 7. Cleanup
+## 8. Cleanup
 
 - `/tmp/youtube-agent-skill` (reference repository) was removed at the end of authoring.
 - `git status --short` shows only `?? .opencode/`; no tracked file, test, config, or script was modified.
 - No credentials, tokens, `.env` values, or secret material appear in any skill file.
 
-## 8. Reproduce
+## 9. Reproduce
 
 The checks in this report are reproducible with an authoring-time extractor: parse each `SKILL.md`
 frontmatter and headings, resolve every relative Markdown link, extract repository-path code spans

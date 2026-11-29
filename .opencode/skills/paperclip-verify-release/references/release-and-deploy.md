@@ -109,7 +109,7 @@ from requests inside an agent run's process tree.
 ## 9. Docker
 
 ```bash
-docker compose -f docker/docker-compose.quickstart.yml up --build   # embedded SQLite, :3100
+docker compose -f docker/docker-compose.quickstart.yml up --build   # embedded PostgreSQL, :3100
 docker compose -f docker/docker-compose.yml up --build              # server + PostgreSQL 17
 docker compose -f docker/docker-compose.untrusted-review.yml run --rm --service-ports review
 ```

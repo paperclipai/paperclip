@@ -57,18 +57,38 @@ node cli/node_modules/tsx/dist/cli.mjs packages/db/src/test-postgres-command.ts 
 `server/src/__tests__/helpers/route-test-harness.ts` exports the standard route-test lifecycle:
 
 ```ts
-import { describeEmbeddedPostgres, useEmbeddedPostgres, seedCompanyWithBoardAccess, routeApp } from "./helpers/route-test-harness.js";
+import { Router } from "express";
+import request from "supertest";
+import { expect, it } from "vitest";
+import type { Db } from "@paperclipai/db";
+import {
+  describeEmbeddedPostgres,
+  routeApp,
+  seedCompanyWithBoardAccess,
+  useEmbeddedPostgres,
+} from "./helpers/route-test-harness.js";
+
+const myRoutes = (_db: Db) => {
+  const router = Router();
+  router.get("/companies/:companyId/mine", (req, res) => {
+    res.json({ companyId: req.params.companyId });
+  });
+  return router;
+};
 
 describeEmbeddedPostgres("my routes", () => {
   const ctx = useEmbeddedPostgres("paperclip-my-routes-");
   it("reads company data", async () => {
     const { companyId, actor } = await seedCompanyWithBoardAccess(ctx.db, "Acme");
     const app = routeApp(ctx.db, actor, myRoutes);
-    const res = await request(app).get(`/companies/${companyId}/mine`).set(actor headers);
+    const res = await request(app).get(`/api/companies/${companyId}/mine`);
     expect(res.status).toBe(200);
   });
 });
 ```
+
+`routeApp` mounts every factory at `/api` and installs the synthetic `actor` on each request; the test
+should not add another path prefix or auth override.
 
 Other useful helpers:
 

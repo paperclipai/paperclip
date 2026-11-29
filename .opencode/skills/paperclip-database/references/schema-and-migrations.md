@@ -15,14 +15,18 @@ export const budgetPolicies = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     companyId: uuid("company_id").notNull().references(() => companies.id),
     scopeType: text("scope_type").notNull(),
+    scopeId: uuid("scope_id").notNull(),
+    metric: text("metric").notNull().default("billed_cents"),
+    windowKind: text("window_kind").notNull(),
     amount: integer("amount").notNull().default(0),
     hardStopEnabled: boolean("hard_stop_enabled").notNull().default(true),
+    isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => ({
     companyScopeActiveIdx: index("budget_policies_company_scope_active_idx")
       .on(table.companyId, table.scopeType, table.scopeId, table.isActive),
-    uniqueScope: uniqueIndex("budget_policies_company_scope_metric_unique_idx")
+    companyScopeMetricUniqueIdx: uniqueIndex("budget_policies_company_scope_metric_unique_idx")
       .on(table.companyId, table.scopeType, table.scopeId, table.metric, table.windowKind),
   }),
 );

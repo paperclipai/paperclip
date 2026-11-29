@@ -75,14 +75,40 @@ const manifest: PaperclipPluginManifestV1 = {
   description: "Syncs issues with Acme",
   author: "Acme",
   categories: ["connector"],
-  capabilities: ["events.subscribe", "plugin.state.read", "plugin.state.write"],
+  capabilities: [
+    "events.subscribe",
+    "plugin.state.read",
+    "plugin.state.write",
+    "secrets.read-ref",
+    "http.outbound",
+    "jobs.schedule",
+  ],
+  jobs: [
+    {
+      jobKey: "nightly-sync",
+      displayName: "Nightly sync",
+      schedule: "0 2 * * *",
+    },
+  ],
   entrypoints: { worker: "./dist/worker.js" },
 };
 export default manifest;
 ```
 
 ```ts
-import { definePlugin } from "@paperclipai/plugin-sdk";
+import { definePlugin, type EnvSecretRefBinding } from "@paperclipai/plugin-sdk";
+
+function readSecretRef(value: unknown, configPath: string): EnvSecretRefBinding {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    (value as { type?: unknown }).type !== "secret_ref" ||
+    typeof (value as { secretId?: unknown }).secretId !== "string"
+  ) {
+    throw new Error(`${configPath} must be a secret_ref object`);
+  }
+  return value as EnvSecretRefBinding;
+}
 
 export default definePlugin({
   async setup(ctx) {
@@ -90,7 +116,9 @@ export default definePlugin({
     ctx.events.on("issue.created", async (event) => {
       const companyId = event.companyId;
       const config = await ctx.config.get(companyId);
-      const token = await ctx.secrets.resolve(config.tokenRef, { companyId, configPath: "tokenRef" });
+      // ctx.config.get() returns Record<string, unknown>; narrow before resolving.
+      const tokenRef = readSecretRef(config.tokenRef, "tokenRef");
+      const token = await ctx.secrets.resolve(tokenRef, { companyId, configPath: "tokenRef" });
       await ctx.http.fetch("https://api.example.com/issues", {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
@@ -106,6 +134,22 @@ export default definePlugin({
   },
 });
 ```
+
+Matching company config:
+
+```json
+{
+  "tokenRef": {
+    "type": "secret_ref",
+    "secretId": "3f1c2a6e-8b7d-4c2f-9a51-0e6d4b2c7a10",
+    "version": "latest"
+  }
+}
+```
+
+`ctx.secrets.resolve` accepts the shared `EnvSecretRefBinding` object
+(`packages/shared/src/types/secrets.ts`); legacy string UUID references fail closed. Declare `tokenRef`
+with that object shape in `instanceConfigSchema` so operators cannot save a plaintext string.
 
 ## 4. Local dev loop
 
