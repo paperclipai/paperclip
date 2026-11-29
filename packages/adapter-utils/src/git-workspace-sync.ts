@@ -344,6 +344,9 @@ function buildHardenedGitEnv(): NodeJS.ProcessEnv {
   }
   env.GIT_CONFIG_NOSYSTEM = "1";
   env.GIT_CONFIG_GLOBAL = "/dev/null";
+  env.LC_ALL = "C";
+  env.LANG = "C";
+  env.LANGUAGE = "C";
   return env;
 }
 
