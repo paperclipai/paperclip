@@ -3,7 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { authAccounts, authUsers, companyMemberships } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { accessService } from "../services/access.js";
-import { logActivity } from "../services/activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import { grantsForHumanRole } from "../services/company-member-roles.js";
 
 const AUTO_JOIN_ROLE = "viewer";
@@ -57,6 +57,7 @@ export async function autoJoinOidcUserAsViewer(
   }
   if (!(await hasOidcAccount(db, userId, oidcProviderId))) return "skipped";
 
+  const publications: ActivityPublication[] = [];
   const membership = await db.transaction(async (tx) => {
     const [inserted] = await tx
       .insert(companyMemberships)
@@ -77,19 +78,20 @@ export async function autoJoinOidcUserAsViewer(
       grantsForHumanRole(AUTO_JOIN_ROLE),
       null,
     );
+    await logActivity(tx as unknown as Db, {
+      companyId: settings.companyId,
+      actorType: "system",
+      actorId: "oidc-auto-join",
+      action: "member.auto_joined",
+      entityType: "company_membership",
+      entityId: inserted.id,
+      details: { userId, membershipRole: AUTO_JOIN_ROLE, source: "oidc_sign_in" },
+    }, publications);
     return inserted;
   });
   if (!membership) return "skipped";
+  for (const publication of publications) publishActivity(publication);
 
-  await logActivity(db, {
-    companyId: settings.companyId,
-    actorType: "system",
-    actorId: "oidc-auto-join",
-    action: "member.auto_joined",
-    entityType: "company_membership",
-    entityId: membership.id,
-    details: { userId, membershipRole: AUTO_JOIN_ROLE, source: "oidc_sign_in" },
-  });
   logger.info({ companyId: settings.companyId, userId }, "OIDC sign-in auto-joined user as viewer");
   return "joined";
 }
