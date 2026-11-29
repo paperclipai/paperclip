@@ -122,7 +122,7 @@ export function AuthPage() {
   return (
     <div className="fixed inset-0 flex bg-background">
       <div className="absolute top-4 right-4 z-10 flex items-center gap-3">
-        <DisplayLanguageSelect />
+        <DisplayLanguageSelect askBeforeReload={false} />
         <ThemeToggle />
       </div>
       {/* Left half — form */}

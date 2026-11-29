@@ -8,7 +8,7 @@ The board UI can show its interface text in French. English stays the default an
 2. Otherwise, the UI uses the first browser language in `navigator.languages` that it supports (English or French). `fr`, `fr-FR` and `fr-CA` select French. `en-GB` before `fr-FR` selects English.
 3. Otherwise, the UI uses English.
 
-The language picker is on the sign-in page and in the account menu. A change saves the choice and reloads the page. If browser storage is unavailable or the choice cannot be saved, the picker keeps the current language, shows an error, and leaves the page open. The user can retry after storage becomes available.
+The language picker is on the sign-in page and in the account menu. A change saves the choice and reloads the page. Many forms keep their drafts only in page state, so the account-menu picker first asks for confirmation; if the user cancels, nothing is saved and the page stays as it is. The sign-in page does not ask. If browser storage is unavailable or the choice cannot be saved, the picker keeps the current language, shows an error, and leaves the page open. The user can retry after storage becomes available.
 
 ## How the translation works
 

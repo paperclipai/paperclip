@@ -1827,6 +1827,7 @@
   "Changes saved.": "Modifications enregistrées.",
   "Changes to apply": "Modifications à appliquer",
   "Changing branch…": "Changement de branche…",
+  "Changing the language reloads the page. Unsaved changes on this page will be lost. Continue?": "Changer de langue recharge la page. Les modifications non enregistrées sur cette page seront perdues. Continuer ?",
   "Channel delivery cancelled": "Livraison par canal annulée",
   "Channel delivery failed": "Échec de la livraison par canal",
   "Channel ownership changed. Reload configuration.": "La propriété du canal a changé. Rechargez la configuration.",

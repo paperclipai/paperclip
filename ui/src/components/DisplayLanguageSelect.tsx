@@ -1,8 +1,10 @@
 import { useId, useState } from "react";
 import { Languages } from "lucide-react";
 
+import { cn } from "@/lib/utils";
 import {
   DISPLAY_LOCALES,
+  displayText,
   getDisplayLocale,
   setDisplayLocale,
   type DisplayLocale,
@@ -19,6 +21,11 @@ function isDisplayLocale(value: string): value is DisplayLocale {
 
 interface DisplayLanguageSelectProps {
   className?: string;
+  /**
+   * The language change reloads the page, and many forms keep their drafts only in
+   * React state. Ask first unless the page cannot hold edits (the sign-in page).
+   */
+  askBeforeReload?: boolean;
   onLocaleChange?: (locale: DisplayLocale) => void;
 }
 
@@ -26,13 +33,23 @@ function reloadPage() {
   window.location.reload();
 }
 
-export function DisplayLanguageSelect({ className, onLocaleChange = reloadPage }: DisplayLanguageSelectProps) {
+function confirmReload(): boolean {
+  return window.confirm(
+    displayText("Changing the language reloads the page. Unsaved changes on this page will be lost. Continue?"),
+  );
+}
+
+export function DisplayLanguageSelect({
+  className,
+  askBeforeReload = true,
+  onLocaleChange = reloadPage,
+}: DisplayLanguageSelectProps) {
   const [locale, setLocale] = useState(getDisplayLocale);
   const [saveFailed, setSaveFailed] = useState(false);
   const errorId = useId();
   return (
-    <div className={className}>
-      <label className="flex items-center gap-2 text-sm text-muted-foreground">
+    <div>
+      <label className={cn("flex items-center gap-2 text-sm text-muted-foreground", className)}>
         <span className="flex size-5 shrink-0 items-center justify-center">
           <Languages className="size-4" aria-hidden />
         </span>
@@ -43,7 +60,8 @@ export function DisplayLanguageSelect({ className, onLocaleChange = reloadPage }
           aria-describedby={saveFailed ? errorId : undefined}
           onChange={(event) => {
             const nextLocale = event.target.value;
-            if (!isDisplayLocale(nextLocale)) return;
+            if (!isDisplayLocale(nextLocale) || nextLocale === locale) return;
+            if (askBeforeReload && !confirmReload()) return;
             if (!setDisplayLocale(nextLocale)) {
               setSaveFailed(true);
               return;
@@ -54,15 +72,15 @@ export function DisplayLanguageSelect({ className, onLocaleChange = reloadPage }
           }}
           className="rounded-md border border-border bg-background px-2 py-1 text-sm text-foreground"
         >
-          {DISPLAY_LOCALES.map((locale) => (
-            <option key={locale} value={locale} lang={locale}>
-              {LANGUAGE_NAMES[locale]}
+          {DISPLAY_LOCALES.map((option) => (
+            <option key={option} value={option} lang={option}>
+              {LANGUAGE_NAMES[option]}
             </option>
           ))}
         </select>
       </label>
       {saveFailed && (
-        <p id={errorId} role="alert" className="mt-1 text-xs text-destructive">
+        <p id={errorId} role="alert" className="mt-1 px-2.5 text-xs text-destructive">
           Your browser could not save the language choice. Check its storage settings and try again.
         </p>
       )}
