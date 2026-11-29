@@ -70,6 +70,17 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
     return result;
   }
 
+  it("preserves the cleanup-specific Retry with its active executor recovery action", async () => {
+    const f = await fixture({ errorCode: "native_session_cleanup_quarantined", runtimeMode: "native" });
+    await db.update(issueRecoveryActions).set({ cause: "native_session_cleanup_quarantined" })
+      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.run.id, canRetry: false });
+    expect(await taskInterruptionPresentation(db, issue!)).toMatchObject({ observedRunId: f.run.id, canRetry: true });
+    expect((await taskInterruptionPresentations(db, f.companyId, [issue!])).get(f.issueId))
+      .toMatchObject({ observedRunId: f.run.id, canRetry: true });
+  });
+
   it.each(["runId", "sourceRunId"])("suppresses contradictory Retry for retained legacy %s holds without systemRecovery", async key => {
     const f = await fixture({ status: "cancelled", errorCode: "operator_interrupted" });
     const evidence = { [key]: f.run.id, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } };
