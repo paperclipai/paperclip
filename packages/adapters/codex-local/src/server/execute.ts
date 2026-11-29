@@ -1211,8 +1211,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         // productive work. When the operator enables freshSessionOnAutomation,
         // automation-sourced wakes always start a fresh lightweight session.
         // Complex implementation runs (assignment/on_demand) keep continuity.
-        || (config.freshSessionOnAutomation === true
-            && asString(context.invocationSource, "") === "automation");
+        || (context.forceFreshSession === true) || (config.freshSessionOnAutomation === true
+            && asString(context.wakeSource, "") === "automation");
       const sessionId = canResumeSession && !forceFreshSession ? runtimeSessionId : null;
       if (executionTargetIsRemote && runtimeSessionId && !canResumeSession) {
         await onLog(
@@ -1810,4 +1810,5 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     await preparedRuntimeConfig.cleanup();
   }
 }
+
 
