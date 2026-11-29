@@ -1,10 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
-import path from "node:path";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
 import { and, eq, gt, isNull } from "drizzle-orm";
 import { createDb, instanceUserRoles, invites } from "@paperclipai/db";
-import { readPidFilePort, readRunningPostmasterPid } from "@paperclipai/db/migration-runtime";
+import { readRunningPostmasterPort } from "@paperclipai/db/migration-runtime";
 import { inferBindModeFromHost } from "@paperclipai/shared";
 import { loadPaperclipEnvFile } from "../config/env.js";
 import { resolveHomeAwarePath } from "../config/home.js";
@@ -26,9 +25,10 @@ export function resolveDbUrl(configPath?: string, explicitDbUrl?: string) {
     return config.database.connectionString;
   }
   if (config?.database.mode === "embedded-postgres") {
-    const postmasterPidFile = path.resolve(resolveHomeAwarePath(config.database.embeddedPostgresDataDir), "postmaster.pid");
-    const livePort = readRunningPostmasterPid(postmasterPidFile) ? readPidFilePort(postmasterPidFile) : null;
-    const port = livePort ?? config.database.embeddedPostgresPort ?? 54329;
+    const port =
+      readRunningPostmasterPort(resolveHomeAwarePath(config.database.embeddedPostgresDataDir)) ??
+      config.database.embeddedPostgresPort ??
+      54329;
     return `postgres://paperclip:paperclip@127.0.0.1:${port}/paperclip`;
   }
   return null;

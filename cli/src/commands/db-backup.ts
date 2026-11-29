@@ -2,7 +2,7 @@ import path from "node:path";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
 import { formatDatabaseBackupResult, runDatabaseBackup } from "@paperclipai/db";
-import { readPidFilePort, readRunningPostmasterPid } from "@paperclipai/db/migration-runtime";
+import { readRunningPostmasterPort } from "@paperclipai/db/migration-runtime";
 import {
   expandHomePrefix,
   resolveDefaultBackupDir,
@@ -29,10 +29,7 @@ export function resolveConnectionString(configPath?: string): { value: string; s
     return { value: config.database.connectionString.trim(), source: "config.database.connectionString" };
   }
 
-  const postmasterPidFile = config
-    ? path.resolve(resolveHomeAwarePath(config.database.embeddedPostgresDataDir), "postmaster.pid")
-    : null;
-  const livePort = postmasterPidFile && readRunningPostmasterPid(postmasterPidFile) ? readPidFilePort(postmasterPidFile) : null;
+  const livePort = config ? readRunningPostmasterPort(resolveHomeAwarePath(config.database.embeddedPostgresDataDir)) : null;
   const port = livePort ?? config?.database.embeddedPostgresPort ?? 54329;
   return {
     value: `postgres://paperclip:paperclip@127.0.0.1:${port}/paperclip`,

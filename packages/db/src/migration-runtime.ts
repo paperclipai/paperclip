@@ -29,7 +29,7 @@ export type MigrationConnection = {
   stop: () => Promise<void>;
 };
 
-export function readRunningPostmasterPid(postmasterPidFile: string): number | null {
+function readRunningPostmasterPid(postmasterPidFile: string): number | null {
   if (!existsSync(postmasterPidFile)) return null;
   try {
     const pid = Number(readFileSync(postmasterPidFile, "utf8").split("\n")[0]?.trim());
@@ -41,7 +41,7 @@ export function readRunningPostmasterPid(postmasterPidFile: string): number | nu
   }
 }
 
-export function readPidFilePort(postmasterPidFile: string): number | null {
+function readPidFilePort(postmasterPidFile: string): number | null {
   if (!existsSync(postmasterPidFile)) return null;
   try {
     const lines = readFileSync(postmasterPidFile, "utf8").split("\n");
@@ -50,6 +50,11 @@ export function readPidFilePort(postmasterPidFile: string): number | null {
   } catch {
     return null;
   }
+}
+
+export function readRunningPostmasterPort(dataDir: string): number | null {
+  const postmasterPidFile = path.resolve(dataDir, "postmaster.pid");
+  return readRunningPostmasterPid(postmasterPidFile) ? readPidFilePort(postmasterPidFile) : null;
 }
 
 async function isPortInUse(port: number): Promise<boolean> {
