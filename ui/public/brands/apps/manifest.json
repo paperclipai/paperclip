@@ -438,6 +438,12 @@
       "darkAsset": "/brands/apps/sanity-dark.svg"
     },
     {
+      "slug": "schemabounce",
+      "provider": "SchemaBounce",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/schemabounce.png"
+    },
+    {
       "slug": "sentry",
       "provider": "Sentry",
       "catalogVisible": true,

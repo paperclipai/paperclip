@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "slug": "schemabounce",
+  "name": "SchemaBounce",
+  "description": "Run and supervise hosted AI agents: tasks, approvals, workflows and agent memory.",
+  "categories": [
+    "ai"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/schemabounce.png"
+  },
+  "urlPatterns": [
+    "https://mcp.schemabounce.com/*"
+  ],
+  "docsUrl": "https://schemabounce.com/docs/builders/hosted-mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with SchemaBounce",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr",
+        "customer"
+      ],
+      "whenToUse": "Use browser sign-in for SchemaBounce's hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.schemabounce.com/mcp",
+        "authorizationEndpoint": "https://api.schemabounce.com/api/v1/oauth/authorize",
+        "tokenEndpoint": "https://api.schemabounce.com/api/v1/oauth/token",
+        "scopesHint": [
+          "state:read",
+          "state:write",
+          "operations:read",
+          "pipeline:read",
+          "pipeline:write",
+          "discovery:read",
+          "environments:read",
+          "schemas:read",
+          "schemas:write",
+          "audit:read",
+          "connections:read",
+          "connections:write",
+          "sinks:read",
+          "sinks:write",
+          "adl:read",
+          "adl:write",
+          "settings:read",
+          "settings:write"
+        ]
+      },
+      "guidanceMd": "Sign in to SchemaBounce and approve access. Paperclip registers its own OAuth client with SchemaBounce (dynamic client registration, PKCE S256); no developer-console setup is needed. The connection acts as the SchemaBounce user who signs in, and tool calls are bounded by that user's workspace permissions.",
+      "warnings": [
+        "A SchemaBounce account. The connection acts as the user who signs in and can reach every workspace that user can.",
+        "SchemaBounce's hosted endpoint exposes read and write tools, including destructive actions such as deleting records and changing connections, credentials, billing and settings. Review the discovered catalog and Paperclip action policies, and set destructive actions to Ask first before agents run unattended."
+      ],
+      "consoleLinks": {
+        "docs": "https://schemabounce.com/docs/builders/hosted-mcp"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Run and supervise hosted agents, tasks, approvals, workflows, schedules and agent memory, and manage pipelines, schemas, connections, sinks and workspace settings. Destructive and administrative actions are included; set them to Ask first before agents run unattended."
+      }
+    }
+  ]
+}

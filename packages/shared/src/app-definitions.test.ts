@@ -296,7 +296,7 @@ describe("AppDefinition catalog", () => {
         "google-workspace-search",
       ]),
     );
-    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(66);
+    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(67);
     expect(BLOCKED_MCP_PROVIDERS.map((entry) => entry.slug)).toEqual([
       "g2",
       "vercel",
@@ -503,15 +503,15 @@ describe("AppDefinition catalog", () => {
     expect(channel("slack")?.guidanceMd).toContain("reactions");
     expect(channel("slack")?.guidanceMd).toContain("direct messages");
   });
-  it("keeps a complete, unique, dated evidence ledger for all 70 researched MCP providers", () => {
+  it("keeps a complete, unique, dated evidence ledger for all 71 researched MCP providers", () => {
     // Ledger-wide date reflects the last full re-verification (2026-08-26);
     // later provider additions carry their own research evidence, but
     // bumping the shared date would overstate freshness for the other providers.
     expect(SELF_SERVE_MCP_RESEARCH.verifiedAt).toBe("2026-08-26");
-    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(70);
+    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(71);
     expect(
       new Set(SELF_SERVE_MCP_RESEARCH.entries.map((entry) => entry.slug)),
-    ).toHaveProperty("size", 70);
+    ).toHaveProperty("size", 71);
     for (const entry of SELF_SERVE_MCP_RESEARCH.entries) {
       expect(new URL(entry.docsUrl).protocol).toBe("https:");
       expect(new URL(entry.serverUrl).protocol).toBe("https:");
@@ -948,7 +948,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(91);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(92);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1413,6 +1413,34 @@ describe("AppDefinition catalog", () => {
       expect.stringContaining("A Circleback account"),
       expect.stringContaining("anyone with the link"),
     ]);
+  });
+  it("connects SchemaBounce's hosted server with browser sign-in through dynamic client registration", () => {
+    const app = APP_DEFINITIONS.find((entry) => entry.slug === "schemabounce")!;
+    expect(app).toMatchObject({
+      name: "SchemaBounce",
+      description: "Run and supervise hosted AI agents: tasks, approvals, workflows and agent memory.",
+      urlPatterns: ["https://mcp.schemabounce.com/*"],
+      docsUrl: "https://schemabounce.com/docs/builders/hosted-mcp",
+      branding: { logoUrl: "/brands/apps/schemabounce.png" },
+      redirectConstraints: "https-or-loopback-http",
+    });
+    expect(APP_STORE_DEFINITIONS.some((entry) => entry.slug === "schemabounce")).toBe(true);
+    expect(CONNECTABLE_APP_DEFINITIONS.some((entry) => entry.slug === "schemabounce")).toBe(true);
+    expect(app.methods).toHaveLength(1);
+    expect(app.methods[0]).toMatchObject({
+      key: "mcp-oauth",
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr", "customer"],
+      riskTier: "S4",
+      defaults: {
+        serverUrl: "https://mcp.schemabounce.com/mcp",
+        authorizationEndpoint: "https://api.schemabounce.com/api/v1/oauth/authorize",
+        tokenEndpoint: "https://api.schemabounce.com/api/v1/oauth/token",
+      },
+    });
+    expect(app.methods[0]!.credentialFields ?? []).toEqual([]);
+    expect(app.methods[0]!.warnings?.join(" ")).toContain("exposes read and write tools");
   });
   it("connects Gauge's hosted server with browser sign-in or an organization API key", () => {
     const gauge = APP_DEFINITIONS.find((app) => app.slug === "gauge")!;

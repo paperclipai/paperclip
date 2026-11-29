@@ -2015,6 +2015,42 @@
       "keyPermissions": "Edit content permitted by project role; global is MCP authorization, not a bypass of project ACLs. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions."
     },
     {
+      "app": "schemabounce",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "state:read",
+        "state:write",
+        "operations:read",
+        "pipeline:read",
+        "pipeline:write",
+        "discovery:read",
+        "environments:read",
+        "schemas:read",
+        "schemas:write",
+        "audit:read",
+        "connections:read",
+        "connections:write",
+        "sinks:read",
+        "sinks:write",
+        "adl:read",
+        "adl:write",
+        "settings:read",
+        "settings:write"
+      ],
+      "capability": "write",
+      "supportedActions": "Run and supervise hosted agents and their runs; read and write tasks, approvals, workflows, schedules, goals, metrics and agent memory; manage pipelines, sources, sinks, schemas, environments, connections and workspace settings; read the audit log. Includes delete and administrative actions. Access is bounded by the signed-in user's SchemaBounce workspace permissions.",
+      "evidence": [
+        "https://schemabounce.com/docs/builders/hosted-mcp",
+        "https://mcp.schemabounce.com/.well-known/oauth-protected-resource",
+        "https://api.schemabounce.com/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-11-29",
+      "liveProof": "not-run",
+      "evidenceLimit": "Public metadata only. The protected-resource metadata lists these 18 scopes; the authorization server advertises dynamic client registration, PKCE S256 and resource indicators. No Paperclip account connection, discovery, governed write or revocation was run."
+    },
+    {
       "app": "sentry",
       "method": "mcp-oauth",
       "auth": "oauth",
