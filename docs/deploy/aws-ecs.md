@@ -426,6 +426,24 @@ aws ecs update-service \
 
 Use the invite flow (added in v2026.416.0) to grant access to additional users after sign-up is disabled.
 
+### Single sign-on (OIDC) with automatic read-only membership
+
+Any OpenID Connect provider can sign users in. Store the client secret in Secrets Manager, not in the plain environment section.
+
+| Variable | Purpose |
+|----------|---------|
+| `PAPERCLIP_OIDC_ISSUER` | Issuer URL; discovery is read from `<issuer>/.well-known/openid-configuration` |
+| `PAPERCLIP_OIDC_CLIENT_ID` | Client ID of the OIDC app |
+| `PAPERCLIP_OIDC_CLIENT_SECRET` | Client secret of the OIDC app |
+| `PAPERCLIP_OIDC_PROVIDER_ID` | Provider ID used in the callback path (default `oidc`) |
+| `PAPERCLIP_OIDC_PROVIDER_NAME` | Sign-in button label (default `SSO`) |
+| `PAPERCLIP_OIDC_AUTO_JOIN_COMPANY_ID` | Optional: company that SSO users join |
+| `PAPERCLIP_OIDC_AUTO_JOIN_EMAIL_DOMAINS` | Optional: comma-separated email domains allowed to join, for example `example.com` |
+
+Register `https://<public-host>/api/auth/callback/<provider-id>` as the redirect URI in the provider, with the `openid email profile` scopes. The provider's ID token must carry `email_verified: true`.
+
+Automatic membership is off unless both auto-join variables are set. Then, on each sign-in, a user who has signed in through the provider with a verified email in an allowed domain, and has no membership row in that company, becomes an active `viewer` (read-only) member. Exact domains only: `sub.example.com` does not match `example.com`. Existing members keep their role, and a removed member is not added back. Owners promote viewers from the company members page. Removing a user in the provider stops new sign-ins only; archive the membership to remove access.
+
 ## Deploying Updates
 
 Build, push, and force a new deployment:

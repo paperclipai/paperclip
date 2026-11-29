@@ -13,6 +13,7 @@ import {
 } from "@paperclipai/db";
 import type { Config } from "../config.js";
 import { resolvePaperclipInstanceId } from "../home-paths.js";
+import { buildOidcAutoJoinSessionHook, resolveOidcAutoJoinSettings } from "./oidc-auto-join.js";
 import {
   workspaceLoginHandoffPlugin,
   type WorkspaceHandoffExpectedIdentity,
@@ -304,6 +305,13 @@ export function buildGenericOidcPlugin(env: NodeJS.ProcessEnv = process.env) {
   });
 }
 
+function buildOidcAutoJoinSessionHooks(db: Db, env: NodeJS.ProcessEnv = process.env) {
+  const oidcProvider = resolveGenericOidcProviderStatus(env);
+  const autoJoinSettings = resolveOidcAutoJoinSettings(env);
+  if (!oidcProvider || !autoJoinSettings) return {};
+  return { session: { create: { after: buildOidcAutoJoinSessionHook(db, oidcProvider.providerId, autoJoinSettings) } } };
+}
+
 export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins: string[]): BetterAuthInstance {
   const baseUrl = config.authBaseUrlMode === "explicit" ? config.authPublicBaseUrl : undefined;
   const publicUrl = process.env.PAPERCLIP_PUBLIC_URL?.trim() || baseUrl;
@@ -349,6 +357,7 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
           }),
         },
       },
+      ...buildOidcAutoJoinSessionHooks(db),
     },
     emailAndPassword: {
       enabled: true,
