@@ -88,11 +88,14 @@ export function readStoredDisplayLocale(): string | null {
   }
 }
 
-export function setDisplayLocale(locale: DisplayLocale): void {
+export function setDisplayLocale(locale: DisplayLocale): boolean {
   try {
-    globalThis.localStorage?.setItem(DISPLAY_LOCALE_STORAGE_KEY, locale);
+    const storage = globalThis.localStorage;
+    if (!storage) return false;
+    storage.setItem(DISPLAY_LOCALE_STORAGE_KEY, locale);
+    return storage.getItem(DISPLAY_LOCALE_STORAGE_KEY) === locale;
   } catch {
-    return;
+    return false;
   }
 }
 

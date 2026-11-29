@@ -10,6 +10,7 @@ import { DisplayLanguageSelect } from "./DisplayLanguageSelect";
 
 describe("DisplayLanguageSelect", () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     document.body.innerHTML = "";
     localStorage.removeItem(DISPLAY_LOCALE_STORAGE_KEY);
   });
@@ -41,5 +42,40 @@ describe("DisplayLanguageSelect", () => {
     expect(localStorage.getItem(DISPLAY_LOCALE_STORAGE_KEY)).toBe("fr");
     expect(onLocaleChange).toHaveBeenCalledWith("fr");
     await act(async () => root.unmount());
+  });
+
+  it("keeps the current language and page when saving fails, then allows a retry", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const onLocaleChange = vi.fn();
+    const root = createRoot(container);
+    await act(async () => root.render(<DisplayLanguageSelect onLocaleChange={onLocaleChange} />));
+    const storage = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Storage full", "QuotaExceededError");
+    });
+    const select = container.querySelector("select")!;
+    try {
+      await act(async () => {
+        select.value = "fr";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(onLocaleChange).not.toHaveBeenCalled();
+      expect(select.value).toBe("en");
+      const alert = container.querySelector('[role="alert"]');
+      expect(alert?.textContent).toContain("could not save");
+      expect(select.getAttribute("aria-describedby")).toBe(alert?.id);
+
+      storage.mockRestore();
+      await act(async () => {
+        select.value = "fr";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(localStorage.getItem(DISPLAY_LOCALE_STORAGE_KEY)).toBe("fr");
+      expect(onLocaleChange).toHaveBeenCalledExactlyOnceWith("fr");
+      expect(select.value).toBe("fr");
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+    }
   });
 });

@@ -1,5 +1,36 @@
-import { describe, expect, it } from "vitest";
-import { createDisplayTranslator, displayText, getDisplayLocale, resolveDisplayLocale } from "./display-text";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DISPLAY_LOCALE_STORAGE_KEY, createDisplayTranslator, displayText, getDisplayLocale, resolveDisplayLocale, setDisplayLocale } from "./display-text";
+
+describe("setDisplayLocale", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("confirms that the choice can be read back", () => {
+    const values = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      setItem: (key: string, value: string) => values.set(key, value),
+      getItem: (key: string) => values.get(key) ?? null,
+    });
+    expect(setDisplayLocale("fr")).toBe(true);
+    expect(values.get(DISPLAY_LOCALE_STORAGE_KEY)).toBe("fr");
+  });
+
+  it.each(["SecurityError", "QuotaExceededError"])("reports %s instead of success", (name) => {
+    vi.stubGlobal("localStorage", {
+      setItem: () => { throw new DOMException("Storage unavailable", name); },
+    });
+    expect(setDisplayLocale("fr")).toBe(false);
+  });
+
+  it("reports unavailable storage", () => {
+    vi.stubGlobal("localStorage", undefined);
+    expect(setDisplayLocale("fr")).toBe(false);
+  });
+
+  it("does not report success when storage ignores the write", () => {
+    vi.stubGlobal("localStorage", { setItem: () => {}, getItem: () => "en" });
+    expect(setDisplayLocale("fr")).toBe(false);
+  });
+});
 
 describe("createDisplayTranslator", () => {
   const translate = createDisplayTranslator({

@@ -13372,6 +13372,7 @@
   "Your app was created. Retry to finish its configuration.": "Votre app a été créée. Réessayez pour terminer sa configuration.",
   "Your authorization expired or was revoked. Reconnect to continue.": "Votre autorisation a expiré ou a été révoquée. Reconnectez-vous pour continuer.",
   "Your browser conversations and phone calls will appear here.": "Vos conversations de navigateur et vos appels téléphoniques apparaîtront ici.",
+  "Your browser could not save the language choice. Check its storage settings and try again.": "Votre navigateur n’a pas pu enregistrer la langue choisie. Vérifiez ses paramètres de stockage et réessayez.",
   "Your callback number": "Votre numéro de rappel",
   "Your calls": "Vos appels",
   "Your connected assistants": "Vos assistants connectés",
