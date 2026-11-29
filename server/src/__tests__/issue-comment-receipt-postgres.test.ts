@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, companies, createDb, issueComments, issueReferenceMentions, issues } from "@paperclipai/db";
+import { activityLog, agents, companies, createDb, heartbeatRuns, issueComments, issueReferenceMentions, issues } from "@paperclipai/db";
 import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.js";
 import { issueReferenceService } from "../services/issue-references.js";
 import { issueService } from "../services/issues.js";
@@ -66,6 +66,58 @@ describePostgres("accepted comment finalization", () => {
     await expect(completeIssueCommentReceipt(db, refs, { ...input, companyId: randomUUID() })).rejects.toMatchObject({ status: 404 });
     expect(await db.select().from(activityLog).where(eq(activityLog.companyId, companyId))).toHaveLength(1);
   }, 30_000);
+  describe("agent clientRequestId", () => {
+    async function agentFixture() {
+      const companyId = randomUUID(), issueId = randomUUID(), agentId = randomUUID(), otherAgentId = randomUUID();
+      const prefix = `AGK${companyId.slice(0, 6).toUpperCase()}`;
+      await db.insert(companies).values({ id: companyId, name: "Agent keyed comments", issuePrefix: prefix });
+      await db.insert(agents).values([agentId, otherAgentId].map(id => ({
+        id, companyId, name: `Worker ${id.slice(0, 4)}`, role: "engineer", status: "idle", adapterType: "paperclip_runner",
+      })));
+      await db.insert(issues).values({ id: issueId, companyId, title: "Keyed task", status: "in_progress",
+        identifier: `${prefix}-1`, issueNumber: 1, assigneeAgentId: agentId });
+      const run = async (owner = agentId) => (await db.insert(heartbeatRuns).values({
+        companyId, agentId: owner, invocationSource: "automation", status: "running",
+      }).returning())[0].id;
+      const rows = () => db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+      return { issueId, agentId, otherAgentId, run, rows, svc: issueService(db) };
+    }
+
+    it("replays a keyed agent comment from a second run and conflicts on a different body", async () => {
+      const f = await agentFixture();
+      const key = randomUUID();
+      const first = await f.svc.addComment(f.issueId, "done", { agentId: f.agentId, runId: await f.run() }, { clientRequestId: key });
+      const second = await f.svc.addComment(f.issueId, "done", { agentId: f.agentId, runId: await f.run() }, { clientRequestId: key });
+      expect(second.id).toBe(first.id);
+      expect(await f.rows()).toHaveLength(1);
+      await expect(f.svc.addComment(f.issueId, "other", { agentId: f.agentId, runId: await f.run() }, { clientRequestId: key }))
+        .rejects.toMatchObject({ status: 409 });
+      expect(await f.rows()).toHaveLength(1);
+    }, 30_000);
+
+    it("scopes the key to the authoring agent", async () => {
+      const f = await agentFixture();
+      const key = randomUUID();
+      const first = await f.svc.addComment(f.issueId, "done", { agentId: f.agentId, runId: await f.run() }, { clientRequestId: key });
+      const other = await f.svc.addComment(f.issueId, "done", { agentId: f.otherAgentId, runId: await f.run(f.otherAgentId) }, { clientRequestId: key });
+      expect(other.id).not.toBe(first.id);
+      expect(await f.rows()).toHaveLength(2);
+    }, 30_000);
+
+    it("keeps run and body dedupe for unkeyed writes but not across different keys", async () => {
+      const f = await agentFixture();
+      const runId = await f.run();
+      const actor = { agentId: f.agentId, runId };
+      const keyed = await f.svc.addComment(f.issueId, "done", actor, { clientRequestId: randomUUID() });
+      const unkeyed = await f.svc.addComment(f.issueId, "done", actor);
+      expect(unkeyed.id).toBe(keyed.id);
+      expect(await f.rows()).toHaveLength(1);
+      const secondKey = await f.svc.addComment(f.issueId, "done", actor, { clientRequestId: randomUUID() });
+      expect(secondKey.id).not.toBe(keyed.id);
+      expect(await f.rows()).toHaveLength(2);
+    }, 30_000);
+  });
+
   it("completes concurrent cross-task references without a deadlock", async () => {
     const companyId = randomUUID(), firstId = randomUUID(), secondId = randomUUID();
     const firstCommentId = randomUUID(), secondCommentId = randomUUID();

@@ -13816,12 +13816,14 @@ export function issueService(db: Db) {
         })
         : body;
       const redactedBody = redactCurrentUserText(linkedBody, currentUserRedactionOptions);
-      if (actor.userId && options?.clientRequestId) {
+      const keyedWrite = Boolean((actor.userId || actor.agentId) && options?.clientRequestId);
+      if (keyedWrite && options?.clientRequestId) {
         const [existing] = await dbOrTx.select().from(issueComments).where(and(eq(issueComments.issueId, issueId),
-          eq(issueComments.authorUserId, actor.userId), eq(issueComments.clientRequestId, options.clientRequestId)));
+          actor.userId ? eq(issueComments.authorUserId, actor.userId) : eq(issueComments.authorAgentId, actor.agentId!),
+          eq(issueComments.clientRequestId, options.clientRequestId)));
         if (existing) {
           if (existing.body !== redactedBody) throw conflict("Message request ID was already used for different content");
-          return existing;
+          return redactIssueComment(existing, currentUserRedactionOptions.enabled);
         }
       }
       if (options?.metadata?.chatMessage && !options.proactiveChatMessage) {
@@ -13999,7 +14001,7 @@ export function issueService(db: Db) {
             : (options?.metadata ?? null),
         );
       let comment: typeof issueComments.$inferSelect | null = null;
-      if (createdByRunId && !options?.proactiveChatMessage && !(actor.userId && options?.clientRequestId)) {
+      if (createdByRunId && !options?.proactiveChatMessage && !keyedWrite) {
         const existing = await dbOrTx
           .select()
           .from(issueComments)

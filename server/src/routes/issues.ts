@@ -19647,23 +19647,32 @@ export function issueRoutes(
         })
       )
         return;
-      if (req.actor.type === "board" && req.actor.userId && req.body.clientRequestId) {
+      const replayAgentId = req.actor.type === "agent" ? req.actor.agentId : undefined;
+      const replayUserId = req.actor.type === "board" ? req.actor.userId : undefined;
+      if ((replayAgentId || replayUserId) && req.body.clientRequestId) {
         const [accepted] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
           eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
-          eq(issueComments.authorUserId, req.actor.userId), eq(issueComments.clientRequestId, req.body.clientRequestId),
+          replayUserId ? eq(issueComments.authorUserId, replayUserId) : eq(issueComments.authorAgentId, replayAgentId!),
+          eq(issueComments.clientRequestId, req.body.clientRequestId),
         ));
         if (accepted) {
-          const receipt = await svc.addComment(issue.id, req.body.body, { userId: req.actor.userId }, {
-            clientRequestId: req.body.clientRequestId, attachmentIds: req.body.attachmentIds,
-            authorType: "user",
-          });
-          const userId = req.actor.userId;
+          const receipt = await svc.addComment(
+            issue.id,
+            req.body.body,
+            replayUserId ? { userId: replayUserId } : { agentId: replayAgentId!, runId: req.actor.runId },
+            {
+              clientRequestId: req.body.clientRequestId, attachmentIds: req.body.attachmentIds,
+              authorType: replayUserId ? "user" : "agent",
+            },
+          );
           await completeIssueCommentReceipt(db, issueReferencesSvc, {
             companyId: issue.companyId, issueId: issue.id, commentId: receipt.id,
             activity: diff => ({
-              companyId: issue.companyId, actorType: "user", actorId: userId,
+              companyId: issue.companyId,
+              ...(replayUserId
+                ? { actorType: "user" as const, actorId: replayUserId, responsibleUserIdOverride: receipt.onBehalfOfUserId ?? replayUserId }
+                : { actorType: "agent" as const, actorId: replayAgentId!, agentId: replayAgentId, responsibleUserIdOverride: receipt.onBehalfOfUserId }),
               runId: receipt.createdByRunId,
-              responsibleUserIdOverride: receipt.onBehalfOfUserId ?? userId,
               action: "issue.comment_added", entityType: "issue", entityId: issue.id,
               details: {
                 commentId: receipt.id, bodySnippet: receipt.body.slice(0, 120),
@@ -20031,7 +20040,7 @@ export function issueRoutes(
           presentation: commentPresentation,
           metadata: req.body.metadata ?? null,
           attachmentIds: req.body.attachmentIds,
-          clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
+          clientRequestId: req.body.clientRequestId,
           mirrorToSlack: actor.actorType === "user",
           sourceTrust,
         };
@@ -20150,7 +20159,7 @@ export function issueRoutes(
           presentation: commentPresentation,
           metadata: req.body.metadata ?? null,
           attachmentIds: req.body.attachmentIds,
-          clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
+          clientRequestId: req.body.clientRequestId,
           mirrorToSlack: actor.actorType === "user",
           authorizationReason: commentAuthorizationReason,
           sourceTrust: await sourceTrustForActorWrite(currentIssue, actor),
@@ -20192,7 +20201,7 @@ export function issueRoutes(
           .catch(() => logger.warn({ issueId: currentIssue.id }, "fast response admission unavailable"));
       }
 
-      const keyedComment = req.actor.type === "board" && Boolean(req.actor.userId && req.body.clientRequestId);
+      const keyedComment = Boolean(req.body.clientRequestId && (req.actor.type === "board" ? req.actor.userId : req.actor.type === "agent" && req.actor.agentId));
       const buildCommentActivity = (commentReferenceDiff: ReturnType<typeof issueReferencesSvc.diffIssueReferenceSummary>) => ({
         companyId: currentIssue.companyId,
         actorType: actor.actorType,
