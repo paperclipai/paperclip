@@ -1,4 +1,10 @@
-import { isOpenRouterUrl, openRouterAttributionHeaders } from "@paperclipai/adapter-utils/openrouter-attribution";
+import {
+  createOpenCodeSessionId,
+  isOpenCodeGatewayUrl,
+  isOpenCodeProviderName,
+  isOpenRouterUrl,
+  providerRequestHeadersForProvider,
+} from "@paperclipai/adapter-utils/openrouter-attribution";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -118,20 +124,26 @@ export async function preparePiRuntimeConfig(input: {
       env: input.env,
       notes: warning ? [warning] : [],
       agentConfigDir: null,
-      cleanup: async () => {},
+      cleanup: async () => { },
     };
   }
 
+  const openCodeSessionId = createOpenCodeSessionId();
   for (const [name, provider] of Object.entries(providers)) {
     if (!isPlainObject(provider)) continue;
-    if (isOpenRouterUrl(provider.baseUrl) || (name === "openrouter" && provider.baseUrl === undefined)) {
-      provider.headers = openRouterAttributionHeaders(isPlainObject(provider.headers) ? provider.headers as Record<string, string> : {});
+    if (
+      isOpenRouterUrl(provider.baseUrl)
+      || (name === "openrouter" && provider.baseUrl === undefined)
+      || isOpenCodeGatewayUrl(provider.baseUrl)
+      || (isOpenCodeProviderName(name) && provider.baseUrl === undefined)
+    ) {
+      provider.headers = providerRequestHeadersForProvider(name, provider.baseUrl, isPlainObject(provider.headers) ? provider.headers as Record<string, string> : {}, { openCodeSessionId });
       const models = [
         ...(Array.isArray(provider.models) ? provider.models : []),
         ...(isPlainObject(provider.modelOverrides) ? Object.values(provider.modelOverrides) : []),
       ];
       for (const model of models) {
-        if (isPlainObject(model)) model.headers = openRouterAttributionHeaders(isPlainObject(model.headers) ? model.headers as Record<string, string> : {});
+        if (isPlainObject(model)) model.headers = providerRequestHeadersForProvider(name, provider.baseUrl, isPlainObject(model.headers) ? model.headers as Record<string, string> : {}, { openCodeSessionId });
       }
     }
   }

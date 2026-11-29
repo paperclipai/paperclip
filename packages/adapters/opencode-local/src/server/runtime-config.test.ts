@@ -482,4 +482,32 @@ describe("prepareOpenCodeRuntimeConfig", () => {
     expect(config.provider.openrouter.options.headers["HTTP-Referer"]).toBe("https://paperclip.ing");
     await prepared.cleanup();
   });
+
+  it("adds x-opencode-session for OpenCode Go custom and built-in providers while preserving an explicit session header", async () => {
+    const configHome = await makeConfigHome();
+    const providers = {
+      paperclip: {
+        options: { baseURL: "https://opencode.ai/zen/go/v1" },
+        models: { "glm-5": {} },
+      },
+      "opencode-go": {
+        options: { headers: { "x-opencode-session": "explicit-go-session" } },
+      },
+    };
+    const prepared = await prepareOpenCodeRuntimeConfig({
+      env: {
+        XDG_CONFIG_HOME: configHome,
+        PAPERCLIP_OPENCODE_PROVIDERS: JSON.stringify(providers),
+      },
+      config: { model: "paperclip/glm-5" },
+    });
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+    const config = JSON.parse(await fs.readFile(path.join(prepared.env.XDG_CONFIG_HOME, "opencode", "opencode.json"), "utf8"));
+    const sessionHeader = config.provider.paperclip.options.headers["x-opencode-session"];
+    expect(typeof sessionHeader).toBe("string");
+    expect(sessionHeader.length).toBeGreaterThan(0);
+    expect(config.provider.paperclip.models["glm-5"].headers["x-opencode-session"]).toBe(sessionHeader);
+    expect(config.provider["opencode-go"].options.headers["x-opencode-session"]).toBe("explicit-go-session");
+    await prepared.cleanup();
+  });
 });

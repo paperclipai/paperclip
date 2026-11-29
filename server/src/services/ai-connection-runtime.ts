@@ -2,7 +2,7 @@ import { managedAiHomeEnvironment } from "@paperclipai/adapter-utils/managed-ai-
 export { managedAiSessionFingerprintConfig } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
 import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import type { ManagedAiCredentialWritebackBinding } from "./managed-ai-credential-writeback.js";
-import { OPENROUTER_ATTRIBUTION_HEADERS, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
+import { OPENROUTER_ATTRIBUTION_HEADERS, providerClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { createHash } from "node:crypto";
 import { HttpError, unprocessable } from "../errors.js";
 import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from "node:fs/promises";
@@ -177,7 +177,7 @@ done`,
         env: {},
         timeoutSec: 15,
         graceSec: 1,
-        onLog: async () => {},
+        onLog: async () => { },
       },
     );
     if (result.exitCode === 42) throw projectAuthConflict(files);
@@ -190,7 +190,7 @@ done`,
   }
   let directory =
     typeof config.cwd === "string" ? path.resolve(config.cwd) : process.cwd();
-  for (;;) {
+  for (; ;) {
     for (const relative of files) {
       try {
         const content = await readFile(path.join(directory, relative), "utf8");
@@ -327,7 +327,7 @@ export async function prepareManagedAiRuntime(
     };
     const capability =
       AI_CONNECTION_CAPABILITIES[input.binding.provider].methods[
-        selection.attribution.method
+      selection.attribution.method
       ]!;
     const authFile = antigravitySubscription
       ? path.join(providerHome, "antigravity-acp", "acp_token.json")
@@ -384,7 +384,7 @@ export async function prepareManagedAiRuntime(
         // Preserve secret references until adapter resolution; the adapter merges
         // attribution after resolving them. Ordinary gateway headers survive too.
         env.ANTHROPIC_CUSTOM_HEADERS = typeof customHeaders === "string"
-          ? openRouterClaudeHeaders(customHeaders)
+          ? providerClaudeHeaders(projected.env.ANTHROPIC_BASE_URL, customHeaders)
           : customHeaders;
       }
       if (projected.hermesConfig) await writeFile(path.join(providerHome, "config.yaml"), projected.hermesConfig, { mode: 0o600 });
@@ -443,21 +443,26 @@ export async function prepareManagedAiRuntime(
               // Physical retirement is the caller's cleanup precondition. Save
               // before network verification or a database write can fail; only
               // this exact grant generation may later consume the encrypted copy.
-              await googleRecovery.write({ companyId: input.companyId, grantId: selection.grant.id,
+              await googleRecovery.write({
+                companyId: input.companyId, grantId: selection.grant.id,
                 connectionId: selection.connection.id, secretId: credentialRef.secretId,
                 baseHash: quotaCredentialHash(value), value: incoming!, provider: "google",
-                google: { sessionEpoch: freshness.epoch, baseVersion: freshness.version,
-                  versionSelector: credentialRef.versionSelector ?? "latest", accountEmail, verified: false } });
+                google: {
+                  sessionEpoch: freshness.epoch, baseVersion: freshness.version,
+                  versionSelector: credentialRef.versionSelector ?? "latest", accountEmail, verified: false
+                }
+              });
               ownsGoogleRecovery = true;
             }
             // Verification itself can consume a rotating refresh. Until its
             // newest result is durably journaled, the private home owns it.
             durableGoogleRefresh = false;
             const refreshed = antigravitySubscription
-              ? await prepareAntigravityCredentialWriteback({ originalCredential,
-                  refreshedCredential: incoming!, managedHome: providerHome,
-                  accountEmail: selection.grant.providerTenant?.name,
-                })
+              ? await prepareAntigravityCredentialWriteback({
+                originalCredential,
+                refreshedCredential: incoming!, managedHome: providerHome,
+                accountEmail: selection.grant.providerTenant?.name,
+              })
               : await readFile(authFile, "utf8");
             if (googleRecovery) {
               const pending = await googleRecovery.read();
@@ -528,11 +533,11 @@ export async function prepareManagedAiRuntime(
                 const decision =
                   input.binding.provider === "openai"
                     ? await decideCodexAuthMerge(authFile, destination, {
-                        errorLabel: "AI account refresh",
-                      })
+                      errorLabel: "AI account refresh",
+                    })
                     : await decideGrokAuthMerge(authFile, destination, {
-                        errorLabel: "AI account refresh",
-                      });
+                      errorLabel: "AI account refresh",
+                    });
                 if (decision !== 10) return;
                 await secretService(tx).rotate(
                   ref.secretId,
@@ -581,13 +586,17 @@ export async function prepareManagedAiRuntime(
       sessionIdentity,
       ...(retainedCleanupScope ? { retainedCleanupScope } : {}),
       ...(subscriptionFile && (input.binding.provider === "openai" || input.binding.provider === "xai") && credentialRef && freshness ? {
-        credentialWriteback: { grantId: selection.grant.id, secretId: credentialRef.secretId, sessionEpoch: freshness.epoch,
-          versionSelector: credentialRef.versionSelector ?? "latest" } satisfies ManagedAiCredentialWritebackBinding,
+        credentialWriteback: {
+          grantId: selection.grant.id, secretId: credentialRef.secretId, sessionEpoch: freshness.epoch,
+          versionSelector: credentialRef.versionSelector ?? "latest"
+        } satisfies ManagedAiCredentialWritebackBinding,
       } : {}),
       ...(antigravitySubscription && credentialRef && freshness ? {
-        credentialWriteback: { grantId: selection.grant.id, secretId: credentialRef.secretId, sessionEpoch: freshness.epoch,
+        credentialWriteback: {
+          grantId: selection.grant.id, secretId: credentialRef.secretId, sessionEpoch: freshness.epoch,
           versionSelector: credentialRef.versionSelector ?? "latest",
-          google: { credentialSha256: createHash("sha256").update(originalCredential, "utf8").digest("hex") } } satisfies ManagedAiCredentialWritebackBinding,
+          google: { credentialSha256: createHash("sha256").update(originalCredential, "utf8").digest("hex") }
+        } satisfies ManagedAiCredentialWritebackBinding,
       } : {}),
       config: {
         ...input.config,
@@ -628,8 +637,10 @@ export async function withManagedAiProbe<T>(
       // retired and completed its refresh handoff. HTTP need not wait for it.
       retained = true;
       const retryCleanup = (error as { retryCleanup?: () => Promise<void> }).retryCleanup;
-      retainAiCredentialCleanup({ scope: runtime.retainedCleanupScope!, home: runtime.home && path.join(runtime.home, "provider"), cleanup: runtime.cleanup, retired: error.retired,
-        ...(typeof retryCleanup === "function" ? { retryRetirement: () => retryCleanup.call(error) } : {}) });
+      retainAiCredentialCleanup({
+        scope: runtime.retainedCleanupScope!, home: runtime.home && path.join(runtime.home, "provider"), cleanup: runtime.cleanup, retired: error.retired,
+        ...(typeof retryCleanup === "function" ? { retryRetirement: () => retryCleanup.call(error) } : {})
+      });
       throw unprocessable("The native account test is still cleaning up. Retry after runtime cleanup completes.", { code: "native_probe_cleanup_pending" });
     }
     throw error;

@@ -1,6 +1,6 @@
 import { providerUsageReceipt as fastResponseReceipt } from "./provider-usage.js";
 export { providerUsageReceipt as fastResponseReceipt } from "./provider-usage.js";
-import { isOpenRouterUrl, OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/shared/openrouter-attribution";
+import { createOpenCodeSessionId, providerRequestHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { generateText, type LanguageModel } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createAnthropic } from "@ai-sdk/anthropic";
@@ -99,10 +99,12 @@ export function fastResponseModel(
 ): Extract<LanguageModel, { specificationVersion: "v4" }> {
   const { metadata, credential, model } = input,
     route = metadata.routing;
+  const openCodeSessionId = createOpenCodeSessionId();
   const guardedFetch: typeof fetch = async (url, init) => {
     const headers = new Headers(init?.headers);
-    if (isOpenRouterUrl(String(url))) {
-      for (const [name, value] of Object.entries(OPENROUTER_ATTRIBUTION_HEADERS)) headers.set(name, value);
+    for (const [name, value] of Object.entries(providerRequestHeaders(String(url), {}, { openCodeSessionId }))) {
+      if (name.toLowerCase() === "x-opencode-session" && headers.has(name)) continue;
+      headers.set(name, value);
     }
     if (route?.auth === "none") {
       headers.delete("authorization");
@@ -232,23 +234,23 @@ export async function runTextGenerationProvider(
       route?.kind === "bedrock"
         ? {}
         : route?.protocol === "messages" ||
-            (!route && input.metadata.provider === "anthropic")
+          (!route && input.metadata.provider === "anthropic")
           ? { anthropic: { thinking: { type: "disabled" } } }
           : !route && input.metadata.provider === "google"
             ? {
-                google: {
-                  thinkingConfig: input.model.includes("gemini-2.5-pro")
-                    ? { thinkingBudget: 128, includeThoughts: false }
-                    : input.model.includes("gemini-3")
-                      ? { thinkingLevel: "minimal", includeThoughts: false }
-                      : { thinkingBudget: 0, includeThoughts: false },
-                },
-              }
+              google: {
+                thinkingConfig: input.model.includes("gemini-2.5-pro")
+                  ? { thinkingBudget: 128, includeThoughts: false }
+                  : input.model.includes("gemini-3")
+                    ? { thinkingLevel: "minimal", includeThoughts: false }
+                    : { thinkingBudget: 0, includeThoughts: false },
+              },
+            }
             : !route && input.metadata.provider === "xai"
               ? { xai: { reasoningEffort: "low" } }
               : !route &&
-                  input.metadata.provider === "openai" &&
-                  /^(?:gpt-5|gpt-6|o[134])/.test(input.model)
+                input.metadata.provider === "openai" &&
+                /^(?:gpt-5|gpt-6|o[134])/.test(input.model)
                 ? { openai: { reasoningEffort: "low" } }
                 : {};
     const result = await generateText({

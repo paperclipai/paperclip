@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { isOpenRouterUrl, openRouterAttributionHeaders, openRouterClaudeHeaders } from "./openrouter-attribution.js";
+import {
+  isOpenCodeGatewayUrl,
+  isOpenRouterUrl,
+  openCodeSessionHeaders,
+  openRouterAttributionHeaders,
+  openRouterClaudeHeaders,
+  providerClaudeHeaders,
+  providerCodexHeaders,
+  providerRequestHeadersForProvider,
+} from "./openrouter-attribution.js";
 
 describe("OpenRouter attribution", () => {
   it.each(["https://openrouter.ai/api", "https://openrouter.ai/api/v1", "https://OPENROUTER.ai/api/alpha/decisions", "https://eu.openrouter.ai/api/v1", "https://us.openrouter.ai/api/v1"])("recognizes %s", url => {
@@ -23,5 +32,29 @@ describe("OpenRouter attribution", () => {
     expect(result).not.toContain("harness.example");
     expect(result).toContain("Authorization: Bearer fixture");
     expect(result).toContain("X-Route: https://gateway.example:443/path");
+  });
+
+  it.each(["https://opencode.ai/zen/go/v1", "https://OPENCODE.AI/zen/v1", "https://go.opencode.ai/v1"])("recognizes OpenCode gateway URL %s", url => {
+    expect(isOpenCodeGatewayUrl(url)).toBe(true);
+  });
+  it.each([undefined, "", "http://opencode.ai/zen/go/v1", "https://opencode.ai.evil.test/v1", "https://user:secret@opencode.ai/zen/go/v1", "https://gateway.example/v1"])("rejects non-OpenCode or insecure URL %s", url => {
+    expect(isOpenCodeGatewayUrl(url)).toBe(false);
+  });
+  it("adds x-opencode-session once without clobbering an explicit non-empty session header", () => {
+    expect(openCodeSessionHeaders({}, "sess-1")).toEqual({ "x-opencode-session": "sess-1" });
+    expect(openCodeSessionHeaders({ "X-OpenCode-Session": "caller-sess", Authorization: "Bearer k" }, "sess-1")).toEqual({
+      "X-OpenCode-Session": "caller-sess",
+      Authorization: "Bearer k",
+    });
+    expect(openCodeSessionHeaders({ "x-opencode-session": "   " }, "sess-1")).toEqual({ "x-opencode-session": "sess-1" });
+  });
+  it("projects x-opencode-session onto OpenCode Go provider, Claude, and Codex helpers", () => {
+    expect(providerRequestHeadersForProvider("opencode-go", undefined, {}, { openCodeSessionId: "sess-go" })).toEqual({
+      "x-opencode-session": "sess-go",
+    });
+    expect(providerClaudeHeaders("https://opencode.ai/zen/go", "Authorization: Bearer k", { openCodeSessionId: "sess-go" }))
+      .toBe("Authorization: Bearer k\nx-opencode-session: sess-go");
+    expect(providerCodexHeaders("https://opencode.ai/zen/go/v1", { openCodeSessionId: "sess-go" }))
+      .toBe('http_headers = { "x-opencode-session" = "sess-go" }\n');
   });
 });

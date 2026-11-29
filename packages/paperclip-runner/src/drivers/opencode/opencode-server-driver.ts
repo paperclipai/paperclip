@@ -1,4 +1,9 @@
-import { isOpenRouterUrl, OPENROUTER_ATTRIBUTION_HEADERS } from "../openrouter-attribution.js";
+import {
+  createOpenCodeSessionId,
+  OPENROUTER_ATTRIBUTION_HEADERS,
+  providerRequestHeaders,
+  providerRequestHeadersForProvider,
+} from "../openrouter-attribution.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { resolveCompletionContinuation } from "../completion-continuation.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -779,9 +784,9 @@ class OpenCodeHarnessSession implements HarnessSession {
     // instructions must still accompany every prompt (including recovery).
     const prompt = this.#sendFullContext
       ? JSON.stringify({
-          task: this.#taskEnvelope,
-          message: input.message.text,
-        })
+        task: this.#taskEnvelope,
+        message: input.message.text,
+      })
       : input.message.text;
     await this.#submitPrompt(prompt);
     this.#sendFullContext = false;
@@ -1002,7 +1007,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     if (pending.request.requestKind === "permission_approval") {
       const action =
         resolution.action === "accept" ||
-        resolution.action === "accept_for_session"
+          resolution.action === "accept_for_session"
           ? resolution.action
           : resolution.action === "decline" || resolution.action === "cancel"
             ? resolution.action
@@ -1169,11 +1174,11 @@ class OpenCodeHarnessSession implements HarnessSession {
       semanticResult:
         this.#result && this.#resultFingerprint && this.#resultTurnId
           ? {
-              result: structuredClone(this.#result),
-              fingerprint: this.#resultFingerprint,
-              callId: this.#resultCallId,
-              turnId: this.#resultTurnId,
-            }
+            result: structuredClone(this.#result),
+            fingerprint: this.#resultFingerprint,
+            callId: this.#resultCallId,
+            turnId: this.#resultTurnId,
+          }
           : null,
       terminalTurns: [...this.#terminalTurns].map(([turnId, fingerprint]) => ({
         turnId,
@@ -1332,9 +1337,9 @@ class OpenCodeHarnessSession implements HarnessSession {
         // provider call. A rejection remains repairable in this same turn.
         const feedback = this.#completionFeedback
           ? await this.#completionFeedback(validation.result, {
-              tool, callId: call.callId, threadId: this.#providerSessionId, turnId,
-              ...(call.signal ? { signal: call.signal } : {}),
-            })
+            tool, callId: call.callId, threadId: this.#providerSessionId, turnId,
+            ...(call.signal ? { signal: call.signal } : {}),
+          })
           : "Semantic completion accepted.";
         if (typeof feedback !== "string" || !feedback.trim())
           throw new Error("Completion feedback omitted its response text");
@@ -1370,8 +1375,10 @@ class OpenCodeHarnessSession implements HarnessSession {
         // Otherwise a later question can appear to have an in-flight tool.
         this.#emit("item.completed", {
           kind: "dynamicToolCall",
-          item: { type: "tool_result", id: call.callId, tool_use_id: call.callId,
-            is_error: true, error: error instanceof Error ? error.message : String(error) },
+          item: {
+            type: "tool_result", id: call.callId, tool_use_id: call.callId,
+            is_error: true, error: error instanceof Error ? error.message : String(error)
+          },
         }, { turnId, itemId: call.callId });
         throw error;
       } finally {
@@ -1783,14 +1790,14 @@ class OpenCodeHarnessSession implements HarnessSession {
           fieldMappings:
             this.#activeTraceEmittedEventIds.length > 0
               ? [
-                  {
-                    inputPath: "properties",
-                    outputPath: "prpEvent.payload",
-                    action: "normalized",
-                    reason:
-                      "Mapped OpenCode event fields into canonical PRP payloads",
-                  },
-                ]
+                {
+                  inputPath: "properties",
+                  outputPath: "prpEvent.payload",
+                  action: "normalized",
+                  reason:
+                    "Mapped OpenCode event fields into canonical PRP payloads",
+                },
+              ]
               : [],
           reason: rejected
             ? `OpenCode event normalization failed: ${String(rejected).slice(0, 400)}`
@@ -1975,8 +1982,10 @@ class OpenCodeHarnessSession implements HarnessSession {
       if (role === "assistant" && messageId && text(info.finish) === "length" && !this.#outputLimitedMessageIds.has(messageId)) {
         this.#outputLimitedMessageIds.add(messageId);
         const limitedTurnId = this.#messageTurnIds.get(messageId) ?? turnId;
-        if (limitedTurnId) this.#emit("harness.diagnostic", { code: "opencode_output_limit_reached",
-          message: "OpenCode stopped a response at the model output limit; its truncated text is not used as a final answer." }, { turnId: limitedTurnId });
+        if (limitedTurnId) this.#emit("harness.diagnostic", {
+          code: "opencode_output_limit_reached",
+          message: "OpenCode stopped a response at the model output limit; its truncated text is not used as a final answer."
+        }, { turnId: limitedTurnId });
       }
       const owningTurnId = messageId
         ? (this.#messageTurnIds.get(messageId) ?? turnId)
@@ -2060,7 +2069,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       if (
         text(providerError.name) === "MessageAbortedError" &&
         text(providerErrorData.message, text(providerError.message)) ===
-          "Aborted"
+        "Aborted"
       ) {
         // OpenCode reports its normal /abort control path as session.error. That
         // endpoint is also how Paperclip parks a provider turn after a durable
@@ -2110,9 +2119,13 @@ class OpenCodeHarnessSession implements HarnessSession {
       this.#settlePendingRuntimeRequestsForTurn(turnId);
       this.#emit(
         "turn.failed",
-        { status: "failed", error: { ...bounded(providerError),
-          providerFailure: openCodeProviderFailure(providerError, this.#model.split("/")[0]!,
-            Object.fromEntries(this.#runtime.sensitiveValues.map((value, index) => [`TOKEN_${index}`, value]))) ?? undefined } },
+        {
+          status: "failed", error: {
+            ...bounded(providerError),
+            providerFailure: openCodeProviderFailure(providerError, this.#model.split("/")[0]!,
+              Object.fromEntries(this.#runtime.sensitiveValues.map((value, index) => [`TOKEN_${index}`, value]))) ?? undefined
+          }
+        },
         { turnId },
       );
       this.#terminalTurns.set(turnId, canonicalJson({ status: "failed" }));
@@ -2269,20 +2282,20 @@ class OpenCodeHarnessSession implements HarnessSession {
           item: bounded(
             assistantDelta
               ? {
-                  ...part,
-                  type: "agentMessage",
-                  channel: "progress",
-                  phase: "commentary",
-                  text: delta,
-                }
+                ...part,
+                type: "agentMessage",
+                channel: "progress",
+                phase: "commentary",
+                text: delta,
+              }
               : reasoningDelta
                 ? {
-                    ...part,
-                    type: "reasoning",
-                    channel: "detail",
-                    phase: "reasoning",
-                    text: delta,
-                  }
+                  ...part,
+                  type: "reasoning",
+                  channel: "detail",
+                  phase: "reasoning",
+                  text: delta,
+                }
                 : part,
           ),
         },
@@ -2405,16 +2418,16 @@ class OpenCodeHarnessSession implements HarnessSession {
       this.#semanticResultProviderMessageId === null
         ? []
         : afterResult.filter(
-            ({ part }) =>
-              part.messageId === this.#semanticResultProviderMessageId,
-          );
+          ({ part }) =>
+            part.messageId === this.#semanticResultProviderMessageId,
+        );
     const uncorrelatedAfterResult =
       this.#semanticResultProviderMessageId === null
         ? afterResult
         : afterResult.filter(
-            ({ part }) =>
-              part.messageId !== this.#semanticResultProviderMessageId,
-          );
+          ({ part }) =>
+            part.messageId !== this.#semanticResultProviderMessageId,
+        );
     const selected =
       correlatedAfterResult.at(-1)?.part ??
       (this.#semanticResultProviderMessageId === null
@@ -2434,8 +2447,8 @@ class OpenCodeHarnessSession implements HarnessSession {
     // earlier prose too would save a planning note or a second copy.
     const candidatePreface =
       this.#semanticResultProviderMessageId !== null &&
-      correlatedAfterResult.length === 0 &&
-      uncorrelatedAfterResult[0]?.part === selected
+        correlatedAfterResult.length === 0 &&
+        uncorrelatedAfterResult[0]?.part === selected
         ? beforeResult.map(({ part }) => part)
         : [];
     const prefaceText = candidatePreface.map((part) => part.text.trim()).join("\n\n");
@@ -2530,6 +2543,7 @@ class OpenCodeHarnessSession implements HarnessSession {
 async function startOpenCodeProviderProxy(baseUrl: string, key: string, model: string, environment: NodeJS.ProcessEnv, onServed?: (served: UpstreamServed | null) => void, secretValues: readonly string[] = []) {
   const upstreamUrl = new URL(`${baseUrl.replace(/\/+$/, "")}/chat/completions`);
   const token = randomBytes(32).toString("base64url");
+  const defaultSessionId = createOpenCodeSessionId();
   // Agent-local settings keep one runtime's transport configuration out of other sessions.
   const proxyEnv = {
     HTTP_PROXY: environment.http_proxy ?? environment.HTTP_PROXY ?? environment.all_proxy ?? environment.ALL_PROXY,
@@ -2590,11 +2604,19 @@ async function startOpenCodeProviderProxy(baseUrl: string, key: string, model: s
       }
       let served: UpstreamServed | null = null;
       try {
+        const incomingSession = typeof request.headers["x-opencode-session"] === "string" && request.headers["x-opencode-session"].trim().length > 0
+          ? request.headers["x-opencode-session"].trim()
+          : undefined;
+        const gatewayHeaders = providerRequestHeaders(
+          baseUrl,
+          incomingSession ? { "x-opencode-session": incomingSession } : {},
+          { openCodeSessionId: defaultSessionId },
+        );
         const upstream = await new Promise<IncomingMessage>((resolve, reject) => {
           const outgoing = (upstreamUrl.protocol === "https:" ? requestHttps : requestHttp)(upstreamUrl, {
             method: "POST",
             agent,
-            headers: { ...(isOpenRouterUrl(baseUrl) ? OPENROUTER_ATTRIBUTION_HEADERS : {}), "Content-Type": "application/json", "Content-Length": body.length, ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+            headers: { ...gatewayHeaders, "Content-Type": "application/json", "Content-Length": body.length, ...(key ? { Authorization: `Bearer ${key}` } : {}) },
             signal: AbortSignal.any([controller.signal, AbortSignal.timeout(600_000)]),
           }, resolve);
           outgoing.once("error", reject);
@@ -2613,8 +2635,10 @@ async function startOpenCodeProviderProxy(baseUrl: string, key: string, model: s
         }
         response.writeHead(status, headers);
         if (onServed && status >= 200 && status < 300) {
-          await pipeline(upstream, createUpstreamServedTap({ contentType: headers["content-type"], contentEncoding: headers["content-encoding"],
-            onServed: value => { served = value; } }), response);
+          await pipeline(upstream, createUpstreamServedTap({
+            contentType: headers["content-type"], contentEncoding: headers["content-encoding"],
+            onServed: value => { served = value; }
+          }), response);
         } else await pipeline(upstream, response);
       } finally {
         try { onServed?.(served); } catch { /* Recording never affects the response. */ }
@@ -2727,8 +2751,8 @@ async function startRuntime(input: {
     environment: sanitizedEnvironment(input.options.environment, {}),
     secrets: configuredSecretEnvironment(input.options.environment),
   }).catch(async error => {
-    await bridge.close().catch(() => {});
-    await removeIsolatedHome(isolatedHome).catch(() => {});
+    await bridge.close().catch(() => { });
+    await removeIsolatedHome(isolatedHome).catch(() => { });
     throw error;
   });
   const instructionRoot =
@@ -2747,19 +2771,19 @@ async function startRuntime(input: {
   const providerRoute = modelProvider === "openrouter"
     ? providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL
       ? {
-          baseUrl: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL,
-          key: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN ?? "",
-        }
+        baseUrl: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL,
+        key: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN ?? "",
+      }
       : { baseUrl: "https://openrouter.ai/api/v1", key: providerEnvironment.OPENROUTER_API_KEY ?? "" }
     : modelProvider === "paperclip" && input.options.environment?.PAPERCLIP_AI_PROVIDER_URL
       ? { baseUrl: input.options.environment.PAPERCLIP_AI_PROVIDER_URL, key: input.options.environment.PAPERCLIP_AI_PROVIDER_KEY ?? "" }
       : null;
   const providerProxy = providerRoute
     ? await startOpenCodeProviderProxy(providerRoute.baseUrl, providerRoute.key, providerModelId, providerEnvironment, input.onUpstreamServed, outputCustody?.values ?? []).catch(async error => {
-        await bridge.close().catch(() => {});
-        await removeIsolatedHome(isolatedHome).catch(() => {});
-        throw error;
-      })
+      await bridge.close().catch(() => { });
+      await removeIsolatedHome(isolatedHome).catch(() => { });
+      throw error;
+    })
     : null;
   if (providerProxy) {
     sensitiveValues.push(providerProxy.token);
@@ -2771,7 +2795,7 @@ async function startRuntime(input: {
     ? await startOpenCodePerformanceDiagnostics().catch(() => null) : null;
   if (performanceDiagnostics) {
     const values = [performanceDiagnostics.environment.OTEL_EXPORTER_OTLP_HEADERS,
-      performanceDiagnostics.environment.OTEL_EXPORTER_OTLP_HEADERS.replace("Authorization=Bearer ", "")];
+    performanceDiagnostics.environment.OTEL_EXPORTER_OTLP_HEADERS.replace("Authorization=Bearer ", "")];
     sensitiveValues.push(...values);
     input.trace?.addSensitiveValues(values);
   }
@@ -2803,24 +2827,31 @@ async function startRuntime(input: {
       // provider instead of silently falling back or rejecting a newer model.
       provider: {
         [modelProvider!]: {
-          ...(modelProvider === "openrouter" ? { options: { headers: OPENROUTER_ATTRIBUTION_HEADERS } } : {}),
-          ...(providerProxy ? {
-            npm: "@ai-sdk/openai-compatible",
-            name: modelProvider === "openrouter" ? "OpenRouter" : "Paperclip connection",
-            options: {
-              ...(modelProvider === "openrouter" ? { headers: OPENROUTER_ATTRIBUTION_HEADERS } : {}),
-              baseURL: providerProxy.baseURL,
-              apiKey: providerProxy.token,
-            },
-          } : {}),
+          ...(() => {
+            const headers = providerRequestHeadersForProvider(modelProvider, providerRoute?.baseUrl);
+            if (providerProxy) {
+              return {
+                npm: "@ai-sdk/openai-compatible",
+                name: modelProvider === "openrouter" ? "OpenRouter" : "Paperclip connection",
+                options: {
+                  ...(Object.keys(headers).length > 0 ? { headers } : {}),
+                  baseURL: providerProxy.baseURL,
+                  apiKey: providerProxy.token,
+                },
+              };
+            }
+            return Object.keys(headers).length > 0 ? { options: { headers } } : {};
+          })(),
           models: {
             [providerModelId]: {
               name: providerModelId,
               ...(modelProvider === "openrouter"
-                ? { variants: {
+                ? {
+                  variants: {
                     "paperclip-default": {},
                     "paperclip-no-reasoning": { reasoning: { enabled: false } },
-                  } }
+                  }
+                }
                 : {}),
             },
           },
@@ -2972,7 +3003,7 @@ async function startRuntime(input: {
       performanceDiagnostics,
       close: async (closeInput = {}) => {
         await providerProxy?.close();
-        await bridge.close().catch(() => {});
+        await bridge.close().catch(() => { });
         if (providerChild.exitCode === null && providerChild.signalCode === null && providerChild.pid) {
           try {
             if (globalThis.process.platform === "win32" || !isolateProcessGroup)
@@ -2993,7 +3024,7 @@ async function startRuntime(input: {
           }
           await waitForExit(providerChild, 2_000);
         }
-        await performanceDiagnostics?.close().catch(() => {});
+        await performanceDiagnostics?.close().catch(() => { });
         await rm(join(configHome, "opencode", "opencode.json"), {
           force: true,
         }).catch(() => undefined);
@@ -3004,9 +3035,9 @@ async function startRuntime(input: {
       },
     };
   } catch (error) {
-    await performanceDiagnostics?.close().catch(() => {});
+    await performanceDiagnostics?.close().catch(() => { });
     await providerProxy?.close();
-    await bridge.close().catch(() => {});
+    await bridge.close().catch(() => { });
     child?.kill("SIGKILL");
     if (child?.pid) await waitForExit(child, 2_000);
     if (!child?.pid || child.exitCode !== null || child.signalCode !== null) releaseExecutable();
@@ -3060,12 +3091,12 @@ export function normalizeOpenCodeQuestionSet(
         ...(options.length > 0 ? { options } : {}),
         ...(options.length > 0 && custom === true
           ? {
-              customAnswer: {
-                enabled: true,
-                label: "Other",
-                placeholder: "Enter another answer",
-              },
-            }
+            customAnswer: {
+              enabled: true,
+              label: "Other",
+              placeholder: "Enter another answer",
+            },
+          }
           : {}),
       };
     },
