@@ -13128,6 +13128,7 @@
   "Work on this task is blocked by": "Le travail sur cette tâche est bloqué par",
   "Work on this task is blocked until someone moves it back to To do. Comments still notify the assignee for questions or triage.": "Le travail sur cette tâche est bloqué jusqu'à ce que quelqu'un la remette en statut À faire. Les commentaires notifient toujours l'assigné pour les questions ou le triage.",
   "Work starts automatically when the workspace is available.": "Le travail démarre automatiquement dès que l'espace de travail est disponible.",
+  "Work with {{v0}}": "Travailler avec {{v0}}",
   "Worked": "Travail terminé",
   "Worked for {{v0}}": "Travail effectué pendant {{v0}}",
   "Worked in review mode": "Travail en mode revue",
