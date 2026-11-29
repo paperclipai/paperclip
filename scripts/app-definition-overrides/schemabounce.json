@@ -28,6 +28,7 @@
       "whenToUse": "Use browser sign-in for SchemaBounce's hosted MCP server.",
       "defaults": {
         "serverUrl": "https://mcp.schemabounce.com/mcp",
+        "discoveryUrl": "https://mcp.schemabounce.com/.well-known/oauth-protected-resource/mcp",
         "authorizationEndpoint": "https://api.schemabounce.com/api/v1/oauth/authorize",
         "tokenEndpoint": "https://api.schemabounce.com/api/v1/oauth/token",
         "scopesHint": [
