@@ -64,12 +64,12 @@ export async function refreshClaudeSubscription(
           const stored = parseStoredClaudeOauth(current);
           const saveSignInEnd = async (credential: string) => {
             const endsAt = claudeSignInEndsAt(credential);
-            const signInEndsAt = endsAt === null ? undefined : new Date(endsAt).toISOString();
-            if (signInEndsAt === row.connection.config.aiSignInEndsAt) return;
+            const signInEndsAt = endsAt === null ? null : new Date(endsAt).toISOString();
             await tx.update(toolConnections).set({ config: signInEndsAt
               ? sql`${toolConnections.config} || ${JSON.stringify({ aiSignInEndsAt: signInEndsAt })}::jsonb`
               : sql`${toolConnections.config} - 'aiSignInEndsAt'` })
-              .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.id, row.connection.id)));
+              .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.id, row.connection.id),
+                sql`${toolConnections.config}->>'aiSignInEndsAt' is distinct from ${signInEndsAt}`));
           };
           if (!stored || (!replacement && !claudeRefreshDue(stored))) {
             await saveSignInEnd(current);

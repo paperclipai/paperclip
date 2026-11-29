@@ -323,7 +323,7 @@ describe("Claude subscription sign-in end", () => {
   });
 
   it("saves a sign-in end that the provider first states on a renewal", async () => {
-    const { account, row, service } = await connect(document(Date.now() + 60_000));
+    const { account, owner, row, secretId, service } = await connect(document(Date.now() + 60_000));
     const read = async () => (await db.select().from(toolConnections).where(eq(toolConnections.id, account.connectionId)))[0]!.config;
     expect(await read()).not.toHaveProperty("aiSignInEndsAt");
     const before = Date.now();
@@ -332,6 +332,9 @@ describe("Claude subscription sign-in end", () => {
     const saved = Date.parse(String((await read()).aiSignInEndsAt));
     expect(saved).toBeGreaterThanOrEqual(before + 20 * 86400_000);
     expect(saved).toBeLessThanOrEqual(Date.now() + 20 * 86400_000);
+    await secretService(db).rotate(secretId, { value: "rotated-legacy-token" }, { userId: owner });
+    expect(await service.credential(row)).toBe("rotated-legacy-token");
+    expect(await read()).not.toHaveProperty("aiSignInEndsAt");
   });
 });
 
