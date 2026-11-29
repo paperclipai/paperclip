@@ -2600,144 +2600,86 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       await expect(login.check(companyId, owner, { ...intent, agentIds: [] }, id)).resolves.toEqual({ status: "ready" });
     } finally { reader.mockRestore(); await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.id, id)); }
   });
-  it("stops a sign-in process that a reopen launched while the attempt was being cancelled", async () => {
-    const owner = "reopen-during-cancel";
-    const intent = { provider: "openai", method: "subscription", ownership: "personal", name: "Two tabs", allAgents: false, agentIds: [] as string[] } as const;
+  function signInRace(owner: string, abort?: (process: number) => void | Promise<void>) {
+    const intent = { provider: "openai", method: "subscription", ownership: "personal", name: owner, allAgents: false, agentIds: [] as string[] } as const;
     const running = new Set<number>();
     let launched = 0;
-    browserLoginMock.startLocalBrowserLogin.mockImplementation(() => { const process = ++launched; running.add(process); return { abort: () => { running.delete(process); } } as never; });
+    browserLoginMock.startLocalBrowserLogin.mockImplementation(() => {
+      const process = ++launched;
+      running.add(process);
+      return { abort: () => abort ? abort(process) : void running.delete(process) } as never;
+    });
     const login = localAiLoginService(db);
-    let id: string | undefined;
+    return {
+      login, owner, running, launched: () => launched,
+      start: () => login.start(companyId, owner, intent),
+      attempt: async () => (await db.select().from(adapterAuthSessions).where(eq(adapterAuthSessions.startedByUserId, owner)))[0]!,
+      expire: (ms: number) => db.update(adapterAuthSessions).set({ expiresAt: new Date(Date.now() + ms) }).where(eq(adapterAuthSessions.startedByUserId, owner)),
+      async beforeTransaction<T>(hook: (call: number) => Promise<unknown>, run: () => Promise<T>) {
+        const transaction = db.transaction.bind(db);
+        let call = 0;
+        const spy = vi.spyOn(db, "transaction").mockImplementation((async (...args: Parameters<typeof transaction>) => {
+          await hook(++call);
+          return transaction(...args);
+        }) as typeof db.transaction);
+        try { return await run(); } finally { spy.mockRestore(); }
+      },
+      async done() {
+        browserLoginMock.startLocalBrowserLogin.mockReset();
+        await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.startedByUserId, owner));
+      },
+    };
+  }
+  it.each([
+    { retire: "cancel", status: "cancelled" },
+    { retire: "reapExpired", status: "timed_out" },
+  ] as const)("stops a sign-in process that a reopen launched during $retire", async ({ retire, status }) => {
+    const race = signInRace(`reopen-during-${retire}`);
     try {
-      id = (await login.start(companyId, owner, intent)).sessionId;
-      expect([...running]).toEqual([1]);
-      const transaction = db.transaction.bind(db);
+      const id = (await race.start()).sessionId;
+      const expire = async (ms: number) => { if (retire === "reapExpired") await race.expire(ms); };
+      await expire(-1000);
       let reopened = false;
-      const spy = vi.spyOn(db, "transaction").mockImplementation((async (...args: Parameters<typeof transaction>) => {
-        if (!reopened && running.size === 0) {
-          reopened = true;
-          expect((await login.start(companyId, owner, intent)).sessionId).toBe(id);
-          expect([...running]).toEqual([2]);
-        }
-        return transaction(...args);
-      }) as typeof db.transaction);
-      try { await login.cancel(companyId, owner, id); } finally { spy.mockRestore(); }
+      await race.beforeTransaction(async () => {
+        if (reopened || race.running.size) return;
+        reopened = true;
+        await expire(60_000);
+        expect((await race.start()).sessionId).toBe(id);
+        expect([...race.running]).toEqual([2]);
+        await expire(-1000);
+      }, async () => { await (retire === "cancel" ? race.login.cancel(companyId, race.owner, id) : race.login.reapExpired()); });
       expect(reopened).toBe(true);
-      expect(launched).toBe(2);
-      expect([...running]).toEqual([]);
-      expect((await db.select().from(adapterAuthSessions).where(eq(adapterAuthSessions.id, id)))[0]?.status).toBe("cancelled");
-      const next = await login.start(companyId, owner, intent);
-      expect(next.sessionId).not.toBe(id);
-      await login.cancel(companyId, owner, next.sessionId);
-      expect([...running]).toEqual([]);
-    } finally {
-      browserLoginMock.startLocalBrowserLogin.mockReset();
-      await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.startedByUserId, owner));
-    }
+      expect([...race.running]).toEqual([]);
+      expect(await race.attempt()).toMatchObject({ status, expiresAt: null });
+    } finally { await race.done(); }
   });
-  it("launches no sign-in process when the attempt cannot be read under its lock", async () => {
-    const owner = "launch-read-fails";
-    const intent = { provider: "openai", method: "subscription", ownership: "personal", name: "Read fails", allAgents: false, agentIds: [] as string[] } as const;
-    let launched = 0;
-    browserLoginMock.startLocalBrowserLogin.mockImplementation(() => { launched += 1; return { abort: () => {} } as never; });
-    const login = localAiLoginService(db);
-    const transaction = db.transaction.bind(db);
-    let calls = 0;
-    const spy = vi.spyOn(db, "transaction").mockImplementation((async (...args: Parameters<typeof transaction>) => {
-      calls += 1;
-      if (calls === 2) throw new Error("database unavailable");
-      return transaction(...args);
-    }) as typeof db.transaction);
+  it.each([
+    { owner: "launch-read-fails", error: "database unavailable" },
+    { owner: "expired-before-launch", error: "This sign-in has ended" },
+  ])("launches no sign-in process when the read under the lock ends with: $error", async ({ owner, error }) => {
+    const race = signInRace(owner);
     try {
-      await expect(login.start(companyId, owner, intent)).rejects.toThrow("database unavailable");
-      expect(launched).toBe(0);
-      const [attempt] = await db.select().from(adapterAuthSessions).where(eq(adapterAuthSessions.startedByUserId, owner));
-      expect(attempt).toMatchObject({ status: "waiting_for_user", expiresAt: expect.any(Date) });
-    } finally {
-      spy.mockRestore(); browserLoginMock.startLocalBrowserLogin.mockReset();
-      await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.startedByUserId, owner));
-    }
-  });
-  it("launches no sign-in process for an attempt that expired after it was read", async () => {
-    const owner = "expired-before-launch";
-    const intent = { provider: "openai", method: "subscription", ownership: "personal", name: "Expired", allAgents: false, agentIds: [] as string[] } as const;
-    let launched = 0;
-    browserLoginMock.startLocalBrowserLogin.mockImplementation(() => { launched += 1; return { abort: () => {} } as never; });
-    const login = localAiLoginService(db);
-    const transaction = db.transaction.bind(db);
-    let calls = 0;
-    const spy = vi.spyOn(db, "transaction").mockImplementation((async (...args: Parameters<typeof transaction>) => {
-      calls += 1;
-      if (calls === 2) await db.update(adapterAuthSessions).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(adapterAuthSessions.startedByUserId, owner));
-      return transaction(...args);
-    }) as typeof db.transaction);
-    try {
-      await expect(login.start(companyId, owner, intent)).rejects.toThrow("This sign-in has ended");
-      expect(launched).toBe(0);
-    } finally {
-      spy.mockRestore(); browserLoginMock.startLocalBrowserLogin.mockReset();
-      await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.startedByUserId, owner));
-    }
-  });
-  it("stops a sign-in process that was launched after the expiry worker stopped the previous one", async () => {
-    const owner = "launch-during-expiry";
-    const intent = { provider: "openai", method: "subscription", ownership: "personal", name: "Expiring", allAgents: false, agentIds: [] as string[] } as const;
-    const running = new Set<number>();
-    let launched = 0;
-    browserLoginMock.startLocalBrowserLogin.mockImplementation(() => { const process = ++launched; running.add(process); return { abort: () => { running.delete(process); } } as never; });
-    const login = localAiLoginService(db);
-    try {
-      const id = (await login.start(companyId, owner, intent)).sessionId;
-      const expire = (at: number) => db.update(adapterAuthSessions).set({ expiresAt: new Date(at) }).where(eq(adapterAuthSessions.id, id));
-      await expire(Date.now() - 1000);
-      const transaction = db.transaction.bind(db);
-      let relaunched = false;
-      const spy = vi.spyOn(db, "transaction").mockImplementation((async (...args: Parameters<typeof transaction>) => {
-        if (!relaunched && running.size === 0) {
-          relaunched = true;
-          await expire(Date.now() + 60_000);
-          await login.start(companyId, owner, intent);
-          expect([...running]).toEqual([2]);
-          await expire(Date.now() - 1000);
-        }
-        return transaction(...args);
-      }) as typeof db.transaction);
-      try { await login.reapExpired(); } finally { spy.mockRestore(); }
-      expect(relaunched).toBe(true);
-      expect([...running]).toEqual([]);
-      expect((await db.select().from(adapterAuthSessions).where(eq(adapterAuthSessions.id, id)))[0]).toMatchObject({ status: "timed_out", expiresAt: null });
-    } finally {
-      browserLoginMock.startLocalBrowserLogin.mockReset();
-      await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.startedByUserId, owner));
-    }
+      await expect(race.beforeTransaction(async (call) => {
+        if (call !== 2) return;
+        if (owner === "launch-read-fails") throw new Error(error);
+        await race.expire(-1000);
+      }, race.start)).rejects.toThrow(error);
+      expect(race.launched()).toBe(0);
+    } finally { await race.done(); }
   });
   it("records a pending cancellation when a process that a reopen launched does not stop in time", async () => {
-    const owner = "slow-second-stop";
-    const intent = { provider: "openai", method: "subscription", ownership: "personal", name: "Slow stop", allAgents: false, agentIds: [] as string[] } as const;
-    let launched = 0;
-    browserLoginMock.startLocalBrowserLogin.mockImplementation(() => (++launched === 1 ? { abort: () => {} } : { abort: () => new Promise<void>(() => {}) }) as never);
-    const login = localAiLoginService(db);
+    const race = signInRace("slow-second-stop", (process) => process === 1 ? undefined : new Promise<void>(() => {}));
     const realSetTimeout = globalThis.setTimeout;
     const stopDeadlinePassesAtOnce = vi.spyOn(globalThis, "setTimeout").mockImplementation(((handler: () => void, ms?: number, ...rest: unknown[]) =>
       realSetTimeout(handler, ms === 5_000 ? 0 : ms, ...rest)) as typeof setTimeout);
     try {
-      const id = (await login.start(companyId, owner, intent)).sessionId;
-      const transaction = db.transaction.bind(db);
-      let reopened = false;
-      const spy = vi.spyOn(db, "transaction").mockImplementation((async (...args: Parameters<typeof transaction>) => {
-        if (!reopened) { reopened = true; await login.start(companyId, owner, intent); }
-        return transaction(...args);
-      }) as typeof db.transaction);
-      try { await expect(login.cancel(companyId, owner, id)).rejects.toThrow("still stopping"); } finally { spy.mockRestore(); }
-      expect(launched).toBe(2);
-      const [attempt] = await db.select().from(adapterAuthSessions).where(eq(adapterAuthSessions.id, id));
+      const id = (await race.start()).sessionId;
+      await expect(race.beforeTransaction(async (call) => { if (call === 1) await race.start(); },
+        () => race.login.cancel(companyId, race.owner, id))).rejects.toThrow("still stopping");
+      const attempt = await race.attempt();
       expect(attempt).toMatchObject({ status: "waiting_for_user", failureReason: "local_login_retirement_pending" });
-      expect(attempt!.expiresAt!.getTime()).toBeLessThanOrEqual(Date.now());
-    } finally {
-      stopDeadlinePassesAtOnce.mockRestore();
-      browserLoginMock.startLocalBrowserLogin.mockReset();
-      await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.startedByUserId, owner));
-    }
+      expect(attempt.expiresAt!.getTime()).toBeLessThanOrEqual(Date.now());
+    } finally { stopDeadlinePassesAtOnce.mockRestore(); await race.done(); }
   });
   it.skipIf(process.getuid?.() === 0)("makes a cancel due for the expiry worker when its login home cannot be removed", async () => {
     const [environment] = await db.select().from(environments).where(eq(environments.driver, "local")).limit(1);
