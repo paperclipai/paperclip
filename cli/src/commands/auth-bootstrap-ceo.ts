@@ -17,7 +17,7 @@ function createInviteToken() {
   return `pcp_bootstrap_${randomBytes(24).toString("hex")}`;
 }
 
-export function resolveDbUrl(configPath?: string, explicitDbUrl?: string) {
+export async function resolveDbUrl(configPath?: string, explicitDbUrl?: string) {
   if (explicitDbUrl) return explicitDbUrl;
   const config = readConfig(configPath);
   if (process.env.DATABASE_URL) return process.env.DATABASE_URL;
@@ -26,7 +26,7 @@ export function resolveDbUrl(configPath?: string, explicitDbUrl?: string) {
   }
   if (config?.database.mode === "embedded-postgres") {
     const port =
-      readRunningPostmasterPort(resolveHomeAwarePath(config.database.embeddedPostgresDataDir)) ??
+      (await readRunningPostmasterPort(resolveHomeAwarePath(config.database.embeddedPostgresDataDir))) ??
       config.database.embeddedPostgresPort ??
       54329;
     return `postgres://paperclip:paperclip@127.0.0.1:${port}/paperclip`;
@@ -76,7 +76,7 @@ export async function bootstrapCeoInvite(opts: {
     return;
   }
 
-  const dbUrl = resolveDbUrl(configPath, opts.dbUrl);
+  const dbUrl = await resolveDbUrl(configPath, opts.dbUrl);
   if (!dbUrl) {
     p.log.error(
       "Could not resolve database connection for bootstrap.",

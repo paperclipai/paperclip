@@ -6,6 +6,7 @@ import { readRunningPostmasterPort } from "@paperclipai/db/migration-runtime";
 import {
   expandHomePrefix,
   resolveDefaultBackupDir,
+  resolveDefaultEmbeddedPostgresDir,
   resolveHomeAwarePath,
   resolvePaperclipInstanceId,
 } from "../config/home.js";
@@ -20,7 +21,7 @@ type DbBackupOptions = {
   json?: boolean;
 };
 
-export function resolveConnectionString(configPath?: string): { value: string; source: string } {
+export async function resolveConnectionString(configPath?: string): Promise<{ value: string; source: string }> {
   const envUrl = process.env.DATABASE_URL?.trim();
   if (envUrl) return { value: envUrl, source: "DATABASE_URL" };
 
@@ -29,7 +30,9 @@ export function resolveConnectionString(configPath?: string): { value: string; s
     return { value: config.database.connectionString.trim(), source: "config.database.connectionString" };
   }
 
-  const livePort = config ? readRunningPostmasterPort(resolveHomeAwarePath(config.database.embeddedPostgresDataDir)) : null;
+  const livePort = await readRunningPostmasterPort(
+    resolveHomeAwarePath(config?.database.embeddedPostgresDataDir ?? resolveDefaultEmbeddedPostgresDir()),
+  );
   const port = livePort ?? config?.database.embeddedPostgresPort ?? 54329;
   return {
     value: `postgres://paperclip:paperclip@127.0.0.1:${port}/paperclip`,
@@ -55,7 +58,7 @@ export async function dbBackupCommand(opts: DbBackupOptions): Promise<void> {
 
   const configPath = resolveConfigPath(opts.config);
   const config = readConfig(opts.config);
-  const connection = resolveConnectionString(opts.config);
+  const connection = await resolveConnectionString(opts.config);
   const defaultDir = resolveDefaultBackupDir(resolvePaperclipInstanceId());
   const configuredDir = opts.dir?.trim() || config?.database.backup.dir || defaultDir;
   const backupDir = resolveBackupDir(configuredDir);

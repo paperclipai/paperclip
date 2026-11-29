@@ -52,9 +52,12 @@ function readPidFilePort(postmasterPidFile: string): number | null {
   }
 }
 
-export function readRunningPostmasterPort(dataDir: string): number | null {
+export async function readRunningPostmasterPort(dataDir: string): Promise<number | null> {
   const postmasterPidFile = path.resolve(dataDir, "postmaster.pid");
-  return readRunningPostmasterPid(postmasterPidFile) ? readPidFilePort(postmasterPidFile) : null;
+  const port = readRunningPostmasterPid(postmasterPidFile) ? readPidFilePort(postmasterPidFile) : null;
+  if (port === null) return null;
+  const actualDataDir = await getPostgresDataDirectory(`postgres://paperclip:paperclip@127.0.0.1:${port}/postgres`);
+  return actualDataDir && path.resolve(actualDataDir) === path.resolve(dataDir) ? port : null;
 }
 
 async function isPortInUse(port: number): Promise<boolean> {
