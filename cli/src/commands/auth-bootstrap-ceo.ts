@@ -7,8 +7,8 @@ import { createDb, instanceUserRoles, invites } from "@paperclipai/db";
 import { readPidFilePort, readRunningPostmasterPid } from "@paperclipai/db/migration-runtime";
 import { inferBindModeFromHost } from "@paperclipai/shared";
 import { loadPaperclipEnvFile } from "../config/env.js";
+import { resolveHomeAwarePath } from "../config/home.js";
 import { readConfig, resolveConfigPath } from "../config/store.js";
-import { resolveRuntimeLikePath } from "../utils/path-resolver.js";
 
 function hashToken(token: string) {
   return createHash("sha256").update(token).digest("hex");
@@ -26,10 +26,7 @@ export function resolveDbUrl(configPath?: string, explicitDbUrl?: string) {
     return config.database.connectionString;
   }
   if (config?.database.mode === "embedded-postgres") {
-    const postmasterPidFile = path.resolve(
-      resolveRuntimeLikePath(config.database.embeddedPostgresDataDir, resolveConfigPath(configPath)),
-      "postmaster.pid",
-    );
+    const postmasterPidFile = path.resolve(resolveHomeAwarePath(config.database.embeddedPostgresDataDir), "postmaster.pid");
     const livePort = readRunningPostmasterPid(postmasterPidFile) ? readPidFilePort(postmasterPidFile) : null;
     const port = livePort ?? config.database.embeddedPostgresPort ?? 54329;
     return `postgres://paperclip:paperclip@127.0.0.1:${port}/paperclip`;

@@ -6,11 +6,11 @@ import { readPidFilePort, readRunningPostmasterPid } from "@paperclipai/db/migra
 import {
   expandHomePrefix,
   resolveDefaultBackupDir,
+  resolveHomeAwarePath,
   resolvePaperclipInstanceId,
 } from "../config/home.js";
 import { readConfig, resolveConfigPath } from "../config/store.js";
 import { printPaperclipCliBanner } from "../utils/banner.js";
-import { resolveRuntimeLikePath } from "../utils/path-resolver.js";
 
 type DbBackupOptions = {
   config?: string;
@@ -30,7 +30,7 @@ export function resolveConnectionString(configPath?: string): { value: string; s
   }
 
   const postmasterPidFile = config
-    ? path.resolve(resolveRuntimeLikePath(config.database.embeddedPostgresDataDir, resolveConfigPath(configPath)), "postmaster.pid")
+    ? path.resolve(resolveHomeAwarePath(config.database.embeddedPostgresDataDir), "postmaster.pid")
     : null;
   const livePort = postmasterPidFile && readRunningPostmasterPid(postmasterPidFile) ? readPidFilePort(postmasterPidFile) : null;
   const port = livePort ?? config?.database.embeddedPostgresPort ?? 54329;
