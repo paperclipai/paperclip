@@ -18,11 +18,11 @@ export async function readVerifiedLocalAiCredentialDetails(provider: AiProvider,
       throw unprocessable("Could not verify the Google account. Finish browser sign-in, then try Connect again.");
     }
   }
-  return { credential: await readVerifiedLocalAiCredential(provider, loginHome), accountLabel: undefined };
+  return { credential: await readVerifiedLocalAiCredential(provider, loginHome, true), accountLabel: undefined };
 }
 
 /** Read and verify a connection-specific login home. */
-export async function readVerifiedLocalAiCredential(provider: AiProvider, loginHome?: string): Promise<string> {
+export async function readVerifiedLocalAiCredential(provider: AiProvider, loginHome?: string, renewableClaudeOnly = false): Promise<string> {
   if (provider === "openrouter") throw unprocessable("OpenRouter requires an API key.");
   if (!loginHome) throw unprocessable(provider === "xai"
     ? "Start local sign-in for this connection before connecting."
@@ -42,7 +42,8 @@ export async function readVerifiedLocalAiCredential(provider: AiProvider, loginH
         const value = parsed?.claudeAiOauth?.accessToken;
         if (typeof value === "string" && value.length) {
           // Keep refresh token and expiry; a setup token remains a bare token.
-          return serializeClaudeOauth(parsed.claudeAiOauth) ?? value;
+          const renewable = serializeClaudeOauth(parsed.claudeAiOauth);
+          if (renewable || !renewableClaudeOnly) return renewable ?? value;
         }
       }
       throw new Error("Missing login");

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { readVerifiedLocalAiCredential } from "../services/local-ai-credentials.js";
+import { readVerifiedLocalAiCredential, readVerifiedLocalAiCredentialDetails } from "../services/local-ai-credentials.js";
 const mocks = vi.hoisted(() => ({ claude: vi.fn(), claudeIsolatedKeychain: vi.fn(), codex: vi.fn(), codexQuota: vi.fn(), readFile: vi.fn(), credentialFile: vi.fn() }));
 vi.mock("@paperclipai/adapter-claude-local/server", () => ({ readClaudeToken: mocks.claude, readIsolatedClaudeKeychainCredential: mocks.claudeIsolatedKeychain }));
 vi.mock("@paperclipai/adapter-codex-local/server", () => ({ readCodexAuthInfo: mocks.codex, fetchCodexQuota: mocks.codexQuota }));
@@ -13,6 +13,7 @@ describe("explicit local subscription import", () => {
     mocks.credentialFile.mockResolvedValue(source === "file" ? raw : null);
     mocks.claudeIsolatedKeychain.mockResolvedValue(source === "keychain" ? raw : null);
     expect(JSON.parse(await readVerifiedLocalAiCredential("anthropic", "/isolated/claude"))).toEqual({ claudeAiOauth: oauth });
+    expect(JSON.parse((await readVerifiedLocalAiCredentialDetails("anthropic", "/isolated/claude")).credential)).toEqual({ claudeAiOauth: oauth });
   });
   it("does not mask an isolated Keychain access denial with a stale file", async () => {
     mocks.claudeIsolatedKeychain.mockRejectedValue(new Error("private ACL detail"));
@@ -22,6 +23,7 @@ describe("explicit local subscription import", () => {
   it("verifies Claude only from the selected isolated home, never the host account", async () => {
     mocks.credentialFile.mockResolvedValue(JSON.stringify({ claudeAiOauth: { accessToken: "isolated-claude" } }));
     await expect(readVerifiedLocalAiCredential("anthropic", "/isolated/claude")).resolves.toBe("isolated-claude");
+    await expect(readVerifiedLocalAiCredentialDetails("anthropic", "/isolated/claude")).rejects.toThrow("Could not verify");
     expect(mocks.credentialFile).toHaveBeenCalledWith("/isolated/claude/.credentials.json");
     expect(mocks.claude).not.toHaveBeenCalled();
   });
