@@ -532,27 +532,7 @@ async function scrubNativeRunnerStagingResidue(
   const rootDirectory = await opendir(stagingRoot);
   for await (const runEntry of rootDirectory) {
     if (!runEntry.isDirectory()) {
-      const rootResiduePath = path.join(stagingRoot, runEntry.name);
-      const rootResidueStat = await lstat(rootResiduePath).catch(
-        (error: NodeJS.ErrnoException) => {
-          if (error.code === "ENOENT") return null;
-          throw error;
-        },
-      );
-      if (!rootResidueStat) continue;
-      if (
-        rootResidueStat.isFile() &&
-        !rootResidueStat.isSymbolicLink() &&
-        rootResidueStat.nlink === 1
-      ) {
-        const canonicalResidue = await realpath(rootResiduePath);
-        if (isWithin(stagingRoot, canonicalResidue)) continue;
-      }
-      throw new Error(
-        rootResidueStat.isSymbolicLink() || rootResidueStat.nlink !== 1
-          ? "paperclip_runner_attachment_staging_path_denied"
-          : "paperclip_runner_attachment_staging_residue_denied",
-      );
+      throw new Error("paperclip_runner_attachment_staging_residue_denied");
     }
     const runDirectoryPath = path.join(stagingRoot, runEntry.name);
     let isForeignDeadOwner = false;
