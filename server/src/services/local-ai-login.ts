@@ -305,7 +305,7 @@ export function localAiLoginService(db: Db) {
       ensureBrowserLogin(attempt.sessionId, intent.provider);
       return true;
     });
-    if (!launched) throw unprocessable("This sign-in has ended. Start sign-in again.");
+    if (!launched) throw unprocessable("This sign-in attempt has expired or was cancelled. Start sign-in again.");
     return attempt;
   }
 
