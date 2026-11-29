@@ -11,7 +11,7 @@ import { SidebarProjectTasks } from "./SidebarProjectTasks";
 
 export type PinnedNavigationItem = { key: string; label: string } & (
   | { project: Pick<Project, "id" | "companyId" | "name"> }
-  | { project?: never; to: string; icon: ReactNode; task?: { id: string; identifier: string | null; isUnreadForMe?: boolean } }
+  | { project?: never; to: string; icon: ReactNode; active?: boolean; task?: { id: string; identifier: string | null; isUnreadForMe?: boolean } }
 );
 
 /** Keep this row mounted when a pin is toggled so its controls retain focus. */
@@ -49,7 +49,7 @@ function PinnedItem({ item, userId, onUnpin }: { item: PinnedNavigationItem; use
           renderRow={toggle => row(toggle, handle)} />;
       }
       const link = { to: item.to, label: item.label, iconNode: item.icon, className: rowClassName };
-      return row(item.task ? <RecentTaskNavItem {...link} task={item.task} /> : <SidebarNavItem {...link} />, handle);
+      return row(item.task ? <RecentTaskNavItem {...link} task={item.task} /> : <SidebarNavItem {...link} active={item.active} />, handle);
     }}
   </SortablePinnedRow>;
 }

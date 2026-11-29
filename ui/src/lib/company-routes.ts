@@ -9,6 +9,7 @@ const BOARD_ROUTE_ROOTS = new Set([
   "agents",
   "chats",
   "apps",
+  "plugins",
   "projects",
   "workspaces",
   "execution-workspaces",
@@ -106,6 +107,18 @@ export function caseHref(
   const suffix = ["cases", ...segments].filter(Boolean).join("/");
   if (!companyPrefix) return `/${suffix}`;
   return `/${normalizeCompanyPrefix(companyPrefix)}/${suffix}`;
+}
+
+export function pluginPageHref(
+  companyPrefix: string | null | undefined,
+  pluginId: string,
+  routePath?: string | null,
+  slotId?: string | null,
+): string {
+  const normalizedRoutePath = routePath?.replace(/^\/+|\/+$/g, "");
+  const suffix = normalizedRoutePath || `plugins/${encodeURIComponent(pluginId)}`;
+  const slotQuery = slotId ? `?slot=${encodeURIComponent(slotId)}` : "";
+  return companyPrefix ? `/${normalizeCompanyPrefix(companyPrefix)}/${suffix}${slotQuery}` : `/${suffix}${slotQuery}`;
 }
 
 export function toCompanyRelativePath(path: string): string {

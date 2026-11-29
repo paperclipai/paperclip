@@ -3,6 +3,7 @@ import {
   applyCompanyPrefix,
   extractCompanyPrefixFromPath,
   isBoardPathWithoutPrefix,
+  pluginPageHref,
   toCompanyRelativePath,
 } from "./company-routes";
 
@@ -11,6 +12,13 @@ describe("company routes", () => {
     const path = `/dot-connect/pcmcp_request_${"a".repeat(43)}`;
     expect(extractCompanyPrefixFromPath(path)).toBeNull();
     expect(applyCompanyPrefix(path, "DOT")).toBe(path);
+  });
+
+  it("builds plugin page links with an explicit company prefix", () => {
+    expect(pluginPageHref("age", "plugin-id", "release-pipeline")).toBe("/AGE/release-pipeline");
+    expect(pluginPageHref("AGE", "plugin-id", "/release-pipeline/")).toBe("/AGE/release-pipeline");
+    expect(pluginPageHref("AGE", "plugin id", null, "overview")).toBe("/AGE/plugins/plugin%20id?slot=overview");
+    expect(pluginPageHref(null, "plugin-id", "release-pipeline")).toBe("/release-pipeline");
   });
   it("keeps a company task path whose prefix matches a board route name", () => {
     expect(extractCompanyPrefixFromPath("/ORG/issues/ORG-1")).toBe("ORG");
@@ -23,6 +31,11 @@ describe("company routes", () => {
     expect(isBoardPathWithoutPrefix("/tasks")).toBe(true);
     expect(extractCompanyPrefixFromPath("/tasks")).toBeNull();
     expect(applyCompanyPrefix("/tasks", "PAP")).toBe("/PAP/tasks");
+  });
+
+  it("treats the built-in plugin manager route as an unprefixed board route", () => {
+    expect(isBoardPathWithoutPrefix("/plugins/example-plugin")).toBe(true);
+    expect(applyCompanyPrefix("/plugins/example-plugin", "PAP")).toBe("/PAP/plugins/example-plugin");
   });
 
   it("treats execution workspace paths as board routes that need a company prefix", () => {
