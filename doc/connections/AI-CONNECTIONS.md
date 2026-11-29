@@ -203,6 +203,18 @@ format. The discarded refresh token cannot be recovered from a bare access token
 Reconnect an affected connection once to obtain a renewable credential. An
 unexpired long-lived setup token needs no change.
 
+### Sign-in end
+
+A claude.ai login ends on a date fixed at sign-in; renewals do not move it. The
+server saves that date on the connection as `aiSignInEndsAt` (never the
+credential) and returns it as `signInEndsAt`. The connection page shows a notice
+with the existing Reconnect action from seven days before the end. The provider
+states a range of end dates and the saved date is the later one, so the notice
+says "or sooner". A viewer who cannot reconnect is told that the owner must. The
+date follows the stored credential: a credential without one clears it. After
+the end the provider refuses renewal and the connection requests sign-in as
+above.
+
 ## Storage and API
 
 AI connections pair `connectionPurpose: ai` with `transport: runtime_auth`.

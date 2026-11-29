@@ -14,6 +14,8 @@ export interface StoredClaudeOauth {
   accessToken: string;
   refreshToken: string;
   expiresAt: number;
+  /** When the provider ends this login. Renewals do not move it; the user signs in again. */
+  refreshTokenExpiresAt?: number;
   scopes?: string[];
   subscriptionType?: string;
   rateLimitTier?: string;
@@ -30,6 +32,7 @@ function pickStored(source: unknown): StoredClaudeOauth | null {
     accessToken: oauth.accessToken,
     refreshToken: oauth.refreshToken,
     expiresAt: oauth.expiresAt,
+    ...(typeof oauth.refreshTokenExpiresAt === "number" && Number.isFinite(oauth.refreshTokenExpiresAt) ? { refreshTokenExpiresAt: oauth.refreshTokenExpiresAt } : {}),
     ...(Array.isArray(oauth.scopes) ? { scopes: oauth.scopes.filter((scope): scope is string => typeof scope === "string") } : {}),
     ...(nonEmpty(oauth.subscriptionType) ? { subscriptionType: oauth.subscriptionType } : {}),
     ...(nonEmpty(oauth.rateLimitTier) ? { rateLimitTier: oauth.rateLimitTier } : {}),
@@ -66,6 +69,14 @@ export function claudeScopesAllowRun(stored: StoredClaudeOauth): boolean {
 export function claudeRefreshDue(stored: StoredClaudeOauth, now = Date.now(), marginMs = CLAUDE_REFRESH_MARGIN_MS): boolean {
   return stored.expiresAt - marginMs <= now || !claudeScopesAllowRun(stored);
 }
+
+/** When the provider ends the stored login, or null when the document does not say. */
+export function claudeSignInEndsAt(raw: string): number | null {
+  const endsAt = parseStoredClaudeOauth(raw)?.refreshTokenExpiresAt;
+  return endsAt !== undefined && representableTime(endsAt) ? endsAt : null;
+}
+// The end is shown as a date. A number that no date can hold must not fail the save of the credential it came with.
+const representableTime = (time: number) => time > 0 && time <= 8.64e15;
 
 export class ClaudeOauthRefreshError extends Error {
   /** True when the provider refused the refresh token, so the user must sign in again. */
@@ -124,11 +135,18 @@ export async function refreshClaudeOauth(
     throw new ClaudeOauthRefreshError("Claude token refresh returned an unexpected response", false);
   }
   const granted = nonEmpty(payload.scope) ? payload.scope.split(/\s+/).filter(Boolean) : ["user:inference"];
+  // The provider may restate the login's end. It never moves later than the one saved at sign-in.
+  const restated = typeof payload.refresh_token_expires_in === "number" && Number.isFinite(payload.refresh_token_expires_in) && payload.refresh_token_expires_in > 0
+    && representableTime(now() + payload.refresh_token_expires_in * 1000)
+    ? now() + payload.refresh_token_expires_in * 1000 : undefined;
+  const saved = stored.refreshTokenExpiresAt !== undefined && representableTime(stored.refreshTokenExpiresAt) ? stored.refreshTokenExpiresAt : undefined;
+  const signInEndsAt = saved !== undefined && restated !== undefined ? Math.min(saved, restated) : saved ?? restated;
   const next: StoredClaudeOauth = {
     ...stored,
     accessToken: payload.access_token,
     refreshToken: nonEmpty(payload.refresh_token) ? payload.refresh_token : stored.refreshToken,
     expiresAt: now() + payload.expires_in * 1000,
+    ...(signInEndsAt !== undefined ? { refreshTokenExpiresAt: signInEndsAt } : {}),
     ...(granted ? { scopes: granted } : {}),
   };
   return JSON.stringify({ claudeAiOauth: next });

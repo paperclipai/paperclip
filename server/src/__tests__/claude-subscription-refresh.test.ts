@@ -296,3 +296,42 @@ describe("Claude subscription renewal waits for the runs that hold the token", (
     expect((await state()).latestVersion).toBe(2);
   });
 });
+
+describe("Claude subscription sign-in end", () => {
+  it("saves the sign-in end beside the connection, updates it on reconnect and follows the stored credential", async () => {
+    const withEnd = (refreshTokenExpiresAt: number) => {
+      const login = JSON.parse(document(Date.now() + 28800_000));
+      Object.assign(login.claudeAiOauth, { refreshTokenExpiresAt });
+      return JSON.stringify(login);
+    };
+    const ends = Date.now() + 20 * 86400_000;
+    const { account, owner, row, secretId, service } = await connect(withEnd(ends));
+    const read = async () => (await db.select().from(toolConnections).where(eq(toolConnections.id, account.connectionId)))[0]!.config;
+    expect(await read()).toMatchObject({ aiSignInEndsAt: new Date(ends).toISOString(), ai: { provider: "anthropic", method: "subscription" } });
+    expect((await service.list(companyId, owner)).find(entry => entry.id === account.connectionId)).toMatchObject({ status: "connected", signInEndsAt: new Date(ends).toISOString() });
+    const reconnect = { provider: "anthropic" as const, method: "subscription" as const, ownership: "personal" as const, name: owner, loginSessionId: "fixture", allAgents: true, agentIds: [], connectionId: account.connectionId };
+    await service.save(companyId, owner, reconnect, withEnd(ends + 86400_000));
+    expect(await read()).toMatchObject({ aiSignInEndsAt: new Date(ends + 86400_000).toISOString() });
+    await service.save(companyId, owner, reconnect, "legacy-token");
+    expect(await read()).not.toHaveProperty("aiSignInEndsAt");
+    await service.save(companyId, owner, reconnect, withEnd(ends));
+    expect(await read()).toMatchObject({ aiSignInEndsAt: new Date(ends).toISOString() });
+    await secretService(db).rotate(secretId, { value: "rotated-legacy-token" }, { userId: owner });
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, account.connectionId));
+    expect(await service.credential({ connection: connection!, grant: row.grant })).toBe("rotated-legacy-token");
+    expect(await read()).not.toHaveProperty("aiSignInEndsAt");
+  });
+
+  it("saves a sign-in end that the provider first states on a renewal", async () => {
+    const { account, row, service } = await connect(document(Date.now() + 60_000));
+    const read = async () => (await db.select().from(toolConnections).where(eq(toolConnections.id, account.connectionId)))[0]!.config;
+    expect(await read()).not.toHaveProperty("aiSignInEndsAt");
+    const before = Date.now();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ access_token: "renewed", refresh_token: "rotated", expires_in: 28800, refresh_token_expires_in: 20 * 86400 })));
+    expect(await service.credential(row)).toBe("renewed");
+    const saved = Date.parse(String((await read()).aiSignInEndsAt));
+    expect(saved).toBeGreaterThanOrEqual(before + 20 * 86400_000);
+    expect(saved).toBeLessThanOrEqual(Date.now() + 20 * 86400_000);
+  });
+});
+

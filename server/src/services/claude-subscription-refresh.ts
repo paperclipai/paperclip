@@ -7,7 +7,7 @@ import { aiConnectionConfigurationFailure } from "./ai-connection-configuration-
 import { logActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
 import { retryTransientLockContention, TRANSIENT_LOCK_CONTENTION_CODES } from "./transient-lock-contention.js";
-import { CLAUDE_REFRESH_FORCE_MS, claudeAccessTokenOf, claudeRefreshDue, claudeScopesAllowRun, ClaudeOauthRefreshError, parseStoredClaudeOauth, refreshClaudeOauth } from "./claude-oauth-credential.js";
+import { CLAUDE_REFRESH_FORCE_MS, claudeAccessTokenOf, claudeRefreshDue, claudeScopesAllowRun, claudeSignInEndsAt, ClaudeOauthRefreshError, parseStoredClaudeOauth, refreshClaudeOauth } from "./claude-oauth-credential.js";
 
 type Replacement = { value: string; base: string; secretId: string; epoch: number; version: number };
 // One pending obligation per grant. No timer or secondary credential store.
@@ -62,7 +62,19 @@ export async function refreshClaudeSubscription(
             replacement = undefined;
           }
           const stored = parseStoredClaudeOauth(current);
-          if (!stored || (!replacement && !claudeRefreshDue(stored))) return { value: current };
+          const saveSignInEnd = async (credential: string) => {
+            const endsAt = claudeSignInEndsAt(credential);
+            const signInEndsAt = endsAt === null ? undefined : new Date(endsAt).toISOString();
+            if (signInEndsAt === row.connection.config.aiSignInEndsAt) return;
+            await tx.update(toolConnections).set({ config: signInEndsAt
+              ? sql`${toolConnections.config} || ${JSON.stringify({ aiSignInEndsAt: signInEndsAt })}::jsonb`
+              : sql`${toolConnections.config} - 'aiSignInEndsAt'` })
+              .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.id, row.connection.id)));
+          };
+          if (!stored || (!replacement && !claudeRefreshDue(stored))) {
+            await saveSignInEnd(current);
+            return { value: current };
+          }
           if (!replacement && claudeScopesAllowRun(stored) && stored.expiresAt - CLAUDE_REFRESH_FORCE_MS > Date.now()) {
             const [held] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "running"),
@@ -94,6 +106,7 @@ export async function refreshClaudeSubscription(
           replacement ??= { value: refreshed, base: current, secretId: secret.id, epoch: secret.aiSessionEpoch, version: secret.latestVersion };
           pendingExchanges.set(key, replacement);
           await secretService(tx).rotate(secret.id, { value: refreshed, preserveAiSessionEpoch: true }, { userId: grant.subjectUserId });
+          await saveSignInEnd(refreshed);
           await logActivity(tx as unknown as Db, { companyId, actorType: "system", actorId: "claude_refresh",
             action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: row.connection.id,
             details: { provider: "anthropic", grantId: grant.id } });
