@@ -57,7 +57,11 @@ export async function readRunningPostmasterPort(dataDir: string): Promise<number
   const port = readRunningPostmasterPid(postmasterPidFile) ? readPidFilePort(postmasterPidFile) : null;
   if (port === null) return null;
   const actualDataDir = await getPostgresDataDirectory(`postgres://paperclip:paperclip@127.0.0.1:${port}/postgres`);
-  return actualDataDir && path.resolve(actualDataDir) === path.resolve(dataDir) ? port : null;
+  if (!actualDataDir) return null;
+  if (path.resolve(actualDataDir) !== path.resolve(dataDir)) {
+    throw new Error(`Refusing to use PostgreSQL on port ${port}: its data directory belongs to another instance.`);
+  }
+  return port;
 }
 
 async function isPortInUse(port: number): Promise<boolean> {

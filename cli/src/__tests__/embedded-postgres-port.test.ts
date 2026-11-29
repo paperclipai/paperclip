@@ -73,9 +73,12 @@ describe.each([
     ["the configured port when the postmaster is not running", { postmaster: { pid: 2147483646, port: 49342 } }, 54329],
     ["the configured port when postmaster.pid is missing", {}, 54329],
     ["the live port of a relative data dir resolved like the server", { postmaster: live, relativeDataDir: true }, 49342],
-    ["the configured port when the live port serves another data directory", { postmaster: live, otherCluster: true }, 54329],
   ])("uses %s", async (_case, options: InstanceOptions, expectedPort) => {
     expect(await resolveUrl(makeInstance(options))).toBe(`postgres://paperclip:paperclip@127.0.0.1:${expectedPort}/paperclip`);
+  });
+
+  it("refuses a live port whose database reports another data directory", async () => {
+    await expect(resolveUrl(makeInstance({ postmaster: live, otherCluster: true }))).rejects.toThrow("belongs to another instance");
   });
 });
 
