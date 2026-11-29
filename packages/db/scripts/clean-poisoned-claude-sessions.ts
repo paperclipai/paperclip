@@ -100,6 +100,7 @@ export function resolveClaudeConfigDir(env: NodeJS.ProcessEnv = process.env, ove
 
 export function agentClaudeConfigDir(adapterConfig: unknown): string | undefined {
   if (!adapterConfig || typeof adapterConfig !== "object") return undefined;
+  if ((adapterConfig as Record<string, unknown>).filesystemScope === "workspace") return undefined;
   const env = (adapterConfig as Record<string, unknown>).env;
   if (!env || typeof env !== "object") return undefined;
   const binding = (env as Record<string, unknown>).CLAUDE_CONFIG_DIR;

@@ -132,6 +132,11 @@ describe("agentClaudeConfigDir", () => {
     expect(agentClaudeConfigDir({ env: { CLAUDE_CONFIG_DIR: "  " } })).toBeUndefined();
     expect(agentClaudeConfigDir({ env: { CLAUDE_CONFIG_DIR: { type: "plain", value: "" } } })).toBeUndefined();
   });
+  it("returns undefined when the run is confined to the workspace filesystem", () => {
+    expect(
+      agentClaudeConfigDir({ filesystemScope: "workspace", env: { CLAUDE_CONFIG_DIR: "/srv/agent-a" } }),
+    ).toBeUndefined();
+  });
 });
 
 describe("classifyRow", () => {
