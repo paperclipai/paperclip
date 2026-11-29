@@ -113,6 +113,8 @@ describe("Claude subscription renewal through the managed runtime", () => {
     else expect(await service.credential(row)).toBe("old-access");
     expect((await state()).latestVersion).toBe(1);
     expect((await db.select().from(connectionGrants).where(eq(connectionGrants.id, account.grantId)))[0]!.status).toBe("active");
+    vi.spyOn(db, "transaction").mockRejectedValue(Object.assign(new Error("deadlock detected"), { code: "40P01" }));
+    await expect(service.credential(row)).rejects.toMatchObject({ details: { code: "ai_connection_busy" } });
   });
 
   it.each(["inference", "broad", "unknown"])("persists a sign-in repair state for an expired, refused refresh token (%s)", async scopes => {

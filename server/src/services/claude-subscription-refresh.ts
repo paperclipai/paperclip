@@ -6,7 +6,7 @@ import { unprocessable } from "../errors.js";
 import { aiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
 import { logActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
-import { retryTransientLockContention } from "./transient-lock-contention.js";
+import { retryTransientLockContention, TRANSIENT_LOCK_CONTENTION_CODES } from "./transient-lock-contention.js";
 import { CLAUDE_REFRESH_FORCE_MS, claudeAccessTokenOf, claudeRefreshDue, claudeScopesAllowRun, ClaudeOauthRefreshError, parseStoredClaudeOauth, refreshClaudeOauth } from "./claude-oauth-credential.js";
 
 type Replacement = { value: string; base: string; secretId: string; epoch: number; version: number };
@@ -136,7 +136,7 @@ export async function refreshClaudeSubscription(
     let cause: unknown = error;
     for (let depth = 0; depth < 4 && cause && typeof cause === "object"; depth++) {
       const entry = cause as { code?: unknown; cause?: unknown };
-      if (entry.code === "55P03" || entry.code === WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE) {
+      if (TRANSIENT_LOCK_CONTENTION_CODES.has(String(entry.code)) || entry.code === WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE) {
         throw unprocessable("AI credentials are being updated. Retry shortly.", { code: "ai_connection_busy" });
       }
       cause = entry.cause;
