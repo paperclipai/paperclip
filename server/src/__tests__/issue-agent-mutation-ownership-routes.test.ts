@@ -3092,6 +3092,73 @@ describe("agent issue mutation checkout ownership", () => {
     });
   });
 
+  describe("reassignment handoff comment", () => {
+    const runningRun = {
+      id: ownerRunId,
+      companyId,
+      agentId: ownerAgentId,
+      runtimeMode: "legacy",
+      status: "running",
+      contextSnapshot: { issueId },
+    };
+    const diagnosis = "Diagnosed failing adapter handoff path.";
+    const handoffPayload = {
+      body: diagnosis,
+      status: "todo",
+      assigneeAgentId: peerAgentId,
+      assigneeUserId: null,
+    };
+
+    beforeEach(() => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({
+        status: "in_progress",
+        assigneeAgentId: ownerAgentId,
+        executionRunId: ownerRunId,
+        checkoutRunId: ownerRunId,
+      }));
+      mockHeartbeatService.getRun.mockResolvedValue(runningRun);
+      mockHeartbeatService.cancelRun.mockResolvedValue({ ...runningRun, status: "cancelled" });
+      mockAgentService.resolveByReference.mockImplementation(async (_companyId: string, id: string) => ({
+        ambiguous: false,
+        agent: await mockAgentService.getById(id),
+      }));
+      mockIssueService.addComment.mockImplementation(async (_id: string, body: string) => ({
+        id: "comment-handoff",
+        issueId,
+        companyId,
+        body,
+      }));
+    });
+
+    it("persists body as comment before stopping the outgoing run", async () => {
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send(handoffPayload);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.addComment.mock.calls.some(call => call[1] === diagnosis)).toBe(true);
+      expect(mockIssueService.addComment.mock.calls.every(call => call[1] !== "cancelled")).toBe(true);
+      expect(mockIssueService.addComment.mock.invocationCallOrder[0])
+        .toBeLessThan(mockHeartbeatService.cancelRun.mock.invocationCallOrder[0]!);
+      expect(mockHeartbeatService.cancelRun.mock.invocationCallOrder[0])
+        .toBeLessThan(mockIssueService.update.mock.invocationCallOrder[0]!);
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
+        peerAgentId,
+        expect.objectContaining({ payload: expect.objectContaining({ issueId }) }),
+      );
+    });
+
+    it("rejects mismatched body and comment before reassignment side effects", async () => {
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send({ ...handoffPayload, comment: "different prose" });
+
+      expect(res.status).toBe(400);
+      expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+  });
+
   describe("board reassignment whose run stop settles after the request", () => {
     const nativeRun = {
       id: ownerRunId,

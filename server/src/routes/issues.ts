@@ -431,9 +431,34 @@ import {
 } from "../services/issue-queued-comment-queue.js";
 
 const MAX_ISSUE_COMMENT_LIMIT = 500;
-const updateIssueRouteSchema = updateIssueSchema.extend({
-  interrupt: z.boolean().optional(),
-});
+const updateIssueRouteSchema = updateIssueSchema
+  .extend({
+    interrupt: z.boolean().optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (
+      typeof value.body === "string" &&
+      typeof value.comment === "string" &&
+      value.body !== value.comment
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "body and comment must match when both are provided",
+        path: ["body"],
+      });
+    }
+  })
+  .transform((value) => {
+    if (value.comment === undefined && value.body !== undefined) {
+      const { body: _body, ...rest } = value;
+      return { ...rest, comment: value.body };
+    }
+    if (value.body !== undefined && value.comment !== undefined) {
+      const { body: _body, ...rest } = value;
+      return rest;
+    }
+    return value;
+  });
 function queuedCommentDiscardDenial(issue: { identifier?: string | null }, comment: { authorAgentId: string | null }) {
   const identifier = issue.identifier ?? null;
   const prefix = identifier && /^[A-Z][A-Z0-9]*-\d+$/.test(identifier) ? identifier.split("-")[0] : null;
@@ -15233,6 +15258,7 @@ export function issueRoutes(
         return;
       }
       let interruptedRunId: string | null = null;
+      let reassignmentHandoffComment: Awaited<ReturnType<typeof svc.addComment>> | null = null;
       const closedExecutionWorkspace =
         await getClosedIssueExecutionWorkspace(existing);
       const isAgentWorkUpdate =
@@ -15694,6 +15720,46 @@ export function issueRoutes(
           });
         }
         if (runToStopForReassignment && !isHumanSelfHandoff) {
+          if (
+            commentBody &&
+            !reassignmentHandoffComment
+          ) {
+            const agentHandoffComment = actor.actorType === "agent";
+            const handoffCommentWithAdapterOverrides =
+              updateFields.assigneeAdapterOverrides !== undefined;
+            if (agentHandoffComment) {
+              await assertAgentInteraction(db, {
+                companyId: existing.companyId,
+                actorAgentId: actor.agentId,
+                operation: "comment",
+                issueId: id,
+                texts: [commentBody],
+                lock: true,
+              });
+            }
+            reassignmentHandoffComment = await svc.addComment(
+              id,
+              commentBody,
+              {
+                agentId: actor.agentId ?? undefined,
+                userId: actor.actorType === "user" ? actor.actorId : undefined,
+                runId: actor.runId,
+                onBehalfOfUserId: authenticatedActorResponsibleUserId(req),
+              },
+              {
+                attachmentIds: commentAttachmentIds,
+                clientRequestId:
+                  actor.actorType === "user" ? commentClientRequestId : undefined,
+                mirrorToSlack: actor.actorType === "user",
+                authorizationReason: issueMutationAuthorizationReason,
+                sourceTrust: commentAttachmentIds?.length ||
+                  handoffCommentWithAdapterOverrides ||
+                  agentHandoffComment
+                  ? await sourceTrustForActorWrite(existing, actor)
+                  : undefined,
+              },
+            );
+          }
           let cancelled: Awaited<ReturnType<typeof heartbeat.cancelRun>> = null;
           try {
             cancelled = await heartbeat.cancelRun(
@@ -16021,7 +16087,7 @@ export function issueRoutes(
             if (commentAttachmentIds?.length || commentWithAdapterOverrides || agentCommentUpdate) {
               // Adapter settings, reassignment, comment and upload binding commit together.
               // A failed comment or invalid receipt rolls back the issue update.
-              transactionalComment = await svc.addComment(
+              transactionalComment = reassignmentHandoffComment ?? await svc.addComment(
                 id,
                 commentBody,
                 {
@@ -16664,9 +16730,24 @@ export function issueRoutes(
           });
           return saved;
         };
-        comment ??= actor.actorType === "user" && issue.assigneeAgentId && !["backlog", "done", "cancelled"].includes(issue.status)
-          ? await db.transaction(tx => addCommentAndReceipt(tx as unknown as Db))
-          : await addCommentAndReceipt(db);
+        if (!comment && reassignmentHandoffComment) {
+          comment = reassignmentHandoffComment;
+          if (actor.actorType === "user" && issue.assigneeAgentId && !["backlog", "done", "cancelled"].includes(issue.status)) {
+            await db.transaction((tx) => enqueueFastResponse(tx as unknown as Db, {
+              companyId: issue.companyId,
+              issueId: issue.id,
+              agentId: issue.assigneeAgentId,
+              responsibleUserId: actor.actorId,
+              sourceCommentId: reassignmentHandoffComment.id,
+              sourceKey: `comment:${reassignmentHandoffComment.id}`,
+              acceptedAt: new Date(reassignmentHandoffComment.createdAt),
+            }));
+          }
+        } else {
+          comment ??= actor.actorType === "user" && issue.assigneeAgentId && !["backlog", "done", "cancelled"].includes(issue.status)
+            ? await db.transaction(tx => addCommentAndReceipt(tx as unknown as Db))
+            : await addCommentAndReceipt(db);
+        }
         await issueReferencesSvc.syncComment(comment.id);
         await externalObjectsSvc.syncCommentSafely(comment.id);
         goalCommentSteered = await steerAutomaticGoalComment(issue, actor, comment);

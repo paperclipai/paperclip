@@ -1019,6 +1019,8 @@ export const updateIssueSchema = objectWithoutDefaults(
     expectedExecutionPolicy: z.record(z.string(), z.unknown()).optional().nullable(),
     requestDepth: issueRequestDepthInputSchema.optional(),
     assigneeAgentId: z.string().trim().min(1).optional().nullable(),
+  /** Alias for `comment` on PATCH; prefer `comment` when both are sent. */
+    body: multilineTextSchema.pipe(z.string().min(1)).optional(),
     comment: multilineTextSchema.pipe(z.string().min(1)).optional(),
     commentClientRequestId: z.string().uuid().optional(),
     /** Only valid with a comment; the route binds these in the update transaction. */
