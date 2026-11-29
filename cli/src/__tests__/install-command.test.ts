@@ -198,6 +198,15 @@ describe("managed install commands", () => {
     expect(runCommand.mock.calls.some(([file, args]) => file === process.execPath && args[0]?.endsWith("prepare-bundled-package.mjs"))).toBe(false);
   });
 
+  it("does not re-run producer lifecycle scripts for prepared bundled packages", async () => {
+    const runCommand = createGitCheckoutRunCommand("1".repeat(40));
+    await installGitPayload("paperclipai/paperclip", "1".repeat(40), runCommand, resolveInstallStorePaths());
+    const bundledPack = runCommand.mock.calls.find(([file,args]) => file === "npm" && args[0] === "pack" && args[1]?.includes("workspace-package-"));
+    expect(bundledPack?.[1]).toContain("--ignore-scripts");
+    const cliPack = runCommand.mock.calls.find(([file,args]) => file === "npm" && args[0] === "pack" && !args[1]?.includes("workspace-package-"));
+    expect(cliPack?.[1]).not.toContain("--ignore-scripts");
+  });
+
   it("builds git checkouts with NODE_ENV cleared so ambient production mode keeps devDependencies", async () => {
     process.env.NODE_ENV = "production";
     const sha = "d".repeat(40);
