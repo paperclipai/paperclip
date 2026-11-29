@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { displayText } from "@/i18n/display-text";
 import { cn } from "@/lib/utils";
 
 export interface FilterMenuOption {
@@ -74,8 +75,9 @@ export function SearchFilterMenu(props: SearchFilterMenuProps) {
   const normalized = query.trim().toLowerCase();
   const visibleOptions = useMemo(() => {
     if (!normalized) return options;
+    // Search the label as shown too: a display session shows it translated.
     return options.filter((option) =>
-      `${option.label} ${option.searchText ?? ""}`.toLowerCase().includes(normalized),
+      `${option.label} ${displayText(option.label)} ${option.searchText ?? ""}`.toLowerCase().includes(normalized),
     );
   }, [normalized, options]);
 
@@ -202,7 +204,7 @@ export function SearchFilterMenu(props: SearchFilterMenuProps) {
                       aria-hidden
                     />
                   ) : null}
-                  <span className="min-w-0 flex-1 truncate text-sm">{option.label}</span>
+                  <span className="min-w-0 flex-1 truncate text-sm">{displayText(option.label)}</span>
                   {typeof option.count === "number" ? (
                     <span className="ml-1 text-xs tabular-nums text-muted-foreground">{option.count}</span>
                   ) : null}
