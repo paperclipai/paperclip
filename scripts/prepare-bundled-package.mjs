@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 const repoRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const nativeTargets = ["linux-x64", "darwin-arm64", "darwin-x64"];
 
-export function materializePublishManifest(pkg) {
+export function materializePublishManifest(pkg, { workspaceVersions = {} } = {}) {
   const publishConfig = pkg.publishConfig ?? {};
   const publishManifest = { ...pkg };
 
@@ -24,7 +24,7 @@ export function materializePublishManifest(pkg) {
         if (typeof specifier !== "string" || !specifier.startsWith("workspace:")) return [name, specifier];
         const range = specifier.slice("workspace:".length);
         const prefix = range === "^" || range === "~" ? range : "";
-        return [name, `${prefix}${pkg.version}`];
+        return [name, `${prefix}${workspaceVersions[name] ?? pkg.version}`];
       }),
     );
   }
@@ -396,7 +396,15 @@ export function prepareBundledPackage(sourceDir, destinationDir, { sourceRoot = 
   }
 
   const deployedPackagePath = resolve(destinationDir, "package.json");
-  const publishManifest = materializePublishManifest(sourcePackage);
+  const workspaceVersions = {};
+  const releaseManifestPath = resolve(sourceRoot, "scripts/release-package-manifest.json");
+  if (existsSync(releaseManifestPath)) {
+    for (const { dir } of JSON.parse(readFileSync(releaseManifestPath, "utf8"))) {
+      const workspacePackage = JSON.parse(readFileSync(resolve(sourceRoot, dir, "package.json"), "utf8"));
+      workspaceVersions[workspacePackage.name] = workspacePackage.version;
+    }
+  }
+  const publishManifest = materializePublishManifest(sourcePackage, { workspaceVersions });
   const rootPackage = JSON.parse(readFileSync(resolve(sourceRoot, "package.json"), "utf8"));
   const profileData = bundledDependencies.includes("@agentclientprotocol/codex-acp")
     ? JSON.parse(readFileSync(resolve(sourceRoot, "packages/paperclip-runner/acpx-profiles.json"), "utf8")) : undefined;

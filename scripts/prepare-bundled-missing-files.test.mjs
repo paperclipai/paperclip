@@ -4,6 +4,7 @@ import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,existsSync,rmSync} from
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
+import {materializePublishManifest} from './prepare-bundled-package.mjs';
 
 test('bundled staging tolerates absent file entries like npm pack and keeps present runtime files',()=>{
  const root=mkdtempSync(join(tmpdir(),'bundled-files-'));
@@ -12,7 +13,10 @@ test('bundled staging tolerates absent file entries like npm pack and keeps pres
   mkdirSync(join(source,'dist'),{recursive:true});mkdirSync(bin);
   writeFileSync(join(source,'dist/index.js'),'export const value = 42;\n');
   writeFileSync(join(root,'package.json'),JSON.stringify({name:'fixture-root',version:'1.0.0'}));
-  writeFileSync(join(source,'package.json'),JSON.stringify({name:'fixture-package',version:'1.0.0',files:['dist','missing-skills'],dependencies:{'fixture-dep':'1.0.0'},bundleDependencies:['fixture-dep']}));
+  mkdirSync(join(root,'scripts'));mkdirSync(join(root,'dependency'));
+  writeFileSync(join(root,'dependency/package.json'),JSON.stringify({name:'fixture-dep',version:'2.0.0'}));
+  writeFileSync(join(root,'scripts/release-package-manifest.json'),JSON.stringify([{dir:'source'},{dir:'dependency'}]));
+  writeFileSync(join(source,'package.json'),JSON.stringify({name:'fixture-package',version:'1.0.0',files:['dist','missing-skills'],dependencies:{'fixture-dep':'workspace:*'},bundleDependencies:['fixture-dep']}));
   const packed=JSON.parse(execFileSync('npm',['pack','--dry-run','--ignore-scripts','--json'],{cwd:source,encoding:'utf8'}));
   assert.ok(packed[0].files.some(f=>f.path==='dist/index.js'));
   assert.ok(!packed[0].files.some(f=>f.path.startsWith('missing-skills')));
@@ -20,6 +24,14 @@ test('bundled staging tolerates absent file entries like npm pack and keeps pres
   execFileSync(process.execPath,['--input-type=module','-e',`import {prepareBundledPackage} from ${JSON.stringify(new URL('./prepare-bundled-package.mjs',import.meta.url).href)};prepareBundledPackage(process.argv[1],process.argv[2],{sourceRoot:process.argv[3]});`,source,target,root],{env:{...process.env,PATH:bin+':'+process.env.PATH},stdio:'pipe'});
   assert.equal(readFileSync(join(target,'dist/index.js'),'utf8'),'export const value = 42;\n');
   assert.equal(existsSync(join(target,'missing-skills')),false);
+  assert.equal(JSON.parse(readFileSync(join(target,'package.json'),'utf8')).dependencies['fixture-dep'],'2.0.0');
   assert.equal(JSON.parse(readFileSync(join(target,'package.json'),'utf8')).name,'fixture-package');
  } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+test('workspace ranges use the dependency version, not the consuming package version',()=>{
+ const consumer={name:'server',version:'0.3.1',dependencies:{sdk:'workspace:*'}};
+ assert.equal(materializePublishManifest(consumer,{workspaceVersions:{sdk:'1.0.0'}}).dependencies.sdk,'1.0.0');
+ const sdk={name:'sdk',version:'1.0.0',dependencies:{shared:'workspace:^'}};
+ assert.equal(materializePublishManifest(sdk,{workspaceVersions:{shared:'0.3.1'}}).dependencies.shared,'^0.3.1');
 });
