@@ -26,6 +26,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { envBindingPlainSchema } from "@paperclipai/shared";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { createDb } from "../src/client.js";
 import { agentTaskSessions, agents } from "../src/schema/index.js";
@@ -99,18 +100,12 @@ export function resolveClaudeConfigDir(env: NodeJS.ProcessEnv = process.env, ove
 }
 
 export function agentClaudeConfigDir(adapterConfig: unknown): string | undefined {
-  if (!adapterConfig || typeof adapterConfig !== "object") return undefined;
-  if ((adapterConfig as Record<string, unknown>).filesystemScope === "workspace") return undefined;
-  const env = (adapterConfig as Record<string, unknown>).env;
-  if (!env || typeof env !== "object") return undefined;
-  const binding = (env as Record<string, unknown>).CLAUDE_CONFIG_DIR;
-  const value =
-    typeof binding === "string"
-      ? binding
-      : binding && typeof binding === "object" && (binding as Record<string, unknown>).type === "plain"
-        ? (binding as Record<string, unknown>).value
-        : undefined;
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+  const config = adapterConfig as { filesystemScope?: unknown; env?: Record<string, unknown> } | null;
+  if (config?.filesystemScope === "workspace") return undefined;
+  const binding = config?.env?.CLAUDE_CONFIG_DIR;
+  const plain = envBindingPlainSchema.safeParse(binding);
+  const value = typeof binding === "string" ? binding : plain.success ? plain.data.value : "";
+  return value.trim() || undefined;
 }
 
 export function jsonlPathFor(input: { claudeConfigDir: string; cwd: string; sessionId: string }): string {

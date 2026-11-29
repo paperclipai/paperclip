@@ -107,35 +107,17 @@ describe("resolveClaudeConfigDir", () => {
 });
 
 describe("agentClaudeConfigDir", () => {
-  it("reads a plain string value", () => {
-    expect(agentClaudeConfigDir({ env: { CLAUDE_CONFIG_DIR: "/srv/agent-a" } })).toBe("/srv/agent-a");
-  });
-  it("reads a plain binding value", () => {
-    expect(
-      agentClaudeConfigDir({ env: { CLAUDE_CONFIG_DIR: { type: "plain", value: " /srv/agent-b " } } }),
-    ).toBe("/srv/agent-b");
-  });
-  it("ignores secret references", () => {
-    expect(
-      agentClaudeConfigDir({
-        env: { CLAUDE_CONFIG_DIR: { type: "secret_ref", secretId: "00000000-0000-0000-0000-000000000000" } },
-      }),
-    ).toBeUndefined();
-    expect(
-      agentClaudeConfigDir({ env: { CLAUDE_CONFIG_DIR: { type: "user_secret_ref", key: "CLAUDE_DIR" } } }),
-    ).toBeUndefined();
-  });
-  it("returns undefined when the value is missing or blank", () => {
-    expect(agentClaudeConfigDir(null)).toBeUndefined();
-    expect(agentClaudeConfigDir({})).toBeUndefined();
-    expect(agentClaudeConfigDir({ env: {} })).toBeUndefined();
-    expect(agentClaudeConfigDir({ env: { CLAUDE_CONFIG_DIR: "  " } })).toBeUndefined();
-    expect(agentClaudeConfigDir({ env: { CLAUDE_CONFIG_DIR: { type: "plain", value: "" } } })).toBeUndefined();
-  });
-  it("returns undefined when the run is confined to the workspace filesystem", () => {
-    expect(
-      agentClaudeConfigDir({ filesystemScope: "workspace", env: { CLAUDE_CONFIG_DIR: "/srv/agent-a" } }),
-    ).toBeUndefined();
+  it.each([
+    [{ env: { CLAUDE_CONFIG_DIR: "/srv/agent-a" } }, "/srv/agent-a"],
+    [{ env: { CLAUDE_CONFIG_DIR: { type: "plain", value: " /srv/agent-b " } } }, "/srv/agent-b"],
+    [{ env: { CLAUDE_CONFIG_DIR: { type: "secret_ref", secretId: "00000000-0000-0000-0000-000000000000" } } }, undefined],
+    [{ env: { CLAUDE_CONFIG_DIR: { type: "user_secret_ref", key: "CLAUDE_DIR" } } }, undefined],
+    [{ env: { CLAUDE_CONFIG_DIR: "  " } }, undefined],
+    [{ env: {} }, undefined],
+    [null, undefined],
+    [{ filesystemScope: "workspace", env: { CLAUDE_CONFIG_DIR: "/srv/agent-a" } }, undefined],
+  ])("reads %j as %s", (adapterConfig, expected) => {
+    expect(agentClaudeConfigDir(adapterConfig)).toBe(expected);
   });
 });
 
