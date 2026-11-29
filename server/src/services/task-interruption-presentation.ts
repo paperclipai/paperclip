@@ -904,8 +904,6 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
   if (offered.length) {
     const { executionBlockerPredicate, getExecutionBlocker, restoreHoldPredicate, restoreHoldReleasedForCurrentOwnerPredicate } =
       await import("./execution-blocker.js");
-    // Preserve existing cross-run saved-work and restore-hold presentation.
-    // Only bare legacy reconciliation adds same-observed-run narrowing.
     const workspaceHold = and(not(restoreHoldReleasedForCurrentOwnerPredicate()), restoreHoldPredicate());
     const legacyHold = and(eq(issueRecoveryActions.cause, "legacy_execution_requires_reconciliation"),
       sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,

@@ -89,7 +89,6 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
     const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     const [before] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.run.id, canRetry: false });
-    // Both task detail and list/presentation endpoints use this shared loader.
     expect(await taskInterruptionPresentation(db, issue!)).toMatchObject({ observedRunId: f.run.id, canRetry: false });
     expect((await taskInterruptionPresentations(db, f.companyId, [issue!])).get(f.issueId))
       .toMatchObject({ observedRunId: f.run.id, canRetry: false });
@@ -99,8 +98,6 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
     const [newer] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
       status: "failed", runtimeMode: "legacy", errorCode: "adapter_failed", createdAt: new Date(),
       contextSnapshot: { issueId: f.issueId } }).returning();
-    // A retained hold on old uncertain work does not become a ban on an
-    // unrelated newer run's presentation. Admission still owns actual retry.
     expect(await taskInterruptionPresentation(db, issue!)).toMatchObject({ observedRunId: newer!.id, canRetry: true });
   });
 
