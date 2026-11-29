@@ -701,7 +701,7 @@ export function decideQueuedRunStaleness(
   const participantOutcome = decideReviewParticipant({
     ...facts.reviewParticipant,
     runAgentId: facts.runAgentId,
-    bypass: facts.wakeCommentIdPresent,
+    bypass: facts.wakeCommentIdPresent || facts.pendingInteractionRecipient === "authorized",
   });
   if (participantOutcome === "participant_changed") {
     return {

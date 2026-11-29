@@ -264,8 +264,9 @@ export function createPostgresRunDispatchAdapter(
       // Already-admitted ordinary work owes the budget/run gate, not another
       // continuation or chat-control issue lock. Its authority is captured on
       // the run and reservation; protected recovery retains its admission.
-      const hintedIssueId = input.enforceContinuationOwnership === false ? null
-        : readNonEmptyString(parseObject(hint.contextSnapshot).issueId);
+      const hintContext = parseObject(hint.contextSnapshot);
+      const hintedIssueId = input.enforceContinuationOwnership === false && !isPendingQuestionRecipientWake(hintContext) ? null
+        : readNonEmptyString(hintContext.issueId);
 
       const locked = async (typedTx: Db, publications: ActivityPublication[]) => {
         if (mode === "accounting") {
@@ -297,8 +298,9 @@ export function createPostgresRunDispatchAdapter(
           .then((rows) => rows[0] ?? null);
         if (!run) return { kind: "missing" as const };
 
-        const lockedIssueId = input.enforceContinuationOwnership === false ? null
-          : readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+        const lockedContext = parseObject(run.contextSnapshot);
+        const lockedIssueId = input.enforceContinuationOwnership === false && !isPendingQuestionRecipientWake(lockedContext) ? null
+          : readNonEmptyString(lockedContext.issueId);
         if (lockedIssueId !== hintedIssueId) return { kind: "retry" as const };
         return { kind: "value" as const, value: await operation(typedTx, run, publications) };
       };

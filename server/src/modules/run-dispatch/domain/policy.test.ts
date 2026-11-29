@@ -581,6 +581,15 @@ describe("pending question recipient admission", () => {
     expect(decideQueuedRunStaleness({ ...baseStalenessFacts(),
       issueAssigneeAgentId: "other-agent", pendingInteractionRecipient: "authorized" }, NOW)).toEqual({ stale: false });
   });
+  it("lets the addressee answer while another agent is the review participant", () => {
+    const reviewParticipant = { isInReview: true, hasParticipant: true, participantIsAgent: true,
+      participantAgentId: "reviewer", currentStageType: "review" as const,
+      currentParticipant: { type: "agent" as const, agentId: "reviewer" } };
+    const facts = { ...baseStalenessFacts(), issueStatus: "in_review", issueAssigneeAgentId: "other-agent", reviewParticipant };
+    expect(decideQueuedRunStaleness({ ...facts, pendingInteractionRecipient: "authorized" }, NOW)).toEqual({ stale: false });
+    expect(decideQueuedRunStaleness({ ...facts, isInteractionWake: true }, NOW))
+      .toMatchObject({ stale: true, errorCode: "issue_review_participant_changed" });
+  });
   it("rejects a retired recipient wake even when the recipient is now the assignee", () => {
     expect(decideQueuedRunStaleness({ ...baseStalenessFacts(),
       pendingInteractionRecipient: "stale" }, NOW)).toMatchObject({ stale: true, errorCode: "interaction_recipient_stale" });

@@ -8,15 +8,16 @@ export function isPendingQuestionRecipientWake(context: Record<string, unknown>)
   return context.wakeReason === "interaction_pending" && context.interactionKind === "ask_user_questions";
 }
 
-export async function readPendingQuestionRecipient(db: Db, input: {
-  companyId: string; issueId: string; agentId: string; runId: string;
+type RecipientInput = {
+  companyId: string; issueId: string; agentId: string;
   contextSnapshot: Record<string, unknown>;
-}, lock: boolean): Promise<"authorized" | "stale" | null> {
+};
+
+async function readAddressedPendingQuestion(db: Pick<Db, "select">, input: RecipientInput, lock: boolean) {
   const context = input.contextSnapshot;
-  if (!isPendingQuestionRecipientWake(context)) return null;
   const id = context.interactionId;
   if (context.source !== "issue.interaction.created" || typeof id !== "string"
-    || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return "stale";
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return null;
   const query = db.select().from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.id, id), eq(issueThreadInteractions.companyId, input.companyId),
     eq(issueThreadInteractions.issueId, input.issueId)));
@@ -27,7 +28,21 @@ export async function readPendingQuestionRecipient(db: Db, input: {
     || context.interactionKind !== interaction.kind
     || (context.sourceRunId ?? null) !== interaction.sourceRunId
     || (context.sourceCommentId ?? null) !== interaction.sourceCommentId
-    || !issueThreadInteractionAttentionAgentAllowed({ agentId: input.agentId, interaction })) return "stale";
+    || !issueThreadInteractionAttentionAgentAllowed({ agentId: input.agentId, interaction })) return null;
+  return interaction;
+}
+
+export async function isPendingQuestionAddressee(db: Pick<Db, "select">, input: RecipientInput): Promise<boolean> {
+  return isPendingQuestionRecipientWake(input.contextSnapshot)
+    && (await readAddressedPendingQuestion(db, input, false)) !== null;
+}
+
+export async function readPendingQuestionRecipient(db: Db, input: RecipientInput & { runId: string },
+  lock: boolean): Promise<"authorized" | "stale" | null> {
+  if (!isPendingQuestionRecipientWake(input.contextSnapshot)) return null;
+  const interaction = await readAddressedPendingQuestion(db, input, lock);
+  if (!interaction) return "stale";
+  const id = interaction.id;
 
   const [receipt] = await db.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
