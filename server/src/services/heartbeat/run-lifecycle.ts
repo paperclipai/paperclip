@@ -1,3 +1,5 @@
+import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import { isContextCompactionRun } from "../context-compaction.js";
@@ -47,6 +49,7 @@ import { cancellationResultJson } from "../run-cancellation.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
 import { isWaitingConversation } from "../agent-conversations.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-local-process-stop.js";
+import { trackRunIntake } from "../run-intake-stall-watch.js";
 import {
   hasAcknowledgedNativeReassignmentStopIntent,
   hasAcknowledgedNativeLifecycleStopIntent,
@@ -57,7 +60,7 @@ import {
 import { connectionIntentService } from "../connection-intents.js";
 import {
   CONVERSATION_CONTINUATION_POLICY,
-  isConversationAdapter,
+  isConversationContinuationEligible,
 } from "../conversation-continuation.js";
 import { terminalizeLegacyExecution } from "../legacy-execution-recovery.js";
 import { retryTransientLockContention } from "../transient-lock-contention.js";
@@ -278,6 +281,8 @@ export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "low_trust_runtime_services_denied",
   "chat_failed_run_retry_not_authorized",
   CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
+  // A requested /swarm that cannot run waits for the user (send /swarm again or Retry).
+  ANTIGRAVITY_SWARM_UNAVAILABLE,
 ]);
 
 // Error codes that mark a pre-dispatch setup failure. The adapter process never
@@ -624,7 +629,7 @@ export async function persistHeartbeatRunProcessMetadata(
   );
   const startedAt = new Date(observedStartedAt ?? meta.startedAt);
   const processStartedAt = Number.isNaN(startedAt.getTime()) ? new Date() : startedAt;
-  return db.transaction(async tx => {
+  return trackRunIntake(runId, "process_identity", PROCESS_IDENTITY_RECORDED, () => db.transaction(async tx => {
     const [binding] = await tx
       .select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId })
       .from(heartbeatRuns)
@@ -653,7 +658,7 @@ export async function persistHeartbeatRunProcessMetadata(
     });
     return tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))
       .then((rows) => rows[0] ?? null);
-  });
+  }));
 }
 
 type SkillTestHeartbeatCompletion = {
@@ -1122,6 +1127,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       if (previous && isHeartbeatRunTerminalStatus(status))
         await notifyRetainedNativeSessionCleanup(tx, { companyId: previous.companyId, runId: previous.id });
       if (isHeartbeatRunTerminalStatus(status)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
+      const runIssueId = previous ? previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) : null;
+      if (previous && isHeartbeatRunTerminalStatus(status) && runIssueId) await notifyTerminalWorkspaceWork(tx, `issue:${runIssueId}`);
       await notifyExecutionRunWork(tx, previous ? { companyId: previous.companyId, runId: previous.id,
         issueId: previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) ?? undefined } : undefined);
       if (previous) await notifyChatRunMilestones(tx, { companyId: previous.companyId, runId: previous.id,
@@ -2950,7 +2957,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       parseObject(result?.executionCancellation).state === "acknowledged";
     return options?.conversationContinuationEligible !== false && outcome !== "succeeded" &&
       (outcome !== "cancelled" || cancellationAcknowledged) &&
-      isConversationAdapter(agent.adapterType)
+      isConversationContinuationEligible(agent.adapterType, result)
       ? { ...result, conversationContinuation: CONVERSATION_CONTINUATION_POLICY }
       : result;
   }
@@ -3167,9 +3174,16 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           return null;
         })
       : null;
+    const githubConnectionRequest = !authRepair?.interactionId && (run.status === "failed" || run.status === "succeeded")
+      ? await connectionIntentService(db).requestForRunGitHubAuthFailure(run.id, resultJson).catch(() => {
+          logger.warn({ runId: run.id }, "Could not attach GitHub connection request after unconfigured git auth failure");
+          return null;
+        })
+      : null;
     const classification = classifyRunLiveness({
       ...await buildRunLivenessInput(run, resultJson),
       authenticationRepairRequested: Boolean(authRepair?.interactionId),
+      githubConnectionRequested: Boolean(githubConnectionRequest?.interactionId),
     });
     return db
       .update(heartbeatRuns)
