@@ -671,33 +671,6 @@ describe("claude remote execution", () => {
     expect(result.errorCode).toBe("duplex_channel_lost");
   });
 
-  it("reports a refused subscription token from the credentials of the remote target, not of the server", async () => {
-    const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-remote-refused-"));
-    cleanupDirs.push(workspaceDir);
-    const run = (env: Record<string, string>) => {
-      runChildProcess.mockResolvedValueOnce({
-        exitCode: 1, signal: null, timedOut: false, stderr: "", pid: 123, startedAt: new Date().toISOString(),
-        stdout: JSON.stringify({ type: "result", session_id: "claude-session-1", is_error: true, api_error_status: 401, result: "Failed to authenticate. API Error: 401 Invalid bearer token" }),
-      });
-      return execute({
-        runId: "run-ssh-refused-token",
-        agent: { id: "agent-1", companyId: "company-1", name: "Claude Coder", adapterType: "claude_local", adapterConfig: {} },
-        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
-        config: { model: "claude-opus-5", engine: "cli", command: "claude", env },
-        context: { paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" } },
-        executionTransport: { remoteExecution: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/remote/workspace", remoteCwd: "/remote/workspace", privateKey: "PRIVATE KEY", knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA", strictHostKeyChecking: true } },
-        onLog: async () => {},
-      });
-    };
-    vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "1");
-    expect((await run({ CLAUDE_CODE_OAUTH_TOKEN: "fixture-token" })).resultJson?.providerFailure).toMatchObject({ provider: "anthropic", category: "authentication" });
-    vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "");
-    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "fixture-server-token");
-    const serverOnly = await run({});
-    expect(serverOnly.errorCode).toBe("claude_auth_required");
-    expect(serverOnly.resultJson?.providerFailure).toBeUndefined();
-  });
-
   describe("CLI-lane model pass-through", () => {
     async function executeWithModel(prefix: string, config: Record<string, unknown>) {
       const rootDir = await mkdtemp(path.join(os.tmpdir(), prefix));
@@ -751,6 +724,23 @@ describe("claude remote execution", () => {
       ) as unknown as [string, string, string[]] | undefined;
       return { args: call?.[2] ?? [], result };
     }
+
+    it("reports a refused subscription token from the credentials of the remote target, not of the server", async () => {
+      const run = async (env: Record<string, string>) => {
+        runChildProcess.mockResolvedValueOnce({
+          exitCode: 1, signal: null, timedOut: false, stderr: "", pid: 123, startedAt: new Date().toISOString(),
+          stdout: JSON.stringify({ type: "result", session_id: "claude-session-1", is_error: true, api_error_status: 401, result: "Failed to authenticate. API Error: 401 Invalid bearer token" }),
+        });
+        return (await executeWithModel("paperclip-claude-remote-refused-", { env })).result;
+      };
+      vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "1");
+      expect((await run({ CLAUDE_CODE_OAUTH_TOKEN: "fixture-token" })).resultJson?.providerFailure).toMatchObject({ provider: "anthropic", category: "authentication" });
+      vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "");
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "fixture-server-token");
+      const serverOnly = await run({});
+      expect(serverOnly.errorCode).toBe("claude_auth_required");
+      expect(serverOnly.resultJson?.providerFailure).toBeUndefined();
+    });
 
     it.each(["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"])("passes %s as --model on the CLI lane", async (model) => {
       const { args } = await executeWithModel("paperclip-claude-model-direct-", {
