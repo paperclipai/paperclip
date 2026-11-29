@@ -1,5 +1,5 @@
 import { claudeAccessTokenOf } from "./claude-oauth-credential.js";
-import { refreshClaudeSubscription, runRecordsAiGrant, type ClaudeRefreshOptions } from "./claude-subscription-refresh.js";
+import { claudeExchangePendingFor, refreshClaudeSubscription, runRecordsAiGrant, type ClaudeRefreshOptions } from "./claude-subscription-refresh.js";
 import { notifyLoginSessionChanged } from "./login-cleanup-notifications.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE } from "@paperclipai/adapter-utils/workspace-restore-merge";
@@ -1154,6 +1154,7 @@ export function aiConnectionService(db: Db) {
         const value = await aiConnectionService(tx as unknown as Db).credentialRaw({ connection, grant });
         const generation = createHash("sha256").update(metadata.data.provider === "anthropic" && metadata.data.method === "subscription" ? claudeAccessTokenOf(value) : value).digest("hex").slice(0, 16);
         if (attribution.identity !== `${grant.id}:${attribution.responsibleUserId ?? "shared"}:${generation}`) return;
+        if (claudeExchangePendingFor(input.companyId, grant.id, value)) return;
         // A quota exchange may have consumed this run's token before a failed
         // database commit. Save its working replacement instead of revoking it.
         recovered = await recoverQuotaCredentialInTransaction(tx as unknown as Db, { connection, grant }, value) !== null;

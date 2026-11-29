@@ -14,6 +14,7 @@ type Replacement = { value: string; base: string; secretId: string; epoch: numbe
 // A temporary vault outage must not discard a single-use provider exchange.
 const pendingExchanges = new Map<string, Replacement>();
 const pendingKey = (companyId: string, grantId: string) => `${companyId}:${grantId}`;
+export const claudeExchangePendingFor = (companyId: string, grantId: string, saved: string) => pendingExchanges.get(pendingKey(companyId, grantId))?.base === saved;
 
 type Selection = { connection: typeof toolConnections.$inferSelect; grant: typeof connectionGrants.$inferSelect };
 export const AI_CREDENTIAL_HOLDER_KEY = "aiCredentialHolder";

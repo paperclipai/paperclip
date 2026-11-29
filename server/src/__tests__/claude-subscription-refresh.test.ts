@@ -149,7 +149,7 @@ describe("Claude subscription renewal through the managed runtime", () => {
   });
 
   it.each([false, true])("keeps an exchanged pair after all save retries and respects a later reconnect (%s)", async reconnect => {
-    const { service, row, secretId, owner } = await connect(document(Date.now() - 60_000));
+    const { service, row, secretId, owner, account } = await connect(document(Date.now() - 60_000));
     const realService = secretModule.secretService;
     const failingVault = vi.spyOn(secretModule, "secretService").mockImplementation((...args) => ({
       ...realService(...args), rotate: async () => { throw new Error("vault is temporarily unavailable"); },
@@ -157,6 +157,10 @@ describe("Claude subscription renewal through the managed runtime", () => {
     const exchange = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ access_token: "pending-access", refresh_token: "pending-refresh", expires_in: 28800 })));
     await expect(service.credential(row)).rejects.toThrow("vault is temporarily unavailable");
     failingVault.mockRestore();
+    await service.markAuthenticationFailed({ companyId, runStartedAt: new Date(), attribution: {
+      connectionId: account.connectionId, grantId: account.grantId, provider: "anthropic", method: "subscription", mode: "delegated", responsibleUserId: owner,
+      identity: `${account.grantId}:${owner}:${createHash("sha256").update("old-access").digest("hex").slice(0, 16)}`,
+    } });
     if (reconnect) await secretService(db).rotate(secretId, { value: document(Date.now() + 28800_000, "reconnected", "reconnected-refresh") }, { userId: owner });
     // A new service instance represents the next request, after the outage.
     expect(await aiConnectionService(db).credential(row)).toBe(reconnect ? "reconnected" : "pending-access");
