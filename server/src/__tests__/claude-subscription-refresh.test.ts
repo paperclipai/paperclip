@@ -6,6 +6,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
+import { heartbeatRuns } from "@paperclipai/db";
 import { companies, agents, companyMemberships, companySecrets, connectionGrants, toolConnections, createDb } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
@@ -13,6 +14,7 @@ import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import * as secretModule from "../services/secrets.js";
 import { secretService } from "../services/secrets.js";
+import { idleWorkSnapshot } from "../services/task-admission.js";
 
 vi.mock("../services/subscription-refresh.js", () => ({ refreshSubscriptionConnection: vi.fn() }));
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -226,5 +228,60 @@ describe("Claude subscription renewal through the managed runtime", () => {
     await secretService(db).rotate(secretId, { value: document(Date.now() + 28800_000, "reconnected", "reconnected-refresh") }, { userId: owner });
     expect(await service.credential(row)).toBe("reconnected");
     expect((await state()).aiSessionEpoch).toBeGreaterThan(before.aiSessionEpoch);
+  });
+});
+
+describe("Claude subscription renewal waits for the runs that hold the token", () => {
+  const binding = (account: { connectionId: string; grantId: string }) => ({ provider: "anthropic" as const, method: "subscription" as const, mode: "delegated" as const, ...account });
+  const holdingRun = async (grantId: string, status = "running") => {
+    const id = randomUUID();
+    await db.insert(heartbeatRuns).values({ id, companyId, agentId, invocationSource: "assignment", status, contextSnapshot: { aiConnection: { grantId } } });
+    return id;
+  };
+  const renewed = () => vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ access_token: "renewed", refresh_token: "rotated", expires_in: 28800 })));
+
+  it("defers an early renewal while another run holds the token", async () => {
+    const { service, row, state, account } = await connect(document(Date.now() + 3600_000));
+    const exchange = renewed();
+    const other = await holdingRun(account.grantId);
+    await holdingRun(account.grantId, "queued");
+    expect(await service.credential(row)).toBe("old-access");
+    expect(exchange).not.toHaveBeenCalled();
+    expect((await state()).latestVersion).toBe(1);
+    await expect(service.credential(row, 0, undefined, { currentRunId: randomUUID() })).rejects.toMatchObject({ details: { code: "ai_connection_busy" } });
+    expect(await service.credential(row, 0, undefined, { currentRunId: other })).toBe("renewed");
+    expect(exchange).toHaveBeenCalledOnce();
+  });
+
+  it("renews without waiting once the token is about to expire, and when the holder has finished", async () => {
+    const exchange = renewed();
+    const closing = await connect(document(Date.now() + 120_000));
+    await holdingRun(closing.account.grantId);
+    expect(await closing.service.credential(closing.row)).toBe("renewed");
+    const finished = await connect(document(Date.now() + 3600_000));
+    const run = await holdingRun(finished.account.grantId);
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run));
+    expect(await finished.service.credential(finished.row)).toBe("renewed");
+    expect(exchange).toHaveBeenCalledTimes(2);
+  });
+
+  it("counts a run as a holder from the moment it receives the token, and renews when the last holder ends", async () => {
+    const { account, owner, service, row, state } = await connect(document(Date.now() + 3600_000));
+    const exchange = renewed();
+    const other = await holdingRun(account.grantId);
+    const starting = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: starting, companyId, agentId, invocationSource: "assignment", status: "running", contextSnapshot: { issueId: "kept" } });
+    const run = await prepareManagedAiRuntime(db, { companyId, agentId, responsibleUserId: owner, adapterType: "claude_local", binding: binding(account), config: { env: {} }, currentRunId: starting });
+    expect(run.config.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("old-access");
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, starting)))[0]!.contextSnapshot).toEqual({ issueId: "kept", aiCredentialHolder: account.grantId });
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, other));
+    expect(await service.credential(row)).toBe("old-access");
+    const idle = idleWorkSnapshot().active;
+    await run.cleanup();
+    await vi.waitFor(() => expect(idleWorkSnapshot().active).toBe(idle), { timeout: 10_000 });
+    expect(exchange).not.toHaveBeenCalled();
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, starting));
+    expect(await service.credential(row)).toBe("renewed");
+    expect((await state()).latestVersion).toBe(2);
   });
 });

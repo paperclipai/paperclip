@@ -1,12 +1,13 @@
-import { and, eq } from "drizzle-orm";
-import { companySecrets, connectionGrants, toolConnections, type Db } from "@paperclipai/db";
+import { and, eq, ne, or, sql } from "drizzle-orm";
+import { companySecrets, connectionGrants, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { unprocessable } from "../errors.js";
 import { aiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
 import { logActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
-import { claudeAccessTokenOf, claudeRefreshDue, claudeScopesAllowRun, ClaudeOauthRefreshError, parseStoredClaudeOauth, refreshClaudeOauth } from "./claude-oauth-credential.js";
+import { retryTransientLockContention } from "./transient-lock-contention.js";
+import { CLAUDE_REFRESH_FORCE_MS, claudeAccessTokenOf, claudeRefreshDue, claudeScopesAllowRun, ClaudeOauthRefreshError, parseStoredClaudeOauth, refreshClaudeOauth } from "./claude-oauth-credential.js";
 
 type Replacement = { value: string; base: string; secretId: string; epoch: number; version: number };
 // One pending obligation per grant. No timer or secondary credential store.
@@ -15,12 +16,16 @@ const pendingExchanges = new Map<string, Replacement>();
 const pendingKey = (companyId: string, grantId: string) => `${companyId}:${grantId}`;
 
 type Selection = { connection: typeof toolConnections.$inferSelect; grant: typeof connectionGrants.$inferSelect };
+export const AI_CREDENTIAL_HOLDER_KEY = "aiCredentialHolder";
+export type ClaudeRefreshOptions = { currentRunId?: string };
+export const runRecordsAiGrant = (grantId: string) => sql`${heartbeatRuns.contextSnapshot}->'aiConnection'->>'grantId' = ${grantId}`;
 
 /** Serialize exchanges with reconnect and other controllers. Only the vault holds refresh tokens. */
 export async function refreshClaudeSubscription(
   db: Db,
   row: Selection,
   readRaw: (tx: Db, selection: Selection) => Promise<string>,
+  options: ClaudeRefreshOptions = {},
 ): Promise<string> {
   const companyId = row.connection.companyId;
   return withAccountHomeSecretMutationLock(undefined, companyId, async () => {
@@ -32,7 +37,7 @@ export async function refreshClaudeSubscription(
     for (let attempt = 0; ; attempt++) {
       let committed = false;
       try {
-        const result = await db.transaction(async tx => {
+        const result = await retryTransientLockContention(() => db.transaction(async tx => {
           const [grant] = await tx.select().from(connectionGrants).where(and(
             eq(connectionGrants.companyId, companyId), eq(connectionGrants.id, row.grant.id),
             eq(connectionGrants.connectionId, row.connection.id),
@@ -57,6 +62,14 @@ export async function refreshClaudeSubscription(
           }
           const stored = parseStoredClaudeOauth(current);
           if (!stored || (!replacement && !claudeRefreshDue(stored))) return { value: current };
+          if (!replacement && claudeScopesAllowRun(stored) && stored.expiresAt - CLAUDE_REFRESH_FORCE_MS > Date.now()) {
+            const [held] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "running"),
+              or(runRecordsAiGrant(grant.id), sql`${heartbeatRuns.contextSnapshot}->>${AI_CREDENTIAL_HOLDER_KEY} = ${grant.id}`),
+              ...(options.currentRunId ? [ne(heartbeatRuns.id, options.currentRunId)] : []),
+            )).limit(1);
+            if (held) return { value: current };
+          }
           const recovering = Boolean(replacement);
           let refreshed = replacement?.value;
           if (!refreshed) {
@@ -84,7 +97,7 @@ export async function refreshClaudeSubscription(
             action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: row.connection.id,
             details: { provider: "anthropic", grantId: grant.id } });
           return { value: refreshed, recovered: recovering };
-        });
+        }));
         committed = true;
         // Only a confirmed commit or an explicit generation discard settles this obligation.
         pendingExchanges.delete(key);
@@ -105,6 +118,13 @@ export async function refreshClaudeSubscription(
         if (credential && !claudeScopesAllowRun(credential)) {
           // Keep the rotated pair in the vault, but never expose broad permissions.
           throw unprocessable("Claude sign-in could not supply an inference-only token. Retry or reconnect.", { code: "ai_connection_busy" });
+        }
+        if (options.currentRunId) {
+          const [marked] = await db.update(heartbeatRuns)
+            .set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [AI_CREDENTIAL_HOLDER_KEY]: row.grant.id })}::jsonb` })
+            .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, options.currentRunId)))
+            .returning({ id: heartbeatRuns.id });
+          if (!marked) throw unprocessable("The run that requested this AI credential no longer exists. Retry shortly.", { code: "ai_connection_busy" });
         }
         return claudeAccessTokenOf(result.value!);
       } catch (error) {
