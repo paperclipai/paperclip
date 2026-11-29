@@ -533,6 +533,12 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
     writer: Db | Parameters<Parameters<Db["transaction"]>[0]>[0] = db,
   ): Promise<string> {
     if (writer === db) return db.transaction(tx => stage(source, operation, payload, key, invocationId, toolName, parameters, tx));
+    // Shares the run row lock with escalate_review: once a review is escalated, it publishes nothing.
+    const [lockedRun] = await writer.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, source.run.id)).for("share");
+    const escalated = readModelTierEscalation(lockedRun?.contextSnapshot);
+    if (escalated)
+      throw conflict(`This review will rerun on the ${escalated.tier} model tier, so it publishes nothing.`, { code: MODEL_TIER_ESCALATED_ERROR_CODE });
     const actionKey = `github_publication:${source.issue.id}:${operation}:${hash(key)}`;
     await notifyChatResponseAvailability(writer, { companyId: source.endpoint.companyId, issueId: source.issue.id });
     await notifyDeliveryWork(writer, DELIVERY_QUEUES.chatGitHubPublications);
@@ -653,26 +659,30 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
     if (!current) throw unprocessable("This run has no model tier to raise");
     const pending = readModelTierEscalation(source.run.contextSnapshot);
     if (pending) return { status: "escalated", escalated: true, tier: pending.tier, guidance: ESCALATION_GUIDANCE };
-    // A rerun reviews the change again, so anything this run already published would be posted twice.
-    const [published] = await db.select({ id: chatActions.id }).from(chatActions).where(and(
-      eq(chatActions.companyId, source.endpoint.companyId),
-      eq(chatActions.conversationId, source.conversation.id),
-      eq(chatActions.kind, "github_review_publication"),
-      sql`${chatActions.payload} #>> '{session,runId}' = ${source.run.id}`,
-    )).limit(1);
-    if (published)
-      throw unprocessable("This run already published to the pull request, so it cannot be rerun on a higher tier. Escalate before publishing anything.");
     if (modelTierRank(parsed.data.tier) <= modelTierRank(current.tier))
       throw unprocessable(`This review already runs on the ${current.tier} tier. A tier can only go up.`);
     if (current.escalations >= MODEL_TIER_MAX_ESCALATIONS)
       throw unprocessable("This review was already escalated the maximum number of times");
     const escalation = { tier: parsed.data.tier, reason: parsed.data.reason, requestedAt: new Date().toISOString() };
-    const [marked] = await db
-      .update(heartbeatRuns)
-      .set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [MODEL_TIER_ESCALATION_CONTEXT_KEY]: escalation })}::jsonb` })
-      .where(and(eq(heartbeatRuns.id, source.run.id), eq(heartbeatRuns.companyId, source.run.companyId), eq(heartbeatRuns.status, "running")))
-      .returning({ id: heartbeatRuns.id });
-    if (!marked) throw conflict("This task run is no longer running");
+    // The run row lock is shared with publication staging, so a publication and an escalation never both pass.
+    await db.transaction(async (tx) => {
+      const [locked] = await tx.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, source.run.id), eq(heartbeatRuns.companyId, source.run.companyId))).for("update");
+      if (locked?.status !== "running") throw conflict("This task run is no longer running");
+      // A rerun reviews the change again, so anything this run already published would be posted twice.
+      const [published] = await tx.select({ id: chatActions.id }).from(chatActions).where(and(
+        eq(chatActions.companyId, source.endpoint.companyId),
+        eq(chatActions.conversationId, source.conversation.id),
+        eq(chatActions.kind, "github_review_publication"),
+        sql`${chatActions.payload} #>> '{session,runId}' = ${source.run.id}`,
+      )).limit(1);
+      if (published)
+        throw unprocessable("This run already published to the pull request, so it cannot be rerun on a higher tier. Escalate before publishing anything.");
+      await tx
+        .update(heartbeatRuns)
+        .set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [MODEL_TIER_ESCALATION_CONTEXT_KEY]: escalation })}::jsonb` })
+        .where(eq(heartbeatRuns.id, source.run.id));
+    });
     return { status: "escalated", escalated: true, tier: escalation.tier, guidance: ESCALATION_GUIDANCE };
   }
 

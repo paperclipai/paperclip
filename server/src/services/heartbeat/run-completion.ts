@@ -525,8 +525,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     } else {
       outcome = "failed";
     }
-    // A review the reviewer escalated ends without its result; it reruns on the requested tier.
-    const modelTierEscalation = outcome === "succeeded" ? readModelTierEscalation(latestRun?.contextSnapshot) : null;
+    // A review the reviewer escalated ends without its result and reruns on the requested tier, also when its turn
+    // then failed or timed out. Only Stop keeps it from rerunning.
+    const modelTierEscalation = outcome !== "cancelled" ? readModelTierEscalation(latestRun?.contextSnapshot) : null;
     if (modelTierEscalation) outcome = "failed";
 
     const nextSessionState = resolveNextSessionState({

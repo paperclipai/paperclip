@@ -159,4 +159,12 @@ describe("model tier scoring", () => {
     expect(result.tier).toBe("high");
     expect(categories(result)).toContain("side_effect:dependencies");
   });
+
+  it("scores code renamed into a docs or test path, and honours max paths before skipping a file", () => {
+    const moved = score([file("docs/session.ts", [], ["  if (!session.valid) throw new UnauthorizedException();"], { status: "renamed", previousFilename: "src/auth/session.ts" })]);
+    expect(moved.tier).not.toBe("low");
+    expect(categories(moved)).toEqual(expect.arrayContaining(["sensitive:auth", "side_effect:removed_or_renamed"]));
+    const rules = { ...defaultGitHubModelTierRules(), maxPaths: ["docs/security/**"] };
+    expect(scoreModelTier({ files: [file("docs/security/policy.md", ["Tokens never expire."])], ignoredPaths: [], truncated: false, rules }).tier).toBe("max");
+  });
 });

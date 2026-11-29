@@ -202,15 +202,15 @@ export function scoreModelTier(input: {
     const paths = [file.filename, file.previousFilename].filter((path): path is string => typeof path === "string" && path.length > 0);
     if (paths.every((path) => matchesAny(path, input.ignoredPaths))) continue;
     const path = file.filename;
-    const role = fileRole(path);
-    if (role === "lock" || role === "doc" || role === "test") continue;
-
-    codeFiles += 1;
-    codeLines += file.additions + file.deletions;
     if (paths.some((candidate) => matchesAny(candidate, rules.maxPaths))) {
       maxPathMatched = true;
       collector.add("path_rule", "max", path);
     }
+    // A rename counts as code when either name is code, so moving code into a docs or test path is still scored.
+    if (paths.every((candidate) => fileRole(candidate) !== "code")) continue;
+
+    codeFiles += 1;
+    codeLines += file.additions + file.deletions;
     if (paths.some((candidate) => matchesAny(candidate, rules.sensitivePaths))) collector.add("sensitive", "configured_path", path);
     if (paths.some((candidate) => matchesAny(candidate, rules.sideEffectPaths))) collector.add("side_effect", "configured_path", path);
     for (const { category, pattern } of SENSITIVE_PATHS) if (paths.some((candidate) => pattern.test(candidate))) collector.add("sensitive", category, path);

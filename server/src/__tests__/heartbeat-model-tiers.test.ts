@@ -5,6 +5,7 @@ import { agents, authUsers, companies, companyMemberships, costEvents, createDb,
 import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
 import {
   MODEL_TIER_ESCALATED_ERROR_CODE,
+  MODEL_TIER_ESCALATION_RETRY_REASON,
   MODEL_TIER_ESCALATION_CONTEXT_KEY,
   readModelTierEscalation,
   readModelTierSelection,
@@ -15,6 +16,7 @@ import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.j
 import { getServerAdapter, registerServerAdapter, unregisterServerAdapter } from "../adapters/index.ts";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { modelTierSummary } from "../services/model-tier-summary.ts";
+import { executionFailureRetryCount } from "../services/execution-recovery-attempt.ts";
 
 vi.mock("../telemetry.js", () => ({ getTelemetryClient: () => ({ track: vi.fn(), hashPrivateRef: vi.fn((value: string) => `hashed:${value}`) }) }));
 
@@ -45,6 +47,7 @@ describeEmbeddedPostgres("model tiers", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   const executions: Array<{ runId: string; model: unknown; effort: unknown }> = [];
   let escalateNextRunTo: "high" | "max" | null = null;
+  let failAfterEscalation = false;
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-model-tiers-");
@@ -63,6 +66,10 @@ describeEmbeddedPostgres("model tiers", () => {
             .set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [MODEL_TIER_ESCALATION_CONTEXT_KEY]: escalation })}::jsonb` })
             .where(eq(heartbeatRuns.id, ctx.runId));
         }
+        if (failAfterEscalation) {
+          failAfterEscalation = false;
+          return { exitCode: 1, signal: null, timedOut: false, errorMessage: "adapter crashed after escalating", errorCode: "adapter_failed" };
+        }
         return { exitCode: 0, signal: null, timedOut: false, summary: "Escalating this review." };
       },
     });
@@ -73,6 +80,7 @@ describeEmbeddedPostgres("model tiers", () => {
     await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.status, "scheduled_retry"));
     executions.length = 0;
     escalateNextRunTo = null;
+    failAfterEscalation = false;
   });
 
   afterAll(async () => {
@@ -160,6 +168,22 @@ describeEmbeddedPostgres("model tiers", () => {
     expect(finished.status).toBe("succeeded");
     expect(executions.map((execution) => execution.model)).toEqual(["claude-sonnet-5-5", "claude-fable-5-2"]);
     expect(await db.select().from(issueComments).where(eq(issueComments.companyId, agent.companyId))).toEqual([]);
+  });
+
+  it("reruns an escalated review whose turn then failed, without spending a failure retry", async () => {
+    const agent = await seedAgent();
+    escalateNextRunTo = "high";
+    failAfterEscalation = true;
+    const first = await heartbeat.invoke(agent.id, "on_demand", { modelTierSelection: selection("low") }, "manual");
+    const escalated = await waitForRun(first!.id);
+    expect(escalated.errorCode).toBe(MODEL_TIER_ESCALATED_ERROR_CODE);
+    const retry = await retryOf(first!.id);
+    expect(readModelTierSelection(retry.contextSnapshot)).toMatchObject({ tier: "high", source: "escalation", escalations: 1 });
+    expect(readModelTierEscalation(retry.contextSnapshot)).toBeNull();
+    expect(retry.scheduledRetryReason).toBe(MODEL_TIER_ESCALATION_RETRY_REASON);
+    expect(executionFailureRetryCount(retry)).toBe(0);
+    expect((await runRetry(retry)).status).toBe("succeeded");
+    expect(executions.map((execution) => execution.model)).toEqual(["claude-sonnet-5-5", "claude-opus-5-5"]);
   });
 
   it("counts each pull request once on its highest tier, with escalations and tokens per tier", async () => {
