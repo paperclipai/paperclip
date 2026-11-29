@@ -7,6 +7,7 @@ import { canManageAiConnections } from "./ai-connections.js";
 import { importProviderCostsSchema } from "@paperclipai/shared";
 import { accountingIntegrityService } from "../services/accounting-integrity.js";
 import { costDataQualityReport } from "../services/cost-data-quality.js";
+import { modelTierSummary } from "../services/model-tier-summary.js";
 import { billingReconciliationService } from "../services/billing-reconciliation.js";
 import { adjustCostSchema, importBillingInvoiceSchema, repairAccountingSchema, retryAccountingSchema } from "@paperclipai/shared";
 import { Router } from "express";
@@ -255,6 +256,17 @@ export function costRoutes(
     const range = parseCostDateRange(req.query);
     const rows = await costs.byAgent(companyId, range);
     res.json(rows);
+  });
+
+  router.get("/companies/:companyId/costs/model-tiers", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
+    const agentId = z.string().uuid().safeParse(req.query.agentId);
+    if (!agentId.success) throw badRequest("'agentId' must be an agent id");
+    const range = parseCostDateRange(req.query);
+    if (!range || !("from" in range) || !range.from || !range.to) throw badRequest("'from' and 'to' are required");
+    res.json(await modelTierSummary(db, { companyId, agentId: agentId.data, from: range.from, to: range.to }));
   });
 
   router.get("/companies/:companyId/costs/by-agent-model", async (req, res) => {

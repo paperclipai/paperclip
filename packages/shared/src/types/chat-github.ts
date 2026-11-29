@@ -33,6 +33,25 @@ export interface GitHubReviewPolicy {
   allowApprove: boolean;
   allowRequestChanges: boolean;
   ratingThreshold: 1 | 2 | 3 | 4 | 5 | null;
+  /** How the starting model tier is scored when the agent has model tiers; absent uses the defaults. */
+  modelTierRules?: GitHubModelTierRules;
+}
+
+export interface GitHubModelTierRules {
+  /** Changed code lines (outside tests, docs and ignored paths) above which a review starts on high. */
+  highChangedLines: number;
+  /** Changed code files above which a review starts on high. */
+  highChangedFiles: number;
+  /** Extra globs whose changes count as sensitive. */
+  sensitivePaths: string[];
+  /** Extra globs whose changes count as side effects. */
+  sideEffectPaths: string[];
+  /** Globs whose changes always start on max. */
+  maxPaths: string[];
+}
+
+export function defaultGitHubModelTierRules(): GitHubModelTierRules {
+  return { highChangedLines: 400, highChangedFiles: 15, sensitivePaths: [], sideEffectPaths: [], maxPaths: [] };
 }
 
 export type GitHubAllowedPerson = {
