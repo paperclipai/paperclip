@@ -381,6 +381,8 @@ describe("activity routes", () => {
     expect(mockActivityService.runsForIssue).toHaveBeenCalledWith("company-1", "issue-uuid-1", viewerUserId);
     expect(res.body[0].nextAction).toBe("inspect postgres://***REDACTED***@db.example.test/app");
     expect(JSON.stringify(res.body)).not.toContain(credential);
+  });
+
   it("validates bounded run IDs before using the authorized issue projection", async () => {
     const runId = "10000000-0000-4000-8000-000000000001";
     mockIssueService.getByIdentifier.mockResolvedValue({ id: "issue-uuid-1", companyId: "company-1" });

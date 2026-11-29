@@ -13,7 +13,7 @@ const mockAgentService = vi.hoisted(() => ({
 }));
 
 const mockHeartbeatService = vi.hoisted(() => ({
-  list: vi.fn(async () => []),
+  list: vi.fn(async (): Promise<unknown[]> => []),
   buildRunOutputSilence: vi.fn(),
   buildRunOutputSilences: vi.fn(),
   decorateActiveRunStatus: vi.fn(),
@@ -833,10 +833,10 @@ describe("agent live run routes", () => {
       resultJson: { summary },
     }]);
     mockRunSecretRedactionRegistry.redactForRuns.mockImplementationOnce(async (_companyId, rows) =>
-      rows.map((row: { resultJson: { summary: string } }) => ({
-        ...row,
-        resultJson: { summary: row.resultJson.summary.replace(registered, "***REDACTED***") },
-      })),
+      rows.map((entry) => {
+        const row = entry as { resultJson: { summary: string } };
+        return { ...row, resultJson: { summary: row.resultJson.summary.replace(registered, "***REDACTED***") } };
+      }),
     );
 
     const res = await requestApp(await createApp(), (url) => request(url).get(
@@ -864,10 +864,10 @@ describe("agent live run routes", () => {
     }];
     const { db } = createLiveRunsDbStub(rows);
     mockRunSecretRedactionRegistry.redactForRuns.mockImplementationOnce(async (_companyId, values) =>
-      values.map((value: { stdoutExcerpt: string }) => ({
-        ...value,
-        stdoutExcerpt: value.stdoutExcerpt.replace(registered, "***REDACTED***"),
-      })),
+      values.map((entry) => {
+        const value = entry as { stdoutExcerpt: string };
+        return { ...value, stdoutExcerpt: value.stdoutExcerpt.replace(registered, "***REDACTED***") };
+      }),
     );
 
     const res = await requestApp(await createApp(db), (url) => request(url).get(

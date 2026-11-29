@@ -21,7 +21,7 @@ function callbacks(db: Db) {
   return {
     ...state,
     ...createHeartbeatRunPreparation(db),
-    getRun: vi.fn(state.getRun),
+    getRunStatus: vi.fn(state.getRunStatus),
     issuesSvc: {
       addComment: vi.fn<HeartbeatLifecycleDependencies["issuesSvc"]["addComment"]>(),
       listReviewAttention: vi.fn<HeartbeatLifecycleDependencies["issuesSvc"]["listReviewAttention"]>(),
@@ -86,9 +86,9 @@ describe("heartbeat lifecycle module boundary", () => {
     const database = guardedDatabase();
     const deps = callbacks(database.db);
     const run = { id: "late-progress", companyId: "company", agentId: "agent", status: "running", contextSnapshot: {} } as Run;
-    deps.getRun.mockResolvedValue({ ...run, status: "succeeded" });
+    deps.getRunStatus.mockResolvedValue({ ...run, status: "succeeded" });
     expect(await createHeartbeatLifecycle(database.db, deps).recordCurrentHeartbeatRunRuntimeProgress(run, { phase: "finalize", message: "late update" }, null)).toBeNull();
-    expect(deps.getRun).toHaveBeenCalledWith(run.id);
+    expect(deps.getRunStatus).toHaveBeenCalledWith(run.id);
     expect(getHeartbeatRunRuntimeStatus(run.id)).toBeNull();
     expect(database.access).not.toHaveBeenCalled();
   });
