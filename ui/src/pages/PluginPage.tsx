@@ -1,5 +1,5 @@
 import { useEffect, useMemo } from "react";
-import { Link, Navigate, useParams } from "@/lib/router";
+import { Link, Navigate, useLocation, useParams } from "@/lib/router";
 import { useQuery } from "@tanstack/react-query";
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
@@ -29,8 +29,10 @@ export function PluginPage() {
     pluginRoutePath?: string;
     "*": string | undefined;
   }>();
+  const location = useLocation();
   const { companyPrefix: routeCompanyPrefix, pluginId, pluginRoutePath } = params;
   const pluginRouteSplat = params["*"];
+  const pluginSlotId = new URLSearchParams(location.search).get("slot");
   const { companies, selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const routeCompany = useMemo(() => {
@@ -62,7 +64,7 @@ export function PluginPage() {
     if (pluginId) {
       const contribution = contributions.find((c) => c.pluginId === pluginId);
       if (!contribution) return null;
-      const slot = contribution.slots.find((s) => s.type === "page");
+      const slot = contribution.slots.find((s) => s.type === "page" && (!pluginSlotId || s.id === pluginSlotId));
       if (!slot) return null;
       return {
         ...slot,
@@ -86,7 +88,7 @@ export function PluginPage() {
     });
     if (matches.length !== 1) return null;
     return matches[0] ?? null;
-  }, [pluginId, pluginRoutePath, contributions]);
+  }, [pluginId, pluginRoutePath, pluginSlotId, contributions]);
 
   const context = useMemo(
     () => ({
