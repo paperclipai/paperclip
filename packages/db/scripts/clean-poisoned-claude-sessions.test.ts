@@ -1,3 +1,6 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -6,6 +9,7 @@ import {
   classifyRow,
   encodeClaudeCwd,
   jsonlPathFor,
+  readJsonlSafe,
   resolveClaudeConfigDir,
 } from "./clean-poisoned-claude-sessions.js";
 
@@ -118,6 +122,24 @@ describe("agentClaudeConfigDir", () => {
     [{ filesystemScope: "workspace", env: { CLAUDE_CONFIG_DIR: "/srv/agent-a" } }, undefined],
   ])("reads %j as %s", (adapterConfig, expected) => {
     expect(agentClaudeConfigDir(adapterConfig)).toBe(expected);
+  });
+});
+
+describe("readJsonlSafe", () => {
+  it("reads a regular file and rejects missing paths, symlinks, and FIFOs", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "clean-poisoned-"));
+    try {
+      const file = path.join(dir, "session.jsonl");
+      fs.writeFileSync(file, "line\n");
+      fs.symlinkSync(file, path.join(dir, "link.jsonl"));
+      execFileSync("mkfifo", [path.join(dir, "fifo.jsonl")]);
+      expect(readJsonlSafe(file)).toBe("line\n");
+      expect(readJsonlSafe(path.join(dir, "missing.jsonl"))).toBeNull();
+      expect(() => readJsonlSafe(path.join(dir, "link.jsonl"))).toThrow();
+      expect(() => readJsonlSafe(path.join(dir, "fifo.jsonl"))).toThrow();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

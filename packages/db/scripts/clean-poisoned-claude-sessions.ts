@@ -253,14 +253,25 @@ function defaultConfigPath(): string | null {
   return null;
 }
 
-function readJsonlSafe(filePath: string): string | null {
+const MAX_JSONL_BYTES = 256 * 1024 * 1024;
+
+export function readJsonlSafe(filePath: string): string | null {
+  let fd: number;
   try {
-    return fs.readFileSync(filePath, "utf8");
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && (error as { code: string }).code === "ENOENT") {
       return null;
     }
     throw error;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error(`not a regular file: ${filePath}`);
+    if (stat.size > MAX_JSONL_BYTES) throw new Error(`larger than ${MAX_JSONL_BYTES} bytes: ${filePath}`);
+    return fs.readFileSync(fd, "utf8");
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
