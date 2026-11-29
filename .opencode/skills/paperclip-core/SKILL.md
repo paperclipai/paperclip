@@ -118,5 +118,6 @@ rest, or use `pnpm verify --full` deliberately.
   skill files.
 - **Verification honesty.** A failing or skipped check is never a pass. State what was not run and why
   (`AGENTS.md` §7).
-- **PR shape.** Fill every section of `.github/PULL_REQUEST_TEMPLATE.md`; source files over 1,000 lines
-  need a stated reason (`rules/pull-request-review.mdc`).
+- **PR shape.** Fill every section of `.github/PULL_REQUEST_TEMPLATE.md`, including the Thinking Path,
+  What Changed, Verification, Risks, Checklist, and Model Used; source files over 1,000 lines need a
+  stated reason (`rules/pull-request-review.mdc`).

@@ -55,8 +55,8 @@ interface AdapterExecutionContext {
   onMeta?(meta: AdapterInvocationMeta): Promise<void>;
   onEvent?(event: AdapterRuntimeEvent): Promise<void>;
   onUsage?(receipt: AdapterUsageCheckpoint): Promise<void>;
-  onRuntimeProgress?(sink: RuntimeStatusSink): Promise<void>;
-  onExecutionPhase?(phase: AdapterExecutionPhaseSink): void;  // content-free diagnostics
+  onRuntimeProgress?: RuntimeStatusSink;
+  onExecutionPhase?: AdapterExecutionPhaseSink;  // content-free diagnostics; may return cleanup
   onSpawn?(meta): Promise<void>;
   onCancellationReady?(): Promise<void>;
   stopRemoteStartup?(): Promise<void>;

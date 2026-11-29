@@ -35,7 +35,7 @@
 
 `budget_incidents`:
 
-- `thresholdType` (`soft`/`hard_stop`), `amountLimit`, `amountObserved`, `windowStart`/`windowEnd`.
+- `thresholdType` (`soft`/`hard`), `amountLimit`, `amountObserved`, `windowStart`/`windowEnd`.
 - `status`: `open`, `resolved`, `dismissed`.
 - Resolution actions: `keep_paused`, `raise_budget_and_resume`.
 - `approvalId` links a `budget_override_required` approval.

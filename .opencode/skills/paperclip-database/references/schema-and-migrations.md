@@ -66,9 +66,12 @@ Rules of thumb:
 | `unknown` | cannot be proven | plain `CREATE INDEX` on an existing table, validated foreign key on an existing table, `VALIDATE CONSTRAINT`, `UPDATE` backfill, `DO` block, `CREATE OR REPLACE FUNCTION`, triggers on existing tables, `DROP INDEX`, `DROP CONSTRAINT`, lock/duration hazards |
 
 A migration takes the worst class of its statements. For an existing table, hand-edit generated SQL:
-append `NOT VALID` to a foreign key and use `CREATE INDEX CONCURRENTLY`. Cloud stacks that serve two
-releases refuse `requires_staging` migrations during a rolling deploy; split them into expand and
-contract releases.
+append `NOT VALID` to a foreign key and use `CREATE INDEX CONCURRENTLY`. A file that uses `CONCURRENTLY`
+must also be added to `MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS` in `packages/db/src/client.ts`; otherwise
+the migrator runs it inside a transaction and the compatibility guard rejects it. Every statement in
+such a file must be safe to repeat (`IF NOT EXISTS`), because a failed run restarts from the first
+statement. Cloud stacks that serve two releases refuse `requires_staging` migrations during a rolling
+deploy; split them into expand and contract releases.
 
 ## 4. Snapshot retention
 

@@ -92,7 +92,9 @@ Semantics:
 - A pending approval blocks the guarded action; nothing executes on the agent's behalf.
 - `revision_requested` sends work back, not forward.
 - Resolving records the actor (user id, membership role, timestamps) and activity.
-- Hire approvals create the agent only on approve (`onHireApproved` adapter hook may run).
+- Hiring with board approval creates the agent first with `status: "pending_approval"`, then opens a
+  linked `hire_agent` approval. Approval activates it (`onHireApproved` may run); pending does not mean
+  that no agent exists.
 - Budget override approvals are tied to a specific budget incident/scope.
 - Approval visibility (`services/approval-visibility.ts`) and retention
   (`approval-retention.ts`) are enforced; do not bypass either to surface old records.

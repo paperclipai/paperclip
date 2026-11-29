@@ -98,8 +98,10 @@ values that can contain untrusted text (`doc/CLI.md`).
 - **Status meaning.** `backlog`, `todo`, `in_progress`, `in_review`, `done`, `blocked`, `cancelled` are
   the persisted statuses (`ISSUE_STATUSES`). `monitoring` is a read-only presentation status, not a
   stored status. Do not invent a new status for presentation.
-- **Blockers are first-class.** Use `blockedByIssueIds` / `issue_relations`, not free-text "blocked by".
-  A `blocked` issue with no blocker row is a data bug.
+- **Blockers are first-class.** Task blockers use `blockedByIssueIds` / `issue_relations`, not free-text
+  "blocked by". A `blocked` task without a task blocker is not automatically a data bug: the runtime also
+  accepts `unblockDescriptor` (`{ owner, action }`) for a human/board-owned blocker, plus pending
+  interactions and approvals.
 - **Documents are revisioned.** Updates must send `baseRevisionId`; a stale base returns `409`. Never
   overwrite a document without reading its current revision.
 - **Execution policy is enforced by the runtime.** Only the current participant may advance a stage;
