@@ -23,16 +23,20 @@ export type LocalBrowserLoginState = {
 // python3. This bridge forwards only bytes; provider output is never logged.
 const PYTHON_PTY_BRIDGE = String.raw`
 import errno, os, pty, select, signal, sys
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 pid, master = pty.fork()
 if pid == 0:
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
     os.execvpe(sys.argv[1], sys.argv[1:], os.environ)
 def stop(_signal, _frame):
-    try: os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError: pass
+    for kill in (os.killpg, os.kill):
+        try: kill(pid, signal.SIGKILL)
+        except ProcessLookupError: pass
     try: os.waitpid(pid, 0)
     except ChildProcessError: pass
     sys.exit(1)
 signal.signal(signal.SIGTERM, stop)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
 while True:
     readable, _, _ = select.select([master, 0], [], [])
     if 0 in readable:
@@ -95,7 +99,7 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "googl
       return new Promise((resolve, reject) => {
         child = spawn("python3", ["-u", "-c", PYTHON_PTY_BRIDGE, executable, ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
         const running = child;
-        exited = new Promise<void>((settled) => { running.once("close", () => settled()); running.once("error", () => settled()); });
+        exited = new Promise<void>((settled) => { running.once("close", () => settled()); });
         child.stdout.on("data", (bytes: Buffer) => onData(bytes.toString("utf8")));
         // Provider output may contain secrets. Never log or retain stderr.
         child.stderr.resume();
