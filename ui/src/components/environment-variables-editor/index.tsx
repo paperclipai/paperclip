@@ -12,6 +12,7 @@ import { flushSync } from "react-dom";
 import { AlertCircle, KeyRound, Plus, RotateCcw, Save, UserRound } from "lucide-react";
 import { SECRET_SHAPED_ENV_NAME_ERROR, type CompanySecret, type EnvBinding, type UserSecretDefinition } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
+import { displayText } from "@/i18n/display-text";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useOptionalToastActions } from "@/context/ToastContext";
 import { EnvironmentVariableRow } from "./Row";
@@ -31,6 +32,25 @@ import {
 import type { EnvironmentVariableDirtyFields } from "./Row";
 
 const DEFAULT_RESERVED_PREFIXES = ["PAPERCLIP_"];
+
+// Outer buttons whose label names one of these actions read the parent's state,
+// so the draft is flushed first. A display session shows the labels translated,
+// so the pattern also matches each word's display translation.
+const SAVE_ACTION_WORDS = ["Save", "Create", "Update", "Test", "Import"];
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function saveActionPattern(): RegExp {
+  const words = new Set<string>();
+  for (const word of SAVE_ACTION_WORDS) {
+    words.add(word);
+    words.add(displayText(word));
+  }
+  const alternatives = [...words].map(escapeRegExp).join("|");
+  return new RegExp(`(?<![\\p{L}\\p{N}_])(?:${alternatives})(?![\\p{L}\\p{N}_])`, "iu");
+}
 
 const DEFAULT_HINT =
   "Set the KEY to the env var name the process expects, for example GH_TOKEN. Choose a secret to resolve a stored value at run start. PAPERCLIP_* variables are injected automatically.";
@@ -350,7 +370,7 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
       const button = target.closest("button");
       if (!button || button.disabled) return;
       const label = `${button.getAttribute("aria-label") ?? ""} ${button.textContent ?? ""}`;
-      if (button.type === "submit" || /\b(save|create|update|test|import)\b/i.test(label)) {
+      if (button.type === "submit" || saveActionPattern().test(label)) {
         flushPendingDraft();
       }
     }
