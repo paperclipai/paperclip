@@ -162,7 +162,7 @@ describe("proveOwnerGone: local owners", () => {
       .toEqual({ verdict: "unprovable", reason: "pid_start_unreadable" });
   });
 
-  it("treats EPERM from signal 0 as a live process", async () => {
+  it.skipIf(process.platform === "win32")("treats EPERM from signal 0 as a live process (POSIX process groups; Windows has no kill(-pgid,0) EPERM path)", async () => {
     vi.spyOn(process, "kill").mockImplementation(() => {
       throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
     });
@@ -339,3 +339,4 @@ describe("proveOwnerGone: remote owners (fenced handoff)", () => {
       .toEqual({ verdict: "unprovable", reason: "missing_identity" });
   });
 });
+
