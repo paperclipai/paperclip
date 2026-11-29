@@ -182,6 +182,19 @@ renews it if it expired or is near expiry. A reconnect discards the pending pair
 As with the server-side Codex quota exchange, a process
 loss after the provider exchange and before the vault commit can require sign-in.
 
+### Renewal waits for running work
+
+The provider revokes the previous access token as soon as it issues a new one,
+and a running Claude process cannot replace the token it started with. An early
+renewal therefore waits while another run of the same grant is `running`: the
+new run receives the current token, which is still valid. A run counts as a
+holder from the moment it receives the token until its status is final. That
+includes a run that restart recovery reconnects to a live runner. The server
+renews when no other run holds the token, both when a run starts and when the
+runtime of a run is cleaned up, so a busy connection is renewed after its last
+run ends. Once less than five minutes remain, renewal no longer waits; the other
+runs would lose the token at expiry either way.
+
 Existing bare-token connections and long-lived setup tokens retain their current
 format. The discarded refresh token cannot be recovered from a bare access token.
 Reconnect an affected connection once to obtain a renewable credential. An
