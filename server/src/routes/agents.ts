@@ -2714,6 +2714,11 @@ export function agentRoutes(
     return KNOWN_INSTRUCTIONS_BUNDLE_KEYS.some((key) => adapterConfig[key] !== undefined);
   }
 
+  function assertNoAgentBillingChange(req: Request, nextAdapterConfig: Record<string, unknown>, previousAdapterConfig: Record<string, unknown>) {
+    if (req.actor.type === "agent" && ["billingType", "biller"].some(key => nextAdapterConfig[key] !== previousAdapterConfig[key]))
+      throw forbidden("Only an operator can configure the billing type or biller.");
+  }
+
   function assertNoAgentAdapterConfigMutation(
     req: Request,
     adapterConfig: Record<string, unknown>,
@@ -4446,6 +4451,7 @@ export function agentRoutes(
     assertNoAgentAdapterConfigMutation(req, rollbackAdapterConfig);
     if (req.actor.type === "agent" && rollbackAdapterConfig.homeMode !== asRecord(existing.adapterConfig)?.homeMode)
       throw forbidden("Only an operator can configure Runner homeMode.");
+    assertNoAgentBillingChange(req, rollbackAdapterConfig, asRecord(existing.adapterConfig) ?? {});
     assertNoAgentLocalAdapterHostCommandMutation(req, rollbackAdapterType, rollbackAdapterConfig);
     assertNoAgentProcessAdapterMutation(
       req,
@@ -5841,6 +5847,7 @@ export function agentRoutes(
       }
       if (req.actor.type === "agent" && rawEffectiveAdapterConfig.homeMode !== existingAdapterConfig.homeMode)
         throw forbidden("Only an operator can configure Runner homeMode.");
+      assertNoAgentBillingChange(req, rawEffectiveAdapterConfig, existingAdapterConfig);
       if (changingAdapterType || requestedAdapterConfig) {
         assertNoAgentLocalAdapterHostCommandMutation(
           req,
