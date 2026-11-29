@@ -2,8 +2,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import postgres from "postgres";
+
+// Count synchronous size probes of backup archives. Every call still goes to
+// the real implementation.
+const partialProbes = vi.hoisted(() => ({ count: 0 }));
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  const statSync = ((target: fs.PathLike, ...rest: unknown[]) => {
+    if (String(target).endsWith(".partial")) partialProbes.count++;
+    return (actual.statSync as (...args: unknown[]) => unknown)(target, ...rest);
+  }) as typeof actual.statSync;
+  return { ...actual, default: { ...actual, statSync }, statSync };
+});
 import { createBufferedTextFileWriter, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
 import { ensurePostgresDatabase } from "./client.js";
 import {
@@ -440,6 +452,37 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
 
     const result = await owner!;
     expect(fs.existsSync(result.backupFile)).toBe(true);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("does not stat the archive for every emitted JavaScript backup line", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-size-probe-");
+    const rows = 20_000;
+    const source = postgres(connectionString, { max: 1, onnotice: () => {} });
+    try {
+      await source.unsafe(`
+        CREATE TABLE size_probe_fixture (id integer PRIMARY KEY);
+        INSERT INTO size_probe_fixture SELECT g FROM generate_series(1, ${rows}) g;
+      `);
+    } finally {
+      await source.end();
+    }
+
+    partialProbes.count = 0;
+    const result = await runDatabaseBackup({
+      connectionString,
+      backupDir,
+      retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      backupEngine: "javascript",
+      guardCheckIntervalMs: 60_000,
+      freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+    });
+
+    expect(fs.existsSync(result.backupFile)).toBe(true);
+    // Each row emits an INSERT and a statement breakpoint. The probe must be
+    // throttled, not run once per line.
+    expect(partialProbes.count).toBeGreaterThan(0);
+    expect(partialProbes.count).toBeLessThan(rows / 10);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("rejects a JavaScript archive that drops free space below the floor before the first guard poll", async () => {
