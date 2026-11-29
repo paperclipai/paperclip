@@ -195,6 +195,18 @@ export async function readIsolatedClaudeKeychainCredential(loginHome: string): P
   }
 }
 
+export async function deleteIsolatedClaudeKeychainCredential(loginHome: string): Promise<boolean> {
+  if (process.platform !== "darwin") return true;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      await execFileAsync("/usr/bin/security", ["delete-generic-password", "-s", isolatedKeychainService(loginHome)], { timeout: 10000, maxBuffer: 1024 * 1024 });
+    } catch (error) {
+      return (error as { code?: unknown }).code === 44;
+    }
+  }
+  return false;
+}
+
 export async function readIsolatedClaudeKeychainToken(loginHome: string): Promise<string | null> {
   const raw = await readIsolatedClaudeKeychainCredential(loginHome).catch(() => null);
   return raw ? parseClaudeCredentialToken(raw) : null;
