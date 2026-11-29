@@ -347,15 +347,23 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
   it("removes abandoned partial archives before the free-space check and keeps live ones", async () => {
     const connectionString = await createTempDatabase();
     const backupDir = createTempDir("paperclip-db-abandoned-partial-");
-    const abandoned = path.join(backupDir, "paperclip-20200101-000000.sql.gz.partial");
-    const live = path.join(backupDir, "paperclip-20200101-000001.sql.gz.partial");
-    const otherPrefix = path.join(backupDir, "other-20200101-000000.sql.gz.partial");
-    fs.writeFileSync(abandoned, Buffer.alloc(1024));
-    fs.writeFileSync(live, Buffer.alloc(1024));
-    fs.writeFileSync(otherPrefix, Buffer.alloc(1024));
-    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
-    fs.utimesSync(abandoned, twoHoursAgo, twoHoursAgo);
-    fs.utimesSync(otherPrefix, twoHoursAgo, twoHoursAgo);
+    const hourMs = 60 * 60 * 1000;
+    const partial = (name: string, ageMs: number) => {
+      const file = path.join(backupDir, name);
+      fs.writeFileSync(file, Buffer.alloc(1024));
+      const writtenAt = new Date(Date.now() - ageMs);
+      fs.utimesSync(file, writtenAt, writtenAt);
+      return file;
+    };
+    // The owner's deadline is in the name. A partial with a passed deadline has
+    // no owner, whatever its age. A partial with a future deadline can wait on
+    // a lock without writes for longer than this caller's own limit.
+    const expired = partial(`paperclip-20200101-000000.sql.gz.until-${Date.now() - 2 * hourMs}.partial`, 2 * hourMs);
+    const live = partial(`paperclip-20200101-000001.sql.gz.until-${Date.now() + 2 * hourMs}.partial`, 2 * hourMs);
+    // Partials from builds that did not record a deadline expire after a day.
+    const legacyOld = partial("paperclip-20200101-000002.sql.gz.partial", 25 * hourMs);
+    const legacyRecent = partial("paperclip-20200101-000003.sql.gz.partial", 2 * hourMs);
+    const otherPrefix = partial(`other-20200101-000000.sql.gz.until-${Date.now() - 2 * hourMs}.partial`, 2 * hourMs);
 
     const result = await runDatabaseBackup({
       connectionString,
@@ -363,14 +371,112 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
       retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
       backupEngine: "javascript",
       maxDurationSeconds: 60,
-      // The abandoned archive is what leaves too little room for a new dump.
-      freeSpaceBytes: async () => (fs.existsSync(abandoned) ? 1024 : 10 * 1024 * 1024 * 1024),
+      // The abandoned archives are what leave too little room for a new dump.
+      freeSpaceBytes: async () => (
+        fs.existsSync(expired) || fs.existsSync(legacyOld) ? 1024 : 10 * 1024 * 1024 * 1024
+      ),
     });
 
-    expect(fs.existsSync(abandoned)).toBe(false);
+    expect(fs.existsSync(expired)).toBe(false);
+    expect(fs.existsSync(legacyOld)).toBe(false);
     expect(fs.existsSync(live)).toBe(true);
+    expect(fs.existsSync(legacyRecent)).toBe(true);
     expect(fs.existsSync(otherPrefix)).toBe(true);
     expect(fs.existsSync(result.backupFile)).toBe(true);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("does not delete the partial of a live backup that waits on a lock under a longer time limit", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-live-partial-");
+    const holder = postgres(connectionString, { max: 1, onnotice: () => {} });
+    cleanups.push(() => holder.end({ timeout: 0 }));
+    await holder.unsafe(`
+      CREATE TABLE live_partial_fixture (id integer PRIMARY KEY);
+      INSERT INTO live_partial_fixture VALUES (1);
+    `);
+    const lockHolder = await holder.reserve();
+    let owner: ReturnType<typeof runDatabaseBackup> | null = null;
+    try {
+      await lockHolder`BEGIN`;
+      await lockHolder`LOCK TABLE live_partial_fixture IN ACCESS EXCLUSIVE MODE`;
+
+      // A server backup with a 2 h limit blocks on the lock and stops writing.
+      owner = runDatabaseBackup({
+        connectionString,
+        backupDir,
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+        backupEngine: "javascript",
+        maxDurationSeconds: 7200,
+        freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+      });
+      owner.catch(() => {});
+      let ownerPartial: string | undefined;
+      for (let attempt = 0; attempt < 100 && !ownerPartial; attempt++) {
+        ownerPartial = fs.readdirSync(backupDir).find((name) => name.endsWith(".partial"));
+        if (!ownerPartial) await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+      }
+      expect(ownerPartial).toBeDefined();
+      const ownerPartialPath = path.join(backupDir, ownerPartial!);
+      // Simulate 80 minutes without a write: longer than the caller's limit
+      // (default 1 h) plus the grace period, but inside the owner's 2 h limit.
+      const lastWrite = new Date(Date.now() - 80 * 60 * 1000);
+      fs.utimesSync(ownerPartialPath, lastWrite, lastWrite);
+
+      // A CLI backup with the default limit starts during the wait.
+      await expect(runDatabaseBackup({
+        connectionString,
+        backupDir,
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+        backupEngine: "javascript",
+        maxDurationSeconds: 1,
+        guardCheckIntervalMs: 20,
+        freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+      })).rejects.toThrow(/Database backup aborted after/);
+      expect(fs.existsSync(ownerPartialPath)).toBe(true);
+    } finally {
+      await lockHolder`ROLLBACK`.catch(() => {});
+      lockHolder.release();
+    }
+
+    const result = await owner!;
+    expect(fs.existsSync(result.backupFile)).toBe(true);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("rejects a JavaScript archive that drops free space below the floor before the first guard poll", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-final-free-space-");
+    let probes = 0;
+    await expect(runDatabaseBackup({
+      connectionString,
+      backupDir,
+      retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      backupEngine: "javascript",
+      guardCheckIntervalMs: 60_000,
+      // The preflight sees enough room. The finished archive used it up.
+      freeSpaceBytes: async () => (probes++ === 0 ? 10 * 1024 * 1024 * 1024 : 1024),
+    })).rejects.toThrow(/Database backup aborted: only .* free/);
+    expect(fs.readdirSync(backupDir).filter((name) => name.startsWith("paperclip-"))).toEqual([]);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("rejects a pg_dump archive that drops free space below the floor before the first guard poll", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-final-free-space-pg-dump-");
+    let probes = 0;
+    await withPgDumpFixture(
+      backupDir,
+      "#!/bin/sh\nprintf 'SELECT 1;\\n-- PostgreSQL database dump complete\\n'\n",
+      async () => {
+        await expect(runDatabaseBackup({
+          connectionString,
+          backupDir,
+          retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+          backupEngine: "pg_dump",
+          guardCheckIntervalMs: 60_000,
+          freeSpaceBytes: async () => (probes++ === 0 ? 10 * 1024 * 1024 * 1024 : 1024),
+        })).rejects.toThrow(/Database backup aborted: only .* free/);
+      },
+    );
+    expect(fs.readdirSync(backupDir).filter((name) => name.startsWith("paperclip-"))).toEqual([]);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("preserves a post-pg_dump verification error without falling back or pruning", async () => {

@@ -105,7 +105,10 @@ const DEFAULT_BACKUP_MAX_BYTES = 8 * 1024 * 1024 * 1024; // 8 GiB compressed
 const DEFAULT_BACKUP_MAX_SECONDS = 60 * 60; // 1 hour
 const BACKUP_GUARD_CHECK_INTERVAL_MS = 5_000;
 const BACKUP_FORCE_KILL_GRACE_MS = 5_000;
+const BACKUP_SIZE_PROBE_INTERVAL_MS = 250;
 const ABANDONED_PARTIAL_GRACE_MS = 10 * 60 * 1000;
+const LEGACY_PARTIAL_STALE_MS = 24 * 60 * 60 * 1000;
+const PARTIAL_DEADLINE_PATTERN = /\.sql\.gz\.until-(\d+)\.partial$/;
 const BACKUP_VERIFY_TAIL_BYTES = 8 * 1024;
 const PG_DUMP_COMPLETION_MARKER = "-- PostgreSQL database dump complete";
 const PAPERCLIP_COMPLETION_MARKER = "-- Paperclip database backup complete";
@@ -233,24 +236,29 @@ function pruneOldBackups(backupDir: string, retention: BackupRetentionPolicy, fi
 }
 
 /**
- * Delete `.sql.gz.partial` files left by a process that stopped mid-backup.
+ * Delete `.partial` archives left by a process that stopped mid-backup.
  * Retention never matches them, so without this they accumulate until the
- * free-space preflight refuses every new backup. A live dump keeps writing
- * and its own watchdog stops it at the duration limit, so a partial that has
- * not been written for longer than that limit (never less than the default)
- * plus a grace period has no owner.
+ * free-space preflight refuses every new backup. Each partial carries its
+ * owner's deadline in its name, and the owner's watchdog stops it at that
+ * deadline. Only the owner's deadline can show that the owner has stopped:
+ * a live dump that waits on a lock writes nothing, and its limit can be longer
+ * than this caller's limit.
  */
-function removeAbandonedPartialBackups(backupDir: string, filenamePrefix: string, guard: BackupGuardConfig): number {
+function removeAbandonedPartialBackups(backupDir: string, filenamePrefix: string): number {
   if (!existsSync(backupDir)) return 0;
-  const staleAfterMs = Math.max(guard.maxDurationSeconds, DEFAULT_BACKUP_MAX_SECONDS) * 1000
-    + ABANDONED_PARTIAL_GRACE_MS;
   const now = Date.now();
   let removed = 0;
   for (const name of readdirSync(backupDir)) {
-    if (!name.startsWith(`${filenamePrefix}-`) || !name.endsWith(".sql.gz.partial")) continue;
+    if (!name.startsWith(`${filenamePrefix}-`)) continue;
+    const deadline = PARTIAL_DEADLINE_PATTERN.exec(name);
+    // A partial without a deadline comes from a build that did not record one.
+    if (!deadline && !name.endsWith(".sql.gz.partial")) continue;
     const fullPath = resolve(backupDir, name);
     try {
-      if (now - statSync(fullPath).mtimeMs <= staleAfterMs) continue;
+      const abandoned = deadline
+        ? now > Number(deadline[1]) + ABANDONED_PARTIAL_GRACE_MS
+        : now - statSync(fullPath).mtimeMs > LEGACY_PARTIAL_STALE_MS;
+      if (!abandoned) continue;
       unlinkSync(fullPath);
       removed++;
     } catch {
@@ -485,6 +493,8 @@ function isDiskSpaceError(error: unknown): boolean {
 
 type BackupWatchdog = {
   check(): void;
+  /** Measure the closed archive and free space before it is published. */
+  finalCheck(): Promise<void>;
   stop(): void;
 };
 
@@ -492,15 +502,20 @@ type BackupWatchdog = {
  * One bounded watchdog for both engines. It aborts the dump when the archive
  * grows past its limit, when the wall-clock budget runs out, or when the host
  * runs out of free space. The dump is published only after a clean stop.
+ * The budget starts at `startedAtMs`, the start of the whole backup, so a
+ * JavaScript fallback after pg_dump does not get a second budget and the
+ * deadline in the partial file name stays true.
  */
 function createBackupWatchdog(opts: {
   partialFile: string;
   guard: BackupGuardConfig;
+  startedAtMs: number;
   onAbort: (reason: BackupGuardError) => void;
 }): BackupWatchdog {
-  const startedAtMs = Date.now();
+  const { startedAtMs } = opts;
   let abortReason: BackupGuardError | null = null;
-  let checking = false;
+  let inspection: Promise<void> | null = null;
+  let lastSizeProbeAtMs = Number.NEGATIVE_INFINITY;
 
   const abort = (reason: BackupGuardError) => {
     if (abortReason) return;
@@ -521,13 +536,24 @@ function createBackupWatchdog(opts: {
       + `(limit ${formatByteCount(opts.guard.maxOutputBytes)}).`,
   );
 
-  const inspectSynchronousBounds = () => {
-    const elapsedSeconds = (Date.now() - startedAtMs) / 1000;
+  const freeSpaceError = (freeBytes: number) => new BackupGuardError(
+    `Database backup aborted: only ${formatByteCount(freeBytes)} free `
+      + `(floor ${formatByteCount(opts.guard.minFreeBytes)}).`,
+  );
+
+  const inspectSynchronousBounds = (forceSizeProbe: boolean) => {
+    const nowMs = Date.now();
+    const elapsedSeconds = (nowMs - startedAtMs) / 1000;
     if (elapsedSeconds > opts.guard.maxDurationSeconds) {
       const reason = timeoutError(elapsedSeconds);
       abort(reason);
       throw reason;
     }
+    // The JavaScript engine calls check() for every emitted line. statSync is
+    // a synchronous disk call, so the hot path probes the size at most once
+    // per interval. Polls and the final check always probe.
+    if (!forceSizeProbe && nowMs - lastSizeProbeAtMs < BACKUP_SIZE_PROBE_INTERVAL_MS) return;
+    lastSizeProbeAtMs = nowMs;
     let archiveBytes = 0;
     try {
       archiveBytes = statSync(opts.partialFile).size;
@@ -541,23 +567,31 @@ function createBackupWatchdog(opts: {
     }
   };
 
-  const inspect = async () => {
-    if (abortReason || checking) return;
-    checking = true;
+  const probeFreeSpace = async (): Promise<number | null> => {
     try {
-      inspectSynchronousBounds();
-      const freeBytes = await opts.guard.freeSpaceBytes(dirname(opts.partialFile));
-      if (freeBytes !== null && freeBytes < opts.guard.minFreeBytes) {
-        abort(new BackupGuardError(
-          `Database backup aborted: only ${formatByteCount(freeBytes)} free `
-            + `(floor ${formatByteCount(opts.guard.minFreeBytes)}).`,
-        ));
-      }
+      return await opts.guard.freeSpaceBytes(dirname(opts.partialFile));
     } catch {
-      // A synchronous bound already recorded the abort reason.
-    } finally {
-      checking = false;
+      // An unknown free-space reading never stops a backup.
+      return null;
     }
+  };
+
+  const inspect = async () => {
+    if (abortReason || inspection) return;
+    inspection = (async () => {
+      try {
+        inspectSynchronousBounds(true);
+        const freeBytes = await probeFreeSpace();
+        if (freeBytes !== null && freeBytes < opts.guard.minFreeBytes) {
+          abort(freeSpaceError(freeBytes));
+        }
+      } catch {
+        // A synchronous bound already recorded the abort reason.
+      }
+    })().finally(() => {
+      inspection = null;
+    });
+    await inspection;
   };
 
   const timer = setInterval(() => {
@@ -568,7 +602,21 @@ function createBackupWatchdog(opts: {
   return {
     check() {
       if (abortReason) throw abortReason;
-      inspectSynchronousBounds();
+      inspectSynchronousBounds(false);
+    },
+    async finalCheck() {
+      // A poll that still waits on its free-space probe can record an abort.
+      await inspection;
+      if (abortReason) throw abortReason;
+      // A dump that finishes between two polls was never measured at its
+      // final size, and its last writes can take free space below the floor.
+      inspectSynchronousBounds(true);
+      const freeBytes = await probeFreeSpace();
+      if (freeBytes !== null && freeBytes < opts.guard.minFreeBytes) {
+        const reason = freeSpaceError(freeBytes);
+        abort(reason);
+        throw reason;
+      }
     },
     stop() {
       clearInterval(timer);
@@ -644,6 +692,7 @@ async function runPgDumpBackup(opts: {
   partialFile: string;
   connectTimeout: number;
   guard: BackupGuardConfig;
+  startedAtMs: number;
 }): Promise<void> {
   const pgDumpBin = process.env.PAPERCLIP_PG_DUMP_PATH || "pg_dump";
   const child = spawn(
@@ -680,6 +729,7 @@ async function runPgDumpBackup(opts: {
   const watchdog = createBackupWatchdog({
     partialFile: opts.partialFile,
     guard: opts.guard,
+    startedAtMs: opts.startedAtMs,
     onAbort: (reason) => {
       guardError = reason;
       if (childExited) return;
@@ -702,9 +752,8 @@ async function runPgDumpBackup(opts: {
 
   try {
     await Promise.all([archiveWrite, waitForChildExit(child, pgDumpBin)]);
-    // A dump that finishes between two polls was never measured at its final
-    // size. Check the closed archive before the caller publishes it.
-    watchdog.check();
+    // Check the closed archive and free space before the caller publishes it.
+    await watchdog.finalCheck();
   } catch (error) {
     if (!childExited) child.kill("SIGKILL");
     await archiveWrite.catch(() => {});
@@ -964,10 +1013,14 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   // second checkpoint must never overwrite the first verified recovery point.
   const checkpointSuffix = opts.verifyBeforePrune ? `-${randomUUID()}` : "";
   const backupFile = resolve(opts.backupDir, `${filenamePrefix}-${timestamp()}${checkpointSuffix}.sql.gz`);
+  const guard = resolveBackupGuardConfig(opts);
+  const startedAtMs = Date.now();
   // Never write directly to the published filename. A killed dump leaves only
   // a .partial file, which retention can identify without inspecting contents.
-  const partialFile = `${backupFile}.partial`;
-  const guard = resolveBackupGuardConfig(opts);
+  // The name carries this backup's deadline, so another backup can tell when
+  // the partial has no owner (see removeAbandonedPartialBackups).
+  const deadlineMs = startedAtMs + guard.maxDurationSeconds * 1000;
+  const partialFile = `${backupFile}.until-${deadlineMs}.partial`;
   let writer: BufferedTextWriter | null = null;
   let gzipPipeline: Promise<void> | null = null;
   let watchdog: BackupWatchdog | null = null;
@@ -976,7 +1029,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
 
   try {
     await sql`SELECT 1`;
-    removeAbandonedPartialBackups(opts.backupDir, filenamePrefix, guard);
+    removeAbandonedPartialBackups(opts.backupDir, filenamePrefix);
     await assertBackupHasFreeSpace(sql, opts.backupDir, guard);
 
     if (backupEngine === "pg_dump" || (backupEngine === "auto" && canUsePgDump)) {
@@ -988,6 +1041,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           partialFile,
           connectTimeout,
           guard,
+          startedAtMs,
         });
         dumped = true;
       } catch (error) {
@@ -1038,6 +1092,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     const jsWatchdog = createBackupWatchdog({
       partialFile,
       guard,
+      startedAtMs,
       onAbort: (reason) => {
         jsAbortReason = reason;
         gzipStream.destroy();
@@ -1540,8 +1595,9 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     await jsWriter.close();
     await gzipPipeline;
     // gzip writes its last block and trailer on close, after the final
-    // in-stream check. Measure the finished archive before it is published.
-    jsWatchdog.check();
+    // in-stream check. Measure the finished archive and free space before it
+    // is published.
+    await jsWatchdog.finalCheck();
     jsWatchdog.stop();
     await publishBackupArchive(partialFile, backupFile);
 
