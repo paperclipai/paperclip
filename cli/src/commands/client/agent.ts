@@ -1,4 +1,4 @@
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import {
   agentSkillSyncSchema,
   createAgentSchema,
@@ -772,7 +772,7 @@ export function registerAgentCommands(program: Command): void {
       .option("--content <text>", "File content")
       .option("--content-file <path>", "Read file content from disk")
       .option("--base-revision-id <id>", "Required when writing the entry file. Use revision.id from the instructions-file:get response you based the edit on, or null if the entry file is absent")
-      .option("--base-hash <hash>", "Required when writing another file in a managed bundle. Use contentHash from the instructions-file:get response, or null for a new file")
+      .addOption(new Option("--base-hash <hash>", "Required when writing another file in a managed bundle. Use contentHash from the instructions-file:get response, or null for a new file").conflicts("baseRevisionId"))
       .option("--clear-legacy-prompt-template", "Clear legacy prompt template")
       .action(async (agentId: string, opts: AgentInstructionsFilePutOptions) => {
         try {
