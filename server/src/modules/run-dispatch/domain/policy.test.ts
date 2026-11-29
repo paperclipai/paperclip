@@ -574,3 +574,30 @@ describe("AI subscription wait ownership", () => {
       .toMatchObject({ stale: true, errorCode: "issue_execution_lock_changed" });
   });
 });
+
+
+describe("pending question recipient admission", () => {
+  it("admits a verified recipient without changing task ownership", () => {
+    expect(decideQueuedRunStaleness({ ...baseStalenessFacts(),
+      issueAssigneeAgentId: "other-agent", pendingInteractionRecipient: "authorized" }, NOW)).toEqual({ stale: false });
+  });
+  it("rejects a retired recipient wake even when the recipient is now the assignee", () => {
+    expect(decideQueuedRunStaleness({ ...baseStalenessFacts(),
+      pendingInteractionRecipient: "stale" }, NOW)).toMatchObject({ stale: true, errorCode: "interaction_recipient_stale" });
+  });
+  it.each(["done", "cancelled"])("keeps terminal task admission for %s", issueStatus => {
+    expect(decideQueuedRunStaleness({ ...baseStalenessFacts(), issueStatus,
+      issueAssigneeAgentId: "other-agent", pendingInteractionRecipient: "authorized" }, NOW))
+      .toMatchObject({ stale: true, errorCode: "issue_terminal_status" });
+  });
+  it("keeps pending approval admission", () => {
+    expect(decideQueuedRunStaleness({ ...baseStalenessFacts(), pendingResponse: "approval",
+      pendingInteractionRecipient: "authorized" }, NOW)).toMatchObject({ stale: true, errorCode: "issue_waiting_for_response" });
+  });
+});
+
+
+it("does not exempt caller-provided pending-interaction context from reassignment", () => {
+  expect(decideQueuedRunStaleness({ ...baseStalenessFacts(), issueAssigneeAgentId: "other-agent",
+    wakeReason: "interaction_pending" }, NOW)).toMatchObject({ stale: true, errorCode: "issue_assignee_changed" });
+});

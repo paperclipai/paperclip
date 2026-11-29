@@ -1,3 +1,4 @@
+import { isPendingQuestionRecipientWake, readPendingQuestionRecipient } from "./pending-question-recipient.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
 import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
@@ -720,6 +721,7 @@ export function createPostgresRunDispatchAdapter(
       pendingResponse: issue && (input.conversationContinuation || retryReason === "interrupted_preparation" || context.connectionIntentResolution === "existing_connection")
         ? await connectionContinuationPendingResponse(dbOrTx as unknown as Db, issue, input.responsibleUserId, input.runId)
         : null,
+      pendingInteractionRecipient: await readPendingQuestionRecipient(dbOrTx, input, Boolean(tx)),
       issueFound: issue !== null,
       issueStatus: issue?.status ?? null,
       issueAssigneeAgentId: issue?.assigneeAgentId ?? null,
@@ -1468,15 +1470,15 @@ export function createPostgresRunDispatchAdapter(
       if (run.status !== input.expectedStatus || ((run.resultJson?.cancellation || run.resultJson?.startupCancellation) && !stopRecovery)) {
         return { dispatched: false as const, cancellation: { outcome: "lost_race" as const } };
       }
-      if (!stopRecovery && input.enforceContinuationOwnership !== false) {
-        const { issueId, decision: initialDecision } = await decideCurrentRunStaleness(
+      if (!stopRecovery && (input.enforceContinuationOwnership !== false || isPendingQuestionRecipientWake(parseObject(run.contextSnapshot)))) {
+        const { issueId, facts, decision: initialDecision } = await decideCurrentRunStaleness(
           tx,
           run,
           input.now,
           publications,
         );
         const decision =
-          !initialDecision.stale && issueId
+          !initialDecision.stale && issueId && facts?.pendingInteractionRecipient !== "authorized"
             ? await tx
                 .select({ executionRunId: issues.executionRunId })
                 .from(issues)
@@ -1576,7 +1578,7 @@ export function createPostgresRunDispatchAdapter(
         || ["paused", "terminated", "pending_approval"].includes(scope.agentStatus)))
         return { dispatched: false as const, admissionBlockReason: "Execution scope is paused or no longer ready for work" };
 
-      if (!stopRecovery && input.enforceContinuationOwnership !== false) {
+      if (!stopRecovery && (input.enforceContinuationOwnership !== false || isPendingQuestionRecipientWake(parseObject(run.contextSnapshot)))) {
         const contextSnapshot = parseObject(run.contextSnapshot);
         const issueId = readNonEmptyString(contextSnapshot.issueId);
         if (issueId) {
@@ -1588,7 +1590,7 @@ export function createPostgresRunDispatchAdapter(
             conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
             issueId, contextSnapshot, scheduledRetryReason: run.scheduledRetryReason }, input.now, tx);
           const semantic = decideQueuedRunStaleness(facts, input.now);
-          const decision = semantic.stale || facts.issueExecutionRunId === run.id ? semantic : {
+          const decision = semantic.stale || facts.pendingInteractionRecipient === "authorized" || facts.issueExecutionRunId === run.id ? semantic : {
             stale: true as const, errorCode: "issue_execution_lock_changed" as const,
             reason: "Cancelled because continuation no longer owns the issue execution lock before adapter dispatch",
             details: { issueId, expectedExecutionRunId: run.id, currentExecutionRunId: facts.issueExecutionRunId },
