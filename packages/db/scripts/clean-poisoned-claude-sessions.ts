@@ -256,6 +256,9 @@ function defaultConfigPath(): string | null {
 const MAX_JSONL_BYTES = 256 * 1024 * 1024;
 
 export function readJsonlSafe(filePath: string): string | null {
+  if (typeof fs.constants.O_NOFOLLOW !== "number" || typeof fs.constants.O_NONBLOCK !== "number") {
+    throw new Error("safe open flags are unavailable on this platform");
+  }
   let fd: number;
   try {
     fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
@@ -269,7 +272,15 @@ export function readJsonlSafe(filePath: string): string | null {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) throw new Error(`not a regular file: ${filePath}`);
     if (stat.size > MAX_JSONL_BYTES) throw new Error(`larger than ${MAX_JSONL_BYTES} bytes: ${filePath}`);
-    return fs.readFileSync(fd, "utf8");
+    const buffer = Buffer.alloc(stat.size + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      const bytesRead = fs.readSync(fd, buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > stat.size) throw new Error(`changed while reading: ${filePath}`);
+    return buffer.toString("utf8", 0, total);
   } finally {
     fs.closeSync(fd);
   }

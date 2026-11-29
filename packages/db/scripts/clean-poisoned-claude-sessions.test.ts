@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   agentClaudeConfigDir,
   classifyJsonlText,
@@ -126,7 +126,7 @@ describe("agentClaudeConfigDir", () => {
 });
 
 describe("readJsonlSafe", () => {
-  it("reads a regular file and rejects missing paths, symlinks, and FIFOs", () => {
+  it.skipIf(process.platform === "win32")("reads a regular file and rejects missing paths, symlinks, and FIFOs", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "clean-poisoned-"));
     try {
       const file = path.join(dir, "session.jsonl");
@@ -137,7 +137,11 @@ describe("readJsonlSafe", () => {
       expect(readJsonlSafe(path.join(dir, "missing.jsonl"))).toBeNull();
       expect(() => readJsonlSafe(path.join(dir, "link.jsonl"))).toThrow();
       expect(() => readJsonlSafe(path.join(dir, "fifo.jsonl"))).toThrow();
+      const fstatSync = fs.fstatSync;
+      vi.spyOn(fs, "fstatSync").mockImplementation((fd) => Object.assign(fstatSync(fd), { size: 2 }));
+      expect(() => readJsonlSafe(file)).toThrow("changed while reading");
     } finally {
+      vi.restoreAllMocks();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
