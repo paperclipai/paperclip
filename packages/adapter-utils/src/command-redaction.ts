@@ -56,8 +56,7 @@ const COMMAND_JWT_RE =
   /\b(?<![A-Za-z0-9_]-*)[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,}){2}(?:\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})?\b/g;
 const POSTGRES_URL_WITH_USERINFO_RE =
   /(postgres(?:ql)?:\/\/)[^@/\s"`\\?#]+@/gi;
-const POSTGRES_URL_QUERY_RE =
-  /(postgres(?:ql)?:\/\/[^\s"`<>\\?#]+\?)[^\s"`<>\\]*/gi;
+const POSTGRES_URL_TOKEN_RE = /[^\s"`<>\\]+/g;
 const POSTGRES_URL_SCHEME_RE = /postgres(?:ql)?:\/\//gi;
 const POSTGRES_URL_SCHEMES = ["postgres://", "postgresql://"];
 const MAX_PENDING_POSTGRES_USERINFO_CHARS = 8192;
@@ -98,7 +97,23 @@ export function redactPostgresUrlQuery(
   text: string,
   redactedValue = REDACTED_COMMAND_TEXT_VALUE,
 ): string {
-  return text.replace(POSTGRES_URL_QUERY_RE, (_match, prefix: string) => `${prefix}${redactedValue}`);
+  // A regex anchored at each scheme would scan the rest of an unspaced token
+  // again for every URL that has no query. Visit each token once instead.
+  return text.replace(POSTGRES_URL_TOKEN_RE, (token) => {
+    let nextQuery = token.indexOf("?");
+    let nextFragment = token.indexOf("#");
+    POSTGRES_URL_SCHEME_RE.lastIndex = 0;
+    for (const match of token.matchAll(POSTGRES_URL_SCHEME_RE)) {
+      const authorityStart = match.index + match[0].length;
+      while (nextQuery >= 0 && nextQuery <= authorityStart)
+        nextQuery = token.indexOf("?", nextQuery + 1);
+      while (nextFragment >= 0 && nextFragment < authorityStart)
+        nextFragment = token.indexOf("#", nextFragment + 1);
+      if (nextQuery >= 0 && (nextFragment < 0 || nextQuery < nextFragment))
+        return token.slice(0, nextQuery + 1) + redactedValue;
+    }
+    return token;
+  });
 }
 
 /** Hold possible URI userinfo until its final `@`, even when output is split. */

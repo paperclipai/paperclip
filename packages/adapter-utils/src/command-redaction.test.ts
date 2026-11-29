@@ -17,6 +17,7 @@ import {
   createPostgresUrlStreamRedactor,
   redactDiagnosticText,
   redactCommandText,
+  redactPostgresUrlQuery,
   redactPostgresUrlUserinfo,
 } from "./command-redaction.js";
 
@@ -51,6 +52,15 @@ describe("looksLikeCredentialJwt", () => {
 });
 
 describe("PostgreSQL URL credentials", () => {
+  it("scans dense URL tokens once while hiding any trailing query", () => {
+    const urls = "postgres://worker:synthetic@db.example.test/app".repeat(4096);
+    expect(redactPostgresUrlQuery(urls)).toBe(urls);
+    expect(redactPostgresUrlQuery(`${urls}?sslpassword=synthetic-query`))
+      .toBe(`${urls}?${REDACTED_COMMAND_TEXT_VALUE}`);
+    expect(redactPostgresUrlQuery("postgres://db/app#fragment postgres://db/app?password=secret"))
+      .toBe(`postgres://db/app#fragment postgres://db/app?${REDACTED_COMMAND_TEXT_VALUE}`);
+  });
+
   it("hides userinfo in free text and --dbname while keeping the host and database", () => {
     const input = "psql --dbname=postgresql://etl_user:p%40ss%3Aword@db.example.test/app -c SELECT";
     const result = redactCommandText(input);
