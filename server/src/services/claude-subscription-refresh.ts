@@ -71,10 +71,8 @@ export async function refreshClaudeSubscription(
               .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.id, row.connection.id),
                 sql`${toolConnections.config}->>'aiSignInEndsAt' is distinct from ${signInEndsAt}`));
           };
-          if (!stored || (!replacement && !claudeRefreshDue(stored))) {
-            await saveSignInEnd(current);
-            return { value: current };
-          }
+          await saveSignInEnd(current);
+          if (!stored || (!replacement && !claudeRefreshDue(stored))) return { value: current };
           if (!replacement && claudeScopesAllowRun(stored) && stored.expiresAt - CLAUDE_REFRESH_FORCE_MS > Date.now()) {
             const [held] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "running"),

@@ -316,6 +316,12 @@ describe("Claude subscription sign-in end", () => {
     expect(await read()).not.toHaveProperty("aiSignInEndsAt");
     await service.save(companyId, owner, reconnect, withEnd(ends));
     expect(await read()).toMatchObject({ aiSignInEndsAt: new Date(ends).toISOString() });
+    await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId, agentId, invocationSource: "assignment", status: "running", contextSnapshot: { aiConnection: { grantId: account.grantId } } });
+    const due = JSON.parse(withEnd(ends + 86400_000));
+    due.claudeAiOauth.expiresAt = Date.now() + 3600_000;
+    await secretService(db).rotate(secretId, { value: JSON.stringify(due) }, { userId: owner });
+    expect(await service.credential(row)).toBe("old-access");
+    expect(await read()).toMatchObject({ aiSignInEndsAt: new Date(ends + 86400_000).toISOString() });
     await secretService(db).rotate(secretId, { value: "rotated-legacy-token" }, { userId: owner });
     const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, account.connectionId));
     expect(await service.credential({ connection: connection!, grant: row.grant })).toBe("rotated-legacy-token");
