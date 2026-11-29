@@ -208,5 +208,11 @@ describe("provider routing", () => {
       provider: { paperclip: { options: { headers?: Record<string, string> } } };
     };
     expect(parsedGeneric.provider.paperclip.options.headers).toBeUndefined();
+
+    // Repeated preparations of identical OpenCode Go connections remain deterministic so heartbeats do not reset sessions.
+    expect(managedProviderRouting(anthropicRouting, "claude_local", "go-key", "kimi-k2.5").env)
+      .toEqual(claude.env);
+    expect(managedProviderRouting(openaiCompatibleRouting, "opencode_local", "go-key", "paperclip/glm-5").env)
+      .toEqual(opencode.env);
   });
 });

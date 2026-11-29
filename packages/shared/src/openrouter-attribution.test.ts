@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_OPENCODE_SESSION_ID,
   isOpenCodeGatewayUrl,
   isOpenRouterUrl,
   openCodeSessionHeaders,
@@ -8,6 +9,7 @@ import {
   providerClaudeHeaders,
   providerCodexHeaders,
   providerRequestHeadersForProvider,
+  resolveOpenCodeSessionId,
 } from "./openrouter-attribution.js";
 
 describe("OpenRouter attribution", () => {
@@ -41,12 +43,15 @@ describe("OpenRouter attribution", () => {
     expect(isOpenCodeGatewayUrl(url)).toBe(false);
   });
   it("adds x-opencode-session once without clobbering an explicit non-empty session header", () => {
+    expect(openCodeSessionHeaders()).toEqual({ "x-opencode-session": DEFAULT_OPENCODE_SESSION_ID });
     expect(openCodeSessionHeaders({}, "sess-1")).toEqual({ "x-opencode-session": "sess-1" });
     expect(openCodeSessionHeaders({ "X-OpenCode-Session": "caller-sess", Authorization: "Bearer k" }, "sess-1")).toEqual({
       "X-OpenCode-Session": "caller-sess",
       Authorization: "Bearer k",
     });
     expect(openCodeSessionHeaders({ "x-opencode-session": "   " }, "sess-1")).toEqual({ "x-opencode-session": "sess-1" });
+    expect(resolveOpenCodeSessionId({ "X-OpenCode-Session": " caller-sess " }, "fallback")).toBe("caller-sess");
+    expect(resolveOpenCodeSessionId({ "x-opencode-session": "  " }, "fallback")).toBe("fallback");
   });
   it("projects x-opencode-session onto OpenCode Go provider, Claude, and Codex helpers", () => {
     expect(providerRequestHeadersForProvider("opencode-go", undefined, {}, { openCodeSessionId: "sess-go" })).toEqual({

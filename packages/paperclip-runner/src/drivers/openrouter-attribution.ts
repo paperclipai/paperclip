@@ -32,10 +32,22 @@ export function isOpenCodeProviderName(name: unknown): boolean {
   return name === "opencode" || name === "opencode-go";
 }
 
+export const DEFAULT_OPENCODE_SESSION_ID = "paperclip-opencode-session";
+
 export function createOpenCodeSessionId(): string {
   const uuid = globalThis.crypto?.randomUUID?.();
   if (uuid) return uuid;
   return `paperclip-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** Return any non-empty `x-opencode-session` header value case-insensitively. */
+export function resolveOpenCodeSessionId(headers: Record<string, string> = {}, fallback?: string): string | undefined {
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === "x-opencode-session" && value.trim().length > 0) {
+      return value.trim();
+    }
+  }
+  return fallback;
 }
 
 /** Replace attribution case-insensitively while preserving authentication and routing. */
@@ -50,12 +62,9 @@ export function openRouterAttributionHeaders(headers: Record<string, string> = {
 /** Ensure OpenCode Go gateways receive a non-empty `x-opencode-session` header without overwriting an existing one. */
 export function openCodeSessionHeaders(
   headers: Record<string, string> = {},
-  sessionId = createOpenCodeSessionId(),
+  sessionId = DEFAULT_OPENCODE_SESSION_ID,
 ): Record<string, string> {
-  const hasSession = Object.entries(headers).some(
-    ([key, value]) => key.toLowerCase() === "x-opencode-session" && value.trim().length > 0,
-  );
-  if (hasSession) return { ...headers };
+  if (resolveOpenCodeSessionId(headers)) return { ...headers };
   return {
     ...Object.fromEntries(Object.entries(headers).filter(([key]) => key.toLowerCase() !== "x-opencode-session")),
     "x-opencode-session": sessionId,

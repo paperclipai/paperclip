@@ -1,9 +1,10 @@
 import {
-  createOpenCodeSessionId,
+  DEFAULT_OPENCODE_SESSION_ID,
   isOpenCodeGatewayUrl,
   isOpenCodeProviderName,
   isOpenRouterUrl,
   providerRequestHeadersForProvider,
+  resolveOpenCodeSessionId,
 } from "@paperclipai/adapter-utils/openrouter-attribution";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -269,7 +270,6 @@ export function prepareManagedOpenCodeRemoteHomes(input: {
 
 /** Native provider defaults and per-model headers can both carry harness or gateway session headers. */
 function attributeOpenCodeProviders(providers: Record<string, unknown>): Record<string, unknown> {
-  const openCodeSessionId = createOpenCodeSessionId();
   const result: Record<string, unknown> = { openrouter: {}, ...providers };
   for (const [name, value] of Object.entries(result)) {
     if (!isPlainObject(value)) continue;
@@ -278,6 +278,8 @@ function attributeOpenCodeProviders(providers: Record<string, unknown>): Record<
     const isOpenCode = isOpenCodeGatewayUrl(options.baseURL) || (isOpenCodeProviderName(name) && options.baseURL === undefined);
     if (!isOpenRouter && !isOpenCode) continue;
     const headers = isPlainObject(options.headers) ? options.headers as Record<string, string> : {};
+    const providerHeaders = providerRequestHeadersForProvider(name, options.baseURL, headers);
+    const modelSessionId = resolveOpenCodeSessionId(providerHeaders, DEFAULT_OPENCODE_SESSION_ID);
     const models = isPlainObject(value.models) ? Object.fromEntries(Object.entries(value.models).map(([id, model]) => [id,
       isPlainObject(model) ? {
         ...model,
@@ -285,7 +287,7 @@ function attributeOpenCodeProviders(providers: Record<string, unknown>): Record<
           name,
           options.baseURL,
           isPlainObject(model.headers) ? model.headers as Record<string, string> : {},
-          { openCodeSessionId },
+          { openCodeSessionId: modelSessionId },
         ),
       } : model,
     ])) : undefined;
@@ -293,7 +295,7 @@ function attributeOpenCodeProviders(providers: Record<string, unknown>): Record<
       ...value,
       options: {
         ...options,
-        headers: providerRequestHeadersForProvider(name, options.baseURL, headers, { openCodeSessionId }),
+        headers: providerHeaders,
       },
       ...(models ? { models } : {}),
     };

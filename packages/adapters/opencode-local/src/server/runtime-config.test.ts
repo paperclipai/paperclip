@@ -492,6 +492,7 @@ describe("prepareOpenCodeRuntimeConfig", () => {
       },
       "opencode-go": {
         options: { headers: { "x-opencode-session": "explicit-go-session" } },
+        models: { "glm-5": {} },
       },
     };
     const prepared = await prepareOpenCodeRuntimeConfig({
@@ -508,6 +509,7 @@ describe("prepareOpenCodeRuntimeConfig", () => {
     expect(sessionHeader.length).toBeGreaterThan(0);
     expect(config.provider.paperclip.models["glm-5"].headers["x-opencode-session"]).toBe(sessionHeader);
     expect(config.provider["opencode-go"].options.headers["x-opencode-session"]).toBe("explicit-go-session");
+    expect(config.provider["opencode-go"].models["glm-5"].headers["x-opencode-session"]).toBe("explicit-go-session");
     await prepared.cleanup();
   });
 });

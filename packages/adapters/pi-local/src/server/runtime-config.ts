@@ -1,9 +1,10 @@
 import {
-  createOpenCodeSessionId,
+  DEFAULT_OPENCODE_SESSION_ID,
   isOpenCodeGatewayUrl,
   isOpenCodeProviderName,
   isOpenRouterUrl,
   providerRequestHeadersForProvider,
+  resolveOpenCodeSessionId,
 } from "@paperclipai/adapter-utils/openrouter-attribution";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -128,7 +129,6 @@ export async function preparePiRuntimeConfig(input: {
     };
   }
 
-  const openCodeSessionId = createOpenCodeSessionId();
   for (const [name, provider] of Object.entries(providers)) {
     if (!isPlainObject(provider)) continue;
     if (
@@ -137,13 +137,15 @@ export async function preparePiRuntimeConfig(input: {
       || isOpenCodeGatewayUrl(provider.baseUrl)
       || (isOpenCodeProviderName(name) && provider.baseUrl === undefined)
     ) {
-      provider.headers = providerRequestHeadersForProvider(name, provider.baseUrl, isPlainObject(provider.headers) ? provider.headers as Record<string, string> : {}, { openCodeSessionId });
+      const providerHeaders = providerRequestHeadersForProvider(name, provider.baseUrl, isPlainObject(provider.headers) ? provider.headers as Record<string, string> : {});
+      const modelSessionId = resolveOpenCodeSessionId(providerHeaders, DEFAULT_OPENCODE_SESSION_ID);
+      provider.headers = providerHeaders;
       const models = [
         ...(Array.isArray(provider.models) ? provider.models : []),
         ...(isPlainObject(provider.modelOverrides) ? Object.values(provider.modelOverrides) : []),
       ];
       for (const model of models) {
-        if (isPlainObject(model)) model.headers = providerRequestHeadersForProvider(name, provider.baseUrl, isPlainObject(model.headers) ? model.headers as Record<string, string> : {}, { openCodeSessionId });
+        if (isPlainObject(model)) model.headers = providerRequestHeadersForProvider(name, provider.baseUrl, isPlainObject(model.headers) ? model.headers as Record<string, string> : {}, { openCodeSessionId: modelSessionId });
       }
     }
   }

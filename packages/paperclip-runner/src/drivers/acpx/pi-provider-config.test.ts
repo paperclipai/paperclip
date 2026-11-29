@@ -98,3 +98,24 @@ it("preserves Claude attribution through the runner environment allowlist", () =
   expect(result.ANTHROPIC_AUTH_TOKEN).toBe("fixture-key");
   expect(createSanitizedAcpxSpawnInput({ ANTHROPIC_BASE_URL: "https://api.anthropic.com" }, "claude").env.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
 });
+
+it("keeps OpenCode Go digests deterministic across calls and inherits explicit provider session headers onto models", () => {
+  const envA = { PAPERCLIP_PI_PROVIDERS: JSON.stringify({ opencode: { baseUrl: "https://opencode.ai/zen/go/v1", apiKey: "OPENAI_API_KEY", models: [{ id: "glm-5" }] } }) };
+  const first = piProviderConfiguration(envA)!;
+  const second = piProviderConfiguration(envA)!;
+  expect(first.digest).toBe(second.digest);
+  const parsed = JSON.parse(first.json);
+  expect(parsed.providers.opencode.headers["x-opencode-session"]).toMatch(/\S+/);
+
+  const inherited = JSON.parse(piProviderConfiguration({ PAPERCLIP_PI_PROVIDERS: JSON.stringify({
+    "opencode-go": {
+      headers: { "X-OpenCode-Session": "explicit-pi-session" },
+      models: [{ id: "glm-5" }, { id: "custom", headers: { "x-opencode-session": "model-specific" } }],
+      modelOverrides: { extra: {} },
+    },
+  }) })!.json);
+  expect(inherited.providers["opencode-go"].headers["X-OpenCode-Session"]).toBe("explicit-pi-session");
+  expect(inherited.providers["opencode-go"].models[0].headers["x-opencode-session"]).toBe("explicit-pi-session");
+  expect(inherited.providers["opencode-go"].models[1].headers["x-opencode-session"]).toBe("model-specific");
+  expect(inherited.providers["opencode-go"].modelOverrides.extra.headers["x-opencode-session"]).toBe("explicit-pi-session");
+});

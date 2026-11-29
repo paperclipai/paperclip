@@ -1,9 +1,10 @@
 import {
-  createOpenCodeSessionId,
+  DEFAULT_OPENCODE_SESSION_ID,
   isOpenCodeGatewayUrl,
   isOpenCodeProviderName,
   isOpenRouterUrl,
   providerRequestHeadersForProvider,
+  resolveOpenCodeSessionId,
 } from "../openrouter-attribution.js";
 import { createHash } from "node:crypto";
 
@@ -110,7 +111,6 @@ export function piProviderConfiguration(environment?: NodeJS.ProcessEnv): {
   if (names.size > 64) throw invalid();
   const configured = providers as Record<string, Record<string, unknown>>;
   configured.openrouter ??= {};
-  const openCodeSessionId = createOpenCodeSessionId();
   for (const [name, provider] of Object.entries(configured)) {
     if (
       isOpenRouterUrl(provider.baseUrl)
@@ -118,7 +118,9 @@ export function piProviderConfiguration(environment?: NodeJS.ProcessEnv): {
       || isOpenCodeGatewayUrl(provider.baseUrl)
       || (isOpenCodeProviderName(name) && provider.baseUrl === undefined)
     ) {
-      provider.headers = providerRequestHeadersForProvider(name, provider.baseUrl, provider.headers as Record<string, string> | undefined, { openCodeSessionId });
+      const providerHeaders = providerRequestHeadersForProvider(name, provider.baseUrl, provider.headers as Record<string, string> | undefined);
+      const modelSessionId = resolveOpenCodeSessionId(providerHeaders, DEFAULT_OPENCODE_SESSION_ID);
+      provider.headers = providerHeaders;
       // Per-model headers take precedence over provider defaults in Pi.
       const modelOverrides = provider.modelOverrides;
       const models = [
@@ -127,7 +129,7 @@ export function piProviderConfiguration(environment?: NodeJS.ProcessEnv): {
       ];
       for (const model of models) {
         if (model && typeof model === "object" && !Array.isArray(model)) {
-          model.headers = providerRequestHeadersForProvider(name, provider.baseUrl, model.headers as Record<string, string> | undefined, { openCodeSessionId });
+          model.headers = providerRequestHeadersForProvider(name, provider.baseUrl, model.headers as Record<string, string> | undefined, { openCodeSessionId: modelSessionId });
         }
       }
     }
