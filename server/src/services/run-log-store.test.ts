@@ -516,6 +516,30 @@ describe("createDurableRunLogStore", () => {
     expect((await store.read(handle)).content).toBe(raw.content);
   });
 
+  it.each([false, true])("bounds work on a dense historical URL stream by masking its chunk (S3: %s)", async (fromS3) => {
+    const { provider } = createMemoryProvider();
+    const store = createDurableRunLogStore({ basePath: baseDir, s3: { provider } });
+    const handle = await store.begin(begin);
+    const chunk = `diagnostic:${"postgres://worker:synthetic@db.example.test/app".repeat(1_025)}?token=synthetic-query`;
+    await store.append(handle, { stream: "stdout", chunk, ts: "t" });
+    const raw = await store.read(handle);
+    if (fromS3) {
+      await store.finalize(handle);
+      await fs.rm(path.join(baseDir, handle.logRef));
+    }
+
+    const protectedRead = await store.read(handle, { redactPostgresCredentials: true });
+    const record = JSON.parse(protectedRead.content.trim()) as { chunk: string };
+    expect(record.chunk).toBe("*".repeat(chunk.length));
+    expect(Buffer.byteLength(protectedRead.content)).toBe(Buffer.byteLength(raw.content));
+
+    const pageOffset = raw.content.indexOf("synthetic-query") + 3;
+    expect(pageOffset).toBeGreaterThan(3);
+    expect(await store.read(handle, { offset: pageOffset, limitBytes: 7, redactPostgresCredentials: true }))
+      .toEqual({ content: "*******", nextOffset: pageOffset + 7 });
+    expect((await store.read(handle)).content).toBe(raw.content);
+  });
+
   it("masks credentials longer than the bounded read context", async () => {
     const store = createDurableRunLogStore({ basePath: baseDir });
     const handle = await store.begin(begin);

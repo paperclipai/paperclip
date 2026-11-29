@@ -32,12 +32,21 @@ export interface RunLogReadResult {
 type RawRunLogReadResult = { bytes: Buffer; nextOffset?: number };
 const POSTGRES_URI_READ_CONTEXT_BYTES = 256 * 1024;
 const POSTGRES_URI_SCHEME_RE = /postgres(?:ql)?:\/\//gi;
-const RUN_LOG_TRUNCATION_MARKER_RE = /^\n\[paperclip truncated run log chunk: omitted \d+ chars\]\n/;
+const POSTGRES_URI_MAX_SCHEMES_PER_READ = 1_024;
+const POSTGRES_URI_MAX_SCAN_CHARS_PER_READ = 2 * 1024 * 1024;
+const POSTGRES_URI_AUTHORITY_END_RE = /[@ \t\n\r\f\v"\x60<>\\/?#]/;
+const POSTGRES_URI_URL_END_RE = /[ \t\n\r\f\v"\x60<>\\]/;
+const RUN_LOG_TRUNCATION_MARKER_RE = /\n\[paperclip truncated run log chunk: omitted \d+ chars\]\n/y;
 // Historical log bytes are scanned as Latin-1 to preserve byte offsets. A
 // UTF-8 continuation byte can look like Unicode whitespace after that decode.
 const BYTE_STREAM_WHITESPACE_RE = /[ \t\n\r\f\v]/;
 
 type MappedChunk = { text: string; starts: number[]; ends: number[] };
+
+function runLogTruncationMarkerLength(text: string, index: number): number {
+  RUN_LOG_TRUNCATION_MARKER_RE.lastIndex = index;
+  return RUN_LOG_TRUNCATION_MARKER_RE.exec(text)?.[0].length ?? 0;
+}
 
 function mappedRunLogChunk(line: string, lineStart: number): MappedChunk | null {
   const field = /"chunk"\s*:\s*"/.exec(line);
@@ -117,12 +126,52 @@ function maskPostgresCredentialsInRange(
     lineStart = newline + 1;
   }
 
+  let remainingSchemes = POSTGRES_URI_MAX_SCHEMES_PER_READ;
+  let remainingScanChars = POSTGRES_URI_MAX_SCAN_CHARS_PER_READ;
   for (const stream of streams.values()) {
-    const maskCharacters = (start: number, end: number) => {
-      for (let index = start; index < end; index += 1) {
-        bytes.fill(0x2a, stream.starts[index], stream.ends[index]);
+    // Mapped character spans can cross NDJSON records, but never their JSON
+    // framing. Coalesce adjacent raw bytes before filling them.
+    const applyMask = (deltas?: Int32Array) => {
+      let depth = 0;
+      let spanStart = -1;
+      let spanEnd = -1;
+      for (let index = 0; index < stream.text.length; index += 1) {
+        depth += deltas?.[index] ?? 0;
+        if (!deltas || depth > 0) {
+          const start = stream.starts[index]!;
+          const end = stream.ends[index]!;
+          if (spanStart >= 0 && start > spanEnd) {
+            bytes.fill(0x2a, spanStart, spanEnd);
+            spanStart = -1;
+          }
+          if (spanStart < 0) spanStart = start;
+          spanEnd = Math.max(spanEnd, end);
+        } else if (spanStart >= 0) {
+          bytes.fill(0x2a, spanStart, spanEnd);
+          spanStart = -1;
+          spanEnd = -1;
+        }
       }
+      if (spanStart >= 0) bytes.fill(0x2a, spanStart, spanEnd);
     };
+
+    // Ordinary HTTP reads contain at most 1 MiB of page and 512 KiB of
+    // context. Oversized direct reads and scheme floods conceal chunk text
+    // without touching record framing or byte offsets.
+    if (stream.text.length > remainingScanChars || remainingSchemes === 0) {
+      applyMask();
+      remainingScanChars = 0;
+      remainingSchemes = 0;
+      continue;
+    }
+    remainingScanChars -= stream.text.length;
+    const deltas = new Int32Array(stream.text.length + 1);
+    const maskCharacters = (start: number, end: number) => {
+      if (start >= end) return;
+      deltas[start]! += 1;
+      deltas[end]! -= 1;
+    };
+
     // If the bounded lookbehind began inside a prior chunk, its URL scheme
     // may be outside this read. The token might be userinfo or a query value,
     // so hide it through the next whitespace rather than stopping at @.
@@ -135,34 +184,59 @@ function maskPostgresCredentialsInRange(
       );
       maskCharacters(0, end);
     }
+
     POSTGRES_URI_SCHEME_RE.lastIndex = 0;
+    let urlEnd = 0;
+    let nextQuery = stream.text.indexOf("?");
+    let markerAtUrlEnd = -1;
+    let markerTailStart = -1;
+    let markerTailEnd = -1;
+    let overSchemeLimit = false;
     for (const match of stream.text.matchAll(POSTGRES_URI_SCHEME_RE)) {
+      if (remainingSchemes === 0) {
+        overSchemeLimit = true;
+        break;
+      }
+      remainingSchemes -= 1;
       const userinfoStart = match.index + match[0].length;
       let end = userinfoStart;
-      while (end < stream.text.length && !/[@ \t\n\r\f\v"`<>\\/?#]/.test(stream.text[end]!)) end += 1;
+      while (end < stream.text.length && !POSTGRES_URI_AUTHORITY_END_RE.test(stream.text[end]!)) end += 1;
       // Older writers truncated a chunk after redaction, leaving a partial
       // authority before this marker even when the following tail has no @.
-      const cutByMarker = RUN_LOG_TRUNCATION_MARKER_RE.test(stream.text.slice(end));
+      const cutByMarker = runLogTruncationMarkerLength(stream.text, end) > 0;
       if (stream.text[end] === "@" || cutByMarker || (end === stream.text.length &&
         (rightTruncated || stream.text.slice(userinfoStart, end).includes(":")))) {
         maskCharacters(userinfoStart, end);
       }
-      // Registered full URLs no longer match after userinfo is masked. Hide
-      // their query too, including parameters with unrecognized secret names.
-      let urlEnd = userinfoStart;
-      while (urlEnd < stream.text.length && !/[ \t\n\r\f\v"`<>\\]/.test(stream.text[urlEnd]!)) urlEnd += 1;
-      const queryStart = stream.text.indexOf("?", userinfoStart);
-      if (queryStart >= 0 && queryStart < urlEnd) maskCharacters(queryStart + 1, urlEnd);
-      // A historical compacted chunk can resume inside userinfo or a query
-      // value after this marker. The tail has no scheme to rediscover it, so
-      // conceal its first token even when the read starts at offset zero.
-      const marker = RUN_LOG_TRUNCATION_MARKER_RE.exec(stream.text.slice(urlEnd));
-      if (marker) {
-        const tailStart = urlEnd + marker[0].length;
-        let tailEnd = tailStart;
-        while (tailEnd < stream.text.length && !BYTE_STREAM_WHITESPACE_RE.test(stream.text[tailEnd]!)) tailEnd += 1;
-        maskCharacters(tailStart, tailEnd);
+
+      // Both cursors move forward only. Dense, unspaced URL tokens therefore
+      // cannot repeatedly scan the remaining log context.
+      if (urlEnd < userinfoStart) urlEnd = userinfoStart;
+      while (urlEnd < stream.text.length && !POSTGRES_URI_URL_END_RE.test(stream.text[urlEnd]!)) urlEnd += 1;
+      while (nextQuery >= 0 && nextQuery < userinfoStart) {
+        nextQuery = stream.text.indexOf("?", nextQuery + 1);
       }
+      if (nextQuery >= 0 && nextQuery < urlEnd) maskCharacters(nextQuery + 1, urlEnd);
+
+      // A historical compacted chunk can resume inside userinfo or a query
+      // value after this marker. Cache the tail while matches share a token.
+      if (markerAtUrlEnd !== urlEnd) {
+        markerAtUrlEnd = urlEnd;
+        const markerLength = runLogTruncationMarkerLength(stream.text, urlEnd);
+        markerTailStart = markerLength ? urlEnd + markerLength : -1;
+        markerTailEnd = markerTailStart;
+        if (markerTailStart >= 0) {
+          while (markerTailEnd < stream.text.length &&
+            !BYTE_STREAM_WHITESPACE_RE.test(stream.text[markerTailEnd]!)) markerTailEnd += 1;
+        }
+      }
+      if (markerTailStart >= 0) maskCharacters(markerTailStart, markerTailEnd);
+    }
+    if (overSchemeLimit) {
+      remainingSchemes = 0;
+      applyMask();
+    } else {
+      applyMask(deltas);
     }
   }
 }

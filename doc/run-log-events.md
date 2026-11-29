@@ -81,6 +81,8 @@ userinfo and query text in historical local or object-storage logs before it
 returns byte-range pages.
 If a bounded read cuts through an oversized historical NDJSON record, the
 reader masks that record's page bytes because it cannot classify the fragment.
+If a read contains more than 1024 PostgreSQL URL schemes or 2 MiB of decoded
+chunk text, it masks the affected chunk text to bound synchronous scan work.
 The original log file stays intact for authorized incident forensics; the API
 cursor still uses offsets in that original file.
 Event payload strings are redacted before their 16 KiB storage cap. The writer
