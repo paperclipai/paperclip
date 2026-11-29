@@ -86,6 +86,28 @@ describe("S3 run log store", () => {
     expect(page).toEqual({ content: "*******", nextOffset: offset + 7 });
   });
 
+  it("redacts the aligned object log record before returning a page inside userinfo", async () => {
+    const m = memory();
+    const store = createObjectRunLogStore({ provider: m.provider, keyPrefix: "logs",
+      assertWriterAuthority: async () => undefined });
+    const handle = await store.begin(input);
+    await store.append(handle, { ...event(1), chunk: "first record" });
+    await store.append(handle, {
+      ...event(2),
+      chunk: "postgres://worker:synthetic-password@db.example.test/app complete",
+    });
+    const full = await store.read(handle);
+    const offset = full.content.indexOf("synthetic-password") + 3;
+    expect(offset).toBeGreaterThan(3);
+    const options = { offset, limitBytes: 8, alignStartToRecord: true };
+    const raw = await store.read(handle, options);
+    const protectedRead = await store.read(handle, { ...options, redactPostgresCredentials: true });
+    expect(protectedRead.nextOffset).toBe(raw.nextOffset);
+    expect(Buffer.byteLength(protectedRead.content)).toBe(Buffer.byteLength(raw.content));
+    expect(protectedRead.content).toContain('"chunk":"postgres://');
+    expect(protectedRead.content).not.toMatch(/worker|synthetic-password/);
+  });
+
   it("removes every object of a finalized log and stays removable", async () => {
     const m = memory(), store = createObjectRunLogStore({ provider: m.provider, keyPrefix: "logs",
       assertWriterAuthority: async () => undefined });
