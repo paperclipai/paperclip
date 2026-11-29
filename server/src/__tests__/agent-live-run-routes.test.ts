@@ -976,7 +976,7 @@ describe("agent live run routes", () => {
 
   it.each(["board", "agent"])("masks historical event payload keys for a %s reader", async (actorType) => {
     const urlKey = "postgres://worker:synthetic-password@db.example.test/app?sslpassword=synthetic-query-secret";
-    mockHeartbeatService.getRun.mockResolvedValueOnce({
+    mockHeartbeatService.getRun.mockResolvedValue({
       id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       companyId: "company-1",
       agentId: routeAgentId,
@@ -1002,7 +1002,7 @@ describe("agent live run routes", () => {
 
   it("replaces a registered full URL before sanitizing historical events", async () => {
     const registered = "postgres://worker:synthetic-password@db.example.test/app?sslpassword=synthetic-query-secret";
-    mockHeartbeatService.getRun.mockResolvedValueOnce({
+    mockHeartbeatService.getRun.mockResolvedValue({
       id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       companyId: "company-1",
       agentId: routeAgentId,

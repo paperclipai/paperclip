@@ -15,6 +15,7 @@ describe("heartbeat run output", () => {
     });
     const tx = { update: () => ({ set: () => ({ where: async () => [] }) }) };
     const db = {
+      update: tx.update,
       transaction: async (fn: (value: typeof tx) => Promise<unknown>) => fn(tx),
     } as unknown as Db;
     const run = {
@@ -75,6 +76,7 @@ describe("heartbeat run output", () => {
     });
     const tx = { update: () => ({ set: () => ({ where: async () => [] }) }) };
     const db = {
+      update: tx.update,
       transaction: async (fn: (value: typeof tx) => Promise<unknown>) => fn(tx),
     } as unknown as Db;
     const run = {
