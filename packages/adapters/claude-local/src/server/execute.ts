@@ -1286,7 +1286,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ? "model_refusal"
         : null;
       const tokenRejection = failed && resolvedErrorCode === "claude_auth_required"
-        ? claudeSubscriptionTokenRejection({ parsed, subscriptionToken: Boolean(effectiveEnv.CLAUDE_CODE_OAUTH_TOKEN) && !isBedrockAuth(effectiveEnv) })
+        ? claudeSubscriptionTokenRejection({ parsed, subscriptionToken: Boolean(modelEnv.CLAUDE_CODE_OAUTH_TOKEN) && !isBedrockAuth(modelEnv) })
         : null;
       const mergedResultJson: Record<string, unknown> = {
         ...parsed,
