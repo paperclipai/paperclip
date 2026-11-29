@@ -729,7 +729,7 @@ describe("claude remote execution", () => {
       const run = async (env: Record<string, string>) => {
         runChildProcess.mockResolvedValueOnce({
           exitCode: 1, signal: null, timedOut: false, stderr: "", pid: 123, startedAt: new Date().toISOString(),
-          stdout: JSON.stringify({ type: "result", session_id: "claude-session-1", is_error: true, api_error_status: 401, result: "Failed to authenticate. API Error: 401 Invalid bearer token" }),
+          stdout: JSON.stringify({ type: "result", session_id: "claude-session-1", is_error: true, api_error_status: 401, api_error_origin: "first_party", result: "Failed to authenticate. API Error: 401 OAuth access token is invalid." }),
         });
         return (await executeWithModel("paperclip-claude-remote-refused-", { env })).result;
       };

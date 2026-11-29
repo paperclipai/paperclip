@@ -83,15 +83,15 @@ describe("detectClaudeLoginRequired", () => {
     expect(
       detectClaudeLoginRequired({ parsed, stdout: "", stderr: "" }).requiresLogin,
     ).toBe(true);
-    const refused = { ...parsed, api_error_status: 401 };
+    const refused = { ...parsed, api_error_status: 401, api_error_origin: "first_party" };
     expect(claudeSubscriptionTokenRejection({ parsed: refused, subscriptionToken: true })).toMatchObject({
       provider: "anthropic", category: "authentication", retryability: "requires_action", httpStatus: 401,
       message: "Claude refused the subscription token of this run.",
     });
     expect(claudeSubscriptionTokenRejection({ parsed: refused, subscriptionToken: false })).toBeNull();
     expect(claudeSubscriptionTokenRejection({ parsed: { ...parsed, api_error_status: 503 }, subscriptionToken: true })).toBeNull();
-    expect(claudeSubscriptionTokenRejection({ parsed: { is_error: true, result: "Failed to authenticate. API Error: 403 Forbidden" }, subscriptionToken: true })).toMatchObject({ httpStatus: 403 });
-    for (const result of [parsed.result, "Failed to authenticate with the MCP server", "Failed to authenticate. API Error: 503 Service Unavailable"]) {
+    expect(claudeSubscriptionTokenRejection({ parsed: { ...refused, api_error_origin: undefined }, subscriptionToken: true })).toBeNull();
+    for (const result of [parsed.result, "Failed to authenticate with the MCP server. API Error: 401 Unauthorized", "Failed to authenticate. API Error: 503 Service Unavailable"]) {
       expect(claudeSubscriptionTokenRejection({ parsed: { is_error: true, result }, subscriptionToken: true })).toBeNull();
     }
   });
