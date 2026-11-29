@@ -239,10 +239,8 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     const login = startLocalBrowserLogin("openai", home);
     let pid = 0;
     await vi.waitFor(async () => { pid = Number(await readFile(path.join(home, "login.pid"), "utf8")); expect(pid).toBeGreaterThan(0); });
-    const kill = vi.spyOn(ChildProcess.prototype, "kill").mockReturnValue(false)
-      .mockImplementationOnce(function (this: ChildProcess) { this.emit("error", new Error("kill EPERM")); return false; });
-    await expect(Promise.race([login.abort(), new Promise(resolve => setTimeout(resolve, 50, "running"))])).resolves.toBe("running");
-    kill.mockRestore();
+    vi.spyOn(ChildProcess.prototype, "kill").mockImplementationOnce(function (this: ChildProcess) { this.emit("error", new Error("kill EPERM")); return false; });
+    await expect(login.abort()).rejects.toThrow("kill EPERM");
     await login.abort();
     expect(() => process.kill(pid, 0)).toThrow();
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });

@@ -65,7 +65,12 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "googl
   }
   const controller = new AbortController();
   let exited: Promise<void> | undefined;
-  const state: LocalBrowserLoginState = { abort: () => { controller.abort(); child?.kill("SIGTERM"); return exited; } };
+  const state: LocalBrowserLoginState = { abort: () => {
+    controller.abort();
+    const refused = new Promise<never>((_resolve, reject) => { child?.once("error", (error) => { if (child?.pid) reject(error); }); });
+    child?.kill("SIGTERM");
+    return exited && Promise.race([exited, refused]);
+  } };
   const args = provider === "anthropic" ? ["setup-token"] : ["login", "--device-auth"];
   let child: ChildProcessWithoutNullStreams | null = null;
   const driver = {
