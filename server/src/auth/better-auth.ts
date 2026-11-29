@@ -238,10 +238,28 @@ export function resolveWorkspaceHandoffIdentity(
   };
 }
 
+/**
+ * Google sign-in, when the operator configured both halves of the OAuth pair.
+ *
+ * Returns `null` when the provider is not fully configured, which keeps the
+ * login screen on email+password instead of offering a button that can never
+ * complete the handshake.
+ */
+export function resolveGoogleSocialProvider(config: Config): {
+  clientId: string;
+  clientSecret: string;
+} | null {
+  const clientId = config.authSocialGoogleClientId?.trim();
+  const clientSecret = config.authSocialGoogleClientSecret?.trim();
+  if (!clientId || !clientSecret) return null;
+  return { clientId, clientSecret };
+}
+
 export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins: string[]): BetterAuthInstance {
   const baseUrl = config.authBaseUrlMode === "explicit" ? config.authPublicBaseUrl : undefined;
   const publicUrl = process.env.PAPERCLIP_PUBLIC_URL?.trim() || baseUrl;
   const managedRuntimePublicUrl = process.env.PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL?.trim() || undefined;
+  const googleSocial = resolveGoogleSocialProvider(config);
   const secret = process.env.BETTER_AUTH_SECRET ?? process.env.PAPERCLIP_AGENT_JWT_SECRET;
   if (!secret) {
     throw new Error(
@@ -275,6 +293,29 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
       requireEmailVerification: false,
       disableSignUp: config.authDisableSignUp,
     },
+    // Social sign-in. Google is the only provider today; it stays off unless
+    // the operator configured the full OAuth pair (see resolveGoogleSocialProvider).
+    // Better Auth builds the provider from these options, so the operator's
+    // client id and secret are injected here instead of being read from the
+    // process environment by the provider factory.
+    ...(googleSocial
+      ? {
+          socialProviders: {
+            google: {
+              clientId: googleSocial.clientId,
+              clientSecret: googleSocial.clientSecret,
+            },
+          },
+          // A Google sign-in for an email that already has a password account
+          // links the two instead of failing, so an operator can invite a
+          // teammate who already has one. Emails are never merged across
+          // providers: the address has to match exactly.
+          accountLinking: {
+            trustedProviders: ["google"],
+            allowDifferentEmails: false,
+          },
+        }
+      : {}),
     rateLimit: buildBetterAuthRateLimitOptions({
       deploymentMode: config.deploymentMode,
       deploymentExposure: config.deploymentExposure,

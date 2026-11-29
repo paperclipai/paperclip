@@ -41,6 +41,29 @@ export function AuthPage() {
     queryFn: () => authApi.getSession(),
     retry: false,
   });
+  // Which social sign-in buttons this instance offers. An instance without a
+  // configured provider answers with an empty list and keeps email+password as
+  // the only way in.
+  const socialProvidersQuery = useQuery({
+    queryKey: queryKeys.auth.socialProviders,
+    queryFn: () => authApi.listSocialProviders(),
+    retry: false,
+    staleTime: 5 * 60_000,
+  });
+  const socialProviders = socialProvidersQuery.data ?? [];
+  const socialMutation = useMutation({
+    mutationFn: async (providerId: string) => {
+      const result = await authApi.signInSocial({
+        provider: providerId,
+        callbackURL: nextPath,
+      });
+      if (!result.url) throw new Error("The provider did not return a sign-in URL.");
+      window.location.assign(result.url);
+    },
+    onError: (err) => {
+      setError(err instanceof Error ? err.message : "Could not start the sign-in.");
+    },
+  });
 
   useEffect(() => {
     if (session) {
@@ -203,6 +226,31 @@ export function AuthPage() {
                   : "Create Account"}
             </Button>
           </form>
+
+          {socialProviders.length > 0 && (
+            <div className="mt-6 space-y-3">
+              <div className="flex items-center gap-3 text-xs text-muted-foreground">
+                <span className="h-px flex-1 bg-border" />
+                <span>or</span>
+                <span className="h-px flex-1 bg-border" />
+              </div>
+              {socialProviders.map((provider) => (
+                <Button
+                  key={provider.id}
+                  type="button"
+                  variant="outline"
+                  className="w-full"
+                  disabled={socialMutation.isPending}
+                  onClick={() => {
+                    setError(null);
+                    socialMutation.mutate(provider.id);
+                  }}
+                >
+                  Continue with {provider.label}
+                </Button>
+              ))}
+            </div>
+          )}
 
           <div className="mt-5 text-sm text-muted-foreground">
             {mode === "sign_in" ? "Need an account?" : "Already have an account?"}{" "}

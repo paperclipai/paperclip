@@ -590,6 +590,7 @@ export const queryKeys = {
   },
   auth: {
     session: ["auth", "session"] as const,
+    socialProviders: ["auth", "social-providers"] as const,
   },
   inboxAgentPolicy: {
     mine: (companyId: string) =>

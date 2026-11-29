@@ -1,7 +1,9 @@
 import {
   authSessionSchema,
+  authSocialProvidersResponseSchema,
   currentUserProfileSchema,
   type AuthSession,
+  type AuthSocialProvider,
   type CurrentUserProfile,
   type UpdateCurrentUserProfile,
 } from "@paperclipai/shared";
@@ -173,6 +175,39 @@ export const authApi = {
 
   signInEmail: async (input: { email: string; password: string }) => {
     await authPost("/sign-in/email", input);
+  },
+
+  /**
+   * The social sign-in providers this instance offers. The login screen reads
+   * it before rendering: an empty list means email+password is the only way in.
+   */
+  listSocialProviders: async (): Promise<AuthSocialProvider[]> => {
+    const res = await fetch("/api/auth/providers", {
+      credentials: "include",
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) return [];
+    const payload = await readApiJson<unknown>(res);
+    const parsed = authSocialProvidersResponseSchema.safeParse(payload);
+    return parsed.success ? parsed.data.providers : [];
+  },
+
+  /**
+   * Starts a social sign-in handshake. Better Auth answers with the provider
+   * URL to navigate to; the browser then completes the round trip there.
+   */
+  signInSocial: async (input: {
+    provider: string;
+    callbackURL?: string;
+    errorCallbackURL?: string;
+  }): Promise<{ url?: string; redirect?: boolean }> => {
+    const payload = await authPost("/sign-in/social", {
+      provider: input.provider,
+      ...(input.callbackURL ? { callbackURL: input.callbackURL } : {}),
+      ...(input.errorCallbackURL ? { errorCallbackURL: input.errorCallbackURL } : {}),
+    });
+    const body = (payload ?? {}) as { url?: string; redirect?: boolean };
+    return { url: body.url, redirect: body.redirect };
   },
 
   signUpEmail: async (input: { name: string; email: string; password: string }) => {

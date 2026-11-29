@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { authUsers } from "@paperclipai/db";
 import {
   authSessionSchema,
+  authSocialProvidersResponseSchema,
   currentUserProfileSchema,
   updateCurrentUserProfileSchema,
 } from "@paperclipai/shared";
@@ -35,8 +36,17 @@ async function loadCurrentUserProfile(db: Db, userId: string) {
   });
 }
 
-export function authRoutes(db: Db) {
+export function authRoutes(db: Db, opts?: { socialProviders?: Array<{ id: string; label: string }> }) {
   const router = Router();
+
+  // Which social sign-in providers this instance offers. The browser reads it
+  // before rendering the login form: no providers means email+password is the
+  // only way in, and the screen must not offer a social button.
+  router.get("/providers", (_req, res) => {
+    res.json(authSocialProvidersResponseSchema.parse({
+      providers: opts?.socialProviders ?? [],
+    }));
+  });
 
   router.get("/get-session", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {

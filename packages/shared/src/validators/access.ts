@@ -192,6 +192,24 @@ export const currentUserProfileSchema = z.object({
 
 export type CurrentUserProfile = z.infer<typeof currentUserProfileSchema>;
 
+/** A social sign-in provider the instance offers on its login screen. */
+export const authSocialProviderSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+});
+export type AuthSocialProvider = z.infer<typeof authSocialProviderSchema>;
+
+/**
+ * The social providers this instance offers. The browser reads it to decide
+ * whether to render a "Continue with X" button: an instance without social
+ * providers configured answers with an empty list and keeps email+password as
+ * the only way in.
+ */
+export const authSocialProvidersResponseSchema = z.object({
+  providers: z.array(authSocialProviderSchema),
+});
+export type AuthSocialProvidersResponse = z.infer<typeof authSocialProvidersResponseSchema>;
+
 export const authSessionSchema = z.object({
   session: z.object({
     id: z.string().min(1),

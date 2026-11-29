@@ -537,6 +537,8 @@ export async function createApp(
     pluginWorkerManager?: PluginWorkerManager;
     decisionServiceOptions: DecisionServiceOptions;
     betterAuthHandler?: express.RequestHandler;
+    /** Social sign-in providers this instance offers on its login screen. */
+    authSocialProviders?: Array<{ id: string; label: string }>;
     resolveSession?: (
       req: ExpressRequest,
     ) => Promise<BetterAuthSessionResult | null>;
@@ -668,7 +670,7 @@ export async function createApp(
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
   app.use(skillAccessRequestContext);
-  app.use("/api/auth", authRoutes(db));
+  app.use("/api/auth", authRoutes(db, { socialProviders: opts.authSocialProviders }));
   if (opts.betterAuthHandler) {
     app.all("/api/auth/{*authPath}", opts.betterAuthHandler);
   }

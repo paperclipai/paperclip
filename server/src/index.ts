@@ -728,6 +728,7 @@ async function startServerWithDatabaseTeardown(
   
   let authReady = config.deploymentMode === "local_trusted";
   let betterAuthHandler: RequestHandler | undefined;
+  let authSocialProviders: Array<{ id: string; label: string }> = [];
   let resolveSession:
     | ((req: ExpressRequest) => Promise<BetterAuthSessionResult | null>)
     | undefined;
@@ -757,6 +758,7 @@ async function startServerWithDatabaseTeardown(
       deriveAuthTrustedOrigins,
       resolveBetterAuthSession,
       resolveBetterAuthSessionFromHeaders,
+      resolveGoogleSocialProvider,
     } = await import("./auth/better-auth.js");
     const derivedTrustedOrigins = deriveAuthTrustedOrigins(config, { listenPort });
     const envTrustedOrigins = (process.env.BETTER_AUTH_TRUSTED_ORIGINS ?? "")
@@ -778,6 +780,10 @@ async function startServerWithDatabaseTeardown(
     );
     const auth = createBetterAuthInstance(db as any, config, effectiveTrustedOrigins);
     betterAuthHandler = createBetterAuthHandler(auth);
+    // The login screen asks the server which social buttons it may offer.
+    authSocialProviders = resolveGoogleSocialProvider(config)
+      ? [{ id: "google", label: "Google" }]
+      : [];
     resolveSession = (req) => resolveBetterAuthSession(auth, req);
     resolveSessionFromHeaders = (headers) => resolveBetterAuthSessionFromHeaders(auth, headers);
     await initializeBoardClaimChallenge(db as any, { deploymentMode: config.deploymentMode });
@@ -971,6 +977,7 @@ async function startServerWithDatabaseTeardown(
     announcements: { enabled: config.announcementsEnabled, feedUrl: config.announcementsFeedUrl },
     pluginMigrationDb: pluginMigrationDb as any,
     betterAuthHandler,
+    authSocialProviders,
     resolveSession,
     pluginWorkerManager,
     decisionServiceOptions,
