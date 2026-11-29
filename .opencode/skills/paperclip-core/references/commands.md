@@ -75,7 +75,7 @@ with an automatic full local run.
 | --- | --- |
 | `npx paperclipai <command>` | Safe default; passes arguments as inert `argv` |
 | `node cli/node_modules/tsx/dist/cli.mjs cli/src/index.ts <command>` | Run local CLI source safely |
-| `pnpm paperclipai <literal-command>` | Only fully literal lifecycle/setup commands; allowlisted in `server/src/__tests__/cli-invocation-safety.test.ts` |
+| `pnpm paperclipai` (fully literal lifecycle/setup commands) | Only entries in the exact allowlist in `server/src/__tests__/cli-invocation-safety.test.ts` |
 | `pnpm exec paperclipai …` | Broken: the root workspace does not link the binary |
 
 **Never** pass content-bearing values through `pnpm paperclipai` or `pnpm run <script> -- <args>`.

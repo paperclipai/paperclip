@@ -16,7 +16,7 @@ Static and dry-run validation of the OpenCode skill collection in `.opencode/`.
 | Skills | 13 |
 | `SKILL.md` files | 13 |
 | Reference files | 27 |
-| Cited repository paths checked | 469 |
+| Cited repository paths checked | 470 |
 | Relative links checked | 27 |
 | Command lines checked | 220 |
 | Unresolved paths or links | 0 |
@@ -94,8 +94,8 @@ All six findings were re-verified against the source before editing, and every c
 
 Post-fix audit:
 
-- 13/13 `SKILL.md` files retain `name` + `description`, the six-section order, and 102–122 lines.
-- 469 cited paths and 27 relative links resolve; 220 command lines match manifests/scripts/CLI groups.
+- 13/13 `SKILL.md` files retain `name` + `description`, the six-section order, and 102–123 lines.
+- 470 cited paths and 27 relative links resolve; 220 command lines match manifests/scripts/CLI groups.
 - `grep` finds zero occurrences of the four stale forms above in `.opencode/skills/` and
   `.opencode/SKILLS_INDEX.md`.
 - `git diff --name-only HEAD` lists only `.opencode/` files.
@@ -106,7 +106,7 @@ Method: extract inline-code tokens that look like repository paths, strip `:line
 then require the file or directory to exist. Also resolve every relative Markdown link against its own
 file's directory.
 
-- **469** repository paths checked across `SKILL.md`, frontmatter descriptions, and `references/` files.
+- **470** repository paths checked across `SKILL.md`, frontmatter descriptions, and `references/` files.
 - **0** missing.
 - **27** relative links checked; **0** broken.
 - `.opencode/SKILLS_INDEX.md`: **140** additional path citations checked; **0** missing.

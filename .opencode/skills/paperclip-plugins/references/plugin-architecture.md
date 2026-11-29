@@ -119,11 +119,13 @@ Never store credentials or large blobs in state; use secrets references and exte
 
 ## 6. Jobs, webhooks, tools, connectors
 
-- **Jobs** (`jobs.schedule`): declare `key`, `name`, `schedule` (cron/interval), timeout, and payload;
-  handle lifecycle states and overlap policy in the handler. The scheduler
-  (`plugin-job-coordinator.ts`, `plugin-job-scheduler.ts`) owns timing and durable work.
-- **Webhooks** (`webhooks.receive`): declare `key`, `path`, methods, and auth mode; the host verifies the
-  signature before dispatch and records delivery. `/api/plugins/:pluginId/webhooks/:endpointKey`.
+- **Jobs** (`jobs.schedule`): declare `jobKey`, `displayName`, optional `description`, and optional cron
+  `schedule`; register the same `jobKey` with `ctx.jobs.register`. The scheduler
+  (`plugin-job-coordinator.ts`, `plugin-job-scheduler.ts`) owns timing, overlap, and durable work. The
+  manifest accepts no interval, timeout, or payload fields.
+- **Webhooks** (`webhooks.receive`): declare `endpointKey`, `displayName`, and optional `description`; the
+  host verifies the signature before dispatch and records delivery at
+  `/api/plugins/:pluginId/webhooks/:endpointKey`. Manifest declarations carry no methods or auth mode.
 - **Agent tools** (`agent.tools.register`): declared in the manifest, executed through
   `plugin-tool-registry.ts` / `plugin-tool-dispatcher.ts`. Tool results are untrusted model input; bound
   size and sanitize.

@@ -50,26 +50,26 @@ doc/CLI.md                          CLI reference (auth, safety, commands)
 ## Verified commands
 
 ```bash
-pnpm paperclipai --help
-pnpm paperclipai doctor --repair
-pnpm paperclipai onboard -y
-pnpm paperclipai run
-pnpm paperclipai install --version <v>
-pnpm paperclipai update --check
-pnpm paperclipai channels --json
-pnpm paperclipai service status
-pnpm paperclipai service restart
-pnpm paperclipai service logs
-pnpm paperclipai env
-pnpm paperclipai configure -s database
-pnpm paperclipai db:backup --json
-pnpm paperclipai env-lab up
-pnpm paperclipai worktree init
-pnpm paperclipai heartbeat run -a <agentId> --source on_demand --trigger manual
-pnpm paperclipai issue list -C <companyId>
-pnpm paperclipai agent list -C <companyId>
-pnpm paperclipai skills browse
-pnpm paperclipai plugin list
+npx paperclipai --help
+npx paperclipai doctor --repair
+npx paperclipai onboard --yes
+npx paperclipai run
+npx paperclipai install --version <v>
+npx paperclipai update --check
+npx paperclipai channels --json
+npx paperclipai service status
+npx paperclipai service restart
+npx paperclipai service logs
+npx paperclipai env
+npx paperclipai configure --section database
+npx paperclipai db:backup --json
+npx paperclipai env-lab up
+npx paperclipai worktree init
+npx paperclipai heartbeat run -a <agentId> --source on_demand --trigger manual
+npx paperclipai issue list -C <companyId>
+npx paperclipai agent list -C <companyId>
+npx paperclipai skills browse
+npx paperclipai plugin list
 pnpm exec vitest run --config cli/vitest.config.ts cli/src/__tests__/access-parity.test.ts
 pnpm --filter paperclipai typecheck
 pnpm --filter paperclipai build

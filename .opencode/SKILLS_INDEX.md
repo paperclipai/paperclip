@@ -146,7 +146,7 @@ Load a skill explicitly with `@paperclip-issues`, or ask a question whose intent
 were actually executed, and the environment limits that prevented heavier verification (no pnpm or
 `node_modules` in the authoring sandbox; Node 22 versus the repo's `>=24.11.0` policy).
 
-Summary of the final run: 13 skills, 27 reference files, 469 cited repository paths, 27 relative links,
+Summary of the final run: 13 skills, 27 reference files, 470 cited repository paths, 27 relative links,
 and 220 command lines validated with 0 errors. Six read-only repository checks ran successfully
 (`check-no-git-push`, `check-node-version-policy`, `check-forbidden-tokens`, `check-token-gates`,
 `check-module-boundaries`, `check-maps`). No skill content lives outside `.opencode/`.

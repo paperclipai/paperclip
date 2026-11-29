@@ -119,10 +119,14 @@ export default definePlugin({
       // ctx.config.get() returns Record<string, unknown>; narrow before resolving.
       const tokenRef = readSecretRef(config.tokenRef, "tokenRef");
       const token = await ctx.secrets.resolve(tokenRef, { companyId, configPath: "tokenRef" });
+      const payload = event.payload;
+      if (typeof payload !== "object" || payload === null) return;
+      const title = "title" in payload ? payload.title : undefined;
+      if (typeof title !== "string") return;
       await ctx.http.fetch("https://api.example.com/issues", {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ title: event.payload.title }),
+        body: JSON.stringify({ title }),
       });
     });
     ctx.jobs.register("nightly-sync", async (job) => {
