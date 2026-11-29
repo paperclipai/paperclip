@@ -99,11 +99,13 @@ describe("Claude subscription renewal through the managed runtime", () => {
 
   it.each(["legacy", "fresh"])("passes through a %s token without network access", async kind => {
     const value = kind === "legacy" ? "legacy-token" : document(Date.now() + 28800_000);
-    const { service, row, state } = await connect(value);
+    const { service, row, state, secretId, owner } = await connect(value);
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network"));
     expect(await service.credential(row)).toBe(kind === "legacy" ? value : "old-access");
     expect((await state()).latestVersion).toBe(1);
     expect(fetchSpy).not.toHaveBeenCalled();
+    await secretService(db).rotate(secretId, { value: JSON.stringify({ claudeAiOauth: { accessToken: "access", refreshToken: "refresh-must-stay-in-the-vault" } }) }, { userId: owner });
+    await expect(service.credential(row)).rejects.toThrow("Reconnect this AI account");
   });
 
   it.each([true, false])("keeps a valid token on a temporary outage (expired=%s)", async expired => {

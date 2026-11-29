@@ -104,6 +104,7 @@ export async function refreshClaudeSubscription(
         pendingExchanges.delete(key);
         if (result.reauth) throw aiConnectionConfigurationFailure("ai_connection_unavailable", "Sign in again to restore this AI connection.", { connectionId: row.connection.id });
         const credential = parseStoredClaudeOauth(result.value!);
+        if (!credential && result.value!.trimStart().startsWith("{")) throw aiConnectionConfigurationFailure("ai_connection_unavailable", "Reconnect this AI account", { connectionId: row.connection.id });
         if (result.recovered && credential && claudeRefreshDue(credential) && !recheckedRecovery) {
           // First commit the retained pair. It may have expired during a vault
           // outage; renew its saved refresh token before handing it to a run.
