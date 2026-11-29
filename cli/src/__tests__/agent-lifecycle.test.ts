@@ -161,7 +161,10 @@ describe("agent lifecycle commands", () => {
       ["DELETE", `http://localhost:3100/api/agents/${AGENT_ID}/instructions-bundle/file?path=AGENTS.md`],
     ]);
     const putBodies = fetchMock.mock.calls.filter((call) => call[1]?.method === "PUT").map((call) => JSON.parse(call[1].body));
-    expect(putBodies).toMatchObject([{ baseRevisionId: REVISION_ID }, { baseHash: null }]);
+    expect(putBodies).toEqual([
+      { path: "AGENTS.md", content: "hello", baseRevisionId: REVISION_ID, clearLegacyPromptTemplate: false },
+      { path: "notes.md", content: "hi", baseHash: null, clearLegacyPromptTemplate: false },
+    ]);
   });
 
   it("grants and revokes one permission without replacing the grant list", async () => {

@@ -609,6 +609,7 @@ npx paperclipai agent instructions-bundle <agent-id>
 npx paperclipai agent instructions-bundle:update <agent-id> --payload-json '{"mode":"managed"}'
 npx paperclipai agent instructions-file:get <agent-id> --path AGENTS.md
 npx paperclipai agent instructions-file:put <agent-id> --path AGENTS.md --content-file ./AGENTS.md --base-revision-id <revision-id>
+npx paperclipai agent instructions-file:put <agent-id> --path notes.md --content-file ./notes.md --base-hash <content-hash>
 npx paperclipai agent instructions-file:delete <agent-id> --path AGENTS.md --yes
 ```
 
