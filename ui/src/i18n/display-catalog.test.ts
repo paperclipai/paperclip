@@ -38,5 +38,15 @@ describe("display catalogs", () => {
       }
       expect(errors).toEqual([]);
     });
+
+    it(`${path} lists every English key that is also another entry's translation`, () => {
+      // The DOM fallback never translates text equal to a translation, so these
+      // keys translate only where the source wraps them in displayText().
+      // Check each new one is never shown raw outside JSX, then add it here.
+      const translatedAtSourceOnly = ["Invite", "Mon"];
+      const outputs = new Set(Object.values(catalog).map((value) => String(value).replace(/\s+/g, " ").trim()));
+      const ambiguous = Object.keys(catalog).filter((source) => outputs.has(source) && catalog[source] !== source);
+      expect(ambiguous.sort()).toEqual(translatedAtSourceOnly);
+    });
   }
 });

@@ -2,6 +2,7 @@
 
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { ScheduleEditor } from "../components/ScheduleEditor";
 import { IssueStatusBadge } from "../components/StatusBadge";
 import { getStatusIconLabel } from "../components/StatusIcon";
 import { formatStoppedAge } from "../lib/blockedInbox";
@@ -47,5 +48,10 @@ describe("initDisplayLanguage with a saved French choice", () => {
       "Bloqué · 2 blocages nécessitent une intervention ; 1 couvert(s) par un travail en cours",
     );
     expect(getStatusIconLabel("blocked")).toBe("Bloqué");
+    // "Mon" is also the French output of "My", so the DOM fallback leaves it as
+    // is; the weekday buttons must therefore translate at the source.
+    const weekly = renderToStaticMarkup(<ScheduleEditor value="0 10 * * 1" onChange={() => {}} />);
+    expect(weekly).toContain(">Lun<");
+    expect(weekly).not.toContain(">Mon<");
   });
 });

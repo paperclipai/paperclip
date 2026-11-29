@@ -89,7 +89,10 @@ export function createDomTranslator(catalog: DisplayCatalog): DomTextTranslator 
   return (raw: string) => {
     const text = raw.replace(/\s+/g, " ").trim();
     if (text.length < 2 || !/[A-Za-z]{2}/.test(text)) return null;
-    if (translatedOutputs.has(text) && !hasOwn(catalog, text)) return null;
+    // Text equal to a translation is build-time output: never translate it again,
+    // even when it is also an English key ("Prompt" -> "Invite" -> "Inviter").
+    // English labels with that shape must be translated at the source instead.
+    if (translatedOutputs.has(text)) return null;
     let translated = cache.get(text);
     if (translated === undefined) {
       translated = lookup(text);

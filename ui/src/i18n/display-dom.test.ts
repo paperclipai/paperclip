@@ -32,6 +32,15 @@ describe("createDomTranslator", () => {
     expect(translate("Prepare the client demo")).toBeNull();
   });
 
+  it("never translates a build-time translation a second time", () => {
+    // "Prompt" shows as "Invite" after the build step, and "Invite" is also an
+    // English key. The DOM fallback cannot tell them apart, so it must keep it.
+    const translate = createDomTranslator({ Prompt: "Invite", Invite: "Inviter", My: "Mon", Mon: "Lun" });
+    expect(translate("Invite")).toBeNull();
+    expect(translate("Mon")).toBeNull();
+    expect(translate("Prompt")).toBe("Invite");
+  });
+
   it("translates counted nouns only through catalog entries", () => {
     const translate = createDomTranslator(catalog);
     expect(translate("3 tasks")).toBe("3 tâches");
