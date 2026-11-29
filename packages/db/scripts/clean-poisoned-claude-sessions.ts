@@ -28,7 +28,7 @@ import os from "node:os";
 import path from "node:path";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { createDb } from "../src/client.js";
-import { agentTaskSessions } from "../src/schema/index.js";
+import { agentTaskSessions, agents } from "../src/schema/index.js";
 
 const CLAUDE_ADAPTER_TYPE = "claude_local";
 
@@ -96,6 +96,20 @@ export function resolveClaudeConfigDir(env: NodeJS.ProcessEnv = process.env, ove
     return path.resolve(fromEnv);
   }
   return path.join(os.homedir(), ".claude");
+}
+
+export function agentClaudeConfigDir(adapterConfig: unknown): string | undefined {
+  if (!adapterConfig || typeof adapterConfig !== "object") return undefined;
+  const env = (adapterConfig as Record<string, unknown>).env;
+  if (!env || typeof env !== "object") return undefined;
+  const binding = (env as Record<string, unknown>).CLAUDE_CONFIG_DIR;
+  const value =
+    typeof binding === "string"
+      ? binding
+      : binding && typeof binding === "object" && (binding as Record<string, unknown>).type === "plain"
+        ? (binding as Record<string, unknown>).value
+        : undefined;
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
 export function jsonlPathFor(input: { claudeConfigDir: string; cwd: string; sessionId: string }): string {
@@ -334,6 +348,15 @@ async function main(argv: string[]): Promise<void> {
         ),
       );
 
+    const agentRows = await db
+      .select({ id: agents.id, adapterConfig: agents.adapterConfig })
+      .from(agents);
+    const claudeConfigDirByAgent = new Map<string, string>();
+    for (const agent of agentRows) {
+      const dir = agentClaudeConfigDir(agent.adapterConfig);
+      if (dir) claudeConfigDirByAgent.set(agent.id, dir);
+    }
+
     log(
       `Scanning ${rows.length} claude_local rows; claudeConfigDir=${claudeConfigDir}; dryRun=${args.dryRun}`,
     );
@@ -343,7 +366,7 @@ async function main(argv: string[]): Promise<void> {
       summary.scanned += 1;
       const input = extractSessionParams(row);
       const classification = classifyRow(input, {
-        claudeConfigDir,
+        claudeConfigDir: claudeConfigDirByAgent.get(row.agentId) ?? claudeConfigDir,
         readJsonl: readJsonlSafe,
       });
       switch (classification.kind) {

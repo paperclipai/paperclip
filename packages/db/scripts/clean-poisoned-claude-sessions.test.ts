@@ -1,6 +1,7 @@
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  agentClaudeConfigDir,
   classifyJsonlText,
   classifyRow,
   encodeClaudeCwd,
@@ -102,6 +103,34 @@ describe("resolveClaudeConfigDir", () => {
   it("falls back to ~/.claude when no override and no env var", () => {
     const result = resolveClaudeConfigDir({} as NodeJS.ProcessEnv);
     expect(result.endsWith(`${path.sep}.claude`)).toBe(true);
+  });
+});
+
+describe("agentClaudeConfigDir", () => {
+  it("reads a plain string value", () => {
+    expect(agentClaudeConfigDir({ env: { CLAUDE_CONFIG_DIR: "/srv/agent-a" } })).toBe("/srv/agent-a");
+  });
+  it("reads a plain binding value", () => {
+    expect(
+      agentClaudeConfigDir({ env: { CLAUDE_CONFIG_DIR: { type: "plain", value: " /srv/agent-b " } } }),
+    ).toBe("/srv/agent-b");
+  });
+  it("ignores secret references", () => {
+    expect(
+      agentClaudeConfigDir({
+        env: { CLAUDE_CONFIG_DIR: { type: "secret_ref", secretId: "00000000-0000-0000-0000-000000000000" } },
+      }),
+    ).toBeUndefined();
+    expect(
+      agentClaudeConfigDir({ env: { CLAUDE_CONFIG_DIR: { type: "user_secret_ref", key: "CLAUDE_DIR" } } }),
+    ).toBeUndefined();
+  });
+  it("returns undefined when the value is missing or blank", () => {
+    expect(agentClaudeConfigDir(null)).toBeUndefined();
+    expect(agentClaudeConfigDir({})).toBeUndefined();
+    expect(agentClaudeConfigDir({ env: {} })).toBeUndefined();
+    expect(agentClaudeConfigDir({ env: { CLAUDE_CONFIG_DIR: "  " } })).toBeUndefined();
+    expect(agentClaudeConfigDir({ env: { CLAUDE_CONFIG_DIR: { type: "plain", value: "" } } })).toBeUndefined();
   });
 });
 
