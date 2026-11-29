@@ -900,17 +900,20 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
         agentAdapter: run.agentAdapter ?? "unknown" });
     }
   }
+  // Reconciliation can retain a no-replay hold without workspace-repair fields.
+  // Let the canonical blocker decide eligibility instead of restricting this
+  // probe to restore holds or interpreting automaticRecovery evidence here.
   const offered = [...result].flatMap(([issueId, presentation]) => presentation?.canRetry ? [issueId] : []);
   if (offered.length) {
-    const { executionBlockerPredicate, getExecutionBlocker, restoreHoldPredicate, restoreHoldReleasedForCurrentOwnerPredicate } =
-      await import("./execution-blocker.js");
+    const { executionBlockerPredicate, getExecutionBlocker } = await import("./execution-blocker.js");
     const held = await db.selectDistinct({ issueId: issueRecoveryActions.sourceIssueId }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, offered),
-      executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()), restoreHoldPredicate()));
+      executionBlockerPredicate()));
     for (const { issueId } of held) {
       const blocker = await getExecutionBlocker(db, companyId, issueId);
       const presentation = result.get(issueId);
-      if (!presentation || !blocker || blocker.canRetry) continue;
+      if (!presentation || !blocker || blocker.canRetry !== false || !blocker.runId
+          || blocker.runId !== presentation.observedRunId) continue;
       presentation.canRetry = false;
       delete presentation.retryAction;
       if (!presentation.retryWait && blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
