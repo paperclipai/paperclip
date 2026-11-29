@@ -1938,7 +1938,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
 
   it.each([true, false].flatMap(fence => ["dispatching", "no_stage", "native_mode", "process_adapter", "runner_adapter",
     "no_adapter", "missing_boot", "current_boot", "missing_lease", "live_lease", "session", "launch", "invoked", "coordinator",
-    "cleanup", "remote",
+    "cleanup", "remote", "remote_released",
   ].map(kind => ({ fence, kind }))))(
     "holds a conversation turn cancelled before dispatch with contradictory or incomplete $kind evidence (fence: $fence)", async ({ fence, kind }) => {
       const f = await seedLegacyConversationCancelledBeforeDispatch(fence);
@@ -1966,6 +1966,9 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         heartbeatRunId: f.sourceRunId, provider: kind === "remote" ? "daytona" : "local",
         providerLeaseId: kind === "remote" ? "unverified" : null, leasePolicy: "ephemeral",
         status: "pending_cleanup", cleanupStatus: "failed" });
+      if (kind === "remote_released") await db.insert(environmentLeases).values({ companyId: f.companyId,
+        heartbeatRunId: f.sourceRunId, provider: "daytona", providerLeaseId: "released-without-receipt",
+        leasePolicy: "ephemeral", status: "expired", cleanupStatus: "success", releasedAt: new Date() });
       const blocker = await getExecutionBlocker(db, f.companyId, f.issueId);
       expect(blocker).not.toBeNull();
       expect(blocker?.canRetry ?? false).toBe(false);

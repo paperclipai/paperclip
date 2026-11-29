@@ -118,6 +118,16 @@ export function conversationRecoveryActionPredicate() {
             and ${heartbeatRuns.controllerBootId} <> ${legacyControllerBootId}
             and ${heartbeatRuns.controllerLeaseExpiresAt} <= clock_timestamp()
             and not exists (
+              select 1 from ${environmentLeases}
+              where ${environmentLeases.companyId} = ${heartbeatRuns.companyId}
+                and ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id}
+                and (coalesce(${environmentLeases.provider}, '') <> 'local'
+                  or ${environmentLeases.releasedAt} is null
+                  or ${environmentLeases.status} = 'pending_cleanup'
+                  or ${environmentLeases.cleanupStatus} = 'failed'
+                  or ${environmentLeases.metadata}->>'pendingCleanupInFlight' = 'true')
+            )
+            and not exists (
               select 1 from ${heartbeatRunEvents}
               where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId}
                 and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
