@@ -141,8 +141,8 @@ npx paperclipai issue list --company-id <companyId> --status in_progress,todo
 npx paperclipai issue create --company-id <companyId> --title "<title>" --description "<body>"
 npx paperclipai issue update <issueId> --status in_review --comment "<note>"
 npx paperclipai issue checkout <issueId> --agent-id <agentId> --expected-statuses todo,backlog,blocked
-npx paperclipai issue document:put <issueId> plan --file ./plan.md --base-revision-id <rev>
-npx paperclipai issue attachment:upload <issueId> ./artifact.png
+npx paperclipai issue document:put <issueId> plan --body-file ./plan.md --base-revision-id <rev>
+npx paperclipai issue attachment:upload <issueId> --company-id <companyId> --file ./artifact.png
 ```
 
 Check the exact flags with `npx paperclipai issue <subcommand> --help`; options evolve.
