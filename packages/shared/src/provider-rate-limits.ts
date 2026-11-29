@@ -10,6 +10,10 @@ export const PROVIDER_RATE_LIMITS_NOTICE_CATEGORY = "provider.rate_limits";
 export const PROVIDER_RATE_LIMITS_SCHEMA = "paperclip.provider.rate_limits.v1";
 export const PROVIDER_RATE_LIMITS_NOTICE_DETAIL = "rateLimits";
 export const PROVIDER_RATE_LIMITS_STATE_KEY = "providerRateLimits";
+/** ISO timestamp: provider-limit evidence before this time is ignored for the agent. */
+export const PROVIDER_LIMIT_EVIDENCE_AFTER_KEY = "providerLimitEvidenceAfter";
+/** Live quota probe after a harness or account change; scoped to {@link PROVIDER_LIMIT_EVIDENCE_AFTER_KEY}. */
+export const PROVIDER_LIMIT_ADMISSION_PROBE_KEY = "providerLimitAdmissionProbe";
 export const PROVIDER_RATE_LIMIT_WARN_PERCENT = 80;
 
 export type ProviderRateLimitProvider = "openai" | "anthropic";
@@ -155,6 +159,39 @@ export function mergeProviderRateLimitSnapshots(
 
 export function readProviderRateLimits(stateJson: Record<string, unknown> | null | undefined): ProviderRateLimitSnapshot | null {
   return parseProviderRateLimitSnapshot(stateJson?.[PROVIDER_RATE_LIMITS_STATE_KEY]);
+}
+
+export function readProviderLimitEvidenceAfter(stateJson: Record<string, unknown> | null | undefined): string | null {
+  const value = stateJson?.[PROVIDER_LIMIT_EVIDENCE_AFTER_KEY];
+  if (typeof value !== "string" || value.length === 0) return null;
+  return Number.isFinite(Date.parse(value)) ? value : null;
+}
+
+export interface ProviderLimitAdmissionProbe {
+  /** Matches the agent's current {@link PROVIDER_LIMIT_EVIDENCE_AFTER_KEY}. */
+  evidenceAfter: string;
+  checkedAt: string;
+  limited: boolean;
+  resetsAt?: string | null;
+}
+
+export function parseProviderLimitAdmissionProbe(value: unknown): ProviderLimitAdmissionProbe | null {
+  const raw = value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  if (!raw || typeof raw.evidenceAfter !== "string" || typeof raw.checkedAt !== "string" || typeof raw.limited !== "boolean") return null;
+  if (!Number.isFinite(Date.parse(raw.evidenceAfter)) || !Number.isFinite(Date.parse(raw.checkedAt))) return null;
+  const resetsAt = typeof raw.resetsAt === "string" && Number.isFinite(Date.parse(raw.resetsAt)) ? raw.resetsAt : null;
+  return { evidenceAfter: raw.evidenceAfter, checkedAt: raw.checkedAt, limited: raw.limited, resetsAt };
+}
+
+export function readProviderLimitAdmissionProbe(stateJson: Record<string, unknown> | null | undefined): ProviderLimitAdmissionProbe | null {
+  return parseProviderLimitAdmissionProbe(stateJson?.[PROVIDER_LIMIT_ADMISSION_PROBE_KEY]);
+}
+
+export function providerLimitAdmissionProbeSatisfied(
+  stateJson: Record<string, unknown> | null | undefined,
+  evidenceAfter: string,
+): boolean {
+  return readProviderLimitAdmissionProbe(stateJson)?.evidenceAfter === evidenceAfter;
 }
 
 export interface ProviderRateLimitSummary {

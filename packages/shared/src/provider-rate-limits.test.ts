@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   mergeProviderRateLimitSnapshots,
+  parseProviderLimitAdmissionProbe,
   parseProviderRateLimitSnapshot,
+  providerLimitAdmissionProbeSatisfied,
   providerRateLimitSnapshotFromNotice,
   summarizeProviderRateLimits,
   type ProviderRateLimitSnapshot,
@@ -85,5 +87,18 @@ describe("provider rate limits", () => {
     const next = { ...base, windows: [{ ...base.windows[0]!, usedPercent: 90 }], observedAt: "2026-11-05T15:20:00.000Z" };
     expect(mergeProviderRateLimitSnapshots(base, next).windows.map((w) => w.usedPercent)).toEqual([90, 41]);
     expect(mergeProviderRateLimitSnapshots(next, base)).toBe(next);
+  });
+});
+
+describe("provider limit admission probe", () => {
+  it("parses and matches the current evidence epoch", () => {
+    const probe = parseProviderLimitAdmissionProbe({
+      evidenceAfter: "2026-11-05T15:00:00.000Z",
+      checkedAt: "2026-11-05T15:01:00.000Z",
+      limited: false,
+    });
+    expect(probe?.limited).toBe(false);
+    expect(providerLimitAdmissionProbeSatisfied({ providerLimitAdmissionProbe: probe }, "2026-11-05T15:00:00.000Z")).toBe(true);
+    expect(providerLimitAdmissionProbeSatisfied({ providerLimitAdmissionProbe: probe }, "2026-11-05T16:00:00.000Z")).toBe(false);
   });
 });
