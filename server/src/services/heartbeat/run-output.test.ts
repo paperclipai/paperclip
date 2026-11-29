@@ -82,7 +82,7 @@ describe("claiming the run log during a storage outage (storage chaos ST1)", () 
   const output = (begin: () => Promise<never | { store: "s3_segments"; logRef: string }>, signal?: AbortSignal) =>
     createHeartbeatRunOutput(createRunRowDb({ ...newRunRow }), { run: newRunRow as Run, runId: "run-1", issueId: null,
       runLogStore: { begin, append: async () => 0, enqueue: async () => ({ committed: Promise.resolve(0) }), flush: async () => undefined },
-      identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value }, secretKeys: new Set(),
+      identityRedactor: { finish: () => "", chunk: (_stream, chunk) => chunk, redact: value => value }, secretKeys: new Set(),
       appendRunEvent: vi.fn(), getCurrentUserRedactionOptions: async () => ({ enabled: false }), signal });
 
   it("claims the log once the store is back instead of failing the run", async () => {
@@ -115,7 +115,7 @@ describe("claiming the run log during a storage outage (storage chaos ST1)", () 
     });
     const recorder = createHeartbeatRunOutput(db, { run: row as Run, runId: "run-1", issueId: "issue-1",
       runLogStore: { begin, append: async () => 0, enqueue: async () => ({ committed: Promise.resolve(0) }), flush: async () => undefined },
-      identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value }, secretKeys: new Set(),
+      identityRedactor: { finish: () => "", chunk: (_stream, chunk) => chunk, redact: value => value }, secretKeys: new Set(),
       appendRunEvent: appendRunEvent as never, getCurrentUserRedactionOptions: async () => ({ enabled: false }),
       assertWriterAuthority: authority });
     await runInOwnStorageScope(async () => {
@@ -153,7 +153,7 @@ async function beginAttempt(store: ReturnType<typeof createDurableRunLogStore>, 
     runId: row.id!,
     issueId: null,
     runLogStore: store,
-    identityRedactor: { chunk: (_stream, chunk) => chunk, redact: (value) => value },
+    identityRedactor: { finish: () => "", chunk: (_stream, chunk) => chunk, redact: (value) => value },
     secretKeys: new Set(),
     appendRunEvent: vi.fn(),
     getCurrentUserRedactionOptions: async () => ({ enabled: false }),
@@ -213,7 +213,7 @@ describe("heartbeat run output log recovery", () => {
           if (phase === "enqueue") throw new Error("synthetic object admission failure");
           return { committed: Promise.resolve(10) };
         }, flush: async () => undefined },
-      identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value }, secretKeys: new Set(),
+      identityRedactor: { finish: () => "", chunk: (_stream, chunk) => chunk, redact: value => value }, secretKeys: new Set(),
       appendRunEvent: events, getCurrentUserRedactionOptions: async () => ({ enabled: false }) });
     const handlers = await output.begin(row as Run);
     if (phase === "export") await handlers.onPersistedNativeLog!(1, "synthetic canonical source");
@@ -375,7 +375,7 @@ describe("object-backed diagnostic recording", () => {
         }),
         append: () => new Promise<number>((resolve) => commit.push(() => resolve(100))),
       },
-      identityRedactor: { chunk: (_stream, chunk) => chunk, redact: (value) => value },
+      identityRedactor: { finish: () => "", chunk: (_stream, chunk) => chunk, redact: (value) => value },
       secretKeys: new Set(),
       appendRunEvent: vi.fn(),
       getCurrentUserRedactionOptions: async () => ({ enabled: false }),
@@ -410,7 +410,7 @@ describe("object-backed diagnostic recording", () => {
     const appendRunEvent = vi.fn(async (_run: unknown, _event: { payload?: { reason?: string } }) => undefined);
     const output = createHeartbeatRunOutput(db, {
       run: row, runId: row.id, issueId: null, secretKeys: new Set(),
-      identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value },
+      identityRedactor: { finish: () => "", chunk: (_stream, chunk) => chunk, redact: value => value },
       runLogStore: {
         begin: async () => ({ store: "s3_segments", logRef: "company/agent/run", initialBytes: 4_000_000, initialSequence: 4,
           initialSourceCursor: 900 }),
@@ -436,7 +436,7 @@ describe("object-backed diagnostic recording", () => {
     const row = { ...newRunRow } as Run;
     const output = createHeartbeatRunOutput(createRunRowDb(row), {
       run: row, runId: row.id, issueId: null, secretKeys: new Set(),
-      identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value },
+      identityRedactor: { finish: () => "", chunk: (_stream, chunk) => chunk, redact: value => value },
       runLogStore: { begin: async () => ({ store: "local_file", logRef: "run.ndjson" }), append: async () => 0 } as never,
       appendRunEvent: vi.fn(async () => undefined) as never, getCurrentUserRedactionOptions: async () => ({ enabled: false }),
     });
@@ -455,7 +455,7 @@ describe("object-backed diagnostic recording", () => {
     });
     const output = createHeartbeatRunOutput(db, {
       run: row, runId: row.id, issueId: null, secretKeys: new Set(),
-      identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value },
+      identityRedactor: { finish: () => "", chunk: (_stream, chunk) => chunk, redact: value => value },
       runLogStore: {
         begin: async () => ({ store: "s3_segments", logRef: "company/agent/run", initialBytes: 4_000_000, initialSequence: 4,
           initialSourceCursor: 900 }),

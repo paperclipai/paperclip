@@ -30,8 +30,7 @@ export interface HeartbeatRunOutputInput {
   runId: string;
   issueId: string | null;
   runLogStore: Pick<RunLogStore, "begin" | "append" | "enqueue" | "flush"> & Partial<Pick<RunLogStore, "read" | "recordVerifiedSourcePrefix">>;
-  identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "chunk" | "redact"> &
-    Partial<Pick<ReturnType<typeof createAgentIdentityRedactor>, "finish">>;
+  identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "chunk" | "finish" | "redact">;
   secretKeys: Set<string>;
   appendRunEvent: ReturnType<typeof createHeartbeatLifecycle>["appendRunEvent"];
   getCurrentUserRedactionOptions: () => Promise<CurrentUserRedactionOptions>;
@@ -272,7 +271,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     };
     flushRunLogRedactors = async () => {
       for (const stream of ["stdout", "stderr"] as const) {
-        const tail = identityRedactor.finish?.(stream);
+        const tail = identityRedactor.finish(stream);
         if (tail) {
           const redactedTail = postgresUrlRedactor.chunk(stream, tail);
           if (redactedTail) await appendIdentityRedactedLog(stream, redactedTail);

@@ -288,7 +288,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     const warning = vi.spyOn(console, "warn");
     onTestFinished(() => { releaseAppend(); append.mockRestore(); warning.mockRestore(); });
     const output = createHeartbeatRunOutput(db, { run: f.run, runId: f.run.id, issueId: null, runLogStore: store,
-      identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value }, secretKeys: new Set(),
+      identityRedactor: { finish: () => "", chunk: (_stream, chunk) => chunk, redact: value => value }, secretKeys: new Set(),
       appendRunEvent: f.deps.appendRunEvent, getCurrentUserRedactionOptions: async () => ({ enabled: false }) });
     const handlers = await output.begin(f.run);
     await handlers.onLog("stdout", "accepted output for this exact run\n");

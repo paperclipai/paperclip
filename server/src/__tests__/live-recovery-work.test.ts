@@ -809,7 +809,7 @@ describe("residual recovery production matrix", () => {
       controllerBootId: randomUUID(), controllerLeaseExpiresAt: new Date(now.getTime() + 60 * 60_000) }).returning();
     const output = createHeartbeatRunOutput(db, { run, runId: run.id, issueId: f.issue.id,
       runLogStore: { begin: async () => ({ store: "local_file", logRef: "fixture-output.ndjson" }), append: async (_handle, event) => Buffer.byteLength(event.chunk) },
-      identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value }, secretKeys: new Set(),
+      identityRedactor: { finish: () => "", chunk: (_stream, chunk) => chunk, redact: value => value }, secretKeys: new Set(),
       appendRunEvent: async (_run, event) => { await appendHeartbeatRunEvent(db, { companyId: f.companyId, agentId: f.agent.id, runId: run.id, ...event }); },
       getCurrentUserRedactionOptions: async () => ({ enabled: false }) });
     await (await output.begin(run)).onLog("stdout", "fresh actual output");
