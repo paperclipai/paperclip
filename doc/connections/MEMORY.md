@@ -41,7 +41,7 @@ there is no runtime registry resolution, transitive dependency installation, or
 credential-bearing subprocess or local runtime slot. Provider failures do not
 consume local restart budgets. The bridge uses the gateway's guarded HTTP
 client and bounded response reader. It sends credentials only to the validated
-HTTPS tenant origin under `*.aws.cognee.ai`; redirects, credentials in URLs,
+HTTPS tenant origin under `*.aws.cognee.ai` or `*.gcp.cognee.ai`; redirects, credentials in URLs,
 ports, paths, query strings, and fragments are rejected.
 
 Setup validates Cloud access with the datasets endpoint. Scheduled health

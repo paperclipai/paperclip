@@ -35,7 +35,7 @@ export const COGNEE_STDIO_TEMPLATE = {
 
 export function cogneeCloudUrl(value: string): URL {
   const url = new URL(value);
-  if (url.protocol !== "https:" || !/^[a-z0-9-]+\.aws\.cognee\.ai$/i.test(url.hostname)
+  if (url.protocol !== "https:" || !/^[a-z0-9-]+\.(?:aws|gcp)\.cognee\.ai$/i.test(url.hostname)
     || url.port || url.username || url.password || url.search || url.hash || url.pathname !== "/") {
     throw new Error("Copy the tenant API Base URL from Cognee's API Keys page.");
   }

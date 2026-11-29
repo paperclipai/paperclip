@@ -10,7 +10,8 @@
     "logoUrl": "/brands/apps/cognee.png"
   },
   "urlPatterns": [
-    "https://*.aws.cognee.ai/*"
+    "https://*.aws.cognee.ai/*",
+    "https://*.gcp.cognee.ai/*"
   ],
   "docsUrl": "https://docs.cognee.ai/cognee-cloud/connections/cloud-mcp",
   "setupPrerequisite": {
@@ -43,7 +44,7 @@
           "secret": false,
           "placeholder": "https://your-tenant.aws.cognee.ai",
           "validation": {
-            "pattern": "^https://[a-zA-Z0-9-]+\\.aws\\.cognee\\.ai/?$",
+            "pattern": "^https://[a-zA-Z0-9-]+\\.(?:aws|gcp)\\.cognee\\.ai/?$",
             "maxLength": 255
           },
           "helperMd": "Copy API Base URL from Cognee's API Keys page."
