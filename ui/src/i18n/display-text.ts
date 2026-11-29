@@ -1,4 +1,6 @@
-import { i18n } from "./index";
+// The i18next default instance, which ./index initializes for the app. Importing
+// i18next directly keeps react-i18next out of every module that shows text.
+import i18n from "i18next";
 import { createDomTranslator, installDisplayDateLocale, startDomTranslation, type DisplayCatalog } from "./display-dom";
 
 export type { DisplayCatalog };
