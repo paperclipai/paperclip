@@ -4,15 +4,21 @@ import { constants as fsConstants, createReadStream, createWriteStream, promises
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { Transform } from "node:stream";
+import { pipeline, Transform } from "node:stream";
 import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
+import { MAX_SANDBOX_SYNC_TIMEOUT_MS, type SandboxSyncOperation, type SandboxSyncResult } from "./sandbox-managed-runtime.js";
 import {
   createUnrelatedHistoryGraftCommit,
   GIT_SYNC_COMMIT_IDENTITY_ARGS,
+  listProjectRepositoryStagingPaths,
+  PROJECT_REPOSITORIES_DIR,
+  PROJECT_REPOSITORY_STAGING_PATTERN,
   readSanitizedOriginRemoteUrl,
+  resetLocalGitIndexToHead,
 } from "./git-workspace-sync.js";
 import type { RunProcessResult } from "./server-utils.js";
 import type { DirectorySnapshot } from "./workspace-restore-merge.js";
+
 import { mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
 import {
   createRuntimeProgressReporter,
@@ -21,7 +27,12 @@ import {
   type RuntimeProgressSink,
 } from "./runtime-progress.js";
 
+const SSH_STDIN_COMMAND = "IFS= read -r paperclip_ssh_command_b64 || exit 125; paperclip_ssh_command=$(printf '%s' \"$paperclip_ssh_command_b64\" | base64 -d) || exit 125; unset paperclip_ssh_command_b64; eval \"$paperclip_ssh_command\"";
+
 export interface SshConnectionConfig {
+  useHostAuth?: boolean;
+  tailscaleSocket?: string;
+  tailscaleIdentity?: string;
   host: string;
   port: number;
   username: string;
@@ -44,6 +55,7 @@ export function createSshCommandManagedRuntimeRunner(input: {
   spec: SshRemoteExecutionSpec;
   defaultCwd?: string | null;
   maxBufferBytes?: number | null;
+  fileSync?: boolean;
 }): CommandManagedRuntimeRunner {
   const defaultCwd = input.defaultCwd?.trim() || input.spec.remoteCwd;
   const maxBufferBytes =
@@ -52,29 +64,28 @@ export function createSshCommandManagedRuntimeRunner(input: {
       : 1024 * 1024;
 
   return {
+    ...(input.fileSync ? {
+      syncIn: (operations, options) => transferSshWorkspaceFiles(input.spec, "in", operations, options?.minimumTimeoutMs),
+      syncOut: (operations, options) => transferSshWorkspaceFiles(input.spec, "out", operations, options?.minimumTimeoutMs),
+    } satisfies Pick<CommandManagedRuntimeRunner, "syncIn" | "syncOut"> : {}),
     execute: async (commandInput): Promise<RunProcessResult> => {
       const startedAt = new Date().toISOString();
       const command = commandInput.command.trim();
       const args = commandInput.args ?? [];
       const cwd = commandInput.cwd?.trim() || defaultCwd;
-      const env = Object.fromEntries(
-        Object.entries(commandInput.env ?? {})
-          .filter((entry): entry is [string, string] => typeof entry[1] === "string"),
-      );
-      // The environment is handed to `runSshCommand`, which sources it from a
-      // 0600 remote file instead of writing `env KEY=value …` into the command
-      // line (REVIP-3492). Exported values are inherited by the command below,
-      // so a `sh -c` payload still sees them.
-      const commandScript = (command === "sh" || command === "bash")
-        && (args[0] === "-c" || args[0] === "-lc")
-        && typeof args[1] === "string"
-        ? args[1]
-        : `exec ${[shellQuote(command), ...args.map((arg) => shellQuote(arg))].join(" ")}`;
+      const envEntries = Object.entries(commandInput.env ?? {})
+        .filter((entry): entry is [string, string] => typeof entry[1] === "string");
+      for (const [key] of envEntries) {
+        if (!isValidShellEnvKey(key)) {
+          throw new Error(`Invalid SSH environment variable key: ${key}`);
+        }
+      }
+      const commandScript = `exec ${[shellQuote(command), ...args.map((arg) => shellQuote(arg))].join(" ")}`;
       const remoteCommand = `cd ${shellQuote(cwd)} && ${commandScript}`;
 
       try {
         const result = await runSshCommand(input.spec, remoteCommand, {
-          env,
+          env: Object.fromEntries(envEntries),
           stdin: commandInput.stdin,
           timeoutMs: commandInput.timeoutMs,
           maxBuffer: maxBufferBytes,
@@ -120,6 +131,37 @@ export function createSshCommandManagedRuntimeRunner(input: {
   };
 }
 
+async function transferSshWorkspaceFiles(spec: SshRemoteExecutionSpec, direction: "in" | "out",
+  operations: SandboxSyncOperation[], minimumTimeoutMs = 300_000): Promise<SandboxSyncResult> {
+  if (!Number.isFinite(minimumTimeoutMs) || minimumTimeoutMs <= 0) throw new Error("Invalid SSH transfer timeout");
+  const timeoutMs = Math.min(MAX_SANDBOX_SYNC_TIMEOUT_MS, Math.max(300_000, minimumTimeoutMs));
+  for (const operation of operations) {
+    if (operation.postUploadCommands?.length || operation.files.some(file => file.kind !== "file")) {
+      throw new Error("SSH workspace transport supports archive files only");
+    }
+  }
+  const results: SandboxSyncResult["operations"] = [];
+  for (const operation of operations) {
+    let bytesTransferred = 0;
+    for (const file of operation.files) {
+      if (direction === "in") {
+        const source = await fs.lstat(file.sourcePath);
+        if (!source.isFile()) throw new Error("SSH archive source must be a regular file");
+        const temporary = `${file.targetPath}.upload-${randomUUID()}`;
+        await streamLocalFileToSsh({ spec, localFile: file.sourcePath, timeoutMs,
+          remoteScript: `umask 077; trap ${shellQuote(`rm -f ${shellQuote(temporary)}`)} EXIT; cat > ${shellQuote(temporary)} && mv -f ${shellQuote(temporary)} ${shellQuote(file.targetPath)}` });
+        bytesTransferred += source.size;
+      } else {
+        await streamSshToLocalFile({ spec, localFile: file.targetPath, timeoutMs, exclusive: true,
+          remoteScript: `test -f ${shellQuote(file.sourcePath)} && test ! -L ${shellQuote(file.sourcePath)} && cat ${shellQuote(file.sourcePath)}` });
+        bytesTransferred += (await fs.stat(file.targetPath)).size;
+      }
+    }
+    results.push({ operationId: operation.operationId, filesTransferred: operation.files.length, bytesTransferred });
+  }
+  return { operations: results };
+}
+
 export interface SshEnvLabSupport {
   supported: boolean;
   reason: string | null;
@@ -156,146 +198,8 @@ export function shellQuote(value: string) {
   return `'${value.replace(/'/g, `'\"'\"'`)}'`;
 }
 
-export function createSshTimeoutBudget(timeoutMs: number): {
-  deadlineAt: number | null;
-  remainingTimeoutMs: () => number;
-} {
-  // Node's child-process timeout contract uses zero for no timeout, and the
-  // SSH execution-target path intentionally forwards timeoutSec: 0 that way.
-  if (timeoutMs === 0) {
-    return { deadlineAt: null, remainingTimeoutMs: () => 0 };
-  }
-  const deadlineAt = Date.now() + timeoutMs;
-  return {
-    deadlineAt,
-    remainingTimeoutMs: () => {
-      const remaining = deadlineAt - Date.now();
-      if (remaining <= 0) {
-        throw new Error(`SSH command timed out after ${timeoutMs}ms`);
-      }
-      return remaining;
-    },
-  };
-}
-
 function isValidShellEnvKey(value: string) {
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(value);
-}
-
-/**
- * Remote directory that holds the short-lived per-run environment files. The
- * path is expanded on the remote side so it always lands in the SSH user's own
- * home, and it is created with mode 0700.
- */
-const REMOTE_ENV_DIR_EXPR = '"$HOME/.paperclip-run-env"';
-
-/**
- * Shell expression for one run's environment file. The identifier is a UUID, so
- * it needs no quoting beyond the surrounding double quotes that let `$HOME`
- * expand remotely.
- */
-export function remoteEnvFilePathExpr(id: string) {
-  // Splice the id inside the same double quotes the directory expression uses,
-  // so both stay one `$HOME`-expanding token and the directory name is spelled
-  // exactly once.
-  return `${REMOTE_ENV_DIR_EXPR.slice(0, -1)}/${id}.env"`;
-}
-
-/**
- * Body of the per-run environment file. Every value is passed as an `export`
- * assignment, and the final line removes the file, so a wrapper that sources it
- * leaves nothing behind on disk even when the run is killed later.
- *
- * Exported for the regression tests that assert secrets are shell-quoted here
- * rather than spliced into any command line (REVIP-3492).
- */
-export function buildRemoteEnvFileContent(entries: Array<[string, string]>, pathExpr: string): string {
-  return [
-    `__paperclip_env_file=${pathExpr}`,
-    'rm -f -- "$__paperclip_env_file"',
-    "unset __paperclip_env_file",
-    ...entries.map(([key, value]) => `export ${key}=${shellQuote(value)}`),
-    "",
-  ].join("\n");
-}
-
-/**
- * Hand the remote environment to the run through a 0600 file instead of the
- * command line.
- *
- * Environment assignments written as `exec env KEY=value …` end up in the argv
- * of the local `ssh` client, and `/proc/<pid>/cmdline` is world-readable on
- * Linux. That exposed every injected agent secret to any local user for the
- * whole lifetime of the run (REVIP-3492). The values now travel over the stdin
- * of a separate SSH invocation whose own argv only names the target path; the
- * file is created under `umask 077`, and it deletes itself the moment the run
- * wrapper sources it.
- *
- * Returns `null` when there is nothing to inject, so a run without environment
- * overrides still opens exactly one connection.
- */
-export async function provisionRemoteEnvFile(input: {
-  spec: SshConnectionConfig;
-  env: Array<[string, string]>;
-  timeoutMs?: number;
-  deadlineAt?: number;
-  runCommand?: typeof runSshCommand;
-}): Promise<{ sourceExpr: string; cleanup: () => Promise<void> } | null> {
-  if (input.env.length === 0) {
-    return null;
-  }
-  for (const [key] of input.env) {
-    if (!isValidShellEnvKey(key)) {
-      throw new Error(`Invalid SSH environment variable key: ${key}`);
-    }
-  }
-
-  const pathExpr = remoteEnvFilePathExpr(randomUUID());
-  const runCommand = input.runCommand ?? runSshCommand;
-  // `umask 077` has to precede the redirection so the file is never briefly
-  // group- or world-readable between creation and `chmod`.
-  const writeScript = [
-    "umask 077",
-    `mkdir -p ${REMOTE_ENV_DIR_EXPR}`,
-    `chmod 700 ${REMOTE_ENV_DIR_EXPR}`,
-    `cat > ${pathExpr}`,
-    `chmod 600 ${pathExpr}`,
-  ].join(" && ");
-
-  try {
-    await runCommand(input.spec, writeScript, {
-      stdin: buildRemoteEnvFileContent(input.env, pathExpr),
-      timeoutMs: input.timeoutMs ?? 30_000,
-    });
-  } catch (error) {
-    // The write may have reached the remote before ssh reported a timeout,
-    // disconnect, or non-zero exit. Retain the locally generated path and
-    // remove it on that failure path instead of returning without a cleanup
-    // handle and potentially leaving credentials on disk indefinitely.
-    try {
-      const cleanupTimeoutMs = input.deadlineAt == null
-        ? 15_000
-        : Math.max(1, Math.min(15_000, input.deadlineAt - Date.now()));
-      await runCommand(input.spec, `rm -f ${pathExpr}`, { timeoutMs: cleanupTimeoutMs });
-    } catch {
-      // Preserve the provisioning failure as the actionable error. A remote
-      // that cannot be reached also cannot be cleaned synchronously here.
-    }
-    throw error;
-  }
-
-  return {
-    sourceExpr: pathExpr,
-    cleanup: async () => {
-      // Best effort: the file removes itself once the wrapper sources it, so
-      // this only matters when the run never got that far.
-      try {
-        await runCommand(input.spec, `rm -f ${pathExpr}`, { timeoutMs: 15_000 });
-      } catch {
-        // A remote that is already gone cannot leak the file either.
-      }
-    },
-  };
 }
 
 export function parseSshRemoteExecutionSpec(value: unknown): SshRemoteExecutionSpec | null {
@@ -311,8 +215,16 @@ export function parseSshRemoteExecutionSpec(value: unknown): SshRemoteExecutionS
   if (!host || !username || !remoteCwd || !Number.isInteger(portValue) || portValue < 1 || portValue > 65535) {
     return null;
   }
+  if (parsed.useHostAuth !== undefined && typeof parsed.useHostAuth !== "boolean") return null;
+
+  if (parsed.tailscaleSocket !== undefined && (typeof parsed.tailscaleSocket !== "string" || !/^\/[A-Za-z0-9_./-]+$/.test(parsed.tailscaleSocket))) return null;
+
+  if (parsed.tailscaleIdentity && !parsed.tailscaleSocket) return null;
 
   return {
+    ...(typeof parsed.useHostAuth === "boolean" ? { useHostAuth: parsed.useHostAuth } : {}),
+    ...(typeof parsed.tailscaleSocket === "string" ? { tailscaleSocket: parsed.tailscaleSocket } : {}),
+    ...(typeof parsed.tailscaleIdentity === "string" ? { tailscaleIdentity: parsed.tailscaleIdentity } : {}),
     host,
     port: portValue,
     username,
@@ -460,6 +372,10 @@ async function spawnText(
     });
 
     if (options.stdin != null && child.stdin) {
+      child.stdin.on("error", (error) => {
+        child.kill("SIGTERM");
+        finishReject(Object.assign(error, { code: null }));
+      });
       child.stdin.end(options.stdin);
     }
   });
@@ -511,7 +427,7 @@ async function withTempFile(
 }
 
 async function createSshAuthArgs(
-  config: Pick<SshConnectionConfig, "privateKey" | "knownHosts" | "strictHostKeyChecking">,
+  config: Pick<SshConnectionConfig, "privateKey" | "knownHosts" | "strictHostKeyChecking" | "tailscaleSocket" | "tailscaleIdentity" | "host">,
 ): Promise<{ args: string[]; cleanup: () => Promise<void> }> {
   const tempFiles: Array<() => Promise<void>> = [];
   const sshArgs = [
@@ -522,6 +438,15 @@ async function createSshAuthArgs(
     "-o",
     `StrictHostKeyChecking=${config.strictHostKeyChecking ? "yes" : "no"}`,
   ];
+
+  if (config.tailscaleIdentity && !config.tailscaleSocket) throw new Error("Tailscale connection is unavailable");
+  if (config.tailscaleSocket) {
+    if (!net.isIP(config.host) && !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(config.host)) throw new Error("Invalid Tailscale host");
+    if (!/^\/[A-Za-z0-9_./-]+$/.test(config.tailscaleSocket)) throw new Error("Invalid Tailscale socket path");
+    const configuredCli = process.env.PAPERCLIP_TAILSCALE_CLI?.trim();
+    const cli = configuredCli ? shellQuote(configuredCli).replaceAll("%", "%%") : "tailscale";
+    sshArgs.push("-o", `ProxyCommand=${cli} --socket=${config.tailscaleSocket} nc %h %p`);
+  }
 
   if (config.strictHostKeyChecking) {
     if (config.knownHosts) {
@@ -791,6 +716,7 @@ async function streamLocalFileToSsh(input: {
   localFile: string;
   remoteScript: string;
   progress?: TransferProgress;
+  timeoutMs?: number;
 }): Promise<void> {
   const auth = await createSshAuthArgs(input.spec);
   const sshArgs = [
@@ -801,6 +727,7 @@ async function streamLocalFileToSsh(input: {
     `sh -c ${shellQuote(input.remoteScript)}`,
   ];
 
+  let timer: ReturnType<typeof setTimeout> | undefined;
   await new Promise<void>((resolve, reject) => {
     const source = createReadStream(input.localFile);
     const ssh = spawn("ssh", sshArgs, {
@@ -817,6 +744,8 @@ async function streamLocalFileToSsh(input: {
       ssh.kill("SIGTERM");
       reject(error);
     };
+
+    if (input.timeoutMs) timer = setTimeout(() => fail(new Error("SSH archive upload timed out")), input.timeoutMs);
 
     ssh.stderr?.on("data", (chunk) => {
       sshStderr += String(chunk);
@@ -838,7 +767,7 @@ async function streamLocalFileToSsh(input: {
       }
       resolve();
     });
-  }).finally(auth.cleanup);
+  }).finally(async () => { clearTimeout(timer); await auth.cleanup(); });
 }
 
 async function streamSshToLocalFile(input: {
@@ -846,6 +775,8 @@ async function streamSshToLocalFile(input: {
   remoteScript: string;
   localFile: string;
   progress?: TransferProgress;
+  timeoutMs?: number;
+  exclusive?: boolean;
 }): Promise<void> {
   const auth = await createSshAuthArgs(input.spec);
   const sshArgs = [
@@ -856,46 +787,62 @@ async function streamSshToLocalFile(input: {
     `sh -c ${shellQuote(input.remoteScript)}`,
   ];
 
+  let timer: ReturnType<typeof setTimeout> | undefined;
   await new Promise<void>((resolve, reject) => {
     const ssh = spawn("ssh", sshArgs, {
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const sink = createWriteStream(input.localFile, { mode: 0o600 });
+    const sink = createWriteStream(input.localFile, { mode: 0o600, ...(input.exclusive ? { flags: "wx" } : {}) });
 
     let sshStderr = "";
     let settled = false;
+    let sshClosed = false;
+    let streamFinished = false;
+
+    const settle = () => {
+      if (settled || !sshClosed || !streamFinished) return;
+      settled = true;
+      resolve();
+    };
 
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
       ssh.kill("SIGTERM");
+      ssh.stdout.destroy();
+      input.progress?.counter.destroy();
       sink.destroy();
       reject(error);
     };
 
+    if (input.timeoutMs) timer = setTimeout(() => fail(new Error("SSH archive download timed out")), input.timeoutMs);
+
+    const onStreamFinished = (error: NodeJS.ErrnoException | null) => {
+      if (error) {
+        fail(error);
+        return;
+      }
+      streamFinished = true;
+      settle();
+    };
     if (input.progress) {
-      input.progress.counter.on("error", fail);
-      ssh.stdout?.pipe(input.progress.counter).pipe(sink);
+      pipeline(ssh.stdout, input.progress.counter, sink, onStreamFinished);
     } else {
-      ssh.stdout?.pipe(sink);
+      pipeline(ssh.stdout, sink, onStreamFinished);
     }
     ssh.stderr?.on("data", (chunk) => {
       sshStderr += String(chunk);
     });
     ssh.on("error", fail);
-    sink.on("error", fail);
     ssh.on("close", (code) => {
-      sink.end(() => {
-        if (settled) return;
-        settled = true;
-        if ((code ?? 0) !== 0) {
-          reject(new Error(sshStderr.trim() || `ssh exited with code ${code ?? -1}`));
-          return;
-        }
-        resolve();
-      });
+      if ((code ?? 0) !== 0) {
+        fail(new Error(sshStderr.trim() || `ssh exited with code ${code ?? -1}`));
+        return;
+      }
+      sshClosed = true;
+      settle();
     });
-  }).finally(auth.cleanup);
+  }).finally(async () => { clearTimeout(timer); await auth.cleanup(); });
 }
 
 async function importGitWorkspaceToSsh(input: {
@@ -1210,6 +1157,92 @@ async function removeDeletedPathsOnSsh(input: {
   });
 }
 
+const PROJECT_REPOSITORY_NAME_PATTERN = /^[a-zA-Z0-9_-]+$/;
+
+async function isLocalGitRepositoryRoot(localDir: string): Promise<boolean> {
+  try {
+    const toplevel = await runLocalGit(localDir, ["rev-parse", "--show-toplevel"], {
+      timeout: 10_000,
+      maxBuffer: 16 * 1024,
+    });
+    const [directory, repository] = await Promise.all([
+      fs.realpath(localDir),
+      fs.realpath(toplevel.stdout.trim()),
+    ]);
+    return directory === repository;
+  } catch {
+    return false;
+  }
+}
+
+export async function listLocalProjectRepositories(localDir: string): Promise<string[]> {
+  const root = path.join(localDir, PROJECT_REPOSITORIES_DIR);
+  const rootStat = await fs.lstat(root).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!rootStat) return [];
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+    throw new Error("Invalid project repositories directory");
+  }
+  const repositories: string[] = [];
+  for (const entry of await fs.readdir(root, { withFileTypes: true })) {
+    if (entry.isDirectory() && PROJECT_REPOSITORY_STAGING_PATTERN.test(entry.name)) continue;
+    if (!entry.isDirectory() || !PROJECT_REPOSITORY_NAME_PATTERN.test(entry.name)) {
+      throw new Error("Invalid project repository directory");
+    }
+    const relative = `${PROJECT_REPOSITORIES_DIR}/${entry.name}`;
+    if (!(await isLocalGitRepositoryRoot(path.join(localDir, relative)))) {
+      throw new Error(`Project repository is not a Git checkout: ${relative}`);
+    }
+    repositories.push(relative);
+  }
+  return repositories.sort();
+}
+
+async function transportGitWorkspaceToSsh(input: {
+  spec: SshRemoteExecutionSpec;
+  localDir: string;
+  remoteDir: string;
+  snapshot: LocalGitWorkspaceSnapshot;
+  exclude?: string[];
+  onProgress?: RuntimeProgressSink;
+  progressLabel: string;
+}): Promise<void> {
+  await importGitWorkspaceToSsh({
+    spec: input.spec,
+    localDir: input.localDir,
+    remoteDir: input.remoteDir,
+    snapshot: input.snapshot,
+    onProgress: input.onProgress,
+  });
+  await syncDirectoryToSsh({
+    spec: input.spec,
+    localDir: input.localDir,
+    remoteDir: input.remoteDir,
+    exclude: [".git", ".paperclip-runtime", ...(input.exclude ?? [])],
+    onProgress: input.onProgress,
+    progressLabel: input.progressLabel,
+  });
+  await removeDeletedPathsOnSsh({
+    spec: input.spec,
+    remoteDir: input.remoteDir,
+    deletedPaths: input.snapshot.deletedPaths,
+  });
+}
+
+async function excludeProjectRepositoriesOnSsh(spec: SshConnectionConfig, remoteDir: string): Promise<void> {
+  const pattern = `/${PROJECT_REPOSITORIES_DIR}/`;
+  const excludeFile = path.posix.join(remoteDir, ".git", "info", "exclude");
+  await runSshScript(
+    spec,
+    `mkdir -p ${shellQuote(path.posix.dirname(excludeFile))} && ` +
+      `{ grep -qxF ${shellQuote(pattern)} ${shellQuote(excludeFile)} 2>/dev/null || ` +
+      `printf '\\n%s\\n' ${shellQuote(pattern)} >> ${shellQuote(excludeFile)}; }`,
+    { timeoutMs: 30_000 },
+  );
+}
+
 async function allocateLoopbackPort(host: string): Promise<number> {
   return await new Promise<number>((resolve, reject) => {
     const server = net.createServer();
@@ -1338,8 +1371,6 @@ export async function runSshCommand(
     maxBuffer?: number;
   } = {},
 ): Promise<SshCommandResult> {
-  const operationTimeoutMs = options.timeoutMs ?? 15_000;
-  const timeoutBudget = createSshTimeoutBudget(operationTimeoutMs);
   let cleanup: () => Promise<void> = () => Promise.resolve();
   try {
     const auth = await createSshAuthArgs(config);
@@ -1364,49 +1395,29 @@ export async function runSshCommand(
     // .bash_profile typically sources .bashrc itself; only source .bashrc
     // directly when no .bash_profile exists, so a host that adds nvm in
     // .bashrc still resolves node without a double-run of the setup.
-    // The values never ride the command line: `provisionRemoteEnvFile` ships
-    // them over stdin into a 0600 file that the wrapper sources and that
-    // deletes itself (REVIP-3492). Sourcing happens after the profiles so
-    // caller-supplied overrides still win over anything a profile re-exports.
-    const envFile = await provisionRemoteEnvFile({
-      spec: config,
-      env: envEntries,
-      timeoutMs: timeoutBudget.remainingTimeoutMs(),
-      deadlineAt: timeoutBudget.deadlineAt ?? undefined,
-    });
-    if (envFile) {
-      const previousCleanup = cleanup;
-      cleanup = async () => {
-        await envFile.cleanup();
-        await previousCleanup();
-      };
-    }
+    const envArgs = envEntries.map(([key, value]) => `${key}=${shellQuote(value)}`);
     const remoteScript = [
       'if [ -f /etc/profile ]; then . /etc/profile >/dev/null 2>&1 || true; fi',
       'if [ -f "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 || true; fi',
       'if [ -f "$HOME/.bash_profile" ]; then . "$HOME/.bash_profile" >/dev/null 2>&1 || true; elif [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc" >/dev/null 2>&1 || true; fi',
       'if [ -f "$HOME/.zprofile" ]; then . "$HOME/.zprofile" >/dev/null 2>&1 || true; fi',
-      ...(envFile ? [`. ${envFile.sourceExpr}`] : []),
-      `exec sh -c ${shellQuote(remoteCommand)}`,
+      envArgs.length > 0
+        ? `exec env ${envArgs.join(" ")} sh -c ${shellQuote(remoteCommand)}`
+        : `exec sh -c ${shellQuote(remoteCommand)}`,
     ].join(" && ");
 
     sshArgs.push(
       "-p",
       String(config.port),
       `${config.username}@${config.host}`,
-      `sh -c ${shellQuote(remoteScript)}`,
+      `sh -c ${shellQuote(SSH_STDIN_COMMAND)}`,
     );
 
-    return options.stdin != null
-      ? await spawnText("ssh", sshArgs, {
-          stdin: options.stdin,
-          timeout: timeoutBudget.remainingTimeoutMs(),
-          maxBuffer: options.maxBuffer ?? 1024 * 128,
-        })
-      : await execFileText("ssh", sshArgs, {
-          timeout: timeoutBudget.remainingTimeoutMs(),
-          maxBuffer: options.maxBuffer ?? 1024 * 128,
-        });
+    return await spawnText("ssh", sshArgs, {
+      stdin: Buffer.from(remoteScript).toString("base64") + "\n" + (options.stdin ?? ""),
+      timeout: options.timeoutMs ?? 15_000,
+      maxBuffer: options.maxBuffer ?? 1024 * 128,
+    });
   } finally {
     await cleanup();
   }
@@ -1420,6 +1431,7 @@ export async function buildSshSpawnTarget(input: {
 }): Promise<{
   command: string;
   args: string[];
+  stdinPrefix: string;
   cleanup: () => Promise<void>;
 }> {
   for (const key of Object.keys(input.env)) {
@@ -1427,19 +1439,11 @@ export async function buildSshSpawnTarget(input: {
       throw new Error(`Invalid SSH environment variable key: ${key}`);
     }
   }
-  const envEntries = Object.entries(input.env)
-    .filter((entry): entry is [string, string] => typeof entry[1] === "string");
-  // Provision the environment before the auth material so a failure here leaves
-  // no temporary key file behind.
-  const envFile = await provisionRemoteEnvFile({ spec: input.spec, env: envEntries });
-  let auth: { args: string[]; cleanup: () => Promise<void> };
-  try {
-    auth = await createSshAuthArgs(input.spec);
-  } catch (error) {
-    await envFile?.cleanup();
-    throw error;
-  }
+  const auth = await createSshAuthArgs(input.spec);
   const sshArgs = [...auth.args];
+  const envArgs = Object.entries(input.env)
+    .filter((entry): entry is [string, string] => typeof entry[1] === "string")
+    .map(([key, value]) => `${key}=${shellQuote(value)}`);
   const remoteCommandParts = [shellQuote(input.command), ...input.args.map((arg) => shellQuote(arg))].join(" ");
   // Source the login profiles first, then run `env KEY=VAL cmd` so
   // user-supplied identity overrides win over anything a profile re-exports.
@@ -1458,28 +1462,23 @@ export async function buildSshSpawnTarget(input: {
     'if [ -f "$HOME/.bash_profile" ]; then . "$HOME/.bash_profile" >/dev/null 2>&1 || true; elif [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc" >/dev/null 2>&1 || true; fi',
     'if [ -f "$HOME/.zprofile" ]; then . "$HOME/.zprofile" >/dev/null 2>&1 || true; fi',
     `cd ${shellQuote(input.spec.remoteCwd)}`,
-    // Never `exec env KEY=value …` here: this ssh client lives for the whole
-    // agent run, so every assignment would sit in its world-readable
-    // /proc/<pid>/cmdline for that entire time (REVIP-3492). The values are
-    // sourced from a 0600 file that removes itself as it is read.
-    ...(envFile ? [`. ${envFile.sourceExpr}`] : []),
-    `exec ${remoteCommandParts}`,
+    envArgs.length > 0
+      ? `exec env ${envArgs.join(" ")} ${remoteCommandParts}`
+      : `exec ${remoteCommandParts}`,
   ].join(" && ");
 
   sshArgs.push(
     "-p",
     String(input.spec.port),
     `${input.spec.username}@${input.spec.host}`,
-    `sh -c ${shellQuote(remoteScript)}`,
+    `sh -c ${shellQuote(SSH_STDIN_COMMAND)}`,
   );
 
   return {
     command: "ssh",
     args: sshArgs,
-    cleanup: async () => {
-      await envFile?.cleanup();
-      await auth.cleanup();
-    },
+    stdinPrefix: Buffer.from(remoteScript).toString("base64") + "\n",
+    cleanup: auth.cleanup,
   };
 }
 
@@ -1728,32 +1727,42 @@ export async function prepareWorkspaceForSshExecution(input: {
   localDir: string;
   remoteDir?: string;
   onProgress?: RuntimeProgressSink;
-}): Promise<{ gitBacked: boolean }> {
+  workspaceFileMode?: "all";
+  workspaceExclude?: string[];
+}): Promise<{ gitBacked: boolean; repositories?: string[]; excludedPaths?: string[] }> {
   const remoteDir = input.remoteDir ?? input.spec.remoteCwd;
-  const gitSnapshot = await readLocalGitWorkspaceSnapshot(input.localDir);
+  const gitSnapshot = input.workspaceFileMode === "all" ? null : await readLocalGitWorkspaceSnapshot(input.localDir);
+  const excludedPaths = await listProjectRepositoryStagingPaths(input.localDir);
+  const excludedResult = excludedPaths.length > 0 ? { excludedPaths } : {};
 
   if (gitSnapshot) {
-    await importGitWorkspaceToSsh({
+    const repositories = await listLocalProjectRepositories(input.localDir);
+    await transportGitWorkspaceToSsh({
       spec: input.spec,
       localDir: input.localDir,
       remoteDir,
       snapshot: gitSnapshot,
-      onProgress: input.onProgress,
-    });
-    await syncDirectoryToSsh({
-      spec: input.spec,
-      localDir: input.localDir,
-      remoteDir,
-      exclude: [".git", ".paperclip-runtime"],
+      exclude: repositories.length > 0 ? [PROJECT_REPOSITORIES_DIR] : excludedPaths,
       onProgress: input.onProgress,
       progressLabel: "workspace",
     });
-    await removeDeletedPathsOnSsh({
-      spec: input.spec,
-      remoteDir,
-      deletedPaths: gitSnapshot.deletedPaths,
-    });
-    return { gitBacked: true };
+    if (repositories.length > 0) {
+      await excludeProjectRepositoriesOnSsh(input.spec, remoteDir);
+    }
+    for (const relative of repositories) {
+      const localDir = path.join(input.localDir, relative);
+      const snapshot = await readLocalGitWorkspaceSnapshot(localDir);
+      if (!snapshot) throw new Error(`Cannot read the Git state of project repository: ${relative}`);
+      await transportGitWorkspaceToSsh({
+        spec: input.spec,
+        localDir,
+        remoteDir: path.posix.join(remoteDir, relative),
+        snapshot,
+        onProgress: input.onProgress,
+        progressLabel: relative,
+      });
+    }
+    return { gitBacked: true, ...(repositories.length > 0 ? { repositories } : {}), ...excludedResult };
   }
 
   await clearRemoteDirectory({
@@ -1765,11 +1774,11 @@ export async function prepareWorkspaceForSshExecution(input: {
     spec: input.spec,
     localDir: input.localDir,
     remoteDir,
-    exclude: [".paperclip-runtime"],
+    exclude: [".paperclip-runtime", ...excludedPaths, ...(input.workspaceFileMode === "all" ? input.workspaceExclude ?? [] : [])],
     onProgress: input.onProgress,
     progressLabel: "workspace",
   });
-  return { gitBacked: false };
+  return { gitBacked: false, ...excludedResult };
 }
 
 export async function restoreWorkspaceFromSshExecution(input: {
@@ -1779,8 +1788,62 @@ export async function restoreWorkspaceFromSshExecution(input: {
   baselineSnapshot?: DirectorySnapshot;
   restoreGitHistory?: boolean;
   onProgress?: RuntimeProgressSink;
+  repositories?: Array<{ path: string; baselineSnapshot?: DirectorySnapshot }>;
 }): Promise<void> {
   const remoteDir = input.remoteDir ?? input.spec.remoteCwd;
+  const repositories = input.repositories ?? [];
+  for (const repository of repositories) {
+    if (
+      path.posix.dirname(repository.path) !== PROJECT_REPOSITORIES_DIR ||
+      !PROJECT_REPOSITORY_NAME_PATTERN.test(path.posix.basename(repository.path))
+    ) {
+      throw new Error(`Invalid project repository path: ${repository.path}`);
+    }
+    if (input.baselineSnapshot && !repository.baselineSnapshot) {
+      throw new Error(`Project repository has no workspace baseline: ${repository.path}`);
+    }
+  }
+  if (
+    input.baselineSnapshot &&
+    repositories.length > 0 &&
+    !input.baselineSnapshot.exclude.includes(PROJECT_REPOSITORIES_DIR)
+  ) {
+    throw new Error(`Workspace baseline must exclude ${PROJECT_REPOSITORIES_DIR} when project repositories are restored separately`);
+  }
+  for (const repository of repositories) {
+    await restoreWorkspaceRootFromSsh({
+      spec: input.spec,
+      localDir: path.join(input.localDir, repository.path),
+      remoteDir: path.posix.join(remoteDir, repository.path),
+      baselineSnapshot: repository.baselineSnapshot,
+      restoreGitHistory: input.restoreGitHistory,
+      onProgress: input.onProgress,
+      progressLabel: repository.path,
+    });
+  }
+  await restoreWorkspaceRootFromSsh({
+    spec: input.spec,
+    localDir: input.localDir,
+    remoteDir,
+    baselineSnapshot: input.baselineSnapshot,
+    restoreGitHistory: input.restoreGitHistory,
+    onProgress: input.onProgress,
+    progressLabel: "workspace",
+    hasProjectRepositories: repositories.length > 0,
+  });
+}
+
+async function restoreWorkspaceRootFromSsh(input: {
+  spec: SshRemoteExecutionSpec;
+  localDir: string;
+  remoteDir: string;
+  baselineSnapshot?: DirectorySnapshot;
+  restoreGitHistory?: boolean;
+  onProgress?: RuntimeProgressSink;
+  progressLabel: string;
+  hasProjectRepositories?: boolean;
+}): Promise<void> {
+  const remoteDir = input.remoteDir;
   if (input.baselineSnapshot) {
     const stagingDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-sync-back-"));
     const importedRef = input.restoreGitHistory
@@ -1803,7 +1866,7 @@ export async function restoreWorkspaceFromSshExecution(input: {
         localDir: stagingDir,
         exclude: input.baselineSnapshot.exclude,
         onProgress: input.onProgress,
-        progressLabel: "workspace",
+        progressLabel: input.progressLabel,
       });
       await mergeDirectoryWithBaseline({
         baseline: input.baselineSnapshot,
@@ -1817,6 +1880,13 @@ export async function restoreWorkspaceFromSshExecution(input: {
               localDir: input.localDir,
               importedHead,
             });
+          }
+          : undefined,
+        // integrateImportedGitHead moves the branch with update-ref, which leaves the index
+        // on the old tip. Reset it to HEAD as the sandbox restore does (#8595).
+        afterApply: importedHead
+          ? async () => {
+            await resetLocalGitIndexToHead({ localDir: input.localDir });
           }
           : undefined,
       });
@@ -1834,6 +1904,7 @@ export async function restoreWorkspaceFromSshExecution(input: {
   const gitSnapshot = await readLocalGitWorkspaceSnapshot(input.localDir);
 
   if (gitSnapshot) {
+    const projectRepositoryEntries = input.hasProjectRepositories ? [PROJECT_REPOSITORIES_DIR] : [];
     await exportGitWorkspaceFromSsh({
       spec: input.spec,
       remoteDir,
@@ -1844,10 +1915,10 @@ export async function restoreWorkspaceFromSshExecution(input: {
       spec: input.spec,
       remoteDir,
       localDir: input.localDir,
-      exclude: [".git", ".paperclip-runtime"],
-      preserveLocalEntries: [".git"],
+      exclude: [".git", ".paperclip-runtime", ...projectRepositoryEntries],
+      preserveLocalEntries: [".git", ...projectRepositoryEntries],
       onProgress: input.onProgress,
-      progressLabel: "workspace",
+      progressLabel: input.progressLabel,
     });
     return;
   }
@@ -1858,7 +1929,7 @@ export async function restoreWorkspaceFromSshExecution(input: {
     localDir: input.localDir,
     exclude: [".paperclip-runtime"],
     onProgress: input.onProgress,
-    progressLabel: "workspace",
+    progressLabel: input.progressLabel,
   });
 }
 

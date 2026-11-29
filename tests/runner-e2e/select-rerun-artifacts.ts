@@ -1,4 +1,4 @@
-import { cp, mkdir, readFile, readdir } from "node:fs/promises";
+import { cp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { RunnerE2EResult } from "./types.js";
@@ -7,6 +7,7 @@ interface WorkflowJob {
   name: string;
   run_attempt: number;
   started_at: string;
+  status?: string;
 }
 
 interface WorkflowJobsResponse {
@@ -130,7 +131,17 @@ export async function selectRerunArtifacts(input: SelectRerunArtifactsInput) {
     // current attempt's trusted run_started_at, so they are not real reruns.
     if (jobStartedAt < attemptStartedAt.get(attempt)!) continue;
     const attempts = attemptsByExecution.get(candidate.name) ?? new Map();
-    if (attempts.has(attempt)) {
+    const previous = attempts.get(attempt);
+    if (previous) {
+      const hasStarted = (job: WorkflowJob) => job.status === "in_progress" || job.status === "completed";
+      // GitHub can retain a queued placeholder with a different job ID even
+      // after its replacement starts. It has no execution evidence. Keep a
+      // lone queued latest attempt, however, so an older pass cannot mask it.
+      if (previous.status === "queued" && hasStarted(candidate)) {
+        attempts.set(attempt, candidate);
+        continue;
+      }
+      if (hasStarted(previous) && candidate.status === "queued") continue;
       throw new Error(
         `workflow attempt ${attempt} contains duplicate job ${candidate.name}`,
       );
@@ -154,14 +165,27 @@ export async function selectRerunArtifacts(input: SelectRerunArtifactsInput) {
     string,
     { executionId: string; workflowAttempt: number }
   >();
+  const recognizedCampaignNames = new Map<
+    string,
+    Array<{
+      artifactName: string;
+      executionId: string;
+      workflowAttempt: number;
+    }>
+  >();
   for (const executionId of expected) {
     for (const workflowAttempt of attemptsByExecution
       .get(executionId)!
       .keys()) {
-      recognizedArtifactNames.set(
-        `runner-e2e-${runId}-${workflowAttempt}-${executionId}`,
-        { executionId, workflowAttempt },
-      );
+      const artifactName = `runner-e2e-${runId}-${workflowAttempt}-${executionId}`;
+      recognizedArtifactNames.set(artifactName, {
+        executionId,
+        workflowAttempt,
+      });
+      const campaignName = `gha-${runId}-${workflowAttempt}-${executionId}`;
+      const identities = recognizedCampaignNames.get(campaignName) ?? [];
+      identities.push({ artifactName, executionId, workflowAttempt });
+      recognizedCampaignNames.set(campaignName, identities);
     }
   }
 
@@ -171,16 +195,41 @@ export async function selectRerunArtifacts(input: SelectRerunArtifactsInput) {
     if (error.code === "ENOENT") return [];
     throw error;
   });
-  const artifactDirectories = new Map<string, string>();
-  for (const entry of artifactEntries) {
-    const identity = recognizedArtifactNames.get(entry.name);
-    if (!identity || !entry.isDirectory()) {
-      throw new Error(`downloaded unexpected runner artifact ${entry.name}`);
+  const artifactDirectories = new Map<
+    string,
+    | { layout: "wrapped"; directory: string }
+    | { layout: "flattened"; directory: string; campaignName: string }
+  >();
+  const singletonEntry = artifactEntries[0];
+  const singletonCampaignIdentities = singletonEntry
+    ? recognizedCampaignNames.get(singletonEntry.name)
+    : undefined;
+  // download-artifact v8 flattens a single pattern match into the requested
+  // path. Accept that shape only when the expected set and campaign identity
+  // make the missing artifact-name wrapper unambiguous.
+  if (
+    expected.length === 1 &&
+    artifactEntries.length === 1 &&
+    singletonEntry?.isDirectory() &&
+    singletonCampaignIdentities?.length === 1
+  ) {
+    const identity = singletonCampaignIdentities[0]!;
+    artifactDirectories.set(identity.artifactName, {
+      layout: "flattened",
+      directory: path.join(input.artifactRoot, singletonEntry.name),
+      campaignName: singletonEntry.name,
+    });
+  } else {
+    for (const entry of artifactEntries) {
+      const identity = recognizedArtifactNames.get(entry.name);
+      if (!identity || !entry.isDirectory()) {
+        throw new Error(`downloaded unexpected runner artifact ${entry.name}`);
+      }
+      artifactDirectories.set(entry.name, {
+        layout: "wrapped",
+        directory: path.join(input.artifactRoot, entry.name),
+      });
     }
-    artifactDirectories.set(
-      entry.name,
-      path.join(input.artifactRoot, entry.name),
-    );
   }
 
   const selections: Array<{
@@ -197,19 +246,29 @@ export async function selectRerunArtifacts(input: SelectRerunArtifactsInput) {
     if (!artifactDirectory) continue;
 
     const campaignName = `gha-${runId}-${workflowAttempt}-${executionId}`;
-    const topLevelEntries = await readdir(artifactDirectory, {
-      withFileTypes: true,
-    });
-    if (
-      topLevelEntries.length !== 1 ||
-      topLevelEntries[0]?.name !== campaignName ||
-      !topLevelEntries[0].isDirectory()
-    ) {
-      throw new Error(
-        `${artifactName} must contain only its exact campaign ${campaignName}`,
-      );
+    let campaignDirectory: string;
+    if (artifactDirectory.layout === "flattened") {
+      if (artifactDirectory.campaignName !== campaignName) {
+        throw new Error(
+          `${artifactName} must contain only its exact campaign ${campaignName}`,
+        );
+      }
+      campaignDirectory = artifactDirectory.directory;
+    } else {
+      const topLevelEntries = await readdir(artifactDirectory.directory, {
+        withFileTypes: true,
+      });
+      if (
+        topLevelEntries.length !== 1 ||
+        topLevelEntries[0]?.name !== campaignName ||
+        !topLevelEntries[0].isDirectory()
+      ) {
+        throw new Error(
+          `${artifactName} must contain only its exact campaign ${campaignName}`,
+        );
+      }
+      campaignDirectory = path.join(artifactDirectory.directory, campaignName);
     }
-    const campaignDirectory = path.join(artifactDirectory, campaignName);
     const resultFiles = (await walk(campaignDirectory)).filter(
       (file) => path.basename(file) === "result.json",
     );
@@ -248,6 +307,11 @@ export async function selectRerunArtifacts(input: SelectRerunArtifactsInput) {
     });
     selections.push({ executionId, workflowAttempt, artifactName });
   }
+  await mkdir(input.selectedRoot, { recursive: true });
+  await writeFile(path.join(input.selectedRoot, "selected-artifacts.json"), JSON.stringify({
+    version: 1, workflowRunId: runId, workflowRunAttempt: currentAttempt,
+    sourceSha: input.sourceSha, sourceRef: input.sourceRef, workflowRunUrl: input.workflowRunUrl, selections,
+  }));
   return selections;
 }
 
