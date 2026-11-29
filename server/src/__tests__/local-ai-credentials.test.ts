@@ -51,6 +51,8 @@ describe("explicit local subscription import", () => {
     mocks.credentialFile.mockResolvedValue(JSON.stringify({ claudeAiOauth: { accessToken: "file-token" } }));
     mocks.claudeIsolatedKeychain.mockResolvedValue(JSON.stringify({ claudeAiOauth: { accessToken: "keychain-token" } }));
     await expect(readVerifiedLocalAiCredential("anthropic", "/isolated/claude")).resolves.toBe("keychain-token");
+    mocks.credentialFile.mockResolvedValue(JSON.stringify({ claudeAiOauth: { accessToken: "file-token", refreshToken: "refresh", expiresAt: Date.now() + 3600_000 } }));
+    await expect(readVerifiedLocalAiCredentialDetails("anthropic", "/isolated/claude")).rejects.toThrow("Could not verify");
     expect(mocks.claudeIsolatedKeychain).toHaveBeenCalledWith("/isolated/claude");
   });
   it("tries the alternate Claude filename after malformed JSON", async () => {

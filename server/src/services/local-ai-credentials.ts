@@ -44,6 +44,7 @@ export async function readVerifiedLocalAiCredential(provider: AiProvider, loginH
           // Keep refresh token and expiry; a setup token remains a bare token.
           const renewable = serializeClaudeOauth(parsed.claudeAiOauth);
           if (renewable || !renewableClaudeOnly) return renewable ?? value;
+          break;
         }
       }
       throw new Error("Missing login");
