@@ -650,8 +650,6 @@ export function aiConnectionService(db: Db) {
   ) {
     await managementContext?.reauthorize();
     const routing = "routing" in input ? input.routing : undefined;
-    // A sibling key of `ai`: the non-secret end of a Claude sign-in, so lists
-    // can show it without reading the credential.
     const claudeConfig = (existing: Record<string, unknown> = {}) => {
       if (input.provider !== "anthropic" || input.method !== "subscription") return existing;
       const { aiSignInEndsAt: _ended, ...rest } = existing;
