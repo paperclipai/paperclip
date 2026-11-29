@@ -155,16 +155,11 @@ export function localAiLoginService(db: Db) {
     browserLogins.set(id, startLocalBrowserLogin(provider as "anthropic" | "openai" | "google", loginHome(id)));
   }
   async function stopBrowserLoginUnderLock(id: string) {
-    let timeout: ReturnType<typeof setTimeout> | undefined;
     const retirement = stopBrowserLogin(id);
-    try {
-      await Promise.race([retirement, new Promise<never>((_resolve, reject) => {
-        timeout = setTimeout(() => reject(new Error(RETIREMENT_PENDING)), BROWSER_STOP_WAIT_MS);
-      })]);
-    } catch {
-      retainRetirement(id, retirement);
-      throw unprocessable("The previous sign-in is still stopping. Retry shortly.", { code: "ai_connection_busy" });
-    } finally { clearTimeout(timeout); }
+    const stopped = await Promise.race([retirement.then(() => true, () => false), new Promise<false>(resolve => setImmediate(() => resolve(false)))]);
+    if (stopped) return;
+    retainRetirement(id, retirement);
+    throw unprocessable("The previous sign-in is still stopping. Retry shortly.", { code: "ai_connection_busy" });
   }
   async function reapExpired() {
     // Waiting native owners have a completion wake, not a retry deadline. The

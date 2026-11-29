@@ -2667,11 +2667,9 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect(race.launched()).toBe(0);
     } finally { await race.done(); }
   });
-  it("records a pending cancellation when a process that a reopen launched does not stop in time", async () => {
-    const race = signInRace("slow-second-stop", (process) => process === 1 ? undefined : new Promise<void>(() => {}));
-    const realSetTimeout = globalThis.setTimeout;
-    const stopDeadlinePassesAtOnce = vi.spyOn(globalThis, "setTimeout").mockImplementation(((handler: () => void, ms?: number, ...rest: unknown[]) =>
-      realSetTimeout(handler, ms === 5_000 ? 0 : ms, ...rest)) as typeof setTimeout);
+  it("records a pending cancellation when a process that a reopen launched has not stopped, and finishes it once it has", async () => {
+    let release = () => {};
+    const race = signInRace("slow-second-stop", (process) => process === 1 ? undefined : new Promise<void>((resolve) => { release = resolve; }));
     try {
       const id = (await race.start()).sessionId;
       await expect(race.beforeTransaction(async (call) => { if (call === 1) await race.start(); },
@@ -2679,7 +2677,11 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       const attempt = await race.attempt();
       expect(attempt).toMatchObject({ status: "waiting_for_user", failureReason: "local_login_retirement_pending" });
       expect(attempt.expiresAt!.getTime()).toBeLessThanOrEqual(Date.now());
-    } finally { stopDeadlinePassesAtOnce.mockRestore(); await race.done(); }
+      release();
+      await new Promise((resolve) => setImmediate(resolve));
+      await race.login.reapExpired();
+      expect(await race.attempt()).toMatchObject({ status: "cancelled", expiresAt: null });
+    } finally { release(); await race.done(); }
   });
   it.skipIf(process.getuid?.() === 0)("makes a cancel due for the expiry worker when its login home cannot be removed", async () => {
     const [environment] = await db.select().from(environments).where(eq(environments.driver, "local")).limit(1);
