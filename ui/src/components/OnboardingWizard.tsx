@@ -540,6 +540,12 @@ function OnboardingWizardInner({
   const effectiveOnboardingOptions = onboardingOpen
     ? onboardingOptions
     : routeOnboardingOptions ?? {};
+  const existingCompanyId = effectiveOnboardingOptions.companyId;
+  // A fresh run acquires its organization after mount. Keep using that live
+  // identity if creation access later fails to refresh or is revoked.
+  const [createdCompanyId, setCreatedCompanyId] = useState<string | null>(
+    existingCompanyId ?? (saved?.createdCompanyId as string) ?? null
+  );
   const onboardingRequested = onboardingOpen || (routeOnboardingOptions !== null && !routeDismissed);
   const { canCreateCompany } = useCompanyCreationAccess(onboardingRequested && !cloudInstance);
   // Existing organizations can still onboard agents. New organization forms
@@ -548,7 +554,7 @@ function OnboardingWizardInner({
     onboardingRequested &&
     Boolean(
       effectiveOnboardingOptions.companyId ||
-      (saved?.createdCompanyId && Number(saved.step) >= 3) ||
+      createdCompanyId ||
       canCreateCompany,
     );
 
@@ -562,7 +568,6 @@ function OnboardingWizardInner({
   // front door and its own step 0 are gone: there is one path now, so the
   // wizard drops the customer straight onto the first real question.
   const initialStep = effectiveOnboardingOptions.initialStep ?? 1;
-  const existingCompanyId = effectiveOnboardingOptions.companyId;
 
   const [step, setStep] = useState<Step>((saved?.step as Step) ?? initialStep);
   // The step this run *entered* on, which bounds how far back it can walk.
@@ -718,10 +723,6 @@ function OnboardingWizardInner({
   const [claudeOAuthStatus, setClaudeOAuthStatus] =
     useState<ClaudeOAuthTokenStatusResponse | null>(null);
 
-  // Created entity IDs — pre-populate from existing company when skipping step 1
-  const [createdCompanyId, setCreatedCompanyId] = useState<string | null>(
-    existingCompanyId ?? (saved?.createdCompanyId as string) ?? null
-  );
   const savedKeys = useSavedProviderKeys(
     createdCompanyId,
     apiKeyEnvKeyFor(adapterType),

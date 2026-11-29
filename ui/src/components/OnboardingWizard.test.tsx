@@ -652,6 +652,45 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
     queryClient.clear();
   });
 
+  it.each(["failed", "revoked"])("preserves a fresh organization's agent setup when creation access is %s and recovers", async (accessState) => {
+    mockDialog.onboardingOpen = false;
+    mockRouterState.pathname = "/onboarding";
+    mockAdapterRegistry.list = [{ type: "claude_local" }];
+    const { root, queryClient } = render();
+    try {
+      await renderWizardView(root, queryClient);
+      await flushReact();
+      const organizationName = document.querySelector("#onboarding-company-name") as HTMLInputElement;
+      expect(organizationName).not.toBeNull();
+      await act(async () => setControlledValue(organizationName, "Fresh organization"));
+      const continueButton = [...document.querySelectorAll("button")].find(button => button.textContent?.startsWith("Continue"));
+      expect(continueButton).toBeDefined();
+      await act(async () => continueButton!.click());
+      await flushReact();
+      expect(mockCompaniesApi.create).toHaveBeenCalledTimes(1);
+      const agentName = document.querySelector("#onboarding-agent-name") as HTMLInputElement;
+      expect(agentName).not.toBeNull();
+      await act(async () => setControlledValue(agentName, "Work in progress"));
+
+      if (accessState === "failed") mockBoardAccess.mockRejectedValue(new Error("Permission refresh failed"));
+      else mockBoardAccess.mockResolvedValue({ source: "session", isInstanceAdmin: false });
+      await act(async () => { await queryClient.refetchQueries({ queryKey: queryKeys.access.currentBoardAccess }); });
+      await flushReact();
+      expect((document.querySelector("#onboarding-agent-name") as HTMLInputElement)?.value).toBe("Work in progress");
+      expect(document.querySelector("#onboarding-company-name")).toBeNull();
+
+      mockBoardAccess.mockResolvedValue({ source: "session", isInstanceAdmin: true });
+      await act(async () => { await queryClient.refetchQueries({ queryKey: queryKeys.access.currentBoardAccess }); });
+      await flushReact();
+      expect((document.querySelector("#onboarding-agent-name") as HTMLInputElement)?.value).toBe("Work in progress");
+      expect(document.querySelector("#onboarding-company-name")).toBeNull();
+      expect(mockCompaniesApi.create).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => root.unmount());
+      queryClient.clear();
+    }
+  });
+
   describe("step 1 leads straight to the agent — there is no mission step 2", () => {
     // One path now: Name your organization → Name your agent → Connect → Get
     // started. The Build / Grow front door and both mission screens are gone,
