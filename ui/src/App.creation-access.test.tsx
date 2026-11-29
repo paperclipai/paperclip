@@ -8,23 +8,8 @@ import {
   ONBOARDING_AGENT_STEP,
 } from "./lib/onboarding-route";
 
-/**
- * The third way into onboarding for a company that already exists: the "Add
- * Agent" card on `/{prefix}/onboarding`, shown once the wizard is dismissed.
- *
- * The route resolver and the dashboard both choose the step from whether the
- * company already has its mission. This button hardcoded the mission step, so
- * the one entry point whose own copy says "add another agent" was the one that
- * stopped to ask for the mission again.
- */
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-
-// jsdom's CSS parser rejects the custom-property marker rule stitches inserts
-// (`--sxs{--sxs:N}`), pulled into <App>'s eager import graph transitively via
-// @codesandbox/sandpack-react. Substitute a benign, valid rule on parse failure
-// so stitches' index bookkeeping stays intact and the module graph evaluates.
 vi.hoisted(() => {
   const sheetProto = window.CSSStyleSheet.prototype as unknown as {
     insertRule: (rule: string, index?: number) => number;
@@ -131,8 +116,6 @@ describe("the onboarding launcher's Add Agent button", () => {
     const button = [...container.querySelectorAll("button")].find((b) =>
       b.textContent?.includes("Add Agent"),
     );
-    // Asserted rather than optional-chained: a lookup that silently matches
-    // nothing turns the click below into a no-op and the test into decoration.
     expect(button).toBeDefined();
     return button!;
   }
@@ -173,10 +156,6 @@ describe("the onboarding launcher's Add Agent button", () => {
   });
 
   it("goes to the agent step whatever the goals lookup says", async () => {
-    // Two tests lived here — company with no mission, and a lookup that failed —
-    // and both sent "Add Agent" to the mission step first. Onboarding no longer
-    // asks for the mission, so neither goal state can divert a button whose
-    // whole purpose is adding an agent.
     for (const goals of [
       () => mockGoalsApi.list.mockResolvedValue([]),
       () => mockGoalsApi.list.mockRejectedValue(new Error("goals unavailable")),

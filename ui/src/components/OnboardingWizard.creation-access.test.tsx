@@ -8,12 +8,6 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// --- Mocks (hoisted so vi.mock factories can close over them) ----------------
-
-// The company list is keyed by account, so it holds until the session query
-// *succeeds*. A seeded entry is stale under the test client and refetches, so
-// the refetch has to answer too — otherwise the identity errors and the list
-// never runs.
 const mockAdaptersApi = vi.hoisted(() => ({ list: vi.fn(async (_context?: { companyId: string; environmentId?: string | null }) => [] as import("../api/adapters").AdapterInfo[]) }));
 vi.mock("../api/adapters", () => ({ adaptersApi: mockAdaptersApi }));
 
@@ -41,9 +35,6 @@ const managedApi = vi.hoisted(() => ({
   create: vi.fn(async () => ({ connectionId: "managed-connection", grantId: "managed-grant" })),
 }));
 vi.mock("@/api/ai-connections", () => ({ aiConnectionsApi: managedApi }));
-// Keep the wizard tests focused on binding/model/creation boundaries. The
-// connection component has its own tests; the ordinary-install UI canary
-// exercises its real token storage and default selection.
 vi.mock("./ai-connections/AiConnectionField", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./ai-connections/AiConnectionField")>();
   return { ...actual, AiConnectionField: (props: { environmentId?: string; onChange: (value: import("@paperclipai/shared").AiConnectionBinding) => void }) => (
@@ -74,9 +65,6 @@ const mockCompaniesApi = vi.hoisted(() => ({
   detachInflightList: vi.fn(),
   create: vi.fn(),
   update: vi.fn(),
-  // The gate fetches the list itself now, rather than reading the shared
-  // cache, so ownership cases are driven from here. `mockCompany.companies`
-  // below still feeds the *inner* wizard, which is a different question.
   list: vi.fn(),
 }));
 const mockGoalsApi = vi.hoisted(() => ({
@@ -96,25 +84,15 @@ const mockAgentsApi = vi.hoisted(() => ({
     }),
   ),
   hire: vi.fn(async () => ({ agent: { id: "agent-1" }, approval: null })),
-  // The hire step lists the company's agents first and adopts one that already
-  // carries the typed name on the same source, so a wizard that reopens on the
-  // agent step cannot hire "Ada 2". Empty by default: the company is new.
   list: vi.fn(async () => [] as Array<{ id: string; name: string; adapterType: string; adapterConfig?: Record<string, unknown> }>),
   instructionsBundle: vi.fn(async () => ({ entryFile: "AGENTS.md" })),
   saveInstructionsFile: vi.fn(async () => ({})),
-  // No default implementation: the top-level `beforeEach` sets the "no
-  // stored value" 404 rejection, using the real `ApiError` class the code
-  // under test checks with `instanceof`.
   getClaudeOAuthTokenStatus: vi.fn(),
   getAdapterAuthSignal: vi.fn(
     async (): Promise<import("@paperclipai/shared").AdapterAuthSignalResponse> => ({
       status: "present",
     }),
   ),
-  // The sign-in routes. The connect step's Connect button starts a login rather
-  // than hiring when the signal says the source has no credential, so the two
-  // login shapes need enough of a server to reach the state the step is about:
-  // a session that is running, and a prompt to show for it.
   startClaudeSetupTokenLogin: vi.fn(async () => ({
     sessionId: "claude-session-1",
     status: "pending",
@@ -142,20 +120,12 @@ const mockAgentsApi = vi.hoisted(() => ({
     prompt: { url: "https://auth.openai.com/codex/device", code: "Q2RJ-E1YIF" },
   })),
   cancelAdapterAuthLogin: vi.fn(async () => ({})),
-  // No default implementation: the top-level `beforeEach` sets the "no active
-  // session" 404 rejection, matching the real route.
   getActiveAdapterAuthLoginSession: vi.fn(),
   getActiveClaudeSetupTokenLoginSession: vi.fn(),
 }));
-// The adapter registry mock below always returns this function, so a test
-// can shape the built adapter config (e.g. a configured ANTHROPIC_API_KEY)
-// without a real adapter package.
 const mockAdapterBuild = vi.hoisted(() => ({
   buildAdapterConfig: vi.fn((_values?: CreateConfigValues) => ({}) as Record<string, unknown>),
 }));
-// The Connect path loads environment settings before probing; without these
-// the probe dies on "Could not load environment settings" and the hire never
-// runs — which reads as a mysterious 0-call assertion, not an error.
 const mockEnvironmentsApi = vi.hoisted(() => ({
   probe: vi.fn(async (): Promise<import("@paperclipai/shared").EnvironmentProbeResult> => ({ ok: true, driver: "sandbox", summary: "Measured image", details: { platformQualificationRecorded: true, leaseId: "platform-lease" } })),
   list: vi.fn(async () => [] as Array<Record<string, unknown>>),
@@ -187,9 +157,6 @@ const mockProjectsApi = vi.hoisted(() => ({
   list: vi.fn(async () => []),
 }));
 
-// The real adapter registry eagerly imports every adapter package. The
-// model/harness picker internals are out of scope here, so stub the adapter
-// layer entirely and drive it through this knob.
 const mockAdapterRegistry = vi.hoisted(() => ({
   list: [] as Array<{ type: string; recommended?: boolean }>,
   disabled: new Set<string>(),
@@ -225,11 +192,6 @@ vi.mock("../adapters/metadata", () => ({ isVisualAdapterChoice: () => true }));
 vi.mock("../adapters/adapter-display-registry", () => ({
   getAdapterDisplay: (type: string) => ({
     type,
-    // Mirrors the real registry, where these two and only these two are
-    // `recommended`. A blanket `false` used to be harmless because every adapter
-    // then sat in the "Advanced settings" disclosure and was reachable anyway;
-    // with the step down to a tile row built from this flag, it made that row
-    // empty in every test and hid the surface under it.
     recommended: type === "claude_local" || type === "codex_local" || mockAdapterRegistry.list.some(entry => entry.type === type && entry.recommended),
     label: type,
     description: "",
@@ -241,22 +203,8 @@ vi.mock("../adapters/adapter-display-registry", () => ({
 }));
 vi.mock("../adapters/use-disabled-adapters", () => ({
   useDisabledAdaptersSync: () => mockAdapterRegistry.disabled,
-  // Added by #11371's adapter snap. A module mock replaces the whole module,
-  // so every export the component reaches for has to be here — omitting one
-  // makes it undefined and the call throws.
   useAdapterRegistryLoaded: () => true,
 }));
-// Adapters with a declared login capability, mirroring the real registry:
-// `claude_local` and `codex_local` both support a sandbox login, and every
-// other type has none, matching the real `useAdapterCapabilities` fallback for
-// an unlisted type.
-//
-// The panel modes are the real ones rather than one mode for both. They used to
-// be, back when nothing outside the panel dispatcher read them. The connect
-// step reads them now — the two logins end in different places, so its button
-// waits differently for each — and a mock that called Claude's login
-// `displayed_code` would have the step testing the wrong half of that.
-// Reconcile with KNOWN_DEFAULTS in `adapters/use-adapter-capabilities.ts`.
 const ADAPTER_LOGIN_MODES: Record<string, "displayed_code" | "submitted_browser_code"> = {
   claude_local: "submitted_browser_code",
   codex_local: "displayed_code",
@@ -272,7 +220,6 @@ vi.mock("../adapters/use-adapter-capabilities", () => ({
       : undefined,
   }),
 }));
-// Animation / canvas-ish children that add nothing to the logic under test.
 vi.mock("./AsciiArtAnimation", () => ({ AsciiArtAnimation: () => null }));
 vi.mock("./AgentCapsule", () => ({ AgentCapsule: () => null }));
 
@@ -283,10 +230,8 @@ import { CLAUDE_OAUTH_TOKEN_ENV_KEY } from "./environment-variables-editor/model
 import { ONBOARDING_STORAGE_KEY, OnboardingWizard } from "./OnboardingWizard";
 import { CONNECTED_HOLD_MS } from "./onboarding/onboarding-motion";
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-/** React tracks input value on the DOM node; set it the way React will see. */
 function setControlledValue(el: HTMLInputElement, value: string) {
   const setter = Object.getOwnPropertyDescriptor(
     window.HTMLInputElement.prototype,
@@ -323,8 +268,6 @@ function render(staleTime = 0) {
     defaultOptions: { queries: { retry: false, staleTime } },
   });
   queryClient.setQueryData(queryKeys.access.currentBoardAccess, { source: "session", isInstanceAdmin: true });
-  // The company list is keyed by account, so it stays disabled until the
-  // session is known. Seeding it is how these tests say "signed in as B".
   queryClient.setQueryData(queryKeys.auth.session, {
     session: { id: "session-b", userId: SESSION_USER_ID },
     user: { id: SESSION_USER_ID, name: "B", email: "b@example.com", image: null },
@@ -332,16 +275,6 @@ function render(staleTime = 0) {
   return { container, root, queryClient };
 }
 
-/**
- * Press the first model-source tile.
- *
- * By `aria-checked` rather than by label: the display registry is mocked in this
- * suite, so a tile reads "claude_localSubscription" rather than "Claude Code",
- * and a test that selected on the visible name would be asserting the mock.
- *
- * The connect step arrives with nothing chosen, so this is what opens the input
- * surface and lets the step advance.
- */
 async function pickFirstSource(
   click: (match: (text: string) => boolean) => Promise<void>,
 ): Promise<void> {
@@ -350,16 +283,6 @@ async function pickFirstSource(
   await click((text) => text === label);
 }
 
-/**
- * The arc footer's primary button, whatever this step calls it.
- *
- * Step 4 calls it "Connect", because there it starts a sign-in rather than
- * simply advancing; every other arc step calls it "Next". These tests are about
- * what the press does, not what it reads, so they match either — restating the
- * label at twenty call sites would make a copy change look like a behaviour
- * regression. The label itself is pinned once, in the step test that is about
- * the label.
- */
 function isArcPrimary(text: string): boolean {
   return text.startsWith("Next") || text.startsWith("Connect");
 }
@@ -398,15 +321,10 @@ describe("OnboardingWizard organization creation access", () => {
     mockAdaptersApi.list.mockReset().mockResolvedValue(["claude_local", "codex_local"].map(type => setupAdapterInfo({ type, loaded: true, disabled: false, supportedRunners: ["paperclip", "legacy"], defaultRunner: "legacy" })));
     mockAdapterBuild.buildAdapterConfig.mockReset();
     mockAdapterBuild.buildAdapterConfig.mockReturnValue({});
-    // Default: no stored Claude login for the owner. The route returns a
-    // fixed 404 for a missing value, so the client treats a real `ApiError`
-    // with that status as "no stored value" rather than a hard failure.
     mockAgentsApi.getClaudeOAuthTokenStatus.mockReset();
     mockAgentsApi.getClaudeOAuthTokenStatus.mockRejectedValue(
       new ApiError("Not found", 404, null),
     );
-    // Default: no active login session for the caller. A resume test
-    // overrides this with a resolved session body.
     mockAgentsApi.getActiveAdapterAuthLoginSession.mockReset();
     mockAgentsApi.getActiveAdapterAuthLoginSession.mockRejectedValue(
       new ApiError("Not found", 404, null),
@@ -415,11 +333,6 @@ describe("OnboardingWizard organization creation access", () => {
     mockAgentsApi.getActiveClaudeSetupTokenLoginSession.mockRejectedValue(
       new ApiError("Not found", 404, null),
     );
-    // Reset to each mock's original default. `mockResolvedValue` /
-    // `mockReturnValue` overrides a mock's implementation permanently — it
-    // is not undone by `afterEach`'s `vi.clearAllMocks()`, which only clears
-    // call history — so a test that customizes one of these must not leak
-    // its override into the next test.
     mockAgentsApi.testEnvironment.mockReset();
     mockAgentsApi.adapterModels.mockReset().mockResolvedValue([]);
     mockAgentsApi.testEnvironment.mockResolvedValue({
@@ -537,14 +450,41 @@ describe("OnboardingWizard organization creation access", () => {
       else mockBoardAccess.mockResolvedValue({ source: "session", isInstanceAdmin: false });
       await act(async () => { await queryClient.refetchQueries({ queryKey: queryKeys.access.currentBoardAccess }); });
       await flushReact();
+      const back = [...document.querySelectorAll("button")].find(button => button.textContent?.trim() === "Back");
+      if (back) await act(async () => back.click());
       expect((document.querySelector("#onboarding-agent-name") as HTMLInputElement)?.value).toBe("Work in progress");
       expect(document.querySelector("#onboarding-company-name")).toBeNull();
+      const namingStep = document.querySelector('button[aria-label="Name your organization"]') as HTMLButtonElement;
+      expect(namingStep).not.toBeNull();
+      expect(namingStep.disabled).toBe(true);
+      await act(async () => namingStep.click());
+      expect((document.querySelector("#onboarding-agent-name") as HTMLInputElement)?.value).toBe("Work in progress");
 
       mockBoardAccess.mockResolvedValue({ source: "session", isInstanceAdmin: true });
       await act(async () => { await queryClient.refetchQueries({ queryKey: queryKeys.access.currentBoardAccess }); });
       await flushReact();
       expect((document.querySelector("#onboarding-agent-name") as HTMLInputElement)?.value).toBe("Work in progress");
       expect(document.querySelector("#onboarding-company-name")).toBeNull();
+      expect(mockCompaniesApi.create).toHaveBeenCalledTimes(1);
+      const restoredBack = [...document.querySelectorAll("button")].find(button => button.textContent?.trim() === "Back");
+      expect(restoredBack).toBeDefined();
+      await act(async () => restoredBack!.click());
+      expect(document.querySelector("#onboarding-company-name")).not.toBeNull();
+      mockBoardAccess.mockResolvedValue({ source: "session", isInstanceAdmin: false });
+      await act(async () => { await queryClient.refetchQueries({ queryKey: queryKeys.access.currentBoardAccess }); });
+      await flushReact();
+      expect((document.querySelector("#onboarding-agent-name") as HTMLInputElement)?.value).toBe("Work in progress");
+      expect(document.querySelector("#onboarding-company-name")).toBeNull();
+      mockBoardAccess.mockResolvedValue({ source: "session", isInstanceAdmin: true });
+      await act(async () => { await queryClient.refetchQueries({ queryKey: queryKeys.access.currentBoardAccess }); });
+      await flushReact();
+      const backAgain = [...document.querySelectorAll("button")].find(button => button.textContent?.trim() === "Back");
+      expect(backAgain).toBeDefined();
+      await act(async () => backAgain!.click());
+      const continueExisting = [...document.querySelectorAll("button")].find(button => button.textContent?.startsWith("Continue"));
+      expect(continueExisting).toBeDefined();
+      await act(async () => continueExisting!.click());
+      expect((document.querySelector("#onboarding-agent-name") as HTMLInputElement)?.value).toBe("Work in progress");
       expect(mockCompaniesApi.create).toHaveBeenCalledTimes(1);
     } finally {
       await act(async () => root.unmount());

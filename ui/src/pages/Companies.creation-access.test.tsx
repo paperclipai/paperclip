@@ -47,8 +47,7 @@ vi.mock("../context/BreadcrumbContext", () => ({
   useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
 }));
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 function act(callback: () => void) {
   flushSync(callback);
@@ -116,8 +115,6 @@ describe("Companies page", () => {
   it("hides the company wizard on a cloud-managed instance", async () => {
     const root = await renderPage({ cloud: true });
 
-    // Cloud stacks hold exactly one company and POST /companies is a 403 floor,
-    // so the entry point must not be offered at all.
     expect(container.textContent).not.toContain("New Organization");
     expect(container.textContent).toContain("Acme Labs");
     expect(mockOpenOnboarding).not.toHaveBeenCalled();

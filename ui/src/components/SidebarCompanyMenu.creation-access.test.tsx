@@ -54,8 +54,6 @@ vi.mock("@/lib/router", () => ({
   useNavigate: () => mockNavigate,
 }));
 
-// Overridable so the list-unavailable branch can be exercised; null means "use
-// the default three companies below".
 const mockCompanyState = vi.hoisted(() => ({
   companies: null as unknown[] | null,
   companyListUnavailable: false,
@@ -116,8 +114,7 @@ vi.mock("../context/SidebarContext", () => ({
   }),
 }));
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 function act(callback: () => void) {
   flushSync(callback);
@@ -177,8 +174,6 @@ describe("SidebarCompanyMenu", () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
-    // CloudAccessGate owns the health fetch in the app; seeding the cache is how
-    // useCloudInstance sees a cloud-managed instance under test.
     if (options.cloud || options.health) {
       queryClient.setQueryData(queryKeys.health, options.health ?? CLOUD_HEALTH);
     }

@@ -748,15 +748,20 @@ function CompanyCreationUnavailable({ access }: { access: ReturnType<typeof useC
     <div className="mx-auto max-w-xl py-10">
       <div className="rounded-lg border border-border bg-card p-6">
         <h1 className="text-xl font-semibold">Organizations</h1>
-        <p className="mt-2 text-sm text-muted-foreground" role="status">
-          {access.isPending
-            ? "Checking organization creation permissions…"
-            : access.isError
-              ? "Couldn't check organization creation permissions."
+        {access.error ? (
+          <QueryErrorState
+            className="mt-4"
+            error={access.error}
+            action="check organization creation permissions"
+            onRetry={() => void access.refetch()}
+            retrying={access.isFetching}
+          />
+        ) : (
+          <p className="mt-2 text-sm text-muted-foreground" role="status">
+            {access.isPending
+              ? "Checking organization creation permissions…"
               : "Only instance administrators can create organizations. Ask your administrator for access to an organization."}
-        </p>
-        {access.isError && (
-          <Button className="mt-4" onClick={() => void access.refetch()}>Try again</Button>
+          </p>
         )}
       </div>
     </div>
