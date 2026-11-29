@@ -57,7 +57,7 @@ for (const [index, name] of [...needed].entries()) {
  }
  const releaseManifest = { ...manifest, version: releaseVersion };
  writeFileSync(join(staged,'package.json'), JSON.stringify(releaseManifest));
- if ((manifest.bundleDependencies ?? manifest.bundledDependencies ?? []).length) prepareBundledPackage(staged,target);
+ if ((manifest.bundleDependencies ?? manifest.bundledDependencies ?? []).length) prepareBundledPackage(staged,target,{workspaceVersions:Object.fromEntries([...needed].map(name=>[name,releaseVersion]))});
  else { cpSync(staged,target,{recursive:true}); writeFileSync(join(target,'package.json'),JSON.stringify(materializePublishManifest(releaseManifest))); }
  run('npm',['pack','--ignore-scripts','--pack-destination',assets],target);
  console.log(`Packed ${name}`);

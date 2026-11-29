@@ -374,7 +374,7 @@ export function applyBundledDependencyPatches(destinationDir, bundledDependencie
   }
 }
 
-export function prepareBundledPackage(sourceDir, destinationDir, { sourceRoot = repoRoot } = {}) {
+export function prepareBundledPackage(sourceDir, destinationDir, { sourceRoot = repoRoot, workspaceVersions: suppliedWorkspaceVersions } = {}) {
   const sourcePackagePath = resolve(sourceDir, "package.json");
   const sourcePackage = JSON.parse(readFileSync(sourcePackagePath, "utf8"));
   const bundledDependencies = sourcePackage.bundleDependencies ?? sourcePackage.bundledDependencies ?? [];
@@ -398,13 +398,13 @@ export function prepareBundledPackage(sourceDir, destinationDir, { sourceRoot = 
   const deployedPackagePath = resolve(destinationDir, "package.json");
   const workspaceVersions = {};
   const releaseManifestPath = resolve(sourceRoot, "scripts/release-package-manifest.json");
-  if (existsSync(releaseManifestPath)) {
+  if (!suppliedWorkspaceVersions && existsSync(releaseManifestPath)) {
     for (const { dir } of JSON.parse(readFileSync(releaseManifestPath, "utf8"))) {
       const workspacePackage = JSON.parse(readFileSync(resolve(sourceRoot, dir, "package.json"), "utf8"));
       workspaceVersions[workspacePackage.name] = workspacePackage.version;
     }
   }
-  const publishManifest = materializePublishManifest(sourcePackage, { workspaceVersions });
+  const publishManifest = materializePublishManifest(sourcePackage, { workspaceVersions: suppliedWorkspaceVersions ?? workspaceVersions });
   const rootPackage = JSON.parse(readFileSync(resolve(sourceRoot, "package.json"), "utf8"));
   const profileData = bundledDependencies.includes("@agentclientprotocol/codex-acp")
     ? JSON.parse(readFileSync(resolve(sourceRoot, "packages/paperclip-runner/acpx-profiles.json"), "utf8")) : undefined;
@@ -427,7 +427,8 @@ export function prepareBundledPackage(sourceDir, destinationDir, { sourceRoot = 
       readFileSync(resolve(destinationDir, "node_modules/acpx/package.json"), "utf8"),
     );
     const expectedPatchMarker = {
-      "0.22.0": "requestExtension",
+      "0.12.0": "onAgentStderr",
+      "0.13.1": "spawnEnvironment",
     }[acpxPackage.version];
     const acpxRuntime = readFileSync(
       resolve(destinationDir, "node_modules/acpx/dist/runtime.js"),
@@ -473,5 +474,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     console.error("Usage: prepare-bundled-package.mjs <source-dir> <destination-dir>");
     process.exit(1);
   }
-  prepareBundledPackage(resolve(sourceDir), resolve(destinationDir));
+  prepareBundledPackage(resolve(sourceDir), resolve(destinationDir), {
+    workspaceVersions: process.env.PAPERCLIP_PACK_WORKSPACE_VERSIONS
+      ? JSON.parse(process.env.PAPERCLIP_PACK_WORKSPACE_VERSIONS) : undefined,
+  });
 }

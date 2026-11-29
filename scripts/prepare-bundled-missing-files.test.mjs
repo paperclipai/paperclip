@@ -26,6 +26,8 @@ test('bundled staging tolerates absent file entries like npm pack and keeps pres
   assert.equal(existsSync(join(target,'missing-skills')),false);
   assert.equal(JSON.parse(readFileSync(join(target,'package.json'),'utf8')).dependencies['fixture-dep'],'2.0.0');
   assert.equal(JSON.parse(readFileSync(join(target,'package.json'),'utf8')).name,'fixture-package');
+  execFileSync(process.execPath,['--input-type=module','-e',`import {prepareBundledPackage} from ${JSON.stringify(new URL('./prepare-bundled-package.mjs',import.meta.url).href)};prepareBundledPackage(process.argv[1],process.argv[2],{sourceRoot:process.argv[3],workspaceVersions:{'fixture-dep':'9.0.0'}});`,source,target,root],{env:{...process.env,PATH:bin+':'+process.env.PATH},stdio:'pipe'});
+  assert.equal(JSON.parse(readFileSync(join(target,'package.json'),'utf8')).dependencies['fixture-dep'],'9.0.0');
  } finally {rmSync(root,{recursive:true,force:true});}
 });
 
