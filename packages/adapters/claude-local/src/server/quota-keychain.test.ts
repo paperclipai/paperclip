@@ -89,6 +89,8 @@ describe("isolated Claude Keychain document", () => {
     mocks.exec.mockResolvedValue({ stdout: raw });
     expect(await readIsolatedClaudeKeychainCredential("/isolated/login")).toBe(raw);
     expect(mocks.exec).toHaveBeenCalledWith("/usr/bin/security", ["find-generic-password", "-s", suffixedService("/isolated/login"), "-w"], expect.any(Object));
+    mocks.exec.mockResolvedValue({ stdout: "{}" });
+    await expect(readIsolatedClaudeKeychainCredential("/isolated/login")).rejects.toThrow("could not be read");
   });
   it.each([44, 36])("distinguishes an absent Keychain item from access denial (%s)", async code => {
     vi.spyOn(process, "platform", "get").mockReturnValue("darwin");

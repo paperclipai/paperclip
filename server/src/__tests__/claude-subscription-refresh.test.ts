@@ -104,8 +104,11 @@ describe("Claude subscription renewal through the managed runtime", () => {
     expect(await service.credential(row)).toBe(kind === "legacy" ? value : "old-access");
     expect((await state()).latestVersion).toBe(1);
     expect(fetchSpy).not.toHaveBeenCalled();
-    await secretService(db).rotate(secretId, { value: JSON.stringify({ claudeAiOauth: { accessToken: "access", refreshToken: "refresh-must-stay-in-the-vault" } }) }, { userId: owner });
-    await expect(service.credential(row)).rejects.toThrow("Reconnect this AI account");
+    const unreadable = JSON.stringify({ claudeAiOauth: { accessToken: "access", refreshToken: "refresh-must-stay-in-the-vault" } });
+    for (const stored of [unreadable, JSON.stringify([unreadable]), JSON.stringify(document(Date.now() + 28800_000))]) {
+      await secretService(db).rotate(secretId, { value: stored }, { userId: owner });
+      await expect(service.credential(row)).rejects.toThrow("Reconnect this AI account");
+    }
   });
 
   it.each([true, false])("keeps a valid token on a temporary outage (expired=%s)", async expired => {

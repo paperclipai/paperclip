@@ -187,7 +187,8 @@ export async function readIsolatedClaudeKeychainCredential(loginHome: string): P
   if (process.platform !== "darwin") return null;
   try {
     const { stdout } = await execFileAsync("/usr/bin/security", ["find-generic-password", "-s", isolatedKeychainService(loginHome), "-w"], { timeout: 10000, maxBuffer: 1024 * 1024 });
-    return parseClaudeCredentialToken(stdout) ? stdout : null;
+    if (!parseClaudeCredentialToken(stdout)) throw new Error("The isolated Claude Keychain credential is not a login");
+    return stdout;
   } catch (error) {
     // An absent item permits file fallback. An ACL failure must not select a stale file.
     if ((error as { code?: unknown }).code === 44) return null;
