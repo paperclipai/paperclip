@@ -114,10 +114,10 @@ export function PaperclipVersionSection() {
             {latest.isPending ? "Checking…" : "Check for updates"}
           </Button>
           <div role="status">
-            {latest.isError ? (
-              <span className="text-sm text-destructive">Couldn’t check for updates. Try again.</span>
-            ) : status ? (
+            {status ? (
               <Badge variant="secondary">{status}</Badge>
+            ) : latest.error ? (
+              <span className="text-sm text-destructive">Couldn’t check for updates. Try again.</span>
             ) : null}
           </div>
           {status === "Update available" && <PaperclipUpdateDialog targetVersion={stableVersion} />}
@@ -161,7 +161,7 @@ function PaperclipUpdateDialog({ targetVersion }: { targetVersion: string | unde
         {command && (
           <code className="select-all rounded-md bg-muted p-3 font-mono text-sm">{command}</code>
         )}
-        {copy.isError && <p role="status" className="text-sm text-destructive">Couldn’t copy. Select the command to copy it manually.</p>}
+        {copy.error && <p role="status" className="text-sm text-destructive">Couldn’t copy. Select the command to copy it manually.</p>}
         <DialogFooter>
           {command ? (
             <Button type="button" disabled={copy.isPending} onClick={() => copy.mutate(command)}>
