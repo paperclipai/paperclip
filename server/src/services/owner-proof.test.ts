@@ -175,6 +175,23 @@ describe("proveOwnerGone: local owners", () => {
     expect(result).toEqual({ verdict: "alive", reason: "pid_alive" });
   });
 
+  it("treats a mocked EPERM permission denial as a live process on any platform", async () => {
+    // Windows cannot reach the kill(-pgid, 0) EPERM path natively, so fake the
+    // platform to keep the permission-denial branch covered everywhere.
+    const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: "linux" });
+    vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+    });
+    try {
+      expect(processExists(4242)).toBe(true);
+      expect(currentProcessProbe().processGroupExists(4242)).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+      if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
+    }
+  });
+
   it("treats ESRCH from signal 0 as a dead process", async () => {
     vi.spyOn(process, "kill").mockImplementation(() => {
       throw Object.assign(new Error("no such process"), { code: "ESRCH" });
