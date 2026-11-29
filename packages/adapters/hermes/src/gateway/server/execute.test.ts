@@ -207,7 +207,42 @@ describe("execute", () => {
     });
     const body = JSON.parse(String(init.body));
     expect(body.input).toContain("Do the thing");
+    expect(body.input).not.toContain("Repository for this task:");
     expect(body.session_id).toBe("paperclip:company:company-1:agent:agent-1:issue:issue-1");
+  });
+
+  it.each([
+    {
+      selection: "project default",
+      repoUrl: "https://git.example.test/team/app.git",
+      repoRef: "main",
+      expectedUrl: "https://git.example.test/team/app.git",
+    },
+    {
+      selection: "issue override",
+      repoUrl: "https://user:password@git.example.test/team/docs.git?token=secret#fragment",
+      repoRef: "release",
+      expectedUrl: "https://git.example.test/team/docs.git",
+    },
+  ])("sends the resolved repository and base ref for the $selection", async ({ repoUrl, repoRef, expectedUrl }) => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith("/v1/runs")
+        ? Response.json({ run_id: "run-hermes-1", status: "started" })
+        : new Response(sseStream('event: run.completed\ndata: {"status":"completed"}\n\n')));
+    vi.stubGlobal("fetch", fetchMock);
+    const ctx = makeCtx({ apiBaseUrl: "http://127.0.0.1:8642", apiKey: "secret-key", timeoutSec: 5 });
+    ctx.context.paperclipWorkspace = { repoUrl, repoRef, cwd: "/server/checkout", branchName: "issue-worktree" };
+    ctx.context.paperclipWorkspaces = [{ repoUrl: "https://git.example.test/team/other.git", repoRef: "other-base" }];
+
+    const result = await execute(ctx);
+
+    expect(result.exitCode).toBe(0);
+    const calls = fetchMock.mock.calls as Array<[RequestInfo | URL, RequestInit?]>;
+    const call = calls.find(([input]) => String(input).endsWith("/v1/runs"));
+    const prompt = JSON.parse(String(call?.[1]?.body)).input as string;
+    expect(prompt).toContain(`- Repository URL: "${expectedUrl}"`);
+    expect(prompt).toContain(`- Base ref: "${repoRef}"`);
+    expect(prompt).not.toMatch(/user:password|token=secret|#fragment|\/server\/checkout|issue-worktree|other-base|other\.git/);
   });
 
   it.each([false, true])("preserves chat handoff policy on gateway turns (resumed=%s)", async (resumed) => {
