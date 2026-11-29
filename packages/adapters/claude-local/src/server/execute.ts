@@ -174,6 +174,13 @@ function isBedrockAuth(env: Record<string, string>): boolean {
   );
 }
 
+function usesClaudeSubscriptionToken(env: Record<string, string>): boolean {
+  return hasNonEmptyEnvValue(env, "CLAUDE_CODE_OAUTH_TOKEN")
+    && resolveClaudeBillingType(env) === "subscription"
+    && !["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"].some((key) => hasNonEmptyEnvValue(env, key))
+    && !["CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"].some((key) => env[key] === "1" || env[key] === "true");
+}
+
 function resolveClaudeBillingType(env: Record<string, string>): "api" | "subscription" | "metered_api" {
   if (isBedrockAuth(env)) return "metered_api";
   return hasNonEmptyEnvValue(env, "ANTHROPIC_API_KEY") ? "api" : "subscription";
@@ -1286,7 +1293,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ? "model_refusal"
         : null;
       const tokenRejection = failed && resolvedErrorCode === "claude_auth_required"
-        ? claudeSubscriptionTokenRejection({ parsed, subscriptionToken: Boolean(modelEnv.CLAUDE_CODE_OAUTH_TOKEN) && !isBedrockAuth(modelEnv) })
+        ? claudeSubscriptionTokenRejection({ parsed, subscriptionToken: usesClaudeSubscriptionToken(modelEnv) })
         : null;
       const mergedResultJson: Record<string, unknown> = {
         ...parsed,

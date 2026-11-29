@@ -282,13 +282,14 @@ export function claudeSubscriptionTokenRejection(input: {
   const { parsed } = input;
   if (!input.subscriptionToken || parsed === null || !claudeTerminalTokenFailure(parsed)) return null;
   const status = asNumber(parsed.api_error_status, 0) || asNumber(parsed.error_status, 0);
+  if (status && status !== 401 && status !== 403) return null;
   return {
     schema: "paperclip.provider-failure.v1",
     provider: "anthropic",
     phase: "turn",
     category: "authentication",
-    message: collectClaudeTerminalText(parsed).slice(0, 4000),
-    ...(status === 401 || status === 403 ? { httpStatus: status } : {}),
+    message: "Claude refused the subscription token of this run.",
+    ...(status ? { httpStatus: status } : {}),
     retryability: "requires_action",
   };
 }

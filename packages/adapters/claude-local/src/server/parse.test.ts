@@ -85,8 +85,10 @@ describe("detectClaudeLoginRequired", () => {
     ).toBe(true);
     expect(claudeSubscriptionTokenRejection({ parsed, subscriptionToken: true })).toMatchObject({
       provider: "anthropic", category: "authentication", retryability: "requires_action",
+      message: "Claude refused the subscription token of this run.",
     });
     expect(claudeSubscriptionTokenRejection({ parsed, subscriptionToken: false })).toBeNull();
+    expect(claudeSubscriptionTokenRejection({ parsed: { ...parsed, api_error_status: 503 }, subscriptionToken: true })).toBeNull();
   });
 
   it("does not classify a successful probe whose assistant text repeats a token phrase", () => {
