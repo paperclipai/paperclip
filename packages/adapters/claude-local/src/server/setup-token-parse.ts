@@ -272,8 +272,7 @@ function isValidRedirectUri(value: string): boolean {
 }
 
 /**
- * Returns true when the query of `parsed` is the short link handle on
- * `claude.ai`, or matches the contract. For the contract it requires each
+ * Returns true when the query of `parsed` matches the contract. It requires each
  * required key one time with a valid decoded value. It rejects a duplicate for
  * any key. It accepts at most {@link MAX_ADDED_KEYS} added keys, each with a
  * valid name, one value, and a decoded value of at most 256 printable ASCII
