@@ -34,7 +34,8 @@ export function AiConnectionAccountControls({
   const activeDefault = account.isDefault && available;
   const providerName = AI_PROVIDERS[account.provider].name;
   const [noticeTick, setNoticeTick] = useState(0);
-  const signInNotice = aiSignInNotice(account, Date.now(), !readOnly && Boolean(grant.capabilities?.canRevoke));
+  const canReconnect = !readOnly && grant.createdByUserId === currentUserId && (grant.kind !== "user" || grant.subjectUserId === currentUserId);
+  const signInNotice = aiSignInNotice(account, Date.now(), canReconnect);
   const noticeChangesAt = aiSignInNoticeChangesAt(account);
   useEffect(() => {
     if (noticeChangesAt === null) return;

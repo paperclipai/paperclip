@@ -10,10 +10,10 @@ import { aiSignInNotice, aiSignInNoticeChangesAt } from "./model";
 afterEach(() => { document.body.innerHTML = ""; vi.useRealTimers(); });
 
 it("tells the owner a week ahead that a subscription sign-in is ending", () => {
-  const render = (signInEndsAt?: string) => renderToStaticMarkup(<AiConnectionAccountControls
+  const render = (signInEndsAt?: string, createdByUserId = "user") => renderToStaticMarkup(<AiConnectionAccountControls
     account={{ id: "connection", grantId: "grant", companyId: "company", provider: "anthropic", method: "subscription",
       name: "Claude", ownership: "personal", status: "connected", ...(signInEndsAt ? { signInEndsAt } : {}) }}
-    grant={{ id: "grant", capabilities: { canRevoke: true, canEditAudience: false } } as ConnectionGrant}
+    grant={{ id: "grant", createdByUserId, capabilities: { canRevoke: true, canEditAudience: false } } as ConnectionGrant}
     currentUserId="user" onMakeDefault={vi.fn()} onReconnect={vi.fn()} onRevoke={vi.fn()} />);
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date(2026, 0, 10, 12, 0));
@@ -21,7 +21,7 @@ it("tells the owner a week ahead that a subscription sign-in is ending", () => {
   expect(render(inDays(3))).toContain("This sign-in ends in 3 days or sooner. Reconnect to keep runs working.");
   expect(render(inDays(0))).toContain("This sign-in ends today.");
   expect(render(inDays(-1))).toContain("This sign-in has ended. Reconnect to restore runs.");
-  expect(aiSignInNotice({ signInEndsAt: inDays(-1) }, Date.now(), false)).toBe("This sign-in has ended. Its owner must reconnect to restore runs.");
+  expect(render(inDays(-1), "owner")).toContain("This sign-in has ended. Its owner must reconnect to restore runs.");
   expect(render(inDays(20))).not.toContain("sign-in");
   expect(render()).not.toContain("sign-in");
 });
