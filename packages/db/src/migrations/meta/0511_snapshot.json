@@ -1,5 +1,5 @@
 {
-  "id": "8461edf4-0559-46fd-96ea-4fd638278289",
+  "id": "fbbfb792-4fa3-40d7-8391-2b45752db1fd",
   "prevId": "bd7706ab-f548-43f0-9dbb-4f1d52d9c135",
   "version": "7",
   "dialect": "postgresql",
@@ -37102,6 +37102,7 @@
             }
           ],
           "isUnique": false,
+          "where": "\"heartbeat_runs\".\"context_snapshot\" ? 'recoveryActionId'",
           "concurrently": true,
           "method": "btree",
           "with": {}
