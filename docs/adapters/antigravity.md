@@ -5,7 +5,7 @@ summary: Set up and run Google Antigravity agents in Paperclip with Gemini 4 and
 
 Google Antigravity runs as a qualified harness (`antigravity_runtime`) under Paperclip Runner. Paperclip executes Google's pinned official Antigravity ACP server (`1.5.2`) with exact-model admission, so you can assign real repository tasks to Gemini 4 and Gemini 3.8 Flash agents alongside Claude Code and Codex in one Paperclip company.
 
-Every run executes one turn at a time inside an isolated local worktree or Cloud sandbox with company skills, Paperclip MCP tools, plain-language task threads, token usage tracking, instant **Stop**, and automatic recovery from process crashes or transient Google `503` overload responses.
+Every run executes one turn at a time in the task's configured workspace (an isolated local worktree when enabled, your project checkout, or a Cloud sandbox) with company skills, Paperclip MCP tools, plain-language task threads, token usage tracking, instant **Stop**, and automatic recovery from process crashes or transient Google `503` overload responses.
 
 ## 1. Quickstart
 
@@ -79,7 +79,7 @@ Antigravity model IDs combine a model family and a thinking level (`<family>-<le
 | **Antigravity sign-in** (Google OAuth) | Live discovery from the signed-in Google account | Account catalog order | All models enabled on that Google account, including **Gemini 4 Neon** (`Low`, `Medium`, `High`, `Extra high`), **Gemini 4 Hydrogen** (`Low`, `Medium`, `High`, `Extra high`), **Gemini 4 Carbon** (`Low`, `Medium`, `High`), **Gemini 4 Argon** (`Low`, `Medium`, `High`), **Gemini 3.8–3.5 Flash**, and **Gemini 3.1 Pro**. |
 | **Gemini API key** (`GEMINI_API_KEY`) | Static catalog from pinned `1.5.2` runtime (suggestions, not an allowlist) | `gemini-3.8-flash-high` | 14 Gemini 3 variants (**Gemini 3.8 / 3.7 / 3.6 / 3.5 Flash** at `High`/`Medium`/`Low`; **Gemini 3.1 Pro** at `High`/`Low`) plus 14 Gemini 4 variants labeled **`needs a paid Gemini API plan`**. |
 
-> **Gemini 4 API-key quota note:** On the `GEMINI_API_KEY` route, Paperclip's exact-model admission patch (`1.5.2-paperclip.2`) admits Gemini 4 model IDs directly, but inference requires a **paid Gemini API plan with Gemini 4 quota**. Free-tier API keys have zero Gemini 4 Neon quota and receive `429` or `503` refusals at prompt time. Use `gemini-3.8-flash-high` on free-tier keys or connect a Google subscription via **Antigravity sign-in**.
+> **Gemini API-key quota note:** On the `GEMINI_API_KEY` route, Paperclip's exact-model admission patch (`1.5.2-paperclip.2`) admits Gemini 4 model IDs directly, but Gemini 4 inference requires a **paid Gemini API plan with Gemini 4 quota**. Free-tier API keys have zero Gemini 4 Neon quota, and free-tier API-key prompt execution is unverified in the current qualification (keys can be admitted yet still refused at prompt time). Use a paid Gemini API key (with `gemini-3.8-flash-high` as the default suggestion for keys with Gemini 3 Flash inference quota) or connect a Google subscription via **Antigravity sign-in**.
 
 > **No Orchestrator model:** Google's pinned `1.5.2` ACP server does not expose the `"Orchestrator (Neon)"` model option.
 
@@ -112,7 +112,7 @@ You can run Google Antigravity agents in the same company as Claude Code, Codex,
 
 | Symptom or error | Cause | What to do |
 | --- | --- | --- |
-| **`<Model> is not available with this Gemini API key. Use a key on a paid Gemini API plan that includes Gemini 4, or choose a Gemini 3 model.`** | A Gemini 4 model was selected with a free-tier or unprovisioned Gemini API key (`429`/`503`). | Switch the agent to `gemini-3.8-flash-high`, attach a paid Gemini API key with Gemini 4 quota, or connect **Antigravity sign-in**. |
+| **`<Model> is not available with this Gemini API key. Use a key on a paid Gemini API plan that includes Gemini 4, or choose a Gemini 3 model.`** | A Gemini 4 model was selected with a Gemini API key that lacks Gemini 4 access or has zero quota (a zero-quota `429` refusal, distinct from ordinary rate limits or transient `503` overload). | Attach a paid Gemini API key with Gemini 4 quota, connect **Antigravity sign-in**, or select `gemini-3.8-flash-high` if your key has Gemini 3 Flash inference quota (free-tier API-key inference is unverified). |
 | **`<Model> is not available to this Google account.`** | The selected model ID is not enabled on the signed-in Google account. | Refresh models on the connection and select a model returned in that account's catalog. |
 | **`This server does not have the current Google Antigravity runtime...`** | The pinned `1.5.2` runtime closure is missing or outdated on a self-hosted server. | Run `paperclipai runtime setup antigravity` on the host (`darwin-arm64` or `linux-x64`) and retry model discovery. |
 | **Transient Google `503` overload during a run** | Temporary provider capacity refusal from Google. | Paperclip automatically retries transient capacity errors and preserves already-accepted completions without duplicate replies. Wait for recovery or use **Retry** if bounded retries exhaust. |
