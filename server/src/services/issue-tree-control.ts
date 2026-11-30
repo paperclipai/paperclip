@@ -110,6 +110,18 @@ export const ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS: ReadonlySet<string> = 
   "issue_reopened_via_comment",
   "issue_comment_mentioned",
 ] as const);
+/**
+ * Wake reasons that may run while the issue still has unresolved blockers,
+ * provided the wake carries a comment. One PATCH that reassigns and comments
+ * sends only an `issue_assigned` wake with the comment attached; it is the same
+ * message as a plain comment wake and must reach the new assignee. A bare
+ * assignment has no comment and stays behind the blocker. Pause holds keep
+ * using ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS.
+ */
+export const DEPENDENCY_BLOCKED_INTERACTION_WAKE_REASONS: ReadonlySet<string> = new Set([
+  ...ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
+  "issue_assigned",
+]);
 const ISSUE_TREE_CONTROL_INTERACTION_WAKE_SOURCES: Readonly<Record<string, ReadonlySet<string>>> = {
   issue_commented: new Set(["issue.comment"]),
   issue_reopened_via_comment: new Set(["issue.comment.reopen"]),
