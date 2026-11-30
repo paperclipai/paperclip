@@ -102,6 +102,7 @@ vi.mock("./models.js", async () => {
 });
 
 import { execute } from "./execute.js";
+import { ensurePiModelConfiguredAndAvailable } from "./models.js";
 
 describe("pi remote execution", () => {
   const cleanupDirs: string[] = [];
@@ -606,6 +607,54 @@ describe("pi remote execution", () => {
     expect(prompt).toContain("## Owned assignment");
     expect(prompt).toContain("BOOTSTRAP run-ssh-head-failure");
     expect(prompt).toContain("comment-scope");
+  });
+
+  it("keeps the server environment out of a local Pi run spawn", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-pi-local-env-"));
+    cleanupDirs.push(rootDir);
+    // Fixture values only.
+    vi.stubEnv("DATABASE_URL", "fake-db");
+    vi.stubEnv("BETTER_AUTH_SECRET", "fake-auth-secret");
+    try {
+      await execute({
+        runId: "run-local-env",
+        agent: {
+          id: "agent-1",
+          companyId: "company-1",
+          name: "Pi Builder",
+          adapterType: "pi_local",
+          adapterConfig: {},
+        },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: {
+          command: "pi",
+          model: "openai/gpt-5.4-mini",
+          cwd: rootDir,
+          env: { GATEWAY_API_KEY: "fake-gateway-key" },
+        },
+        context: { ...createPromptContextFixture(), paperclipWorkspace: { cwd: rootDir, source: "project_primary" } },
+        onLog: async () => {},
+      } as never);
+
+      const call = runChildProcess.mock.calls.at(-1) as unknown as [
+        string, string, string[], { env: Record<string, string>; inheritedEnvProfile?: string | null },
+      ];
+      const options = call[3];
+      expect(options.inheritedEnvProfile).toBe("pi");
+      expect(options.env).not.toHaveProperty("DATABASE_URL");
+      expect(options.env).not.toHaveProperty("BETTER_AUTH_SECRET");
+      expect(options.env.GATEWAY_API_KEY).toBe("fake-gateway-key");
+      expect(options.env.PATH).toBeTruthy();
+      // The local model availability probe gets the same adapter-built env.
+      const modelProbe = vi.mocked(ensurePiModelConfiguredAndAvailable).mock.calls.at(-1)![0] as {
+        env: Record<string, string>;
+      };
+      expect(modelProbe.env).not.toHaveProperty("DATABASE_URL");
+      expect(modelProbe.env).not.toHaveProperty("BETTER_AUTH_SECRET");
+      expect(modelProbe.env.GATEWAY_API_KEY).toBe("fake-gateway-key");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("delivers the owned assignment and ordered wake comments through Pi's prompt", async () => {

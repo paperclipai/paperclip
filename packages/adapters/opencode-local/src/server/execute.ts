@@ -127,6 +127,7 @@ export async function ensureRemoteOpenCodeModelConfiguredAndAvailable(input: {
     input.command,
     ["models"],
     {
+      inheritedEnvProfile: "opencode",
       cwd: input.cwd,
       env: input.env,
       timeoutSec: probeTimeoutSec,
@@ -371,11 +372,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       resolvedCommand,
     });
     if (!executionTargetIsRemote) {
+      // `opencode models` gets the adapter-built env plus PATH, like the run
+      // itself; runtimeEnv carries the server env and only resolves commands.
+      const modelProbeEnv: Record<string, string> = { ...preparedRuntimeConfig.env };
+      if (runtimeEnv.PATH) modelProbeEnv.PATH = runtimeEnv.PATH;
       await ensureOpenCodeModelConfiguredAndAvailable({
         model,
         command,
         cwd,
-        env: runtimeEnv,
+        env: modelProbeEnv,
       });
     }
 
@@ -675,6 +680,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             usageBasis: "per_run", provider, biller: resolveOpenCodeBiller(accountingEnv, provider), billingType: apiKeyBillingType(provider, accountingEnv), model, complete: false };
         });
         const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
+          inheritedEnvProfile: "opencode",
           onProcessStopped: providerStop.beginInvocation(),
           // Keep a long sandbox run off the synchronous command HTTP request.
           // Probes and preparation keep their existing execution paths.

@@ -376,6 +376,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         (entry): entry is [string, string] => typeof entry[1] === "string",
       ),
     );
+    // The local agent-run spawn gets only the adapter-built env plus the
+    // skill-extended PATH. runChildProcess adds the host context and the "pi"
+    // provider keys it may inherit, so server-only secrets never reach Pi.
+    // runtimeEnv (host env included) only serves command resolution, billing,
+    // and logs.
+    const localRunEnv: Record<string, string> = { ...env };
+    const runPath = runtimeEnv[pathKey];
+    if (runPath) localRunEnv[pathKey] = runPath;
     const timeoutSec = resolveAdapterExecutionTargetTimeoutSec(
       executionTarget,
       asNumber(config.timeoutSec, 0),
@@ -408,7 +416,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         model,
         command,
         cwd,
-        env: runtimeEnv,
+        env: localRunEnv,
       });
     }
 
@@ -777,9 +785,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           return { usage: parsed.usage, costUsd: parsed.usage.costUsd, usageBasis: "per_run", provider, biller: resolvePiBiller(runtimeEnv, provider), billingType: "unknown", model, complete: parsed.sawAgentEnd };
         });
         const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
+          inheritedEnvProfile: "pi",
           onProcessStopped: providerStop.beginInvocation(),
           cwd,
-          env: executionTargetIsRemote ? env : runtimeEnv,
+          env: executionTargetIsRemote ? env : localRunEnv,
           timeoutSec,
           graceSec,
           onSpawn,

@@ -220,6 +220,7 @@ export async function testEnvironment(
         command,
         args,
         {
+          inheritedEnvProfile: "gemini",
           cwd,
           env,
           timeoutSec: helloProbeTimeoutSec,

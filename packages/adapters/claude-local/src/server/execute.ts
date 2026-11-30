@@ -391,6 +391,7 @@ export async function runClaudeLogin(input: {
   });
 
   const proc = await runAdapterExecutionTargetProcess(input.runId, null, runtime.command, ["login"], {
+    inheritedEnvProfile: "claude",
     cwd: runtime.cwd,
     env: runtime.env,
     timeoutSec: runtime.timeoutSec,
@@ -1001,6 +1002,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             usageByModel: claudeModelReceipts(parsed.resultJson?.modelUsage), complete: parsed.resultJson !== null };
       });
       const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
+        inheritedEnvProfile: "claude",
         onProcessStopped: providerStop.beginInvocation(),
         cwd,
         env,

@@ -113,6 +113,28 @@ describe("hermes-local adapter onSpawn forwarding", () => {
     expect(call[2]).toContainEqual(expect.stringContaining("Current task brief"));
   });
 
+  it("keeps the server environment out of the Hermes child env", async () => {
+    // Fixture values only.
+    vi.stubEnv("DATABASE_URL", "fake-db");
+    vi.stubEnv("BETTER_AUTH_SECRET", "fake-auth-secret");
+    vi.stubEnv("OPENROUTER_API_KEY", "fake-host-openrouter");
+    try {
+      const { ctx } = makeCtx({ env: { GATEWAY_API_KEY: "fake-gateway-key" } });
+      await execute(ctx as any);
+      const opts = vi.mocked(serverUtils.runChildProcess).mock.calls.at(-1)![3];
+      // runChildProcess projects the inherited server env with this profile,
+      // so the host provider key arrives there, not through the explicit env.
+      expect(opts.inheritedEnvProfile).toBe("hermes");
+      expect(opts.env).not.toHaveProperty("DATABASE_URL");
+      expect(opts.env).not.toHaveProperty("BETTER_AUTH_SECRET");
+      expect(opts.env).not.toHaveProperty("OPENROUTER_API_KEY");
+      expect(opts.env.GATEWAY_API_KEY).toBe("fake-gateway-key");
+      expect(opts.env.PAPERCLIP_RUN_ID).toBe("test-run-1");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("launches in the assigned task workspace when no cwd was configured", async () => {
     const { ctx } = makeCtx();
     await execute({ ...ctx, context: { ...ctx.context, paperclipWorkspace: { cwd: "/private/qa/agent-workspace" } } } as any);

@@ -509,6 +509,7 @@ export async function testEnvironment(
           preparedProbe.command,
           preparedProbe.args,
           {
+            inheritedEnvProfile: "codex",
             cwd,
             env: preparedProbe.env,
             timeoutSec: 45,

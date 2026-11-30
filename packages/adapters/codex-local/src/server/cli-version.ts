@@ -33,6 +33,7 @@ export async function readCodexCommandVersion(input: {
       input.command,
       ["--version"],
       {
+        inheritedEnvProfile: "codex",
         cwd: input.cwd,
         env: input.env,
         timeoutSec: 20,

@@ -206,6 +206,7 @@ export async function testEnvironment(
       command,
       ["--version"],
       {
+        inheritedEnvProfile: "kimi",
         cwd,
         env,
         timeoutSec: 15,
@@ -282,6 +283,7 @@ export async function testEnvironment(
         command,
         args,
         {
+          inheritedEnvProfile: "kimi",
           cwd,
           env,
           timeoutSec: helloProbeTimeoutSec,

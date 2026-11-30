@@ -609,6 +609,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
       const eventForwarder = createKimiEventForwardingLog(onLog, onEvent);
       const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
+        inheritedEnvProfile: "kimi",
         onProcessStopped: providerStop.beginInvocation(),
         cwd,
         env: invocationEnv,

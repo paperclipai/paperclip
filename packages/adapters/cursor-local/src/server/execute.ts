@@ -671,6 +671,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       };
 
       const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
+        inheritedEnvProfile: "cursor",
         onProcessStopped: providerStop.beginInvocation(),
         cwd,
         env,

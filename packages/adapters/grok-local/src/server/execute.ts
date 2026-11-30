@@ -639,6 +639,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       }
 
       const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
+        inheritedEnvProfile: "grok",
         onProcessStopped: providerStop.beginInvocation(),
         cwd,
         env,

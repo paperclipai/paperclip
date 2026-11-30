@@ -496,9 +496,11 @@ export async function execute(
   if (extraArgs?.length) args.push(...extraArgs);
 
   // ── Build environment ──────────────────────────────────────────────────
+  // The server env is not spread here: runChildProcess adds the host context
+  // and the "hermes" provider keys a local child may inherit, so server-only
+  // secrets never reach Hermes.
   const userEnv = config.env as Record<string, string> | undefined;
   const env: Record<string, string> = {
-    ...(process.env as Record<string, string>),
     ...(userEnv && typeof userEnv === "object" ? userEnv : {}),
     ...buildPaperclipEnv(ctx.agent, ctx.agentIdentity),
     ...buildRuntimeToolsEnv(ctx.runtimeTools),
@@ -583,6 +585,7 @@ export async function execute(
   };
 
   const result = await runChildProcess(ctx.runId, hermesCmd, args, {
+    inheritedEnvProfile: "hermes",
     cwd,
     env,
     timeoutSec,
