@@ -3399,7 +3399,7 @@ function OnboardingWizardInner({
                       collapsed={connectCollapsed}
                       settling={connectPhase === "unwindRow"}
                       onSelect={(id) => {
-                        if (connectPhase !== "idle") return;
+                        if (connectPhase !== "idle" && connectPhase !== "unwindRow") return;
                         autoConnectStartedRef.current = false;
                         setSourcePicked(true);
                         setAdapterType(id);
