@@ -9,6 +9,7 @@ import {
   parseSetupTokenCredential,
   parseSetupTokenPrompt,
   hasSetupTokenOAuthError,
+  hasSetupTokenPromptLine,
   type SetupTokenPrompt,
 } from "./setup-token-parse.js";
 
@@ -219,6 +220,7 @@ export async function runSetupTokenLogin(
   }
 
   let promptSurfaced = false;
+  let unrecognizedPromptLogged = false;
   let codeSubmitted = false;
   let completedBeforeSubmission = false;
   let oauthError = false;
@@ -307,6 +309,9 @@ export async function runSetupTokenLogin(
         onPrompt(prompt);
         log("[paperclip] Setup-token login: surfaced the sign-in prompt.");
         submitPromise = submitCode();
+      } else if (!unrecognizedPromptLogged && hasSetupTokenPromptLine(buffer)) {
+        unrecognizedPromptLogged = true;
+        log("[paperclip] Setup-token login: the browser-code prompt is on screen, but the parser did not recognize the sign-in screen.");
       }
     }
     if ((promptSurfaced || options.completionMode === "browser_callback") && hasSetupTokenOAuthError(buffer)) {
