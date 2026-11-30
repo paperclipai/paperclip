@@ -33,7 +33,7 @@ import type {
 import { ADAPTER_AUTH_MISSING_CHECK_CODE, environmentLoginRequiresAgent, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { agentsApi } from "@/api/agents";
-import { useAgentComputerLoginReady } from "@/lib/agent-computer-login";
+import { useAgentComputerLogin } from "@/lib/agent-computer-login";
 import { ApiError } from "@/api/client";
 import { adaptersApi } from "@/api/adapters";
 import { environmentsApi } from "@/api/environments";
@@ -373,7 +373,7 @@ function Setup({
   }, [companyId, environmentId, runner === "auto" ? defaultRunner : undefined]);
   const loginOnComputer = environmentLoginRequiresAgent(environment);
   const canLogin = environmentSupportsLoginPty(environment, caps.data, connectionAdapter ?? adapterType);
-  const loginComputerReady = useAgentComputerLoginReady({
+  const loginComputer = useAgentComputerLogin({
     required: loginOnComputer,
     agent: created,
     environmentId,
@@ -1076,8 +1076,8 @@ function Setup({
                       environmentId={environmentId}
                       canLogin={canLogin}
                       requiresAgent={loginOnComputer}
-                      agentId={loginOnComputer ? created?.id : undefined}
-                      loginHostPending={!loginComputerReady}
+                      agentId={loginOnComputer && loginComputer.ownComputer ? created?.id : undefined}
+                      loginHostPending={!loginComputer.ready}
                       localEnvironment={environment?.driver === "local"}
                       advancedConnection={{
                         value: aiBinding,

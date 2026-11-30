@@ -2,11 +2,11 @@
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { useAgentComputerLoginReady } from "./agent-computer-login";
+import { useAgentComputerLogin } from "./agent-computer-login";
 
 const computer = "11111111-1111-4111-8111-111111111111";
-type Agent = Parameters<typeof useAgentComputerLoginReady>[0]["agent"];
-const draft = (lifecycleState: "preparing" | "verifying", id = "agent-1"): Agent => ({
+type Agent = Parameters<typeof useAgentComputerLogin>[0]["agent"];
+const draft = (lifecycleState: "preparing" | "verifying" | "paused", id = "agent-1"): Agent => ({
   id,
   adapterType: "paperclip_runner",
   defaultEnvironmentId: computer,
@@ -16,10 +16,10 @@ const draft = (lifecycleState: "preparing" | "verifying", id = "agent-1"): Agent
 
 let root: Root;
 let host: HTMLDivElement;
-let ready: boolean | undefined;
+let login: ReturnType<typeof useAgentComputerLogin> | undefined;
 
-function Probe(props: Parameters<typeof useAgentComputerLoginReady>[0]) {
-  ready = useAgentComputerLoginReady(props);
+function Probe(props: Parameters<typeof useAgentComputerLogin>[0]) {
+  login = useAgentComputerLogin(props);
   return null;
 }
 
@@ -28,7 +28,7 @@ function render(agent: Agent) {
 }
 
 beforeEach(() => {
-  ready = undefined;
+  login = undefined;
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -39,15 +39,20 @@ afterEach(() => {
   host.remove();
 });
 
-describe("useAgentComputerLoginReady", () => {
+describe("useAgentComputerLogin", () => {
   it("stays ready while the same computer is prepared again, but not for another agent", () => {
     render(draft("preparing"));
-    expect(ready).toBe(false);
+    expect(login).toEqual({ ready: false, ownComputer: false });
     render(draft("verifying"));
-    expect(ready).toBe(true);
+    expect(login).toEqual({ ready: true, ownComputer: true });
     render(draft("preparing"));
-    expect(ready).toBe(true);
+    expect(login).toEqual({ ready: true, ownComputer: true });
     render(draft("preparing", "agent-2"));
-    expect(ready).toBe(false);
+    expect(login).toEqual({ ready: false, ownComputer: false });
+  });
+
+  it("does not wait for a draft held until its hire is approved", () => {
+    render(draft("paused"));
+    expect(login).toEqual({ ready: true, ownComputer: false });
   });
 });

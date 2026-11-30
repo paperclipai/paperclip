@@ -3,23 +3,40 @@ import type { Agent } from "@paperclipai/shared";
 
 type LoginComputerAgent = Pick<Agent, "id" | "adapterType" | "defaultEnvironmentId" | "lifecycleState" | "status">;
 
+function savedForEnvironment(
+  agent: Omit<LoginComputerAgent, "id">,
+  environmentId: string | null,
+  instanceDefaultEnvironmentId: string | null,
+): boolean {
+  return Boolean(environmentId) && agent.adapterType === "paperclip_runner"
+    && (agent.defaultEnvironmentId ?? instanceDefaultEnvironmentId) === environmentId;
+}
+
 export function agentComputerHostsLogin(
   agent: Omit<LoginComputerAgent, "id">,
   environmentId: string | null,
   instanceDefaultEnvironmentId: string | null,
 ): boolean {
-  if (!environmentId || agent.adapterType !== "paperclip_runner") return false;
-  if ((agent.defaultEnvironmentId ?? instanceDefaultEnvironmentId) !== environmentId) return false;
+  if (!savedForEnvironment(agent, environmentId, instanceDefaultEnvironmentId)) return false;
   if (agent.lifecycleState === "verifying") return !["terminated", "pending_approval"].includes(agent.status);
   return agent.lifecycleState === "ready" && !["paused", "terminated", "pending_approval"].includes(agent.status);
 }
 
-export function useAgentComputerLoginReady(input: {
+export function agentComputerAwaitsHire(
+  agent: Omit<LoginComputerAgent, "id">,
+  environmentId: string | null,
+  instanceDefaultEnvironmentId: string | null,
+): boolean {
+  return savedForEnvironment(agent, environmentId, instanceDefaultEnvironmentId)
+    && (agent.lifecycleState === "paused" || agent.lifecycleState === "pending_approval");
+}
+
+export function useAgentComputerLogin(input: {
   required: boolean;
   agent: LoginComputerAgent | null | undefined;
   environmentId: string | null;
   instanceDefaultEnvironmentId: string | null;
-}): boolean {
+}): { ready: boolean; ownComputer: boolean } {
   const { required, agent, environmentId, instanceDefaultEnvironmentId } = input;
   const hosts = Boolean(required && agent && agentComputerHostsLogin(agent, environmentId, instanceDefaultEnvironmentId));
   const key = required && agent ? JSON.stringify([agent.id, environmentId]) : null;
@@ -27,5 +44,8 @@ export function useAgentComputerLoginReady(input: {
   useEffect(() => {
     if (hosts && key) setPrepared(key);
   }, [hosts, key]);
-  return !required || hosts || (key !== null && prepared === key);
+  if (!required) return { ready: true, ownComputer: false };
+  if (hosts || (key !== null && prepared === key)) return { ready: true, ownComputer: true };
+  if (agent && agentComputerAwaitsHire(agent, environmentId, instanceDefaultEnvironmentId)) return { ready: true, ownComputer: false };
+  return { ready: false, ownComputer: false };
 }

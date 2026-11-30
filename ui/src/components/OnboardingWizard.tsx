@@ -5,7 +5,7 @@ import { useQueryView } from "@/components/QueryView";
 import type { AgentRunner, AgentRunnerChoice } from "@paperclipai/shared";
 import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualify-claude-setup";
 import { blocksAgentCreate, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
-import { agentComputerHostsLogin, useAgentComputerLoginReady } from "../lib/agent-computer-login";
+import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin } from "../lib/agent-computer-login";
 import { agentHarnessType, agentRunner } from "@paperclipai/shared";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
 import { healthApi } from "@/api/health";
@@ -1237,17 +1237,20 @@ function OnboardingWizardInner({
     refetchInterval: (query) => {
       const agent = query.state.data;
       if (query.state.status === "error") return false;
-      return agent && (agent.lifecycleError || agentComputerHostsLogin(agent, resolvedLoginEnvironmentId,
-        instanceSettingsForLogin?.defaultEnvironmentId ?? null)) ? false : 1000;
+      const instanceDefault = instanceSettingsForLogin?.defaultEnvironmentId ?? null;
+      return agent && (agent.lifecycleError || agentComputerHostsLogin(agent, resolvedLoginEnvironmentId, instanceDefault)
+        || agentComputerAwaitsHire(agent, resolvedLoginEnvironmentId, instanceDefault)) ? false : 1000;
     },
   });
   const loginAgent = loginAgentQuery.data?.id === loginAgentId ? loginAgentQuery.data : null;
-  const loginComputerReady = useAgentComputerLoginReady({
+  const loginComputer = useAgentComputerLogin({
     required: loginRequiresAgent,
     agent: loginAgent,
     environmentId: resolvedLoginEnvironmentId,
     instanceDefaultEnvironmentId: instanceSettingsForLogin?.defaultEnvironmentId ?? null,
   });
+  const loginComputerReady = loginComputer.ready;
+  const loginOnOwnComputer = loginRequiresAgent && loginComputer.ownComputer;
   const loginComputerReadFailed = loginRequiresAgent && !loginComputerReady && loginAgentQuery.isError;
   const loginComputerError = !loginRequiresAgent || loginComputerReady ? null
     : loginComputerReadFailed ? "Could not check your agent's computer." : loginAgent?.lifecycleError ?? null;
@@ -3469,12 +3472,12 @@ function OnboardingWizardInner({
                          No "Use saved login" control: the hire step already
                          applies a stored login on its own. */
                       <AdapterLoginPanel
-                        key={`${adapterType}:${resolvedLoginEnvironmentId}:${loginRequiresAgent ? loginAgentId : ""}`}
+                        key={`${adapterType}:${resolvedLoginEnvironmentId}:${loginOnOwnComputer ? loginAgentId : ""}`}
                         companyId={createdCompanyId}
                         adapterType={adapterType}
                         environmentId={resolvedLoginEnvironmentId}
                         requiresAgent={loginRequiresAgent}
-                        agentId={loginRequiresAgent ? loginAgentId ?? undefined : undefined}
+                        agentId={loginOnOwnComputer ? loginAgentId ?? undefined : undefined}
                         chrome="onboarding"
                         aiConnection={managedSubscriptionIntent}
                         autoStart
