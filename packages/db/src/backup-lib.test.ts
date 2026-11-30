@@ -26,6 +26,13 @@ function permissions(pathname: string): number {
   return fs.statSync(pathname).mode & 0o777;
 }
 
+function expectOwnerOnlyPermissions(pathname: string): void {
+  // Windows does not expose POSIX owner/group bits through stat().mode.
+  if (process.platform !== "win32") {
+    expect(permissions(pathname)).toBe(0o600);
+  }
+}
+
 function createTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   cleanups.push(() => {
@@ -82,7 +89,7 @@ describe("createBufferedTextFileWriter", () => {
     await writer.close();
 
     expect(fs.readFileSync(outputPath, "utf8")).toBe(lines.join("\n"));
-    expect(permissions(outputPath)).toBe(0o600);
+    expectOwnerOnlyPermissions(outputPath);
   });
 });
 
@@ -93,7 +100,7 @@ describe("writeOwnerOnlyGzipFile", () => {
 
     await writeOwnerOnlyGzipFile(Readable.from(["SELECT 1;\n"]), outputPath);
 
-    expect(permissions(outputPath)).toBe(0o600);
+    expectOwnerOnlyPermissions(outputPath);
     expect(gunzipSync(fs.readFileSync(outputPath)).toString("utf8")).toBe("SELECT 1;\n");
   });
 });
@@ -272,7 +279,7 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
         expect(result.backupFile).toMatch(/paperclip-test-.*\.sql\.gz$/);
         expect(result.sizeBytes).toBeGreaterThan(0);
         expect(fs.existsSync(result.backupFile)).toBe(true);
-        expect(permissions(result.backupFile)).toBe(0o600);
+        expectOwnerOnlyPermissions(result.backupFile);
 
         await runDatabaseRestore({
           connectionString: restoreConnectionString,
