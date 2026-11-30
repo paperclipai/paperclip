@@ -401,13 +401,15 @@ test.describe("Chat launch after onboarding wizard", () => {
       await expect(page.getByText(welcomeFixtureText, { exact: true })).toHaveCount(0);
       await expect(page.getByTestId("task-chat-composer-takeover")).toHaveCount(0);
       await page.screenshot({ path: test.info().outputPath("first-chat-01-review.png"), fullPage: true });
-      await page.screencast.start({ path: test.info().outputPath("first-chat-entrance.webm") });
     });
     await expect(page).toHaveURL(/\/chats\/[^/]+$/);
     const choices = page.getByTestId("task-chat-composer-takeover");
     await expect(choices).toBeVisible();
-    const readMotion = () => page.evaluate(() =>
-      (window as Window & { welcomeTrace: MotionTrace }).welcomeTrace);
+    const readMotion = () => page.evaluate(() => {
+      const trace = (window as typeof window & { welcomeTrace?: MotionTrace }).welcomeTrace;
+      if (!trace) throw new Error("The welcome trace was not initialized");
+      return trace;
+    });
     await expect.poll(async () => (await readMotion()).events).toEqual([
       "onboarding-welcome-animation:animationstart", "onboarding-welcome-animation:animationend",
       "onboarding-choices-animation:animationstart", "onboarding-choices-animation:animationend",
@@ -433,7 +435,6 @@ test.describe("Chat launch after onboarding wizard", () => {
     }
     await expectWelcomeCardAboveComposer(page);
     await page.screenshot({ path: test.info().outputPath("first-chat-02-welcome-and-choices.png"), fullPage: true });
-    await page.screencast.stop();
     await assertOnlyChatExists(page, name);
     await page.setViewportSize({ width: 1440, height: 1100 });
     await page.reload();
