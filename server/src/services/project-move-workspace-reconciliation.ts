@@ -103,6 +103,8 @@ export async function deriveProjectDefaultWorkspaceBinding(
     assigneeAdapterOverrides?: unknown;
     executionPolicy?: unknown;
     isolatedWorkspacesEnabled: boolean;
+    existingExecutionWorkspaceSettings?: Record<string, unknown> | null;
+    allowTrustDenial?: boolean;
     resolveSourceWorkspaceStrategy: ResolveSourceStrategyFn;
   },
 ): Promise<ProjectDerivedWorkspaceBinding> {
@@ -119,9 +121,12 @@ export async function deriveProjectDefaultWorkspaceBinding(
     .where(and(eq(projects.id, input.projectId), eq(projects.companyId, input.companyId)))
     .limit(1);
   const projectPolicy = parseProjectExecutionWorkspacePolicy(project?.executionWorkspacePolicy);
-  const executionWorkspaceSettings = defaultIssueExecutionWorkspaceSettingsForProject(
-    gateProjectExecutionWorkspacePolicy(projectPolicy, input.isolatedWorkspacesEnabled),
-  ) as Record<string, unknown> | null;
+  const executionWorkspaceSettings =
+    input.existingExecutionWorkspaceSettings !== undefined
+      ? input.existingExecutionWorkspaceSettings
+      : (defaultIssueExecutionWorkspaceSettingsForProject(
+          gateProjectExecutionWorkspacePolicy(projectPolicy, input.isolatedWorkspacesEnabled),
+        ) as Record<string, unknown> | null);
   const projectWorkspaceId = await resolveProjectDefaultWorkspaceId(tx, {
     companyId: input.companyId,
     projectId: input.projectId,
@@ -156,9 +161,10 @@ export async function deriveProjectDefaultWorkspaceBinding(
         };
       }
     } catch (error) {
-      // Do not block moving a task to a project whose trust boundary currently
-      // denies the assigned agent; execution access still gates the run.
-      if (!(error instanceof HttpError) || error.status !== 403) {
+      // On project moves, do not block moving a task to a project whose trust
+      // boundary currently denies the assigned agent; execution access still
+      // gates the run.
+      if (!input.allowTrustDenial || !(error instanceof HttpError) || error.status !== 403) {
         throw error;
       }
     }
@@ -188,6 +194,7 @@ export async function hasActiveTaskWorkspaceRunHolder(
         eq(heartbeatRuns.status, "running"),
         input.excludeRunId ? ne(heartbeatRuns.id, input.excludeRunId) : undefined,
         or(
+          eq(heartbeatRuns.issueId, input.issueId),
           eq(heartbeatRuns.nativeIssueId, input.issueId),
           sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${input.issueId}`,
           input.executionRunId ? eq(heartbeatRuns.id, input.executionRunId) : undefined,

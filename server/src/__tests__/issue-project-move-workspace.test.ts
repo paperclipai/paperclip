@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import {
   agents,
   companies,
+  companyMemberships,
   createDb,
   executionWorkspaces,
   heartbeatRuns,
@@ -18,6 +19,7 @@ import { startEmbeddedPostgresTestDatabase, type EmbeddedPostgresTestDatabase } 
 import { createPluginWorkspaceFixture } from "./helpers/plugin-workspaces.js";
 import { issueService } from "../services/issues.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
+import { assertTaskWorkspaceExecutionAccess } from "../services/task-workspace-access.js";
 
 describe("project move workspace reconciliation", () => {
   let pg: EmbeddedPostgresTestDatabase;
@@ -250,7 +252,7 @@ describe("project move workspace reconciliation", () => {
     });
   });
 
-  it("does not mutate workspace binding mid-run when moving a task with an active running run", async () => {
+  it("does not mutate workspace binding mid-run when moving a task with an active running run linked only by issueId", async () => {
     const f = await seedTwoProjects();
     const svc = issueService(db);
     const created = await svc.create(f.companyId, {
@@ -266,7 +268,7 @@ describe("project move workspace reconciliation", () => {
       agentId: f.agentId,
       issueId: created.id,
       status: "running",
-      contextSnapshot: { issueId: created.id },
+      contextSnapshot: {},
     });
 
     const moved = await svc.update(created.id, { projectId: f.pluginProject.id });
@@ -274,6 +276,131 @@ describe("project move workspace reconciliation", () => {
       projectId: f.pluginProject.id,
       projectWorkspaceId: f.coreWorkspace.id,
     });
+  });
+
+  it("re-derives a legacy projectWorkspaceId with no workspaceSelection when moving to another project", async () => {
+    const f = await seedTwoProjects();
+    const svc = issueService(db);
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: f.companyId,
+      title: "Legacy unbound task",
+      status: "todo",
+      projectId: f.coreProject.id,
+      projectWorkspaceId: f.coreWorkspace.id,
+      workspaceSelection: null,
+      assigneeAgentId: f.agentId,
+    });
+
+    const moved = await svc.update(issueId, { projectId: f.pluginProject.id });
+    expect(moved).toMatchObject({
+      projectId: f.pluginProject.id,
+      projectWorkspaceId: f.pluginWorkspace.id,
+      workspaceBindingRevision: 1,
+      workspaceSelection: {
+        version: 1,
+        source: "project",
+        selection: {
+          kind: "configured_source",
+          projectWorkspaceId: f.pluginWorkspace.id,
+          mode: "managed_isolated",
+        },
+      },
+    });
+  });
+
+  it("honors an explicit projectWorkspaceId passed alongside a project move", async () => {
+    const f = await seedTwoProjects();
+    const svc = issueService(db);
+    const created = await svc.create(f.companyId, {
+      title: "Move with explicit source",
+      projectId: f.coreProject.id,
+      assigneeAgentId: f.agentId,
+      status: "todo",
+    });
+
+    const moved = await svc.update(created.id, {
+      projectId: f.pluginProject.id,
+      projectWorkspaceId: f.coreWorkspace.id,
+    });
+    expect(moved).toMatchObject({
+      projectId: f.pluginProject.id,
+      projectWorkspaceId: f.coreWorkspace.id,
+    });
+  });
+
+  it("allows moving an unbound task to a trust-denied project with workspaceSelectionActor while keeping execution access denied", async () => {
+    const f = await seedTwoProjects();
+    const restrictedAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: restrictedAgentId,
+      companyId: f.companyId,
+      name: "Restricted Reviewer",
+      adapterType: "process",
+      status: "idle",
+      permissions: {
+        trustPreset: "low_trust_review",
+        authorizationPolicy: {
+          trustBoundary: {
+            mode: "low_trust_review",
+            companyId: f.companyId,
+            projectIds: [f.coreProject.id],
+          },
+        },
+      },
+    });
+    await db.insert(companyMemberships).values({
+      companyId: f.companyId,
+      principalType: "agent",
+      principalId: restrictedAgentId,
+      membershipRole: "member",
+      status: "active",
+    });
+    const svc = issueService(db);
+    const board = { type: "board" as const, source: "local_implicit" as const };
+    await db.update(projects).set({
+      executionWorkspacePolicy: {
+        enabled: true,
+        storageProviderPluginId: (f.pluginProject.executionWorkspacePolicy as Record<string, unknown>).storageProviderPluginId,
+        trustPreset: "low_trust_review",
+        authorizationPolicy: {
+          trustBoundary: {
+            mode: "low_trust_review",
+            companyId: f.companyId,
+            projectIds: [f.pluginProject.id],
+          },
+        },
+      } as Record<string, unknown>,
+    }).where(eq(projects.id, f.pluginProject.id));
+    const created = await svc.create(f.companyId, {
+      title: "Task moving to denied project",
+      projectId: f.coreProject.id,
+      assigneeAgentId: restrictedAgentId,
+      status: "todo",
+      workspaceSelectionActor: board,
+    });
+
+    const moved = await svc.update(created.id, {
+      projectId: f.pluginProject.id,
+      workspaceSelectionActor: board,
+    });
+    expect(moved).toMatchObject({
+      projectId: f.pluginProject.id,
+      projectWorkspaceId: f.pluginWorkspace.id,
+      workspaceSelection: null,
+      workspaceBindingRevision: created.workspaceBindingRevision + 1,
+    });
+
+    const agentActor = {
+      type: "agent" as const,
+      source: "agent_key" as const,
+      agentId: restrictedAgentId,
+      companyId: f.companyId,
+    };
+    await expect(
+      assertTaskWorkspaceExecutionAccess(db, agentActor, f.companyId, { issueId: created.id }),
+    ).rejects.toMatchObject({ status: 403 });
   });
 
   it("reconciles an already-moved task with a stale project-derived workspace at admission", async () => {

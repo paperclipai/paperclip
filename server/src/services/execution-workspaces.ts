@@ -1555,13 +1555,9 @@ export async function releaseAncestorWorkspaceBinding(tx: DbTransaction, input: 
   if (!await bindsRelativesExecutionWorkspace(tx, { companyId: input.companyId, executionWorkspaceId: task.executionWorkspaceId, task })) {
     return false;
   }
-  const [holder] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, input.companyId), input.runId ? ne(heartbeatRuns.id, input.runId) : undefined,
-    or(eq(heartbeatRuns.nativeIssueId, input.issueId),
-      sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${input.issueId}`),
-    eq(heartbeatRuns.status, "running"),
-  )).limit(1);
-  if (holder) return false;
+  if (await hasActiveTaskWorkspaceRunHolder(tx, {
+    companyId: input.companyId, issueId: input.issueId, executionRunId: task.executionRunId, excludeRunId: input.runId,
+  })) return false;
   if (await hasPendingTaskWorkspaceRecovery(tx, { companyId: input.companyId, issueId: input.issueId, excludeRunId: input.runId })) return false;
   const selection = task.workspaceSelection;
   await notifyStatusCardIssueChange(tx, task.companyId);
@@ -1855,6 +1851,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       assigneeAdapterOverrides: input.assigneeAdapterOverrides,
       executionPolicy: input.executionPolicy,
       isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
+      allowTrustDenial: true,
       resolveSourceWorkspaceStrategy,
     });
     return {
@@ -1893,6 +1890,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         assigneeAdapterOverrides: task.assigneeAdapterOverrides,
         executionPolicy: task.executionPolicy,
         isolatedWorkspacesEnabled: experimental.enableIsolatedWorkspaces,
+        allowTrustDenial: true,
         resolveSourceWorkspaceStrategy,
       });
       await notifyStatusCardIssueChange(tx, input.companyId);
@@ -1973,12 +1971,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         task.executionWorkspaceId && input.patch.executionWorkspaceId !== null) {
       throw conflict("Task already has bound files; schedule a workspace selection or explicitly clear its binding when changing the source");
     }
-    const [holder] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.status, "running"),
-      or(eq(heartbeatRuns.nativeIssueId, input.issueId),
-        sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${input.issueId}`,
-        task.executionRunId ? eq(heartbeatRuns.id, task.executionRunId) : undefined),
-    )).limit(1);
+    const holder = await hasActiveTaskWorkspaceRunHolder(tx, {
+      companyId: input.companyId, issueId: input.issueId, executionRunId: task.executionRunId,
+    });
     const unsettled = await hasPendingTaskWorkspaceRecovery(tx, input);
     if (holder || unsettled) throw conflict("Task run still owns its workspace; schedule a workspace selection for the next admission");
     const [selectedWorkspace] = input.patch.executionWorkspaceId
