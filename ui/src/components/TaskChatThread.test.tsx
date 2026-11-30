@@ -14,7 +14,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConnectivityProvider, createConnectivityStore } from "@/lib/connectivity";
 import { INITIAL_TRANSCRIPT_REVEAL_BUDGET_MS, TaskChatThread } from "./TaskChatThread";
-import { STARTUP_LABEL_MIN_DISPLAY_MS } from "./task-chat/run-startup-stage";
+import { STARTUP_LABEL_SHOW_DELAY_MS, startupLabelHoldMs } from "./task-chat/run-startup-stage";
 import { IssueChatThread } from "./IssueChatThread";
 import { TaskChatAgentIdentity, TaskTranscriptAgents } from "./task-chat/TaskChatBubble";
 import type {
@@ -1834,8 +1834,11 @@ describe("TaskChatThread runtime transcript selection", () => {
     // The stage is the activity line; the header keeps its usual Working status.
     expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toContain("Working");
 
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, STARTUP_LABEL_MIN_DISPLAY_MS + 50)); });
+    // A shown stage stays up long enough to read; the next one shows once it has stayed current for the show delay.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, startupLabelHoldMs("Connecting tools"))); });
     renderThread({ ...props, activeRun: { ...run, startupStage: "starting_agent", startupSessionResumed: true } });
+    expect(activity()?.textContent).toBe("Connecting tools");
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, STARTUP_LABEL_SHOW_DELAY_MS + 50)); });
     expect(activity()?.textContent).toBe("Resuming session");
 
     nativeTranscriptState.transcriptByRun.set(run.id, [
