@@ -420,6 +420,11 @@ describe("session replay text masking", () => {
     ["a quoted flag value with escaped quotes", "mysql --password \"correct \\\"horse\\\" battery staple\" --host db", "\"correct \\\"horse\\\" battery staple\""],
     ["a single-quoted flag value with an escaped quote", "run --token 'it\\'s a secret' --dry-run", "'it\\'s a secret'"],
     ["a flag name with an underscore", "run --verbose --db_password hunter2 --host db", "hunter2"],
+    ["an api_key flag", "deploy --api_key hunter2 --region us", "hunter2"],
+    ["an access key flag", "sync --access_key hunter2 --bucket logs", "hunter2"],
+    ["a private key flag", "sign --private-key hunter2 --out file", "hunter2"],
+    ["a bare key flag", "decrypt --key hunter2 --in file", "hunter2"],
+    ["an auth flag", "call --auth hunter2 --json", "hunter2"],
   ])("redactReplaySecrets masks %s", (_label, input, secret) => {
     expect(redactReplaySecrets(input)).toBe(input.replace(secret, stars(secret)));
   });
@@ -620,6 +625,8 @@ describe("session replay text masking", () => {
     "Keyboard shortcut: Ctrl+K",
     "OAuth: enabled for every workspace",
     "Next step: run pnpm verify --full",
+    "Run it with --keyboard us --verbose --region eu",
+    "git log --author ana --oneline",
   ])("redactReplaySecrets leaves ordinary text alone: %s", (input) => {
     expect(redactReplaySecrets(input)).toBe(input);
   });

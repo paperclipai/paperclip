@@ -186,12 +186,12 @@ function redactSecretAssignments(text: string, nodeStart: number, continues: (of
 /**
  * A command-line flag whose name says secret, with its value after a space:
  * `--password hunter2`, `--api-key "a b"`, `--db_password x`.
- * (`--password=hunter2` is an assignment.) A quoted value runs to its closing
- * quote, past escaped quotes (`"correct \"horse\" battery"`), or to the end
- * of the line.
+ * (`--password=hunter2` is an assignment.) A flag name says secret by the
+ * same words as an assignment label (`labelNamesSecret`), so `--api_key`,
+ * `--access_key`, `--private-key`, `--key` and `--auth` count too. A quoted
+ * value runs to its closing quote, past escaped quotes
+ * (`"correct \"horse\" battery"`), or to the end of the line.
  */
-const SECRET_FLAG_NAME = /password|passwd|passphrase|pwd|token|secret|api-?key|credential/i;
-
 function redactSecretFlags(text: string): string {
   const names = /--[A-Za-z0-9_-]*/g;
   const values = /"(?:\\[^\n\r]?|[^"\\\n\r])*"?|'(?:\\[^\n\r]?|[^'\\\n\r])*'?|\S+/y;
@@ -199,7 +199,7 @@ function redactSecretFlags(text: string): string {
   let copied = 0;
   let match: RegExpExecArray | null;
   while ((match = names.exec(text)) !== null) {
-    if (!SECRET_FLAG_NAME.test(match[0])) continue;
+    if (!labelNamesSecret(match[0].slice(2))) continue;
     let valueStart = names.lastIndex;
     while (text[valueStart] === " " || text[valueStart] === "\t") valueStart += 1;
     if (valueStart === names.lastIndex) continue;
