@@ -27,7 +27,7 @@ describe("oauthFailureMessage for dynamic client registration and metadata failu
 });
 
 describe("readOAuthApiErrorDetails", () => {
-  it("extracts code, allowlisted providerError, and upstreamStatus from HttpError details", () => {
+  it("extracts code, allowlisted providerError, upstreamStatus, and connectionId from HttpError details", () => {
     expect(readOAuthApiErrorDetails({
       body: {
         error: "The authorization server rejected Paperclip's callback URL.",
@@ -35,12 +35,14 @@ describe("readOAuthApiErrorDetails", () => {
           code: "oauth_dynamic_client_registration_failed",
           providerError: "invalid_redirect_uri",
           status: 400,
+          connectionId: " conn-draft-1 ",
         },
       },
     })).toEqual({
       code: "oauth_dynamic_client_registration_failed",
       providerError: "invalid_redirect_uri",
       upstreamStatus: 400,
+      connectionId: "conn-draft-1",
     });
   });
 
@@ -48,12 +50,13 @@ describe("readOAuthApiErrorDetails", () => {
     expect(readOAuthApiErrorDetails({
       body: {
         code: "mcp_catalog_error",
-        details: { providerError: "untrusted_raw_text" },
+        details: { providerError: "untrusted_raw_text", connectionId: "   " },
       },
     })).toEqual({
       code: "mcp_catalog_error",
       providerError: null,
       upstreamStatus: null,
+      connectionId: null,
     });
   });
 });

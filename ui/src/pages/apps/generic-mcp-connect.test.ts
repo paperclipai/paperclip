@@ -6,8 +6,10 @@ import {
   endpointHost,
   genericConnectGuidance,
   genericConnectPayload,
+  genericGuidanceFormPatch,
   newCustomHeaderRow,
   oauthCallbackUrlForBrowser,
+  resolveGenericDraftResumeId,
   type GenericConnectDraft,
 } from "./generic-mcp-connect";
 
@@ -194,6 +196,91 @@ describe("genericConnectGuidance", () => {
   it("falls back to the server's message for an unrecognised code", () => {
     expect(genericConnectGuidance("something_new", "Upstream said no.").body).toBe("Upstream said no.");
     expect(genericConnectGuidance(null, null).body).toContain("Check it and try again");
+  });
+});
+
+describe("genericGuidanceFormPatch", () => {
+  it("expands Browser sign-in and disables bearer key mode for oauth_client guidance", () => {
+    const guidance = genericConnectGuidance(
+      "oauth_dynamic_client_registration_failed",
+      null,
+      { providerError: "invalid_redirect_uri", upstreamStatus: 400 },
+    );
+    expect(genericGuidanceFormPatch(guidance)).toEqual({
+      guidance,
+      genericOAuthPending: false,
+      authMode: "oauth",
+      needsKey: false,
+      advancedOpen: true,
+    });
+  });
+
+  it("reveals the key field for credentials guidance and leaves form controls untouched otherwise", () => {
+    const credGuidance = genericConnectGuidance("oauth_challenge", null);
+    expect(genericGuidanceFormPatch(credGuidance)).toEqual({
+      guidance: credGuidance,
+      genericOAuthPending: false,
+      needsKey: true,
+      advancedOpen: true,
+    });
+
+    const urlGuidance = genericConnectGuidance("oauth_metadata_failed", null);
+    expect(genericGuidanceFormPatch(urlGuidance)).toEqual({
+      guidance: urlGuidance,
+      genericOAuthPending: false,
+    });
+  });
+});
+
+describe("resolveGenericDraftResumeId", () => {
+  const savedDraft = {
+    connectionId: "conn-draft-1",
+    linkUrl: "https://mcp.dreamdata.io/mcp",
+    companyId: "company-1",
+  };
+
+  it("resumes the saved draft when retrying the same URL in the same company", () => {
+    expect(resolveGenericDraftResumeId({
+      resumeConnectionId: null,
+      reconnectConnectionId: null,
+      savedDraft,
+      linkUrl: " https://mcp.dreamdata.io/mcp ",
+      companyId: "company-1",
+    })).toBe("conn-draft-1");
+  });
+
+  it("prefers an explicit resumeConnectionId and skips draft resume during reconnects or URL/company changes", () => {
+    expect(resolveGenericDraftResumeId({
+      resumeConnectionId: "conn-route-resume",
+      reconnectConnectionId: null,
+      savedDraft,
+      linkUrl: "https://mcp.dreamdata.io/mcp",
+      companyId: "company-1",
+    })).toBe("conn-route-resume");
+
+    expect(resolveGenericDraftResumeId({
+      resumeConnectionId: null,
+      reconnectConnectionId: "conn-active-1",
+      savedDraft,
+      linkUrl: "https://mcp.dreamdata.io/mcp",
+      companyId: "company-1",
+    })).toBeNull();
+
+    expect(resolveGenericDraftResumeId({
+      resumeConnectionId: null,
+      reconnectConnectionId: null,
+      savedDraft,
+      linkUrl: "https://mcp.other.io/mcp",
+      companyId: "company-1",
+    })).toBeNull();
+
+    expect(resolveGenericDraftResumeId({
+      resumeConnectionId: null,
+      reconnectConnectionId: null,
+      savedDraft,
+      linkUrl: "https://mcp.dreamdata.io/mcp",
+      companyId: "company-2",
+    })).toBeNull();
   });
 });
 

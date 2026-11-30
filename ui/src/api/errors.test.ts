@@ -66,7 +66,7 @@ describe("classifyError", () => {
     expect(classifyError(error)).toBe("transient");
   });
 
-  it("does not classify a structured upstream 502 from Paperclip as a Paperclip outage", () => {
+  it("does not classify a structured upstream MCP/OAuth 502 from Paperclip as a Paperclip outage", () => {
     const dcrError = apiError(502, {
       error: "The authorization server rejected Paperclip's callback URL.",
       code: "oauth_dynamic_client_registration_failed",
@@ -87,6 +87,23 @@ describe("classifyError", () => {
     expect(isTransientError(detailsOnlyError)).toBe(false);
   });
 
+  it("keeps non-upstream structured 502 codes on the transient outage path", () => {
+    const nonUpstream502 = apiError(502, {
+      error: "Cloud stack signing key is not configured",
+      code: "cloud_inference_auth_unconfigured",
+      details: { code: "cloud_inference_auth_unconfigured" },
+    });
+    const unknownCode502 = apiError(502, {
+      error: "Gateway backend failed",
+      details: { code: "internal_gateway_fault" },
+    });
+
+    expect(classifyError(nonUpstream502)).toBe("transient");
+    expect(isConnectivityError(nonUpstream502)).toBe(true);
+    expect(classifyError(unknownCode502)).toBe("transient");
+    expect(isConnectivityError(unknownCode502)).toBe(true);
+  });
+
   it("classifies structurally, without the ApiError class", () => {
     expect(classifyError({ status: 503, body: null })).toBe("transient");
     expect(classifyError({ name: "AuthApiError", status: 401, code: null })).toBe("auth");
@@ -101,6 +118,7 @@ describe("isConnectivityError", () => {
     expect(isConnectivityError(apiError(502))).toBe(true);
     expect(isConnectivityError(apiError(502, { error: "Bad gateway" }))).toBe(true);
     expect(isConnectivityError(apiError(502, { code: "tenant_app_unavailable" }))).toBe(true);
+    expect(isConnectivityError(apiError(502, { code: "internal_gateway_fault" }))).toBe(true);
     expect(isConnectivityError(apiError(503))).toBe(true);
     expect(isConnectivityError(apiError(404, { error: "tenant_app_unavailable" }))).toBe(true);
     expect(isConnectivityError(apiError(502, {
@@ -151,8 +169,8 @@ describe("describeError", () => {
     });
   });
 
-  it("preserves Paperclip's message for structured upstream 502 errors instead of claiming Paperclip is unavailable", () => {
-    const error = apiError(502, {
+  it("preserves Paperclip's message for structured upstream 502 errors and derives retryability accurately", () => {
+    const rejectedDcr = apiError(502, {
       error: "The authorization server rejected Paperclip's callback URL.",
       details: {
         code: "oauth_dynamic_client_registration_failed",
@@ -160,10 +178,48 @@ describe("describeError", () => {
         status: 400,
       },
     });
-    expect(describeError(error, { action: "connect this server" })).toEqual({
+    expect(describeError(rejectedDcr, { action: "connect this server" })).toEqual({
       title: "Couldn't connect this server",
       body: "The authorization server rejected Paperclip's callback URL.",
+      retryable: false,
+    });
+
+    const providerOutageDcr = apiError(502, {
+      error: "The authorization server failed during dynamic client registration.",
+      details: {
+        code: "oauth_dynamic_client_registration_failed",
+        providerError: "temporarily_unavailable",
+        status: 503,
+      },
+    });
+    expect(describeError(providerOutageDcr, { action: "connect this server" })).toEqual({
+      title: "Couldn't connect this server",
+      body: "The authorization server failed during dynamic client registration.",
       retryable: true,
+    });
+
+    const upstream5xx = apiError(502, {
+      error: "Remote app returned HTTP 500",
+      details: {
+        code: "mcp_remote_http_error",
+        status: 500,
+      },
+    });
+    expect(describeError(upstream5xx)).toMatchObject({
+      body: "Remote app returned HTTP 500",
+      retryable: true,
+    });
+
+    const upstream404 = apiError(502, {
+      error: "Remote app returned HTTP 404",
+      details: {
+        code: "mcp_remote_http_error",
+        status: 404,
+      },
+    });
+    expect(describeError(upstream404)).toMatchObject({
+      body: "Remote app returned HTTP 404",
+      retryable: false,
     });
   });
 

@@ -24,6 +24,7 @@ export interface OAuthApiErrorDetails {
   code: string | null;
   providerError: string | null;
   upstreamStatus: number | null;
+  connectionId: string | null;
 }
 
 export function allowlistedOAuthProviderError(value: unknown): string | null {
@@ -45,15 +46,15 @@ export function readConnectionIntentOAuthProviderError(data: unknown): string | 
 
 export function readOAuthApiErrorDetails(error: unknown): OAuthApiErrorDetails {
   if (!error || typeof error !== "object") {
-    return { code: null, providerError: null, upstreamStatus: null };
+    return { code: null, providerError: null, upstreamStatus: null, connectionId: null };
   }
   const body = (error as { body?: unknown }).body;
   if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return { code: null, providerError: null, upstreamStatus: null };
+    return { code: null, providerError: null, upstreamStatus: null, connectionId: null };
   }
   const record = body as { code?: unknown; details?: unknown };
   const details = record.details && typeof record.details === "object" && !Array.isArray(record.details)
-    ? (record.details as { code?: unknown; providerError?: unknown; status?: unknown })
+    ? (record.details as { code?: unknown; providerError?: unknown; status?: unknown; connectionId?: unknown })
     : null;
   const code = typeof details?.code === "string"
     ? details.code
@@ -64,7 +65,10 @@ export function readOAuthApiErrorDetails(error: unknown): OAuthApiErrorDetails {
   const upstreamStatus = typeof details?.status === "number" && Number.isFinite(details.status)
     ? details.status
     : null;
-  return { code, providerError, upstreamStatus };
+  const connectionId = typeof details?.connectionId === "string" && details.connectionId.trim()
+    ? details.connectionId.trim()
+    : null;
+  return { code, providerError, upstreamStatus, connectionId };
 }
 
 export function oauthFailureMessage(code: string | null, providerError?: string | null): string {

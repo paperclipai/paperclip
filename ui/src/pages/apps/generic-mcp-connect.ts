@@ -97,6 +97,71 @@ export interface GenericConnectFailureDetails {
   upstreamStatus?: number | null;
 }
 
+export interface GenericGuidanceFormPatch {
+  guidance: GenericConnectGuidance;
+  genericOAuthPending: false;
+  authMode?: GenericMcpAuthMode;
+  needsKey?: boolean;
+  advancedOpen?: boolean;
+}
+
+export function genericGuidanceFormPatch(
+  guidance: GenericConnectGuidance,
+): GenericGuidanceFormPatch {
+  if (guidance.focus === "oauth_client") {
+    return {
+      guidance,
+      genericOAuthPending: false,
+      authMode: "oauth",
+      needsKey: false,
+      advancedOpen: true,
+    };
+  }
+  if (guidance.focus === "credentials") {
+    return {
+      guidance,
+      genericOAuthPending: false,
+      needsKey: true,
+      advancedOpen: true,
+    };
+  }
+  return {
+    guidance,
+    genericOAuthPending: false,
+  };
+}
+
+export interface GenericDraftResumeState {
+  connectionId: string;
+  linkUrl: string;
+  companyId: string;
+}
+
+/**
+ * Resolve the draft connection to resume when submitting a generic MCP connect
+ * request. Preserving a draft created on an earlier attempt (for example when
+ * automatic OAuth registration was rejected and the operator enters a manual
+ * client ID) prevents creating a duplicate numbered connection.
+ */
+export function resolveGenericDraftResumeId(input: {
+  resumeConnectionId: string | null;
+  reconnectConnectionId: string | null;
+  savedDraft: GenericDraftResumeState | null;
+  linkUrl: string;
+  companyId: string | null;
+}): string | null {
+  if (input.resumeConnectionId) return input.resumeConnectionId;
+  if (input.reconnectConnectionId) return null;
+  if (!input.savedDraft || !input.companyId) return null;
+  if (
+    input.savedDraft.companyId !== input.companyId
+    || input.savedDraft.linkUrl !== input.linkUrl.trim()
+  ) {
+    return null;
+  }
+  return input.savedDraft.connectionId;
+}
+
 function dynamicClientRegistrationGuidance(
   details?: GenericConnectFailureDetails,
 ): GenericConnectGuidance {

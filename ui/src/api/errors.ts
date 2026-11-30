@@ -12,6 +12,7 @@
  * by hand-rolled fetches (health, uploads) classify the same way.
  */
 
+import { isUpstreamBadGatewayFailureCode } from "@paperclipai/shared";
 import { CancelledError } from "@tanstack/react-query";
 
 export type ErrorKind =
@@ -55,6 +56,20 @@ const TRANSIENT_CODES = new Set([
 /** Transient errors that say "the whole server is unreachable", not one route. */
 const CONNECTIVITY_STATUSES = new Set([502, 503, 504]);
 const CONNECTIVITY_CODES = new Set(["tenant_app_unavailable", "tenant_app_starting"]);
+
+const NON_RETRYABLE_UPSTREAM_CODES = new Set([
+  "oauth_dcr_response_invalid",
+  "oauth_redirect_rejected",
+  "oauth_redirect_limit",
+  "mcp_catalog_invalid",
+  "mcp_catalog_pagination",
+  "mcp_skills_list_invalid",
+]);
+
+const RETRYABLE_OAUTH_PROVIDER_ERRORS = new Set([
+  "server_error",
+  "temporarily_unavailable",
+]);
 
 // --- Copy table ---------------------------------------------------------------
 //
@@ -182,8 +197,31 @@ function structuredApplicationCodes(err: unknown): string[] {
 
 function isStructuredUpstreamBadGateway(err: unknown): boolean {
   if (isApiUnavailableError(err) || errorStatus(err) !== 502) return false;
-  if (structuredApplicationCodes(err).length === 0) return false;
+  const codes = structuredApplicationCodes(err);
+  if (!codes.some((code) => isUpstreamBadGatewayFailureCode(code))) return false;
   return !errorCodes(err).some((code) => TRANSIENT_CODES.has(code));
+}
+
+function isRetryableUpstreamBadGateway(err: unknown): boolean {
+  const codes = structuredApplicationCodes(err).filter(isUpstreamBadGatewayFailureCode);
+  if (codes.some((code) => NON_RETRYABLE_UPSTREAM_CODES.has(code))) return false;
+  const details = record(record(record(err)?.body)?.details);
+  const providerError = stringField(details?.providerError);
+  const upstreamStatus = typeof details?.status === "number" && Number.isFinite(details.status)
+    ? details.status
+    : null;
+  if (providerError && RETRYABLE_OAUTH_PROVIDER_ERRORS.has(providerError)) return true;
+  if (upstreamStatus !== null && upstreamStatus >= 500) return true;
+  if (codes.includes("oauth_dynamic_client_registration_failed")) return false;
+  if (
+    upstreamStatus !== null
+    && upstreamStatus >= 400
+    && upstreamStatus < 500
+    && !TRANSIENT_STATUSES.has(upstreamStatus)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -309,7 +347,9 @@ export function errorRetryAfterMs(err: unknown): number | null {
  */
 export function describeError(err: unknown, options: DescribeErrorOptions = {}): ErrorDescription {
   const kind = classifyError(err);
-  const retryable = kind === "transient" || kind === "unknown";
+  const retryable = isStructuredUpstreamBadGateway(err)
+    ? isRetryableUpstreamBadGateway(err)
+    : (kind === "transient" || kind === "unknown");
   const coded = errorCodes(err).map((code) => CODE_COPY[code]).find(Boolean);
   const fallback = KIND_COPY[kind];
 
