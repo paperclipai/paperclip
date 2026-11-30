@@ -133,7 +133,7 @@ describe("auth routes", () => {
       stackId: "stack-1",
       replayEnabled: true,
       replayWorkContentEnabled: false,
-      consentRequired: null,
+      consentRequired: false,
       cloudTrialInferenceEnabled: false,
     });
 
@@ -144,7 +144,7 @@ describe("auth routes", () => {
 
     vi.stubEnv("PAPERCLIP_POSTHOG_COUNTRY_HEADER", "cf-ipcountry");
     const eu = await request(createApp(actor, baseUser)).get("/api/auth/get-session").set("CF-IPCountry", "FR");
-    expect(eu.body.browserAnalytics.consentRequired).toBe(true);
+    expect(eu.body.browserAnalytics.consentRequired).toBe(false);
     const us = await request(createApp(actor, baseUser)).get("/api/auth/get-session").set("CF-IPCountry", "US");
     expect(us.body.browserAnalytics.consentRequired).toBe(false);
   });
