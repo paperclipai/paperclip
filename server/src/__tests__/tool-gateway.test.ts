@@ -7421,6 +7421,90 @@ rl.on("line", (line) => {
     expect(await requestStatuses()).toEqual(["cancelled", "pending"]);
   });
 
+  /** Resolves once another connection is waiting on a row lock, or once `call` settles without waiting. */
+  async function untilWaitingOnLock(call: Promise<unknown>) {
+    let settled = false;
+    void call.then(() => { settled = true; }, () => { settled = true; });
+    for (let attempt = 0; attempt < 250 && !settled; attempt += 1) {
+      const [{ waiting }] = await db.execute<{ waiting: number }>(sql`
+        select count(*)::int as waiting from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock'`);
+      if (waiting > 0) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  }
+
+  /** Runs `hold` in a transaction and keeps it open until `commit()` is called. */
+  function heldTransaction(hold: (tx: typeof db) => Promise<void>) {
+    let commit!: () => void;
+    let ready!: () => void;
+    const released = new Promise<void>(resolve => { commit = resolve; });
+    const holding = new Promise<void>(resolve => { ready = resolve; });
+    const done = db.transaction(async tx => {
+      await hold(tx as unknown as typeof db);
+      ready();
+      await released;
+    });
+    return { holding, commit, done };
+  }
+
+  it("keeps a repeated request when the same run's cleanup for another action runs before the repeat commits", async () => {
+    const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    await finishRun(firstRun.id);
+    const secondRun = await startRun();
+    const [requestA] = await db.select().from(toolActionRequests);
+    // The run's repeat of A holds A and records that this run asked for it,
+    // but has not committed yet when the run's call for B looks for stale requests.
+    const repeat = heldTransaction(async tx => {
+      await tx.select({ id: toolActionRequests.id }).from(toolActionRequests)
+        .where(eq(toolActionRequests.id, requestA!.id)).for("update");
+      await tx.insert(toolCallEvents).values({
+        companyId: requestA!.companyId,
+        invocationId: requestA!.invocationId,
+        actionRequestId: requestA!.id,
+        runId: secondRun.id,
+        eventType: "approval_requested",
+        outcome: "pending",
+        toolName: "mcp-remote-fixture:update_note",
+      });
+    });
+    await repeat.holding;
+    const askForB = requestFrom(secondRun.id, "Draft B");
+    await untilWaitingOnLock(askForB);
+    repeat.commit();
+    await repeat.done;
+    await askForB;
+
+    expect(await requestStatuses()).toEqual(["pending", "pending"]);
+  });
+
+  it("asks afresh when cleanup withdraws the request a repeat matched before the repeat records it", async () => {
+    const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    await finishRun(firstRun.id);
+    const secondRun = await startRun();
+    const [requestA] = await db.select().from(toolActionRequests);
+    // Another call's cleanup withdraws A but has not committed when the repeat of A matches it.
+    const cleanup = heldTransaction(async tx => {
+      await tx.update(toolActionRequests).set({ status: "cancelled", resolvedAt: new Date() })
+        .where(eq(toolActionRequests.id, requestA!.id));
+      await tx.update(toolInvocations).set({ approvalState: "expired", idempotencyKey: null })
+        .where(eq(toolInvocations.id, requestA!.invocationId));
+    });
+    await cleanup.holding;
+    const repeatA = requestFrom(secondRun.id, "Draft A");
+    await untilWaitingOnLock(repeatA);
+    cleanup.commit();
+    await cleanup.done;
+    await repeatA;
+
+    // The repeat must not answer with the withdrawn request; it posts a new one.
+    expect(await requestStatuses()).toEqual(["cancelled", "pending"]);
+  });
+
   it("never withdraws a request that was already approved", async () => {
     const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
 
