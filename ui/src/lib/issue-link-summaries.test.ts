@@ -21,3 +21,9 @@ it("cancels an abandoned batch and skips the chunks after it", async () => {
   expect(mockIssuesApi.summaries.mock.calls[0]![2].signal.aborted).toBe(true);
   expect(mockIssuesApi.summaries).toHaveBeenCalledTimes(1);
 });
+
+it("answers a ref the endpoint cannot parse without sending it", async () => {
+  mockIssuesApi.summaries.mockReset();
+  expect(await loadIssueLinkSummary("company-1", "not a task")).toBeNull();
+  expect(mockIssuesApi.summaries).not.toHaveBeenCalled();
+});

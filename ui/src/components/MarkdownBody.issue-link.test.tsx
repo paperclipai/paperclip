@@ -20,6 +20,7 @@ vi.mock("@/lib/router", async () => {
   };
 });
 vi.mock("../api/issues", () => ({ issuesApi: mockIssuesApi }));
+vi.mock("../api/companies-query", () => ({ useAccountIdentity: () => ({ userId: "user-1" }) }));
 vi.mock("../context/CompanyContext", () => ({
   useOptionalCompany: () => ({ companies: [{ id: "company-1", issuePrefix: "PAP" }, { id: "company-2", issuePrefix: "BBB" }], selectedCompanyId: "company-1" }),
 }));

@@ -1,4 +1,4 @@
-import { ISSUE_SUMMARIES_MAX_IDS, type IssueSummary } from "@paperclipai/shared";
+import { ISSUE_SUMMARIES_MAX_IDS, isUuidLike, normalizeIssueIdentifier, type IssueSummary } from "@paperclipai/shared";
 import { issuesApi } from "../api/issues";
 
 type Waiter = { ref: string; signal?: AbortSignal; resolve: (summary: IssueSummary | null) => void; reject: (error: unknown) => void };
@@ -41,6 +41,7 @@ async function flush(companyId: string) {
 }
 
 export function loadIssueLinkSummary(companyId: string, issueRef: string, signal?: AbortSignal) {
+  if (!isUuidLike(issueRef) && !normalizeIssueIdentifier(issueRef)) return Promise.resolve(null);
   return new Promise<IssueSummary | null>((resolve, reject) => {
     const queue = queues.get(companyId);
     const waiter = { ref: issueRef.trim().toLowerCase(), signal, resolve, reject };

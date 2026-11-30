@@ -22,6 +22,7 @@ import { agentsApi } from "../api/agents";
 import { getCachedIssueDetail } from "../lib/issueDetailCache";
 import { loadIssueLinkSummary } from "../lib/issue-link-summaries";
 import { extractCompanyPrefixFromPath } from "../lib/company-routes";
+import { useAccountIdentity } from "../api/companies-query";
 import { queryKeys } from "../lib/queryKeys";
 import { parseIssueReferenceFromHref, remarkLinkIssueReferences } from "../lib/issue-reference";
 import { remarkLinkCaseReferences } from "../lib/case-reference";
@@ -169,6 +170,7 @@ function MarkdownIssueLink({
   const prefix = identifierPrefix ?? extractCompanyPrefixFromPath(href.split(/[?#]/, 1)[0]!)?.toUpperCase();
   const prefixCompanyId = company?.companies.find((candidate) => candidate.issuePrefix.toUpperCase() === prefix)?.id;
   const companyId = prefixCompanyId ?? company?.selectedCompanyId ?? null;
+  const { userId } = useAccountIdentity();
   const [engaged, setEngaged] = useState(false);
   const [linkNode, setLinkNode] = useState<HTMLAnchorElement | null>(null);
   useEffect(() => {
@@ -179,12 +181,17 @@ function MarkdownIssueLink({
     observer.observe(linkNode);
     return () => observer.disconnect();
   }, [engaged, linkNode]);
-  const { data } = useQuery<IssueMention | null>({
-    queryKey: [...queryKeys.issues.summaries(companyId ?? "__none__"), "mention", issuePathId.toLowerCase()],
+  const cachedIssue = queryClient.getQueryData<Issue>(queryKeys.issues.detail(issuePathId))
+    ?? getCachedIssueDetail(queryClient, issuePathId);
+  const { data } = useQuery<IssueMention[], Error, IssueMention | null>({
+    queryKey: [...queryKeys.issues.summaryBatch(companyId ?? "__none__", userId, [issuePathId.toLowerCase()]), "mention"],
     enabled: engaged && !!companyId && (!chatReference || documentLink),
-    placeholderData: queryClient.getQueryData<Issue>(queryKeys.issues.detail(issuePathId))
-      ?? getCachedIssueDetail(queryClient, issuePathId),
-    queryFn: ({ signal }) => loadIssueLinkSummary(companyId!, issuePathId, signal),
+    placeholderData: cachedIssue ? [cachedIssue] : undefined,
+    queryFn: async ({ signal }) => {
+      const summary = await loadIssueLinkSummary(companyId!, issuePathId, signal);
+      return summary ? [summary] : [];
+    },
+    select: (rows) => rows[0] ?? null,
     staleTime: 60_000,
   });
 
