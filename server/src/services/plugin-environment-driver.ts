@@ -197,6 +197,10 @@ function reportUnsupportedAdapters(pluginKey: string, driver: AdapterSupportDecl
   }
 }
 
+export function sandboxProviderSupportsLoginPty(driver: Pick<PluginEnvironmentDriverDeclaration, "supportsLoginPty">): boolean {
+  return driver.supportsLoginPty === true;
+}
+
 export interface ReadyPluginEnvironmentDriver {
   pluginId: string;
   pluginKey: string;
@@ -477,7 +481,7 @@ export async function listReadyPluginEnvironmentDrivers(input: {
           templateRefKind: driver.templateRefKind,
           templateConfigBinding: driver.templateConfigBinding,
           supportsTemplateDelete: driver.supportsTemplateDelete,
-          supportsLoginPty: driver.kind === "environment_driver" ? pluginSupportsLoginPty(driver, [...workerMethods]) : driver.supportsLoginPty,
+          supportsLoginPty: driver.kind === "environment_driver" ? pluginSupportsLoginPty(driver, [...workerMethods]) : sandboxProviderSupportsLoginPty(driver),
           ...supportedAdapterFields(plugin.pluginKey, driver, [...workerMethods]),
         })),
     );

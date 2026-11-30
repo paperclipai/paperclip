@@ -1,6 +1,6 @@
 import { agents, environmentLeases, type Db } from "@paperclipai/db";
+import { adapterLoginCommandKey, environmentLoginRequiresAgent } from "@paperclipai/shared";
 import { and, asc, eq, isNull, notExists, notInArray, or, sql } from "drizzle-orm";
-import { adapterLoginCommandKey } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound } from "../errors.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import { environmentService } from "./environments.js";
@@ -25,7 +25,7 @@ export async function resolveLoginEnvironmentTarget(
   if (!environment) throw notFound("Environment not found");
   const companies = await environments.listBoundCompanyIds(environment.id);
   if (companies.length && !companies.includes(input.companyId)) throw forbidden("The selected environment belongs to another company.", { code: "environment_company_mismatch" });
-  if (environment.driver !== "plugin") {
+  if (!environmentLoginRequiresAgent(environment)) {
     if (input.agentId) throw badRequest("A temporary sandbox login does not take an agent computer target.");
     return { environment, agentId: undefined };
   }

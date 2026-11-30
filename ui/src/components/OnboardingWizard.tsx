@@ -5,6 +5,7 @@ import { useQueryView } from "@/components/QueryView";
 import type { AgentRunner, AgentRunnerChoice } from "@paperclipai/shared";
 import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualify-claude-setup";
 import { blocksAgentCreate, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
+import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin } from "../lib/agent-computer-login";
 import { agentHarnessType, agentRunner } from "@paperclipai/shared";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
 import { healthApi } from "@/api/health";
@@ -37,7 +38,7 @@ import type {
   Environment,
   InstanceSettings,
 } from "@paperclipai/shared";
-import { AGENT_ROLES, AGENT_ROLE_LABELS, ADAPTER_AUTH_MISSING_CHECK_CODE, resolveCloudTrialModel } from "@paperclipai/shared";
+import { AGENT_ROLES, AGENT_ROLE_LABELS, ADAPTER_AUTH_MISSING_CHECK_CODE, environmentLoginRequiresAgent, environmentSupportsLoginPty, resolveCloudTrialModel } from "@paperclipai/shared";
 import { AdapterLoginPanel, ModelDropdown } from "./AgentConfigForm";
 import {
   CONNECT_SOURCE_NAMES,
@@ -732,6 +733,7 @@ function OnboardingWizardInner({
   const [setupError, setSetupError] = useState(false);
   const [setupAttempt, setSetupAttempt] = useState(0);
   const preparingSetup = useRef(new Set<string>());
+  const earlySetupTried = useRef(new Set<string>());
   const [restoredSetup, setRestoredSetup] = useState<Agent | null>(null);
   const setupSave = useRef<Promise<unknown>>(Promise.resolve());
   const [createdCompanyGoalId, setCreatedCompanyGoalId] = useState<string | null>(
@@ -1171,9 +1173,6 @@ function OnboardingWizardInner({
   adapterSetupSelectionRef.current = adapterType === "codex_local" && runner === "auto" && resolvedLoginEnvironment?.driver === "sandbox"
     ? JSON.stringify([createdCompanyId, adapterType, runner, model, command, args, url, credentialMode, apiKey,
       selectedSavedKey, selectedApiKey?.binding, savedSubscription?.binding, resolvedLoginEnvironmentId, resolvedLoginEnvironment.config]) : "";
-  // Sandbox provider capabilities for the login pseudo-terminal gate, loaded
-  // only when the adapter declares a login capability — the same query the
-  // agent configuration form runs (AgentConfigForm.tsx:652-658).
   const { data: loginEnvironmentCapabilities } = useQuery({
     queryKey: createdCompanyId
       ? queryKeys.environments.capabilities(createdCompanyId)
@@ -1185,14 +1184,11 @@ function OnboardingWizardInner({
       effectiveOnboardingOpen &&
       step === 4,
   });
-  const loginEnvironmentProvider =
-    typeof resolvedLoginEnvironment?.config?.provider === "string"
-      ? resolvedLoginEnvironment.config.provider
-      : null;
-  const loginProviderSupportsPty =
-    loginEnvironmentProvider != null &&
-    loginEnvironmentCapabilities?.sandboxProviders?.[loginEnvironmentProvider]?.supportsLoginPty ===
-      true;
+  const loginProviderSupportsPty = environmentSupportsLoginPty(
+    resolvedLoginEnvironment,
+    loginEnvironmentCapabilities,
+    adapterType,
+  );
   // The same capability gate the agent configuration form uses to show its
   // login panel (AgentConfigForm.tsx:1064), minus the form's fourth input — a
   // full adapter test result. The cheap auth signal below stands in for that
@@ -1228,11 +1224,55 @@ function OnboardingWizardInner({
 
   const canShowAdapterLogin = Boolean(
     adapterCaps.login != null &&
-      resolvedLoginEnvironment?.driver === "sandbox" &&
       resolvedLoginEnvironmentId &&
       createdCompanyId &&
       loginProviderSupportsPty,
   );
+  const loginRequiresAgent = canShowAdapterLogin && environmentLoginRequiresAgent(resolvedLoginEnvironment);
+  const loginAgentId = createdAgentId ?? setupAgentId;
+  const loginAgentQuery = useQuery({
+    queryKey: queryKeys.agents.detail(loginAgentId ?? "none"),
+    queryFn: () => agentsApi.get(loginAgentId!, createdCompanyId!),
+    enabled: loginRequiresAgent && Boolean(loginAgentId) && credentialMode !== "api"
+      && effectiveOnboardingOpen && step === 4,
+    refetchInterval: (query) => {
+      const agent = query.state.data;
+      if (query.state.status === "error") return false;
+      const instanceDefault = instanceSettingsForLogin?.defaultEnvironmentId ?? null;
+      return agent && (agent.lifecycleError || agentComputerHostsLogin(agent, resolvedLoginEnvironmentId, instanceDefault)
+        || agentComputerAwaitsHire(agent, resolvedLoginEnvironmentId, instanceDefault)) ? false : 1000;
+    },
+  });
+  const loginAgent = loginAgentQuery.data?.id === loginAgentId ? loginAgentQuery.data : null;
+  const loginComputer = useAgentComputerLogin({
+    required: loginRequiresAgent,
+    agent: loginAgent,
+    environmentId: resolvedLoginEnvironmentId,
+    instanceDefaultEnvironmentId: instanceSettingsForLogin?.defaultEnvironmentId ?? null,
+  });
+  const loginComputerReady = loginComputer.ready;
+  const loginOnOwnComputer = loginRequiresAgent && loginComputer.ownComputer;
+  const loginComputerReadFailed = loginRequiresAgent && !loginComputerReady && loginAgentQuery.isError;
+  const loginComputerError = !loginRequiresAgent || loginComputerReady ? null
+    : loginComputerReadFailed ? "Could not check your agent's computer." : loginAgent?.lifecycleError ?? null;
+  const [retryingLoginComputer, setRetryingLoginComputer] = useState(false);
+  async function retryLoginComputer() {
+    if (!createdCompanyId || retryingLoginComputer) return;
+    setRetryingLoginComputer(true);
+    try {
+      if (loginComputerReadFailed || !loginAgent) {
+        await loginAgentQuery.refetch();
+        return;
+      }
+      const agent = await agentsApi.retryLifecycle(loginAgent.id, createdCompanyId);
+      queryClient.setQueryData(queryKeys.agents.detail(agent.id), agent);
+      setError(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not retry preparing your agent's computer.");
+    } finally {
+      setRetryingLoginComputer(false);
+    }
+  }
   // The cheap signal, re-read whenever the adapter type or the resolved login
   // environment changes (both are part of the query key). It reports whether
   // the host already holds a usable credential, with no adapter environment
@@ -1390,6 +1430,56 @@ function OnboardingWizardInner({
   const connectStepReady = Boolean(setupPrepared || createdAgentId) && sourceSelected && !adapterEnvLoading && !savedKeys.loading && runnerDiscoveryReady && !browserSignInUnavailable && connectionModelReady;
 
   useEffect(() => {
+    if (step !== 3 || !createdCompanyId || !setupAgentId || createdAgentId || setupPrepared
+      || preparingSetup.current.has(createdCompanyId) || setupError) return;
+    const companyId = createdCompanyId;
+    const id = setupAgentId;
+    preparingSetup.current.add(companyId);
+    void agentsApi.get(id, companyId).then(agent => {
+      if (!stillTheSameCompany(companyId) || agent.id !== id || agent.companyId !== companyId
+        || agent.pauseReason !== "setup" || agent.metadata?.setupAdapterPending !== true) return;
+      if (agent.name !== AGENT_ROLE_LABELS[agent.role]) setAgentName(current => current.trim() ? current : agent.name);
+      setSetupPrepared(true);
+    }).catch(() => {}).finally(() => {
+      preparingSetup.current.delete(companyId);
+      setSetupAttempt(attempt => attempt + 1);
+    });
+  }, [step, createdCompanyId, setupAgentId, createdAgentId, setupPrepared, setupError]);
+
+  useEffect(() => {
+    if (step !== 3 || !createdCompanyId || !adapterRegistryLoaded || setupAgentId || createdAgentId
+      || setupPrepared || preparingSetup.current.has(createdCompanyId) || earlySetupTried.current.has(createdCompanyId)
+      || setupError) return;
+    const companyId = createdCompanyId;
+    earlySetupTried.current.add(companyId);
+    preparingSetup.current.add(companyId);
+    const id = crypto.randomUUID();
+    void (async () => {
+      if ((await agentsApi.list(companyId)).some(agent => agent.status !== "terminated")) return null;
+      const provisionalAdapter = disabledTypes.has("process") ? recommendedAdapters[0]?.type : "process";
+      if (!provisionalAdapter || !stillTheSameCompany(companyId)) return null;
+      setSetupAgentId(id);
+      return agentsApi.create(companyId, {
+        setupId: id, name: AGENT_ROLE_LABELS[agentRole], appearance: agentAppearance,
+        role: agentRole, adapterType: provisionalAdapter, adapterConfig: {},
+        metadata: { setupAdapterPending: true },
+        onboardingFirstAgent: true, runtimeConfig: buildNewAgentRuntimeConfig({ heartbeatEnabled: false }),
+      });
+    })().then(agent => {
+      if (!agent || !stillTheSameCompany(companyId)) return;
+      setSetupAgentId(agent.id);
+      if (agent.pauseReason !== "setup" && agent.status !== "pending_approval") setCreatedAgentId(agent.id);
+      setSetupPrepared(true);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
+    }).catch(() => {
+      if (stillTheSameCompany(companyId)) setSetupAgentId(current => current === id ? null : current);
+    }).finally(() => {
+      preparingSetup.current.delete(companyId);
+      setSetupAttempt(attempt => attempt + 1);
+    });
+  }, [step, createdCompanyId, adapterRegistryLoaded, setupAgentId, createdAgentId, setupPrepared, setupError]);
+
+  useEffect(() => {
     if (step !== 4 || !createdCompanyId || !agentName.trim() || !adapterRegistryLoaded
       || createdAgentId || setupPrepared || preparingSetup.current.has(createdCompanyId) || setupError
       || (!sourceSelected && setupNameConflict === JSON.stringify([createdCompanyId, agentName.trim().toLowerCase()]))) return;
@@ -1435,9 +1525,11 @@ function OnboardingWizardInner({
         if (!restoring && agent.name) setAgentName(current => current.trim() === agentName.trim() ? agent.name : current);
         if (restoring && agent.adapterConfig) {
           setRestoredSetup(agent);
-          setAgentName(agent.name);
-          setAgentRole(agent.role);
-          setAgentAppearance(resolveAgentAppearance(agent.appearance, agent.id));
+          if (!(agent.metadata?.setupAdapterPending === true && agentName.trim())) {
+            setAgentName(agent.name);
+            setAgentRole(agent.role);
+            setAgentAppearance(resolveAgentAppearance(agent.appearance, agent.id));
+          }
           const config = agent.adapterConfig;
           if (agent.metadata?.setupAdapterPending === true) {
             setRunner("auto");
@@ -1517,7 +1609,8 @@ function OnboardingWizardInner({
   */
   const connectCollapsed =
     connectPhase !== "idle" && connectPhase !== "unwindRow" && sourceSelected;
-  const connectProgress = sourceSelected && !setupPrepared && !createdAgentId && !setupError ? "Creating your agent…" : adapterEnvLoading ? "Testing connection…" : loading ? "Connecting…" : null;
+  const loginComputerPreparing = connectStepNeedsLogin && !loginComputerReady && !loginComputerError;
+  const connectProgress = sourceSelected && !setupPrepared && !createdAgentId && !setupError ? "Creating your agent…" : loginComputerPreparing ? "Preparing your agent's computer…" : adapterEnvLoading ? "Testing connection…" : loading ? "Connecting…" : null;
   const connectHasCard = credentialMode === "api" || connectStepNeedsLogin || connectStepHasNoSandbox || Boolean(connectProgress);
   const connectCardLive =
     connectHasCard &&
@@ -2262,7 +2355,7 @@ function OnboardingWizardInner({
     return { ...runtimeConfig, ...(!existingAgent ? buildNewAgentRuntimeConfig({ heartbeatEnabled }) : {}), ...(binding ? { aiConnection: binding } : {}) };
   }
 
-  const setupSnapshot = step === 4 && setupPrepared && setupAgentId && !createdAgentId && !loading
+  const setupSnapshot = (step === 3 || step === 4) && setupPrepared && setupAgentId && !createdAgentId && !loading
     ? JSON.stringify({ name: agentName.trim() || AGENT_ROLE_LABELS[agentRole], appearance: agentAppearance,
       ...(sourceSelected && runnerDiscoveryReady ? {
         adapterType, runner,
@@ -2276,14 +2369,19 @@ function OnboardingWizardInner({
     if (!setupSnapshot || !setupAgentId || !createdCompanyId) return;
     const companyId = createdCompanyId;
     const id = setupAgentId;
-    setupSave.current = setupSave.current.catch(() => {}).then(async () => {
-      if (!stillTheSameCompany(companyId) || hiringAgentRef.current !== null) return;
-      await agentsApi.update(id, JSON.parse(setupSnapshot), companyId);
-    });
-    void setupSave.current.catch(cause => {
-      if (stillTheSameCompany(companyId)) setError(cause instanceof Error ? cause.message : "Could not save agent setup.");
-    });
-  }, [setupSnapshot, setupAgentId, createdCompanyId]);
+    const save = () => {
+      setupSave.current = setupSave.current.catch(() => {}).then(async () => {
+        if (!stillTheSameCompany(companyId) || hiringAgentRef.current !== null) return;
+        await agentsApi.update(id, JSON.parse(setupSnapshot), companyId);
+      });
+      void setupSave.current.catch(cause => {
+        if (stillTheSameCompany(companyId)) setError(cause instanceof Error ? cause.message : "Could not save agent setup.");
+      });
+    };
+    if (step !== 3) { save(); return; }
+    const timer = setTimeout(save, 400);
+    return () => clearTimeout(timer);
+  }, [setupSnapshot, setupAgentId, createdCompanyId, step]);
 
   async function runAdapterEnvironmentTest(
     adapterConfigOverride?: Record<string, unknown>,
@@ -3413,7 +3511,15 @@ function OnboardingWizardInner({
                           setModel("");
                         }}>Use a different API key</Button>}
                       </OnboardingLoginCard>
+                    ) : connectStepNeedsLogin && loginComputerError ? (
+                      <div className="space-y-2">
+                        <p role="alert" className="text-sm text-destructive">{loginComputerError}</p>
+                        <Button type="button" variant="outline" disabled={retryingLoginComputer} onClick={() => void retryLoginComputer()}>
+                          {loginComputerReadFailed ? "Retry" : "Retry preparation"}
+                        </Button>
+                      </div>
                     ) : connectStepNeedsLogin &&
+                      loginComputerReady &&
                       createdCompanyId &&
                       resolvedLoginEnvironmentId ? (
                       /* The same panel the agent configuration form shows after
@@ -3424,10 +3530,12 @@ function OnboardingWizardInner({
                          No "Use saved login" control: the hire step already
                          applies a stored login on its own. */
                       <AdapterLoginPanel
-                        key={`${adapterType}:${resolvedLoginEnvironmentId}`}
+                        key={`${adapterType}:${resolvedLoginEnvironmentId}:${loginOnOwnComputer ? loginAgentId : ""}`}
                         companyId={createdCompanyId}
                         adapterType={adapterType}
                         environmentId={resolvedLoginEnvironmentId}
+                        requiresAgent={loginRequiresAgent}
+                        agentId={loginOnOwnComputer ? loginAgentId ?? undefined : undefined}
                         chrome="onboarding"
                         aiConnection={managedSubscriptionIntent}
                         autoStart

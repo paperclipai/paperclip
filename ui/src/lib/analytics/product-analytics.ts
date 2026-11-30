@@ -23,6 +23,7 @@
 // be captured here; `product-analytics-events.test.ts` enforces that.
 
 import type { BrowserAnalyticsConfig } from "@paperclipai/shared";
+import type { AnalyticsConsent } from "./consent";
 import {
   ANALYTICS_MASK_TEXT_SELECTOR,
   ANALYTICS_NO_CAPTURE_CLASS,
@@ -220,7 +221,7 @@ type State = {
   cancelSchedule: (() => void) | null;
   pendingClient: ProductAnalyticsClient | null;
   loading: boolean;
-  optedOut: boolean;
+  consent: AnalyticsConsent;
   queued: QueuedProductEvent[];
 };
 
@@ -235,6 +236,18 @@ const MAX_QUEUED_PRODUCT_EVENTS = 50;
 let state: State | null = null;
 let wantedUser: ProductAnalyticsUser | null = null;
 let identifiedUserId: string | null = null;
+
+function createAnalyticsState(config: BrowserAnalyticsConfig, consent: AnalyticsConsent): State {
+  return {
+    config,
+    client: null,
+    pendingClient: null,
+    cancelSchedule: null,
+    loading: false,
+    consent,
+    queued: [],
+  };
+}
 
 function applyIdentity(client: ProductAnalyticsClient, config: BrowserAnalyticsConfig) {
   const user = wantedUser;
@@ -268,9 +281,9 @@ function sendProductEvent(client: ProductAnalyticsClient, queued: QueuedProductE
 
 export function captureProductAnalyticsEvent(event: string, properties: Record<string, string> = {}): void {
   const current = state;
-  if (!current || current.optedOut) return;
+  if (!current || current.consent === "denied") return;
   const queued = { event, properties: { ...properties }, timestamp: new Date() };
-  if (current.client) {
+  if (current.client && current.consent === "granted") {
     sendProductEvent(current.client, queued);
     return;
   }
@@ -287,6 +300,12 @@ function optIn(client: ProductAnalyticsClient, config: BrowserAnalyticsConfig) {
   if (config.replayEnabled) client.startSessionRecording?.();
 }
 
+function flushQueuedProductEvents(current: State, client: ProductAnalyticsClient) {
+  const queued = current.queued;
+  current.queued = [];
+  for (const event of queued) sendProductEvent(client, event);
+}
+
 function initialize(current: State, client: ProductAnalyticsClient) {
   const { config } = current;
   client.init(config.token, buildPostHogInitOptions(config, window.location.hostname));
@@ -294,9 +313,7 @@ function initialize(current: State, client: ProductAnalyticsClient) {
   client.register(superProperties(config));
   current.client = client;
   applyIdentity(client, config);
-  const queued = current.queued;
-  current.queued = [];
-  for (const event of queued) sendProductEvent(client, event);
+  flushQueuedProductEvents(current, client);
 }
 
 /**
@@ -308,28 +325,23 @@ export function startProductAnalytics(
   config: BrowserAnalyticsConfig,
   options: ProductAnalyticsOptions,
 ): void {
-  if (state) {
-    if (!state.optedOut) return;
-    state.optedOut = false;
-    if (state.client) {
-      optIn(state.client, state.config);
-    } else if (state.pendingClient) {
-      const client = state.pendingClient;
-      state.pendingClient = null;
-      initialize(state, client);
-    }
+  if (state?.consent === "granted") return;
+  const current = state ?? createAnalyticsState(config, "granted");
+  state = current;
+  current.consent = "granted";
+  if (current.client) {
+    optIn(current.client, current.config);
+    applyIdentity(current.client, current.config);
+    flushQueuedProductEvents(current, current.client);
     return;
   }
-  const current: State = {
-    config,
-    client: null,
-    pendingClient: null,
-    cancelSchedule: null,
-    loading: false,
-    optedOut: false,
-    queued: [],
-  };
-  state = current;
+  if (current.pendingClient) {
+    const client = current.pendingClient;
+    current.pendingClient = null;
+    initialize(current, client);
+    return;
+  }
+  if (current.loading) return;
   const load = options.load ?? loadPostHog;
   current.cancelSchedule = options.schedule(() => {
     // The scheduler may call back more than once (settled page, deadline).
@@ -338,10 +350,10 @@ export function startProductAnalytics(
     cancel?.();
     if (state !== current || current.loading) return;
     current.loading = true;
-    load(config)
+    load(current.config)
       .then((client) => {
         if (state !== current) return;
-        if (current.optedOut) current.pendingClient = client;
+        if (current.consent !== "granted") current.pendingClient = client;
         else initialize(current, client);
       })
       .catch(() => {
@@ -356,7 +368,7 @@ export function startProductAnalytics(
 export function setProductAnalyticsUser(user: ProductAnalyticsUser | null): void {
   if (wantedUser && wantedUser.id !== user?.id && state) state.queued = [];
   wantedUser = user;
-  if (state?.client) applyIdentity(state.client, state.config);
+  if (state?.client && state.consent === "granted") applyIdentity(state.client, state.config);
 }
 
 /**
@@ -379,25 +391,24 @@ export function cancelPendingProductAnalytics(): void {
   state = null;
 }
 
-function stopProductAnalytics(): void {
+function stopProductAnalytics(consent: "ask" | "denied"): void {
   if (!state) return;
-  if (!state.client && !state.pendingClient && !state.loading) {
-    state.cancelSchedule?.();
-    state = null;
-    return;
-  }
-  state.optedOut = true;
-  state.queued = [];
-  if (state.client) optOut(state.client);
+  state.cancelSchedule?.();
+  state.cancelSchedule = null;
+  const wasGranted = state.consent === "granted";
+  state.consent = consent;
+  if (consent === "denied") state.queued = [];
+  if (state.client && wasGranted) optOut(state.client);
 }
 
 export function syncProductAnalytics(
   config: BrowserAnalyticsConfig,
-  consent: "granted" | "denied" | "ask",
+  consent: AnalyticsConsent,
   options: ProductAnalyticsOptions & { immediate?: boolean },
 ): () => void {
   if (consent !== "granted") {
-    stopProductAnalytics();
+    if (!state && consent === "ask") state = createAnalyticsState(config, consent);
+    stopProductAnalytics(consent);
     return () => undefined;
   }
   const schedule: ProductAnalyticsOptions["schedule"] = options.immediate

@@ -1,4 +1,4 @@
-import { AI_CONNECTION_CAPABILITIES, adapterLoginCommandKey, environmentSupportsLoginPty } from "@paperclipai/shared";
+import { AI_CONNECTION_CAPABILITIES, adapterLoginCommandKey, environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
 import { useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type AiProvider, type AiAuthMethod, type AiConnectionLoginIntent } from "@paperclipai/shared";
@@ -108,7 +108,7 @@ function SubscriptionConnectionStep({ companyId, provider, initialMethod, fixedM
       adapterType={provider === "google" ? "antigravity_runtime" : provider === "anthropic" ? "claude_local" : provider === "xai" ? "grok_local" : "codex_local"}
       environmentId={environmentId}
       canLogin={canLogin}
-      requiresAgent={environment?.driver === "plugin"}
+      requiresAgent={environmentLoginRequiresAgent(environment)}
       agentId={environmentId === (suppliedEnvironmentId ?? settings.data?.defaultEnvironmentId) ? loginAgentId : undefined}
       localEnvironment={environment?.driver === "local"}
       onBack={onCancel}

@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { resetProductAnalyticsForTest } from "@/lib/analytics/product-analytics";
+import { captureProductAnalyticsEvent, resetProductAnalyticsForTest } from "@/lib/analytics/product-analytics";
 import {
   ANALYTICS_CONSENT_STORAGE_KEY,
   resetAnalyticsConsentForTest,
@@ -20,6 +20,7 @@ const posthogMock = vi.hoisted(() => ({
   identify: vi.fn(),
   group: vi.fn(),
   reset: vi.fn(),
+  capture: vi.fn(),
   opt_out_capturing: vi.fn(),
   opt_in_capturing: vi.fn(),
   has_opted_out_capturing: vi.fn(() => false),
@@ -182,6 +183,28 @@ describe("ProductAnalyticsGate", () => {
     expect(banner()).toBeNull();
     expect(injectedScripts()).toHaveLength(1);
     expect(posthogMock.init).toHaveBeenCalledWith("phc_test", expect.objectContaining({ disable_session_recording: false }));
+    act(() => root.unmount());
+  });
+
+  it("sends events from before Accept once, in order and with their original timestamps", async () => {
+    getSessionMock.mockResolvedValue(session(analyticsConfig({ consentRequired: true })));
+    const root = await renderGate();
+    const openedAt = new Date();
+    captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    const completedAt = new Date();
+    captureProductAnalyticsEvent("onboarding_step_completed", { step: "create_agent" });
+    expect(injectedScripts()).toHaveLength(0);
+    expect(posthogMock.capture).not.toHaveBeenCalled();
+
+    await act(async () => { bannerButton("Accept").click(); });
+
+    expect(posthogMock.capture.mock.calls).toEqual([
+      ["onboarding_opened", { step: "create_agent" }, { timestamp: openedAt }],
+      ["onboarding_step_completed", { step: "create_agent" }, { timestamp: completedAt }],
+    ]);
+    await settle();
+    expect(posthogMock.capture).toHaveBeenCalledTimes(2);
     act(() => root.unmount());
   });
 

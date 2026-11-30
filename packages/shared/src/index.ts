@@ -2852,6 +2852,7 @@ export {
   adapterSupportsRemoteManagedEnvironments,
   getEnvironmentCapabilities,
   environmentSupportsLoginPty,
+  environmentLoginRequiresAgent,
   getAdapterEnvironmentSupport,
   isEnvironmentDriverSupportedForAdapter,
   isSandboxProviderSupportedForAdapter,
