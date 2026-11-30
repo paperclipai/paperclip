@@ -157,11 +157,6 @@ export function coordinatorAssigneeNeedsEveryone(assignee: CoordinatorAssignee) 
   return assignee === "all" || assignee.startsWith("user:");
 }
 
-/**
- * The filter Needs You opens on: the person's kept choice when they may still
- * open it, otherwise "Assigned to you" — board members included, so the page
- * never opens on other people's cards unless the person chose that.
- */
 export function openingCoordinatorAssignee(kept: CoordinatorAssignee | null, everyone: boolean): CoordinatorAssignee {
   if (kept && (everyone || !coordinatorAssigneeNeedsEveryone(kept))) return kept;
   return "me";
