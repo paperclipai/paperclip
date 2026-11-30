@@ -9,6 +9,8 @@ import {
   LocalProviderLoginInstructions,
   OnboardingLoginCard,
   OnboardingCardField,
+  OnboardingSignInMark,
+  ProviderSubscriptionCard,
   OnboardingLoginCodeRow,
   onboardingCardInputClass,
   resolveLocalLoginPrimaryAction,
@@ -72,6 +74,38 @@ describe("the connect step's cards", () => {
     root = createRoot(container);
     flushSync(() => root!.render(node));
   }
+
+  it.each([
+    ["submitted_code", "Claude", "Waiting for code…"],
+    ["displayed_code", "OpenAI", "Waiting for sign-in…"],
+  ] as const)("keeps waiting and retry inside the %s card", (mode, providerName, waitingLabel) => {
+    const open = vi.fn();
+    const retry = vi.fn();
+    const card = (failure?: "expired") => (
+      <OnboardingSignInMark.Provider value={<span />}>
+        <ProviderSubscriptionCard providerName={providerName} mode={mode} failure={failure}
+          authorizationUrl="https://example.test/login" onOpenAuthorization={open} onRetry={retry}>
+          {failure ? null : <input aria-label="Code" />}
+        </ProviderSubscriptionCard>
+      </OnboardingSignInMark.Provider>
+    );
+    render(card());
+    flushSync(() => container.querySelector("a")!.click());
+    expect(open).toHaveBeenCalledOnce();
+    expect(container.querySelector("button")?.disabled).toBe(true);
+    expect(container.textContent).toContain(waitingLabel);
+    const reopen = container.querySelector(`a[aria-label="Reopen ${providerName} sign-in"]`);
+    expect(reopen?.getAttribute("href")).toBe("https://example.test/login");
+    expect(container.querySelector("input")?.disabled).toBe(false);
+    flushSync(() => root!.render(card("expired")));
+    expect(container.textContent).toContain("Your setup is saved.");
+    const button = container.querySelector("button")!;
+    expect(button.textContent).toBe("Retry sign in");
+    button.click();
+    expect(retry).toHaveBeenCalledOnce();
+    flushSync(() => root!.render(card()));
+    expect(container.querySelector("a")?.textContent).toBe("Sign in");
+  });
 
   it("gives every card field the same input, from one declaration", () => {
     // The step asks for three different things in this row — a browser code, a

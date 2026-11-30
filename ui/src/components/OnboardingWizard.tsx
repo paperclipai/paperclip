@@ -1,4 +1,4 @@
-import { OnboardingSignInMark } from "./AdapterLoginChrome";
+import { OnboardingSignInMark, OnboardingSignInRetry } from "./AdapterLoginChrome";
 import type { AiConnectionLoginIntent } from "@paperclipai/shared";
 import { cancelAdapterLoginSession, cancelPendingAdapterLogin, matchesAdapterLoginTarget } from "./useAdapterLoginCancellation";
 import { useQueryView } from "@/components/QueryView";
@@ -1685,9 +1685,9 @@ function OnboardingWizardInner({
   });
   const localLoginAction = localLoginPrimary.action;
   const connectCta = resolveOnboardingConnectCta({
-    passiveSubscriptionFooter: subscriptionSignIn && localLoginAction?.kind !== "retry" && !error && !visibleAdapterEnvError,
+    passiveSubscriptionFooter: subscriptionSignIn && (Boolean(retryLogin) || localLoginAction?.kind === "retry" || (!error && !visibleAdapterEnvError)),
     setupError,
-    retryLogin: Boolean(retryLogin),
+    retryLogin: !subscriptionSignIn && Boolean(retryLogin),
     connectProgress,
     adapterEnvLoading,
     connectPhase,
@@ -3356,6 +3356,7 @@ function OnboardingWizardInner({
                       `connectCardMounted`.
                     */}
                     <OnboardingSignInMark.Provider value={subscriptionSignIn ? <ModelSourceMark type={adapterType} Fallback={Loader2} /> : null}>
+                    <OnboardingSignInRetry.Provider value={subscriptionSignIn && retryLogin ? handleConnectStepPrimary : null}>
                     {!connectCardMounted ? null : connectProgress ? (
                       <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
                         <Loader2 className="size-4 animate-spin" />
@@ -3526,6 +3527,7 @@ function OnboardingWizardInner({
                         />
                       ) : browserSignInUnavailable ? <p role="status" className="text-xs text-muted-foreground">This environment does not support browser sign-in. Go back to use an API key or choose another model.</p> : null
                     ) : null}
+                    </OnboardingSignInRetry.Provider>
                     </OnboardingSignInMark.Provider>
                     {showAdvancedSetup && (
                       <details className="mt-2 space-y-3">
