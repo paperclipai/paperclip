@@ -347,11 +347,11 @@ export function startProductAnalytics(
  * Record the page again from a fresh snapshot. rrweb decides masking when it
  * records a node, so text recorded masked stays masked until it re-renders.
  * `ReplayWorkContentVisibility` calls this when work content becomes visible.
- * It does nothing when replay is off, opted out or not loaded yet.
+ * It does nothing when replay is off or not loaded yet.
  */
 export function refreshSessionReplay(): void {
   const current = state;
-  if (!current?.client || current.optedOut || !current.config.replayEnabled) return;
+  if (!current?.client || !current.config.replayEnabled) return;
   current.client.stopSessionRecording?.();
   current.client.startSessionRecording?.();
 }
