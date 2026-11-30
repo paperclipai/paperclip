@@ -9,7 +9,11 @@ import { agentHarnessType, agentRunner } from "@paperclipai/shared";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
 import { healthApi } from "@/api/health";
 import { describeError } from "@/api/errors";
-import { LocalProviderLoginInstructions } from "./AdapterLoginChrome";
+import {
+  LocalProviderLoginInstructions,
+  useLocalLoginPrimaryAction,
+  type LocalLoginPrimaryAction,
+} from "./AdapterLoginChrome";
 import { useLocalAiLogin } from "./ai-connections/useLocalAiLogin";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { cloudInferenceApi } from "@/api/cloud-inference";
@@ -67,6 +71,48 @@ type ConnectPhase =
   | "unwindCard"
   | "unwindRoom"
   | "unwindRow";
+
+function resolveOnboardingConnectCta(input: {
+  passiveSubscriptionFooter: boolean;
+  setupError: boolean;
+  retryLogin: boolean;
+  connectProgress: string | null;
+  adapterEnvLoading: boolean;
+  connectPhase: ConnectPhase;
+  hasSubmitLoginCode: boolean;
+  adapterType: string;
+  connectStepNeedsLogin: boolean;
+  connectSourceLabel: string;
+  connectAuthUrl: string | null;
+  localLoginAction: LocalLoginPrimaryAction;
+  connectDisabled: boolean;
+}): { label: string; icon: FooterPrimaryIcon; disabled: boolean } {
+  if (input.setupError) return { label: "Retry", icon: "arrow", disabled: false };
+  if (input.retryLogin) return { label: "Retry sign-in", icon: "arrow", disabled: false };
+  if (input.passiveSubscriptionFooter) return { label: "Next", icon: "arrow", disabled: true };
+  if (input.connectProgress) {
+    return { label: input.adapterEnvLoading ? "Testing…" : input.connectProgress, icon: "spinner", disabled: true };
+  }
+  if ((input.connectPhase === "ready" || input.connectPhase === "waiting") && input.hasSubmitLoginCode) {
+    return { label: "Submit code", icon: "arrow", disabled: false };
+  }
+  if (input.connectPhase === "waiting") {
+    return { label: input.adapterType === "codex_local" ? "Waiting for auth…" : "Waiting for code…", icon: "spinner", disabled: true };
+  }
+  if (input.connectPhase === "connecting") return { label: "Connecting", icon: "spinner", disabled: true };
+  if (input.connectPhase !== "ready") return { label: "Next", icon: "arrow", disabled: true };
+  if (input.connectStepNeedsLogin) {
+    return { label: `Sign in to ${input.connectSourceLabel}`, icon: "none", disabled: !input.connectAuthUrl };
+  }
+  if (input.localLoginAction) {
+    return {
+      label: input.localLoginAction.label,
+      icon: input.localLoginAction.icon,
+      disabled: input.localLoginAction.disabled,
+    };
+  }
+  return { label: "Connect", icon: "arrow", disabled: input.connectDisabled };
+}
 import { secretsApi } from "../api/secrets";
 import { Label } from "./ui/label";
 import { Input } from "./ui/input";
@@ -1619,37 +1665,48 @@ function OnboardingWizardInner({
   const connectSourceLabel = CONNECT_SOURCE_NAMES[adapterType] ?? adapterType;
   const subscriptionSignIn = credentialMode === "subscription" &&
     (adapterType === "claude_local" || adapterType === "codex_local");
-  const connectCta: { label: string; icon: FooterPrimaryIcon; disabled: boolean } =
-    subscriptionSignIn && !setupError && !retryLogin && !error && !visibleAdapterEnvError
-      ? { label: "Next", icon: "arrow", disabled: true }
-      : setupError ? { label: "Retry", icon: "arrow", disabled: false }
-      : retryLogin ? { label: "Retry sign-in", icon: "arrow", disabled: false } : connectProgress
-      ? { label: adapterEnvLoading ? "Testing…" : connectProgress, icon: "spinner", disabled: true }
-      : (connectPhase === "ready" || connectPhase === "waiting") && submitLoginCode
-      ? { label: "Submit code", icon: "arrow", disabled: false }
-      : connectPhase === "waiting"
-      ? { label: adapterType === "codex_local" ? "Waiting for auth…" : "Waiting for code…", icon: "spinner", disabled: true }
-      : connectPhase === "connecting"
-        ? { label: "Connecting", icon: "spinner", disabled: true }
-        : connectPhase === "ready"
-          ? connectStepNeedsLogin
-            ? {
-                label: `Sign in to ${connectSourceLabel}`,
-                icon: "none",
-                disabled: !connectAuthUrl,
-              }
-            : {
-                label: "Connect",
-                icon: "arrow",
-                disabled:
-                  !connectStepReady || connectStepLoggingIn || (credentialMode === "api" && !apiKey.trim() && !selectedApiKey && !restoredApiCredential && !managedBindingForStep()),
-              }
-          : // Nothing is chosen on arrival, and the row is what chooses. Until
-            // it has been answered the button has nothing to do.
-            { label: "Next", icon: "arrow", disabled: true };
+  const localLoginPrimary = useLocalLoginPrimaryAction({
+    enabled:
+      sourcePicked &&
+      connectPhase === "ready" &&
+      canUseLocalLogin &&
+      Boolean(managedProvider) &&
+      credentialMode === "subscription" &&
+      !hasSavedSubscription &&
+      !managedBindingForStep() &&
+      connectStepHasNoSandbox &&
+      !connectStepNeedsLogin,
+    adapterType,
+    login: localLogin,
+    onBeforeRetry: () => {
+      autoConnectStartedRef.current = false;
+      setError(null);
+    },
+  });
+  const localLoginAction = localLoginPrimary.action;
+  const connectCta = resolveOnboardingConnectCta({
+    passiveSubscriptionFooter: subscriptionSignIn && localLoginAction?.kind !== "retry" && !error && !visibleAdapterEnvError,
+    setupError,
+    retryLogin: Boolean(retryLogin),
+    connectProgress,
+    adapterEnvLoading,
+    connectPhase,
+    hasSubmitLoginCode: Boolean(submitLoginCode),
+    adapterType,
+    connectStepNeedsLogin,
+    connectSourceLabel,
+    connectAuthUrl,
+    localLoginAction,
+    connectDisabled:
+      !connectStepReady ||
+      connectStepLoggingIn ||
+      (credentialMode === "api" && !apiKey.trim() && !selectedApiKey && !restoredApiCredential && !managedBindingForStep()),
+  });
+
 
   function unwindConnectStep() {
     localLogin.cancel();
+    localLoginPrimary.resetSubmitting();
     dismissedLoginResumes.current.add(loginResumeKey);
     if (createdCompanyId) {
       void queryClient.cancelQueries({ queryKey: queryKeys.agents.activeLoginSession(createdCompanyId, adapterType) });
@@ -1708,6 +1765,7 @@ function OnboardingWizardInner({
       openConnectAuthorization();
       return;
     }
+    if (localLoginPrimary.runPrimary()) return;
     // The hold owns the hire once "Connecting" is showing. That now starts at
     // the paste, before the credential exists, so Cmd+Enter here would hire
     // against a source with nothing to run on.
@@ -2816,7 +2874,7 @@ function OnboardingWizardInner({
         !connectCta.disabled &&
         agentName.trim() &&
         connectStepReady &&
-        (retryLogin || submitLoginCode || !connectStepLoggingIn)
+        (retryLogin || submitLoginCode || Boolean(localLoginAction && !localLoginAction.disabled) || !connectStepLoggingIn)
       )
         handleConnectStepPrimary();
       else if (step === 5) handleLaunchToChat();
@@ -3460,7 +3518,12 @@ function OnboardingWizardInner({
                       />
                     ) : hasSavedSubscription || localLogin.status === "ready" ? null : connectStepHasNoSandbox ? (
                       canUseLocalLogin && managedProvider ? (
-                        <LocalProviderLoginInstructions adapterType={adapterType} hostedRedirect={googleHostedRedirect} login={{ ...localLogin, retry: () => { autoConnectStartedRef.current = false; setError(null); localLogin.retry(); } }} />
+                        <LocalProviderLoginInstructions
+                          adapterType={adapterType}
+                          hostedRedirect={googleHostedRedirect}
+                          {...localLoginPrimary.instructionsProps}
+                          login={{ ...localLogin, retry: () => { autoConnectStartedRef.current = false; setError(null); localLogin.retry(); } }}
+                        />
                       ) : browserSignInUnavailable ? <p role="status" className="text-xs text-muted-foreground">This environment does not support browser sign-in. Go back to use an API key or choose another model.</p> : null
                     ) : null}
                     </OnboardingSignInMark.Provider>
