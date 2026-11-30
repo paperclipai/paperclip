@@ -4,10 +4,12 @@ import { agents, approvals, companies, createDb, heartbeatRuns, issues, projects
 import { eq } from "drizzle-orm";
 import { pluginManifestV1Schema, pluginToolDeclarationSchema } from "@paperclipai/shared";
 import type { PluginToolDeclaration } from "@paperclipai/shared";
+import { legacyToolsAppDefinition } from "../services/plugin-app-catalog.js";
 import { createPluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { grantLegacyPluginTools } from "./helpers/legacy-plugin-tools.js";
 
 const toolDeclaration = { name: "register_watch", displayName: "Watch", description: "Persist a watch", parametersSchema: { type: "object" } };
 
@@ -26,6 +28,13 @@ describe("plugin tool risk contract", () => {
     dispatcher.registerPluginTools(manifest.id, manifest, randomUUID());
     expect(dispatcher.getTool("fixture.tools:register_watch")).toMatchObject({ riskLevel });
     expect(dispatcher.listToolsForAgent()[0]).toMatchObject({ riskLevel });
+  });
+
+  it.each([["register_watch", "write", "write"], ["reset_account", "destructive", "destructive"], ["delete_record", "read", "destructive"], ["get_status", undefined, "read"]] as const)("lists %s in the plugin connector catalog with the higher of declared and inferred risk", (name, riskLevel, expected) => {
+    const manifest = manifestFor({ ...toolDeclaration, name, ...(riskLevel ? { riskLevel } : {}) });
+    const definition = legacyToolsAppDefinition({ pluginKey: manifest.id, manifestJson: manifest });
+    const tools = definition?.methods[0]?.tools;
+    expect(tools?.kind === "static" ? tools.list[0] : undefined).toMatchObject({ name, risk: expected });
   });
 
   it("rejects invalid risk and accepts declarations without risk metadata", () => {
@@ -56,6 +65,7 @@ describeDatabase("native plugin risk policy", () => {
     const dispatcher = createPluginToolDispatcher({ workerManager: { isRunning: () => true, call } as unknown as PluginWorkerManager });
     const manifest = manifestFor({ ...toolDeclaration, name, ...(riskLevel ? { riskLevel } : {}) });
     dispatcher.registerPluginTools(manifest.id, manifest, randomUUID());
+    await grantLegacyPluginTools(db, company.id, manifest.id);
     const gateway = createToolGatewayService(db, { pluginToolDispatcher: dispatcher, toolActionSigningSecret: "test-tool-action-signing-secret" });
     return { company, agent, project, issue, run, call, dispatcher, gateway, tool: `fixture.tools:${name}` };
   }

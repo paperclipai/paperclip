@@ -99,7 +99,7 @@ import { getAppDefinitionForApplicationKey, isConnectorFeatureEnabled } from "@p
 import { connectionSourceSlug, pluginAppSlug } from "@paperclipai/shared";
 import { pluginAppCatalogFor } from "./plugin-app-catalog.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
-import { inferToolRisk } from "./tool-risk-inference.js";
+import { pluginToolRisk } from "./tool-risk-inference.js";
 import { executePluginConnectionTool as executePluginConnectionWorkerTool, pluginCatalogEntryCurrent, pluginConnectionIdentity, pluginConnectionToolTimeoutMs, PLUGIN_CONNECTOR_UNAVAILABLE_CODE } from "./plugin-connector-runtime.js";
 import { requestConfirmationPayloadSchema } from "@paperclipai/shared";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -1131,14 +1131,6 @@ function summarizeResult(result: unknown): Record<string, unknown> {
     hasData: record.data !== undefined,
     hasError: Boolean(record.error),
   };
-}
-
-/** Higher of a plugin's declared minimum risk and the risk inferred from its name. */
-function pluginToolRisk(toolName: string, declaredRisk?: ToolGatewayDescriptor["risk"]): ToolGatewayDescriptor["risk"] {
-  const inferred = inferToolRisk(toolName);
-  if (declaredRisk === "destructive" || inferred === "destructive") return "destructive";
-  if (declaredRisk === "write" || inferred === "write") return "write";
-  return "read";
 }
 
 function riskFromCatalogEntry(
