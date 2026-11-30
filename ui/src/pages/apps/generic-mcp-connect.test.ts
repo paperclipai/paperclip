@@ -237,16 +237,59 @@ describe("resolveGenericDraftResumeId", () => {
     connectionId: "conn-draft-1",
     linkUrl: "https://mcp.dreamdata.io/mcp",
     companyId: "company-1",
+    grantKind: "user" as const,
+    subjectAgentId: null,
   };
 
-  it("resumes the saved draft when retrying the same URL in the same company", () => {
+  it("resumes the saved draft when retrying the same URL, company, and access choice", () => {
     expect(resolveGenericDraftResumeId({
       resumeConnectionId: null,
       reconnectConnectionId: null,
       savedDraft,
       linkUrl: " https://mcp.dreamdata.io/mcp ",
       companyId: "company-1",
+      grantKind: "user",
+      subjectAgentId: null,
     })).toBe("conn-draft-1");
+  });
+
+  it("starts a fresh draft when credential ownership or dedicated agent changes", () => {
+    expect(resolveGenericDraftResumeId({
+      resumeConnectionId: null,
+      reconnectConnectionId: null,
+      savedDraft,
+      linkUrl: "https://mcp.dreamdata.io/mcp",
+      companyId: "company-1",
+      grantKind: "organization",
+      subjectAgentId: null,
+    })).toBeNull();
+
+    const agentDraft = {
+      connectionId: "conn-agent-draft",
+      linkUrl: "https://mcp.dreamdata.io/mcp",
+      companyId: "company-1",
+      grantKind: "agent" as const,
+      subjectAgentId: "agent-1",
+    };
+    expect(resolveGenericDraftResumeId({
+      resumeConnectionId: null,
+      reconnectConnectionId: null,
+      savedDraft: agentDraft,
+      linkUrl: "https://mcp.dreamdata.io/mcp",
+      companyId: "company-1",
+      grantKind: "agent",
+      subjectAgentId: "agent-1",
+    })).toBe("conn-agent-draft");
+
+    expect(resolveGenericDraftResumeId({
+      resumeConnectionId: null,
+      reconnectConnectionId: null,
+      savedDraft: agentDraft,
+      linkUrl: "https://mcp.dreamdata.io/mcp",
+      companyId: "company-1",
+      grantKind: "agent",
+      subjectAgentId: "agent-2",
+    })).toBeNull();
   });
 
   it("prefers an explicit resumeConnectionId and skips draft resume during reconnects or URL/company changes", () => {
@@ -256,6 +299,8 @@ describe("resolveGenericDraftResumeId", () => {
       savedDraft,
       linkUrl: "https://mcp.dreamdata.io/mcp",
       companyId: "company-1",
+      grantKind: "organization",
+      subjectAgentId: null,
     })).toBe("conn-route-resume");
 
     expect(resolveGenericDraftResumeId({
@@ -264,6 +309,8 @@ describe("resolveGenericDraftResumeId", () => {
       savedDraft,
       linkUrl: "https://mcp.dreamdata.io/mcp",
       companyId: "company-1",
+      grantKind: "user",
+      subjectAgentId: null,
     })).toBeNull();
 
     expect(resolveGenericDraftResumeId({
@@ -272,6 +319,8 @@ describe("resolveGenericDraftResumeId", () => {
       savedDraft,
       linkUrl: "https://mcp.other.io/mcp",
       companyId: "company-1",
+      grantKind: "user",
+      subjectAgentId: null,
     })).toBeNull();
 
     expect(resolveGenericDraftResumeId({
@@ -280,6 +329,8 @@ describe("resolveGenericDraftResumeId", () => {
       savedDraft,
       linkUrl: "https://mcp.dreamdata.io/mcp",
       companyId: "company-2",
+      grantKind: "user",
+      subjectAgentId: null,
     })).toBeNull();
   });
 });

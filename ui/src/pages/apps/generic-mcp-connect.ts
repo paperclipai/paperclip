@@ -1,5 +1,5 @@
 import { checkMcpRemoteHeaderName, checkMcpRemoteHeaderValue, mcpRemoteHeaderRejectionMessage, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
-import type { GenericMcpAuthMode } from "@paperclipai/shared";
+import type { ConnectionGrantKind, GenericMcpAuthMode } from "@paperclipai/shared";
 
 /**
  * Logic behind the guided "Connect your own MCP server" flow (PAP-17087).
@@ -135,13 +135,18 @@ export interface GenericDraftResumeState {
   connectionId: string;
   linkUrl: string;
   companyId: string;
+  grantKind: ConnectionGrantKind;
+  subjectAgentId: string | null;
 }
 
 /**
  * Resolve the draft connection to resume when submitting a generic MCP connect
  * request. Preserving a draft created on an earlier attempt (for example when
  * automatic OAuth registration was rejected and the operator enters a manual
- * client ID) prevents creating a duplicate numbered connection.
+ * client ID) prevents creating a duplicate numbered connection, while starting
+ * a fresh draft whenever the server URL, company, or credential ownership
+ * (`grantKind` / dedicated agent) changes so the server never silently keeps
+ * an outdated access policy.
  */
 export function resolveGenericDraftResumeId(input: {
   resumeConnectionId: string | null;
@@ -149,13 +154,18 @@ export function resolveGenericDraftResumeId(input: {
   savedDraft: GenericDraftResumeState | null;
   linkUrl: string;
   companyId: string | null;
+  grantKind: ConnectionGrantKind;
+  subjectAgentId?: string | null;
 }): string | null {
   if (input.resumeConnectionId) return input.resumeConnectionId;
   if (input.reconnectConnectionId) return null;
   if (!input.savedDraft || !input.companyId) return null;
+  const requestedSubjectAgentId = input.grantKind === "agent" ? (input.subjectAgentId ?? null) : null;
   if (
     input.savedDraft.companyId !== input.companyId
     || input.savedDraft.linkUrl !== input.linkUrl.trim()
+    || input.savedDraft.grantKind !== input.grantKind
+    || input.savedDraft.subjectAgentId !== requestedSubjectAgentId
   ) {
     return null;
   }

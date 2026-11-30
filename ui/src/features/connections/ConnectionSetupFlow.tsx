@@ -129,12 +129,14 @@ import {
   genericGuidanceFormPatch,
   newCustomHeaderRow,
   oauthCallbackUrlForBrowser,
-  resolveGenericDraftResumeId,
   type CustomHeaderRow,
   type GenericConnectGuidance,
-  type GenericDraftResumeState,
   type GenericMcpAuthMode,
 } from "@/pages/apps/generic-mcp-connect";
+import {
+  grantKindFromConnection,
+  useGenericDraftResume,
+} from "./useGenericDraftResume";
 import { autoExtendNotice, INSTALL_ALL_WARNING, installInfoNotice, installPayload } from "@/lib/tool-installs";
 
 type Step = "gallery" | "key" | "success";
@@ -826,7 +828,7 @@ function StandardConnectionSetupFlow({
   // A draft that sign-in already created, to be resumed with an operator's own
   // OAuth client when automatic registration was refused.
   const customerClientResumeRef = useRef<string | null>(null);
-  const genericDraftResumeRef = useRef<GenericDraftResumeState | null>(null);
+  const genericDraftResume = useGenericDraftResume({ reconnectConnectionId });
   const hydratedResumeConnectionIdRef = useRef<string | null>(null);
   const [hydratedResumeConnectionId, setHydratedResumeConnectionId] = useState<string | null>(null);
   // Finishing a resumed unauthenticated/API-key draft activates that exact row.
@@ -869,14 +871,12 @@ function StandardConnectionSetupFlow({
       setCancellingSignIn(false);
     }
     firstSignInDraftRef.current = null;
-    if (genericDraftResumeRef.current?.connectionId === connectionId) {
-      genericDraftResumeRef.current = null;
-    }
+    genericDraftResume.clear(connectionId);
     setConnectResult((current) => current?.connectionId === connectionId ? null : current);
     void queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.tools.applications(selectedCompanyId) });
     return true;
-  }, [pushToast, queryClient, selectedCompanyId]);
+  }, [genericDraftResume, pushToast, queryClient, selectedCompanyId]);
   useEffect(() => {
     if (pendingOAuthLookupRef.current && pendingOAuthLookupRef.current.scope !== oauthLookupScope) {
       cancelOAuthLookup();
@@ -1541,13 +1541,12 @@ function StandardConnectionSetupFlow({
       if (!entry && linkUrl) {
         const { code, providerError, upstreamStatus, connectionId } = readOAuthApiErrorDetails(error);
         const draftConnectionId = connectionId ?? (connection.status === "draft" ? connection.id : null);
-        if (draftConnectionId && !reconnectConnectionId && selectedCompanyId) {
-          genericDraftResumeRef.current = {
-            connectionId: draftConnectionId,
-            linkUrl: linkUrl.trim(),
-            companyId: selectedCompanyId,
-          };
-        }
+        genericDraftResume.remember(draftConnectionId, {
+          linkUrl,
+          companyId: selectedCompanyId,
+          grantKind: grantKindFromConnection(connection),
+          subjectAgentId: configuredAgentIdentity(connection) ?? ([...installAgentIds][0] ?? null),
+        });
         const guidance = genericConnectGuidance(code, describeError(error).body, { providerError, upstreamStatus });
         if (guidance.focus === "oauth_client") {
           applyGenericConnectGuidance(guidance);
@@ -1598,6 +1597,7 @@ function StandardConnectionSetupFlow({
   };
 
   const effectiveGrantKind = fixedGrantKind ?? grantKind;
+  const effectiveSubjectAgentId = effectiveGrantKind === "agent" ? ([...installAgentIds][0] ?? null) : null;
   // A dedicated agent identity is never "all agents": keep the picker on so
   // the connect request can name its one agent.
   useEffect(() => {
@@ -1606,7 +1606,7 @@ function StandardConnectionSetupFlow({
   // A connected result (from the link probe or machine sign-in) goes straight to
   // review with every discovered action enabled by default.
   function acceptConnectedResult(result: ConnectToolAppResult) {
-    genericDraftResumeRef.current = null;
+    genericDraftResume.clear();
     setLinkGuidance(null);
     setConnectResult(result);
     const defaults: Record<string, boolean> = {};
@@ -1691,12 +1691,13 @@ function StandardConnectionSetupFlow({
           genericPayload.name ?? defaultGenericMcpName(linkUrl) ?? "Custom app",
           effectiveGrantKind,
         );
-        const genericResumeId = resolveGenericDraftResumeId({
+        const genericResumeId = genericDraftResume.resolve({
           resumeConnectionId,
           reconnectConnectionId,
-          savedDraft: genericDraftResumeRef.current,
           linkUrl,
           companyId: selectedCompanyId,
+          grantKind: effectiveGrantKind,
+          subjectAgentId: effectiveSubjectAgentId,
         });
         result = await toolsApi.connectApp(selectedCompanyId!, {
           ...genericPayload,
@@ -1741,12 +1742,13 @@ function StandardConnectionSetupFlow({
         if (result.auth.manualClientRequired) {
           oauthPopupRef.current?.close();
           oauthPopupRef.current = null;
-          if (!entry && linkUrl && result.connection.status === "draft" && !reconnectConnectionId && selectedCompanyId) {
-            genericDraftResumeRef.current = {
-              connectionId: result.connectionId,
-              linkUrl: linkUrl.trim(),
+          if (!entry && linkUrl && result.connection.status === "draft") {
+            genericDraftResume.remember(result.connectionId, {
+              linkUrl,
               companyId: selectedCompanyId,
-            };
+              grantKind: grantKindFromConnection(result.connection),
+              subjectAgentId: configuredAgentIdentity(result.connection) ?? effectiveSubjectAgentId,
+            });
           }
           const guidance = genericConnectGuidance("oauth_manual_client_required", null);
           applyGenericConnectGuidance(
@@ -1754,7 +1756,7 @@ function StandardConnectionSetupFlow({
           );
           return;
         }
-        genericDraftResumeRef.current = null;
+        genericDraftResume.clear();
         setOAuthPhase("starting");
         setGenericOAuthPending(!entry);
         const startUrl = result.auth.startUrl?.trim();
@@ -1786,14 +1788,15 @@ function StandardConnectionSetupFlow({
       // for a pasted address "check your key" is usually the wrong advice.
       if (!entry && linkUrl) {
         const { code, providerError, upstreamStatus, connectionId } = readOAuthApiErrorDetails(error);
-        if (connectionId && !reconnectConnectionId && selectedCompanyId) {
-          genericDraftResumeRef.current = {
-            connectionId,
-            linkUrl: linkUrl.trim(),
+        if (errorStatus(error) === 404 || code === "connection_setup_not_incomplete") {
+          genericDraftResume.clear();
+        } else if (connectionId) {
+          genericDraftResume.remember(connectionId, {
+            linkUrl,
             companyId: selectedCompanyId,
-          };
-        } else if (errorStatus(error) === 404 || code === "connection_setup_not_incomplete") {
-          genericDraftResumeRef.current = null;
+            grantKind: effectiveGrantKind,
+            subjectAgentId: effectiveSubjectAgentId,
+          });
         }
         const guidance = genericConnectGuidance(code, describeError(error).body, { providerError, upstreamStatus });
         applyGenericConnectGuidance(guidance);
