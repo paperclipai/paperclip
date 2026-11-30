@@ -3,6 +3,21 @@ import { HttpError, unprocessable } from "../../../errors.js";
 import { mcpConnectionFailureReason, retainMcpConnectionFailure } from "../../mcp-connection-failure.js";
 import type { ActorInfo } from "../types.js";
 
+const PRESERVED_UPSTREAM_FAILURE_CODES = new Set([
+  "mcp_remote_http_error",
+  "mcp_catalog_error",
+  "mcp_catalog_invalid",
+  "mcp_catalog_pagination",
+  "mcp_skills_list_invalid",
+  "oauth_dynamic_client_registration_failed",
+  "oauth_dcr_response_invalid",
+  "oauth_metadata_failed",
+  "oauth_redirect_rejected",
+  "oauth_redirect_limit",
+  "oauth_token_exchange_failed",
+  "oauth_access_token_missing",
+]);
+
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
     return value as Record<string, unknown>;
@@ -135,6 +150,13 @@ export function sanitizeHttpFailure(error: unknown): {
       code === "oauth_refresh_superseded" ||
       code === "oauth_refresh_outcome_unknown"
     ) {
+      return {
+        status: "error",
+        message: error.message,
+        code,
+      };
+    }
+    if (typeof code === "string" && PRESERVED_UPSTREAM_FAILURE_CODES.has(code)) {
       return {
         status: "error",
         message: error.message,
