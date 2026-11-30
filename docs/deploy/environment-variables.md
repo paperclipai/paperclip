@@ -312,7 +312,6 @@ For an SSH target, the remote agent command gets only its explicit env. The loca
 Some helper processes still get the whole server environment. None of them runs an agent turn with tools:
 
 - the Claude quota readers: `claude auth status`, and the `/usage` probe, which runs without tools and without the `ANTHROPIC_*` variables;
-- the Codex `codex --version` observability check;
 - the Codex quota reader (`codex app-server`), which sends account-read requests only;
 - the Codex and Grok auth-merge decision scripts;
 - the Cursor model list (`agent models`) that the server reads for the adapter model list;
