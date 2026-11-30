@@ -43,6 +43,7 @@ export function AgentProviderConnection({
   canLogin,
   requiresAgent = false,
   agentId,
+  loginHostPending = false,
   localEnvironment = false,
   onConnected,
   onDraftChanged,
@@ -58,6 +59,7 @@ export function AgentProviderConnection({
   canLogin: boolean;
   requiresAgent?: boolean;
   agentId?: string;
+  loginHostPending?: boolean;
   localEnvironment?: boolean;
   onConnected: (connection: ProviderConnection) => void;
   onDraftChanged?: () => void;
@@ -394,6 +396,10 @@ export function AgentProviderConnection({
                   />
                 )}
               </OnboardingLoginCard>
+            ) : needsLogin && loginHostPending ? (
+              <p role="status" className="text-sm text-muted-foreground">
+                Sign-in starts when your agent's computer is ready.
+              </p>
             ) : needsLogin ? !awaitingLoginRequest && (
               <AdapterLoginPanel
                 requiresAgent={requiresAgent}
