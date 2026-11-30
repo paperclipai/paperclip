@@ -464,7 +464,7 @@ type RuntimeSkillSourceResolution =
   | { status: "available"; source: string }
   | { status: "missing"; source: string; detail: string };
 
-const skillInventoryRefreshPromises = new Map<string, Promise<void>>();
+const skillInventoryRefreshPromises = new WeakMap<Db, Map<string, Promise<void>>>();
 
 function selectCompanySkillColumns() {
   return {
@@ -615,6 +615,16 @@ function buildInventoryContentHash(entries: Array<{ path: string; sha256: string
       return left.path.localeCompare(right.path);
     });
   return `sha256:${sha256Buffer(Buffer.from(JSON.stringify(hashInput)))}`;
+}
+
+function bundledSkillReleaseInventoryHash(inventory: CompanySkillVersionFileInventoryEntry[]) {
+  return buildInventoryContentHash(inventory.map(entry => ({ path: entry.path, sha256: sha256Buffer(entry.content) })));
+}
+
+function assertBundledSkillReleaseInventory(releaseId: string, expectedHash: string, existing: CompanySkillVersionRow) {
+  if (bundledSkillReleaseInventoryHash(toCompanySkillVersion(existing).fileInventory) !== expectedHash) {
+    throw new Error(`Bundled skill release ${releaseId} does not match its seeded snapshot.`);
+  }
 }
 
 function uniqueSkillSlug(baseSlug: string, usedSlugs: Set<string>) {
@@ -3153,21 +3163,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const fileInventory = serializeVersionFileInventory(
         await collectVersionFileInventoryFromDirectory(release.releaseDir),
       );
-      const registryHash = buildInventoryContentHash(fileInventory.map((entry) => ({
-        path: entry.path,
-        sha256: sha256Buffer(entry.content),
-      })));
+      const registryHash = bundledSkillReleaseInventoryHash(fileInventory);
       if (await verifyExistingBundledSkillRelease({ db, companyId, skillId: paperclipSkill.id, releaseId: release.id,
-        expectedInventoryHash: registryHash, validateInventory: existing => {
-          const existingInventory = toCompanySkillVersion(existing).fileInventory;
-          const existingHash = buildInventoryContentHash(existingInventory.map((entry) => ({
-            path: entry.path,
-            sha256: sha256Buffer(entry.content),
-          })));
-          if (existingHash !== registryHash) {
-            throw new Error(`Bundled skill release ${release.id} does not match its seeded snapshot.`);
-          }
-        },
+        expectedInventoryHash: registryHash,
+        validateInventory: existing => assertBundledSkillReleaseInventory(release.id, registryHash, existing),
       })) continue;
       const releasedAt = new Date(release.releasedAt);
       if (Number.isNaN(releasedAt.getTime())) {
@@ -3299,7 +3298,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   async function ensureSkillInventoryCurrent(companyId: string) {
     // Denied reads must not perform the lazy bundled-skill reconciliation.
     if (!visibility().canReadCompany(companyId)) return;
-    const existingRefresh = skillInventoryRefreshPromises.get(companyId);
+    let refreshes = skillInventoryRefreshPromises.get(db);
+    if (!refreshes) {
+      refreshes = new Map();
+      skillInventoryRefreshPromises.set(db, refreshes);
+    }
+    const existingRefresh = refreshes.get(companyId);
     if (existingRefresh) {
       await measureRunPhase("skills.inventory.wait", () => existingRefresh);
       return;
@@ -3320,12 +3324,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       await measureRunPhase("skills.inventory.local_sources", () => reconcileLocalPathSkillSources(companyId));
     })();
 
-    skillInventoryRefreshPromises.set(companyId, refreshPromise);
+    refreshes.set(companyId, refreshPromise);
     try {
       await refreshPromise;
     } finally {
-      if (skillInventoryRefreshPromises.get(companyId) === refreshPromise) {
-        skillInventoryRefreshPromises.delete(companyId);
+      if (refreshes.get(companyId) === refreshPromise) {
+        refreshes.delete(companyId);
       }
     }
   }
@@ -3864,6 +3868,15 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           and ${companySkills.companyId} = ${companyId}
         for update
       `);
+      if (options.release) {
+        const [existing] = await tx.select().from(companySkillVersions).where(and(
+          eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.companySkillId, skillId),
+          eq(companySkillVersions.releaseId, options.release.id))).limit(1);
+        if (existing) {
+          assertBundledSkillReleaseInventory(options.release.id, bundledSkillReleaseInventoryHash(fileInventory), existing);
+          return existing;
+        }
+      }
       // File edits already own the skill lock when a dedicated connection saves
       // their package. Never hold a package lock while waiting for that skill.
       if (packageSnapshotId) {
@@ -6519,15 +6532,25 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         ? await collectVersionFileInventoryFromDirectory(normalizeSourceLocatorDirectory(skill.sourceLocator)!) : undefined);
       if (files) {
         const candidate = await managedContent.prepare(companyId, files);
-        const saved = existing
-          ? await managedContent.publish(existing, candidate, values, { type: "system" }, {
-            ...options.publication, reuseCurrentVersion: true, validate: async tx => {
-              await visibility(tx).assertSkill(companyId, existing.id);
-              await options.publication?.validate?.(tx);
-            },
+        const publish = (database: DbOrTransaction, base: CompanySkill | null) => {
+          const content = database === db ? managedContent : managedSkillContent(database as Db, packageDb);
+          return base
+            ? content.publish(base, candidate, values, { type: "system" }, {
+              ...options.publication, reuseCurrentVersion: true, validate: async tx => {
+                await visibility(tx).assertSkill(companyId, base.id);
+                await options.publication?.validate?.(tx);
+              },
+            })
+            : content.create(values, candidate, { type: "system" }, options.publication);
+        };
+        const saved = !existing && incomingKind === "paperclip_bundled"
+          ? await database.transaction(async tx => {
+            await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${companyId}:${skill.slug}`}, 0))`);
+            const concurrent = await getByKey(companyId, skill.key, tx, options);
+            return concurrent?.currentVersionId ? concurrent : toCompanySkill((await publish(tx, concurrent)).skill);
           })
-          : await managedContent.create(values, candidate, { type: "system" }, options.publication);
-        out.push(toCompanySkill(saved.skill));
+          : toCompanySkill((await publish(database, existing)).skill);
+        out.push(saved);
         continue;
       }
       if (existing && importedSkillPersistValuesMatchExisting(existing, values)) {

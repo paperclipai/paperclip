@@ -1,7 +1,14 @@
-import type { ToolConnectionHealthStatus } from "@paperclipai/shared";
+import {
+  UPSTREAM_MCP_OAUTH_FAILURE_CODES,
+  type ToolConnectionHealthStatus,
+} from "@paperclipai/shared";
 import { HttpError, unprocessable } from "../../../errors.js";
 import { mcpConnectionFailureReason, retainMcpConnectionFailure } from "../../mcp-connection-failure.js";
 import type { ActorInfo } from "../types.js";
+
+const PRESERVED_UPSTREAM_FAILURE_CODES: ReadonlySet<string> = new Set(
+  UPSTREAM_MCP_OAUTH_FAILURE_CODES,
+);
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
@@ -135,6 +142,13 @@ export function sanitizeHttpFailure(error: unknown): {
       code === "oauth_refresh_superseded" ||
       code === "oauth_refresh_outcome_unknown"
     ) {
+      return {
+        status: "error",
+        message: error.message,
+        code,
+      };
+    }
+    if (typeof code === "string" && PRESERVED_UPSTREAM_FAILURE_CODES.has(code)) {
       return {
         status: "error",
         message: error.message,
