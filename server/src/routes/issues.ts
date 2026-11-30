@@ -3,6 +3,7 @@ import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
+import { assertAssigneeCanAccessTaskProject } from "../services/task-workspace-access.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
@@ -15653,6 +15654,12 @@ export function issueRoutes(
         }
       }
 
+      if (nextAssigneeAgentId && nextAssigneeAgentId !== existing.assigneeAgentId &&
+          (updateFields.projectId === undefined || updateFields.projectId === existing.projectId) &&
+          updateFields.executionWorkspaceId === undefined && updateFields.projectWorkspaceId === undefined &&
+          updateFields.executionWorkspacePreference === undefined && updateFields.executionWorkspaceSettings === undefined) {
+        await assertAssigneeCanAccessTaskProject(db, { ...existing, assigneeAgentId: nextAssigneeAgentId });
+      }
       // Only this request may finish a mutation that intentionally stops its
       // own run (for example handing work to a signoff reviewer).
       const issueMutationStopId = randomUUID();
