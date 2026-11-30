@@ -16,6 +16,7 @@ import {
 import { conflict, forbidden, notFound, unauthorized } from "../errors.js";
 import { assertCompanyAccess, boardAccessRequired, getActorInfo } from "../routes/authz.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { createHeadlessAgentInTransaction } from "./agent-lifecycle.js";
 import { resolveHeadlessActor, resolveCompanyAgentIdentityPolicy } from "./headless-common.js";
 import { pickAvailableIssuePrefix } from "./issue-prefix.js";
 import { logger } from "../middleware/logger.js";
@@ -321,26 +322,12 @@ export function headlessIdentityService(
       );
 
       if (!agent) {
-        const [inserted] = await tx
-          .insert(agents)
-          .values({
-            companyId,
-            name: trimmedName,
-            role: normalizeAgentRole(input.role),
-            adapterType: "headless",
-            status: "active",
-            runtimeConfig: {
-              heartbeat: {
-                enabled: false,
-                wakeOnAssignment: false,
-                wakeOnOnDemand: false,
-                wakeOnAutomation: false,
-              },
-            },
-            createdByUserId: req.actor.userId ?? null,
-          })
-          .returning();
-        agent = inserted!;
+        agent = await createHeadlessAgentInTransaction(tx as unknown as Db, {
+          companyId,
+          name: trimmedName,
+          role: normalizeAgentRole(input.role),
+          createdByUserId: req.actor.userId ?? null,
+        });
       }
 
       const rawToken = createHeadlessAgentToken();

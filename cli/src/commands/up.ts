@@ -371,7 +371,10 @@ export async function upCommand(
   });
 }
 
-export function registerUpCommand(program: Command): void {
+export function registerUpCommand(
+  program: Command,
+  dependencies: UpDependencies = defaultUpDependencies,
+): void {
   program
     .command("up")
     .description("Start a ready-to-use local Paperclip board with zero prompts or LLM keys")
@@ -386,7 +389,6 @@ export function registerUpCommand(program: Command): void {
     .option("--company-name <name>", "Initial company name when bootstrapping a fresh board")
     .option("--no-context", "Do not update local CLI context with the started board URL and company")
     .action(async (options: UpOptions) => {
-      await prepareUpEnvironment(options);
-      await upCommand(options);
+      await upCommand(options, dependencies);
     });
 }

@@ -20,6 +20,7 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { createHeadlessAgentInTransaction } from "./agent-lifecycle.js";
 import { logger } from "../middleware/logger.js";
 
 export const BOARD_API_KEY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -519,26 +520,12 @@ export function boardAuthService(db: Db) {
         );
 
         if (!agent) {
-          const [insertedAgent] = await tx
-            .insert(agents)
-            .values({
-              companyId: targetCompanyId,
-              name: requestedName,
-              role: normalizeAgentRole(challenge.requestedAgentRole),
-              adapterType: "headless",
-              status: "active",
-              runtimeConfig: {
-                heartbeat: {
-                  enabled: false,
-                  wakeOnAssignment: false,
-                  wakeOnOnDemand: false,
-                  wakeOnAutomation: false,
-                },
-              },
-              createdByUserId: userId,
-            })
-            .returning();
-          agent = insertedAgent!;
+          agent = await createHeadlessAgentInTransaction(tx as unknown as Db, {
+            companyId: targetCompanyId,
+            name: requestedName,
+            role: normalizeAgentRole(challenge.requestedAgentRole),
+            createdByUserId: userId,
+          });
         }
 
         const [createdAgentKey] = await tx

@@ -14,19 +14,23 @@ import { registerAccessCommands } from "../commands/client/access.js";
 import { registerAgentCommands } from "../commands/client/agent.js";
 import { registerPromptCommands } from "../commands/client/prompt.js";
 import { registerBoardCommands } from "../commands/board/index.js";
+import { readRepoLocalBoardConfig, resolveBoardClient } from "../commands/board/client.js";
 import {
   deleteClaimRecord,
   findClaimRecord,
   readProfileRecord,
   resolveClaimFilePath,
 } from "../commands/board/store.js";
+import { applyDataDirOverride, type DataDirOptionLike } from "../config/data-dir.js";
 import {
   bootstrapUpBoard,
   checkLocalGitignore,
   deriveCompanyIssuePrefix,
   formatUpReadyBanner,
   prepareUpEnvironment,
+  registerUpCommand,
   upCommand,
+  type UpOptions,
 } from "../commands/up.js";
 
 class ExitSignal extends Error {
@@ -779,5 +783,132 @@ describe("headless board CLI (pc)", () => {
     });
     expect(reused.reused).toBe(true);
     expect(reused.issuePrefix).toBe("EXI");
+  });
+
+  it("handles Commander --no-context boolean option in preAction and upCommand via program.parseAsync", async () => {
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-up-parse-"));
+    tempDirs.push(repoDir);
+    execFileSync("git", ["init", "-q"], { cwd: repoDir });
+
+    const prevCwd = process.cwd();
+    const prevHome = process.env.PAPERCLIP_HOME;
+    const prevConfig = process.env.PAPERCLIP_CONFIG;
+    const prevContext = process.env.PAPERCLIP_CONTEXT;
+    const prevInstance = process.env.PAPERCLIP_INSTANCE_ID;
+    const prevPort = process.env.PORT;
+
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    });
+
+    try {
+      process.chdir(repoDir);
+      const runWithArgs = async (argv: string[]) => {
+        delete process.env.PAPERCLIP_HOME;
+        delete process.env.PAPERCLIP_CONFIG;
+        delete process.env.PAPERCLIP_CONTEXT;
+        delete process.env.PAPERCLIP_INSTANCE_ID;
+        delete process.env.PORT;
+
+        const updateContextCalls: Array<{ contextPath?: string }> = [];
+        const testProgram = new Command();
+        testProgram.hook("preAction", async (_thisCommand, actionCommand) => {
+          const options = actionCommand.optsWithGlobals() as DataDirOptionLike & UpOptions;
+          const prepared = await prepareUpEnvironment(options, repoDir);
+          const dataDirOptions: DataDirOptionLike = {
+            ...options,
+            dataDir: prepared.dataDir,
+            context: typeof options.context === "string" ? options.context : undefined,
+          };
+          applyDataDirOverride(dataDirOptions, {
+            hasConfigOption: true,
+            hasContextOption: true,
+          });
+        });
+        registerUpCommand(testProgram, {
+          run: async (opts) => {
+            await opts.afterStart?.({
+              apiUrl: "http://127.0.0.1:3198/api",
+              databaseUrl: "postgres://embedded",
+              host: "127.0.0.1",
+              listenPort: 3198,
+            });
+          },
+          createApi: () => ({
+            get: async <T>() =>
+              [{ id: "c1", name: "Local", issuePrefix: "LOC", status: "active" }] as unknown as T,
+            post: async <T>() => ({} as T),
+          }),
+          ensureGeneralChannel: async () => null,
+          updateContext: (input) => {
+            updateContextCalls.push({ contextPath: input.contextPath });
+            return input.contextPath ?? path.join(repoDir, ".paperclip", "context.json");
+          },
+        });
+        await testProgram.parseAsync(argv);
+        return {
+          updateContextCalls,
+          paperclipContext: process.env.PAPERCLIP_CONTEXT,
+        };
+      };
+
+      // Default (options.context === true from --no-context default): does not crash applyDataDirOverride and keeps .paperclip/context.json
+      const defaultRes = await runWithArgs(["node", "pc", "up", "--local"]);
+      expect(fs.realpathSync(path.dirname(defaultRes.paperclipContext!))).toBe(
+        fs.realpathSync(path.join(repoDir, ".paperclip")),
+      );
+      expect(defaultRes.updateContextCalls).toHaveLength(1);
+
+      // Explicit --no-context (options.context === false): skips context update and does not crash preAction
+      logs.length = 0;
+      const noCtxRes = await runWithArgs(["node", "pc", "up", "--local", "--no-context"]);
+      expect(noCtxRes.updateContextCalls).toHaveLength(0);
+      expect(logs.join("\n")).toContain("Context: skipped (--no-context)");
+
+      // Repo-local .paperclip/context.json takes precedence over global PAPERCLIP_CONTEXT unless --context is passed
+      const globalCtxPath = path.join(repoDir, "global-context.json");
+      fs.writeFileSync(
+        globalCtxPath,
+        JSON.stringify({
+          version: 2,
+          currentProfile: "default",
+          profiles: { default: { apiBase: "http://127.0.0.1:4999", companyId: "global-co" } },
+        }),
+      );
+      const localCtxPath = path.join(repoDir, ".paperclip", "context.json");
+      fs.mkdirSync(path.dirname(localCtxPath), { recursive: true });
+      fs.writeFileSync(
+        localCtxPath,
+        JSON.stringify({
+          version: 2,
+          currentProfile: "default",
+          profiles: { default: { apiBase: "http://127.0.0.1:3198", companyId: "local-co" } },
+        }),
+      );
+      process.env.PAPERCLIP_CONTEXT = globalCtxPath;
+      const repoCfg = readRepoLocalBoardConfig(repoDir);
+      expect(repoCfg).toEqual({ apiBase: "http://127.0.0.1:3198", companyId: "local-co" });
+
+      const discovered = resolveBoardClient({});
+      expect(discovered.apiBase).toBe("http://127.0.0.1:3198");
+      expect(discovered.company).toBe("local-co");
+
+      const explicitCtx = resolveBoardClient({ context: globalCtxPath });
+      expect(explicitCtx.apiBase).toBe("http://127.0.0.1:4999");
+      expect(explicitCtx.company).toBe("global-co");
+    } finally {
+      process.chdir(prevCwd);
+      if (prevHome === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = prevHome;
+      if (prevConfig === undefined) delete process.env.PAPERCLIP_CONFIG;
+      else process.env.PAPERCLIP_CONFIG = prevConfig;
+      if (prevContext === undefined) delete process.env.PAPERCLIP_CONTEXT;
+      else process.env.PAPERCLIP_CONTEXT = prevContext;
+      if (prevInstance === undefined) delete process.env.PAPERCLIP_INSTANCE_ID;
+      else process.env.PAPERCLIP_INSTANCE_ID = prevInstance;
+      if (prevPort === undefined) delete process.env.PORT;
+      else process.env.PORT = prevPort;
+    }
   });
 });

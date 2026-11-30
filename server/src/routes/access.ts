@@ -2897,9 +2897,9 @@ export function accessRoutes(
         userId: req.actor.userId,
         name: req.body.name,
         expiresAt: req.body.expiresAt === undefined ? undefined : req.body.expiresAt,
-        companyId: req.body.companyId ?? null,
-        lockedProfile: req.body.lockedProfile ?? null,
-        scopes: req.body.scopes ?? null,
+        ...(req.body.companyId !== undefined ? { companyId: req.body.companyId } : {}),
+        ...(req.body.lockedProfile !== undefined ? { lockedProfile: req.body.lockedProfile } : {}),
+        ...(req.body.scopes !== undefined ? { scopes: req.body.scopes } : {}),
       });
       const companyIds = await boardAuth.resolveBoardActivityCompanyIds({
         userId: req.actor.userId,

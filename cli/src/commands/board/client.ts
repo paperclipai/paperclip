@@ -85,11 +85,29 @@ export function addBoardClientOptions(
 
 export function readRepoLocalBoardConfig(cwd = process.cwd()): RepoLocalBoardConfig | null {
   const git = detectGitWorkspaceInfo(cwd);
-  const candidates = [
-    ...(git ? [path.join(git.root, ".paperclip.json")] : []),
-    path.join(path.resolve(cwd), ".paperclip.json"),
+  const roots = [
+    ...(git ? [git.root] : []),
+    path.resolve(cwd),
   ];
-  for (const candidate of candidates) {
+  const uniqueRoots = [...new Set(roots.map((r) => path.resolve(r)))];
+
+  for (const root of uniqueRoots) {
+    const localContextPath = path.join(root, ".paperclip", "context.json");
+    if (fs.existsSync(localContextPath)) {
+      try {
+        const profile = resolveProfile(readContext(localContextPath)).profile;
+        if (profile.apiBase || profile.companyId) {
+          return {
+            apiBase: profile.apiBase,
+            companyId: profile.companyId,
+          };
+        }
+      } catch {
+        // Ignore malformed optional repo context file
+      }
+    }
+
+    const candidate = path.join(root, ".paperclip.json");
     if (!fs.existsSync(candidate)) continue;
     try {
       const parsed = JSON.parse(fs.readFileSync(candidate, "utf8")) as unknown;
@@ -238,7 +256,7 @@ export function resolveBoardClient(opts: BoardCommonOptions): ResolvedBoardClien
   } catch {
     // Allow operating even if context file is absent or unreadable
   }
-  const repoLocal = readRepoLocalBoardConfig();
+  const repoLocal = opts.context ? null : readRepoLocalBoardConfig();
 
   const rawApiBase =
     opts.apiBase?.trim() ||

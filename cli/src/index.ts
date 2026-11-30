@@ -121,7 +121,11 @@ program.hook("preAction", async (_thisCommand, actionCommand) => {
   }
   if (actionCommand.name() === "up") {
     const prepared = await prepareUpEnvironment(options as UpOptions);
-    dataDirOptions = { ...options, dataDir: prepared.dataDir };
+    dataDirOptions = {
+      ...options,
+      dataDir: prepared.dataDir,
+      context: typeof options.context === "string" ? options.context : undefined,
+    };
   }
   const optionNames = new Set(actionCommand.options.map((option) => option.attributeName()));
   applyDataDirOverride(dataDirOptions, {
