@@ -1398,9 +1398,11 @@ function OnboardingWizardInner({
   const desktopOnboardingDestination = cloudInstance && mobileOnboardingViewport
     ? cloudDesktopOnboardingUrl(cloudInstance, window.location.origin)
     : null;
-  const mobileDesktopNudgeVisible = Boolean(desktopOnboardingDestination
+  const mobileDesktopHandoffAvailable = Boolean(desktopOnboardingDestination
     && createdCompanyId && !sourcePicked && !setupAgentId && !createdAgentId
     && desktopNudgeDismissedFor !== createdCompanyId);
+  const mobileDesktopHandoffAvailableRef = useRef(mobileDesktopHandoffAvailable);
+  mobileDesktopHandoffAvailableRef.current = mobileDesktopHandoffAvailable;
 
   useEffect(() => {
     if (step !== 3 || !createdCompanyId || !setupAgentId || createdAgentId || setupPrepared
@@ -1422,7 +1424,7 @@ function OnboardingWizardInner({
   useEffect(() => {
     if (step !== 3 || !createdCompanyId || !adapterRegistryLoaded || setupAgentId || createdAgentId
       || setupPrepared || preparingSetup.current.has(createdCompanyId) || earlySetupTried.current.has(createdCompanyId)
-      || setupError) return;
+      || setupError || mobileDesktopHandoffAvailable) return;
     const companyId = createdCompanyId;
     earlySetupTried.current.add(companyId);
     preparingSetup.current.add(companyId);
@@ -1430,7 +1432,7 @@ function OnboardingWizardInner({
     void (async () => {
       if ((await agentsApi.list(companyId)).some(agent => agent.status !== "terminated")) return null;
       const provisionalAdapter = disabledTypes.has("process") ? recommendedAdapters[0]?.type : "process";
-      if (!provisionalAdapter || !stillTheSameCompany(companyId)) return null;
+      if (!provisionalAdapter || !stillTheSameCompany(companyId) || mobileDesktopHandoffAvailableRef.current) return null;
       setSetupAgentId(id);
       return agentsApi.create(companyId, {
         setupId: id, name: AGENT_ROLE_LABELS[agentRole], appearance: agentAppearance,
@@ -1450,11 +1452,11 @@ function OnboardingWizardInner({
       preparingSetup.current.delete(companyId);
       setSetupAttempt(attempt => attempt + 1);
     });
-  }, [step, createdCompanyId, adapterRegistryLoaded, setupAgentId, createdAgentId, setupPrepared, setupError]);
+  }, [step, createdCompanyId, adapterRegistryLoaded, setupAgentId, createdAgentId, setupPrepared, setupError, mobileDesktopHandoffAvailable]);
 
   useEffect(() => {
     if (step !== 4 || !createdCompanyId || !agentName.trim() || !adapterRegistryLoaded
-      || mobileDesktopNudgeVisible
+      || mobileDesktopHandoffAvailable
       || createdAgentId || setupPrepared || preparingSetup.current.has(createdCompanyId) || setupError
       || (!sourceSelected && setupNameConflict === JSON.stringify([createdCompanyId, agentName.trim().toLowerCase()]))) return;
     const companyId = createdCompanyId;
@@ -1479,7 +1481,7 @@ function OnboardingWizardInner({
       const provisionalAdapter = disabledTypes.has("process") ? recommendedAdapters[0]?.type : "process";
       if (!sourceSelected && !provisionalAdapter) throw new Error("No agent adapters are available on this instance.");
       const createAdapter = sourceSelected ? adapterType : provisionalAdapter!;
-      if (!stillTheSameCompany(companyId)) return null;
+      if (!stillTheSameCompany(companyId) || mobileDesktopHandoffAvailableRef.current) return null;
       setSetupAgentId(id);
       return agentsApi.create(companyId, {
       setupId: id, name: agentName.trim() || AGENT_ROLE_LABELS[agentRole], appearance: agentAppearance,
@@ -1537,7 +1539,7 @@ function OnboardingWizardInner({
       preparingSetup.current.delete(companyId);
       setSetupAttempt(attempt => attempt + 1);
     });
-  }, [step, createdCompanyId, agentName, adapterRegistryLoaded, sourceSelected, setupNameConflict, runnerDiscoveryReady, createdAgentId, setupPrepared, setupAttempt, mobileDesktopNudgeVisible]);
+  }, [step, createdCompanyId, agentName, adapterRegistryLoaded, sourceSelected, setupNameConflict, runnerDiscoveryReady, createdAgentId, setupPrepared, setupAttempt, mobileDesktopHandoffAvailable]);
 
   /**
    * Whether this step has a sign-in to do before it can hire.
@@ -3320,7 +3322,7 @@ function OnboardingWizardInner({
                       </div>
                     </div>
                   )}
-                  {mobileDesktopNudgeVisible && createdCompanyId && desktopOnboardingDestination && (
+                  {mobileDesktopHandoffAvailable && createdCompanyId && desktopOnboardingDestination && (
                     <MobileDesktopNudge key={createdCompanyId} destination={desktopOnboardingDestination} onDismiss={() => {
                       setDesktopNudgeDismissedFor(createdCompanyId);
                       modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();

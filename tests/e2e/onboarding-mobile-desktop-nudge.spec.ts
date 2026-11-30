@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { expect, test } from "@playwright/test";
-import type { BrowserContext } from "@playwright/test";
+import type { BrowserContext, BrowserContextOptions } from "@playwright/test";
 
 const controlPlane = "https://my.paperclip.app";
 const canonicalTenant = "https://example-workspace.paperclip.app";
 const stackSlug = "example-workspace";
+const mobileOptions: BrowserContextOptions = {
+  viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: "block",
+};
 
 test("a Cloud mobile visitor copies the canonical tenant, can sign in there on desktop, or can keep going", async ({ browser, request, baseURL }, testInfo) => {
   const companyResponse = await request.post("/api/companies", { data: { name: `Mobile handoff ${randomUUID()}` } });
@@ -22,12 +25,13 @@ test("a Cloud mobile visitor copies the canonical tenant, can sign in there on d
   const featureResponse = await request.get("/api/instance/settings/experimental");
   expect(featureResponse.ok()).toBe(true);
   const featureSettings = { ...await featureResponse.json(), enableConferenceRoomChat: true };
-  const mobile = await browser.newContext({ baseURL, viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: "block" });
+  const mobile = await browser.newContext({ ...mobileOptions, baseURL });
+  const continuedMobile = await browser.newContext({ ...mobileOptions, baseURL });
   const desktop = await browser.newContext({ baseURL, viewport: { width: 1280, height: 1080 }, serviceWorkers: "block", reducedMotion: "reduce" });
 
   let desktopSignedIn = false;
   let cloudRedirects = 0;
-  async function fixture(context: BrowserContext, needsDesktopSignIn = false) {
+  async function fixture(context: BrowserContext, workspace: { id: string }, needsDesktopSignIn = false) {
     await context.route("**/api/health", (route) => route.fulfill({
       json: { ...cloudHealth, ...(needsDesktopSignIn ? { deploymentMode: "authenticated", bootstrapStatus: "ready" } : {}) },
     }));
@@ -42,7 +46,7 @@ test("a Cloud mobile visitor copies the canonical tenant, can sign in there on d
     });
     if (needsDesktopSignIn) {
       await context.route((url) => url.pathname === "/api/cli-auth/me", (route) => route.fulfill({
-        json: { userId: "local-board", isInstanceAdmin: false, companyIds: [company.id] },
+        json: { userId: "local-board", isInstanceAdmin: false, companyIds: [workspace.id] },
       }));
       await context.route(`${controlPlane}/v1/stacks/${stackSlug}/entry-redirect?**`, (route) => {
         cloudRedirects++;
@@ -52,15 +56,15 @@ test("a Cloud mobile visitor copies the canonical tenant, can sign in there on d
       });
     }
     await context.route((url) => url.pathname === "/api/companies", (route) => route.request().method() === "GET"
-      ? route.fulfill({ json: [company] }) : route.continue());
+      ? route.fulfill({ json: [workspace] }) : route.continue());
     await context.route("**/api/instance/settings/experimental", (route) => route.request().method() === "GET"
       ? route.fulfill({ json: featureSettings }) : route.continue());
   }
 
   try {
     await mobile.grantPermissions(["clipboard-read", "clipboard-write"]);
-    await fixture(mobile);
-    await fixture(desktop, true);
+    await fixture(mobile, company);
+    await fixture(desktop, company, true);
     const page = await mobile.newPage();
     const mobileHealth = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/health");
     await page.goto(`/${company.issuePrefix}/onboarding?invite=not-for-desktop#phone`);
@@ -118,17 +122,28 @@ test("a Cloud mobile visitor copies the canonical tenant, can sign in there on d
     await expect(desktopName).not.toHaveValue("Scout");
     await expect(desktopPage.getByRole("region", { name: "Setup is easier on desktop" })).toHaveCount(0);
     await desktopPage.screenshot({ path: testInfo.outputPath("mobile-03-desktop-handoff.png"), animations: "disabled" });
-    expect(await (await request.get(`/api/companies/${company.id}/agents`)).json()).toEqual([]);
+    await expect.poll(async () => (await (await request.get(`/api/companies/${company.id}/agents`)).json()))
+      .toEqual([expect.objectContaining({ pauseReason: "setup" })]);
 
-    await nudge.getByRole("button", { name: "Keep going here" }).click();
-    await expect(nudge).toHaveCount(0);
-    await expect(page.getByRole("radio").first()).toBeFocused();
-    await expect(page.getByRole("heading", { name: "Connect a model" })).toBeVisible();
-    await expect.poll(async () => (await (await request.get(`/api/companies/${company.id}/agents`)).json())
+    const continuedResponse = await request.post("/api/companies", { data: { name: `Continue mobile ${randomUUID()}` } });
+    expect(continuedResponse.ok()).toBe(true);
+    const continuedCompany = await continuedResponse.json();
+    await fixture(continuedMobile, continuedCompany);
+    const continuedPage = await continuedMobile.newPage();
+    await continuedPage.goto(`/${continuedCompany.issuePrefix}/onboarding`);
+    await continuedPage.locator("#onboarding-agent-name").fill("Scout");
+    await continuedPage.getByRole("button", { name: "Next", exact: true }).click();
+    const continuedNudge = continuedPage.getByRole("region", { name: "Setup is easier on desktop" });
+    await continuedNudge.getByRole("button", { name: "Keep going here" }).click();
+    await expect(continuedNudge).toHaveCount(0);
+    await expect(continuedPage.getByRole("radio").first()).toBeFocused();
+    await expect(continuedPage.getByRole("heading", { name: "Connect a model" })).toBeVisible();
+    await expect.poll(async () => (await (await request.get(`/api/companies/${continuedCompany.id}/agents`)).json())
       .map((agent: { name: string }) => agent.name)).toEqual(["Scout"]);
-    await page.screenshot({ path: testInfo.outputPath("mobile-04-kept-going.png"), animations: "disabled" });
+    await continuedPage.screenshot({ path: testInfo.outputPath("mobile-04-kept-going.png"), animations: "disabled" });
   } finally {
     await mobile.close();
+    await continuedMobile.close();
     await desktop.close();
   }
 });
@@ -144,7 +159,7 @@ test("self-hosted mobile onboarding keeps its original model step and agent draf
   const features = await request.get("/api/instance/settings/experimental");
   expect(features.ok()).toBe(true);
   const featureSettings = { ...await features.json(), enableConferenceRoomChat: true };
-  const mobile = await browser.newContext({ baseURL, viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: "block" });
+  const mobile = await browser.newContext({ ...mobileOptions, baseURL });
   try {
     await mobile.route("**/api/instance/settings/experimental", (route) => route.request().method() === "GET"
       ? route.fulfill({ json: featureSettings }) : route.continue());
