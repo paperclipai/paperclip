@@ -170,7 +170,9 @@ their cleanup marker alone is not a history exemption.
 A retained remote workspace can be passive when its authority has no dirty files
 or unfinished writer and names a committed archive for the same company and workspace.
 The archive must retain its object reference, hashes, size, key and completed
-save or migration operation. An unchanged save may reuse an older snapshot;
+save or migration operation. The key must use the supported stored encryption
+scheme with correctly shaped IV, tag and ciphertext fields. Inspection does not
+decrypt the archive. An unchanged save may reuse an older snapshot;
 the snapshot epoch must not be newer than the workspace authority.
 If the authority still names an allocation, its exact lease must be released
 with successful cleanup and a bound stop or host cleanup receipt. A status

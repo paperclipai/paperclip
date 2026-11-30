@@ -45,9 +45,9 @@ export function passiveRemoteWorkspace(alias: string): string {
         WHERE idle_remote_finalization.company_id = ${alias}.company_id
           AND idle_remote_finalization.run_id = idle_remote_writer.id)
       AND NOT EXISTS (SELECT 1 FROM environment_leases idle_remote_writer_lease
-        WHERE idle_remote_writer_lease.company_id = ${alias}.company_id
-          AND idle_remote_writer_lease.heartbeat_run_id = idle_remote_writer.id
-          AND (${releasedRemoteLease("idle_remote_writer_lease")}) IS NOT TRUE))`;
+        WHERE idle_remote_writer_lease.heartbeat_run_id = idle_remote_writer.id
+          AND (idle_remote_writer_lease.company_id IS DISTINCT FROM ${alias}.company_id
+            OR (${releasedRemoteLease("idle_remote_writer_lease")}) IS NOT TRUE)))`;
   return `jsonb_typeof(${authority}) = 'object'
     AND (${authority} - ARRAY['schema', 'epoch', 'snapshotId', 'source', 'location', 'writerRunId', 'dirty']) = '{}'::jsonb
     AND ${authority}->>'schema' = 'paperclip.remote-workspace.v1'
@@ -77,6 +77,14 @@ export function passiveRemoteWorkspace(alias: string): string {
         AND idle_remote_snapshot.sha256 ~ '^[a-f0-9]{64}$'
         AND idle_remote_snapshot.manifest_digest ~ '^[a-f0-9]{64}$'
         AND idle_remote_snapshot.byte_size >= 35 AND jsonb_typeof(idle_remote_snapshot.key) = 'object'
+        AND idle_remote_snapshot.key->>'scheme' = 'local_encrypted_v1'
+        AND jsonb_typeof(idle_remote_snapshot.key->'iv') = 'string'
+        AND idle_remote_snapshot.key->>'iv' ~ '^[A-Za-z0-9+/]{16}$'
+        AND jsonb_typeof(idle_remote_snapshot.key->'tag') = 'string'
+        AND idle_remote_snapshot.key->>'tag' ~ '^[A-Za-z0-9+/]{22}==$'
+        AND jsonb_typeof(idle_remote_snapshot.key->'ciphertext') = 'string'
+        AND length(idle_remote_snapshot.key->>'ciphertext') > 0
+        AND idle_remote_snapshot.key->>'ciphertext' ~ '^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$'
         AND idle_remote_snapshot.delete_after IS NULL AND idle_remote_snapshot.last_error IS NULL
         AND idle_remote_save.company_id = ${alias}.company_id
         AND idle_remote_save.execution_workspace_id = ${alias}.id

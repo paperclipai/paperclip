@@ -1,5 +1,5 @@
 import { beginIdleTrackedWork, idleWorkSnapshot } from "../services/task-admission.js";
-import { randomUUID } from "node:crypto";
+import { createCipheriv, randomBytes, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -909,12 +909,17 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
       companyId: workspace.companyId, executionWorkspaceId: workspace.id,
       phase: "remote_workspace_snapshot", status: "succeeded", finishedAt: new Date(now),
     }).returning();
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", randomBytes(32), iv);
+    const ciphertext = Buffer.concat([cipher.update("fixture snapshot key"), cipher.final()]);
+    const key = { scheme: "local_encrypted_v1", iv: iv.toString("base64"),
+      tag: cipher.getAuthTag().toString("base64"), ciphertext: ciphertext.toString("base64") };
     const [snapshot] = await db.insert(executionWorkspaceSnapshots).values({
       id: snapshotId, companyId: workspace.companyId, executionWorkspaceId: workspace.id,
       sourceOperationId: operation!.id, epoch: 1, generation: 1, status: "committed",
       objectKey: `${workspace.companyId}/workspace-snapshots/${workspace.id}/${snapshotId}/fixture`,
       sha256: "a".repeat(64), manifestDigest: "b".repeat(64), byteSize: 4096,
-      key: { fixture: "encrypted snapshot material" },
+      key,
     }).returning();
     return { workspace, snapshot: snapshot!, operation: operation! };
   }
@@ -1123,6 +1128,33 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
     expect(await read()).toEqual(none);
     await db.update(executionWorkspaces).set({ metadata: { ...f.workspace.metadata,
       remoteWorkspace: { ...authority, source: { kind: "git" } } } }).where(eq(executionWorkspaces.id, f.workspace.id));
+    expect(await read()).toEqual(present);
+  });
+
+  it("does not ignore a foreign allocation bound to an unused writer", async () => {
+    const f = await seedUnusedRemoteReservation(true);
+    const other = await seed();
+    const [environment] = await db.insert(environments).values({ name: "Foreign fixture", driver: "sandbox" }).returning();
+    await db.insert(environmentLeases).values({ companyId: other.companyId, environmentId: environment!.id,
+      heartbeatRunId: f.run.id, provider: "fixture-remote", providerLeaseId: "foreign-allocation",
+      status: "released", cleanupStatus: "success", releasedAt: new Date(now) });
+    expect(await read()).toEqual(present);
+  });
+
+  it("keeps a saved archive with an empty key object awake", async () => {
+    const { snapshot } = await seedSavedRemoteWorkspace();
+    await db.update(executionWorkspaceSnapshots).set({ key: {} }).where(eq(executionWorkspaceSnapshots.id, snapshot.id));
+    expect(await read()).toEqual(present);
+  });
+
+  it.each([
+    { scheme: "future_encryption" }, { iv: null }, { iv: "" }, { iv: "not-base64" },
+    { tag: null }, { tag: "" }, { tag: "too-short" },
+    { ciphertext: null }, { ciphertext: "" }, { ciphertext: "not-base64" },
+  ])("keeps a saved archive with malformed encryption material awake: %j", async change => {
+    const { snapshot } = await seedSavedRemoteWorkspace();
+    await db.update(executionWorkspaceSnapshots).set({ key: { ...snapshot.key, ...change } })
+      .where(eq(executionWorkspaceSnapshots.id, snapshot.id));
     expect(await read()).toEqual(present);
   });
 
