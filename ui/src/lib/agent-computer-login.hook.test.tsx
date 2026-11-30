@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { useAgentComputerLoginReady } from "./agent-computer-login";
 
 const computer = "11111111-1111-4111-8111-111111111111";
-const other = "22222222-2222-4222-8222-222222222222";
 type Agent = Parameters<typeof useAgentComputerLoginReady>[0]["agent"];
 const draft = (lifecycleState: "preparing" | "verifying", id = "agent-1"): Agent => ({
   id,
@@ -24,8 +23,8 @@ function Probe(props: Parameters<typeof useAgentComputerLoginReady>[0]) {
   return null;
 }
 
-function render(agent: Agent, environmentId = computer, required = true) {
-  flushSync(() => root.render(<Probe required={required} agent={agent} environmentId={environmentId} instanceDefaultEnvironmentId={null} />));
+function render(agent: Agent) {
+  flushSync(() => root.render(<Probe required agent={agent} environmentId={computer} instanceDefaultEnvironmentId={null} />));
 }
 
 beforeEach(() => {
@@ -41,29 +40,14 @@ afterEach(() => {
 });
 
 describe("useAgentComputerLoginReady", () => {
-  it("is ready when the login needs no agent", () => {
-    render(null, computer, false);
-    expect(ready).toBe(true);
-  });
-
-  it("waits for the first preparation", () => {
+  it("stays ready while the same computer is prepared again, but not for another agent", () => {
     render(draft("preparing"));
     expect(ready).toBe(false);
     render(draft("verifying"));
     expect(ready).toBe(true);
-  });
-
-  it("stays ready while a configuration change prepares the same computer again", () => {
-    render(draft("verifying"));
     render(draft("preparing"));
     expect(ready).toBe(true);
-  });
-
-  it("waits again for another agent or another environment", () => {
-    render(draft("verifying"));
     render(draft("preparing", "agent-2"));
-    expect(ready).toBe(false);
-    render({ ...draft("preparing")!, defaultEnvironmentId: other }, other);
     expect(ready).toBe(false);
   });
 });

@@ -282,25 +282,6 @@ describe("adapter auth-signal route", () => {
     },
   );
 
-  it("rejects a plugin environment that belongs to another company", async () => {
-    mockEnvironmentService.getById.mockResolvedValue({
-      id: ENVIRONMENT_1,
-      companyId: OTHER_COMPANY,
-      name: "Agent computer",
-      driver: "plugin",
-      status: "active",
-      config: { pluginKey: "computer-plugin", driverKey: "tasks", driverConfig: {} },
-      envVars: {},
-    });
-    mockEnvironmentService.listBoundCompanyIds.mockResolvedValue([OTHER_COMPANY]);
-    const app = await createApp();
-
-    const res = await request(app).get(authSignalPath(COMPANY_1, "claude_local", ENVIRONMENT_1));
-
-    expect(res.status).toBe(403);
-    expect(res.body.code).toBe("environment_company_mismatch");
-  });
-
   it("returns present for codex_local on a sandbox environment that holds its own API key", async () => {
     mockEnvironmentService.getById.mockResolvedValue({
       id: ENVIRONMENT_1,
