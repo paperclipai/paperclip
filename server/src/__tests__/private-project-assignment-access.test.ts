@@ -210,6 +210,21 @@ describeEmbeddedPostgres("private project assignment admission", { concurrent: f
     await expectNoRunSideEffects(fixture);
   }, 30_000);
 
+  it("refuses reassigning a running private-project task before stopping the current run", async () => {
+    const fixture = await seedFixture();
+    const task = await seedIssue(fixture, { projectId: fixture.privateProject.id, assigneeAgentId: fixture.memberAgent.id,
+      status: "in_progress" });
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: fixture.companyId, agentId: fixture.memberAgent.id,
+      status: "running", invocationSource: "assignment", contextSnapshot: { issueId: task.id } }).returning();
+    await db.update(issues).set({ executionRunId: run!.id }).where(eq(issues.id, task.id));
+    const response = await request(fixture.app).patch(`/api/issues/${task.id}`).send({ assigneeAgentId: fixture.outsiderAgent.id });
+    expectAssignmentRejected(response, fixture);
+    const [after] = await db.select().from(issues);
+    expect(after).toMatchObject({ assigneeAgentId: fixture.memberAgent.id, executionRunId: run!.id, status: "in_progress" });
+    const [runAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+    expect(runAfter?.status).toBe("running");
+  }, 30_000);
+
   it("rejects moving an assigned task into a private project its assignee cannot access", async () => {
     const fixture = await seedFixture();
     const task = await seedIssue(fixture, { projectId: fixture.openProject.id, assigneeAgentId: fixture.outsiderAgent.id });
