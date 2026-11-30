@@ -159,7 +159,7 @@ test("a source rebuild selects fresh dev bytes while preserving release binaries
     await mkdir(path.dirname(source), { recursive: true });
     await writeFile(source, "fn main() {}\n");
     await mkdir(path.dirname(built), { recursive: true });
-    await copyHostFixture(await standaloneHostUtility("echo"), built);
+    await copyHostFixture("/bin/sh", built);
     const previousBuild = path.join(root, "previous-build");
     await copyHostFixture(await standaloneHostUtility("sleep"), previousBuild);
     await stageRunnerBinary(previousBuild, hostTarget);
