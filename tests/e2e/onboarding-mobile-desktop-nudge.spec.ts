@@ -22,7 +22,7 @@ test("a Cloud mobile visitor copies the canonical tenant, can sign in there on d
   const featureResponse = await request.get("/api/instance/settings/experimental");
   expect(featureResponse.ok()).toBe(true);
   const featureSettings = { ...await featureResponse.json(), enableConferenceRoomChat: true };
-  const mobile = await browser.newContext({ baseURL, viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const mobile = await browser.newContext({ baseURL, viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: "block" });
   const desktop = await browser.newContext({ baseURL, viewport: { width: 1280, height: 1080 }, serviceWorkers: "block", reducedMotion: "reduce" });
 
   let desktopSignedIn = false;
@@ -62,8 +62,11 @@ test("a Cloud mobile visitor copies the canonical tenant, can sign in there on d
     await fixture(mobile);
     await fixture(desktop, true);
     const page = await mobile.newPage();
+    const mobileHealth = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/health");
     await page.goto(`/${company.issuePrefix}/onboarding?invite=not-for-desktop#phone`);
+    expect((await (await mobileHealth).json()).cloud).toEqual(cloudHealth.cloud);
     await page.locator("#onboarding-agent-name").fill("Scout");
+    await expect.poll(() => page.evaluate(() => matchMedia("(width < 40rem)").matches)).toBe(true);
     await page.getByRole("button", { name: "Next", exact: true }).click();
     const nudge = page.getByRole("region", { name: "Setup is easier on desktop" });
     await expect(nudge).toBeVisible();
@@ -141,7 +144,7 @@ test("self-hosted mobile onboarding keeps its original model step and agent draf
   const features = await request.get("/api/instance/settings/experimental");
   expect(features.ok()).toBe(true);
   const featureSettings = { ...await features.json(), enableConferenceRoomChat: true };
-  const mobile = await browser.newContext({ baseURL, viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const mobile = await browser.newContext({ baseURL, viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: "block" });
   try {
     await mobile.route("**/api/instance/settings/experimental", (route) => route.request().method() === "GET"
       ? route.fulfill({ json: featureSettings }) : route.continue());
