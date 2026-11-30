@@ -77,7 +77,7 @@ describe("the connect step's cards", () => {
 
   it.each([
     ["submitted_code", "Claude", "Waiting for code…"],
-    ["displayed_code", "OpenAI", "Waiting for sign-in…"],
+    ["displayed_code", "OpenAI", "Waiting…"],
   ] as const)("keeps waiting and retry inside the %s card", (mode, providerName, waitingLabel) => {
     const open = vi.fn();
     const retry = vi.fn();

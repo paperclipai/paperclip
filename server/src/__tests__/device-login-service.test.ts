@@ -1250,6 +1250,25 @@ describe("device login service", () => {
   });
 
   describe("five-minute host timeout", () => {
+    it("stops waiting when the advertised session expires before the host timeout", async () => {
+      vi.useFakeTimers();
+      try {
+        const store = createMemoryStore();
+        const { runtime } = createFakeRuntime({ exec: execHang });
+        const service = makeService({ store, runtime });
+        const companyId = randomUUID();
+        const { session, completed } = await service.start({
+          companyId, environmentId: randomUUID(), adapterType: ADAPTER_TYPE,
+          startedByUserId: OWNER_A, ttlSeconds: 60,
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect((await store.getByPublicId(session.sessionId, companyId))?.status).toBe("timed_out");
+        expect((await completed).status).toBe("timed_out");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("holds the session active until exactly five minutes, then times out and deletes", async () => {
       vi.useFakeTimers();
       try {
