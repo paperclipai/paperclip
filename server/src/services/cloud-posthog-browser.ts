@@ -9,7 +9,7 @@
 // The browser sends to `POSTHOG_PROXY_PATH` on its own origin, not to PostHog,
 // so ad blockers do not drop the events. See `routes/posthog-proxy.ts`.
 
-import { countryRequiresAnalyticsConsent, type BrowserAnalyticsConfig } from "@paperclipai/shared";
+import type { BrowserAnalyticsConfig } from "@paperclipai/shared";
 import { isCloudStagingInstance, type CloudInstanceEnv } from "./cloud-instance.js";
 import { resolveCloudPostHogConfig, type CloudPostHogConfig } from "./cloud-posthog-config.js";
 
@@ -19,13 +19,6 @@ export const POSTHOG_PROXY_PATH = "/_ph";
 const POSTHOG_CLOUD_INGEST_HOST = /^(us|eu)\.i\.posthog\.com$/i;
 
 export type RequestHeaders = Record<string, string | string[] | undefined>;
-
-export function resolveAnalyticsConsentRequired(env: CloudInstanceEnv, headers: RequestHeaders): boolean | null {
-  const headerName = env.PAPERCLIP_POSTHOG_COUNTRY_HEADER?.trim().toLowerCase();
-  if (!headerName) return null;
-  const value = headers[headerName];
-  return countryRequiresAnalyticsConsent(Array.isArray(value) ? value[0] : value);
-}
 
 /** The browser analytics part of the Cloud PostHog config, or null when it is off. */
 export function resolveBrowserPostHogConfig(env: CloudInstanceEnv = process.env): CloudPostHogConfig | null {
@@ -53,7 +46,7 @@ export function posthogUiHost(ingestHost: string): string | null {
 
 export function resolveBrowserAnalyticsConfig(
   env: CloudInstanceEnv = process.env,
-  headers: RequestHeaders = {},
+  _headers: RequestHeaders = {},
   options?: { cloudTrialInferenceEnabled?: boolean },
 ): BrowserAnalyticsConfig | null {
   const config = resolveBrowserPostHogConfig(env);
@@ -74,7 +67,9 @@ export function resolveBrowserAnalyticsConfig(
     environment: config.environment ?? (isCloudStagingInstance(env) ? "staging" : "production"),
     stackId: config.stackId,
     replayEnabled: config.replayEnabled,
-    consentRequired: resolveAnalyticsConsentRequired(env, headers),
+    // Consent banner is disabled during private beta; sending false also keeps
+    // any cached older UI bundle from prompting during rollout.
+    consentRequired: false,
     cloudTrialInferenceEnabled:
       typeof options?.cloudTrialInferenceEnabled === "boolean"
         ? options.cloudTrialInferenceEnabled
