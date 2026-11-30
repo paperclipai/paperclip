@@ -76,6 +76,10 @@ test.describe("Onboarding wizard", () => {
     ).toBeVisible({ timeout: 15_000 });
     await page.getByPlaceholder("e.g. Northwind Labs").fill(COMPANY_NAME);
     delayCompanyListRefetch = true;
+    // The naming step creates the first agent's inactive setup record.
+    const firstSetupResponse = page.waitForResponse(response =>
+      response.request().method() === "POST" && /^\/api\/companies\/[^/]+\/agents$/.test(new URL(response.url()).pathname),
+      { timeout: 30_000 });
     await page.getByRole("button", { name: /^Continue/ }).click();
 
     // Step 1's "Next" now creates the company and goes straight to the agent.
@@ -112,13 +116,14 @@ test.describe("Onboarding wizard", () => {
       "onboarding must not invent a mission the customer never gave",
     ).toBeFalsy();
 
-    // Name submission persists an inactive record before the provider question.
-    await page.locator("#onboarding-agent-name").fill("Ada");
-    const firstSetupResponse = page.waitForResponse(response =>
-      response.request().method() === "POST" && response.url().endsWith(`/api/companies/${company.id}/agents`));
-    await page.getByRole("button", { name: "Next", exact: true }).click();
+    // The inactive record exists before the provider question, while the agent
+    // is named, and carries the name the customer gives it.
     const firstSetup = await (await firstSetupResponse).json();
-    expect(firstSetup).toMatchObject({ name: "Ada", pauseReason: "setup", metadata: { setupAdapterPending: true } });
+    expect(firstSetup).toMatchObject({ companyId: company.id, pauseReason: "setup", metadata: { setupAdapterPending: true } });
+    await page.locator("#onboarding-agent-name").fill("Ada");
+    await page.getByRole("button", { name: "Next", exact: true }).click();
+    await expect.poll(async () => (await (await page.request.get(`/api/agents/${firstSetup.id}?companyId=${company.id}`)).json()).name)
+      .toBe("Ada");
     await expect(page.getByRole("radio").first()).toBeVisible();
     await expect(page.locator('[role="radio"][aria-checked="true"]')).toHaveCount(0);
 
