@@ -225,6 +225,7 @@ function registerRouteMocks() {
 
   vi.doMock("../services/issues.js", () => ({
     issueService: () => mockIssueService,
+    assertIssueReassignmentAllowed: async () => undefined,
   }));
 
   vi.doMock("../services/work-products.js", () => ({
