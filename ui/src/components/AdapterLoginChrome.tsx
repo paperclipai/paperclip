@@ -523,7 +523,7 @@ export function ProviderSubscriptionCard({
           {waiting ? (
             <Button type="button" disabled className="rounded-full px-5">
               <Loader2 className="size-4 motion-safe:animate-spin" />
-              {mode === "submitted_code" ? "Waiting for code…" : "Waiting for sign-in…"}
+              {mode === "submitted_code" ? "Waiting for code…" : "Waiting…"}
             </Button>
           ) : <Button asChild className="gap-1 rounded-full py-0 pl-3 pr-6">
             <a href={authorizationUrl} target="_blank" rel="noopener noreferrer" onClick={event => {
