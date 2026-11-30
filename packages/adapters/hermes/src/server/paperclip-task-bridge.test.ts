@@ -181,4 +181,37 @@ describe("paperclip-task-bridge helper", () => {
     expect(patchRequest?.body).toMatchObject({ status: "in_review", comment: "Ready" });
     expect(comment.stdout + update.stdout).not.toContain(apiKey);
   });
+
+  it("reports a blocked task with its unblock action and run attribution", async () => {
+    const action = "Retry after the package mirror is back online.";
+    const result = await runHelper([
+      "update-status", "--issue", "PAP-123", "--status", "blocked",
+      "--unblock-action", action, "--comment", "The mirror is unavailable",
+    ], { ...env(), PAPERCLIP_AGENT_ID: "77777777-7777-4777-8777-777777777777" });
+
+    expect(result.code).toBe(0);
+    expect(requests.map((request) => request.url)).toEqual(["/api/agents/me", "/api/issues/PAP-123"]);
+    expect(requests[1]).toMatchObject({
+      method: "PATCH",
+      headers: { "x-paperclip-run-id": env().PAPERCLIP_RUN_ID },
+      body: {
+        status: "blocked",
+        unblockDescriptor: { owner: { agentId: "11111111-1111-4111-8111-111111111111" }, action },
+        comment: "The mirror is unavailable",
+      },
+    });
+  });
+
+  it.each([
+    ["blocked", " ", "Missing required --unblock-action"],
+    ["done", "Retry", "requires --status blocked"],
+  ])("rejects an invalid unblock action for %s", async (status, action, message) => {
+    const result = await runHelper([
+      "update-status", "--issue", "PAP-123", "--status", status, "--unblock-action", action,
+    ], env());
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain(message);
+    expect(requests).toHaveLength(0);
+  });
 });
