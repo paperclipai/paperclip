@@ -1,12 +1,5 @@
 import { test, expect } from "@playwright/test";
 
-/**
- * E2E: the naming step creates the first agent's setup draft, so an
- * environment that prepares a computer per agent can start on it while the
- * agent is named. The draft carries the typed name, and a reload in the
- * naming step keeps the name typed after it.
- */
-
 const COMPANY_NAME = `E2E-Early-Setup-${Date.now()}`;
 
 test.describe("Onboarding wizard", () => {
@@ -29,7 +22,6 @@ test.describe("Onboarding wizard", () => {
       && /^\/api\/companies\/[^/]+\/agents$/.test(new URL(response.url()).pathname), { timeout: 30_000 });
     await page.getByRole("button", { name: /^Continue/ }).click();
 
-    // The draft exists while the naming step is still on screen.
     const nameField = page.locator("#onboarding-agent-name");
     await nameField.waitFor({ timeout: 30_000 });
     const draft = await (await draftCreated).json();
@@ -42,7 +34,6 @@ test.describe("Onboarding wizard", () => {
     await nameField.fill("Ada");
     await expect.poll(async () => (await readDraft()).name, { timeout: 15_000 }).toBe("Ada");
 
-    // A name typed after a reload in the naming step wins over the draft's.
     await page.reload();
     await nameField.waitFor({ timeout: 30_000 });
     await nameField.fill("Grace");
@@ -52,7 +43,6 @@ test.describe("Onboarding wizard", () => {
     await expect(page.getByTestId("onboarding-wizard").getByText("Grace", { exact: true })).toBeVisible();
     await expect.poll(async () => (await readDraft()).name, { timeout: 15_000 }).toBe("Grace");
 
-    // The connect step adopted the same record rather than creating another.
     const agents = await (await page.request.get(`/api/companies/${companyId}/agents`)).json() as Array<{ id: string; status: string }>;
     expect(agents.filter((agent) => agent.status !== "terminated").map((agent) => agent.id)).toEqual([draft.id]);
 

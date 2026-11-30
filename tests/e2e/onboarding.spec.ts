@@ -76,7 +76,6 @@ test.describe("Onboarding wizard", () => {
     ).toBeVisible({ timeout: 15_000 });
     await page.getByPlaceholder("e.g. Northwind Labs").fill(COMPANY_NAME);
     delayCompanyListRefetch = true;
-    // The naming step creates the first agent's inactive setup record.
     const firstSetupResponse = page.waitForResponse(response =>
       response.request().method() === "POST" && /^\/api\/companies\/[^/]+\/agents$/.test(new URL(response.url()).pathname),
       { timeout: 30_000 });
@@ -116,8 +115,6 @@ test.describe("Onboarding wizard", () => {
       "onboarding must not invent a mission the customer never gave",
     ).toBeFalsy();
 
-    // The inactive record exists before the provider question, while the agent
-    // is named, and carries the name the customer gives it.
     const firstSetup = await (await firstSetupResponse).json();
     expect(firstSetup).toMatchObject({ companyId: company.id, pauseReason: "setup", metadata: { setupAdapterPending: true } });
     await page.locator("#onboarding-agent-name").fill("Ada");

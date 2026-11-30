@@ -732,8 +732,6 @@ function OnboardingWizardInner({
   const [setupError, setSetupError] = useState(false);
   const [setupAttempt, setSetupAttempt] = useState(0);
   const preparingSetup = useRef(new Set<string>());
-  // Companies whose naming step already tried an early setup draft: one try
-  // each, so a failing create falls back to the connect step instead of retrying.
   const earlySetupTried = useRef(new Set<string>());
   const [restoredSetup, setRestoredSetup] = useState<Agent | null>(null);
   const setupSave = useRef<Promise<unknown>>(Promise.resolve());
@@ -1392,21 +1390,6 @@ function OnboardingWizardInner({
     && !selectedSavedKey && (restoredSetup.adapterConfig.env as Record<string, unknown> | undefined)?.[apiKeyEnvKeyFor(adapterType)];
   const connectStepReady = Boolean(setupPrepared || createdAgentId) && sourceSelected && !adapterEnvLoading && !savedKeys.loading && runnerDiscoveryReady && !browserSignInUnavailable && connectionModelReady;
 
-  /**
-   * Creates the setup draft as soon as a company with no agents exists.
-   *
-   * An environment that keeps a computer per agent starts preparing it when
-   * the draft exists, and that preparation is the slowest part of reaching a
-   * sign-in. Creating the draft while the customer names the agent overlaps
-   * the two. The draft is the same provisional record the connect step makes;
-   * its source, configuration and environment are saved later, exactly as
-   * before, and the name is saved while it is typed (see `setupSnapshot`).
-   *
-   * Only a company with no agents: there is no earlier record that the connect
-   * step's same-name reuse could adopt, so nothing depends on the name yet. A
-   * company that has agents, or a failed early create, leaves the draft to the
-   * connect step.
-   */
   useEffect(() => {
     if (step !== 3 || !createdCompanyId || !adapterRegistryLoaded || setupAgentId || createdAgentId
       || setupPrepared || preparingSetup.current.has(createdCompanyId) || earlySetupTried.current.has(createdCompanyId)
@@ -1428,13 +1411,11 @@ function OnboardingWizardInner({
       });
     })().then(agent => {
       if (!agent || !stillTheSameCompany(companyId)) return;
-      // The placeholder name never replaces what the customer is typing.
       setSetupAgentId(agent.id);
       if (agent.pauseReason !== "setup" && agent.status !== "pending_approval") setCreatedAgentId(agent.id);
       setSetupPrepared(true);
       void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
     }).catch(() => {
-      // The connect step creates the draft again and reports its own failure.
       if (stillTheSameCompany(companyId)) setSetupAgentId(current => current === id ? null : current);
     }).finally(() => {
       preparingSetup.current.delete(companyId);
@@ -1488,10 +1469,6 @@ function OnboardingWizardInner({
         if (!restoring && agent.name) setAgentName(current => current.trim() === agentName.trim() ? agent.name : current);
         if (restoring && agent.adapterConfig) {
           setRestoredSetup(agent);
-          // A provisional draft, made before its source was chosen and possibly
-          // before its name was, holds nothing the wizard does not also hold.
-          // The wizard's own naming wins when it has one: a name typed after a
-          // reload in the naming step is newer than the draft's.
           if (!(agent.metadata?.setupAdapterPending === true && agentName.trim())) {
             setAgentName(agent.name);
             setAgentRole(agent.role);
@@ -2321,8 +2298,6 @@ function OnboardingWizardInner({
     return { ...runtimeConfig, ...(!existingAgent ? buildNewAgentRuntimeConfig({ heartbeatEnabled }) : {}), ...(binding ? { aiConnection: binding } : {}) };
   }
 
-  // Saved from the naming step too, once a draft exists there, so the draft
-  // carries the name being typed: a reload restores the draft's name.
   const setupSnapshot = (step === 3 || step === 4) && setupPrepared && setupAgentId && !createdAgentId && !loading
     ? JSON.stringify({ name: agentName.trim() || AGENT_ROLE_LABELS[agentRole], appearance: agentAppearance,
       ...(sourceSelected && runnerDiscoveryReady ? {
@@ -2346,9 +2321,6 @@ function OnboardingWizardInner({
         if (stillTheSameCompany(companyId)) setError(cause instanceof Error ? cause.message : "Could not save agent setup.");
       });
     };
-    // The naming step changes the snapshot per keystroke; save once typing
-    // pauses. Leaving the step cancels the wait, and the connect step saves the
-    // same snapshot at once.
     if (step !== 3) { save(); return; }
     const timer = setTimeout(save, 400);
     return () => clearTimeout(timer);
