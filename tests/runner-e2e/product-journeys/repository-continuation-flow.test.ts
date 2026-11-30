@@ -19,18 +19,23 @@ afterEach(async () => {
 });
 
 async function fixture(options: { exhausted?: boolean; neverCompletes?: boolean } = {}) {
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
   const realTimeout = globalThis.setTimeout;
   vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) =>
-    realTimeout(callback, delay === 1000 ? 0 : delay, ...args)) as typeof setTimeout);
+    realTimeout(() => {
+      if (delay === 1000) now += 1000;
+      callback(...args);
+    }, delay === 1000 ? 0 : delay)) as typeof setTimeout);
   const directory = await mkdtemp(path.join(os.tmpdir(), "repository-recovery-"));
   directories.push(directory);
-  const deadlineAt = Date.now() + 500;
+  const deadlineAt = Date.now() + 5_000;
   const run = { id: "run", companyId: "company", agentId: "agent", nativeIssueId: "task", runtimeMode: "native",
-    finishedAt: new Date(Date.now() - 100).toISOString(), status: "failed", nativePhase: "retryable_failure", errorCode: "native_session_interrupted",
+    finishedAt: new Date(Date.now() - 1_000).toISOString(), status: "failed", nativePhase: "retryable_failure", errorCode: "native_session_interrupted",
     contextSnapshot: { issueId: "task", paperclipEnvironment: { id: "environment" } },
     runnerProfileJson: { nativeExecutionInput: { provider: { kind: "opencode", model: "model" } } },
     execution: { phase: "retry_scheduled", cause: "native_session_interrupted", attempt: options.exhausted ? 3 : 1,
-      maxAttempts: 3, recoveryOwner: "agent", retryAt: new Date(Date.now() + 100).toISOString() } };
+      maxAttempts: 3, recoveryOwner: "agent", retryAt: new Date(Date.now() + 1_000).toISOString() } };
   let observations = 0;
   const get = vi.fn(async (route: string) => {
     if (route === "/api/projects/project") return { companyId: "company", workspaces: [{ id: "primary", isPrimary: true,
