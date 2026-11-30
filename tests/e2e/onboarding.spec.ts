@@ -388,7 +388,7 @@ test.describe("Onboarding wizard", () => {
 
     // Nothing before the row is answered: the card is the answer to the tile,
     // and the button has nothing to do until there is a source to do it with.
-    const cardInstruction = page.getByText("then come back and enter authorization code");
+    const cardInstruction = page.getByText("Return to this window and enter the authorization code.");
     await expect(cardInstruction).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Next", exact: true })).toBeDisabled();
 
@@ -399,18 +399,16 @@ test.describe("Onboarding wizard", () => {
     await source.click();
 
     await expect(cardInstruction).toBeVisible({ timeout: 30_000 });
-    // One destination, two ways to it: the card's own link for anyone
-    // finishing in another browser, and the step's button for the flow.
-    const cardLink = page.getByRole("link", { name: /^Sign in to / });
-    await expect(cardLink).toBeVisible({ timeout: 15_000 });
-    await expect(cardLink).toHaveAttribute("href", /claude\.ai\/oauth\/authorize/);
+    const signInButton = page.getByRole("button", { name: "Sign in", exact: true });
+    await expect(signInButton).toBeVisible({ timeout: 15_000 });
+    await expect(signInButton).toBeEnabled();
     await expect.poll(() => persistedAgentStatus).toBe(200);
     const persisted = await page.request.get(`/api/agents/${persistedAgentId}`);
     expect(persisted.ok()).toBe(true);
     expect(await persisted.json()).toMatchObject({ id: persistedAgentId, name: "Ada", defaultEnvironmentId: null });
     await expect(
-      page.getByRole("button", { name: /^Sign in to / }),
-    ).toBeEnabled({ timeout: 15_000 });
+      page.getByRole("button", { name: "Next", exact: true }),
+    ).toBeDisabled({ timeout: 15_000 });
     // No "Use saved login" here: the hire step applies a stored login itself.
     await expect(page.getByRole("button", { name: "Use saved login" })).toHaveCount(0);
     expect(hireCalled).toBe(false);

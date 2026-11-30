@@ -195,12 +195,12 @@ test.describe("Onboarding wizard", () => {
     await source.waitFor({ timeout: 30_000 });
     await source.click();
 
-    const cardInstruction = page.getByText("then come back and enter authorization code");
-    const authorizationLink = page.getByRole("link", { name: /^Sign in to / });
+    const cardInstruction = page.getByText("Return to this window and enter the authorization code.");
+    const signInButton = page.getByRole("button", { name: "Sign in", exact: true });
 
     await expect(cardInstruction).toBeVisible({ timeout: 30_000 });
-    await expect(authorizationLink).toBeVisible({ timeout: 15_000 });
-    await expect(authorizationLink).toHaveAttribute("href", AUTHORIZATION_URL);
+    await expect(signInButton).toBeVisible({ timeout: 15_000 });
+    await expect(signInButton).toBeEnabled();
     expect(startCalls).toBe(1);
 
     const companiesRes = await page.request.get("/api/companies");
@@ -238,8 +238,8 @@ test.describe("Onboarding wizard", () => {
       await expect(page.getByTestId("onboarding-wizard").getByText("Ada", { exact: true })).toBeVisible();
       await expect(page.getByRole("radio", { name: "Claude Subscription", exact: true })).toBeChecked();
       await expect(cardInstruction).toBeVisible({ timeout: 15_000 });
-      await expect(authorizationLink).toBeVisible({ timeout: 15_000 });
-      await expect(authorizationLink).toHaveAttribute("href", AUTHORIZATION_URL);
+      await expect(signInButton).toBeVisible({ timeout: 15_000 });
+      await expect(signInButton).toBeEnabled();
       await expect.poll(readDraft).toMatchObject(resumedSelection);
       expect(startCalls, "reopening must resume the session without a second source choice").toBe(1);
       expect(hireCalls, "a pending login must not hire an agent").toBe(0);
