@@ -12,6 +12,7 @@ import {
   companyMemberships,
   createDb,
   executionWorkspaces,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueAccessGrants,
   issueComments,
@@ -79,6 +80,7 @@ describeEmbeddedPostgres("private project assignment admission", { concurrent: f
     await db.delete(activityLog);
     await db.delete(issueRecoveryActions);
     await db.delete(issueAccessGrants);
+    await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(issueComments);
@@ -223,6 +225,60 @@ describeEmbeddedPostgres("private project assignment admission", { concurrent: f
     expect(after).toMatchObject({ assigneeAgentId: fixture.memberAgent.id, executionRunId: run!.id, status: "in_progress" });
     const [runAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
     expect(runAfter?.status).toBe("running");
+  }, 30_000);
+
+  async function seedRunningTask(fixture: Fixture, values: Partial<typeof issues.$inferInsert>) {
+    const task = await seedIssue(fixture, { assigneeAgentId: fixture.memberAgent.id, status: "in_progress", ...values });
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: fixture.companyId, agentId: fixture.memberAgent.id,
+      status: "running", invocationSource: "assignment", contextSnapshot: { issueId: task.id } }).returning();
+    await db.update(issues).set({ executionRunId: run!.id }).where(eq(issues.id, task.id));
+    return { task, run: run! };
+  }
+
+  it("refuses a combined project move and reassignment of a running task before stopping the current run", async () => {
+    const fixture = await seedFixture();
+    const { task, run } = await seedRunningTask(fixture, { projectId: fixture.openProject.id });
+    const response = await request(fixture.app).patch(`/api/issues/${task.id}`)
+      .send({ projectId: fixture.privateProject.id, assigneeAgentId: fixture.outsiderAgent.id });
+    expectAssignmentRejected(response, fixture);
+    const [after] = await db.select().from(issues).where(eq(issues.id, task.id));
+    expect(after).toMatchObject({ assigneeAgentId: fixture.memberAgent.id, projectId: fixture.openProject.id,
+      executionRunId: run.id, status: "in_progress" });
+    const [runAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(runAfter?.status).toBe("running");
+  }, 30_000);
+
+  it("refuses a combined workspace edit and reassignment of a running task before stopping the current run", async () => {
+    const fixture = await seedFixture();
+    const { task, run } = await seedRunningTask(fixture, { projectId: fixture.openProject.id });
+    const [privateSource] = await db.select().from(projectWorkspaces)
+      .where(eq(projectWorkspaces.projectId, fixture.privateProject.id));
+    const response = await request(fixture.app).patch(`/api/issues/${task.id}`)
+      .send({ projectWorkspaceId: privateSource!.id, assigneeAgentId: fixture.outsiderAgent.id });
+    expectAssignmentRejected(response, fixture);
+    const [after] = await db.select().from(issues).where(eq(issues.id, task.id));
+    expect(after).toMatchObject({ assigneeAgentId: fixture.memberAgent.id, projectWorkspaceId: null,
+      executionRunId: run.id, status: "in_progress" });
+    const [runAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(runAfter?.status).toBe("running");
+  }, 30_000);
+
+  it("moves a running task out of a private project and reassigns it in one update", async () => {
+    const fixture = await seedFixture();
+    const [privateSource] = await db.select().from(projectWorkspaces)
+      .where(eq(projectWorkspaces.projectId, fixture.privateProject.id));
+    const [openSource] = await db.select().from(projectWorkspaces)
+      .where(eq(projectWorkspaces.projectId, fixture.openProject.id));
+    const { task, run } = await seedRunningTask(fixture, { projectId: fixture.privateProject.id,
+      projectWorkspaceId: privateSource!.id });
+    const response = await request(fixture.app).patch(`/api/issues/${task.id}`)
+      .send({ projectId: fixture.openProject.id, assigneeAgentId: fixture.outsiderAgent.id });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    const [after] = await db.select().from(issues).where(eq(issues.id, task.id));
+    expect(after).toMatchObject({ assigneeAgentId: fixture.outsiderAgent.id, projectId: fixture.openProject.id,
+      projectWorkspaceId: openSource!.id });
+    const [runAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(runAfter?.status).toBe("cancelled");
   }, 30_000);
 
   it("rejects moving an assigned task into a private project its assignee cannot access", async () => {
