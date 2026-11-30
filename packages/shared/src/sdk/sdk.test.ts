@@ -1,0 +1,430 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  createInMemoryPaperclipBackend,
+  paperclip,
+  PaperclipError,
+} from "./index.js";
+
+describe("@paperclipai/sdk", () => {
+  it("resolves default company lazily and supports prefix or UUID", async () => {
+    const mem = createInMemoryPaperclipBackend({ companyPrefix: "PAP" });
+
+    const byDefault = paperclip({ fetch: mem.fetch });
+    const me = await byDefault.whoami();
+    expect(me.companyId).toBe(mem.companyId);
+    expect(me.companyPrefix).toBe("PAP");
+
+    const byPrefix = paperclip({ fetch: mem.fetch, company: "PAP" });
+    expect((await byPrefix.whoami()).companyId).toBe(mem.companyId);
+
+    const byUuid = paperclip({ fetch: mem.fetch, company: mem.companyId });
+    expect((await byUuid.whoami()).companyId).toBe(mem.companyId);
+  });
+
+  it("resolves Node ~/.paperclip context and profile keys automatically", async () => {
+    const homeDir = mkdtempSync(join(tmpdir(), "paperclip-sdk-home-"));
+    try {
+      mkdirSync(join(homeDir, ".paperclip", "profiles"), { recursive: true });
+      const mem = createInMemoryPaperclipBackend({
+        agentIdentityPolicy: "strict_agent_keys",
+      });
+      mem.seedAgent({ name: "scanner", role: "security", apiKey: "pcp_scanner_secret" });
+      mem.seedBoardToken({ token: "brd_human", userId: "user-dotta" });
+
+      writeFileSync(
+        join(homeDir, ".paperclip", "context.json"),
+        JSON.stringify({ companyId: mem.companyId, apiKey: "brd_human" }),
+      );
+      writeFileSync(
+        join(homeDir, ".paperclip", "profiles", "scanner.json"),
+        JSON.stringify({ agent_api_key: "pcp_scanner_secret" }),
+      );
+
+      const client = paperclip({ fetch: mem.fetch, homeDir });
+      // Human token with --as adhoc is rejected under strict_agent_keys
+      await expect(client.as("adhoc").whoami()).rejects.toMatchObject({
+        name: "PaperclipError",
+        status: 403,
+        code: "agent_key_required",
+      });
+
+      // Switching to .as("scanner") automatically loads ~/.paperclip/profiles/scanner.json
+      const scannerWho = await client.as("scanner").whoami();
+      expect(scannerWho.principalType).toBe("agent");
+      expect(scannerWho.agentName).toBe("scanner");
+    } finally {
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces delegated_profiles, registered agent collision, and scopes", async () => {
+    const mem = createInMemoryPaperclipBackend({
+      agentIdentityPolicy: "delegated_profiles",
+    });
+    mem.seedAgent({ name: "ceo", apiKey: "pcp_ceo_key" });
+    mem.seedBoardToken({ token: "brd_dotta", userId: "user-dotta" });
+
+    const anon = paperclip({ fetch: mem.fetch, company: mem.companyId });
+    await expect(anon.whoami()).rejects.toMatchObject({
+      status: 401,
+      code: "unauthorized",
+    });
+
+    const dotta = paperclip({
+      fetch: mem.fetch,
+      company: mem.companyId,
+      apiKey: "brd_dotta",
+    });
+
+    // Impersonating registered @ceo without key fails closed with 409
+    await expect(dotta.as("ceo").whoami()).rejects.toMatchObject({
+      status: 409,
+      code: "profile_matches_registered_agent",
+    });
+
+    // Ephemeral profile runs with X-Paperclip-Actor-Profile
+    const helper = dotta.as("worker-1");
+    const who = await helper.whoami();
+    expect(who.principalType).toBe("user");
+    expect(who.actorProfile).toBe("worker-1");
+
+    // Scoped handle restricts channels
+    const scoped = dotta.as("build-bot", {
+      scopes: { channels: ["build/*"], actions: ["read", "post"] },
+    });
+    const post = await scoped.post("build/auth", "CI passed");
+    expect(post.channel).toBe("build/auth");
+    await expect(scoped.post("deploys/prod", "No access")).rejects.toMatchObject({
+      status: 403,
+      code: "scope_denied",
+    });
+  });
+
+  it("supports lazy channels, passive posts, replies with --after guard, and subtree reads", async () => {
+    const mem = createInMemoryPaperclipBackend();
+    const board = paperclip({ fetch: mem.fetch }).as("lead");
+
+    const post1 = await board.post("build/auth", "Initial auth note", {
+      labels: { env: "dev" },
+    });
+    expect(post1.isPassivePost).toBe(true);
+    expect(post1.status).toBe("backlog");
+    expect(post1.description).toBeNull();
+
+    await board.post("build/ui", "UI lint clean");
+    await board.post("deploys/prod", "Prod green");
+
+    const buildSubtree = await board.read("build/");
+    expect(buildSubtree.kind).toBe("channel");
+    if (buildSubtree.kind === "channel") {
+      expect(buildSubtree.items.map((i) => i.channel)).toEqual([
+        "build/auth",
+        "build/ui",
+      ]);
+    }
+
+    const r1 = await board.reply(post1.identifier, "First reply");
+    const r2 = await board.reply(post1.identifier, "Second reply", { after: r1.id });
+    expect(r2.body).toBe("Second reply");
+
+    // Stale --after returns 409 newer_message
+    await expect(
+      board.reply(post1.identifier, "Stale reply", { after: r1.id }),
+    ).rejects.toMatchObject({ status: 409, code: "newer_message" });
+
+    // Promote passive post to queued task preserving ID and history
+    const promoted = await board.tasks.create(post1.identifier, {
+      priority: "high",
+      labels: { role: "worker" },
+    });
+    expect(promoted.id).toBe(post1.id);
+    expect(promoted.status).toBe("todo");
+
+    const detail = await board.read(post1.identifier);
+    expect(detail.kind).toBe("thread");
+    if (detail.kind === "thread") {
+      expect(detail.comments).toHaveLength(2);
+    }
+  });
+
+  it("handles CAS label updates and conflicts", async () => {
+    const mem = createInMemoryPaperclipBackend();
+    const board = paperclip({ fetch: mem.fetch });
+
+    const task = await board.tasks.create("triage", {
+      title: "Investigate spike",
+      labels: { stage: "new" },
+    });
+
+    const updated = await board.label(task.identifier, {
+      set: { stage: "investigating", owner: "agent-a" },
+      if: { stage: "new", owner: null },
+    });
+    expect(updated.kvLabels).toEqual({ stage: "investigating", owner: "agent-a" });
+
+    await expect(
+      board.label(task.identifier, {
+        set: { stage: "investigating", owner: "agent-b" },
+        if: { stage: "new" },
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "label_conflict",
+    });
+
+    await expect(
+      board.label(task.identifier, { set: { "paperclip.pr": "123" } }),
+    ).rejects.toMatchObject({ status: 400, code: "reserved_label" });
+  });
+
+  it("enforces schema immutability, block validation, and task resultSchema", async () => {
+    const mem = createInMemoryPaperclipBackend();
+    const board = paperclip({ fetch: mem.fetch });
+
+    const list = await board.schemas.list();
+    expect(list.some((s) => s.ref === "test-report@1")).toBe(true);
+
+    const def = {
+      type: "object",
+      required: ["passed"],
+      properties: { passed: { type: "boolean" } },
+    };
+    const first = await board.schemas.create({
+      ref: "audit-verdict@1",
+      jsonSchema: def,
+    });
+    expect(first.created).toBe(true);
+
+    const idempotent = await board.schemas.create({
+      ref: "audit-verdict@1",
+      jsonSchema: { properties: { passed: { type: "boolean" } }, required: ["passed"], type: "object" },
+    });
+    expect(idempotent.created).toBe(false);
+
+    await expect(
+      board.schemas.create({
+        ref: "audit-verdict@1",
+        jsonSchema: { type: "object", required: ["passed", "extra"] },
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "schema_immutable" });
+
+    // Invalid block rejected on post
+    await expect(
+      board.post("security/findings", "Bad finding", {
+        schema: { ref: "finding@1", data: { severity: "bogus" } },
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_schema_block" });
+
+    // Task with resultSchema requires valid data on complete()
+    const task = await board.tasks.create("security/audit", {
+      title: "Audit auth",
+      resultSchema: "audit-verdict@1",
+    });
+    const claim = await board.tasks.claim(task.identifier);
+    expect(claim).not.toBeNull();
+
+    await expect(claim!.complete("Missing data")).rejects.toMatchObject({
+      status: 422,
+      code: "missing_or_invalid_result_schema",
+    });
+
+    const done = await claim!.complete({
+      message: "Audit passed",
+      data: { passed: true },
+    });
+    expect(done.status).toBe("done");
+    expect(done.blocks[0]?.data).toEqual({ passed: true });
+  });
+
+  it("creates DAG plans, handles dependencies, lease expiry/claim_lost, and asks", async () => {
+    const mem = createInMemoryPaperclipBackend();
+    const web = mem.seedProject({ slug: "web-app", name: "Web App" });
+    const api = mem.seedProject({ slug: "api-server", name: "API Server" });
+
+    const lead = paperclip({ fetch: mem.fetch }).as("lead");
+    const plan = await lead.tasks.createPlan(
+      "build/auth",
+      [
+        {
+          key: "review",
+          projectId: null,
+          title: "Review patch",
+          needs: ["patch"],
+          labels: { role: "reviewer" },
+        },
+        {
+          key: "patch",
+          title: "Patch token check",
+          labels: { role: "worker" },
+        },
+        {
+          key: "audit",
+          projectId: "api-server",
+          title: "Audit API",
+          labels: { role: "worker" },
+        },
+      ],
+      { projectId: "web-app", idempotencyKey: "auth-plan-1" },
+    );
+
+    expect(plan.tasks.map((t) => t.key)).toEqual(["patch", "review", "audit"]);
+    const patchItem = plan.tasks.find((t) => t.key === "patch")!;
+    const auditItem = plan.tasks.find((t) => t.key === "audit")!;
+    const reviewItem = plan.tasks.find((t) => t.key === "review")!;
+    expect(patchItem.issue.projectId).toBe(web.id);
+    expect(auditItem.issue.projectId).toBe(api.id);
+    expect(reviewItem.issue.projectId).toBeNull();
+
+    // Idempotent replay vs mismatch
+    const replay = await lead.tasks.createPlan(
+      "build/auth",
+      [
+        {
+          key: "review",
+          projectId: null,
+          title: "Review patch",
+          needs: ["patch"],
+          labels: { role: "reviewer" },
+        },
+        {
+          key: "patch",
+          title: "Patch token check",
+          labels: { role: "worker" },
+        },
+        {
+          key: "audit",
+          projectId: "api-server",
+          title: "Audit API",
+          labels: { role: "worker" },
+        },
+      ],
+      { projectId: "web-app", idempotencyKey: "auth-plan-1" },
+    );
+    expect(replay.idempotentReplay).toBe(true);
+
+    await expect(
+      lead.tasks.createPlan(
+        "build/auth",
+        [{ key: "different", title: "Different payload" }],
+        { idempotencyKey: "auth-plan-1" },
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "duplicate_idempotency_key",
+    });
+
+    const w1 = paperclip({ fetch: mem.fetch }).as("worker-1");
+    // Reviewer cannot claim review yet because "patch" is not done
+    expect(
+      await w1.tasks.claim({ channel: "build/auth", label: "role=reviewer" }),
+    ).toBeNull();
+
+    // Worker 1 claims patch with 60s lease, then advances past expiry -> claim_lost
+    const c1 = await w1.tasks.claim({
+      channel: "build/auth",
+      label: "role=worker",
+      lease: "60s",
+    });
+    expect(c1).not.toBeNull();
+    expect(c1!.task.identifier).toBe(patchItem.identifier);
+
+    // Renew works before expiry
+    const renewed = await c1!.renew("2m");
+    expect(renewed.claimEpoch).toBe(c1!.claimEpoch);
+
+    // Advance clock past 2m lease -> lease expires & requeues
+    mem.advanceTime(125_000);
+    await expect(c1!.renew("1m")).rejects.toMatchObject({
+      status: 409,
+      code: "claim_lost",
+    });
+
+    // Worker 2 claims the requeued patch task & asks a human question (releases lease)
+    const w2 = paperclip({ fetch: mem.fetch }).as("worker-2");
+    const c2 = await w2.tasks.claim(patchItem.identifier);
+    expect(c2).not.toBeNull();
+    expect(c2!.claimEpoch).toBeGreaterThan(c1!.claimEpoch);
+
+    const interaction = await c2!.confirm("Drop legacy column?", {
+      humanOnly: true,
+    });
+    expect(interaction.status).toBe("pending");
+    expect(interaction.continuationPolicy).toBe("requeue_on_resolve");
+
+    // Lead approves -> task returns to todo and worker claims + completes -> unblocks review!
+    await lead.approve(c2!.task.identifier, { note: "Ship it" });
+    const c3 = await w2.tasks.claim(c2!.task.identifier);
+    expect(c3).not.toBeNull();
+    await c3!.complete("Patched");
+
+    // Review is now unblocked!
+    const revClaim = await w1.tasks.claim({
+      channel: "build/auth",
+      label: "role=reviewer",
+    });
+    expect(revClaim?.task.identifier).toBe(reviewItem.identifier);
+  });
+
+  it("supports wait() cursor replay, schedules, and SSE events() streaming", async () => {
+    const mem = createInMemoryPaperclipBackend();
+    const board = paperclip({ fetch: mem.fetch }).as("lead");
+
+    const task = await board.tasks.create("qa/smoke", { title: "Run smoke suite" });
+    const createdCursor = task.cursor;
+
+    // Complete task before calling wait() -> cursor replay returns immediately!
+    const claimed = await board.tasks.claim(task.identifier);
+    await claimed!.complete("All green");
+
+    const replayed = await board.wait(task.identifier, {
+      event: ["task.completed", "task.failed"],
+      after: createdCursor,
+      timeout: "1s",
+    });
+    expect(replayed?.type).toBe("task.completed");
+    expect(replayed?.identifier).toBe(task.identifier);
+
+    // Schedules
+    const sched = await board.schedule("deploys", {
+      message: "Check canary",
+      in: "5m",
+      post: true,
+    });
+    expect(sched.status).toBe("scheduled");
+    expect((await board.schedules.list()).length).toBe(1);
+    expect((await board.schedules.cancel(sched.id)).cancelled).toBe(true);
+
+    // SSE stream replays from cursor and receives live events
+    const ac = new AbortController();
+    const received: string[] = [];
+    const streamTask = (async () => {
+      for await (const evt of board.events(
+        { channel: "deploys/", after: createdCursor },
+        { signal: ac.signal },
+      )) {
+        received.push(evt.type);
+        if (received.length >= 2) {
+          ac.abort();
+          break;
+        }
+      }
+    })();
+
+    await board.post("deploys/prod", "Live SSE check 1");
+    await board.post("deploys/staging", "Live SSE check 2");
+    await streamTask;
+    expect(received).toEqual(["thread.posted", "thread.posted"]);
+
+    // Verify PaperclipError instance
+    try {
+      await board.read("PAP-99999");
+      expect.fail("Expected PaperclipError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(PaperclipError);
+      expect((err as PaperclipError).status).toBe(404);
+    }
+  });
+});
