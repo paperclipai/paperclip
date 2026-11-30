@@ -46,8 +46,11 @@ import {
   type SchemaBlock,
   type ScheduleView,
 } from "@paperclipai/shared";
-import { badRequest, conflict, forbidden, notFound } from "../errors.js";
+import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { ensureChannel } from "./headless-channels.js";
+import { logger } from "../middleware/logger.js";
 import {
   appendBoardEvent,
   assertChannelAccess,
@@ -289,14 +292,22 @@ export async function askOnIssue(
       }
     }
 
-    if (issue.claimTokenHash !== null && token !== undefined) {
-      if (!verifyClaimToken(issue.claimTokenHash, token)) {
+    if (issue.claimTokenHash !== null) {
+      const epochMatches =
+        input.claimEpoch === undefined || Number(issue.claimEpoch ?? 0) === input.claimEpoch;
+      if (!token || !verifyClaimToken(issue.claimTokenHash, token) || !epochMatches) {
         throw conflict("claim_lost", {
           code: "claim_lost",
           currentEpoch: Number(issue.claimEpoch ?? 0),
           status: issue.status,
         });
       }
+    } else if (token !== undefined) {
+      throw conflict("claim_lost", {
+        code: "claim_lost",
+        currentEpoch: Number(issue.claimEpoch ?? 0),
+        status: issue.status,
+      });
     }
 
     const addresseeAgentId = input.agent
@@ -371,6 +382,7 @@ export async function askOnIssue(
         .set({
           status: "blocked",
           blockedTransitionAt: now,
+          claimEpoch: Number(issue.claimEpoch ?? 0) + 1,
           claimTokenHash: null,
           claimLeasedAt: null,
           claimLeaseExpiresAt: null,
@@ -391,6 +403,26 @@ export async function askOnIssue(
         })
         .where(eq(issues.id, issue.id));
     }
+
+    await tx.insert(activityLog).values({
+      companyId: issue.companyId,
+      actorType: actor.principalType === "agent" ? "agent" : "user",
+      actorId:
+        actor.principalType === "agent"
+          ? actor.agentId ?? "unknown-agent"
+          : actor.userId ?? "board",
+      agentId: actor.agentId ?? null,
+      responsibleUserId: actor.responsibleUserId ?? null,
+      action: "issue.thread_interaction_created",
+      entityType: "issue",
+      entityId: issue.id,
+      details: {
+        interactionId: interaction!.id,
+        kind: interaction!.kind,
+        resolverPolicy,
+        continuationPolicy,
+      },
+    });
 
     const events: BoardEventView[] = [];
     const createdEvent = await appendBoardEvent(tx, {
@@ -501,14 +533,22 @@ export async function confirmOnIssue(
       }
     }
 
-    if (issue.claimTokenHash !== null && token !== undefined) {
-      if (!verifyClaimToken(issue.claimTokenHash, token)) {
+    if (issue.claimTokenHash !== null) {
+      const epochMatches =
+        input.claimEpoch === undefined || Number(issue.claimEpoch ?? 0) === input.claimEpoch;
+      if (!token || !verifyClaimToken(issue.claimTokenHash, token) || !epochMatches) {
         throw conflict("claim_lost", {
           code: "claim_lost",
           currentEpoch: Number(issue.claimEpoch ?? 0),
           status: issue.status,
         });
       }
+    } else if (token !== undefined) {
+      throw conflict("claim_lost", {
+        code: "claim_lost",
+        currentEpoch: Number(issue.claimEpoch ?? 0),
+        status: issue.status,
+      });
     }
 
     const isClaimedPoolTask =
@@ -570,6 +610,7 @@ export async function confirmOnIssue(
         .set({
           status: "blocked",
           blockedTransitionAt: now,
+          claimEpoch: Number(issue.claimEpoch ?? 0) + 1,
           claimTokenHash: null,
           claimLeasedAt: null,
           claimLeaseExpiresAt: null,
@@ -590,6 +631,26 @@ export async function confirmOnIssue(
         })
         .where(eq(issues.id, issue.id));
     }
+
+    await tx.insert(activityLog).values({
+      companyId: issue.companyId,
+      actorType: actor.principalType === "agent" ? "agent" : "user",
+      actorId:
+        actor.principalType === "agent"
+          ? actor.agentId ?? "unknown-agent"
+          : actor.userId ?? "board",
+      agentId: actor.agentId ?? null,
+      responsibleUserId: actor.responsibleUserId ?? null,
+      action: "issue.thread_interaction_created",
+      entityType: "issue",
+      entityId: issue.id,
+      details: {
+        interactionId: interaction!.id,
+        kind: interaction!.kind,
+        resolverPolicy,
+        continuationPolicy,
+      },
+    });
 
     const events: BoardEventView[] = [];
     const createdEvent = await appendBoardEvent(tx, {
@@ -647,6 +708,18 @@ async function resolveInteractionOnIssue(
   actor: HeadlessActorContext,
   rawInput: unknown,
   decision: "approve" | "reject",
+  opts: {
+    onWakeAssignee?: (input: {
+      companyId: string;
+      issueId: string;
+      assigneeAgentId: string;
+      interactionId: string;
+      interactionKind: string;
+      interactionStatus: string;
+      sourceCommentId: string | null;
+      actor: HeadlessActorContext;
+    }) => Promise<void>;
+  } = {},
 ): Promise<InteractionView> {
   const input = ResolveInteractionInputSchema.parse(rawInput ?? {});
 
@@ -714,12 +787,45 @@ async function resolveInteractionOnIssue(
     }
 
     if (
-      interaction.effectiveResolverPolicy === "human_only" &&
-      actor.principalType === "agent"
+      interaction.kind !== "ask_user_questions" &&
+      interaction.kind !== "request_confirmation"
+    ) {
+      throw unprocessable(
+        `One-line ${decision} only supports questions and confirmation requests (got '${interaction.kind}')`,
+      );
+    }
+
+    const rawPayload =
+      interaction.payload && typeof interaction.payload === "object"
+        ? (interaction.payload as unknown as Record<string, unknown>)
+        : {};
+    const isGovernedAction =
+      interaction.kind === "request_confirmation" &&
+      (rawPayload.toolAction !== undefined || rawPayload.secretProposal !== undefined);
+
+    if (
+      isGovernedAction ||
+      (interaction.effectiveResolverPolicy === "human_only" &&
+        actor.principalType === "agent")
     ) {
       throw forbidden("This interaction requires a human resolver", {
         code: "human_resolver_required",
       });
+    }
+
+    if (interaction.addresseeUserId) {
+      if (actor.agentId || !actor.userId || actor.userId !== interaction.addresseeUserId) {
+        throw forbidden("Only the addressed user may resolve this interaction", {
+          code: "interaction_addressee_mismatch",
+        });
+      }
+    }
+    if (interaction.addresseeAgentId && actor.agentId) {
+      if (actor.agentId !== interaction.addresseeAgentId) {
+        throw forbidden("Only the addressed agent or a board user may resolve this interaction", {
+          code: "interaction_addressee_mismatch",
+        });
+      }
     }
 
     if (interaction.effectiveResolverPolicy === "not_creator") {
@@ -746,6 +852,15 @@ async function resolveInteractionOnIssue(
 
     let result: IssueThreadInteractionResult;
     if (isAsk) {
+      const questions = Array.isArray((interaction.payload as AskUserQuestionsPayload)?.questions)
+        ? (interaction.payload as AskUserQuestionsPayload).questions
+        : [];
+      if (decision === "approve" && questions.length > 1) {
+        throw unprocessable(
+          "Multi-question asks cannot be resolved with a single one-line answer; respond through /api/issues/:id/interactions/:interactionId/respond",
+        );
+      }
+      const singleQuestionId = questions[0]?.id ?? "q1";
       result =
         decision === "approve"
           ? ({
@@ -753,7 +868,7 @@ async function resolveInteractionOnIssue(
               answers: resolutionText
                 ? [
                     {
-                      questionId: "q1",
+                      questionId: singleQuestionId,
                       optionIds: [],
                       otherText: resolutionText,
                     },
@@ -810,8 +925,44 @@ async function resolveInteractionOnIssue(
         resolvedAt: now,
         updatedAt: now,
       })
-      .where(eq(issueThreadInteractions.id, interaction.id))
+      .where(
+        and(
+          eq(issueThreadInteractions.id, interaction.id),
+          eq(issueThreadInteractions.status, "pending"),
+        ),
+      )
       .returning();
+
+    if (!updatedInteraction) {
+      throw conflict("Interaction is already resolved", {
+        code: "interaction_already_resolved",
+      });
+    }
+
+    await tx.insert(activityLog).values({
+      companyId: issue.companyId,
+      actorType: actor.principalType === "agent" ? "agent" : "user",
+      actorId:
+        actor.principalType === "agent"
+          ? actor.agentId ?? "unknown-agent"
+          : actor.userId ?? "board",
+      agentId: actor.agentId ?? null,
+      responsibleUserId: actor.responsibleUserId ?? null,
+      action:
+        decision === "approve"
+          ? isAsk
+            ? "issue.thread_interaction_answered"
+            : "issue.thread_interaction_accepted"
+          : "issue.thread_interaction_rejected",
+      entityType: "issue",
+      entityId: issue.id,
+      details: {
+        interactionId: updatedInteraction.id,
+        kind: updatedInteraction.kind,
+        status: nextStatus,
+        decision,
+      },
+    });
 
     const events: BoardEventView[] = [];
     const resolvedEvent = await appendBoardEvent(tx, {
@@ -823,8 +974,8 @@ async function resolveInteractionOnIssue(
       identifier: issue.identifier ?? issue.id,
       actor,
       payload: {
-        interactionId: updatedInteraction!.id,
-        kind: updatedInteraction!.kind,
+        interactionId: updatedInteraction.id,
+        kind: updatedInteraction.kind,
         status: nextStatus,
         decision,
         ...(resolutionText ? { note: resolutionText } : {}),
@@ -832,11 +983,17 @@ async function resolveInteractionOnIssue(
     });
     events.push(resolvedEvent);
 
-    if (
+    const policyAllowsRequeue =
       decision === "approve" &&
-      interaction.continuationPolicy === "requeue_on_resolve" &&
-      issue.status === "blocked"
-    ) {
+      interaction.continuationPolicy === "requeue_on_resolve";
+    const policyAllowsAssigneeResume =
+      Boolean(issue.assigneeAgentId) &&
+      (interaction.continuationPolicy === "wake_assignee" ||
+        (interaction.continuationPolicy === "wake_assignee_on_accept" &&
+          decision === "approve"));
+
+    let wakeAssigneeAgentId: string | null = null;
+    if ((policyAllowsRequeue || policyAllowsAssigneeResume) && issue.status === "blocked") {
       const [otherPending] = await tx
         .select({ id: issueThreadInteractions.id })
         .from(issueThreadInteractions)
@@ -883,7 +1040,7 @@ async function resolveInteractionOnIssue(
             identifier: issue.identifier ?? issue.id,
             actor,
             payload: {
-              interactionId: updatedInteraction!.id,
+              interactionId: updatedInteraction.id,
               kvLabels: issue.kvLabels ?? {},
             },
           }),
@@ -898,7 +1055,7 @@ async function resolveInteractionOnIssue(
             identifier: issue.identifier ?? issue.id,
             actor,
             payload: {
-              interactionId: updatedInteraction!.id,
+              interactionId: updatedInteraction.id,
               kvLabels: issue.kvLabels ?? {},
             },
           }),
@@ -906,11 +1063,22 @@ async function resolveInteractionOnIssue(
       }
     }
 
+    if (policyAllowsAssigneeResume && issue.assigneeAgentId && issue.status !== "done" && issue.status !== "cancelled") {
+      wakeAssigneeAgentId = issue.assigneeAgentId;
+    }
+
     const lastCursor = events[events.length - 1]!.cursor;
     return {
       events,
+      wakeAssigneeAgentId,
+      interactionId: updatedInteraction.id,
+      interactionKind: updatedInteraction.kind,
+      interactionStatus: updatedInteraction.status,
+      sourceCommentId: updatedInteraction.sourceCommentId ?? null,
+      companyId: issue.companyId,
+      issueId: issue.id,
       view: serializeInteractionRow(
-        updatedInteraction!,
+        updatedInteraction,
         issue.identifier ?? issue.id,
         lastCursor,
       ),
@@ -920,6 +1088,22 @@ async function resolveInteractionOnIssue(
   for (const ev of committed.events) {
     publishCommittedBoardEvent(ev);
   }
+  if (committed.wakeAssigneeAgentId && opts.onWakeAssignee) {
+    try {
+      await opts.onWakeAssignee({
+        companyId: committed.companyId,
+        issueId: committed.issueId,
+        assigneeAgentId: committed.wakeAssigneeAgentId,
+        interactionId: committed.interactionId,
+        interactionKind: committed.interactionKind,
+        interactionStatus: committed.interactionStatus,
+        sourceCommentId: committed.sourceCommentId,
+        actor,
+      });
+    } catch (err) {
+      logger.warn({ err, issueId: committed.issueId }, "Failed to wake assignee after interaction resolution");
+    }
+  }
   return committed.view;
 }
 
@@ -928,8 +1112,9 @@ export async function approveOnIssue(
   issueId: string,
   actor: HeadlessActorContext,
   rawInput: unknown,
+  opts?: Parameters<typeof resolveInteractionOnIssue>[5],
 ): Promise<InteractionView> {
-  return resolveInteractionOnIssue(db, issueId, actor, rawInput, "approve");
+  return resolveInteractionOnIssue(db, issueId, actor, rawInput, "approve", opts);
 }
 
 export async function rejectOnIssue(
@@ -937,8 +1122,9 @@ export async function rejectOnIssue(
   issueId: string,
   actor: HeadlessActorContext,
   rawInput: unknown,
+  opts?: Parameters<typeof resolveInteractionOnIssue>[5],
 ): Promise<InteractionView> {
-  return resolveInteractionOnIssue(db, issueId, actor, rawInput, "reject");
+  return resolveInteractionOnIssue(db, issueId, actor, rawInput, "reject", opts);
 }
 
 export function parseBoardEventFilters(
@@ -1139,12 +1325,12 @@ async function canActorAccessEventChannel(
   companyId: string,
   actor: HeadlessActorContext,
   channelPath: string | null,
-  cache: Map<string, boolean>,
+  cache?: Map<string, boolean>,
 ): Promise<boolean> {
   if (!channelPath) return true;
   if (!isChannelAllowedByScopes(actor, channelPath)) return false;
 
-  const cached = cache.get(channelPath);
+  const cached = cache?.get(channelPath);
   if (cached !== undefined) return cached;
 
   const [ch] = await db
@@ -1160,7 +1346,7 @@ async function canActorAccessEventChannel(
     .limit(1);
 
   const allowed = ch ? await canAccessChannel(db, ch, actor) : true;
-  cache.set(channelPath, allowed);
+  cache?.set(channelPath, allowed);
   return allowed;
 }
 
@@ -1173,6 +1359,9 @@ async function eventMatchesLabelFilters(
     { kvLabels: Record<string, string>; tagLabels: string[] }
   >,
 ): Promise<boolean> {
+  if (ev.type === "labels.changed" && ev.issueId) {
+    issueLabelCache.delete(ev.issueId);
+  }
   if (labelExprs.length === 0) return true;
 
   let kvLabels =
@@ -1180,12 +1369,25 @@ async function eventMatchesLabelFilters(
     typeof ev.payload.kvLabels === "object" &&
     !Array.isArray(ev.payload.kvLabels)
       ? (ev.payload.kvLabels as Record<string, string>)
-      : null;
+      : ev.payload.current &&
+          typeof ev.payload.current === "object" &&
+          !Array.isArray(ev.payload.current)
+        ? (ev.payload.current as Record<string, string>)
+        : null;
   let tagLabels = Array.isArray(ev.payload.tagLabels)
     ? (ev.payload.tagLabels.filter((x): x is string => typeof x === "string"))
     : undefined;
 
-  if (!kvLabels && ev.issueId) {
+  if (
+    !ev.payload.kvLabels &&
+    !(
+      ev.payload.current &&
+      typeof ev.payload.current === "object" &&
+      !Array.isArray(ev.payload.current)
+    ) &&
+    ev.issueId
+  ) {
+    // Re-check issue labels if not carried on payload
     let cached = issueLabelCache.get(ev.issueId);
     if (!cached) {
       const [issueRow] = await db
@@ -1220,12 +1422,15 @@ export async function eventMatchesFiltersAndAccess(
   actor: HeadlessActorContext,
   ev: BoardEventView,
   parsed: ParsedBoardEventFilters,
-  channelCache = new Map<string, boolean>(),
+  channelCache?: Map<string, boolean>,
   issueLabelCache = new Map<
     string,
     { kvLabels: Record<string, string>; tagLabels: string[] }
   >(),
 ): Promise<boolean> {
+  if (ev.type === "labels.changed" && ev.issueId) {
+    issueLabelCache.delete(ev.issueId);
+  }
   if (!matchesNonDbEventFilters(ev, parsed)) return false;
   if (!(await canActorAccessEventChannel(db, companyId, actor, ev.channel, channelCache))) {
     return false;
@@ -1478,39 +1683,9 @@ export async function createSchedule(
         throw badRequest(err instanceof Error ? err.message : "Invalid target channel");
       }
       enforceHeadlessScopes(actor, { channelPath: path });
-
-      let [ch] = await tx
-        .select()
-        .from(channels)
-        .where(and(eq(channels.companyId, companyId), eq(channels.path, path)))
-        .limit(1);
-
-      if (ch) {
-        await assertChannelAccess(tx, ch, actor);
-      } else {
-        [ch] = await tx
-          .insert(channels)
-          .values({
-            companyId,
-            path,
-            visibility: "open",
-            createdByAgentId: actor.agentId ?? null,
-            createdByUserId: actor.agentId ? null : (actor.userId ?? null),
-            createdByProfile: actor.actorProfile ?? null,
-          })
-          .onConflictDoNothing()
-          .returning();
-        if (!ch) {
-          [ch] = await tx
-            .select()
-            .from(channels)
-            .where(and(eq(channels.companyId, companyId), eq(channels.path, path)))
-            .limit(1);
-        }
-      }
-
-      targetChannelId = ch!.id;
-      normalizedTarget = ch!.path;
+      const ch = await ensureChannel(tx, companyId, actor, { path });
+      targetChannelId = ch.id;
+      normalizedTarget = ch.path;
     }
 
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.scheduledBoardPosts, companyId);
@@ -1658,6 +1833,23 @@ export async function cancelSchedule(
         updatedAt: new Date(),
       })
       .where(eq(scheduledBoardPosts.id, row.id));
+
+    await tx.insert(activityLog).values({
+      companyId,
+      actorType: actor.principalType === "agent" ? "agent" : "user",
+      actorId:
+        actor.principalType === "agent"
+          ? actor.agentId ?? "unknown-agent"
+          : actor.userId ?? "board",
+      agentId: actor.agentId ?? null,
+      responsibleUserId: actor.responsibleUserId ?? null,
+      action: "schedule.cancelled",
+      entityType: "scheduled_board_post",
+      entityId: row.id,
+      details: {
+        target: row.target,
+      },
+    });
   });
 
   return { cancelled: true };

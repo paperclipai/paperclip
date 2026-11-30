@@ -301,7 +301,7 @@ function configureChannelsSubtree(cmd: Command, opts: { forceBoard: boolean }): 
         try {
           const resolved = resolveBoardClient(createOpts);
           const created = await resolved.client.channels.create(channelPath, {
-            visibility: createOpts.private ? "private" : "open",
+            ...(createOpts.private ? { visibility: "private" as const } : {}),
             ...(createOpts.project ? { defaultProjectId: createOpts.project } : {}),
             ...(createOpts.description !== undefined ? { description: createOpts.description } : {}),
           });

@@ -6256,6 +6256,11 @@ export function agentRoutes(
 
   router.post("/agents/:id/keys", validate(createAgentKeySchema), async (req, res) => {
     assertBoard(req);
+    if (req.actor.source === "board_key" && (req.actor.keyLockedProfile || req.actor.keyScopes)) {
+      throw forbidden("Scoped or profile-locked board API keys cannot mint agent API keys", {
+        code: "scope_denied",
+      });
+    }
     const id = req.params.id as string;
     const agent = await getAccessibleAgent(req, res, id);
     if (!agent) {

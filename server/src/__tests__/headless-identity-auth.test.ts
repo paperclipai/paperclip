@@ -20,6 +20,7 @@ import { findServerAdapter, listEnabledServerAdapters } from "../adapters/regist
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { accessRoutes } from "../routes/access.js";
+import { assertCompanyAccess } from "../routes/authz.js";
 import { headlessIdentityRoutes } from "../routes/headless-identity.js";
 import { enforceHeadlessScopes, resolveHeadlessActor } from "../services/headless-common.js";
 
@@ -125,6 +126,20 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
       });
       enforceHeadlessScopes(ctx, { action, channelPath });
       res.json({ ok: true, actorProfile: ctx.actorProfile, scopes: ctx.scopes });
+    });
+    app.post("/api/test-scoped-write", async (req, res) => {
+      const companyId = req.header("x-test-company-id") ?? "";
+      const action =
+        typeof req.query.action === "string" ? req.query.action : "issue.create";
+      const ctx = await resolveHeadlessActor(db, req, companyId, {
+        deploymentMode: "authenticated",
+        requiredAction: action,
+      });
+      res.json({ ok: true, actorProfile: ctx.actorProfile });
+    });
+    app.get("/api/test-canonical/:companyId", (req, res) => {
+      assertCompanyAccess(req, req.params.companyId);
+      res.json({ ok: true });
     });
     app.use(errorHandler);
     return app;
@@ -454,5 +469,109 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
       adapterType: "headless",
       status: "active",
     });
+  });
+
+  it("enforces viewer read-only limits, prevents scope/key privilege escalation, and expires ttlSec agent keys", async () => {
+    const ownerId = randomUUID();
+    const viewerId = randomUUID();
+    const companyId = randomUUID();
+    const now = new Date();
+
+    await db.insert(authUsers).values([
+      { id: ownerId, name: "Owner", email: `${ownerId}@example.invalid`, createdAt: now, updatedAt: now },
+      { id: viewerId, name: "Viewer", email: `${viewerId}@example.invalid`, createdAt: now, updatedAt: now },
+    ]);
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Security Co",
+      issuePrefix: "SEC",
+      agentIdentityPolicy: "delegated_profiles",
+    });
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: ownerId, status: "active", membershipRole: "owner" },
+      { companyId, principalType: "user", principalId: viewerId, status: "active", membershipRole: "viewer" },
+    ]);
+
+    const app = buildAuthenticatedApp(new Set([ownerId, viewerId]));
+
+    // 1. Viewer can read headless routes but is blocked from headless writes (403)
+    await request(app)
+      .get("/api/test-scoped-read?action=issue.read")
+      .set("X-Test-Session", viewerId)
+      .set("x-test-company-id", companyId)
+      .expect(200);
+    await request(app)
+      .post("/api/test-scoped-write?action=issue.create")
+      .set("X-Test-Session", viewerId)
+      .set("x-test-company-id", companyId)
+      .expect(403);
+
+    // 2. Scoped board_key cannot call canonical company routes, connect agents, mint unrestricted child keys, or widen scopes via header
+    const scopedKeyRes = await request(app)
+      .post("/api/board-api-keys")
+      .set("X-Test-Session", ownerId)
+      .send({
+        name: "Narrow Channel Key",
+        companyId,
+        lockedProfile: "narrow-bot",
+        scopes: {
+          channels: ["eng/backend"],
+          actions: ["issue.read", "issue.comment", "board_keys.create"],
+        },
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      })
+      .expect(201);
+    const scopedToken = scopedKeyRes.body.token as string;
+
+    // Canonical route rejects restricted board_key
+    await request(app)
+      .get(`/api/test-canonical/${companyId}`)
+      .set("Authorization", `Bearer ${scopedToken}`)
+      .expect(403);
+
+    // Profile-locked / channel-scoped key cannot connect agent
+    await request(app)
+      .post(`/api/companies/${companyId}/agents/connect`)
+      .set("Authorization", `Bearer ${scopedToken}`)
+      .send({ name: "escalated-agent" })
+      .expect(403);
+
+    // Scoped key cannot mint unrestricted or wider-scoped board API key
+    await request(app)
+      .post("/api/board-api-keys")
+      .set("Authorization", `Bearer ${scopedToken}`)
+      .send({ name: "Wildcard Key", companyId })
+      .expect(403);
+
+    // Header attempting to widen ['eng/backend'] to ['eng/*'] is rejected for out-of-scope channel 'eng/frontend'
+    await request(app)
+      .get("/api/test-scoped-read?channel=eng/frontend&action=issue.read")
+      .set("Authorization", `Bearer ${scopedToken}`)
+      .set("x-test-company-id", companyId)
+      .set("X-Paperclip-Actor-Scopes", JSON.stringify({ channels: ["eng/*"] }))
+      .expect(403);
+
+    // 3. connectAgent ttlSec sets expiresAt and expired agent API keys are rejected with 401
+    const connectRes = await request(app)
+      .post(`/api/companies/${companyId}/agents/connect`)
+      .set("X-Test-Session", ownerId)
+      .send({ name: "ephemeral-bot", role: "qa", ttlSec: 60 })
+      .expect(201);
+    const ephemeralToken = connectRes.body.apiKey as string;
+    const [keyRow] = await db
+      .select()
+      .from(agentApiKeys)
+      .where(eq(agentApiKeys.agentId, connectRes.body.agentId as string));
+    expect(keyRow?.expiresAt).toBeInstanceOf(Date);
+
+    await db
+      .update(agentApiKeys)
+      .set({ expiresAt: new Date(Date.now() - 5_000) })
+      .where(eq(agentApiKeys.id, keyRow!.id));
+
+    await request(app)
+      .get(`/api/whoami?companyId=${companyId}`)
+      .set("Authorization", `Bearer ${ephemeralToken}`)
+      .expect(401);
   });
 });

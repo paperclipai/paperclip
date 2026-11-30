@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   agents,
@@ -18,6 +18,7 @@ import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { issueRoutes } from "../routes/issues.js";
+import { issueService } from "../services/issues.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -55,7 +56,7 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
   beforeEach(async () => {
     ownerUserId = `user-owner-${randomUUID()}`;
     peerUserId = `user-peer-${randomUUID()}`;
-    const prefix = `H${Math.floor(100 + Math.random() * 899)}`;
+    const prefix = `H${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`;
 
     const [company] = await db
       .insert(companies)
@@ -835,5 +836,121 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
       .from(issues)
       .where(and(eq(issues.companyId, companyId), eq(issues.title, "Task A")));
     expect(opsIssues).toHaveLength(1);
+  });
+
+  it("8. inherits private ancestor visibility, rejects idempotency conflicts, and surfaces assigned channel tasks in Mine", async () => {
+    const app = express();
+    app.use(express.json());
+    app.use(
+      actorMiddleware(db, {
+        deploymentMode: "authenticated",
+        resolveSession: async (req) => {
+          const uid = req.header("x-test-user-id");
+          if (!uid) return null;
+          return {
+            session: { id: `sess-${uid}`, userId: uid },
+            user: { id: uid, name: uid, email: `${uid}@example.test` },
+          };
+        },
+      }),
+    );
+    app.use(
+      "/api",
+      headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }),
+    );
+    app.use("/api", issueRoutes(db, { deploymentMode: "authenticated" } as any));
+    app.use(errorHandler);
+
+    // 1. Private ancestor rejects explicit visibility='open' child and inherits visibility='private' when omitted
+    await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "exec/vault", visibility: "private" })
+      .expect(201);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "exec/vault/public-leak", visibility: "open" })
+      .expect(403);
+
+    const inheritedChild = await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "exec/vault/sub" })
+      .expect(201);
+    expect(inheritedChild.body.visibility).toBe("private");
+
+    // 2. Idempotency key payload mismatch returns 409 idempotency_conflict
+    await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        channel: "eng/ci",
+        text: "Original payload",
+        idempotencyKey: "post-idem-1",
+      })
+      .expect(201);
+
+    const idemConflict = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        channel: "eng/ci",
+        text: "Different payload",
+        idempotencyKey: "post-idem-1",
+      })
+      .expect(409);
+    expect(idemConflict.body.code).toBe("idempotency_conflict");
+
+    // 3. Assigned scope='channel' task appears in Mine + unreadInboxIssueIds, while creator-only passive channel post stays hidden from Mine
+    const passiveChannelPost = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ channel: "eng/ci", text: "Passive CI chatter" })
+      .expect(201);
+
+    const assignedChannelTask = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .set("x-test-user-id", peerUserId)
+      .send({
+        channel: "eng/ci",
+        status: "todo",
+        title: "Human action item",
+      })
+      .expect(201);
+
+    await db
+      .update(issues)
+      .set({ assigneeUserId: ownerUserId })
+      .where(eq(issues.id, assignedChannelTask.body.id as string));
+
+    // External comments make assigned task unread while passive chatter stays hidden from Mine & unread
+    await request(app)
+      .post(`/api/issues/${assignedChannelTask.body.identifier}/comments`)
+      .set("x-test-user-id", peerUserId)
+      .send({ body: "Please handle this assigned channel task" })
+      .expect(201);
+    await request(app)
+      .post(`/api/issues/${passiveChannelPost.body.identifier}/comments`)
+      .set("x-test-user-id", peerUserId)
+      .send({ body: "Passive channel reply" })
+      .expect(201);
+
+    const mineRes = await request(app)
+      .get(`/api/companies/${companyId}/issues?touchedByUserId=${encodeURIComponent(ownerUserId)}`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    const mineIds = (mineRes.body as Array<{ id: string }>).map((row) => row.id);
+    expect(mineIds).toContain(assignedChannelTask.body.id);
+    expect(mineIds).not.toContain(passiveChannelPost.body.id);
+
+    const unreadIds = await issueService(db).unreadInboxIssueIds(
+      companyId,
+      ownerUserId,
+      sql`true`,
+    );
+    expect(unreadIds).toContain(assignedChannelTask.body.id);
+    expect(unreadIds).not.toContain(passiveChannelPost.body.id);
   });
 });

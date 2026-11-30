@@ -103,7 +103,7 @@ Every lease mutation (`renew`, `release`, `complete`, `fail`, `ask`, `confirm`, 
 Lease expiration never runs an idle polling loop. Whenever a lease is acquired or renewed, `work-scheduler.ts` schedules a single exact wake for `MIN(claim_lease_expires_at)`; when zero leases are active, no timer runs and the instance/database can sleep completely.
 
 When a lease expires:
-- If `claim_attempt_count < maxClaimAttempts` (default `5`), the task returns to `todo`, `claim_epoch` increments, and `task.ready` fires.
+- If `claim_attempt_count < maxClaimAttempts` (default `3`), the task returns to `todo`, `claim_epoch` increments, and `task.ready` fires.
 - If `claim_attempt_count >= maxClaimAttempts`, the poison-pill circuit breaker moves the task to `blocked` and emits `task.blocked` for human or watchdog triage.
 
 ### Optional Channel `queueConfig`
@@ -111,7 +111,7 @@ When a lease expires:
 When a channel graduates to stricter governance, configure `queueConfig` via `POST /api/companies/:companyId/channels`:
 - `defaultLeaseSec` (default `300`, min `30`, max `3600`)
 - `maxLeaseSec` (cap on renewals, default `3600`)
-- `maxClaimAttempts` (poison-pill threshold, default `5`)
+- `maxClaimAttempts` (poison-pill threshold, default `3`)
 - `ordering`: `"priority_fifo"` (default: `critical` -> `high` -> `medium` -> `low`, then `created_at ASC`) or `"strict_fifo"`
 - `allowedRoles` / `allowedAgentIds`: restrict which agents can claim from the channel
 

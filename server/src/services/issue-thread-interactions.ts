@@ -43,6 +43,7 @@ import type { Db } from "@paperclipai/db";
 import {
   agents,
   assets,
+  channels,
   chatVoiceSessions,
   authUsers,
   companySecretProposals,
@@ -54,6 +55,7 @@ import {
   issueAttachments,
   issueDocuments,
   issueQuestionResponseDeliveries,
+  issueRelations,
   issueThreadInteractions,
   issueThreadInteractionIdempotencyKeys,
   issues,
@@ -150,6 +152,11 @@ import { logger } from "../middleware/logger.js";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
+import {
+  appendBoardEvent,
+  publishCommittedBoardEvent,
+} from "./headless-common.js";
+import type { BoardEventView } from "@paperclipai/shared";
 import { emitPlanApprovedAfterCommit } from "./product-telemetry.js";
 import { authorizationService } from "./authorization.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
@@ -2688,6 +2695,128 @@ export function issueThreadInteractionService(
     }
   }
 
+  async function requeuePoolTaskOnResolve(
+    tx: Db,
+    args: {
+      issueId: string;
+      companyId: string;
+      interaction: Pick<IssueThreadInteractionRow, "id" | "continuationPolicy">;
+      actor: InteractionActor;
+      publications: ActivityPublication[];
+      boardEventsOut: BoardEventView[];
+    },
+  ): Promise<void> {
+    if (args.interaction.continuationPolicy !== "requeue_on_resolve") return;
+    const [freshIssue] = await tx
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        status: issues.status,
+        channelId: issues.channelId,
+        identifier: issues.identifier,
+        kvLabels: issues.kvLabels,
+      })
+      .from(issues)
+      .where(and(eq(issues.id, args.issueId), eq(issues.companyId, args.companyId)))
+      .limit(1);
+    if (!freshIssue || freshIssue.status !== "blocked") return;
+
+    const [otherPending] = await tx
+      .select({ id: issueThreadInteractions.id })
+      .from(issueThreadInteractions)
+      .where(
+        and(
+          eq(issueThreadInteractions.companyId, args.companyId),
+          eq(issueThreadInteractions.issueId, args.issueId),
+          eq(issueThreadInteractions.status, "pending"),
+        ),
+      )
+      .limit(1);
+    if (otherPending) return;
+
+    const [unresolvedBlocker] = await tx
+      .select({ id: issueRelations.id })
+      .from(issueRelations)
+      .innerJoin(issues, eq(issueRelations.issueId, issues.id))
+      .where(
+        and(
+          eq(issueRelations.companyId, args.companyId),
+          eq(issueRelations.relatedIssueId, args.issueId),
+          eq(issueRelations.type, "blocks"),
+          ne(issues.status, "done"),
+          ne(issues.status, "cancelled"),
+        ),
+      )
+      .limit(1);
+    if (unresolvedBlocker) return;
+
+    await issueService(db).update(
+      args.issueId,
+      {
+        status: "todo",
+        actorAgentId: args.actor.agentId ?? null,
+        actorUserId: args.actor.userId ?? null,
+      },
+      tx,
+      args.publications,
+    );
+
+    let channelPath: string | null = null;
+    if (freshIssue.channelId) {
+      const [ch] = await tx
+        .select({ path: channels.path })
+        .from(channels)
+        .where(eq(channels.id, freshIssue.channelId))
+        .limit(1);
+      channelPath = ch?.path ?? null;
+    }
+
+    const eventActor = args.actor.agentId
+      ? {
+          principalType: "agent" as const,
+          userId: null,
+          agentId: args.actor.agentId,
+          agentName: null,
+          actorProfile: null,
+        }
+      : {
+          principalType: "user" as const,
+          userId: args.actor.userId ?? null,
+          agentId: null,
+          agentName: null,
+          actorProfile: null,
+        };
+    const identifier = freshIssue.identifier ?? freshIssue.id;
+    const payload = {
+      interactionId: args.interaction.id,
+      kvLabels: freshIssue.kvLabels ?? {},
+    };
+    args.boardEventsOut.push(
+      await appendBoardEvent(tx, {
+        companyId: args.companyId,
+        type: "task.unblocked",
+        channelId: freshIssue.channelId,
+        channelPath,
+        issueId: freshIssue.id,
+        identifier,
+        actor: eventActor,
+        payload,
+      }),
+    );
+    args.boardEventsOut.push(
+      await appendBoardEvent(tx, {
+        companyId: args.companyId,
+        type: "task.ready",
+        channelId: freshIssue.channelId,
+        channelPath,
+        issueId: freshIssue.id,
+        identifier,
+        actor: eventActor,
+        payload,
+      }),
+    );
+  }
+
   async function acceptRequestConfirmation(args: {
     issue: { id: string; companyId: string };
     current: IssueThreadInteractionRow;
@@ -2712,6 +2841,7 @@ export function issueThreadInteractionService(
 
     const now = new Date();
     const postCommitActivityPublications: ActivityPublication[] = [];
+    const postCommitBoardEvents: BoardEventView[] = [];
     const result = await db.transaction(async (tx) => {
       await assertInteractionRunWriteAllowed(tx as unknown as Db, args.issue, args.actor, [JSON.stringify(args.input)]);
       await notifyChatConfirmationResolution(tx, args.current);
@@ -2952,6 +3082,21 @@ export function issueThreadInteractionService(
             workMode: executionIssue.workMode,
           };
         }
+      } else if (
+        lockedCurrent.continuationPolicy === "requeue_on_resolve" &&
+        issueContext.status === "blocked"
+      ) {
+        await requeuePoolTaskOnResolve(tx as unknown as Db, {
+          issueId: args.issue.id,
+          companyId: args.issue.companyId,
+          interaction: lockedCurrent,
+          actor: args.actor,
+          publications: postCommitActivityPublications,
+          boardEventsOut: postCommitBoardEvents,
+        });
+        if (postCommitBoardEvents.length === 0) {
+          await touchIssue(tx, args.issue.id, args.issue.companyId);
+        }
       } else {
         await touchIssue(tx, args.issue.id, args.issue.companyId);
       }
@@ -2995,6 +3140,7 @@ export function issueThreadInteractionService(
     });
     const publish = async (committedDb: Db) => {
       for (const publication of postCommitActivityPublications) publishActivity(publication);
+      for (const event of postCommitBoardEvents) publishCommittedBoardEvent(event);
       await emitInteractionResolvedTelemetry(committedDb, result.interaction);
     };
     if (args.mutationOptions?.deferConfirmationCommitEffects) args.mutationOptions.deferConfirmationCommitEffects(publish);
@@ -3031,6 +3177,8 @@ export function issueThreadInteractionService(
     }
 
     const now = new Date();
+    const rejectPostCommitActivityPublications: ActivityPublication[] = [];
+    const rejectPostCommitBoardEvents: BoardEventView[] = [];
     const updated = await db.transaction(async (tx) => {
       await assertInteractionRunWriteAllowed(tx as unknown as Db, args.issue, args.actor, [JSON.stringify(args.input)]);
       await notifyChatConfirmationResolution(tx, args.current);
@@ -3178,7 +3326,23 @@ export function issueThreadInteractionService(
             actorUserId: args.actor.userId ?? null,
           },
           tx,
+          rejectPostCommitActivityPublications,
         );
+      } else if (
+        lockedCurrent.continuationPolicy === "requeue_on_resolve" &&
+        issueContext.status === "blocked"
+      ) {
+        await requeuePoolTaskOnResolve(tx as unknown as Db, {
+          issueId: args.issue.id,
+          companyId: args.issue.companyId,
+          interaction: lockedCurrent,
+          actor: args.actor,
+          publications: rejectPostCommitActivityPublications,
+          boardEventsOut: rejectPostCommitBoardEvents,
+        });
+        if (rejectPostCommitBoardEvents.length === 0) {
+          await touchIssue(tx, args.issue.id, args.issue.companyId);
+        }
       } else {
         await touchIssue(tx, args.issue.id, args.issue.companyId);
       }
@@ -3190,7 +3354,11 @@ export function issueThreadInteractionService(
     });
 
     const rejected = hydrateInteraction(updated);
-    const publish = (committedDb: Db) => emitInteractionResolvedTelemetry(committedDb, rejected);
+    const publish = async (committedDb: Db) => {
+      for (const publication of rejectPostCommitActivityPublications) publishActivity(publication);
+      for (const event of rejectPostCommitBoardEvents) publishCommittedBoardEvent(event);
+      await emitInteractionResolvedTelemetry(committedDb, rejected);
+    };
     if (args.mutationOptions?.deferConfirmationCommitEffects) args.mutationOptions.deferConfirmationCommitEffects(publish);
     else await publish(db);
     return rejected;
@@ -6821,6 +6989,8 @@ export function issueThreadInteractionService(
         }
       }
 
+      const postCommitActivityPublications: ActivityPublication[] = [];
+      const postCommitBoardEvents: BoardEventView[] = [];
       const updated = await db.transaction(async (tx) => {
         // Serialize against task completion/cancellation and use the persisted
         // status, including when the caller read the task before it closed.
@@ -6875,6 +7045,14 @@ export function issueThreadInteractionService(
           await tx
             .insert(issueQuestionResponseDeliveries)
             .values(questionResponseDeliveryValues(answered));
+          await requeuePoolTaskOnResolve(tx as unknown as Db, {
+            issueId: issue.id,
+            companyId: issue.companyId,
+            interaction: current,
+            actor,
+            publications: postCommitActivityPublications,
+            boardEventsOut: postCommitBoardEvents,
+          });
         }
         // Provider callbacks use this hook to atomically claim and complete
         // the action that resolved the interaction. Settle all remaining
@@ -6889,7 +7067,15 @@ export function issueThreadInteractionService(
         return row;
       });
 
-      await touchIssue(db, issue.id, issue.companyId);
+      for (const publication of postCommitActivityPublications) {
+        publishActivity(publication);
+      }
+      for (const event of postCommitBoardEvents) {
+        publishCommittedBoardEvent(event);
+      }
+      if (postCommitBoardEvents.length === 0) {
+        await touchIssue(db, issue.id, issue.companyId);
+      }
       const answered = hydrateInteraction(updated);
       await emitInteractionResolvedTelemetry(db, answered);
       return answered;

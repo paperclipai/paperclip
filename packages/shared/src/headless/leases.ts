@@ -130,6 +130,7 @@ export const OneLineAskSchema = z
       .optional(),
     idempotencyKey: z.string().min(1).max(255).optional(),
     claimToken: z.string().min(1).optional(),
+    claimEpoch: z.number().int().nonnegative().optional(),
   })
   .strict();
 
@@ -145,6 +146,7 @@ export const OneLineConfirmSchema = z
       .optional(),
     idempotencyKey: z.string().min(1).max(255).optional(),
     claimToken: z.string().min(1).optional(),
+    claimEpoch: z.number().int().nonnegative().optional(),
   })
   .strict();
 

@@ -427,4 +427,66 @@ describe("@paperclipai/sdk", () => {
       expect((err as PaperclipError).status).toBe(404);
     }
   });
+
+  it("delegates tasks.create with needs to /issues/batch and prioritizes explicit profile key + v2 context", async () => {
+    const homeDir = mkdtempSync(join(tmpdir(), "paperclip-sdk-v2-"));
+    const prevApiKey = process.env.PAPERCLIP_API_KEY;
+    const prevCustomEnv = process.env.PAPERCLIP_TEST_V2_KEY;
+    try {
+      mkdirSync(join(homeDir, ".paperclip", "profiles"), { recursive: true });
+      const mem = createInMemoryPaperclipBackend({
+        agentIdentityPolicy: "delegated_profiles",
+      });
+      mem.seedAgent({ name: "worker-a", role: "engineer", apiKey: "pcp_worker_a" });
+      mem.seedBoardToken({ token: "brd_env_token", userId: "user-dotta" });
+      mem.seedBoardToken({ token: "brd_v2_token", userId: "user-v2" });
+
+      process.env.PAPERCLIP_TEST_V2_KEY = "brd_v2_token";
+      writeFileSync(
+        join(homeDir, ".paperclip", "context.json"),
+        JSON.stringify({
+          version: 2,
+          currentProfile: "default",
+          profiles: {
+            default: {
+              companyId: mem.companyId,
+              apiKeyEnvVarName: "PAPERCLIP_TEST_V2_KEY",
+            },
+          },
+        }),
+      );
+      writeFileSync(
+        join(homeDir, ".paperclip", "profiles", "worker-a.json"),
+        JSON.stringify({ agent_api_key: "pcp_worker_a" }),
+      );
+
+      // v2 context picks up apiKeyEnvVarName automatically when env PAPERCLIP_API_KEY is unset
+      delete process.env.PAPERCLIP_API_KEY;
+      const v2Client = paperclip({ fetch: mem.fetch, homeDir });
+      const v2Who = await v2Client.whoami();
+      expect(v2Who.companyId).toBe(mem.companyId);
+      expect(v2Who.userId).toBe("user-v2");
+
+      // Even with ambient PAPERCLIP_API_KEY set, explicit .as("worker-a") prefers profile key
+      process.env.PAPERCLIP_API_KEY = "brd_env_token";
+      const workerClient = paperclip({ fetch: mem.fetch, homeDir, company: mem.companyId }).as("worker-a");
+      const workerWho = await workerClient.whoami();
+      expect(workerWho.principalType).toBe("agent");
+      expect(workerWho.agentName).toBe("worker-a");
+
+      // tasks.create with needs delegates via batch endpoint and wires blockedByIssueIds
+      const first = await workerClient.tasks.create("eng", { title: "First step" });
+      const second = await workerClient.tasks.create("eng", {
+        title: "Second step",
+        needs: [first.identifier],
+      });
+      expect(second.blockedByIssueIds).toEqual([first.id]);
+    } finally {
+      if (prevApiKey === undefined) delete process.env.PAPERCLIP_API_KEY;
+      else process.env.PAPERCLIP_API_KEY = prevApiKey;
+      if (prevCustomEnv === undefined) delete process.env.PAPERCLIP_TEST_V2_KEY;
+      else process.env.PAPERCLIP_TEST_V2_KEY = prevCustomEnv;
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
 });

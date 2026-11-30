@@ -29,6 +29,7 @@ export interface BoardCommonOptions {
 }
 
 export interface RepoLocalBoardConfig {
+  source?: "local_context" | "paperclip_json";
   apiBase?: string;
   companyId?: string;
   company?: string;
@@ -98,6 +99,7 @@ export function readRepoLocalBoardConfig(cwd = process.cwd()): RepoLocalBoardCon
         const profile = resolveProfile(readContext(localContextPath)).profile;
         if (profile.apiBase || profile.companyId) {
           return {
+            source: "local_context",
             apiBase: profile.apiBase,
             companyId: profile.companyId,
           };
@@ -114,6 +116,7 @@ export function readRepoLocalBoardConfig(cwd = process.cwd()): RepoLocalBoardCon
       if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
         const rec = parsed as Record<string, unknown>;
         return {
+          source: "paperclip_json",
           apiBase: typeof rec.apiBase === "string" ? rec.apiBase : undefined,
           companyId: typeof rec.companyId === "string" ? rec.companyId : undefined,
           company: typeof rec.company === "string" ? rec.company : undefined,
@@ -258,29 +261,61 @@ export function resolveBoardClient(opts: BoardCommonOptions): ResolvedBoardClien
   }
   const repoLocal = opts.context ? null : readRepoLocalBoardConfig();
 
+  const explicitApiBase = opts.apiBase?.trim();
+  const envApiBase = process.env.PAPERCLIP_API_URL?.trim();
+  const profileApiBase = storedProfile?.apiBase?.trim();
+  const repoPaperclipJsonApiBase =
+    !explicitApiBase && !envApiBase && !profileApiBase && repoLocal?.source === "paperclip_json"
+      ? repoLocal.apiBase?.trim()
+      : undefined;
+
   const rawApiBase =
-    opts.apiBase?.trim() ||
-    process.env.PAPERCLIP_API_URL?.trim() ||
-    storedProfile?.apiBase?.trim() ||
+    explicitApiBase ||
+    envApiBase ||
+    profileApiBase ||
     repoLocal?.apiBase?.trim() ||
     contextProfile.apiBase?.trim() ||
     inferApiBaseFromConfig(opts.config);
   const apiBase = normalizeApiBase(rawApiBase);
 
-  const explicitOrEnvKey =
-    opts.apiKey?.trim() ||
-    process.env.PAPERCLIP_API_KEY?.trim() ||
-    undefined;
+  const sameOrigin = (a?: string, b?: string): boolean => {
+    if (!a || !b) return false;
+    try {
+      return new URL(normalizeApiBase(a)).origin === new URL(normalizeApiBase(b)).origin;
+    } catch {
+      return false;
+    }
+  };
+
+  const explicitAsRequested = opts.as !== undefined && Boolean(opts.as.trim());
+  const explicitFlagKey = opts.apiKey?.trim() || undefined;
+  const envApiKey = process.env.PAPERCLIP_API_KEY?.trim() || undefined;
   const profileEnvKey = contextProfile.apiKeyEnvVarName
     ? process.env[contextProfile.apiKeyEnvVarName]?.trim() || undefined
     : undefined;
+  const trustedProfileKey =
+    storedProfile?.apiKey &&
+    (!storedProfile.apiBase || sameOrigin(storedProfile.apiBase, apiBase))
+      ? storedProfile.apiKey
+      : undefined;
   const storedBoardKey = getStoredBoardCredential(apiBase)?.token;
 
+  const untrustedRepoEndpoint =
+    Boolean(repoPaperclipJsonApiBase) &&
+    !sameOrigin(apiBase, contextProfile.apiBase);
+
+  if (untrustedRepoEndpoint && !explicitFlagKey && (envApiKey || profileEnvKey)) {
+    throw new Error(
+      `Refusing to send ambient credentials to untrusted .paperclip.json apiBase '${apiBase}'. Pass --api-base or --api-key explicitly if you trust this endpoint.`,
+    );
+  }
+
+  const ambientKey = untrustedRepoEndpoint ? undefined : (envApiKey ?? profileEnvKey);
   const apiKey =
-    explicitOrEnvKey ??
-    storedProfile?.apiKey ??
-    profileEnvKey ??
-    storedBoardKey;
+    explicitFlagKey ??
+    (explicitAsRequested
+      ? (trustedProfileKey ?? storedBoardKey ?? ambientKey)
+      : (ambientKey ?? trustedProfileKey ?? storedBoardKey));
 
   const company =
     opts.company?.trim() ||

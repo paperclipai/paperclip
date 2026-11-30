@@ -1010,7 +1010,10 @@ export async function createApp(
   // issue approval endpoints delegate to it. The intervening routers use distinct
   // route prefixes, so this dependency does not change issue-route precedence.
   api.use(headlessChannelsSchemasRoutes(db, { deploymentMode: opts.deploymentMode }));
-  api.use(headlessQueuesEventsRoutes(db, { deploymentMode: opts.deploymentMode }));
+  api.use(headlessQueuesEventsRoutes(db, {
+    deploymentMode: opts.deploymentMode,
+    heartbeat: heartbeatService(db, { pluginWorkerManager: workerManager }),
+  }));
   api.use(issueRoutes(db, opts.storageService, {
     chatRunRetries: chatChannels,
     pluginWorkerManager: workerManager,

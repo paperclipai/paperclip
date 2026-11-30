@@ -511,7 +511,7 @@ export async function executeTasksRun(
           claimToken: currentToken,
           claimEpoch: currentEpoch,
           reason: `Command exited with code ${childCode}`,
-          ...(opts.requeueOnError ? { requeue: true } : {}),
+          requeue: Boolean(opts.requeueOnError),
         }),
       },
     );
@@ -1047,7 +1047,7 @@ export function registerBoardTaskCommands(program: Command): void {
                 claimToken: claim.claimToken,
                 ...(claim.claimEpoch !== undefined ? { claimEpoch: claim.claimEpoch } : {}),
                 reason,
-                ...(opts.requeue ? { requeue: true } : {}),
+                requeue: Boolean(opts.requeue),
               }),
             },
           );

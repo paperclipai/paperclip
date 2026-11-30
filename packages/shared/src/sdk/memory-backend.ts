@@ -610,7 +610,7 @@ export function createInMemoryPaperclipBackend(
       const expMs = Date.parse(issue.claimLeaseExpiresAt);
       if (Number.isFinite(expMs) && expMs <= currentNowMs) {
         const ch = issue.channel ? channels.get(issue.channel) : undefined;
-        const maxAttempts = ch?.queueConfig.maxClaimAttempts ?? 5;
+        const maxAttempts = ch?.queueConfig.maxClaimAttempts ?? 3;
         issue.claimEpoch += 1;
         issue.claimToken = null;
         issue.claimHolderAgentId = null;
@@ -1872,6 +1872,18 @@ export function createInMemoryPaperclipBackend(
         );
         if (authErr) return authErr;
 
+        if (
+          issue.resultSchemaRef &&
+          parsed.data.resultSchema &&
+          parsed.data.resultSchema !== issue.resultSchemaRef
+        ) {
+          return errorResponse(
+            409,
+            "result_schema_mismatch",
+            `Task requires saved result schema "${issue.resultSchemaRef}", not "${parsed.data.resultSchema}"`,
+          );
+        }
+
         const completionBlocks: SchemaBlock[] = [...(parsed.data.blocks ?? [])];
         if (parsed.data.data && issue.resultSchemaRef) {
           const refParsed = parseSchemaRef(issue.resultSchemaRef);
@@ -1989,7 +2001,7 @@ export function createInMemoryPaperclipBackend(
         if (authErr) return authErr;
 
         const ch = issue.channel ? channels.get(issue.channel) : undefined;
-        const maxAttempts = ch?.queueConfig.maxClaimAttempts ?? 5;
+        const maxAttempts = ch?.queueConfig.maxClaimAttempts ?? 3;
         const shouldRequeue =
           Boolean(parsed.data.requeue) && issue.claimAttemptCount < maxAttempts;
 

@@ -99,7 +99,7 @@ export const createChannelInputSchema = z
   .object({
     path: exactChannelPathSchema,
     description: z.string().max(1000).nullable().optional(),
-    visibility: z.enum(CHANNEL_VISIBILITIES).optional().default("open"),
+    visibility: z.enum(CHANNEL_VISIBILITIES).optional(),
     defaultProjectId: z.string().min(1).nullable().optional(),
     queueConfig: channelQueueConfigSchema.optional(),
   })

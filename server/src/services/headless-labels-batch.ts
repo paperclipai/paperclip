@@ -554,6 +554,8 @@ export async function createBatchIssuesPlan(
         actor,
         payload: {
           key: task.key,
+          title: task.title,
+          ...(description ? { description: description.slice(0, 4000) } : {}),
           blockedByIssueIds: blockerIds,
         },
       });

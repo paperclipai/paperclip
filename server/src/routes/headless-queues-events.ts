@@ -8,6 +8,7 @@ import {
   type DeploymentMode,
 } from "@paperclipai/shared";
 import { badRequest, notFound, unauthorized } from "../errors.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import {
   assertCanonicalIssueAccess,
   assertChannelAccess,
@@ -174,10 +175,53 @@ function formatSseFrame(ev: BoardEventView): string {
 
 export function headlessQueuesEventsRoutes(
   db: Db,
-  opts?: { deploymentMode?: DeploymentMode },
+  opts?: {
+    deploymentMode?: DeploymentMode;
+    heartbeat?: ReturnType<typeof heartbeatService>;
+  },
 ) {
   const router = Router();
   const deploymentMode = opts?.deploymentMode;
+  const heartbeat = opts?.heartbeat ?? heartbeatService(db);
+
+  const buildWakeHandler = () => async (wake: {
+    companyId: string;
+    issueId: string;
+    assigneeAgentId: string;
+    interactionId: string;
+    interactionKind: string;
+    interactionStatus: string;
+    sourceCommentId: string | null;
+    actor: HeadlessActorContext;
+  }) => {
+    await heartbeat.wakeup(wake.assigneeAgentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_commented",
+      payload: {
+        issueId: wake.issueId,
+        interactionId: wake.interactionId,
+        interactionKind: wake.interactionKind,
+        interactionStatus: wake.interactionStatus,
+        sourceCommentId: wake.sourceCommentId,
+        mutation: "interaction",
+      },
+      idempotencyKey: `interaction:${wake.interactionId}:${wake.interactionStatus}`,
+      requestedByActorType: wake.actor.principalType === "agent" ? "agent" : "user",
+      requestedByActorId:
+        wake.actor.principalType === "agent"
+          ? wake.actor.agentId ?? "unknown-agent"
+          : wake.actor.userId ?? "board",
+      contextSnapshot: {
+        issueId: wake.issueId,
+        taskId: wake.issueId,
+        interactionId: wake.interactionId,
+        interactionKind: wake.interactionKind,
+        interactionStatus: wake.interactionStatus,
+        wakeReason: "issue_commented",
+      },
+    });
+  };
 
   router.post("/companies/:companyId/tasks/claim", async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -326,7 +370,9 @@ export function headlessQueuesEventsRoutes(
       deploymentMode,
       "interactions.resolve",
     );
-    const result = await approveOnIssue(db, issue.id, actor, req.body);
+    const result = await approveOnIssue(db, issue.id, actor, req.body, {
+      onWakeAssignee: buildWakeHandler(),
+    });
     res.json(result);
   });
 
@@ -338,7 +384,9 @@ export function headlessQueuesEventsRoutes(
       deploymentMode,
       "interactions.resolve",
     );
-    const result = await rejectOnIssue(db, issue.id, actor, req.body);
+    const result = await rejectOnIssue(db, issue.id, actor, req.body, {
+      onWakeAssignee: buildWakeHandler(),
+    });
     res.json(result);
   });
 
@@ -436,7 +484,6 @@ export function headlessQueuesEventsRoutes(
     let replaying = true;
     let lastSentSeq = parsedFilters.afterSeq;
     const buffered: BoardEventView[] = [];
-    const channelCache = new Map<string, boolean>();
     const issueLabelCache = new Map<
       string,
       { kvLabels: Record<string, string>; tagLabels: string[] }
@@ -446,14 +493,18 @@ export function headlessQueuesEventsRoutes(
     let writeChain = Promise.resolve();
 
     const deliverEvent = async (ev: BoardEventView) => {
+      if (ev.type === "labels.changed" && ev.issueId) {
+        issueLabelCache.delete(ev.issueId);
+      }
       if (closed || ev.seq <= lastSentSeq) return;
+      // Evaluate channel access fresh on live events so revoked channel membership applies immediately.
       const matches = await eventMatchesFiltersAndAccess(
         db,
         companyId,
         actor,
         ev,
         parsedFilters,
-        channelCache,
+        undefined,
         issueLabelCache,
       );
       if (closed || !matches || ev.seq <= lastSentSeq) return;
@@ -463,6 +514,9 @@ export function headlessQueuesEventsRoutes(
 
     const unsubscribe = subscribeCompanyBoardEvents(companyId, (ev) => {
       if (closed) return;
+      if (ev.type === "labels.changed" && ev.issueId) {
+        issueLabelCache.delete(ev.issueId);
+      }
       if (replaying) {
         buffered.push(ev);
         return;
@@ -490,15 +544,28 @@ export function headlessQueuesEventsRoutes(
     res.on("close", cleanup);
 
     try {
-      const missed = await queryBoardEventsAfter(db, companyId, actor, parsedFilters, {
-        limit: 500,
-      });
-      for (const ev of missed) {
-        if (closed) break;
-        if (ev.seq > lastSentSeq) {
-          lastSentSeq = ev.seq;
-          res.write(formatSseFrame(ev));
+      const replayPageSize = 500;
+      let replayCursorSeq = parsedFilters.afterSeq;
+      while (!closed) {
+        const missed = await queryBoardEventsAfter(
+          db,
+          companyId,
+          actor,
+          {
+            ...parsedFilters,
+            afterSeq: replayCursorSeq,
+          },
+          { limit: replayPageSize },
+        );
+        for (const ev of missed) {
+          if (closed) break;
+          replayCursorSeq = Math.max(replayCursorSeq, ev.seq);
+          if (ev.seq > lastSentSeq) {
+            lastSentSeq = ev.seq;
+            res.write(formatSseFrame(ev));
+          }
         }
+        if (missed.length < replayPageSize) break;
       }
       replaying = false;
 

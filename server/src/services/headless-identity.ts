@@ -17,7 +17,11 @@ import { conflict, forbidden, notFound, unauthorized } from "../errors.js";
 import { assertCompanyAccess, boardAccessRequired, getActorInfo } from "../routes/authz.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { createHeadlessAgentInTransaction } from "./agent-lifecycle.js";
-import { resolveHeadlessActor, resolveCompanyAgentIdentityPolicy } from "./headless-common.js";
+import {
+  actionMatchesScopePattern,
+  resolveHeadlessActor,
+  resolveCompanyAgentIdentityPolicy,
+} from "./headless-common.js";
 import { pickAvailableIssuePrefix } from "./issue-prefix.js";
 import { logger } from "../middleware/logger.js";
 
@@ -281,14 +285,31 @@ export function headlessIdentityService(
     if (!isUuidLike(companyId)) {
       throw notFound("Company not found");
     }
-    assertCompanyAccess(req, companyId);
-
-    const keyCompanyId = await resolveBoardKeyCompanyScope(req);
-    if (keyCompanyId && keyCompanyId !== companyId) {
-      throw forbidden("Board API key is scoped to another company", {
-        code: "company_scope_denied",
+    const headlessActor = await resolveHeadlessActor(db, req, companyId, {
+      deploymentMode: resolveDeploymentMode(req),
+      requiredAction: "agents.connect",
+    });
+    if (headlessActor.actorProfile && req.actor.source === "board_key") {
+      throw forbidden("Profile-locked credentials cannot mint registered agent API keys", {
+        code: "profile_locked",
       });
     }
+    if (headlessActor.scopes?.channels && headlessActor.scopes.channels.length >= 0) {
+      throw forbidden("Channel-scoped credentials cannot mint unrestricted agent API keys", {
+        code: "scope_denied",
+      });
+    }
+    if (
+      headlessActor.scopes?.actions &&
+      !headlessActor.scopes.actions.some((pattern) =>
+        actionMatchesScopePattern("agents.connect", pattern),
+      )
+    ) {
+      throw forbidden("Caller scopes do not allow connecting agents", {
+        code: "scope_denied",
+      });
+    }
+    assertCompanyAccess(req, companyId);
 
     const trimmedName = input.name.trim();
     if (!trimmedName) {
@@ -337,6 +358,8 @@ export function headlessIdentityService(
           ? req.actor.userId
           : company.defaultResponsibleUserId ?? "local-board";
       const keyName = `cli-${trimmedName}-${new Date().toISOString().replaceAll(":", "-")}`;
+      const expiresAt =
+        input.ttlSec !== undefined ? new Date(Date.now() + input.ttlSec * 1000) : null;
 
       const [keyRow] = await tx
         .insert(agentApiKeys)
@@ -346,6 +369,7 @@ export function headlessIdentityService(
           name: keyName,
           keyHash,
           responsibleUserId,
+          expiresAt,
         })
         .returning();
 
@@ -383,7 +407,7 @@ export function headlessIdentityService(
           name: keyRow!.name,
           token: rawToken,
           createdAt: keyRow!.createdAt.toISOString(),
-          expiresAt: null,
+          expiresAt: keyRow!.expiresAt ? keyRow!.expiresAt.toISOString() : null,
         },
       };
     });
@@ -413,14 +437,45 @@ export function headlessIdentityService(
     if (!isUuidLike(companyId)) {
       throw notFound("Company not found");
     }
-    assertCompanyAccess(req, companyId);
-
-    const keyCompanyId = await resolveBoardKeyCompanyScope(req);
-    if (keyCompanyId && keyCompanyId !== companyId) {
-      throw forbidden("Board API key is scoped to another company", {
-        code: "company_scope_denied",
+    const headlessActor = await resolveHeadlessActor(db, req, companyId, {
+      deploymentMode: resolveDeploymentMode(req),
+      requiredAction: "company.policy.update",
+    });
+    if (headlessActor.actorProfile && req.actor.source === "board_key") {
+      throw forbidden("Profile-locked credentials cannot update company identity policy", {
+        code: "profile_locked",
       });
     }
+    if (headlessActor.scopes?.channels) {
+      throw forbidden("Channel-scoped credentials cannot update company identity policy", {
+        code: "scope_denied",
+      });
+    }
+    if (
+      headlessActor.scopes?.actions &&
+      !headlessActor.scopes.actions.some((pattern) =>
+        actionMatchesScopePattern("company.policy.update", pattern),
+      )
+    ) {
+      throw forbidden("Caller scopes do not allow updating company identity policy", {
+        code: "scope_denied",
+      });
+    }
+    if (
+      req.actor.source !== "local_implicit" &&
+      !req.actor.isInstanceAdmin &&
+      Array.isArray(req.actor.memberships)
+    ) {
+      const membership = req.actor.memberships.find((item) => item.companyId === companyId);
+      if (
+        !membership ||
+        membership.status !== "active" ||
+        (membership.membershipRole !== "owner" && membership.membershipRole !== "admin")
+      ) {
+        throw forbidden("Owner or admin membership required to update identity policy");
+      }
+    }
+    assertCompanyAccess(req, companyId);
 
     const publications: ActivityPublication[] = [];
     const updated = await db.transaction(async (tx) => {

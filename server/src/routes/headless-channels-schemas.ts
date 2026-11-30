@@ -48,6 +48,9 @@ import {
   publishActivity,
   type ActivityPublication,
 } from "../services/activity-log.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { issueTreeControlService } from "../services/issue-tree-control.js";
+import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
 import {
   buildChannelViews,
   createChannelPost,
@@ -206,13 +209,18 @@ export function headlessChannelsSchemasRoutes(
         requiredChannel: parsed.data.path,
       });
 
+      const publications: ActivityPublication[] = [];
       const view = await db.transaction(async (tx) => {
         const ch = await ensureChannel(tx, companyId, actor, parsed.data, {
           allowUpdateExisting: true,
+          publications,
         });
         const views = await buildChannelViews(tx, companyId, [ch]);
         return views[0]!;
       });
+      for (const pub of publications) {
+        publishActivity(pub);
+      }
 
       res.status(201).json(view);
     },
@@ -620,6 +628,7 @@ export function headlessChannelsSchemasRoutes(
           actor,
           payload: {
             commentId: inserted!.id,
+            body: bodyText.slice(0, 4000),
             blocks: validatedBlocks,
             labels: mergedKvLabels,
             internal: Boolean(b.internal),
@@ -832,7 +841,67 @@ export function headlessChannelsSchemasRoutes(
         const updates: Partial<typeof issues.$inferInsert> = {
           updatedAt: now,
         };
-        if (nextStatus !== undefined) updates.status = nextStatus;
+        const statusChanging = nextStatus !== undefined && nextStatus !== locked.status;
+        const assigneeChanging =
+          nextAssigneeAgentId !== undefined && nextAssigneeAgentId !== locked.assigneeAgentId;
+        if ((statusChanging || assigneeChanging) && locked.claimTokenHash !== null) {
+          const claimToken = extractClaimToken(
+            typeof b.claimToken === "string" ? b.claimToken : undefined,
+            req.header("x-paperclip-claim-token") ?? undefined,
+          );
+          if (
+            actor.principalType === "agent" &&
+            !verifyClaimToken(locked.claimTokenHash, claimToken)
+          ) {
+            throw conflict("claim_lost", {
+              code: "claim_lost",
+              currentEpoch: Number(locked.claimEpoch ?? 0),
+              status: locked.status,
+            });
+          }
+          const leavesActiveClaim =
+            (nextStatus !== undefined && nextStatus !== "in_progress") ||
+            (nextAssigneeAgentId !== undefined &&
+              nextAssigneeAgentId !== locked.claimHolderAgentId);
+          if (leavesActiveClaim) {
+            await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, locked.id);
+            updates.claimEpoch = Number(locked.claimEpoch ?? 0) + 1;
+            updates.claimTokenHash = null;
+            updates.claimLeasedAt = null;
+            updates.claimLeaseExpiresAt = null;
+            updates.claimHolderAgentId = null;
+            updates.claimHolderUserId = null;
+            updates.claimHolderProfile = null;
+          }
+        }
+        if (
+          statusChanging &&
+          (nextStatus === "in_progress" || nextStatus === "done")
+        ) {
+          const pauseHold = await issueTreeControlService(db).getActivePauseHoldGate(
+            locked.companyId,
+            locked.id,
+          );
+          if (pauseHold) {
+            throw conflict("Issue tree is currently paused", {
+              code: "issue_paused",
+              holdId: pauseHold.holdId,
+              rootIssueId: pauseHold.rootIssueId,
+            });
+          }
+        }
+        if (nextStatus !== undefined) {
+          updates.status = nextStatus;
+          if (nextStatus === "in_progress" && !locked.startedAt) {
+            updates.startedAt = now;
+          } else if (nextStatus === "done" && !locked.completedAt) {
+            updates.completedAt = now;
+          } else if (nextStatus === "blocked") {
+            updates.blockedTransitionAt = now;
+          } else if (nextStatus === "cancelled" && !locked.cancelledAt) {
+            updates.cancelledAt = now;
+          }
+        }
         if (nextPriority !== undefined) updates.priority = nextPriority;
         if (nextScope !== undefined) updates.scope = nextScope;
         if (nextResultSchemaRef !== undefined) {
@@ -1197,6 +1266,8 @@ export function headlessChannelsSchemasRoutes(
         }
       }
 
+      const snapshotCursor = await getLatestCompanyEventCursor(db, companyId);
+
       const hasJsPostFilter =
         readyFilter ||
         Boolean(assigneeProfileFilter) ||
@@ -1285,8 +1356,7 @@ export function headlessChannelsSchemasRoutes(
       });
 
       const items = filteredViews.slice(0, limit);
-      const cursor = await getLatestCompanyEventCursor(db, companyId);
-      res.json({ items, cursor });
+      res.json({ items, cursor: snapshotCursor });
     },
   );
 
@@ -1314,7 +1384,15 @@ export function headlessChannelsSchemasRoutes(
         return;
       }
 
-      if (!explicitThreadView && targetIssue.channelId === null) {
+      const isRestrictedBoardKey =
+        req.actor.source === "board_key" &&
+        Boolean(
+          req.actor.keyScopes?.channels ||
+            (req.actor.keyScopes?.actions &&
+              !req.actor.keyScopes.actions.some((a) => a.trim() === "*")),
+        );
+
+      if (!explicitThreadView && !isRestrictedBoardKey && targetIssue.channelId === null) {
         next();
         return;
       }
@@ -1334,6 +1412,10 @@ export function headlessChannelsSchemasRoutes(
         if (ch) {
           await assertChannelAccess(db, ch, actor);
         }
+      } else if (actor.scopes?.channels) {
+        throw forbidden("Caller scopes do not allow reading non-channel issues", {
+          code: "scope_denied",
+        });
       }
 
       const [issueView, commentRows, interactionRows, latestCursor] =

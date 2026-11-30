@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS "scheduled_board_posts" (
 ALTER TABLE "board_api_keys" ADD COLUMN IF NOT EXISTS "company_id" uuid;--> statement-breakpoint
 ALTER TABLE "board_api_keys" ADD COLUMN IF NOT EXISTS "locked_profile" text;--> statement-breakpoint
 ALTER TABLE "board_api_keys" ADD COLUMN IF NOT EXISTS "scopes" jsonb;--> statement-breakpoint
+ALTER TABLE "agent_api_keys" ADD COLUMN IF NOT EXISTS "expires_at" timestamp with time zone;--> statement-breakpoint
 ALTER TABLE "cli_auth_challenges" ADD COLUMN IF NOT EXISTS "challenge_kind" text DEFAULT 'board' NOT NULL;--> statement-breakpoint
 ALTER TABLE "cli_auth_challenges" ADD COLUMN IF NOT EXISTS "requested_agent_name" text;--> statement-breakpoint
 ALTER TABLE "cli_auth_challenges" ADD COLUMN IF NOT EXISTS "requested_agent_role" text;--> statement-breakpoint

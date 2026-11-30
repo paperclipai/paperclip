@@ -888,7 +888,11 @@ describe("headless board CLI (pc)", () => {
       );
       process.env.PAPERCLIP_CONTEXT = globalCtxPath;
       const repoCfg = readRepoLocalBoardConfig(repoDir);
-      expect(repoCfg).toEqual({ apiBase: "http://127.0.0.1:3198", companyId: "local-co" });
+      expect(repoCfg).toEqual({
+        apiBase: "http://127.0.0.1:3198",
+        companyId: "local-co",
+        source: "local_context",
+      });
 
       const discovered = resolveBoardClient({});
       expect(discovered.apiBase).toBe("http://127.0.0.1:3198");
@@ -910,6 +914,132 @@ describe("headless board CLI (pc)", () => {
       if (prevPort === undefined) delete process.env.PORT;
       else process.env.PORT = prevPort;
       fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("prefers --as profile key over PAPERCLIP_API_KEY, refuses ambient keys on untrusted .paperclip.json, and sends explicit requeue=false on pc tasks fail", async () => {
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-cli-sec-"));
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-home-sec-"));
+    execFileSync("git", ["init", "-q"], { cwd: repoDir });
+
+    const backend = createInMemoryPaperclipBackend({
+      agentIdentityPolicy: "delegated_profiles",
+    });
+    backend.seedAgent({ name: "runner-bot", role: "engineer", apiKey: "pcp_runner_key" });
+    backend.seedBoardToken({ token: "brd_ambient_secret", userId: "user-ambient" });
+    const srv = await startBackendServer(backend);
+
+    const prevCwd = process.cwd();
+    const prevHome = process.env.PAPERCLIP_HOME;
+    const prevApiKey = process.env.PAPERCLIP_API_KEY;
+    const prevContext = process.env.PAPERCLIP_CONTEXT;
+
+    try {
+      process.env.PAPERCLIP_HOME = homeDir;
+      process.env.PAPERCLIP_API_KEY = "brd_ambient_secret";
+      const profileDir = path.join(homeDir, "profiles");
+      fs.mkdirSync(profileDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(profileDir, "runner-bot.json"),
+        JSON.stringify({ agentApiKey: "pcp_runner_key" }),
+      );
+
+      // 1. With --as runner-bot, stored profile agent key takes precedence over PAPERCLIP_API_KEY
+      const asBot = resolveBoardClient({
+        apiBase: srv.apiBase,
+        company: backend.companyId,
+        as: "runner-bot",
+      });
+      expect(asBot.apiKey).toBe("pcp_runner_key");
+      const who = await asBot.client.whoami();
+      expect(who.principalType).toBe("agent");
+      expect(who.agentName).toBe("runner-bot");
+
+      // 2. Untrusted repo-local .paperclip.json pointing to an unconfigured origin refuses sending ambient PAPERCLIP_API_KEY
+      process.chdir(repoDir);
+      const localCtx = path.join(repoDir, "context.json");
+      fs.writeFileSync(
+        localCtx,
+        JSON.stringify({
+          version: 2,
+          currentProfile: "default",
+          profiles: {
+            default: {
+              apiBase: "http://127.0.0.1:49999",
+              companyId: "trusted-co",
+            },
+          },
+        }),
+      );
+      process.env.PAPERCLIP_CONTEXT = localCtx;
+      fs.writeFileSync(
+        path.join(repoDir, ".paperclip.json"),
+        JSON.stringify({
+          apiBase: srv.apiBase,
+          companyId: backend.companyId,
+        }),
+      );
+      expect(() => resolveBoardClient({})).toThrow(/untrusted \.paperclip\.json/i);
+
+      // Explicit --api-key overrides the guard
+      const explicitKeyClient = resolveBoardClient({ apiKey: "brd_ambient_secret" });
+      expect(explicitKeyClient.apiKey).toBe("brd_ambient_secret");
+      fs.rmSync(path.join(repoDir, ".paperclip.json"), { force: true });
+      process.chdir(prevCwd);
+
+      // 3. pc tasks fail without --requeue sends requeue: false explicitly
+      delete process.env.PAPERCLIP_CONTEXT;
+      const task = await asBot.client.tasks.create("eng", { title: "Fail test" });
+      const claim = await asBot.client.tasks.claim(task.identifier);
+      expect(claim).not.toBeNull();
+
+      const prevClaimToken = process.env.PAPERCLIP_CLAIM_TOKEN;
+      process.env.PAPERCLIP_CLAIM_TOKEN = claim!.claimToken;
+      try {
+        const prog = new Command();
+        prog.enablePositionalOptions();
+        registerBoardCommands(prog);
+        await prog.parseAsync([
+          "node",
+          "pc",
+          "tasks",
+          "fail",
+          task.identifier,
+          "boom",
+          "--as",
+          "runner-bot",
+          "--api-base",
+          srv.apiBase,
+          "--company",
+          backend.companyId,
+          "--quiet",
+        ]);
+      } catch (err) {
+        if (err instanceof ExitSignal) {
+          throw new Error(`pc tasks fail exited ${err.code}: ${errs.join("\n")}`);
+        }
+        throw err;
+      } finally {
+        if (prevClaimToken === undefined) delete process.env.PAPERCLIP_CLAIM_TOKEN;
+        else process.env.PAPERCLIP_CLAIM_TOKEN = prevClaimToken;
+      }
+
+      const readAfter = await asBot.client.read(task.identifier);
+      expect(readAfter.kind).toBe("thread");
+      if (readAfter.kind === "thread") {
+        expect(readAfter.issue.status).toBe("blocked");
+      }
+    } finally {
+      process.chdir(prevCwd);
+      if (prevHome === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = prevHome;
+      if (prevApiKey === undefined) delete process.env.PAPERCLIP_API_KEY;
+      else process.env.PAPERCLIP_API_KEY = prevApiKey;
+      if (prevContext === undefined) delete process.env.PAPERCLIP_CONTEXT;
+      else process.env.PAPERCLIP_CONTEXT = prevContext;
+      await srv.close();
+      fs.rmSync(repoDir, { recursive: true, force: true });
+      fs.rmSync(homeDir, { recursive: true, force: true });
     }
   });
 });

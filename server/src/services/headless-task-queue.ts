@@ -34,6 +34,10 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { issueTreeControlService } from "./issue-tree-control.js";
+import {
+  validateSchemaBlocks,
+} from "./headless-schemas.js";
 import {
   appendBoardEvent,
   assertChannelAccess,
@@ -395,6 +399,18 @@ export async function claimTask(
           });
         }
 
+        const activePauseHold = await issueTreeControlService(db).getActivePauseHoldGate(
+          companyId,
+          fresh.id,
+        );
+        if (activePauseHold) {
+          throw conflict("Issue tree is currently paused", {
+            code: "issue_paused",
+            holdId: activePauseHold.holdId,
+            rootIssueId: activePauseHold.rootIssueId,
+          });
+        }
+
         lockedIssue = fresh;
       } else {
         // Ready pool pop via FOR UPDATE SKIP LOCKED
@@ -462,6 +478,22 @@ export async function claimTask(
               AND ir.related_issue_id = i.id
               AND ir.type = 'blocks'
               AND bi.status NOT IN ('done', 'cancelled')
+          )`,
+          sql`NOT EXISTS (
+            WITH RECURSIVE tree_anc(id, parent_id, depth) AS (
+              SELECT i.id, i.parent_id, 1
+              UNION ALL
+              SELECT p.id, p.parent_id, tree_anc.depth + 1
+              FROM tree_anc
+              JOIN issues p ON p.id = tree_anc.parent_id AND p.company_id = i.company_id
+              WHERE tree_anc.depth < 32
+            )
+            SELECT 1
+            FROM tree_anc
+            JOIN issue_tree_holds h ON h.root_issue_id = tree_anc.id
+            WHERE h.company_id = i.company_id
+              AND h.status = 'active'
+              AND h.mode = 'pause'
           )`,
         ];
 
@@ -836,10 +868,12 @@ export async function releaseTaskClaim(
     const now = new Date();
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
 
+    const nextEpoch = Number(issue.claimEpoch ?? 0) + 1;
     const [updated] = await tx
       .update(issues)
       .set({
         status: "todo",
+        claimEpoch: nextEpoch,
         claimTokenHash: null,
         claimLeasedAt: null,
         claimLeaseExpiresAt: null,
@@ -960,7 +994,12 @@ export async function completeTaskClaim(
           status: issue.status,
         });
       }
-    } else if (!epochMatches || issue.status === "done" || issue.status === "cancelled") {
+    } else if (
+      token !== undefined ||
+      !epochMatches ||
+      issue.status === "done" ||
+      issue.status === "cancelled"
+    ) {
       throw conflict("claim_lost", {
         code: "claim_lost",
         currentEpoch: Number(issue.claimEpoch ?? 0),
@@ -968,15 +1007,29 @@ export async function completeTaskClaim(
       });
     }
 
-    const schemaRef = input.resultSchema ?? issue.resultSchemaRef ?? null;
-    const schemaBlocks: SchemaBlock[] = [...(input.blocks ?? [])];
+    if (
+      issue.resultSchemaRef &&
+      input.resultSchema &&
+      input.resultSchema.trim().toLowerCase() !== issue.resultSchemaRef.trim().toLowerCase()
+    ) {
+      throw conflict(
+        `Task requires result schema '${issue.resultSchemaRef}' and cannot be overridden with '${input.resultSchema}'`,
+        {
+          code: "result_schema_mismatch",
+          requiredResultSchema: issue.resultSchemaRef,
+        },
+      );
+    }
+
+    const schemaRef = issue.resultSchemaRef ?? input.resultSchema ?? null;
+    const rawSchemaBlocks: SchemaBlock[] = [...(input.blocks ?? [])];
     if (input.data && schemaRef) {
       const parsedRef = parseSchemaRef(schemaRef);
-      const alreadyHasBlock = schemaBlocks.some(
+      const alreadyHasBlock = rawSchemaBlocks.some(
         (b) => b.schema === parsedRef.name && b.version === parsedRef.version,
       );
       if (!alreadyHasBlock) {
-        schemaBlocks.push({
+        rawSchemaBlocks.push({
           schema: parsedRef.name,
           version: parsedRef.version,
           data: input.data,
@@ -1000,7 +1053,7 @@ export async function completeTaskClaim(
 
       const payloadToValidate =
         input.data ??
-        schemaBlocks.find(
+        rawSchemaBlocks.find(
           (b) => b.schema === parsedRef.name && b.version === parsedRef.version,
         )?.data;
 
@@ -1021,6 +1074,11 @@ export async function completeTaskClaim(
         });
       }
     }
+
+    const schemaBlocks =
+      rawSchemaBlocks.length > 0
+        ? await validateSchemaBlocks(tx as unknown as Db, issue.companyId, rawSchemaBlocks)
+        : [];
 
     const commentText = (input.message ?? input.comment)?.trim() || "";
     if (commentText || schemaBlocks.length > 0 || input.prUrl) {
@@ -1118,6 +1176,12 @@ export async function completeTaskClaim(
     if (dependentLinks.length > 0) {
       const dependentIds = Array.from(
         new Set(dependentLinks.map((d) => d.relatedIssueId)),
+      ).sort();
+      await tx.execute(
+        sql`SELECT id FROM issues WHERE company_id = ${issue.companyId} AND id IN (${sql.join(
+          dependentIds.map((id) => sql`${id}`),
+          sql`, `,
+        )}) ORDER BY id FOR UPDATE`,
       );
       const dependentRows = await tx
         .select()

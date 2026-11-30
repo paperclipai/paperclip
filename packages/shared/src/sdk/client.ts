@@ -158,7 +158,7 @@ function createHandle(state: InternalClientState): PaperclipHandle {
       const profileCfg = readStoredProfile(state.profile, state.homeDir);
       const profileKey = extractProfileApiKey(profileCfg);
       if (profileKey) {
-        token = profileKey;
+        token = state.explicitApiKey ?? profileKey;
       } else {
         sendProfileHeader = true;
       }
@@ -565,6 +565,39 @@ function createHandle(state: InternalClientState): PaperclipHandle {
           typeof input === "string"
             ? { ...(maybeOpts ?? {}), text: input }
             : { ...(input ?? {}) };
+        if (opts.needs && opts.needs.length > 0) {
+          const batch = await requestJson<BatchCreateIssuesResult>(
+            `/api/companies/${encodeURIComponent(companyId)}/issues/batch`,
+            {
+              method: "POST",
+              body: JSON.stringify({
+                channel: channelOrId,
+                ...(opts.projectId !== undefined ? { projectId: opts.projectId } : {}),
+                ...(opts.board !== undefined ? { board: opts.board } : {}),
+                ...(opts.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {}),
+                tasks: [
+                  {
+                    ...(opts.title !== undefined ? { title: opts.title } : {}),
+                    ...(opts.text !== undefined ? { text: opts.text } : {}),
+                    ...(opts.description !== undefined ? { description: opts.description } : {}),
+                    ...(opts.priority !== undefined ? { priority: opts.priority } : {}),
+                    ...(opts.labels !== undefined ? { labels: opts.labels } : {}),
+                    ...(opts.tagLabels !== undefined ? { tagLabels: opts.tagLabels } : {}),
+                    ...(opts.for !== undefined ? { for: opts.for } : {}),
+                    ...(opts.assigneeAgentId !== undefined
+                      ? { assigneeAgentId: opts.assigneeAgentId }
+                      : {}),
+                    ...(opts.resultSchema !== undefined ? { resultSchema: opts.resultSchema } : {}),
+                    ...(opts.blocks !== undefined ? { blocks: opts.blocks } : {}),
+                    ...(opts.board !== undefined ? { board: opts.board } : {}),
+                    needs: opts.needs,
+                  },
+                ],
+              }),
+            },
+          );
+          return batch.tasks[0]!.issue;
+        }
         return requestJson<HeadlessIssueView>(
           `/api/companies/${encodeURIComponent(companyId)}/channels/posts`,
           {
@@ -831,21 +864,38 @@ function createHandle(state: InternalClientState): PaperclipHandle {
       if (filters.after) params.set("after", filters.after);
 
       const timeoutInput = opts?.timeout ?? filters.timeout;
-      if (timeoutInput !== undefined) {
-        params.set("timeoutMs", String(parseDurationMs(timeoutInput)));
-      }
+      const totalTimeoutMs =
+        timeoutInput !== undefined ? parseDurationMs(timeoutInput) : 60_000;
+      const deadline = Date.now() + Math.max(0, totalTimeoutMs);
+      const SERVER_MAX_WAIT_MS = 120_000;
 
-      const res = await requestRaw(
-        `/api/companies/${encodeURIComponent(companyId)}/events/wait?${params.toString()}`,
-        {
-          method: "GET",
-          signal: opts?.signal,
-        },
-      );
-      if (res.status === 204) {
-        return null;
+      while (true) {
+        if (opts?.signal?.aborted) {
+          throw new DOMException("The operation was aborted", "AbortError");
+        }
+        const remainingMs =
+          totalTimeoutMs <= 0 ? 0 : Math.max(0, deadline - Date.now());
+        const hopMs =
+          totalTimeoutMs <= 0
+            ? 0
+            : Math.min(Math.max(1, remainingMs), SERVER_MAX_WAIT_MS);
+        const hopParams = new URLSearchParams(params);
+        hopParams.set("timeoutMs", String(hopMs));
+
+        const res = await requestRaw(
+          `/api/companies/${encodeURIComponent(companyId)}/events/wait?${hopParams.toString()}`,
+          {
+            method: "GET",
+            signal: opts?.signal,
+          },
+        );
+        if (res.status !== 204) {
+          return (await res.json()) as BoardEventView;
+        }
+        if (totalTimeoutMs <= 0 || Date.now() >= deadline) {
+          return null;
+        }
       }
-      return (await res.json()) as BoardEventView;
     },
 
     async *events(filters, opts) {

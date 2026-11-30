@@ -21,6 +21,8 @@ import {
   issueComments,
   issueRelations,
   issues,
+  issueThreadInteractions,
+  issueTreeHolds,
   issueWorkProducts,
   reconcileDatabaseWork,
   scheduledBoardPosts,
@@ -44,6 +46,7 @@ import {
 } from "../services/headless-common.js";
 import { createScheduledBoardPostsWorker } from "../services/headless-events-schedules-interactions.js";
 import { createClaimLeaseExpiryWorker } from "../services/headless-task-queue.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -827,5 +830,218 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     } finally {
       await coordinator.stop();
     }
+  });
+
+  it("8. enforces lease fencing on release->complete & ask/confirm, schema overrides, pause holds, and Web UI requeue_on_resolve", async () => {
+    const { company, channel, agent } = await seedCompanyAndChannel("fencing");
+
+    // 1. release followed by complete must fail with 409 claim_lost (even without token or with old token)
+    const releaseTask = await seedTask(company.id, company.issuePrefix, {
+      title: "Release fencing task",
+      channelId: channel.id,
+    });
+    const relClaimRes = await fetch(
+      `${baseUrl}/api/companies/${company.id}/tasks/claim`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-test-actor-type": "agent",
+          "x-test-agent-id": agent.id,
+          "x-test-company-id": company.id,
+        },
+        body: JSON.stringify({ issueId: releaseTask.id }),
+      },
+    );
+    expect(relClaimRes.status).toBe(200);
+    const relClaim = (await relClaimRes.json()) as TaskClaimView;
+
+    // ask without claimToken while task has an active pool lease fails 409 claim_lost
+    const stolenAskRes = await fetch(`${baseUrl}/api/issues/${releaseTask.id}/ask`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-test-actor-type": "agent",
+        "x-test-agent-id": agent.id,
+        "x-test-company-id": company.id,
+      },
+      body: JSON.stringify({ question: "Attempt without claim token" }),
+    });
+    expect(stolenAskRes.status).toBe(409);
+
+    await fetch(`${baseUrl}/api/issues/${releaseTask.id}/claim/release`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-paperclip-claim-token": relClaim.claimToken,
+      },
+      body: JSON.stringify({ claimEpoch: relClaim.claimEpoch }),
+    }).then((r) => expect(r.status).toBe(200));
+
+    const postReleaseComplete = await fetch(
+      `${baseUrl}/api/issues/${releaseTask.id}/claim/complete`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-paperclip-claim-token": relClaim.claimToken,
+        },
+        body: JSON.stringify({ message: "Stale completion" }),
+      },
+    );
+    expect(postReleaseComplete.status).toBe(409);
+
+    // 2. resultSchema override on complete is rejected with 409 result_schema_mismatch, and extra invalid block returns 422
+    const schemaTask = await seedTask(company.id, company.issuePrefix, {
+      title: "Strict result schema task",
+      channelId: channel.id,
+      resultSchemaRef: "handoff@1",
+    });
+    const schemaClaimRes = await fetch(
+      `${baseUrl}/api/companies/${company.id}/tasks/claim`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ issueId: schemaTask.id }),
+      },
+    );
+    const schemaClaim = (await schemaClaimRes.json()) as TaskClaimView;
+
+    const overrideRes = await fetch(
+      `${baseUrl}/api/issues/${schemaTask.id}/claim/complete`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-paperclip-claim-token": schemaClaim.claimToken,
+        },
+        body: JSON.stringify({
+          claimEpoch: schemaClaim.claimEpoch,
+          resultSchema: "approval@1",
+          data: { status: "approved" },
+        }),
+      },
+    );
+    expect(overrideRes.status).toBe(409);
+
+    const invalidExtraBlock = await fetch(
+      `${baseUrl}/api/issues/${schemaTask.id}/claim/complete`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-paperclip-claim-token": schemaClaim.claimToken,
+        },
+        body: JSON.stringify({
+          claimEpoch: schemaClaim.claimEpoch,
+          data: { summary: "Done", nextSteps: ["Verify"] },
+          blocks: [{ schema: "approval", version: 1, data: {} }],
+        }),
+      },
+    );
+    expect(invalidExtraBlock.status).toBe(422);
+
+    // 3. Task with active pause hold is excluded from pool claims
+    const pausedTask = await seedTask(company.id, company.issuePrefix, {
+      title: "Paused tree task",
+      channelId: channel.id,
+    });
+    await db.insert(issueTreeHolds).values({
+      companyId: company.id,
+      rootIssueId: pausedTask.id,
+      mode: "pause",
+      status: "active",
+      reason: "Paused by test",
+    });
+
+    const claimPaused = await fetch(
+      `${baseUrl}/api/companies/${company.id}/tasks/claim`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ issueId: pausedTask.id }),
+      },
+    );
+    expect(claimPaused.status).toBe(409);
+
+    // 4. Web UI issueThreadInteractionService acceptInteraction & answerQuestions requeue requeue_on_resolve blocked pool tasks
+    const uiTask = await seedTask(company.id, company.issuePrefix, {
+      title: "Web UI confirm requeue",
+      channelId: channel.id,
+    });
+    const uiClaim = (await (
+      await fetch(`${baseUrl}/api/companies/${company.id}/tasks/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ issueId: uiTask.id }),
+      })
+    ).json()) as TaskClaimView;
+
+    const confirmRes = await fetch(`${baseUrl}/api/issues/${uiTask.id}/confirm`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-paperclip-claim-token": uiClaim.claimToken,
+      },
+      body: JSON.stringify({
+        prompt: "Proceed with UI confirm?",
+        continuationPolicy: "requeue_on_resolve",
+      }),
+    });
+    expect(confirmRes.status).toBe(200);
+    const confirmView = (await confirmRes.json()) as InteractionView;
+
+    const interactionSvc = issueThreadInteractionService(db);
+    await interactionSvc.acceptInteraction(
+      uiTask,
+      confirmView.id,
+      {},
+      { userId: "board-user" },
+    );
+    const [requeuedRow] = await db.select().from(issues).where(eq(issues.id, uiTask.id));
+    expect(requeuedRow?.status).toBe("todo");
+
+    // 5. Multi-question ask rejects collapsing via /approve and resolves via Web UI answerQuestions into todo
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, uiTask.id));
+    const [multiQRow] = await db
+      .insert(issueThreadInteractions)
+      .values({
+        companyId: company.id,
+        issueId: uiTask.id,
+        kind: "ask_user_questions",
+        status: "pending",
+        requestedResolverPolicy: "anyone",
+        effectiveResolverPolicy: "anyone",
+        continuationPolicy: "requeue_on_resolve",
+        payload: {
+          version: 1,
+          questions: [
+            { id: "q1", prompt: "Env?", selectionMode: "single", options: [{ id: "staging", label: "staging" }, { id: "prod", label: "prod" }] },
+            { id: "q2", prompt: "Canary?", selectionMode: "single", options: [{ id: "yes", label: "yes" }, { id: "no", label: "no" }] },
+          ],
+        } as never,
+      })
+      .returning();
+
+    const multiCollapse = await fetch(`${baseUrl}/api/issues/${uiTask.id}/approve`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ interactionId: multiQRow!.id, answer: "staging" }),
+    });
+    expect(multiCollapse.status).toBe(422);
+
+    await interactionSvc.answerQuestions(
+      uiTask,
+      multiQRow!.id,
+      {
+        answers: [
+          { questionId: "q1", optionIds: ["staging"] },
+          { questionId: "q2", optionIds: ["yes"] },
+        ],
+      },
+      { userId: "board-user" },
+    );
+    const [requeuedMulti] = await db.select().from(issues).where(eq(issues.id, uiTask.id));
+    expect(requeuedMulti?.status).toBe("todo");
   });
 });

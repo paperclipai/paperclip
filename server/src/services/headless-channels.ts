@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   and,
   asc,
@@ -58,7 +58,7 @@ import {
   type IssueStatus,
   type SchemaBlock,
 } from "@paperclipai/shared";
-import { badRequest, forbidden, notFound } from "../errors.js";
+import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import {
   logActivity,
   publishActivity,
@@ -308,7 +308,7 @@ export async function ensureChannel(
   companyId: string,
   actor: HeadlessActorContext,
   input: EnsureChannelInput | CreateChannelInput,
-  opts: { allowUpdateExisting?: boolean } = {},
+  opts: { allowUpdateExisting?: boolean; publications?: ActivityPublication[] } = {},
 ): Promise<typeof channels.$inferSelect> {
   const normalized = normalizeChannelPathOrThrow(input.path, {
     allowSubtreePrefix: false,
@@ -349,32 +349,38 @@ export async function ensureChannel(
     });
   }
 
-  // Inherit private visibility if any ancestor channel is private
-  if (visibility === undefined) {
-    const parts = normalized.path.split("/");
-    if (parts.length > 1) {
-      const ancestorPaths: string[] = [];
-      for (let i = 1; i < parts.length; i += 1) {
-        ancestorPaths.push(parts.slice(0, i).join("/"));
-      }
-      const ancestors = await dbOrTx
-        .select()
-        .from(channels)
-        .where(
-          and(
-            eq(channels.companyId, companyId),
-            inArray(channels.path, ancestorPaths),
-            isNull(channels.archivedAt),
-          ),
-        );
-      for (const anc of ancestors) {
-        if (anc.visibility === "private") {
-          await assertChannelAccess(dbOrTx, anc, actor);
-          visibility = "private";
-          break;
-        }
+  // Always check ancestor privacy and access so private parents cannot spawn open children
+  let hasPrivateAncestor = false;
+  const parts = normalized.path.split("/");
+  if (parts.length > 1) {
+    const ancestorPaths: string[] = [];
+    for (let i = 1; i < parts.length; i += 1) {
+      ancestorPaths.push(parts.slice(0, i).join("/"));
+    }
+    const ancestors = await dbOrTx
+      .select()
+      .from(channels)
+      .where(
+        and(
+          eq(channels.companyId, companyId),
+          inArray(channels.path, ancestorPaths),
+          isNull(channels.archivedAt),
+        ),
+      );
+    for (const anc of ancestors) {
+      if (anc.visibility === "private") {
+        await assertChannelAccess(dbOrTx, anc, actor);
+        hasPrivateAncestor = true;
       }
     }
+  }
+  if (hasPrivateAncestor) {
+    if (visibility === "open") {
+      throw forbidden("Cannot create or expose an open channel under a private ancestor", {
+        code: "private_ancestor_required",
+      });
+    }
+    visibility = "private";
   }
 
   const now = new Date();
@@ -402,6 +408,29 @@ export async function ensureChannel(
   if (inserted) {
     if (inserted.visibility === "private") {
       await addChannelCreatorMembership(dbOrTx, companyId, inserted.id, actor);
+    }
+    if (opts.publications) {
+      await logActivity(
+        dbOrTx as unknown as Db,
+        {
+          companyId,
+          actorType: actor.principalType === "agent" ? "agent" : "user",
+          actorId:
+            actor.principalType === "agent"
+              ? actor.agentId!
+              : (actor.userId ?? "local-board"),
+          agentId: actor.agentId,
+          responsibleUserIdOverride: actor.responsibleUserId,
+          action: "channel.created",
+          entityType: "channel",
+          entityId: inserted.id,
+          details: {
+            path: inserted.path,
+            visibility: inserted.visibility,
+          },
+        },
+        opts.publications,
+      );
     }
     return inserted;
   }
@@ -483,6 +512,29 @@ export async function ensureChannel(
       .returning();
     if (updated?.visibility === "private" && existing.visibility !== "private") {
       await addChannelCreatorMembership(dbOrTx, companyId, updated.id, actor);
+    }
+    if (updated && opts.publications) {
+      await logActivity(
+        dbOrTx as unknown as Db,
+        {
+          companyId,
+          actorType: actor.principalType === "agent" ? "agent" : "user",
+          actorId:
+            actor.principalType === "agent"
+              ? actor.agentId!
+              : (actor.userId ?? "local-board"),
+          agentId: actor.agentId,
+          responsibleUserIdOverride: actor.responsibleUserId,
+          action: "channel.updated",
+          entityType: "channel",
+          entityId: updated.id,
+          details: {
+            path: updated.path,
+            visibility: updated.visibility,
+          },
+        },
+        opts.publications,
+      );
     }
     return updated ?? existing;
   }
@@ -732,32 +784,6 @@ export async function createChannelPost(
     ? `headless:${input.idempotencyKey}`
     : null;
 
-  if (originId) {
-    const [existing] = await db
-      .select()
-      .from(issues)
-      .where(
-        and(
-          eq(issues.companyId, companyId),
-          eq(issues.originKind, "manual"),
-          eq(issues.originId, originId),
-        ),
-      )
-      .limit(1);
-    if (existing) {
-      if (existing.channelId) {
-        const [ch] = await db
-          .select()
-          .from(channels)
-          .where(eq(channels.id, existing.channelId))
-          .limit(1);
-        if (ch) await assertChannelAccess(db, ch, actor);
-      }
-      const view = await loadHeadlessIssueView(db, existing.id);
-      return { issue: view, created: false };
-    }
-  }
-
   let resolvedTitle: string;
   let resolvedDescription: string | null;
   const trimmedTitle = input.title?.trim();
@@ -790,11 +816,71 @@ export async function createChannelPost(
     });
   }
 
+  const requestHash = originId
+    ? createHash("sha256")
+        .update(
+          JSON.stringify({
+            channel: normalizedChannel.path,
+            status: requestedStatus,
+            title: resolvedTitle,
+            description: resolvedDescription,
+            projectId: input.projectId ?? null,
+            board: Boolean(input.board),
+            priority: input.priority ?? "medium",
+            for: input.for ?? null,
+            assigneeAgentId: input.assigneeAgentId ?? null,
+            kvLabels: mergedKvLabels,
+            tagLabels: input.tagLabels ?? [],
+            blocks: validatedBlocks,
+            resultSchema: resolvedResultSchemaRef,
+          }),
+        )
+        .digest("hex")
+    : null;
+
+  if (originId) {
+    const [existing] = await db
+      .select()
+      .from(issues)
+      .where(
+        and(
+          eq(issues.companyId, companyId),
+          eq(issues.originKind, "manual"),
+          eq(issues.originId, originId),
+        ),
+      )
+      .limit(1);
+    if (existing) {
+      if (existing.channelId) {
+        const [ch] = await db
+          .select()
+          .from(channels)
+          .where(eq(channels.id, existing.channelId))
+          .limit(1);
+        if (ch) await assertChannelAccess(db, ch, actor);
+      }
+      if (existing.originFingerprint && existing.originFingerprint !== requestHash) {
+        throw conflict(
+          "Idempotency key has already been used for a different payload",
+          {
+            error: "idempotency_conflict",
+            code: "idempotency_conflict",
+          },
+        );
+      }
+      const view = await loadHeadlessIssueView(db, existing.id);
+      return { issue: view, created: false };
+    }
+  }
+
   const publications: ActivityPublication[] = [];
   const committedEvents: BoardEventView[] = [];
 
   const txResult = await db.transaction(async (tx) => {
     if (originId) {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${companyId}), hashtext(${"post:" + originId}))`,
+      );
       const [existingInTx] = await tx
         .select()
         .from(issues)
@@ -807,6 +893,26 @@ export async function createChannelPost(
         )
         .limit(1);
       if (existingInTx) {
+        if (existingInTx.channelId) {
+          const [ch] = await tx
+            .select()
+            .from(channels)
+            .where(eq(channels.id, existingInTx.channelId))
+            .limit(1);
+          if (ch) await assertChannelAccess(tx, ch, actor);
+        }
+        if (
+          existingInTx.originFingerprint &&
+          existingInTx.originFingerprint !== requestHash
+        ) {
+          throw conflict(
+            "Idempotency key has already been used for a different payload",
+            {
+              error: "idempotency_conflict",
+              code: "idempotency_conflict",
+            },
+          );
+        }
         const view = await loadHeadlessIssueView(tx, existingInTx.id);
         return { issue: view, created: false };
       }
@@ -899,6 +1005,7 @@ export async function createChannelPost(
         identifier,
         originKind: "manual",
         originId,
+        originFingerprint: requestHash ?? "default",
         createdAt: now,
         updatedAt: now,
       })
@@ -944,6 +1051,8 @@ export async function createChannelPost(
       identifier,
       actor,
       payload: {
+        title: resolvedTitle,
+        ...(resolvedDescription ? { description: resolvedDescription.slice(0, 4000) } : {}),
         blocks: validatedBlocks,
         labels: mergedKvLabels,
         ...(isReadyTask ? { ready: true } : {}),
@@ -1133,6 +1242,8 @@ export async function listChannelThreads(
     }
   }
 
+  const snapshotCursor = await getLatestCompanyEventCursor(db, companyId);
+
   const baseQuery = db
     .select()
     .from(issues)
@@ -1202,6 +1313,6 @@ export async function listChannelThreads(
     kind: "channel",
     channel: channelDisplay,
     items,
-    cursor: await getLatestCompanyEventCursor(db, companyId),
+    cursor: snapshotCursor,
   };
 }

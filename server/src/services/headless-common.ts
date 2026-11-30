@@ -108,13 +108,47 @@ function channelMatchesScopePattern(channelPath: string, pattern: string): boole
   return channelPath === trimmed;
 }
 
-function actionMatchesScopePattern(action: string, pattern: string): boolean {
+export function actionMatchesScopePattern(action: string, pattern: string): boolean {
   const trimmed = pattern.trim().toLowerCase();
   if (trimmed === "*") return true;
   if (trimmed.endsWith("*")) {
     return action.toLowerCase().startsWith(trimmed.slice(0, -1));
   }
   return action.toLowerCase() === trimmed;
+}
+
+export function channelScopePatternCovers(allowedPattern: string, candidatePattern: string): boolean {
+  const allowed = allowedPattern.trim().toLowerCase().replace(/^#/, "");
+  const candidate = candidatePattern.trim().toLowerCase().replace(/^#/, "");
+  if (allowed === "*" || allowed === "**") return true;
+  if (candidate === "*" || candidate === "**") return false;
+  const candidateIsSubtree = candidate.endsWith("/*") || candidate.endsWith("/");
+  const candidateBase = candidate.replace(/\/\*?$/, "");
+  if (candidateIsSubtree) {
+    const allowedIsSubtree = allowed.endsWith("/*") || allowed.endsWith("/");
+    if (!allowedIsSubtree) return false;
+    const allowedBase = allowed.replace(/\/\*?$/, "");
+    return candidateBase === allowedBase || candidateBase.startsWith(`${allowedBase}/`);
+  }
+  return channelMatchesScopePattern(candidateBase, allowed);
+}
+
+export function actionScopePatternCovers(allowedPattern: string, candidatePattern: string): boolean {
+  const allowed = allowedPattern.trim().toLowerCase();
+  const candidate = candidatePattern.trim().toLowerCase();
+  if (allowed === "*") return true;
+  if (candidate === "*") return false;
+  if (candidate.endsWith("*")) {
+    if (!allowed.endsWith("*")) return false;
+    return candidate.slice(0, -1).startsWith(allowed.slice(0, -1));
+  }
+  return actionMatchesScopePattern(candidate, allowed);
+}
+
+function isReadOnlyHeadlessAction(action?: string): boolean {
+  if (!action) return true;
+  const normalized = action.trim().toLowerCase();
+  return normalized === "read" || normalized.endsWith(".read");
 }
 
 function mergeClientScopes(
@@ -128,9 +162,7 @@ function mergeClientScopes(
   const merged: ClientScopes = {};
   if (keyScopes.channels && headerScopes.channels) {
     merged.channels = headerScopes.channels.filter((ch) =>
-      keyScopes.channels!.some((allowed) =>
-        channelMatchesScopePattern(ch.replace(/\/\*?$/, ""), allowed),
-      ),
+      keyScopes.channels!.some((allowed) => channelScopePatternCovers(allowed, ch)),
     );
   } else if (keyScopes.channels) {
     merged.channels = keyScopes.channels;
@@ -140,7 +172,7 @@ function mergeClientScopes(
 
   if (keyScopes.actions && headerScopes.actions) {
     merged.actions = headerScopes.actions.filter((act) =>
-      keyScopes.actions!.some((allowed) => actionMatchesScopePattern(act, allowed)),
+      keyScopes.actions!.some((allowed) => actionScopePatternCovers(allowed, act)),
     );
   } else if (keyScopes.actions) {
     merged.actions = keyScopes.actions;
@@ -240,22 +272,42 @@ export async function resolveHeadlessActor(
     headerScopes = parsed.data;
   }
 
+  const isReadAction = isReadOnlyHeadlessAction(opts.requiredAction);
+
   if (req.actor.type === "agent") {
     const actorAgentId = req.actor.agentId;
     if (!actorAgentId || req.actor.companyId !== companyId) {
       throw forbidden("Agent does not belong to this company");
+    }
+    const localBoardOnBehalf =
+      deploymentMode === "local_trusted" && req.actor.onBehalfOfUserId === "local-board";
+    if (req.actor.onBehalfOfUserId?.trim() && !localBoardOnBehalf) {
+      const membership = req.actor.onBehalfOfMemberships?.find(
+        (item) => item.companyId === companyId && item.status === "active",
+      );
+      if (!membership) {
+        throw forbidden("Responsible user is unavailable for this company", {
+          code: "RESPONSIBLE_USER_UNAVAILABLE",
+        });
+      }
+      if (!isReadAction && membership.membershipRole === "viewer") {
+        throw forbidden("Responsible user is not authorized for write access", {
+          code: "RESPONSIBLE_USER_UNAUTHORIZED",
+        });
+      }
     }
     const [agentRow] = await db
       .select({
         id: agents.id,
         name: agents.name,
         role: agents.role,
+        status: agents.status,
       })
       .from(agents)
       .where(and(eq(agents.id, actorAgentId), eq(agents.companyId, companyId)));
 
-    if (!agentRow) {
-      throw unauthorized("Authenticated agent record not found");
+    if (!agentRow || agentRow.status === "terminated" || agentRow.status === "pending_approval") {
+      throw unauthorized("Authenticated agent record is unavailable");
     }
 
     const derivedSlug = deriveAgentUrlKey(agentRow.name, agentRow.id);
@@ -302,9 +354,23 @@ export async function resolveHeadlessActor(
   ) {
     throw forbidden("User does not have access to this company");
   }
+  if (!isLocalImplicit && !req.actor.isInstanceAdmin && Array.isArray(req.actor.memberships)) {
+    const membership = req.actor.memberships.find((item) => item.companyId === companyId);
+    if (!membership || membership.status !== "active") {
+      throw forbidden("User does not have active company access");
+    }
+    if (!isReadAction && membership.membershipRole === "viewer") {
+      throw forbidden("Viewer access is read-only");
+    }
+  }
 
-  let keyScopes: ClientScopes | null = null;
-  let lockedProfile: string | null = null;
+  let keyScopes: ClientScopes | null = req.actor.keyScopes ?? null;
+  let lockedProfile: string | null = req.actor.keyLockedProfile?.trim() || null;
+  if (req.actor.source === "board_key" && req.actor.keyCompanyId && req.actor.keyCompanyId !== companyId) {
+    throw forbidden("Board API key is scoped to another company", {
+      code: "company_scope_denied",
+    });
+  }
   if (req.actor.source === "board_key" && req.actor.keyId) {
     const [keyRow] = await db
       .select({
@@ -320,8 +386,8 @@ export async function resolveHeadlessActor(
         code: "company_scope_denied",
       });
     }
-    lockedProfile = keyRow?.lockedProfile?.trim() || null;
-    keyScopes = keyRow?.scopes ?? null;
+    lockedProfile = keyRow?.lockedProfile?.trim() || lockedProfile;
+    keyScopes = keyRow?.scopes ?? keyScopes;
   }
 
   if (
@@ -654,6 +720,10 @@ export async function appendBoardEvent(
       ? input.actor.agentName ?? null
       : null;
   const actorProfile = input.actor.actorProfile ?? null;
+
+  await dbOrTx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtext('board_events'), hashtext(${input.companyId}))`,
+  );
 
   const [inserted] = await dbOrTx
     .insert(boardEvents)

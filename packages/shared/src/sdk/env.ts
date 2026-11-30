@@ -25,6 +25,7 @@ export interface NodeRuntimeEnv {
 }
 
 interface NodeFsLike {
+  existsSync(path: string): boolean;
   readFileSync(path: string, encoding: "utf8"): string;
 }
 
@@ -34,6 +35,7 @@ interface NodeOsLike {
 
 interface NodePathLike {
   join(...parts: string[]): string;
+  resolve(...parts: string[]): string;
 }
 
 export function isNodeRuntime(): boolean {
@@ -74,16 +76,81 @@ function readJsonFileSync<T>(filePath: string): T | null {
   }
 }
 
-export function readStoredContext(homeDirOverride?: string): StoredContextConfig | null {
+function findAncestorContextFile(
+  fs: NodeFsLike,
+  path: NodePathLike,
+): string | null {
+  if (typeof process.cwd !== "function") return null;
+  let current = path.resolve(process.cwd());
+  while (true) {
+    const candidate = path.resolve(current, ".paperclip", "context.json");
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+    const parent = path.resolve(current, "..");
+    if (parent === current) break;
+    current = parent;
+  }
+  return null;
+}
+
+function resolveContextFilePath(homeDirOverride?: string): string | null {
   if (!isNodeRuntime()) return null;
   const os = getNodeBuiltin<NodeOsLike>("os");
   const path = getNodeBuiltin<NodePathLike>("path");
-  if (!os || !path) return null;
+  const fs = getNodeBuiltin<NodeFsLike>("fs");
+  if (!os || !path || !fs) return null;
+  if (!homeDirOverride) {
+    const envContext = process.env?.PAPERCLIP_CONTEXT?.trim();
+    if (envContext) return path.resolve(envContext);
+    const localContext = findAncestorContextFile(fs, path);
+    if (localContext) return localContext;
+  }
   const home = homeDirOverride ?? os.homedir();
   if (!home) return null;
-  return readJsonFileSync<StoredContextConfig>(
-    path.join(home, ".paperclip", "context.json"),
-  );
+  return path.join(home, ".paperclip", "context.json");
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+export function readStoredContext(homeDirOverride?: string): StoredContextConfig | null {
+  const filePath = resolveContextFilePath(homeDirOverride);
+  if (!filePath) return null;
+  const raw = readJsonFileSync<Record<string, unknown>>(filePath);
+  if (!raw) return null;
+
+  // Support both CLI v2 `{ currentProfile, profiles }` and legacy flat context objects
+  const profiles =
+    typeof raw.profiles === "object" && raw.profiles !== null && !Array.isArray(raw.profiles)
+      ? (raw.profiles as Record<string, Record<string, unknown> | undefined>)
+      : null;
+  const currentProfile = nonEmptyString(raw.currentProfile) ?? nonEmptyString(raw.profile);
+  const selected =
+    profiles && currentProfile
+      ? profiles[currentProfile] ?? profiles.default
+      : profiles
+        ? profiles.default
+        : null;
+
+  const profileEnvVar = nonEmptyString(selected?.apiKeyEnvVarName);
+  const envVarToken =
+    profileEnvVar && typeof process !== "undefined"
+      ? nonEmptyString(process.env?.[profileEnvVar])
+      : undefined;
+
+  return {
+    apiBase: nonEmptyString(selected?.apiBase) ?? nonEmptyString(raw.apiBase),
+    apiUrl: nonEmptyString(raw.apiUrl),
+    apiKey:
+      nonEmptyString(raw.apiKey) ??
+      envVarToken,
+    token: nonEmptyString(raw.token),
+    companyId: nonEmptyString(selected?.companyId) ?? nonEmptyString(raw.companyId),
+    defaultCompanyId: nonEmptyString(raw.defaultCompanyId),
+    profile: nonEmptyString(raw.profile) ?? nonEmptyString(selected?.agentName),
+  };
 }
 
 export function readStoredProfile(
@@ -94,7 +161,10 @@ export function readStoredProfile(
   const os = getNodeBuiltin<NodeOsLike>("os");
   const path = getNodeBuiltin<NodePathLike>("path");
   if (!os || !path) return null;
-  const home = homeDirOverride ?? os.homedir();
+  const home =
+    homeDirOverride ??
+    nonEmptyString(process.env?.PAPERCLIP_HOME) ??
+    os.homedir();
   if (!home) return null;
   const safeName = profile.replace(/[^a-zA-Z0-9._-]/g, "");
   if (!safeName) return null;

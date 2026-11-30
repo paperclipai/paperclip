@@ -63,6 +63,11 @@ import {
   badRequest,
   tooManyRequests
 } from "../errors.js";
+import {
+  actionMatchesScopePattern,
+  actionScopePatternCovers,
+  channelScopePatternCovers,
+} from "../services/headless-common.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import { runtimeCanonicalOrigin } from "../services/cloud-runtime-identity.js";
 
@@ -2881,15 +2886,112 @@ export function accessRoutes(
       if (targetCompanyId) {
         assertCompanyAccess(req, targetCompanyId);
       }
-      if (req.actor.source === "board_key" && req.actor.keyId) {
-        const [callingKey] = await db
-          .select({ companyId: boardApiKeys.companyId })
-          .from(boardApiKeys)
-          .where(eq(boardApiKeys.id, req.actor.keyId));
-        if (callingKey?.companyId && callingKey.companyId !== targetCompanyId) {
-          throw forbidden("Board API key is scoped to another company", {
-            code: "company_scope_denied",
-          });
+      let nextCompanyId = req.body.companyId;
+      let nextLockedProfile = req.body.lockedProfile;
+      let nextScopes = req.body.scopes;
+      if (req.actor.source === "board_key") {
+        let callingKey: {
+          companyId: string | null;
+          lockedProfile: string | null;
+          scopes: { channels?: string[]; actions?: string[] } | null;
+        } | null = null;
+        if (req.actor.keyId) {
+          const [row] = await db
+            .select({
+              companyId: boardApiKeys.companyId,
+              lockedProfile: boardApiKeys.lockedProfile,
+              scopes: boardApiKeys.scopes,
+            })
+            .from(boardApiKeys)
+            .where(eq(boardApiKeys.id, req.actor.keyId));
+          callingKey = row ?? null;
+        }
+        const effectiveCallerCompanyId = callingKey?.companyId ?? req.actor.keyCompanyId ?? null;
+        const effectiveCallerLockedProfile =
+          callingKey?.lockedProfile?.trim() || req.actor.keyLockedProfile?.trim() || null;
+        const effectiveCallerScopes = callingKey?.scopes ?? req.actor.keyScopes ?? null;
+
+        if (effectiveCallerScopes?.actions) {
+          const allowed = effectiveCallerScopes.actions.some((pattern) =>
+            actionMatchesScopePattern("board_keys.create", pattern),
+          );
+          if (!allowed) {
+            throw forbidden("Caller scopes do not allow creating board API keys", {
+              code: "scope_denied",
+            });
+          }
+        }
+        if (effectiveCallerCompanyId) {
+          if (req.body.companyId === null || (targetCompanyId && effectiveCallerCompanyId !== targetCompanyId)) {
+            throw forbidden("Board API key is scoped to another company", {
+              code: "company_scope_denied",
+            });
+          }
+          nextCompanyId = effectiveCallerCompanyId;
+        }
+        if (effectiveCallerLockedProfile) {
+          if (req.body.lockedProfile === null) {
+            throw forbidden("Profile-locked board API key cannot mint an unlocked key", {
+              code: "profile_locked",
+            });
+          }
+          if (
+            req.body.lockedProfile !== undefined &&
+            req.body.lockedProfile.trim().toLowerCase() !==
+              effectiveCallerLockedProfile.toLowerCase()
+          ) {
+            throw forbidden(
+              `Board API key is locked to profile '${effectiveCallerLockedProfile}'`,
+              { code: "profile_locked" },
+            );
+          }
+          nextLockedProfile = effectiveCallerLockedProfile;
+        }
+        if (effectiveCallerScopes) {
+          if (req.body.scopes === null) {
+            throw forbidden("Scoped board API key cannot mint an unrestricted key", {
+              code: "scope_denied",
+            });
+          }
+          if (req.body.scopes === undefined) {
+            nextScopes = effectiveCallerScopes;
+          } else {
+            const requestedScopes = req.body.scopes;
+            if (effectiveCallerScopes.channels) {
+              if (!requestedScopes.channels) {
+                throw forbidden("Child key must retain caller channel restrictions", {
+                  code: "scope_denied",
+                });
+              }
+              const allCovered = requestedScopes.channels.every((ch: string) =>
+                effectiveCallerScopes.channels!.some((allowed) =>
+                  channelScopePatternCovers(allowed, ch),
+                ),
+              );
+              if (!allCovered) {
+                throw forbidden("Child key channels exceed caller key scopes", {
+                  code: "scope_denied",
+                });
+              }
+            }
+            if (effectiveCallerScopes.actions) {
+              if (!requestedScopes.actions) {
+                throw forbidden("Child key must retain caller action restrictions", {
+                  code: "scope_denied",
+                });
+              }
+              const allCovered = requestedScopes.actions.every((act: string) =>
+                effectiveCallerScopes.actions!.some((allowed) =>
+                  actionScopePatternCovers(allowed, act),
+                ),
+              );
+              if (!allCovered) {
+                throw forbidden("Child key actions exceed caller key scopes", {
+                  code: "scope_denied",
+                });
+              }
+            }
+          }
         }
       }
 
@@ -2897,9 +2999,9 @@ export function accessRoutes(
         userId: req.actor.userId,
         name: req.body.name,
         expiresAt: req.body.expiresAt === undefined ? undefined : req.body.expiresAt,
-        ...(req.body.companyId !== undefined ? { companyId: req.body.companyId } : {}),
-        ...(req.body.lockedProfile !== undefined ? { lockedProfile: req.body.lockedProfile } : {}),
-        ...(req.body.scopes !== undefined ? { scopes: req.body.scopes } : {}),
+        ...(nextCompanyId !== undefined ? { companyId: nextCompanyId } : {}),
+        ...(nextLockedProfile !== undefined ? { lockedProfile: nextLockedProfile } : {}),
+        ...(nextScopes !== undefined ? { scopes: nextScopes } : {}),
       });
       const companyIds = await boardAuth.resolveBoardActivityCompanyIds({
         userId: req.actor.userId,
