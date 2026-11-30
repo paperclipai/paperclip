@@ -43,6 +43,153 @@ export interface JsonSchemaValidationResult {
   errors: string[];
 }
 
+const MAX_SCHEMA_REGEX_LENGTH = 512;
+const MAX_SCHEMA_REGEX_INPUT_LENGTH = 16_384;
+
+function readQuantifierSpan(pattern: string, start: number): number | null {
+  const ch = pattern[start];
+  if (ch === "*" || ch === "+" || ch === "?") {
+    return pattern[start + 1] === "?" ? 2 : 1;
+  }
+  if (ch === "{") {
+    const rest = pattern.slice(start);
+    const match = /^\{(\d+)(?:,(\d*))?\}/.exec(rest);
+    if (match) {
+      const len = match[0].length;
+      return pattern[start + len] === "?" ? len + 1 : len;
+    }
+  }
+  return null;
+}
+
+export function assertSafeRegexPattern(pattern: string): void {
+  if (typeof pattern !== "string" || pattern.length > MAX_SCHEMA_REGEX_LENGTH) {
+    throw new Error(
+      `Schema regex pattern exceeds maximum length of ${MAX_SCHEMA_REGEX_LENGTH} characters`,
+    );
+  }
+
+  // Deterministic single-pass structural scan to reject backtracking bombs before RegExp execution.
+  const stack: Array<{ hasQuantifier: boolean; hasAlternation: boolean; length: number }> = [
+    { hasQuantifier: false, hasAlternation: false, length: 0 },
+  ];
+  let inCharClass = false;
+  let lastAtomGroupHasQuantifier = false;
+  let lastAtomGroupHasAlternation = false;
+  let lastWasQuantifier = false;
+
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      const next = pattern[i + 1];
+      if (!next) {
+        throw new Error("Invalid trailing escape in schema regex pattern");
+      }
+      if (!inCharClass && ((next >= "1" && next <= "9") || next === "k")) {
+        throw new Error("Backreferences are not permitted in schema regex patterns");
+      }
+      i += 1;
+      stack[stack.length - 1]!.length += 2;
+      lastAtomGroupHasQuantifier = false;
+      lastAtomGroupHasAlternation = false;
+      lastWasQuantifier = false;
+      continue;
+    }
+
+    if (inCharClass) {
+      if (ch === "]") {
+        inCharClass = false;
+      }
+      stack[stack.length - 1]!.length += 1;
+      continue;
+    }
+
+    if (ch === "[") {
+      inCharClass = true;
+      lastAtomGroupHasQuantifier = false;
+      lastAtomGroupHasAlternation = false;
+      lastWasQuantifier = false;
+      stack[stack.length - 1]!.length += 1;
+      continue;
+    }
+
+    if (ch === "(") {
+      if (pattern[i + 1] === "?") {
+        const afterQ = pattern[i + 2];
+        const afterLt = pattern[i + 3];
+        if (
+          afterQ === "=" ||
+          afterQ === "!" ||
+          (afterQ === "<" && (afterLt === "=" || afterLt === "!"))
+        ) {
+          throw new Error("Lookahead/lookbehind assertions are not permitted in schema regex patterns");
+        }
+      }
+      stack.push({ hasQuantifier: false, hasAlternation: false, length: 0 });
+      lastAtomGroupHasQuantifier = false;
+      lastAtomGroupHasAlternation = false;
+      lastWasQuantifier = false;
+      continue;
+    }
+
+    if (ch === ")") {
+      if (stack.length > 1) {
+        const closed = stack.pop()!;
+        const parent = stack[stack.length - 1]!;
+        if (closed.hasQuantifier) {
+          parent.hasQuantifier = true;
+        }
+        parent.length += closed.length + 2;
+        lastAtomGroupHasQuantifier = closed.hasQuantifier;
+        lastAtomGroupHasAlternation = closed.hasAlternation && closed.length > 0;
+      } else {
+        lastAtomGroupHasQuantifier = false;
+        lastAtomGroupHasAlternation = false;
+      }
+      lastWasQuantifier = false;
+      continue;
+    }
+
+    if (ch === "|") {
+      stack[stack.length - 1]!.hasAlternation = true;
+      lastAtomGroupHasQuantifier = false;
+      lastAtomGroupHasAlternation = false;
+      lastWasQuantifier = false;
+      continue;
+    }
+
+    const qSpan = readQuantifierSpan(pattern, i);
+    if (qSpan !== null) {
+      if (lastWasQuantifier) {
+        throw new Error("Adjacent quantifiers are not permitted in schema regex patterns");
+      }
+      if (lastAtomGroupHasQuantifier) {
+        throw new Error(
+          "Nested quantifiers are not permitted in schema regex patterns",
+        );
+      }
+      if (lastAtomGroupHasAlternation && ch !== "?") {
+        throw new Error(
+          "Repeated alternation groups are not permitted in schema regex patterns",
+        );
+      }
+      stack[stack.length - 1]!.hasQuantifier = true;
+      lastAtomGroupHasQuantifier = false;
+      lastAtomGroupHasAlternation = false;
+      lastWasQuantifier = true;
+      i += qSpan - 1;
+      continue;
+    }
+
+    stack[stack.length - 1]!.length += 1;
+    lastAtomGroupHasQuantifier = false;
+    lastAtomGroupHasAlternation = false;
+    lastWasQuantifier = false;
+  }
+
+  new RegExp(pattern);
+}
+
 function deepEqual(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (typeof a !== typeof b || a === null || b === null) return false;
@@ -131,13 +278,22 @@ function validateNode(
       );
     }
     if (typeof schema.pattern === "string") {
-      try {
-        const re = new RegExp(schema.pattern);
-        if (!re.test(value)) {
-          errors.push(`${path}: string does not match pattern ${schema.pattern}`);
+      if (value.length > MAX_SCHEMA_REGEX_INPUT_LENGTH) {
+        errors.push(
+          `${path}: string length ${value.length} exceeds pattern validation limit ${MAX_SCHEMA_REGEX_INPUT_LENGTH}`,
+        );
+      } else {
+        try {
+          assertSafeRegexPattern(schema.pattern);
+          const re = new RegExp(schema.pattern);
+          if (!re.test(value)) {
+            errors.push(`${path}: string does not match pattern ${schema.pattern}`);
+          }
+        } catch (err) {
+          errors.push(
+            `${path}: invalid or unsafe schema pattern ${schema.pattern}: ${err instanceof Error ? err.message : "invalid pattern"}`,
+          );
         }
-      } catch {
-        errors.push(`${path}: invalid schema pattern ${schema.pattern}`);
       }
     }
   }

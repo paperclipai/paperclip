@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   AGENT_IDENTITY_POLICIES,
   applyKvLabelMutation,
+  assertSafeRegexPattern,
   BOARD_EVENT_TYPES,
   BUILT_IN_COMPANY_SCHEMAS,
   canonicalizeJsonSchema,
@@ -297,5 +298,20 @@ describe("headless contracts", () => {
     expect(OneLineConfirmSchema.safeParse({ prompt: "Drop column?", humanOnly: true }).success).toBe(true);
     expect(SchedulePostSchema.safeParse({ target: "deploys", message: "Ping", in: "5m" }).success).toBe(true);
     expect(SchedulePostSchema.safeParse({ target: "deploys", message: "Missing timing" }).success).toBe(false);
+  });
+
+  it("rejects catastrophic or overly complex regex patterns in JSON schemas", () => {
+    expect(() => assertSafeRegexPattern("^[a-z0-9_-]+$")).not.toThrow();
+    expect(() => assertSafeRegexPattern("^(foo|bar)?$")).not.toThrow();
+    expect(() => assertSafeRegexPattern("^(a+)+$")).toThrow();
+    expect(() => assertSafeRegexPattern("(foo|bar)+")).toThrow();
+    expect(() => assertSafeRegexPattern("(a)\\1+")).toThrow();
+    expect(() => assertSafeRegexPattern("(?=a)a")).toThrow();
+
+    const validation = validateAgainstJsonSchema(
+      { type: "string", pattern: "^(a+)+$" },
+      "aaaaaaaaaaaaaaaaaaaa!",
+    );
+    expect(validation.valid).toBe(false);
   });
 });

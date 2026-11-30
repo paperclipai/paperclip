@@ -1084,5 +1084,69 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
       .query({ channel: "bulk-filter", label: "env=prod", limit: "1" })
       .expect(200);
     expect(threadsRes.body.items.map((t: { id: string }) => t.id)).toEqual([oldMatchId]);
+
+    // 4. ready=true + status=done returns empty list rather than finished tasks
+    await db.insert(issues).values({
+      companyId,
+      channelId: bulkChannelId,
+      title: "Already done",
+      status: "done",
+      scope: "channel",
+      priority: "medium",
+      issueNumber: 5999,
+      identifier: "DONE-5999",
+    });
+    const readyDoneRes = await request(app)
+      .get(`/api/companies/${companyId}/issues`)
+      .set("x-test-user-id", ownerUserId)
+      .query({ channel: "bulk-filter", ready: "true", status: "done" })
+      .expect(200);
+    expect(readyDoneRes.body.items).toEqual([]);
+
+    // 5. Underscore '_' in channel path is NOT a SQL LIKE wildcard during privatization or prefix listing
+    await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "team_a" })
+      .expect(201);
+    const decoyPost = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ channel: "teamxa/public", text: "Unrelated open channel with X instead of _" })
+      .expect(201);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "team_a", visibility: "private" })
+      .expect(201);
+
+    const listTeamA = await request(app)
+      .get(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .query({ prefix: "team_a" })
+      .expect(200);
+    expect(listTeamA.body.items.map((c: { path: string }) => c.path)).toEqual(["team_a"]);
+
+    const peerDecoyRead = await request(app)
+      .get(`/api/issues/${decoyPost.body.identifier}?view=thread`)
+      .set("x-test-user-id", peerUserId)
+      .expect(200);
+    expect(peerDecoyRead.body.issue.channel).toBe("teamxa/public");
+
+    // 6. Custom schema with catastrophic backtracking regex pattern is rejected cleanly with 400
+    await request(app)
+      .post(`/api/companies/${companyId}/schemas`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        ref: "redos-test@1",
+        jsonSchema: {
+          type: "object",
+          properties: {
+            token: { type: "string", pattern: "^(a+)+$" },
+          },
+        },
+      })
+      .expect(400);
   });
 });

@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { companySchemas } from "@paperclipai/db";
 import {
+  assertSafeRegexPattern,
   BUILT_IN_COMPANY_SCHEMAS,
   canonicalizeJsonSchema,
   createCompanySchemaInputSchema,
@@ -161,6 +162,41 @@ export async function getCompanySchema(
   return found;
 }
 
+function assertSafeJsonSchemaPatterns(node: unknown, path = "$"): void {
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i += 1) {
+      assertSafeJsonSchemaPatterns(node[i], `${path}[${i}]`);
+    }
+    return;
+  }
+  if (!node || typeof node !== "object") return;
+  const rec = node as Record<string, unknown>;
+  if (typeof rec.pattern === "string") {
+    try {
+      assertSafeRegexPattern(rec.pattern);
+    } catch (err) {
+      throw badRequest(
+        `${path}.pattern: ${err instanceof Error ? err.message : "Invalid or unsafe regex pattern"}`,
+        {
+          error: "validation_error",
+          code: "validation_error",
+        },
+      );
+    }
+  }
+  if (rec.properties && typeof rec.properties === "object" && !Array.isArray(rec.properties)) {
+    for (const [k, v] of Object.entries(rec.properties as Record<string, unknown>)) {
+      assertSafeJsonSchemaPatterns(v, `${path}.properties.${k}`);
+    }
+  }
+  if (rec.items !== undefined) {
+    assertSafeJsonSchemaPatterns(rec.items, `${path}.items`);
+  }
+  if (rec.additionalProperties && typeof rec.additionalProperties === "object") {
+    assertSafeJsonSchemaPatterns(rec.additionalProperties, `${path}.additionalProperties`);
+  }
+}
+
 export async function createCompanySchema(
   db: Db,
   companyId: string,
@@ -182,6 +218,7 @@ export async function createCompanySchema(
   }
 
   const input = parsedInput.data;
+  assertSafeJsonSchemaPatterns(input.jsonSchema);
   const parsedRef = input.ref
     ? parseSchemaRef(input.ref)
     : parseSchemaRef(`${input.name!}@${input.version!}`);

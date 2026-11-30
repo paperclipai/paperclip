@@ -956,6 +956,7 @@ describe("headless board CLI (pc)", () => {
       expect(who.agentName).toBe("runner-bot");
 
       // 2. Untrusted repo-local .paperclip.json pointing to an unconfigured origin refuses sending ambient PAPERCLIP_API_KEY
+      delete process.env.PAPERCLIP_HOME;
       process.chdir(repoDir);
       const localCtx = path.join(repoDir, "context.json");
       fs.writeFileSync(
@@ -1005,6 +1006,7 @@ describe("headless board CLI (pc)", () => {
       const explicitKeyClient = resolveBoardClient({ apiKey: "brd_ambient_secret" });
       expect(explicitKeyClient.apiKey).toBe("brd_ambient_secret");
       process.chdir(prevCwd);
+      process.env.PAPERCLIP_HOME = homeDir;
 
       // 3. pc tasks fail without --requeue sends requeue: false explicitly
       delete process.env.PAPERCLIP_CONTEXT;

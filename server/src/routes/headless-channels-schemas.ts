@@ -71,7 +71,9 @@ import {
   assertChannelAccess,
   buildSqlIssueLabelFilterCondition,
   canAccessChannel,
+  channelSubtreeCondition,
   enforceHeadlessScopes,
+  findInaccessibleChannelIds,
   getLatestCompanyEventCursor,
   loadHeadlessIssueView,
   loadHeadlessIssueViews,
@@ -1133,10 +1135,7 @@ export function headlessChannelsSchemasRoutes(
               eq(channels.companyId, companyId),
               isNull(channels.archivedAt),
               norm.isSubtreePrefix
-                ? or(
-                    eq(channels.path, norm.path),
-                    like(channels.path, `${norm.path}/%`),
-                  )!
+                ? channelSubtreeCondition(norm.path)
                 : eq(channels.path, norm.path),
             ),
           );
@@ -1216,18 +1215,12 @@ export function headlessChannelsSchemasRoutes(
           .select()
           .from(channels)
           .where(and(eq(channels.companyId, companyId), isNull(channels.archivedAt)));
-        const inaccessibleChannelIds: string[] = [];
-        for (const ch of companyChannels) {
-          let scopeOk = true;
-          try {
-            enforceHeadlessScopes(actor, { channelPath: ch.path });
-          } catch {
-            scopeOk = false;
-          }
-          if (!scopeOk || !(await canAccessChannel(db, ch, actor))) {
-            inaccessibleChannelIds.push(ch.id);
-          }
-        }
+        const inaccessibleChannelIds = await findInaccessibleChannelIds(
+          db,
+          companyId,
+          actor,
+          companyChannels,
+        );
         if (!allowsUnchanneledScope(actor)) {
           conditions.push(isNotNull(issues.channelId));
         }
@@ -1242,7 +1235,8 @@ export function headlessChannelsSchemasRoutes(
       }
       if (statusFilters.length > 0) {
         conditions.push(inArray(issues.status, statusFilters));
-      } else if (readyFilter) {
+      }
+      if (readyFilter) {
         conditions.push(eq(issues.status, "todo"));
       }
       if (explicitHeadless && statusFilters.length === 0 && !readyFilter) {

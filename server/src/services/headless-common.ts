@@ -486,6 +486,102 @@ export async function resolveHeadlessActor(
   return ctx;
 }
 
+export function escapeSqlLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
+export function channelDescendantsCondition(
+  path: string,
+  column: typeof channels.path = channels.path,
+): SQL<boolean> {
+  const pattern = `${escapeSqlLikePattern(path)}/%`;
+  return sql<boolean>`${column} LIKE ${pattern} ESCAPE '\\'`;
+}
+
+export function channelSubtreeCondition(
+  path: string,
+  column: typeof channels.path = channels.path,
+): SQL<boolean> {
+  return or(eq(column, path), channelDescendantsCondition(path, column)) as SQL<boolean>;
+}
+
+export async function findInaccessibleChannelIds(
+  dbOrTx: DbOrTx,
+  companyId: string,
+  actor: HeadlessActorContext,
+  companyChannels: Array<{
+    id: string;
+    companyId: string;
+    path: string;
+    visibility: string;
+    createdByUserId: string | null;
+    createdByAgentId: string | null;
+  }>,
+): Promise<string[]> {
+  if (companyChannels.length === 0) return [];
+  const bypassPrivacy =
+    actor.isInstanceAdmin || actor.principalType === "local_trusted";
+  const privateChannelIds = !bypassPrivacy
+    ? companyChannels.filter((c) => c.visibility === "private").map((c) => c.id)
+    : [];
+
+  const memberChannelIds = new Set<string>();
+  if (privateChannelIds.length > 0 && (actor.agentId || actor.userId)) {
+    const subjectConditions = [];
+    if (actor.agentId) {
+      subjectConditions.push(
+        and(
+          eq(channelAccessMembers.subjectType, "agent"),
+          eq(channelAccessMembers.subjectId, actor.agentId),
+        ),
+      );
+    }
+    if (actor.userId) {
+      subjectConditions.push(
+        and(
+          eq(channelAccessMembers.subjectType, "user"),
+          eq(channelAccessMembers.subjectId, actor.userId),
+        ),
+      );
+    }
+    const rows = await dbOrTx
+      .select({ channelId: channelAccessMembers.channelId })
+      .from(channelAccessMembers)
+      .where(
+        and(
+          eq(channelAccessMembers.companyId, companyId),
+          inArray(channelAccessMembers.channelId, privateChannelIds),
+          or(...subjectConditions),
+        ),
+      );
+    for (const r of rows) {
+      memberChannelIds.add(r.channelId);
+    }
+  }
+
+  const inaccessible: string[] = [];
+  for (const ch of companyChannels) {
+    let scopeOk = true;
+    try {
+      enforceHeadlessScopes(actor, { channelPath: ch.path });
+    } catch {
+      scopeOk = false;
+    }
+    if (!scopeOk) {
+      inaccessible.push(ch.id);
+      continue;
+    }
+    if (ch.visibility !== "private" || bypassPrivacy) continue;
+    const isCreator =
+      (actor.agentId && ch.createdByAgentId === actor.agentId) ||
+      (actor.userId && ch.createdByUserId === actor.userId);
+    if (!isCreator && !memberChannelIds.has(ch.id)) {
+      inaccessible.push(ch.id);
+    }
+  }
+  return inaccessible;
+}
+
 export async function canAccessChannel(
   dbOrTx: DbOrTx,
   channel: {

@@ -386,15 +386,16 @@ export async function createBatchIssuesPlan(
 
     const firstIssueNumber = companyRow!.issueCounter - plan.tasks.length + 1;
 
-    if (channel) {
-      await tx
-        .update(channels)
-        .set({ lastActivityAt: now, updatedAt: now })
-        .where(eq(channels.id, channel.id));
-    }
-
     const createdByKey = new Map<string, typeof issues.$inferSelect>();
     const createdRows: Array<typeof issues.$inferSelect> = [];
+    const pendingEvents: Array<{
+      issueId: string;
+      identifier: string;
+      key: string | null;
+      type: "task.created" | "task.ready";
+      payload: Record<string, unknown>;
+      isTaskCreated?: boolean;
+    }> = [];
     const cursorByIssueId = new Map<string, string>();
     const keyByIssueId = new Map<string, string | null>();
 
@@ -549,14 +550,12 @@ export async function createBatchIssuesPlan(
         publications,
       );
 
-      const createdEvent = await appendBoardEvent(tx, {
-        companyId,
-        type: "task.created",
-        channelId: channel?.id ?? null,
-        channelPath: channel?.path ?? null,
+      pendingEvents.push({
         issueId: inserted!.id,
         identifier,
-        actor,
+        key: task.key ?? null,
+        type: "task.created",
+        isTaskCreated: true,
         payload: {
           key: task.key,
           title: task.title,
@@ -564,25 +563,38 @@ export async function createBatchIssuesPlan(
           blockedByIssueIds: blockerIds,
         },
       });
-      committedEvents.push(createdEvent);
-      let taskCursor = createdEvent.cursor;
 
       if (!hasOpenBlocker && cfg.assigneeAgentId === null) {
-        const readyEvent = await appendBoardEvent(tx, {
-          companyId,
-          type: "task.ready",
-          channelId: channel?.id ?? null,
-          channelPath: channel?.path ?? null,
+        pendingEvents.push({
           issueId: inserted!.id,
           identifier,
-          actor,
+          key: task.key ?? null,
+          type: "task.ready",
           payload: { key: task.key },
         });
-        committedEvents.push(readyEvent);
-        taskCursor = readyEvent.cursor;
       }
+    }
 
-      cursorByIssueId.set(inserted!.id, taskCursor);
+    if (channel) {
+      await tx
+        .update(channels)
+        .set({ lastActivityAt: now, updatedAt: now })
+        .where(eq(channels.id, channel.id));
+    }
+
+    for (const evInput of pendingEvents) {
+      const evt = await appendBoardEvent(tx, {
+        companyId,
+        type: evInput.type,
+        channelId: channel?.id ?? null,
+        channelPath: channel?.path ?? null,
+        issueId: evInput.issueId,
+        identifier: evInput.identifier,
+        actor,
+        payload: evInput.payload,
+      });
+      committedEvents.push(evt);
+      cursorByIssueId.set(evInput.issueId, evt.cursor);
     }
 
     const issueViews = await loadHeadlessIssueViews(tx, createdRows);

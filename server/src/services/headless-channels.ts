@@ -70,6 +70,8 @@ import {
   assertProjectReadAccess,
   buildSqlIssueLabelFilterCondition,
   canAccessChannel,
+  channelDescendantsCondition,
+  channelSubtreeCondition,
   enforceHeadlessScopes,
   getLatestCompanyEventCursor,
   loadHeadlessIssueView,
@@ -507,6 +509,39 @@ export async function ensureChannel(
     }
 
     updates.updatedAt = new Date();
+    const privatizingTree =
+      updates.visibility === "private" && existing.visibility !== "private";
+
+    let childChannels: Array<{ id: string; visibility: string }> = [];
+    let affectedChannelIds: string[] = [];
+    if (privatizingTree) {
+      childChannels = await dbOrTx
+        .select({ id: channels.id, visibility: channels.visibility })
+        .from(channels)
+        .where(
+          and(
+            eq(channels.companyId, companyId),
+            isNull(channels.archivedAt),
+            channelDescendantsCondition(existing.path),
+          ),
+        );
+      affectedChannelIds = [existing.id, ...childChannels.map((c) => c.id)].sort();
+
+      // Lock issues BEFORE locking channels so all transactions share issues -> channels -> board_events lock order.
+      await dbOrTx.execute(
+        sql`SELECT id FROM issues WHERE company_id = ${companyId} AND channel_id IN (${sql.join(
+          affectedChannelIds.map((id) => sql`${id}`),
+          sql`, `,
+        )}) AND visibility <> 'private' ORDER BY id FOR UPDATE`,
+      );
+      await dbOrTx.execute(
+        sql`SELECT id FROM channels WHERE company_id = ${companyId} AND id IN (${sql.join(
+          affectedChannelIds.map((id) => sql`${id}`),
+          sql`, `,
+        )}) ORDER BY id FOR UPDATE`,
+      );
+    }
+
     const [updated] = await dbOrTx
       .update(channels)
       .set(updates)
@@ -514,19 +549,10 @@ export async function ensureChannel(
       .returning();
     if (updated?.visibility === "private" && existing.visibility !== "private") {
       await addChannelCreatorMembership(dbOrTx, companyId, updated.id, actor);
-      const childChannels = await dbOrTx
-        .select({ id: channels.id, visibility: channels.visibility })
-        .from(channels)
-        .where(
-          and(
-            eq(channels.companyId, companyId),
-            isNull(channels.archivedAt),
-            like(channels.path, `${updated.path}/%`),
-          ),
-        );
       const newlyPrivatizedChildIds = childChannels
         .filter((c) => c.visibility !== "private")
-        .map((c) => c.id);
+        .map((c) => c.id)
+        .sort();
       if (newlyPrivatizedChildIds.length > 0) {
         await dbOrTx
           .update(channels)
@@ -536,7 +562,6 @@ export async function ensureChannel(
           await addChannelCreatorMembership(dbOrTx, companyId, childId, actor);
         }
       }
-      const affectedChannelIds = [updated.id, ...childChannels.map((c) => c.id)];
       await dbOrTx
         .update(issues)
         .set({
@@ -711,9 +736,7 @@ export async function listChannels(
     const norm = normalizeChannelPathOrThrow(prefix, {
       allowSubtreePrefix: true,
     });
-    conditions.push(
-      or(eq(channels.path, norm.path), like(channels.path, `${norm.path}/%`))!,
-    );
+    conditions.push(channelSubtreeCondition(norm.path));
   }
 
   const rows = await db
@@ -961,10 +984,6 @@ export async function createChannelPost(
       path: normalizedChannel.path,
     });
     const now = new Date();
-    await tx
-      .update(channels)
-      .set({ lastActivityAt: now, updatedAt: now })
-      .where(eq(channels.id, channel.id));
 
     let projectId: string | null = channel.defaultProjectId ?? null;
     if (input.projectId !== undefined) {
@@ -1051,6 +1070,11 @@ export async function createChannelPost(
         updatedAt: now,
       })
       .returning();
+
+    await tx
+      .update(channels)
+      .set({ lastActivityAt: now, updatedAt: now })
+      .where(eq(channels.id, channel.id));
 
     if (input.tagLabels && input.tagLabels.length > 0) {
       await attachTagLabels(tx, companyId, inserted!.id, input.tagLabels);
@@ -1191,10 +1215,7 @@ export async function listChannelThreads(
         eq(channels.companyId, companyId),
         isNull(channels.archivedAt),
         normalized.isSubtreePrefix
-          ? or(
-              eq(channels.path, normalized.path),
-              like(channels.path, `${normalized.path}/%`),
-            )!
+          ? channelSubtreeCondition(normalized.path)
           : eq(channels.path, normalized.path),
       ),
     );

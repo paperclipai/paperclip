@@ -3436,7 +3436,7 @@ async function withIssueLabels(
     const issueLabels = labelsByIssueId.get(row.id) ?? [];
     return {
       ...row,
-      claimTokenHash: null,
+      ...("claimTokenHash" in row ? { claimTokenHash: null } : {}),
       labels: issueLabels,
       labelIds: issueLabels.map((label) => label.id),
       watchdog: watchdogByIssueId.get(row.id) ?? null,
