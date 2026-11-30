@@ -20,6 +20,18 @@ describe("oauthFailureMessage for dynamic client registration and metadata failu
     expect(message).not.toContain("oauth_");
   });
 
+  it("explains rate limits and temporary upstream statuses during automatic sign-in setup", () => {
+    const rateLimited = oauthFailureMessage("oauth_dynamic_client_registration_failed", null, 429);
+    expect(rateLimited).toMatch(/rate-limited/i);
+    expect(rateLimited).toMatch(/try again/i);
+    expect(rateLimited).not.toMatch(/client ID/i);
+
+    const temporaryError = oauthFailureMessage("oauth_dynamic_client_registration_failed", null, 503);
+    expect(temporaryError).toMatch(/temporary error/i);
+    expect(temporaryError).toMatch(/try again/i);
+    expect(temporaryError).not.toMatch(/client ID/i);
+  });
+
   it("explains invalid DCR response and OAuth metadata failures", () => {
     expect(oauthFailureMessage("oauth_dcr_response_invalid")).toMatch(/invalid response/i);
     expect(oauthFailureMessage("oauth_metadata_failed")).toMatch(/sign-in settings/i);
@@ -73,8 +85,18 @@ describe("oauthStartFailureMessage", () => {
         },
       },
     };
+    const rateLimitedDcrError = {
+      body: {
+        error: "The authorization server failed during client registration.",
+        details: {
+          code: "oauth_dynamic_client_registration_failed",
+          status: 429,
+        },
+      },
+    };
     expect(oauthStartFailureMessage(dcrError, "fallback")).toMatch(/callback URL/i);
     expect(oauthStartFailureMessage(dcrError, "fallback")).toMatch(/allowlist/i);
+    expect(oauthStartFailureMessage(rateLimitedDcrError, "fallback")).toMatch(/rate-limited/i);
     expect(oauthStartFailureMessage({ body: { details: { code: "invalid_grant" } } }, "fallback"))
       .toBe("Your authorization expired or was revoked. Reconnect to continue.");
     expect(oauthStartFailureMessage({ body: { details: { code: "other" } } }, "Server message"))

@@ -1,3 +1,5 @@
+import { isTransientUpstreamHttpStatus } from "@paperclipai/shared";
+
 const DEFAULT_OAUTH_FAILURE_MESSAGE = "Authorization did not complete. Try again when you’re ready.";
 
 const OAUTH_PROVIDER_ERROR_COPY = new Map<string, string>([
@@ -71,7 +73,11 @@ export function readOAuthApiErrorDetails(error: unknown): OAuthApiErrorDetails {
   return { code, providerError, upstreamStatus, connectionId };
 }
 
-export function oauthFailureMessage(code: string | null, providerError?: string | null): string {
+export function oauthFailureMessage(
+  code: string | null,
+  providerError?: string | null,
+  upstreamStatus?: number | null,
+): string {
   const safeProviderError = allowlistedOAuthProviderError(providerError);
   if (code === "oauth_dynamic_client_registration_failed" && safeProviderError === "invalid_redirect_uri") {
     return "The provider rejected Paperclip’s callback URL during automatic sign-in setup. Ask the provider to allowlist Paperclip’s callback URL, or use your own OAuth client ID.";
@@ -89,6 +95,12 @@ export function oauthFailureMessage(code: string | null, providerError?: string 
     case "oauth_redirect_origin_unsupported":
       return "Sign-in returned to a different Paperclip address than the one you started from. Open Paperclip at its usual address and try again.";
     case "oauth_dynamic_client_registration_failed":
+      if (upstreamStatus === 429) {
+        return "The provider rate-limited automatic sign-in setup. Wait a moment and try again.";
+      }
+      if (isTransientUpstreamHttpStatus(upstreamStatus)) {
+        return "The provider reported a temporary error during automatic sign-in setup. Try again shortly.";
+      }
       return "The provider refused Paperclip’s automatic sign-in setup. Ask the provider to allowlist Paperclip’s callback URL, or use your own OAuth client ID.";
     case "oauth_dcr_response_invalid":
       return "The provider returned an invalid response during automatic sign-in setup. Try again or use your own OAuth client ID.";
@@ -111,7 +123,7 @@ export function oauthFailureMessage(code: string | null, providerError?: string 
 }
 
 export function oauthStartFailureMessage(error: unknown, fallback: string): string {
-  const { code, providerError } = readOAuthApiErrorDetails(error);
+  const { code, providerError, upstreamStatus } = readOAuthApiErrorDetails(error);
   if (code === "invalid_grant") {
     return "Your authorization expired or was revoked. Reconnect to continue.";
   }
@@ -120,7 +132,7 @@ export function oauthStartFailureMessage(error: unknown, fallback: string): stri
     || code === "oauth_dcr_response_invalid"
     || code === "oauth_metadata_failed"
   ) {
-    return oauthFailureMessage(code, providerError);
+    return oauthFailureMessage(code, providerError, upstreamStatus);
   }
   return fallback;
 }

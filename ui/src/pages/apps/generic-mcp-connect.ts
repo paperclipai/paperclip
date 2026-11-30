@@ -1,4 +1,10 @@
-import { checkMcpRemoteHeaderName, checkMcpRemoteHeaderValue, mcpRemoteHeaderRejectionMessage, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
+import {
+  checkMcpRemoteHeaderName,
+  checkMcpRemoteHeaderValue,
+  isTransientUpstreamHttpStatus,
+  mcpRemoteHeaderRejectionMessage,
+  paperclipPeerFromMcpUrl,
+} from "@paperclipai/shared";
 import type { ConnectionGrantKind, GenericMcpAuthMode } from "@paperclipai/shared";
 
 /**
@@ -176,6 +182,7 @@ function dynamicClientRegistrationGuidance(
   details?: GenericConnectFailureDetails,
 ): GenericConnectGuidance {
   const providerError = details?.providerError ?? null;
+  const upstreamStatus = details?.upstreamStatus ?? null;
   if (providerError === "invalid_redirect_uri") {
     return {
       title: "This server didn't allow Paperclip's callback URL",
@@ -208,11 +215,18 @@ function dynamicClientRegistrationGuidance(
   if (
     providerError === "server_error"
     || providerError === "temporarily_unavailable"
-    || (typeof details?.upstreamStatus === "number" && details.upstreamStatus >= 500)
+    || isTransientUpstreamHttpStatus(upstreamStatus)
   ) {
+    if (upstreamStatus === 429) {
+      return {
+        title: "The server is rate-limiting sign-in setup",
+        body: "The server asked Paperclip to slow down while setting up sign-in. Wait a moment and try again.",
+        focus: "none",
+      };
+    }
     return {
       title: "The server's sign-in service had an error",
-      body: "The server's sign-in endpoint reported an error while setting up sign-in. Try again shortly, or contact the provider if it keeps happening.",
+      body: "The server's sign-in endpoint reported a temporary error while setting up sign-in. Try again shortly, or contact the provider if it keeps happening.",
       focus: "none",
     };
   }

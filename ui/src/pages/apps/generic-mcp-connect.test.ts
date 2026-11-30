@@ -119,7 +119,7 @@ describe("genericConnectGuidance", () => {
     expect(guidance.body).toContain("client ID");
   });
 
-  it("handles other DCR provider errors, upstream 5xx errors, and manual client codes clearly", () => {
+  it("handles other DCR provider errors, transient HTTP statuses, and manual client codes clearly", () => {
     const metadataRejected = genericConnectGuidance(
       "oauth_dynamic_client_registration_failed",
       "The authorization server rejected Paperclip's registration metadata.",
@@ -150,6 +150,25 @@ describe("genericConnectGuidance", () => {
       { upstreamStatus: 503 },
     );
     expect(upstream5xx.focus).toBe("none");
+
+    const rateLimited = genericConnectGuidance(
+      "oauth_dynamic_client_registration_failed",
+      "The authorization server rate-limited client registration.",
+      { upstreamStatus: 429 },
+    );
+    expect(rateLimited.focus).toBe("none");
+    expect(rateLimited.title).toContain("rate-limiting");
+    expect(rateLimited.body).toContain("Wait a moment and try again");
+
+    for (const status of [408, 425]) {
+      const transient4xx = genericConnectGuidance(
+        "oauth_dynamic_client_registration_failed",
+        "The authorization server failed during client registration.",
+        { upstreamStatus: status },
+      );
+      expect(transient4xx.focus, String(status)).toBe("none");
+      expect(transient4xx.body, String(status)).toContain("Try again shortly");
+    }
 
     const generic4xx = genericConnectGuidance(
       "oauth_dynamic_client_registration_failed",

@@ -53,7 +53,7 @@ export const RETRYABLE_OAUTH_PROVIDER_ERRORS: ReadonlySet<string> = new Set([
   "temporarily_unavailable",
 ]);
 
-const TRANSIENT_UPSTREAM_HTTP_STATUSES: ReadonlySet<number> = new Set([408, 425, 429]);
+export const TRANSIENT_UPSTREAM_HTTP_STATUSES: ReadonlySet<number> = new Set([408, 425, 429]);
 
 export interface UpstreamFailureRetryContext {
   providerError?: string | null;
@@ -64,6 +64,16 @@ export function isUpstreamBadGatewayFailureCode(
   code: string | null | undefined,
 ): boolean {
   return typeof code === "string" && UPSTREAM_BAD_GATEWAY_FAILURE_CODES.has(code);
+}
+
+export function isTransientUpstreamHttpStatus(
+  status: number | null | undefined,
+): boolean {
+  return (
+    typeof status === "number"
+    && Number.isFinite(status)
+    && (status >= 500 || TRANSIENT_UPSTREAM_HTTP_STATUSES.has(status))
+  );
 }
 
 /**
@@ -87,14 +97,9 @@ export function isRetryableUpstreamFailure(
     ? context.status
     : null;
   if (providerError && RETRYABLE_OAUTH_PROVIDER_ERRORS.has(providerError)) return true;
-  if (upstreamStatus !== null && upstreamStatus >= 500) return true;
+  if (isTransientUpstreamHttpStatus(upstreamStatus)) return true;
   if (codes.includes("oauth_dynamic_client_registration_failed")) return false;
-  if (
-    upstreamStatus !== null
-    && upstreamStatus >= 400
-    && upstreamStatus < 500
-    && !TRANSIENT_UPSTREAM_HTTP_STATUSES.has(upstreamStatus)
-  ) {
+  if (upstreamStatus !== null && upstreamStatus >= 400 && upstreamStatus < 500) {
     return false;
   }
   return true;

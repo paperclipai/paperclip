@@ -198,6 +198,19 @@ describe("describeError", () => {
       retryable: true,
     });
 
+    const rateLimitedDcr = apiError(502, {
+      error: "The authorization server rate-limited dynamic client registration.",
+      details: {
+        code: "oauth_dynamic_client_registration_failed",
+        status: 429,
+      },
+    });
+    expect(describeError(rateLimitedDcr, { action: "connect this server" })).toEqual({
+      title: "Couldn't connect this server",
+      body: "The authorization server rate-limited dynamic client registration.",
+      retryable: true,
+    });
+
     const upstream5xx = apiError(502, {
       error: "Remote app returned HTTP 500",
       details: {

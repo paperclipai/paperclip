@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   isRetryableUpstreamFailure,
+  isTransientUpstreamHttpStatus,
   isUpstreamBadGatewayFailureCode,
   NON_RETRYABLE_UPSTREAM_BAD_GATEWAY_CODES,
   UPSTREAM_MCP_OAUTH_FAILURE_CODES,
@@ -17,6 +18,15 @@ describe("upstream failure codes", () => {
     expect(isUpstreamBadGatewayFailureCode("proxy_bad_gateway")).toBe(false);
     expect(isUpstreamBadGatewayFailureCode(null)).toBe(false);
     expect(isUpstreamBadGatewayFailureCode(undefined)).toBe(false);
+  });
+
+  it("identifies transient upstream HTTP statuses", () => {
+    for (const status of [408, 425, 429, 500, 502, 503, 504]) {
+      expect(isTransientUpstreamHttpStatus(status), String(status)).toBe(true);
+    }
+    for (const status of [200, 400, 401, 403, 404, 422, null, undefined, Number.NaN]) {
+      expect(isTransientUpstreamHttpStatus(status), String(status)).toBe(false);
+    }
   });
 
   it("marks permanent upstream rejections as non-retryable", () => {
@@ -58,6 +68,12 @@ describe("upstream failure codes", () => {
         status: 503,
       }),
     ).toBe(true);
+    for (const status of [408, 425, 429]) {
+      expect(
+        isRetryableUpstreamFailure("oauth_dynamic_client_registration_failed", { status }),
+        `DCR HTTP ${status}`,
+      ).toBe(true);
+    }
     expect(
       isRetryableUpstreamFailure("mcp_remote_http_error", { status: 429 }),
     ).toBe(true);
