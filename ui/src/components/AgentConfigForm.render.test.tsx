@@ -237,7 +237,7 @@ describe("AgentConfigForm session replay masking", () => {
     vi.clearAllMocks();
   });
 
-  it("shows expiry when the issued OpenAI code reaches its deadline without a terminal poll", async () => {
+  it("shows expiry for an ended OpenAI session after its code deadline", async () => {
     const container = document.createElement("div");
     const root = createRoot(container);
     roots.push(root);
@@ -255,6 +255,13 @@ describe("AgentConfigForm session replay masking", () => {
         </OnboardingSignInMark.Provider>
       </QueryClientProvider>,
     ));
+    await vi.waitFor(() => expect(container.textContent).toContain("WXYZ-1234"));
+    expect(container.textContent).not.toContain("This sign-in expired.");
+    client.setQueryData(["adapter-login-status", "company-1", "codex_local", "session-1"], {
+      sessionId: "session-1", environmentId: "sandbox-1", status: "failed", prompt: null,
+      expiresAt: new Date(Date.now() - 1).toISOString(),
+      failure: { reason: "login_command_failed", message: null },
+    });
     await vi.waitFor(() => expect(container.textContent).toContain("This sign-in expired."));
     expect(container.textContent).toContain("Retry sign in");
   });

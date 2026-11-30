@@ -3045,20 +3045,20 @@ function DisplayedCodeLoginPanel({
   const session = statusQuery.data ?? startLogin.data ?? null;
   const status = session?.status ?? null;
   const prompt = latchedPrompt;
-  // The transport can close before its final timeout status reaches the board.
-  // Once the issued code reaches its own deadline, only a fresh attempt can use it.
   const [expiredCodeSession, setExpiredCodeSession] = useState<string | null>(null);
   const codeDeadline = statusQuery.data?.expiresAt ??
     (startLogin.data?.sessionId === sessionId ? startLogin.data?.expiresAt : null) ??
     (activeSessionQuery.data?.sessionId === sessionId ? activeSessionQuery.data?.expiresAt : null);
+  const sessionEnded = status === "failed" || status === "cancelled" ||
+    (statusQuery.error instanceof ApiError && statusQuery.error.status === 404);
   useEffect(() => {
     if (chrome !== "onboarding" || !loginActive || !prompt || !sessionId || !codeDeadline ||
-        retrying || status === "authenticated") return;
+        retrying || !sessionEnded) return;
     const remaining = Date.parse(codeDeadline) - Date.now();
     if (!Number.isFinite(remaining)) return;
     const timer = setTimeout(() => setExpiredCodeSession(sessionId), Math.max(0, remaining));
     return () => clearTimeout(timer);
-  }, [chrome, loginActive, prompt, sessionId, codeDeadline, retrying, status]);
+  }, [chrome, loginActive, prompt, sessionId, codeDeadline, retrying, sessionEnded]);
   const codeExpired = Boolean(sessionId && expiredCodeSession === sessionId && status !== "authenticated");
 
   const isTerminal = status ? ADAPTER_LOGIN_TERMINAL_STATUSES.has(status) : false;
