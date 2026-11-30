@@ -249,6 +249,7 @@ export interface ScheduleView {
   untilAt: string | null;
   post: boolean;
   status: "scheduled" | "cancelled" | "completed";
+  cursor?: string;
   createdAt: string;
 }
 

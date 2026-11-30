@@ -2336,7 +2336,7 @@ export function createInMemoryPaperclipBackend(
         return errorResponse(404, "company_not_found", "Company not found");
       }
       const afterRaw = url.searchParams.get("after");
-      const afterSeq = afterRaw ? parseEventCursor(afterRaw) ?? 0 : 0;
+      const afterSeq = afterRaw ? parseEventCursor(afterRaw) ?? 0 : eventSeq;
       const timeoutMs = Number.parseInt(
         url.searchParams.get("timeoutMs") ?? "30000",
         10,

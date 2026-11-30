@@ -135,8 +135,9 @@ export function registerBoardEventCommands(program: Command): void {
             console.log(created.id);
             return;
           }
+          const cursorSuffix = created.cursor ? `, cursor=${created.cursor}` : "";
           console.log(
-            `${pc.green("Scheduled")} ${pc.cyan(created.id)} on ${created.target} (nextRunAt=${created.nextRunAt})`,
+            `${pc.green("Scheduled")} ${pc.cyan(created.id)} on ${created.target} (nextRunAt=${created.nextRunAt}${cursorSuffix})`,
           );
         } catch (err) {
           handleBoardError(err, opts);
@@ -194,7 +195,7 @@ export function registerBoardEventCommands(program: Command): void {
       .option("--event <csv>", "Filter by event type(s)", collectOption, [])
       .option("--label <expr>", "Filter by label expression (repeatable)", collectOption, [])
       .option("--mentions [handle]", "Filter for mentions of handle (or active profile)")
-      .option("--after <cursor>", "Replay events after cursor (evt_...)")
+      .option("--after <cursor>", "Replay events after cursor (evt_0 for all history; defaults to live from now)")
       .action(async (target: string | undefined, opts: TailOptions) => {
         const ac = new AbortController();
         const onSig = () => ac.abort();
@@ -248,7 +249,7 @@ export function registerBoardEventCommands(program: Command): void {
       .option("--event <csv>", "Filter by event type(s)", collectOption, [])
       .option("--label <expr>", "Filter by label expression (repeatable)", collectOption, [])
       .option("--mentions [handle]", "Filter for mentions of handle (or active profile)")
-      .option("--after <cursor>", "Replay events after cursor (evt_...)")
+      .option("--after <cursor>", "Replay events after cursor (evt_0 for all history; defaults to live from now)")
       .option("--timeout <dur>", "Maximum wait duration (e.g. 30m, 10s)", "30m")
       .action(async (target: string | undefined, opts: WaitOptions) => {
         let timedOut = false;

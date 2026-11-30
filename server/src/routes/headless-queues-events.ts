@@ -31,6 +31,7 @@ import {
   confirmOnIssue,
   createSchedule,
   eventMatchesFiltersAndAccess,
+  getCurrentCompanyMaxEventSeq,
   listSchedules,
   parseBoardEventFilters,
   queryBoardEventsAfter,
@@ -549,28 +550,34 @@ export function headlessQueuesEventsRoutes(
     res.on("close", cleanup);
 
     try {
-      const replayPageSize = 500;
-      let replayCursorSeq = parsedFilters.afterSeq;
-      while (!closed) {
-        const missed = await queryBoardEventsAfter(
-          db,
-          companyId,
-          actor,
-          {
-            ...parsedFilters,
-            afterSeq: replayCursorSeq,
-          },
-          { limit: replayPageSize, authActor: req.actor },
-        );
-        for (const ev of missed) {
-          if (closed) break;
-          replayCursorSeq = Math.max(replayCursorSeq, ev.seq);
-          if (ev.seq > lastSentSeq) {
-            lastSentSeq = ev.seq;
-            res.write(formatSseFrame(ev));
+      if (parsedFilters.hasExplicitAfter) {
+        const replayPageSize = 500;
+        let replayCursorSeq = parsedFilters.afterSeq;
+        while (!closed) {
+          const missed = await queryBoardEventsAfter(
+            db,
+            companyId,
+            actor,
+            {
+              ...parsedFilters,
+              afterSeq: replayCursorSeq,
+            },
+            { limit: replayPageSize, authActor: req.actor },
+          );
+          for (const ev of missed) {
+            if (closed) break;
+            replayCursorSeq = Math.max(replayCursorSeq, ev.seq);
+            if (ev.seq > lastSentSeq) {
+              lastSentSeq = ev.seq;
+              res.write(formatSseFrame(ev));
+            }
           }
+          if (missed.length < replayPageSize) break;
         }
-        if (missed.length < replayPageSize) break;
+      } else {
+        const maxSeq = await getCurrentCompanyMaxEventSeq(db, companyId);
+        parsedFilters.afterSeq = maxSeq;
+        lastSentSeq = maxSeq;
       }
       replaying = false;
 

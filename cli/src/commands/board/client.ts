@@ -93,6 +93,11 @@ export function readRepoLocalBoardConfig(cwd = process.cwd()): RepoLocalBoardCon
   const uniqueRoots = [...new Set(roots.map((r) => path.resolve(r)))];
 
   for (const root of uniqueRoots) {
+    const envHome = process.env.PAPERCLIP_HOME?.trim();
+    if (envHome && path.resolve(envHome) !== path.join(root, ".paperclip", "board")) {
+      continue;
+    }
+
     const localContextPath = path.join(root, ".paperclip", "context.json");
     if (fs.existsSync(localContextPath)) {
       try {
@@ -259,7 +264,7 @@ export function resolveBoardClient(opts: BoardCommonOptions): ResolvedBoardClien
   } catch {
     // Allow operating even if context file is absent or unreadable
   }
-  const repoLocal = opts.context ? null : readRepoLocalBoardConfig();
+  const repoLocal = opts.context || opts.dataDir ? null : readRepoLocalBoardConfig();
 
   const explicitApiBase = opts.apiBase?.trim();
   const envApiBase = process.env.PAPERCLIP_API_URL?.trim();
@@ -340,14 +345,18 @@ export function resolveBoardClient(opts: BoardCommonOptions): ResolvedBoardClien
       ? (trustedProfileKey ?? storedBoardKey ?? ambientKey)
       : (ambientKey ?? trustedProfileKey ?? storedBoardKey));
 
+  const repoLocalMatchesApiBase =
+    !repoLocal?.apiBase?.trim() || normalizeApiBase(repoLocal.apiBase.trim()) === apiBase;
+  const contextMatchesApiBase =
+    !contextProfile.apiBase?.trim() || normalizeApiBase(contextProfile.apiBase.trim()) === apiBase;
+
   const company =
     opts.company?.trim() ||
     opts.companyId?.trim() ||
     process.env.PAPERCLIP_COMPANY_ID?.trim() ||
     storedProfile?.companyId?.trim() ||
-    repoLocal?.companyId?.trim() ||
-    repoLocal?.company?.trim() ||
-    contextProfile.companyId?.trim() ||
+    (repoLocalMatchesApiBase ? repoLocal?.companyId?.trim() || repoLocal?.company?.trim() : undefined) ||
+    (contextMatchesApiBase ? contextProfile.companyId?.trim() : undefined) ||
     undefined;
 
   const buildHeaders = (initHeaders?: HeadersInit): Headers => {

@@ -94,8 +94,9 @@ export interface BoardEventFilterInput {
   after?: string;
 }
 
-interface ParsedBoardEventFilters {
+export interface ParsedBoardEventFilters {
   afterSeq: number;
+  hasExplicitAfter: boolean;
   channelNorm: { path: string; isSubtreePrefix: boolean } | null;
   issueUuid: string | null;
   issueIdentifierUpper: string | null;
@@ -181,7 +182,10 @@ function serializeInteractionRow(
   };
 }
 
-function serializeScheduleRow(row: typeof scheduledBoardPosts.$inferSelect): ScheduleView {
+function serializeScheduleRow(
+  row: typeof scheduledBoardPosts.$inferSelect,
+  cursor?: string,
+): ScheduleView {
   return {
     id: row.id,
     companyId: row.companyId,
@@ -192,6 +196,7 @@ function serializeScheduleRow(row: typeof scheduledBoardPosts.$inferSelect): Sch
     untilAt: row.untilAt ? row.untilAt.toISOString() : null,
     post: row.postOnly,
     status: row.status,
+    ...(cursor ? { cursor } : {}),
     createdAt: row.createdAt.toISOString(),
   };
 }
@@ -1142,6 +1147,7 @@ export function parseBoardEventFilters(
   filters: BoardEventFilterInput,
 ): ParsedBoardEventFilters {
   let afterSeq = 0;
+  let hasExplicitAfter = false;
   if (filters.after !== undefined && filters.after.trim() !== "") {
     const parsed = parseEventCursor(filters.after);
     if (parsed === null) {
@@ -1150,6 +1156,7 @@ export function parseBoardEventFilters(
       );
     }
     afterSeq = parsed;
+    hasExplicitAfter = true;
   }
 
   let channelNorm: { path: string; isSubtreePrefix: boolean } | null = null;
@@ -1225,6 +1232,7 @@ export function parseBoardEventFilters(
 
   return {
     afterSeq,
+    hasExplicitAfter,
     channelNorm,
     issueUuid,
     issueIdentifierUpper,
@@ -1233,6 +1241,14 @@ export function parseBoardEventFilters(
     mentionsName,
     schemaFilter,
   };
+}
+
+export async function getCurrentCompanyMaxEventSeq(
+  dbOrTx: DbOrTx,
+  companyId: string,
+): Promise<number> {
+  const cursor = await getLatestCompanyEventCursor(dbOrTx, companyId);
+  return parseEventCursor(cursor) ?? 0;
 }
 
 function serializeBoardEventRow(
@@ -1595,11 +1611,11 @@ export async function waitForBoardEvent(
   let resolveWaiter: ((ev: BoardEventView | null) => void) | null = null;
 
   const unsubscribe = subscribeCompanyBoardEvents(companyId, (ev) => {
-    if (ev.seq <= parsed.afterSeq) return;
     if (checkingInitial) {
       buffered.push(ev);
       return;
     }
+    if (ev.seq <= parsed.afterSeq) return;
     void eventMatchesFiltersAndAccess(
       db,
       companyId,
@@ -1622,12 +1638,16 @@ export async function waitForBoardEvent(
   });
 
   try {
-    const existing = await queryBoardEventsAfter(db, companyId, actor, parsed, {
-      limit: 1,
-      authActor: effectiveAuthActor,
-    });
-    if (existing.length > 0) {
-      return existing[0]!;
+    if (parsed.hasExplicitAfter) {
+      const existing = await queryBoardEventsAfter(db, companyId, actor, parsed, {
+        limit: 1,
+        authActor: effectiveAuthActor,
+      });
+      if (existing.length > 0) {
+        return existing[0]!;
+      }
+    } else {
+      parsed.afterSeq = await getCurrentCompanyMaxEventSeq(db, companyId);
     }
 
     // Drain any events buffered during the initial query while keeping
@@ -1814,10 +1834,11 @@ export async function createSchedule(
       },
     });
 
-    return inserted!;
+    const cursor = await getLatestCompanyEventCursor(tx, companyId);
+    return { row: inserted!, cursor };
   });
 
-  return serializeScheduleRow(row);
+  return serializeScheduleRow(row.row, row.cursor);
 }
 
 export async function listSchedules(

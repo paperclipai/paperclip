@@ -548,7 +548,7 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
 
     // Start waiting for downstream task.ready event
     const waitReadyPromise = fetch(
-      `${baseUrl}/api/companies/${company.id}/events/wait?issueId=${downstream.id}&event=task.ready&timeoutMs=3000`,
+      `${baseUrl}/api/companies/${company.id}/events/wait?issueId=${downstream.id}&event=task.ready&after=${claim.cursor}&timeoutMs=3000`,
     );
 
     // Valid result payload + prUrl -> 200
@@ -675,7 +675,7 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
 
     // Human approve -> resolves interaction, requeues task to todo, emits task.ready
     const waitReady = fetch(
-      `${baseUrl}/api/companies/${company.id}/events/wait?issueId=${task.id}&event=task.ready&timeoutMs=3000`,
+      `${baseUrl}/api/companies/${company.id}/events/wait?issueId=${task.id}&event=task.ready&after=${interaction.cursor}&timeoutMs=3000`,
     );
     const humanApprove = await fetch(
       `${baseUrl}/api/issues/${task.id}/approve`,

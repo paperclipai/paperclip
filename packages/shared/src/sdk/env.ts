@@ -212,8 +212,11 @@ export function readStoredContext(homeDirOverride?: string): StoredContextConfig
     return readTrustedContext(homeDirOverride);
   }
 
-  const repoLocal = findRepoLocalContext(fs, path);
-  if (repoLocal) return repoLocal;
+  const envHome = process.env?.PAPERCLIP_HOME?.trim();
+  if (!envHome) {
+    const repoLocal = findRepoLocalContext(fs, path);
+    if (repoLocal) return repoLocal;
+  }
 
   return readTrustedContext();
 }

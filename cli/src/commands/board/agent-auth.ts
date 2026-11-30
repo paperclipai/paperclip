@@ -16,6 +16,7 @@ interface AgentConnectOptions extends BoardCommonOptions {
   role?: string;
   ttl?: string;
   saveProfile?: string;
+  revealKey?: boolean;
 }
 
 interface AgentLoginOptions extends BoardCommonOptions {
@@ -46,20 +47,34 @@ function shellEscape(value: string): string {
   return value.replace(/'/g, "'\"'\"'");
 }
 
-function buildHeadlessAgentExports(input: {
-  apiBase: string;
-  companyId: string;
-  agentId: string;
-  apiKey: string;
-  profile: string;
-}): string {
-  return [
+function redactApiKeyToken(token: string): string {
+  const prefixMatch = /^([a-z]+_)/i.exec(token.trim());
+  const prefix = prefixMatch ? prefixMatch[1]! : "";
+  return `${prefix}••••••••`;
+}
+
+function buildHeadlessAgentExports(
+  input: {
+    apiBase: string;
+    companyId: string;
+    agentId: string;
+    apiKey: string;
+    profile: string;
+  },
+  opts: { revealKey?: boolean } = {},
+): string {
+  const lines = [
     `export PAPERCLIP_API_URL='${shellEscape(input.apiBase)}'`,
     `export PAPERCLIP_COMPANY_ID='${shellEscape(input.companyId)}'`,
     `export PAPERCLIP_AGENT_ID='${shellEscape(input.agentId)}'`,
-    `export PAPERCLIP_API_KEY='${shellEscape(input.apiKey)}'`,
-    `export PAPERCLIP_PROFILE='${shellEscape(input.profile)}'`,
-  ].join("\n");
+  ];
+  if (opts.revealKey) {
+    lines.push(`export PAPERCLIP_API_KEY='${shellEscape(input.apiKey)}'`);
+  } else {
+    lines.push(`# PAPERCLIP_API_KEY='${redactApiKeyToken(input.apiKey)}' (redacted; stored in local profile)`);
+  }
+  lines.push(`export PAPERCLIP_PROFILE='${shellEscape(input.profile)}'`);
+  return lines.join("\n");
 }
 
 function normalizeAgentRole(rawRole?: string): AgentRole {
@@ -225,6 +240,7 @@ export function registerBoardAgentAuthCommands(agentCmd: Command): void {
       .option("--role <role>", "Agent role (e.g. worker, security, engineer, general)", "general")
       .option("--ttl <duration>", "Key TTL duration (e.g. 7d, 24h)")
       .option("--save-profile <name>", "Local profile filename under ~/.paperclip/profiles/ (defaults to <name>)")
+      .option("--reveal-key", "Print the unredacted PAPERCLIP_API_KEY to stdout")
       .action(async (name: string, opts: AgentConnectOptions) => {
         try {
           const resolved = resolveBoardClient(opts);
@@ -234,7 +250,10 @@ export function registerBoardAgentAuthCommands(agentCmd: Command): void {
             ttl: opts.ttl,
             saveProfile: opts.saveProfile,
           });
-          const exportsText = buildHeadlessAgentExports(result);
+          const exportsText = buildHeadlessAgentExports(result, { revealKey: opts.revealKey });
+          const displayedToken = opts.revealKey
+            ? result.apiKey
+            : redactApiKeyToken(result.apiKey);
           if (resolved.json) {
             console.log(
               JSON.stringify(
@@ -248,7 +267,8 @@ export function registerBoardAgentAuthCommands(agentCmd: Command): void {
                   apiBase: result.apiBase,
                   key: {
                     id: result.keyId ?? null,
-                    token: result.apiKey,
+                    token: displayedToken,
+                    redacted: !opts.revealKey,
                     expiresAt: result.expiresAt ?? null,
                   },
                   exports: exportsText,
