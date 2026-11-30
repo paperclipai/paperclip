@@ -1032,11 +1032,12 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
       failure: null,
     };
 
-    const completed = runLogin({ input, sessionId, lease, base, activity });
+    const completed = runLogin({ input, sessionId, expiresAt, lease, base, activity });
     return { session, completed };
   }
 
   async function runLogin(ctx: {
+    expiresAt: Date;
     input: StartDeviceLoginInput;
     sessionId: string;
     lease: LoginSessionLease;
@@ -1083,7 +1084,7 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
     try {
       const result = await runDeviceLogin(lease.driver, {
         command: profile.command,
-        timeoutMs: profile.timeoutMs,
+        timeoutMs: Math.max(0, Math.min(profile.timeoutMs, ctx.expiresAt.getTime() - now().getTime())),
         // `RunDeviceLoginOptions.parsePrompt` keeps the runner's own required-code
         // prompt shape. The profile parser returns the wider adapter-neutral
         // shape, so this adapts one call's result without widening the runner's

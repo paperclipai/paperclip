@@ -155,6 +155,54 @@ test.describe("Onboarding wizard", () => {
     expect(pageErrors, pageErrors.join("\n")).toHaveLength(0);
   });
 
+  test("the mark and labels keep their size as a single model source collapses", async ({ page }) => {
+    await page.route("**/api/adapters", async (route) => {
+      const response = await route.fetch();
+      const adapters = await response.json();
+      await route.fulfill({ response, json: adapters.map((adapter: { type: string }) =>
+        adapter.type === "codex_local" ? { ...adapter, disabled: true } : adapter,
+      ) });
+    });
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.clock.install();
+    await page.goto("/onboarding");
+    await page.getByPlaceholder("e.g. Northwind Labs").fill(`E2E-Picker-${Date.now()}`);
+    await page.getByRole("button", { name: /^Continue/ }).click();
+    await page.locator("#onboarding-agent-name").fill("Ada");
+    await page.locator("#onboarding-agent-name").press("Enter");
+    await page.getByRole("button", { name: "Use API key instead" }).click();
+    const group = page.getByRole("radiogroup", { name: "Model source" });
+    await expect(group.getByRole("radio")).toHaveCount(1);
+    const source = group.getByRole("radio", { name: /Claude/ });
+    await source.focus();
+    await page.evaluate(() => document.fonts.ready);
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 1000)));
+
+    const content = [source.locator("img"), source.getByText("Claude", { exact: true }), source.getByText("API key", { exact: true })];
+    const measureContent = () => Promise.all(content.map((locator) => locator.evaluate((element) => {
+      const range = document.createRange();
+      if (element instanceof HTMLImageElement) range.selectNode(element);
+      else range.selectNodeContents(element);
+      const { width, height } = range.getBoundingClientRect();
+      return { width, height };
+    })));
+    const tileWidth = () => source.evaluate((element) => element.getBoundingClientRect().width);
+    const resting = await measureContent();
+    const fullWidth = await tileWidth();
+
+    await source.press("Enter");
+    await page.clock.runFor(80);
+    const movingWidth = await tileWidth();
+    const moving = await measureContent();
+    await page.clock.runFor(512);
+    expect(movingWidth).toBeLessThan(fullWidth);
+    expect(movingWidth).toBeGreaterThan(await tileWidth());
+    for (const [index, bounds] of moving.entries()) {
+      expect(bounds.width).toBeCloseTo(resting[index]!.width, 1);
+      expect(bounds.height).toBeCloseTo(resting[index]!.height, 1);
+    }
+  });
+
   test("connect step starts the sign-in when the source is chosen, rather than hiring, when the signal reports no credential", async ({
     page,
   }) => {
@@ -340,7 +388,7 @@ test.describe("Onboarding wizard", () => {
 
     // Nothing before the row is answered: the card is the answer to the tile,
     // and the button has nothing to do until there is a source to do it with.
-    const cardInstruction = page.getByText("then come back and enter authorization code");
+    const cardInstruction = page.getByText("Return to this window and enter the authorization code.");
     await expect(cardInstruction).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Next", exact: true })).toBeDisabled();
 
@@ -351,18 +399,16 @@ test.describe("Onboarding wizard", () => {
     await source.click();
 
     await expect(cardInstruction).toBeVisible({ timeout: 30_000 });
-    // One destination, two ways to it: the card's own link for anyone
-    // finishing in another browser, and the step's button for the flow.
-    const cardLink = page.getByRole("link", { name: /^Sign in to / });
-    await expect(cardLink).toBeVisible({ timeout: 15_000 });
-    await expect(cardLink).toHaveAttribute("href", /claude\.ai\/oauth\/authorize/);
+    const signInButton = page.getByRole("button", { name: "Sign in", exact: true });
+    await expect(signInButton).toBeVisible({ timeout: 15_000 });
+    await expect(signInButton).toBeEnabled();
     await expect.poll(() => persistedAgentStatus).toBe(200);
     const persisted = await page.request.get(`/api/agents/${persistedAgentId}`);
     expect(persisted.ok()).toBe(true);
     expect(await persisted.json()).toMatchObject({ id: persistedAgentId, name: "Ada", defaultEnvironmentId: null });
     await expect(
-      page.getByRole("button", { name: /^Sign in to / }),
-    ).toBeEnabled({ timeout: 15_000 });
+      page.getByRole("button", { name: "Next", exact: true }),
+    ).toBeDisabled({ timeout: 15_000 });
     // No "Use saved login" here: the hire step applies a stored login itself.
     await expect(page.getByRole("button", { name: "Use saved login" })).toHaveCount(0);
     expect(hireCalled).toBe(false);

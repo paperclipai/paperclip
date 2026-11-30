@@ -190,7 +190,7 @@ describe.skipIf(!cloudDist)("customer-success managed agent / Cloud / tenant qua
       );
       await pool.query(
         await readFile(
-          resolve(cloudDist!, "../migrations/0096_customer_success_fleet_queries.sql"),
+          resolve(cloudDist!, "../migrations/0097_customer_success_fleet_queries.sql"),
           "utf8",
         ),
       );
