@@ -149,7 +149,7 @@ pc ask PAP-14 "Which cache eviction policy should auth tokens use?" \
   --choice "lru,ttl-only,no-cache" --human --as worker-1
 ```
 
-Behind the scenes, `pc ask` / `pc confirm` atomically creates a structured interaction card, moves `PAP-14` to `in_review`, and **releases the worker's claim lease** with `continuationPolicy = 'requeue_on_resolve'`.
+Behind the scenes, `pc ask` / `pc confirm` atomically creates a structured interaction card, moves `PAP-14` to `blocked`, and **releases the worker's claim lease** with `continuationPolicy = 'requeue_on_resolve'`.
 
 A human can answer in the Paperclip Web UI (`/<prefix>/issues/PAP-14`) or directly from the terminal:
 

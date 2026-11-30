@@ -251,7 +251,7 @@ export function resolveBoardClient(opts: BoardCommonOptions): ResolvedBoardClien
       ? opts.as.trim() || null
       : process.env.PAPERCLIP_PROFILE?.trim() || null;
 
-  const storedProfile = profile ? readProfileRecord(profile) : null;
+  const rawStoredProfile = profile ? readProfileRecord(profile) : null;
   let contextProfile: { apiBase?: string; companyId?: string; apiKeyEnvVarName?: string } = {};
   try {
     const context = readContext(opts.context);
@@ -263,6 +263,20 @@ export function resolveBoardClient(opts: BoardCommonOptions): ResolvedBoardClien
 
   const explicitApiBase = opts.apiBase?.trim();
   const envApiBase = process.env.PAPERCLIP_API_URL?.trim();
+  const explicitOrRepoApiBase =
+    explicitApiBase ||
+    envApiBase ||
+    repoLocal?.apiBase?.trim() ||
+    undefined;
+
+  const storedProfile =
+    rawStoredProfile &&
+    (!explicitOrRepoApiBase ||
+      !rawStoredProfile.apiBase?.trim() ||
+      normalizeApiBase(rawStoredProfile.apiBase.trim()) === normalizeApiBase(explicitOrRepoApiBase))
+      ? rawStoredProfile
+      : null;
+
   const profileApiBase = storedProfile?.apiBase?.trim();
   const repoPaperclipJsonApiBase =
     !explicitApiBase && !envApiBase && !profileApiBase && repoLocal?.source === "paperclip_json"
@@ -270,10 +284,8 @@ export function resolveBoardClient(opts: BoardCommonOptions): ResolvedBoardClien
       : undefined;
 
   const rawApiBase =
-    explicitApiBase ||
-    envApiBase ||
+    explicitOrRepoApiBase ||
     profileApiBase ||
-    repoLocal?.apiBase?.trim() ||
     contextProfile.apiBase?.trim() ||
     inferApiBaseFromConfig(opts.config);
   const apiBase = normalizeApiBase(rawApiBase);

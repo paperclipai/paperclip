@@ -2,6 +2,23 @@ import fs from "node:fs";
 import path from "node:path";
 import { PaperclipError } from "@paperclipai/shared/sdk";
 import { resolvePaperclipHomeDir } from "../../config/home.js";
+import { detectGitWorkspaceInfo } from "../git-workspace.js";
+
+function resolveEffectiveStoreHome(homeDir?: string): string {
+  if (homeDir) return homeDir;
+  if (process.env.PAPERCLIP_HOME?.trim()) {
+    return resolvePaperclipHomeDir();
+  }
+  const git = detectGitWorkspaceInfo(process.cwd());
+  const roots = Array.from(new Set([...(git ? [git.root] : []), path.resolve(process.cwd())]));
+  for (const root of roots) {
+    const localPaperclipDir = path.join(root, ".paperclip");
+    if (fs.existsSync(path.join(localPaperclipDir, "context.json"))) {
+      return localPaperclipDir;
+    }
+  }
+  return resolvePaperclipHomeDir();
+}
 
 export interface StoredAgentProfileRecord {
   agentId: string;
@@ -72,7 +89,7 @@ function readJsonOrNull<T>(filePath: string): T | null {
 }
 
 export function resolveProfileStorePath(profileName: string, homeDir?: string): string {
-  const baseHome = homeDir ?? resolvePaperclipHomeDir();
+  const baseHome = resolveEffectiveStoreHome(homeDir);
   const safeName = sanitizeSegment(profileName, "profile name");
   return path.join(baseHome, "profiles", `${safeName}.json`);
 }
@@ -121,7 +138,7 @@ export function writeProfileRecord(
 }
 
 export function resolveClaimsCompanyDir(companyId: string, homeDir?: string): string {
-  const baseHome = homeDir ?? resolvePaperclipHomeDir();
+  const baseHome = resolveEffectiveStoreHome(homeDir);
   return path.join(baseHome, "claims", sanitizeFilename(companyId));
 }
 

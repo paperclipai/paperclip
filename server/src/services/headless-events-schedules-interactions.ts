@@ -316,9 +316,13 @@ export async function askOnIssue(
 
     const isClaimedPoolTask =
       issue.claimTokenHash !== null && issue.assigneeAgentId === null;
+    const isUnassignedTask =
+      issue.assigneeAgentId === null &&
+      issue.assigneeUserId === null &&
+      issue.status !== "backlog";
     const continuationPolicy =
       input.continuationPolicy ??
-      (isClaimedPoolTask ? "requeue_on_resolve" : "wake_assignee");
+      (isClaimedPoolTask || isUnassignedTask ? "requeue_on_resolve" : "wake_assignee");
     const resolverPolicy = input.humanOnly ? "human_only" : "anyone";
 
     const payload: AskUserQuestionsPayload = {
@@ -553,11 +557,15 @@ export async function confirmOnIssue(
 
     const isClaimedPoolTask =
       issue.claimTokenHash !== null && issue.assigneeAgentId === null;
+    const isUnassignedTask =
+      issue.assigneeAgentId === null &&
+      issue.assigneeUserId === null &&
+      issue.status !== "backlog";
     const continuationPolicy =
       input.continuationPolicy ??
       (input.wakeOnAccept
         ? "wake_assignee_on_accept"
-        : isClaimedPoolTask
+        : isClaimedPoolTask || isUnassignedTask
           ? "requeue_on_resolve"
           : "wake_assignee");
     const resolverPolicy = input.humanOnly ? "human_only" : "anyone";

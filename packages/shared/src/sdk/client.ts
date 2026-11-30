@@ -1,29 +1,28 @@
-import {
-  parseDurationMs,
-  parseSchemaRef,
-  type BatchCreateIssuesResult,
-  type BoardEventView,
-  type ChannelPage,
-  type ChannelView,
-  type ClientScopes,
-  type CommentView,
-  type CompanyResolutionView,
-  type CompanySchemaView,
-  type CreateChannelInput,
-  type CreateCompanySchemaInput,
-  type HeadlessIssueView,
-  type InteractionView,
-  type KvLabelMutation,
-  type OneLineAskInput,
-  type OneLineConfirmInput,
-  type PlanTaskInput,
-  type SchemaBlock,
-  type SchedulePostInput,
-  type ScheduleView,
-  type TaskClaimView,
-  type TaskCompleteInput,
-  type ThreadDetailView,
-  type WhoAmIView,
+import { parseDurationMs, parseSchemaRef } from "../headless/pure.js";
+import type {
+  BatchCreateIssuesResult,
+  BoardEventView,
+  ChannelPage,
+  ChannelView,
+  ClientScopes,
+  CommentView,
+  CompanyResolutionView,
+  CompanySchemaView,
+  CreateChannelInput,
+  CreateCompanySchemaInput,
+  HeadlessIssueView,
+  InteractionView,
+  KvLabelMutation,
+  OneLineAskInput,
+  OneLineConfirmInput,
+  PlanTaskInput,
+  SchemaBlock,
+  SchedulePostInput,
+  ScheduleView,
+  TaskClaimView,
+  TaskCompleteInput,
+  ThreadDetailView,
+  WhoAmIView,
 } from "../headless/index.js";
 import {
   extractProfileApiKey,
@@ -483,7 +482,7 @@ function createHandle(state: InternalClientState): PaperclipHandle {
     async read(channelOrId, filters) {
       if (isIssueReference(channelOrId)) {
         const res = await requestJson<ThreadDetailView | HeadlessIssueView>(
-          `/api/issues/${encodeURIComponent(channelOrId)}`,
+          `/api/issues/${encodeURIComponent(channelOrId)}?view=thread`,
           { method: "GET" },
         );
         if ("kind" in res && res.kind === "thread") {
@@ -635,6 +634,7 @@ function createHandle(state: InternalClientState): PaperclipHandle {
       async list(filters) {
         const companyId = await resolveCompanyId();
         const params = new URLSearchParams();
+        params.set("headless", "1");
         if (filters?.channel) params.set("channel", filters.channel);
         appendMultiParam(params, "status", filters?.status ?? filters?.state);
         appendMultiParam(params, "label", filters?.label);

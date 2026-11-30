@@ -1,1 +1,1 @@
-export * from "@paperclipai/shared/sdk";
+export * from "@paperclipai/shared/sdk/lite";

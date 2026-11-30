@@ -180,11 +180,8 @@ export async function prepareUpEnvironment(
   }
 
   process.env.PAPERCLIP_OPEN_ON_LISTEN = "false";
-  process.env.PAPERCLIP_BIND = bind;
-  if (bind === "loopback") {
-    process.env.PAPERCLIP_DEPLOYMENT_MODE = "local_trusted";
-    process.env.PAPERCLIP_DEPLOYMENT_EXPOSURE = "private";
-    process.env.HOST = "127.0.0.1";
+  if (bind !== "loopback") {
+    process.env.PAPERCLIP_BIND = bind;
   }
 
   const explicitPort = parseExplicitPort(options.port);

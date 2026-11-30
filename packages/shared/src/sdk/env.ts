@@ -17,6 +17,22 @@ export interface StoredContextConfig {
   profile?: string;
 }
 
+interface MultiProfileContextFile {
+  version?: number;
+  currentProfile?: string;
+  profiles?: Record<
+    string,
+    {
+      apiBase?: string;
+      apiUrl?: string;
+      companyId?: string;
+      apiKey?: string;
+      token?: string;
+      apiKeyEnvVarName?: string;
+    }
+  >;
+}
+
 export interface NodeRuntimeEnv {
   apiBase?: string;
   apiKey?: string;
@@ -35,6 +51,7 @@ interface NodeOsLike {
 
 interface NodePathLike {
   join(...parts: string[]): string;
+  dirname(p: string): string;
   resolve(...parts: string[]): string;
 }
 
@@ -76,81 +93,104 @@ function readJsonFileSync<T>(filePath: string): T | null {
   }
 }
 
-function findAncestorContextFile(
+function normalizeContextRecord(
+  raw: (StoredContextConfig & MultiProfileContextFile & { company?: string }) | null,
+  opts: { allowCredentials?: boolean } = {},
+): StoredContextConfig | null {
+  if (!raw) return null;
+  const allowCreds = opts.allowCredentials !== false;
+  if (raw.profiles && typeof raw.profiles === "object") {
+    const activeName =
+      (typeof raw.currentProfile === "string" && raw.currentProfile.trim()) ||
+      "default";
+    const entry =
+      raw.profiles[activeName] ??
+      raw.profiles.default ??
+      Object.values(raw.profiles)[0];
+    if (entry && typeof entry === "object") {
+      const envKey =
+        allowCreds && typeof entry.apiKeyEnvVarName === "string" && isNodeRuntime()
+          ? process.env?.[entry.apiKeyEnvVarName]?.trim() || undefined
+          : undefined;
+      return {
+        apiBase: entry.apiBase ?? entry.apiUrl,
+        apiKey: allowCreds ? (entry.apiKey ?? entry.token ?? envKey ?? raw.apiKey) : undefined,
+        companyId: entry.companyId ?? raw.companyId,
+      };
+    }
+  }
+  return {
+    apiBase: raw.apiBase ?? raw.apiUrl,
+    apiUrl: raw.apiUrl,
+    apiKey: allowCreds ? raw.apiKey : undefined,
+    token: allowCreds ? raw.token : undefined,
+    companyId: raw.companyId ?? raw.company,
+    defaultCompanyId: raw.defaultCompanyId,
+    profile: raw.profile,
+  };
+}
+
+function findRepoLocalContext(
   fs: NodeFsLike,
   path: NodePathLike,
-): string | null {
+): StoredContextConfig | null {
   if (typeof process.cwd !== "function") return null;
-  let current = path.resolve(process.cwd());
-  while (true) {
-    const candidate = path.resolve(current, ".paperclip", "context.json");
-    if (fs.existsSync(candidate)) {
-      return candidate;
+  let dir = path.resolve(process.cwd());
+  let dotFileFallback: StoredContextConfig | null = null;
+  for (let depth = 0; depth < 12; depth++) {
+    const localCtx = normalizeContextRecord(
+      readJsonFileSync(path.join(dir, ".paperclip", "context.json")),
+    );
+    if (localCtx && (localCtx.apiBase || localCtx.companyId)) {
+      return localCtx;
     }
-    const parent = path.resolve(current, "..");
-    if (parent === current) break;
-    current = parent;
+    if (!dotFileFallback) {
+      const dotFile = normalizeContextRecord(
+        readJsonFileSync(path.join(dir, ".paperclip.json")),
+        { allowCredentials: false },
+      );
+      if (dotFile && (dotFile.apiBase || dotFile.companyId)) {
+        dotFileFallback = dotFile;
+      }
+    }
+    if (fs.existsSync(path.join(dir, ".git"))) {
+      break;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
   }
-  return null;
-}
-
-function resolveContextFilePath(homeDirOverride?: string): string | null {
-  if (!isNodeRuntime()) return null;
-  const os = getNodeBuiltin<NodeOsLike>("os");
-  const path = getNodeBuiltin<NodePathLike>("path");
-  const fs = getNodeBuiltin<NodeFsLike>("fs");
-  if (!os || !path || !fs) return null;
-  if (!homeDirOverride) {
-    const envContext = process.env?.PAPERCLIP_CONTEXT?.trim();
-    if (envContext) return path.resolve(envContext);
-    const localContext = findAncestorContextFile(fs, path);
-    if (localContext) return localContext;
-  }
-  const home = homeDirOverride ?? os.homedir();
-  if (!home) return null;
-  return path.join(home, ".paperclip", "context.json");
-}
-
-function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+  return dotFileFallback;
 }
 
 export function readStoredContext(homeDirOverride?: string): StoredContextConfig | null {
-  const filePath = resolveContextFilePath(homeDirOverride);
-  if (!filePath) return null;
-  const raw = readJsonFileSync<Record<string, unknown>>(filePath);
-  if (!raw) return null;
+  if (!isNodeRuntime()) return null;
+  const fs = getNodeBuiltin<NodeFsLike>("fs");
+  const os = getNodeBuiltin<NodeOsLike>("os");
+  const path = getNodeBuiltin<NodePathLike>("path");
+  if (!fs || !os || !path) return null;
 
-  // Support both CLI v2 `{ currentProfile, profiles }` and legacy flat context objects
-  const profiles =
-    typeof raw.profiles === "object" && raw.profiles !== null && !Array.isArray(raw.profiles)
-      ? (raw.profiles as Record<string, Record<string, unknown> | undefined>)
-      : null;
-  const currentProfile = nonEmptyString(raw.currentProfile) ?? nonEmptyString(raw.profile);
-  const selected =
-    profiles && currentProfile
-      ? profiles[currentProfile] ?? profiles.default
-      : profiles
-        ? profiles.default
-        : null;
+  if (homeDirOverride !== undefined) {
+    if (!homeDirOverride) return null;
+    return normalizeContextRecord(
+      readJsonFileSync(path.join(homeDirOverride, ".paperclip", "context.json")),
+    );
+  }
 
-  const profileEnvVar = nonEmptyString(selected?.apiKeyEnvVarName);
-  const envVarToken =
-    profileEnvVar && typeof process !== "undefined"
-      ? nonEmptyString(process.env?.[profileEnvVar])
-      : undefined;
+  const repoLocal = findRepoLocalContext(fs, path);
+  if (repoLocal) return repoLocal;
 
-  return {
-    apiBase: nonEmptyString(selected?.apiBase) ?? nonEmptyString(raw.apiBase),
-    apiUrl: nonEmptyString(raw.apiUrl),
-    apiKey:
-      nonEmptyString(raw.apiKey) ??
-      envVarToken,
-    token: nonEmptyString(raw.token),
-    companyId: nonEmptyString(selected?.companyId) ?? nonEmptyString(raw.companyId),
-    defaultCompanyId: nonEmptyString(raw.defaultCompanyId),
-    profile: nonEmptyString(raw.profile) ?? nonEmptyString(selected?.agentName),
-  };
+  const envContextPath = process.env?.PAPERCLIP_CONTEXT?.trim();
+  if (envContextPath) {
+    const fromEnvPath = normalizeContextRecord(readJsonFileSync(envContextPath));
+    if (fromEnvPath) return fromEnvPath;
+  }
+
+  const home = os.homedir();
+  if (!home) return null;
+  return normalizeContextRecord(
+    readJsonFileSync(path.join(home, ".paperclip", "context.json")),
+  );
 }
 
 export function readStoredProfile(
@@ -158,18 +198,43 @@ export function readStoredProfile(
   homeDirOverride?: string,
 ): StoredProfileConfig | null {
   if (!isNodeRuntime() || !profile) return null;
+  const fs = getNodeBuiltin<NodeFsLike>("fs");
   const os = getNodeBuiltin<NodeOsLike>("os");
   const path = getNodeBuiltin<NodePathLike>("path");
-  if (!os || !path) return null;
-  const home =
-    homeDirOverride ??
-    nonEmptyString(process.env?.PAPERCLIP_HOME) ??
-    os.homedir();
-  if (!home) return null;
+  if (!fs || !os || !path) return null;
   const safeName = profile.replace(/[^a-zA-Z0-9._-]/g, "");
   if (!safeName) return null;
+  if (homeDirOverride !== undefined) {
+    if (!homeDirOverride) return null;
+    return readJsonFileSync<StoredProfileConfig>(
+      path.join(homeDirOverride, ".paperclip", "profiles", `${safeName}.json`),
+    );
+  }
+  const envHome = process.env?.PAPERCLIP_HOME?.trim();
+  if (envHome) {
+    const fromEnvHome = readJsonFileSync<StoredProfileConfig>(
+      path.join(envHome, "profiles", `${safeName}.json`),
+    );
+    if (fromEnvHome) return fromEnvHome;
+  }
+
+  let dir = path.resolve(process.cwd());
+  for (let depth = 0; depth < 12; depth++) {
+    if (fs.existsSync(path.join(dir, ".paperclip", "context.json"))) {
+      const localProfile = readJsonFileSync<StoredProfileConfig>(
+        path.join(dir, ".paperclip", "profiles", `${safeName}.json`),
+      );
+      if (localProfile) return localProfile;
+      break;
+    }
+    if (fs.existsSync(path.join(dir, ".git"))) break;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+
   return readJsonFileSync<StoredProfileConfig>(
-    path.join(home, ".paperclip", "profiles", `${safeName}.json`),
+    path.join(os.homedir(), ".paperclip", "profiles", `${safeName}.json`),
   );
 }
 

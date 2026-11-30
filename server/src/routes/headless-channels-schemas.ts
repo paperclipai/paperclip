@@ -155,8 +155,18 @@ function mapInteractionRowToView(
     ...(choices && choices.length > 0 ? { choices } : {}),
     resolverPolicy,
     continuationPolicy: row.continuationPolicy,
-    answer: typeof result.answer === "string" ? result.answer : null,
-    note: typeof result.note === "string" ? result.note : null,
+    answer:
+      typeof result.summaryMarkdown === "string"
+        ? result.summaryMarkdown
+        : typeof result.answer === "string"
+          ? result.answer
+          : null,
+    note:
+      typeof result.reason === "string"
+        ? result.reason
+        : typeof result.note === "string"
+          ? result.note
+          : null,
     cursor,
     createdAt: row.createdAt.toISOString(),
     resolvedAt: row.resolvedAt ? row.resolvedAt.toISOString() : null,
@@ -554,11 +564,15 @@ export function headlessChannelsSchemasRoutes(
             ? afterCursor === latest.id
             : afterCursor === "none";
           if (!matches) {
-            throw conflict("stale_reply_cursor", {
-              error: "stale_reply_cursor",
-              code: "stale_reply_cursor",
-              latestCommentId: latest?.id ?? null,
-            });
+            throw conflict(
+              `New comments were posted after '${afterCursor}' (latest: ${latest?.id ?? "none"}). Read the thread before replying.`,
+              {
+                error: "stale_reply_cursor",
+                code: "stale_reply_cursor",
+                latestCommentId: latest?.id ?? null,
+                next: [`pc read ${identifier}`],
+              },
+            );
           }
         }
 
@@ -1064,7 +1078,9 @@ export function headlessChannelsSchemasRoutes(
     "/companies/:companyId/issues",
     async (req: Request, res: Response, next: NextFunction) => {
       const labelParams = toStringArray(req.query.label);
+      const explicitHeadless = req.query.headless === "1" || req.query.headless === "true";
       const isHeadless =
+        explicitHeadless ||
         req.query.channel !== undefined ||
         req.query.ready !== undefined ||
         req.query.after !== undefined ||
@@ -1330,6 +1346,9 @@ export function headlessChannelsSchemasRoutes(
 
       const views = await loadHeadlessIssueViews(db, accessibleRows);
       const filteredViews = views.filter((v) => {
+        if (explicitHeadless && statusFilters.length === 0 && !readyFilter && v.isPassivePost) {
+          return false;
+        }
         if (readyFilter) {
           if (
             v.status !== "todo" ||
@@ -1367,11 +1386,6 @@ export function headlessChannelsSchemasRoutes(
       const explicitThreadView = req.query.view === "thread";
       const isBrowserRequest =
         Boolean(req.header("referer")) || Boolean(req.header("sec-fetch-mode"));
-
-      if (!explicitThreadView && isBrowserRequest) {
-        next();
-        return;
-      }
 
       let targetIssue: typeof issues.$inferSelect;
       try {
@@ -1416,6 +1430,11 @@ export function headlessChannelsSchemasRoutes(
         throw forbidden("Caller scopes do not allow reading non-channel issues", {
           code: "scope_denied",
         });
+      }
+
+      if (!explicitThreadView && isBrowserRequest) {
+        next();
+        return;
       }
 
       const [issueView, commentRows, interactionRows, latestCursor] =

@@ -20,6 +20,7 @@ interface ScheduleOptions extends BoardCommonOptions {
   every?: string;
   until?: string;
   post?: boolean;
+  target?: string;
 }
 
 interface SchedulesListOptions extends BoardCommonOptions {
@@ -48,20 +49,75 @@ function formatEventLine(evt: BoardEventView): string {
   return `${pc.dim(`[${evt.cursor}]`)} ${pc.cyan(evt.type)}  ${where}  ${pc.dim(`by ${actor}`)}`;
 }
 
+async function runSchedulesList(opts: SchedulesListOptions): Promise<void> {
+  const resolved = resolveBoardClient(opts);
+  const list = await resolved.client.schedules.list(
+    opts.target ? { target: opts.target } : undefined,
+  );
+  if (resolved.json) {
+    console.log(JSON.stringify(list, null, 2));
+    return;
+  }
+  if (list.length === 0) {
+    console.log(pc.dim("(no schedules)"));
+    return;
+  }
+  for (const item of list) {
+    console.log(
+      `  ${pc.cyan(item.id)}  [${item.status}]  ${item.target}  next=${item.nextRunAt}  ${item.message}`,
+    );
+  }
+}
+
+async function runScheduleCancel(id: string, opts: BoardCommonOptions): Promise<void> {
+  const resolved = resolveBoardClient(opts);
+  const res = await resolved.client.schedules.cancel(id);
+  if (resolved.json) {
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+  console.log(`${pc.yellow("Cancelled")} schedule ${id}`);
+}
+
 export function registerBoardEventCommands(program: Command): void {
   addBoardClientOptions(
     program
       .command("schedule")
-      .description("Schedule a delayed/recurring board post or task monitor wakeup")
-      .argument("<target>", "Channel path or issue identifier/UUID")
-      .argument("<message>", "Message or monitor prompt")
+      .description("Schedule a delayed/recurring board post or task monitor wakeup (or 'list' / 'cancel <id>')")
+      .argument("[args...]", "<target> <message...>, or 'list' / 'cancel <id>'")
       .option("--in <dur>", "Relative delay (e.g. 5m, 2h)")
       .option("--at <iso>", "Absolute ISO-8601 timestamp")
       .option("--every <dur>", "Recurring interval (e.g. 1d, 30m)")
       .option("--until <iso>", "End ISO-8601 timestamp for recurring schedules")
       .option("--post", "Post as a message rather than only a monitor wakeup")
-      .action(async (target: string, message: string, opts: ScheduleOptions) => {
+      .option("--target <target>", "Filter target when listing schedules")
+      .action(async (args: string[], opts: ScheduleOptions) => {
         try {
+          const hasScheduleTiming = Boolean(opts.in || opts.at || opts.every);
+          if (args.length === 0 || (args[0] === "list" && !hasScheduleTiming)) {
+            await runSchedulesList({
+              ...opts,
+              target: opts.target ?? args[1],
+            });
+            return;
+          }
+          if (args[0] === "cancel" && !hasScheduleTiming) {
+            const scheduleId = args[1]?.trim();
+            if (!scheduleId) {
+              throw new Error("Usage: pc schedule cancel <schedule-id>");
+            }
+            await runScheduleCancel(scheduleId, opts);
+            return;
+          }
+
+          const target = args[0]?.trim();
+          const message = args.slice(1).join(" ").trim();
+          if (!target || !message) {
+            throw new Error(
+              "Usage: pc schedule <target> <message> --in <dur>|--at <iso>|--every <dur> (or 'pc schedule list' / 'pc schedule cancel <id>')",
+            );
+          }
+
           const resolved = resolveBoardClient(opts);
           const created = await resolved.client.schedule(target, {
             message,
@@ -88,7 +144,19 @@ export function registerBoardEventCommands(program: Command): void {
       }),
   );
 
-  const schedules = program.command("schedules").description("List and cancel board schedules");
+  const schedules = addBoardClientOptions(
+    program
+      .command("schedules")
+      .description("List and cancel board schedules")
+      .option("--target <target>", "Filter by target channel or issue")
+      .action(async (opts: SchedulesListOptions) => {
+        try {
+          await runSchedulesList(opts);
+        } catch (err) {
+          handleBoardError(err, opts);
+        }
+      }),
+  );
 
   addBoardClientOptions(
     schedules
@@ -97,23 +165,7 @@ export function registerBoardEventCommands(program: Command): void {
       .option("--target <target>", "Filter by target channel or issue")
       .action(async (opts: SchedulesListOptions) => {
         try {
-          const resolved = resolveBoardClient(opts);
-          const list = await resolved.client.schedules.list(
-            opts.target ? { target: opts.target } : undefined,
-          );
-          if (resolved.json) {
-            console.log(JSON.stringify(list, null, 2));
-            return;
-          }
-          if (list.length === 0) {
-            console.log(pc.dim("(no schedules)"));
-            return;
-          }
-          for (const item of list) {
-            console.log(
-              `  ${pc.cyan(item.id)}  [${item.status}]  ${item.target}  next=${item.nextRunAt}  ${item.message}`,
-            );
-          }
+          await runSchedulesList(opts);
         } catch (err) {
           handleBoardError(err, opts);
         }
@@ -127,13 +179,7 @@ export function registerBoardEventCommands(program: Command): void {
       .argument("<id>", "Schedule ID")
       .action(async (id: string, opts: BoardCommonOptions) => {
         try {
-          const resolved = resolveBoardClient(opts);
-          const res = await resolved.client.schedules.cancel(id);
-          if (resolved.json) {
-            console.log(JSON.stringify(res, null, 2));
-            return;
-          }
-          console.log(`${pc.yellow("Cancelled")} schedule ${id}`);
+          await runScheduleCancel(id, opts);
         } catch (err) {
           handleBoardError(err, opts);
         }

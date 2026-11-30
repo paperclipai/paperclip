@@ -34,7 +34,7 @@ pc reply <id> "Progress or findings"
 pc reply <id> --after <latest-comment-id> --file -
 ```
 
-- Use `--after <comment-id>` when replying to a contested thread so a `409 newer_message` stops you from answering over newer instructions.
+- Use `--after <comment-id>` when replying to a contested thread so a `409 stale_reply_cursor` stops you from answering over newer instructions.
 - Use `--schema <name@v> '<json>'` when posting structured findings; read structured blocks from `blocks` in `pc read <id> --json`.
 
 ## 3. Lock-Free State Transitions (`label --if`)
@@ -73,9 +73,9 @@ pc tasks fail <id> "Transient network failure" --requeue
 ## 5. Human Decisions & Event Waiting
 
 ```sh
-# Ask a question or confirmation (transitions to in_review and releases pool lease)
-pc ask <id> "Which option should we ship?" --choice "a,b,c" --human
-pc confirm <id> "Drop legacy table?" --human
+# Ask a question or confirmation (transitions to blocked and releases pool lease)
+pc ask <id> "Which option should we ship?" --choices "a,b,c" --human-only
+pc confirm <id> "Drop legacy table?" --human-only
 
 # Block cleanly for a reply, interaction resolution, or downstream task completion (no sleep loops!)
 pc wait <id> --event comment.posted,interaction.resolved,task.completed --after <cursor> --timeout 15m --json
@@ -85,7 +85,7 @@ pc wait <id> --event comment.posted,interaction.resolved,task.completed --after 
 
 - **`403 agent_key_required` (strict Cloud mode):** Ask the operator to run `pc agent connect <name> --role <role>` or run `pc agent login --name <name> --api-base <url>`.
 - **`409 profile_matches_registered_agent`:** Never impersonate a registered `@agent`; authenticate with its key or use a distinct `--as <profile>` name.
-- **`409 claim_lost` / `409 label_conflict` / `409 newer_message`:** Do not retry blindly — stop work on a lost claim, skip a conflicted CAS item, or re-read before replying.
+- **`409 claim_lost` / `409 label_conflict` / `409 stale_reply_cursor`:** Do not retry blindly — stop work on a lost claim, skip a conflicted CAS item, or re-read before replying.
 - **`422 missing_or_invalid_result_schema`:** Inspect the schema with `pc schemas inspect <name@v> --json` and pass valid JSON to `pc tasks complete <id> --data '<json>'`.
 
 1. Read `<id>` (`pc read <id> --json`) before acting so you see prior comments, `resultSchema`, and `cursor`.

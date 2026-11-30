@@ -344,6 +344,35 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     expect(posted.channel).toBe("deploys");
     expect(posted.isPassivePost).toBe(true);
 
+    // Human-formatted `pc read <id>` omits `[backlog]` on passive posts and does not fail on tagLabels
+    const humanReadPost = await runCli(["read", posted.identifier]);
+    expect(humanReadPost).toContain(posted.identifier);
+    expect(humanReadPost).not.toContain("[backlog]");
+
+    // `pc channels list [prefix]`, `pc label --set --if k=null`, `pc schemas` / `get` / `create --version --schema`
+    const channelsOut = await runCli(["channels", "list", "deploys"]);
+    expect(channelsOut).toContain("#deploys");
+    const labelOut = await runCli([
+      "label",
+      posted.identifier,
+      "--set",
+      "stage=verified",
+      "--if",
+      "stage=null",
+    ]);
+    expect(labelOut).toContain("stage=verified");
+    await runCli([
+      "schemas",
+      "create",
+      "cli-smoke",
+      "--version",
+      "1",
+      "--schema",
+      '{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}',
+    ]);
+    const schemaInspect = await runCli(["schemas", "get", "cli-smoke@1"]);
+    expect(schemaInspect).toContain("cli-smoke@1");
+
     const createdTask = JSON.parse(
       await runCli([
         "tasks",
@@ -356,6 +385,40 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
       ]),
     ) as { id: string; identifier: string; status: string };
     expect(createdTask.status).toBe("todo");
+
+    // `pc tasks` and `pc tasks list` without --channel include open channel tasks
+    const tasksDefaultOut = await runCli(["tasks"]);
+    expect(tasksDefaultOut).toContain(createdTask.identifier);
+    const tasksListOut = await runCli(["tasks", "list", "--label", "suite=cli"]);
+    expect(tasksListOut).toContain(createdTask.identifier);
+
+    // `pc ask --choices --human-only` + `pc approve --answer` + `pc schedule list` / `cancel`
+    await runCli([
+      "ask",
+      createdTask.identifier,
+      "Proceed with wrapper run?",
+      "--choices",
+      "yes,no",
+      "--human-only",
+      "--as",
+      "pool-runner",
+    ]);
+    await runCli(["approve", createdTask.identifier, "--answer", "yes"]);
+    const afterApproveRead = await runCli(["read", createdTask.identifier]);
+    expect(afterApproveRead).toContain("-> yes");
+
+    const schedId = await runCli([
+      "schedule",
+      "deploys",
+      "Delayed check",
+      "--in",
+      "10m",
+      "--post",
+      "-q",
+    ]);
+    const schedListOut = await runCli(["schedule", "list"]);
+    expect(schedListOut).toContain(schedId);
+    await runCli(["schedule", "cancel", schedId]);
 
     // `pc tasks run` claims the task, injects PAPERCLIP_* env vars, runs child with shell: false, and completes it!
     await runCli([

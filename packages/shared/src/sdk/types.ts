@@ -150,6 +150,7 @@ export interface EventStreamFilters {
 }
 
 export interface ApproveRejectInput {
+  answer?: string;
   note?: string;
   reason?: string;
   interactionId?: string;

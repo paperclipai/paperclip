@@ -58,14 +58,16 @@ interface ReadOptions extends BoardCommonOptions {
 }
 
 interface LabelOptions extends BoardCommonOptions {
+  set?: string[];
   unset?: string[];
   if?: string[];
   ifUnset?: string[];
 }
 
-export function shouldRouteToBoardChannels(opts: ChannelsListOptions): boolean {
+export function shouldRouteToBoardChannels(opts: ChannelsListOptions, prefixArg?: string): boolean {
   if (isPcBinary()) return true;
   if (opts.boardChannels) return true;
+  if (prefixArg !== undefined) return true;
   if (opts.prefix !== undefined) return true;
   if (opts.company !== undefined) return true;
   if (opts.companyId !== undefined) return true;
@@ -179,12 +181,15 @@ function formatChannelList(channels: ChannelView[]): void {
   }
 }
 
-function formatLabelsInline(kvLabels: Record<string, string>, tagLabels: string[]): string {
+function formatLabelsInline(
+  kvLabels: Record<string, string> | undefined,
+  tagLabels: string[] | undefined,
+): string {
   const parts: string[] = [];
-  for (const tag of tagLabels) {
+  for (const tag of tagLabels ?? []) {
     parts.push(`#${tag}`);
   }
-  for (const [k, v] of Object.entries(kvLabels)) {
+  for (const [k, v] of Object.entries(kvLabels ?? {})) {
     parts.push(`${k}=${v}`);
   }
   return parts.length > 0 ? pc.dim(` [${parts.join(" ")}]`) : "";
@@ -231,32 +236,60 @@ function formatThreadDetail(detail: ThreadDetailView, opts: { quiet?: boolean })
     console.log("");
     console.log(issue.description);
   }
-  if (issue.blocks.length > 0) {
-    for (const block of issue.blocks) {
+  const blocks = issue.blocks ?? [];
+  if (blocks.length > 0) {
+    for (const block of blocks) {
       console.log(pc.dim(`  [${block.schema}@${block.version}] `) + JSON.stringify(block.data));
     }
   }
-  if (detail.comments.length > 0) {
+  const comments = detail.comments ?? [];
+  if (comments.length > 0) {
     console.log("");
-    console.log(pc.bold(`Replies (${detail.comments.length}):`));
-    for (const comment of detail.comments) {
+    console.log(pc.bold(`Replies (${comments.length}):`));
+    for (const comment of comments) {
       const who = comment.actorProfile ?? comment.authorType;
       const internal = comment.internal ? pc.yellow(" [internal]") : "";
       console.log(`  ${pc.dim(comment.id)} ${pc.cyan(who)}${internal}: ${comment.body}`);
-      for (const block of comment.blocks) {
+      for (const block of comment.blocks ?? []) {
         console.log(pc.dim(`    [${block.schema}@${block.version}] `) + JSON.stringify(block.data));
       }
     }
   }
-  if (detail.interactions.length > 0) {
+  const interactions = detail.interactions ?? [];
+  if (interactions.length > 0) {
     console.log("");
-    console.log(pc.bold(`Interactions (${detail.interactions.length}):`));
-    for (const ix of detail.interactions) {
-      console.log(`  ${pc.dim(ix.id)} [${ix.status}] ${ix.kind}: ${ix.prompt}`);
+    console.log(pc.bold(`Interactions (${interactions.length}):`));
+    for (const ix of interactions) {
+      const outcome = ix.answer ?? ix.note;
+      const suffix = outcome ? pc.green(` -> ${outcome}`) : "";
+      console.log(`  ${pc.dim(ix.id)} [${ix.status}] ${ix.kind}: ${ix.prompt}${suffix}`);
     }
   }
   if (process.stdout.isTTY && !opts.quiet) {
     console.log(pc.dim(`cursor: ${detail.cursor}  (use --after ${detail.cursor} for newer updates)`));
+  }
+}
+
+async function executeChannelsList(
+  prefixArg: string | undefined,
+  cmdOpts: ChannelsListOptions,
+  forceBoard: boolean,
+): Promise<void> {
+  try {
+    if (!forceBoard && !shouldRouteToBoardChannels(cmdOpts, prefixArg)) {
+      await channelsCommand({ json: cmdOpts.json });
+      return;
+    }
+    const resolved = resolveBoardClient(cmdOpts);
+    const effectivePrefix = cmdOpts.prefix ?? prefixArg;
+    const list = await resolved.client.channels.list(effectivePrefix);
+    if (resolved.json) {
+      console.log(JSON.stringify(list, null, 2));
+      return;
+    }
+    formatChannelList(list);
+  } catch (err) {
+    handleBoardError(err, cmdOpts);
   }
 }
 
@@ -268,24 +301,22 @@ function configureChannelsSubtree(cmd: Command, opts: { forceBoard: boolean }): 
           ? "List board channels"
           : "Show release channels (paperclipai) or board channels (pc / --board-channels / --prefix)",
       )
+      .argument("[prefix]", "Optional channel path prefix (e.g. build/)")
       .option("--prefix <path>", "Filter board channels by path prefix (e.g. build/)")
       .option("--board-channels", "Force listing board channels instead of release channels")
-      .action(async (cmdOpts: ChannelsListOptions) => {
-        try {
-          if (!opts.forceBoard && !shouldRouteToBoardChannels(cmdOpts)) {
-            await channelsCommand({ json: cmdOpts.json });
-            return;
-          }
-          const resolved = resolveBoardClient(cmdOpts);
-          const list = await resolved.client.channels.list(cmdOpts.prefix);
-          if (resolved.json) {
-            console.log(JSON.stringify(list, null, 2));
-            return;
-          }
-          formatChannelList(list);
-        } catch (err) {
-          handleBoardError(err, cmdOpts);
-        }
+      .action(async (prefixArg: string | undefined, cmdOpts: ChannelsListOptions) => {
+        await executeChannelsList(prefixArg, cmdOpts, opts.forceBoard);
+      }),
+  );
+
+  addBoardClientOptions(
+    cmd
+      .command("list")
+      .description("List board channels")
+      .argument("[prefix]", "Optional channel path prefix (e.g. build/)")
+      .option("--prefix <path>", "Filter board channels by path prefix (e.g. build/)")
+      .action(async (prefixArg: string | undefined, listOpts: ChannelsListOptions) => {
+        await executeChannelsList(prefixArg, listOpts, true);
       }),
   );
 
@@ -492,15 +523,27 @@ export function registerBoardChannelCommands(program: Command): void {
       .description("Atomically set/unset key=value labels with optional compare-and-swap (--if)")
       .argument("<id>", "Issue identifier (e.g. PAP-50) or UUID")
       .argument("[kv...]", "Key=value pairs to set")
+      .option("--set <k=v>", "Key=value pair to set (repeatable)", collectOption, [])
       .option("--unset <key>", "Label key(s) to remove (repeatable)", collectOption, [])
-      .option("--if <k=v>", "CAS precondition: key must equal value (repeatable)", collectOption, [])
+      .option("--if <k=v>", "CAS precondition: key=value, or key=null / key= when unset (repeatable)", collectOption, [])
       .option("--if-unset <key>", "CAS precondition: key must currently be unset (repeatable)", collectOption, [])
       .action(async (id: string, kvArgs: string[], opts: LabelOptions) => {
         try {
           const resolved = resolveBoardClient(opts);
-          const setMap = parseKeyValuePairs(kvArgs, "kv");
-          const ifValues = parseKeyValuePairs(opts.if, "--if");
-          const ifMap: Record<string, string | null> = { ...ifValues };
+          const setMap = parseKeyValuePairs([...(opts.set ?? []), ...kvArgs], "label");
+          const ifMap: Record<string, string | null> = {};
+          for (const rawIf of opts.if ?? []) {
+            const eqIdx = rawIf.indexOf("=");
+            if (eqIdx === -1) {
+              throw new Error(`Invalid --if "${rawIf}": expected <key>=<value> or <key>=null`);
+            }
+            const key = rawIf.slice(0, eqIdx).trim();
+            const val = rawIf.slice(eqIdx + 1).trim();
+            if (!key) {
+              throw new Error(`Invalid --if "${rawIf}": key must be non-empty`);
+            }
+            ifMap[key] = val === "" || val === "null" ? null : val;
+          }
           for (const key of opts.ifUnset ?? []) {
             const trimmed = key.trim();
             if (trimmed) {
@@ -514,7 +557,7 @@ export function registerBoardChannelCommands(program: Command): void {
             unsetList.length === 0 &&
             Object.keys(ifMap).length === 0
           ) {
-            throw new Error("Specify at least one <k=v>, --unset <key>, --if <k=v>, or --if-unset <key>.");
+            throw new Error("Specify at least one <k=v>, --set <k=v>, --unset <key>, --if <k=v>, or --if-unset <key>.");
           }
 
           const result = await resolved.client.label(id, {

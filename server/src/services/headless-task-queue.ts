@@ -1045,10 +1045,14 @@ export async function completeTaskClaim(
         parsedRef.ref,
       );
       if (!jsonSchema) {
-        throw unprocessable("result_schema_validation_failed", {
-          code: "result_schema_validation_failed",
-          errors: [`Schema '${parsedRef.ref}' is not registered`],
-        });
+        throw unprocessable(
+          `Result schema '${parsedRef.ref}' is not registered`,
+          {
+            code: "result_schema_validation_failed",
+            errors: [`Schema '${parsedRef.ref}' is not registered`],
+            next: [`pc schemas list`],
+          },
+        );
       }
 
       const payloadToValidate =
@@ -1058,20 +1062,28 @@ export async function completeTaskClaim(
         )?.data;
 
       if (payloadToValidate === undefined) {
-        throw unprocessable("result_schema_validation_failed", {
-          code: "result_schema_validation_failed",
-          errors: [
-            `Completion requires structured result data matching '${parsedRef.ref}'`,
-          ],
-        });
+        throw unprocessable(
+          `Task requires structured '--data' matching resultSchema '${parsedRef.ref}'`,
+          {
+            code: "result_schema_validation_failed",
+            errors: [
+              `Completion requires structured result data matching '${parsedRef.ref}'`,
+            ],
+            next: [`pc schemas get ${parsedRef.ref}`],
+          },
+        );
       }
 
       const validation = validateAgainstJsonSchema(jsonSchema, payloadToValidate);
       if (!validation.valid) {
-        throw unprocessable("result_schema_validation_failed", {
-          code: "result_schema_validation_failed",
-          errors: validation.errors,
-        });
+        throw unprocessable(
+          `Result data failed '${parsedRef.ref}' validation: ${validation.errors.join("; ")}`,
+          {
+            code: "result_schema_validation_failed",
+            errors: validation.errors,
+            next: [`pc schemas get ${parsedRef.ref}`],
+          },
+        );
       }
     }
 

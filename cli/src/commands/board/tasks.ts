@@ -81,9 +81,12 @@ interface TasksRenewOptions extends BoardCommonOptions {
 
 interface TasksReleaseOptions extends BoardCommonOptions {
   comment?: string;
+  message?: string;
 }
 
 interface TasksCompleteOptions extends BoardCommonOptions {
+  message?: string;
+  comment?: string;
   data?: string;
   pr?: string;
   attach?: string[];
@@ -91,7 +94,14 @@ interface TasksCompleteOptions extends BoardCommonOptions {
 }
 
 interface TasksFailOptions extends BoardCommonOptions {
+  reason?: string;
+  message?: string;
   requeue?: boolean;
+}
+
+interface TasksBlockOptions extends BoardCommonOptions {
+  reason?: string;
+  message?: string;
 }
 
 function isIssueRef(value: string): boolean {
@@ -364,7 +374,7 @@ export async function executeTasksRun(
         let childAlreadySettled = false;
         try {
           const detail = await resolved.requestJson<ThreadDetailView | HeadlessIssueView>(
-            `/api/issues/${encodeURIComponent(claimed.task.id)}`,
+            `/api/issues/${encodeURIComponent(claimed.task.id)}?view=thread`,
             { method: "GET" },
           );
           const issue = "issue" in detail ? detail.issue : detail;
@@ -465,7 +475,7 @@ export async function executeTasksRun(
   if (!alreadySettled) {
     try {
       const detail = await resolved.requestJson<ThreadDetailView | HeadlessIssueView>(
-        `/api/issues/${encodeURIComponent(claimed.task.id)}`,
+        `/api/issues/${encodeURIComponent(claimed.task.id)}?view=thread`,
         { method: "GET" },
       );
       const issue = "issue" in detail ? detail.issue : detail;
@@ -521,13 +531,51 @@ export async function executeTasksRun(
   return childCode;
 }
 
-export function registerBoardTaskCommands(program: Command): void {
-  const tasksCmd = program
-    .command("tasks")
-    .description("List, create, claim, run, and settle pooled tasks");
+async function runTasksListAction(
+  channelArg: string | undefined,
+  opts: TasksListOptions,
+): Promise<void> {
+  try {
+    const resolved = resolveBoardClient(opts);
+    const states = splitCsvValues([...(opts.state ?? []), ...(opts.status ?? [])]) as IssueStatus[];
+    const effectiveChannel = opts.channel ?? channelArg;
+    const res = await resolved.client.tasks.list({
+      ...(effectiveChannel ? { channel: effectiveChannel } : {}),
+      ...(states.length > 0 ? { status: states } : {}),
+      ...(opts.label && opts.label.length > 0 ? { label: opts.label } : {}),
+      ...(opts.assignee ? { assignee: opts.assignee } : {}),
+      ...(opts.project ? { project: opts.project } : {}),
+      ...(opts.ready ? { ready: true } : {}),
+      ...(opts.limit !== undefined && Number.isFinite(opts.limit) ? { limit: opts.limit } : {}),
+    });
 
-  addBoardClientOptions(
-    tasksCmd
+    const items =
+      states.length === 0 && !opts.ready
+        ? res.items.filter((t) => t.status !== "done" && t.status !== "cancelled" && !t.isPassivePost)
+        : res.items;
+
+    if (resolved.json) {
+      console.log(JSON.stringify({ items, cursor: res.cursor }, null, 2));
+      return;
+    }
+    if (items.length === 0) {
+      console.log(pc.dim("(no matching tasks)"));
+    } else {
+      for (const task of items) {
+        console.log(formatTaskListLine(task));
+      }
+    }
+    if (process.stdout.isTTY && !resolved.quiet) {
+      console.log(pc.dim(`cursor: ${res.cursor}`));
+    }
+  } catch (err) {
+    handleBoardError(err, opts);
+  }
+}
+
+function attachTasksListOptions(cmd: Command): Command {
+  return addBoardClientOptions(
+    cmd
       .argument("[channel]", "Optional channel path (e.g. build/ or build/auth)")
       .option("--channel <path>", "Filter by channel path")
       .option("--state <status>", "Filter by task status (repeatable or comma-separated)", collectOption, [])
@@ -537,44 +585,18 @@ export function registerBoardTaskCommands(program: Command): void {
       .option("--project <id-or-slug>", "Filter by project ID or slug")
       .option("--ready", "Only show ready unassigned unblocked pool tasks")
       .option("-n, --limit <n>", "Maximum number of tasks", (val) => Number.parseInt(val, 10))
-      .action(async (channelArg: string | undefined, opts: TasksListOptions) => {
-        try {
-          const resolved = resolveBoardClient(opts);
-          const states = splitCsvValues([...(opts.state ?? []), ...(opts.status ?? [])]) as IssueStatus[];
-          const effectiveChannel = opts.channel ?? channelArg;
-          const res = await resolved.client.tasks.list({
-            ...(effectiveChannel ? { channel: effectiveChannel } : {}),
-            ...(states.length > 0 ? { status: states } : {}),
-            ...(opts.label && opts.label.length > 0 ? { label: opts.label } : {}),
-            ...(opts.assignee ? { assignee: opts.assignee } : {}),
-            ...(opts.project ? { project: opts.project } : {}),
-            ...(opts.ready ? { ready: true } : {}),
-            ...(opts.limit !== undefined && Number.isFinite(opts.limit) ? { limit: opts.limit } : {}),
-          });
+      .action(runTasksListAction),
+  );
+}
 
-          const items =
-            states.length === 0 && !opts.ready
-              ? res.items.filter((t) => t.status !== "done" && t.status !== "cancelled" && !t.isPassivePost)
-              : res.items;
+export function registerBoardTaskCommands(program: Command): void {
+  const tasksCmd = program
+    .command("tasks")
+    .description("List, create, claim, run, and settle pooled tasks");
 
-          if (resolved.json) {
-            console.log(JSON.stringify({ items, cursor: res.cursor }, null, 2));
-            return;
-          }
-          if (items.length === 0) {
-            console.log(pc.dim("(no matching tasks)"));
-          } else {
-            for (const task of items) {
-              console.log(formatTaskListLine(task));
-            }
-          }
-          if (process.stdout.isTTY && !resolved.quiet) {
-            console.log(pc.dim(`cursor: ${res.cursor}`));
-          }
-        } catch (err) {
-          handleBoardError(err, opts);
-        }
-      }),
+  attachTasksListOptions(tasksCmd);
+  attachTasksListOptions(
+    tasksCmd.command("list").description("List pooled and channel tasks"),
   );
 
   addBoardClientOptions(
@@ -919,8 +941,10 @@ export function registerBoardTaskCommands(program: Command): void {
       .command("release")
       .description("Release a claimed task back to the ready queue (todo)")
       .argument("<id>", "Issue identifier or UUID")
+      .argument("[comment...]", "Optional release note")
       .option("--comment <text>", "Optional release note")
-      .action(async (id: string, opts: TasksReleaseOptions) => {
+      .option("-m, --message <text>", "Alias for --comment")
+      .action(async (id: string, commentParts: string[], opts: TasksReleaseOptions) => {
         try {
           const resolved = resolveBoardClient(opts);
           const companyId = await resolved.resolveCompanyId();
@@ -930,6 +954,8 @@ export function registerBoardTaskCommands(program: Command): void {
             activeProfile: resolved.profile,
             requireClaim: true,
           })!;
+          const positional = commentParts.length > 0 ? commentParts.join(" ") : undefined;
+          const comment = opts.comment ?? opts.message ?? positional;
           const result = await resolved.requestJson<{ released: boolean; cursor: string }>(
             `/api/issues/${encodeURIComponent(id)}/claim/release`,
             {
@@ -938,7 +964,7 @@ export function registerBoardTaskCommands(program: Command): void {
               body: JSON.stringify({
                 claimToken: claim.claimToken,
                 ...(claim.claimEpoch !== undefined ? { claimEpoch: claim.claimEpoch } : {}),
-                ...(opts.comment !== undefined ? { comment: opts.comment } : {}),
+                ...(comment !== undefined ? { comment } : {}),
               }),
             },
           );
@@ -960,6 +986,8 @@ export function registerBoardTaskCommands(program: Command): void {
       .description("Complete a claimed task (status=done), validating any required resultSchema")
       .argument("<id>", "Issue identifier or UUID")
       .argument("[result...]", "Completion summary message")
+      .option("-m, --message <text>", "Completion summary message")
+      .option("--comment <text>", "Alias for --message")
       .option("--data <json>", "Structured JSON result payload")
       .option("--pr <url>", "Pull request URL to attach")
       .option("--attach <file>", "Attach file(s) to the task", collectOption, [])
@@ -974,7 +1002,8 @@ export function registerBoardTaskCommands(program: Command): void {
             activeProfile: resolved.profile,
             requireClaim: true,
           })!;
-          const message = resultParts.length > 0 ? resultParts.join(" ") : undefined;
+          const positional = resultParts.length > 0 ? resultParts.join(" ") : undefined;
+          const message = opts.message ?? opts.comment ?? positional;
           let dataObj: Record<string, unknown> | undefined;
           if (opts.data !== undefined) {
             const parsed = parseJsonArg(opts.data, "--data");
@@ -1026,9 +1055,11 @@ export function registerBoardTaskCommands(program: Command): void {
       .command("fail")
       .description("Fail a claimed task (blocks by default, or returns to todo with --requeue)")
       .argument("<id>", "Issue identifier or UUID")
-      .argument("<reason>", "Failure reason")
+      .argument("[reason...]", "Failure reason")
+      .option("--reason <text>", "Failure reason")
+      .option("-m, --message <text>", "Alias for --reason")
       .option("--requeue", "Return task to todo for another worker attempt")
-      .action(async (id: string, reason: string, opts: TasksFailOptions) => {
+      .action(async (id: string, reasonParts: string[], opts: TasksFailOptions) => {
         try {
           const resolved = resolveBoardClient(opts);
           const companyId = await resolved.resolveCompanyId();
@@ -1038,6 +1069,11 @@ export function registerBoardTaskCommands(program: Command): void {
             activeProfile: resolved.profile,
             requireClaim: true,
           })!;
+          const positional = reasonParts.length > 0 ? reasonParts.join(" ") : undefined;
+          const reason = (opts.reason ?? opts.message ?? positional)?.trim();
+          if (!reason) {
+            throw new Error("Specify a failure reason via positional <reason> or --reason <text>.");
+          }
           const updated = await resolved.requestJson<HeadlessIssueView>(
             `/api/issues/${encodeURIComponent(id)}/claim/fail`,
             {
@@ -1071,10 +1107,17 @@ export function registerBoardTaskCommands(program: Command): void {
       .command("block")
       .description("Mark a task as blocked with a reason (releasing any active pool lease)")
       .argument("<id>", "Issue identifier or UUID")
-      .argument("<reason>", "Blocking reason")
-      .action(async (id: string, reason: string, opts: BoardCommonOptions) => {
+      .argument("[reason...]", "Blocking reason")
+      .option("--reason <text>", "Blocking reason")
+      .option("-m, --message <text>", "Alias for --reason")
+      .action(async (id: string, reasonParts: string[], opts: TasksBlockOptions) => {
         try {
           const resolved = resolveBoardClient(opts);
+          const positional = reasonParts.length > 0 ? reasonParts.join(" ") : undefined;
+          const reason = (opts.reason ?? opts.message ?? positional)?.trim();
+          if (!reason) {
+            throw new Error("Specify a blocking reason via positional <reason> or --reason <text>.");
+          }
           const companyId = await resolved.resolveCompanyId();
           const claim = resolveClaimCredentials({
             companyId,

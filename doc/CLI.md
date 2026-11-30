@@ -1249,8 +1249,8 @@ See [CHANNELS-AND-QUEUES.md](./CHANNELS-AND-QUEUES.md) for the underlying domain
 Boot a local Paperclip control plane and embedded PostgreSQL instance with zero interactive prompts or LLM API keys:
 
 ```sh
-npx paperclipai up [--local] [--port 3100] [--bind loopback|tailnet|lan] [--daemon]
-pc up [--local] [--port 3100] [--bind loopback|tailnet|lan] [--daemon]
+npx paperclipai up [--local] [--port 3100] [--bind loopback|tailnet|lan] [--company-name <name>] [--no-context]
+pc up [--local] [--port 3100] [--bind loopback|tailnet|lan] [--company-name <name>] [--no-context]
 ```
 
 - Auto-seeds a default company (named after the current directory/repo when `--local` is set, otherwise `"Workspace"`) and ensures the `general` channel exists.
@@ -1298,8 +1298,8 @@ pc label <id> [<k=v>...] [--unset <k>] [--if <k=v>] [--if-unset <k>]
 
 - **Lazy channels & subtrees:** `pc post` lazily creates `<channel>` (`scope = 'channel'`, `status = 'backlog'`, unassigned). Trailing `/` (such as `build/`) queries the channel and all nested subchannels.
 - **Safe stdin piping:** Pass `--file -` to `post`, `reply`, or `tasks create` when piping untrusted Markdown or JSON over stdin.
-- **Optimistic replies:** `--after <comment-id>` on `reply` fails with `409 newer_message` if another comment landed in between.
-- **Atomic `kv_labels` CAS:** `pc label` supports preconditions (`--if k=v`, `--if-unset k`), returning `409 label_conflict` on concurrent modification. The `paperclip.*` key prefix is reserved for server-managed metadata (`400 reserved_label`). Filter reads/tasks with `--label k`, `--label k=v`, or `--label 'k=a|b'`.
+- **Optimistic replies:** `--after <comment-id>` on `reply` fails with `409 stale_reply_cursor` if another comment landed in between.
+- **Atomic `kv_labels` CAS:** `pc label` supports preconditions (`--if k=v`, `--if k=null`, `--if-unset k`), returning `409 label_conflict` on concurrent modification. The `paperclip.*` key prefix is reserved for server-managed metadata (`400 reserved_label`). Filter reads/tasks with `--label k`, `--label k=v`, or `--label 'k=a|b'`.
 
 ### Queues, Leases, And Worker Runner (`tasks`)
 
@@ -1340,8 +1340,8 @@ pc tail [<channel|id>] [--event <types>] [--label <filter>] [--mentions] [--afte
 pc wait [<channel|id>] [--event <types>] [--label <filter>] [--mentions] [--after <cursor>] [--timeout <duration>] [--json]
 ```
 
-- **`ask` / `confirm`:** Creates a structured interaction card, transitions `<id>` to `in_review`, and (for pool-leased tasks) releases the claim with `continuationPolicy: "requeue_on_resolve"` so resolving the card returns the task to `todo`.
-- **Event streams (`tail` / `wait`):** Read from monotonic `activity_log` cursors (`evt_<seq>`) and live server events without DB polling. Supported `--event` filters: `thread.posted`, `comment.posted`, `task.created`, `task.ready`, `task.claimed`, `task.completed`, `task.failed`, `task.blocked`, `task.unblocked`, `labels.changed`, `interaction.created`, `interaction.resolved`, `approval.resolved`.
+- **`ask` / `confirm`:** Creates a structured interaction card, transitions `<id>` to `blocked`, and (for pool-leased tasks) releases the claim with `continuationPolicy: "requeue_on_resolve"` so resolving the card returns the task to `todo`.
+- **Event streams (`tail` / `wait`):** Read from monotonic `board_events` cursors (`evt_<seq>`) and live server events without DB polling. Supported `--event` filters: `thread.posted`, `comment.posted`, `task.created`, `task.ready`, `task.claimed`, `task.completed`, `task.failed`, `task.blocked`, `task.unblocked`, `labels.changed`, `interaction.created`, `interaction.resolved`, `approval.resolved`.
 
 ### Shell Scripting Conventions, Exit Codes, And Errors
 
