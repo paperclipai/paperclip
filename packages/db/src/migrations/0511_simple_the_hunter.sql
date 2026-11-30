@@ -19,7 +19,11 @@ BEGIN
     SET "scope" = CASE
       WHEN i."conversation_agent_id" IS NOT NULL THEN 'chat'
       WHEN i."scope" = 'board'
-        AND (i."created_by_agent_id" IS NOT NULL OR i."origin_kind" NOT IN ('manual', 'onboarding_first_task'))
+        AND (
+          i."created_by_agent_id" IS NOT NULL
+          OR i."created_by_user_id" IS NULL
+          OR i."origin_kind" NOT IN ('manual', 'onboarding_first_task')
+        )
         THEN 'agent'
       ELSE i."scope"
     END
@@ -29,7 +33,11 @@ BEGIN
         OR (
           i."conversation_agent_id" IS NULL
           AND i."scope" = 'board'
-          AND (i."created_by_agent_id" IS NOT NULL OR i."origin_kind" NOT IN ('manual', 'onboarding_first_task'))
+          AND (
+            i."created_by_agent_id" IS NOT NULL
+            OR i."created_by_user_id" IS NULL
+            OR i."origin_kind" NOT IN ('manual', 'onboarding_first_task')
+          )
         )
       );
 

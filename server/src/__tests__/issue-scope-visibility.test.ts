@@ -341,6 +341,69 @@ describeEmbeddedPostgres("issues.scope visibility and lifecycle", () => {
     expect(
       (await svc.list(companyId, { includeAgentCreatedTasks: false })).map((row) => row.id).sort(),
     ).toEqual([boardTask.id, channelPost.id].sort());
+
+    // Explicit scope wins even when includeAgentCreatedTasks=false.
+    const explicitAgentRes = await request(app)
+      .get(`/api/companies/${companyId}/issues?scope=agent&includeAgentCreatedTasks=false`)
+      .expect(200);
+    expect(explicitAgentRes.body.map((row: { id: string }) => row.id)).toEqual([agentTask.id]);
+
+    // Non-conversation issues cannot take scope 'chat' on create or update.
+    await expect(
+      svc.create(companyId, {
+        title: "Bogus non-chat",
+        status: "todo",
+        scope: "chat",
+        createdByUserId: userId,
+      }),
+    ).rejects.toMatchObject({ status: 422 });
+    await expect(
+      svc.update(boardTask.id, { scope: "chat" }),
+    ).rejects.toMatchObject({ status: 422 });
+  });
+
+  it("forbids agent actors from forging scope='board' on POST or PATCH", async () => {
+    const { companyId, userId } = await seedCompanyWithBoardAccess(ctx.db, "Issue Scope Agent Authz");
+    const [agent] = await ctx.db
+      .insert(agents)
+      .values({ companyId, name: "Caller", role: "engineer", adapterType: "process" })
+      .returning();
+    const svc = issueService(ctx.db);
+    const agentTask = await svc.create(companyId, {
+      title: "Agent task",
+      status: "todo",
+      createdByAgentId: agent!.id,
+      assigneeAgentId: agent!.id,
+    });
+    const agentActor = {
+      type: "agent",
+      companyId,
+      agentId: agent!.id,
+      runId: undefined,
+      source: "agent_jwt",
+      onBehalfOfUserId: null,
+      onBehalfOfMemberships: [],
+    } as unknown as Parameters<typeof routeApp>[1];
+    const agentApp = routeApp(ctx.db, agentActor, issueRoutes);
+
+    await request(agentApp)
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Spoofed board task", status: "todo", scope: "board" })
+      .expect(403);
+
+    await request(agentApp)
+      .patch(`/api/issues/${agentTask.id}`)
+      .send({ scope: "board" })
+      .expect(403);
+    expect((await svc.getById(agentTask.id))?.scope).toBe("agent");
+
+    // A normal agent-created issue defaults to 'agent' cleanly.
+    const createdByAgent = await request(agentApp)
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Ordinary agent task", status: "todo" })
+      .expect(201);
+    expect(createdByAgent.body.scope).toBe("agent");
+    expect(userId).toBeTruthy();
   });
 
   it("handles includeAgentCreatedTasks=false with creationVisibilityUserId and includeAgentCreatedTasks=true", async () => {

@@ -269,7 +269,13 @@ import {
   type IssueGraphLivenessInput,
   type IssueLivenessFinding,
 } from "./recovery/issue-graph-liveness.js";
-import { nonChatAndChannelIssueCondition, visibleIssueCondition } from "./issue-visibility.js";
+import {
+  nonChatAndChannelIssueCondition,
+  parseScopeFilter,
+  surfaceScopeCondition,
+  visibleIssueCondition,
+} from "./issue-visibility.js";
+export { parseScopeFilter };
 import { finalizeStatusCardsForStalledGeneration } from "./status-card-finalization.js";
 import { finalizeSummarySlotsForTerminalIssue } from "./summary-slot-finalization.js";
 import {
@@ -1879,18 +1885,6 @@ export function parseStatusFilter(
 export type IssueListPhase =
   | "candidates" | "query" | "labels" | "active_runs" | "user_stats" | "read_stats" | "last_activity"
   | "archives" | "active_archives" | "blocked_by" | "live_descendants" | "attention";
-
-export function parseScopeFilter(
-  input: IssueScope | string | readonly string[] | undefined,
-): IssueScope[] {
-  const scopes = [...new Set(parseStatusFilter(input))];
-  for (const scope of scopes) {
-    if (!ISSUE_SCOPES.includes(scope as IssueScope)) {
-      throw unprocessable(`Invalid issue scope: ${scope}`);
-    }
-  }
-  return scopes as IssueScope[];
-}
 
 export interface IssueListOptions {
   /** Wraps each internal read so callers can report per-phase timing. */
@@ -6724,6 +6718,7 @@ function assertValidAssigneeAgentFilter(
 
 function creationVisibilityCondition(companyId: string, filters?: IssueFilters) {
   if (filters?.includeAgentCreatedTasks !== false) return undefined;
+  if (parseScopeFilter(filters?.scope).length > 0) return undefined;
   const boardScopeCondition = eq(issues.scope, "board");
   return filters.creationVisibilityUserId
     ? or(boardScopeCondition, touchedByUserCondition(companyId, filters.creationVisibilityUserId))!
@@ -6740,12 +6735,8 @@ async function blockedInboxIssueConditions(
     visibleIssueCondition(),
     notInArray(issues.status, [...BLOCKED_INBOX_TERMINAL_STATUSES]),
   ];
-  const scopes = parseScopeFilter(filters?.scope);
-  if (scopes.length > 0) {
-    conditions.push(scopes.length === 1 ? eq(issues.scope, scopes[0]!) : inArray(issues.scope, scopes));
-  } else if (!filters?.q?.trim() && !filters?.issueIds) {
-    conditions.push(nonChatAndChannelIssueCondition());
-  }
+  const { condition: scopeCondition } = surfaceScopeCondition(filters);
+  if (scopeCondition) conditions.push(scopeCondition);
   if (filters?.readCondition) conditions.push(filters.readCondition);
   const creationCondition = creationVisibilityCondition(companyId, filters);
   if (creationCondition) conditions.push(creationCondition);
@@ -8643,12 +8634,8 @@ export function issueService(db: Db) {
         ? sql<boolean>`NOT (${inboxVisibleForUserCondition(companyId, inboxArchive.userId)})`
         : undefined;
       if (inboxArchive?.mode === "archived" && archivedCondition) conditions.push(archivedCondition);
-      const scopes = parseScopeFilter(filters?.scope);
-      if (scopes.length > 0) {
-        conditions.push(scopes.length === 1 ? eq(issues.scope, scopes[0]!) : inArray(issues.scope, scopes));
-      } else if (!filters?.q?.trim() && !filters?.issueIds) {
-        conditions.push(nonChatAndChannelIssueCondition());
-      }
+      const { scopes, condition: scopeCondition } = surfaceScopeCondition(filters);
+      if (scopeCondition) conditions.push(scopeCondition);
       // Explicit child navigation includes waiting chat tasks, just like
       // readable-child counts. Ambient lists still omit idle conversations.
       if (!filters?.q?.trim() && !filters?.issueIds && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.descendantOf && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId && inboxArchive?.mode !== "archived") {
@@ -9055,12 +9042,8 @@ export function issueService(db: Db) {
       if (filters?.readCondition) conditions.push(filters.readCondition);
       const creationCondition = creationVisibilityCondition(companyId, filters);
       if (creationCondition) conditions.push(creationCondition);
-      const scopes = parseScopeFilter(filters?.scope);
-      if (scopes.length > 0) {
-        conditions.push(scopes.length === 1 ? eq(issues.scope, scopes[0]!) : inArray(issues.scope, scopes));
-      } else if (!filters?.q?.trim() && !filters?.issueIds) {
-        conditions.push(nonChatAndChannelIssueCondition());
-      }
+      const { scopes, condition: scopeCondition } = surfaceScopeCondition(filters);
+      if (scopeCondition) conditions.push(scopeCondition);
       if (!filters?.q?.trim() && !filters?.issueIds && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
         conditions.push(nonIdleSlackIssueCondition());
       }
@@ -10714,6 +10697,9 @@ export function issueService(db: Db) {
       if (issueData.conversationAgentId != null && issueData.scope !== undefined && issueData.scope !== null && issueData.scope !== "chat") {
         throw unprocessable("Conversation issues must have scope 'chat'");
       }
+      if (issueData.conversationAgentId == null && issueData.scope === "chat") {
+        throw unprocessable("Non-conversation issues cannot have scope 'chat'");
+      }
       if (data.assigneeAgentId) {
         await assertAssignableAgent(db, companyId, data.assigneeAgentId, {
           kind: "work",
@@ -11824,6 +11810,8 @@ export function issueService(db: Db) {
           || data.conversationBoundaryCommentId !== undefined || data.status === "done" || data.status === "cancelled") {
           throw unprocessable("Conversation identity is fixed; finish the reply instead of completing or reassigning the conversation");
         }
+      } else if (data.scope === "chat") {
+        throw unprocessable("Non-conversation issues cannot have scope 'chat'");
       }
 
       const {

@@ -13499,6 +13499,9 @@ export function issueRoutes(
       );
       let deduplicationReason: "idempotency_key" | "recent_open_title" | null =
         null;
+      if (req.actor.type === "agent" && createBody.scope === "board") {
+        throw forbidden("Only board users can create issues with scope 'board'");
+      }
       const createInput = {
         ...createBody,
         workspaceSelectionActor: req.actor,
@@ -14913,6 +14916,9 @@ export function issueRoutes(
       // An authorized agent may restrict a task; widening access remains an owner/admin action.
       if (req.body.visibility !== undefined && !(req.actor.type === "agent" && req.body.visibility === "private")
         && !(await resolveManagedIssueForPrivacy(req, res, existing))) return;
+      if (req.actor.type === "agent" && req.body.scope === "board" && existing.scope !== "board") {
+        throw forbidden("Only board users can promote issues to scope 'board'");
+      }
       // MCP task changes cannot stop a run or implicitly decide a pending review.
       const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
         ["status", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "parentId", "projectId"].some(key => req.body[key] !== undefined);
