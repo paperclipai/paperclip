@@ -1576,12 +1576,12 @@ function OnboardingWizardInner({
         !connectStepReady || connectStepNeedsLogin || connectCredentialStored ||
         credentialMode !== "subscription" ||
         (adapterType !== "claude_local" && adapterType !== "codex_local") ||
-        (!hasSavedSubscription && localLogin.status !== "ready") ||
+        (!hasSavedSubscription && localLogin.status !== "ready" && authSignalStatus !== "present") ||
         loading || autoConnectStartedRef.current) return;
     autoConnectStartedRef.current = true;
     void handleGiveHeartbeat();
   }, [effectiveOnboardingOpen, step, connectPhase, connectStepReady, connectStepNeedsLogin,
-    connectCredentialStored, credentialMode, adapterType, hasSavedSubscription, localLogin.status, loading]);
+    connectCredentialStored, credentialMode, adapterType, hasSavedSubscription, localLogin.status, authSignalStatus, loading]);
 
   /**
    * The beats, each waiting for the animation before it.
