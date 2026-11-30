@@ -20,6 +20,12 @@ const OAUTH_PROVIDER_ERROR_COPY = new Map<string, string>([
   ["login_required", "The provider requires you to sign in first. Try connecting again."],
 ]);
 
+export interface OAuthApiErrorDetails {
+  code: string | null;
+  providerError: string | null;
+  upstreamStatus: number | null;
+}
+
 export function allowlistedOAuthProviderError(value: unknown): string | null {
   if (typeof value !== "string") return null;
   if (value === "access_denied" || OAUTH_PROVIDER_ERROR_COPY.has(value)) return value;
@@ -37,8 +43,35 @@ export function readConnectionIntentOAuthProviderError(data: unknown): string | 
   return allowlistedOAuthProviderError((data as { providerError?: unknown }).providerError);
 }
 
+export function readOAuthApiErrorDetails(error: unknown): OAuthApiErrorDetails {
+  if (!error || typeof error !== "object") {
+    return { code: null, providerError: null, upstreamStatus: null };
+  }
+  const body = (error as { body?: unknown }).body;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { code: null, providerError: null, upstreamStatus: null };
+  }
+  const record = body as { code?: unknown; details?: unknown };
+  const details = record.details && typeof record.details === "object" && !Array.isArray(record.details)
+    ? (record.details as { code?: unknown; providerError?: unknown; status?: unknown })
+    : null;
+  const code = typeof details?.code === "string"
+    ? details.code
+    : typeof record.code === "string"
+      ? record.code
+      : null;
+  const providerError = allowlistedOAuthProviderError(details?.providerError);
+  const upstreamStatus = typeof details?.status === "number" && Number.isFinite(details.status)
+    ? details.status
+    : null;
+  return { code, providerError, upstreamStatus };
+}
+
 export function oauthFailureMessage(code: string | null, providerError?: string | null): string {
   const safeProviderError = allowlistedOAuthProviderError(providerError);
+  if (code === "oauth_dynamic_client_registration_failed" && safeProviderError === "invalid_redirect_uri") {
+    return "The provider rejected Paperclip’s callback URL during automatic sign-in setup. Ask the provider to allowlist Paperclip’s callback URL, or use your own OAuth client ID.";
+  }
   if (safeProviderError && safeProviderError !== "access_denied") {
     const providerCopy = OAUTH_PROVIDER_ERROR_COPY.get(safeProviderError);
     if (providerCopy) return providerCopy;
@@ -51,6 +84,12 @@ export function oauthFailureMessage(code: string | null, providerError?: string 
       return "Sign-in finished in a different Paperclip session. Stay signed in to Paperclip in this browser and try again.";
     case "oauth_redirect_origin_unsupported":
       return "Sign-in returned to a different Paperclip address than the one you started from. Open Paperclip at its usual address and try again.";
+    case "oauth_dynamic_client_registration_failed":
+      return "The provider refused Paperclip’s automatic sign-in setup. Ask the provider to allowlist Paperclip’s callback URL, or use your own OAuth client ID.";
+    case "oauth_dcr_response_invalid":
+      return "The provider returned an invalid response during automatic sign-in setup. Try again or use your own OAuth client ID.";
+    case "oauth_metadata_failed":
+      return "Paperclip couldn’t read the provider’s sign-in settings. Confirm the server address or try again shortly.";
     case "oauth_token_exchange_failed":
     case "oauth_token_endpoint_rejected":
     case "oauth_access_token_missing":
@@ -65,6 +104,21 @@ export function oauthFailureMessage(code: string | null, providerError?: string 
     default:
       return DEFAULT_OAUTH_FAILURE_MESSAGE;
   }
+}
+
+export function oauthStartFailureMessage(error: unknown, fallback: string): string {
+  const { code, providerError } = readOAuthApiErrorDetails(error);
+  if (code === "invalid_grant") {
+    return "Your authorization expired or was revoked. Reconnect to continue.";
+  }
+  if (
+    code === "oauth_dynamic_client_registration_failed"
+    || code === "oauth_dcr_response_invalid"
+    || code === "oauth_metadata_failed"
+  ) {
+    return oauthFailureMessage(code, providerError);
+  }
+  return fallback;
 }
 
 export function oauthCallbackErrorMessage(

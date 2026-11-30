@@ -5,8 +5,10 @@ import {
   allowlistedOAuthProviderError,
   oauthCallbackErrorMessage,
   oauthFailureMessage,
+  oauthStartFailureMessage,
   readConnectionIntentOAuthFailureCode,
   readConnectionIntentOAuthProviderError,
+  readOAuthApiErrorDetails,
 } from "./oauthFailureMessages";
 export {
   oauthCallbackErrorMessage,
@@ -1520,17 +1522,25 @@ function StandardConnectionSetupFlow({
     onError: (error) => {
       oauthPopupRef.current?.close();
       oauthPopupRef.current = null;
-      const details = error instanceof ApiError && error.body && typeof error.body === "object"
-        ? (error.body as { details?: { code?: unknown } }).details
-        : null;
-      setOAuthPhase("error");
       workspaceSelectionRef.current = null;
+      if (!entry && linkUrl) {
+        const { code, providerError, upstreamStatus } = readOAuthApiErrorDetails(error);
+        const guidance = genericConnectGuidance(code, describeError(error).body, { providerError, upstreamStatus });
+        if (guidance.focus === "oauth_client") {
+          setGenericOAuthPending(false);
+          setOAuthPhase("entry");
+          setOAuthError(null);
+          setLinkGuidance(guidance);
+          setLinkAuthMode("oauth");
+          setLinkNeedsKey(false);
+          setLinkAdvancedOpen(true);
+          onPhaseChange?.("needs_retry");
+          return;
+        }
+      }
+      setOAuthPhase("error");
       onPhaseChange?.("needs_retry");
-      setOAuthError(
-        details?.code === "invalid_grant"
-          ? "Your authorization expired or was revoked. Reconnect to continue."
-          : describeError(error).body,
-      );
+      setOAuthError(oauthStartFailureMessage(error, describeError(error).body));
     },
   });
   const mutateOAuthStart = oauthStartMutation.mutate;
@@ -1726,29 +1736,26 @@ function StandardConnectionSetupFlow({
       oauthPopupRef.current?.close();
       oauthPopupRef.current = null;
       if (awsRoleSetup.acceptError(error)) return;
-      const details = error instanceof ApiError && error.body && typeof error.body === "object"
-        ? (error.body as { details?: { code?: unknown } }).details
-        : null;
       if (entry?.slug === "google-workspace") workspaceSelectionRef.current = null;
       if (automaticOAuthEntry) {
         setOAuthPhase("error");
         onPhaseChange?.("needs_retry");
-        setOAuthError(
-          details?.code === "invalid_grant"
-            ? "Your authorization expired or was revoked. Reconnect to continue."
-            : describeError(error).body,
-        );
+        setOAuthError(oauthStartFailureMessage(error, describeError(error).body));
         return;
       }
       // The generic URL path explains the specific corrective action inline,
       // beside the fields the operator has to change. A toast can't do that, and
       // for a pasted address "check your key" is usually the wrong advice.
       if (!entry && linkUrl) {
-        const code = typeof details?.code === "string" ? details.code : null;
-        const guidance = genericConnectGuidance(code, describeError(error).body);
+        const { code, providerError, upstreamStatus } = readOAuthApiErrorDetails(error);
+        const guidance = genericConnectGuidance(code, describeError(error).body, { providerError, upstreamStatus });
         setLinkGuidance(guidance);
         setGenericOAuthPending(false);
-        if (guidance.focus === "credentials") {
+        if (guidance.focus === "oauth_client") {
+          setLinkAuthMode("oauth");
+          setLinkNeedsKey(false);
+          setLinkAdvancedOpen(true);
+        } else if (guidance.focus === "credentials") {
           // The probe is the answer to "does it need a key?", so the field
           // appears now rather than being offered as a guess beforehand.
           setLinkNeedsKey(true);
@@ -3007,6 +3014,7 @@ function StandardConnectionSetupFlow({
           onOAuthClientIdChange={setLinkOAuthClientId}
           oauthClientSecret={linkOAuthClientSecret}
           onOAuthClientSecretChange={setLinkOAuthClientSecret}
+          callbackUrl={callbackUrlForSetup}
           advancedOpen={linkAdvancedOpen}
           onAdvancedOpenChange={setLinkAdvancedOpen}
           guidance={linkGuidance}
