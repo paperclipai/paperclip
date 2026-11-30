@@ -87,8 +87,21 @@ test("a Cloud mobile visitor copies the canonical tenant, can sign in there on d
     await expect(copy).toBeInViewport();
     await page.screenshot({ path: testInfo.outputPath("mobile-cloud-https-handoff.png"), animations: "disabled" });
     await copy.click();
-    await expect(nudge.getByRole("button", { name: "Link copied" })).toBeVisible();
+    const copied = nudge.getByRole("button", { name: "Link copied" });
+    await expect(copied).toBeVisible();
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(destination.href);
+    await page.evaluate(() => {
+      Object.defineProperty(navigator.clipboard, "writeText", {
+        value: async () => {
+          throw new DOMException("Clipboard access denied", "NotAllowedError");
+        },
+      });
+    });
+    await copied.click();
+    await expect(nudge.getByText("Automatic copy is unavailable. Copy the selected link manually.")).toBeVisible();
+    await expect(handoff).toBeFocused();
+    expect(await handoff.evaluate((element: HTMLInputElement) =>
+      element.value.slice(element.selectionStart ?? 0, element.selectionEnd ?? 0))).toBe(destination.href);
     expect(await (await request.get(`/api/companies/${company.id}/agents`)).json()).toEqual([]);
 
     const desktopPage = await desktop.newPage();
