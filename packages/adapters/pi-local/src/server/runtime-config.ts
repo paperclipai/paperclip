@@ -1,4 +1,5 @@
 import { isOpenRouterUrl, openRouterAttributionHeaders } from "@paperclipai/adapter-utils/openrouter-attribution";
+import { buildInheritedChildProcessEnv } from "@paperclipai/adapter-utils/server-utils";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -108,7 +109,11 @@ function parseProviderConfig(
 export async function preparePiRuntimeConfig(input: {
   env: Record<string, string>;
 }): Promise<PreparedPiRuntimeConfig> {
-  const resolveEnv = (name: string): string | undefined => input.env[name] ?? process.env[name];
+  // A placeholder resolves from the agent's configured env, then from the
+  // server env that a "pi" child may inherit (host context and its
+  // provider keys). A server-only secret is never written into the config file.
+  const inheritedEnv = buildInheritedChildProcessEnv("pi");
+  const resolveEnv = (name: string): string | undefined => input.env[name] ?? inheritedEnv[name];
   const { providers, warning } = parseProviderConfig(
     input.env.PAPERCLIP_PI_PROVIDERS ?? process.env.PAPERCLIP_PI_PROVIDERS,
     resolveEnv,

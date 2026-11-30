@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { preparePiRuntimeConfig } from "./runtime-config.js";
 
 const cleanupPaths = new Set<string>();
@@ -120,11 +120,12 @@ describe("preparePiRuntimeConfig", () => {
     await prepared.cleanup();
   });
 
-  it("expands {env:VAR} placeholders from process.env when absent from the run env", async () => {
+  it("expands an inherited provider key of the pi profile from the server env when absent from the run env", async () => {
     const providers = {
-      tensorix: { baseUrl: "http://gw/anthropic", apiKey: "{env:PAPERCLIP_PI_TEST_KEY}", api: "anthropic-messages", models: [] },
+      tensorix: { baseUrl: "http://gw/anthropic", apiKey: "{env:ANTHROPIC_API_KEY}", api: "anthropic-messages", models: [] },
     };
-    process.env.PAPERCLIP_PI_TEST_KEY = "sk-from-process-env";
+    // Fixture value only.
+    vi.stubEnv("ANTHROPIC_API_KEY", "sk-from-process-env");
     try {
       const prepared = await preparePiRuntimeConfig({
         env: { PAPERCLIP_PI_PROVIDERS: JSON.stringify(providers) },
@@ -137,7 +138,31 @@ describe("preparePiRuntimeConfig", () => {
       expect(modelsJson.providers.tensorix.apiKey).toBe("sk-from-process-env");
       await prepared.cleanup();
     } finally {
-      delete process.env.PAPERCLIP_PI_TEST_KEY;
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("never expands a server-only secret from the server env into models.json", async () => {
+    const providers = {
+      tensorix: { baseUrl: "http://gw/anthropic", apiKey: "{env:DATABASE_URL}", api: "anthropic-messages", models: [] },
+      gateway: { baseUrl: "http://gw/openai", apiKey: "{env:PAPERCLIP_PI_TEST_KEY}", api: "openai-completions", models: [] },
+    };
+    // Fixture values only.
+    vi.stubEnv("DATABASE_URL", "fake-db-url");
+    vi.stubEnv("PAPERCLIP_PI_TEST_KEY", "fake-paperclip-value");
+    try {
+      const prepared = await preparePiRuntimeConfig({
+        env: { PAPERCLIP_PI_PROVIDERS: JSON.stringify(providers) },
+      });
+      const agentConfigDir = prepared.env.PI_CODING_AGENT_DIR;
+      cleanupPaths.add(agentConfigDir);
+      const raw = JSON.stringify(await readModelsJson(agentConfigDir));
+      expect(raw).not.toContain("fake-db-url");
+      expect(raw).not.toContain("fake-paperclip-value");
+      expect(raw).toContain("{env:DATABASE_URL}");
+      await prepared.cleanup();
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 
