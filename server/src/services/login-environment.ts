@@ -1,4 +1,5 @@
 import { agents, environmentLeases, type Db } from "@paperclipai/db";
+import { environmentLoginRequiresAgent, isPluginEnvironmentLoginAdapter } from "@paperclipai/shared";
 import { and, asc, eq, isNull, notExists, notInArray, or, sql } from "drizzle-orm";
 import { badRequest, forbidden, notFound } from "../errors.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
@@ -24,11 +25,11 @@ export async function resolveLoginEnvironmentTarget(
   if (!environment) throw notFound("Environment not found");
   const companies = await environments.listBoundCompanyIds(environment.id);
   if (companies.length && !companies.includes(input.companyId)) throw forbidden("The selected environment belongs to another company.", { code: "environment_company_mismatch" });
-  if (environment.driver !== "plugin") {
+  if (!environmentLoginRequiresAgent(environment)) {
     if (input.agentId) throw badRequest("A temporary sandbox login does not take an agent computer target.");
     return { environment, agentId: undefined };
   }
-  if (input.adapterType && !["codex_local", "claude_local"].includes(input.adapterType)) throw badRequest("This provider login is not supported on agent computers.", { code: "login_adapter_unsupported" });
+  if (input.adapterType && !isPluginEnvironmentLoginAdapter(input.adapterType)) throw badRequest("This provider login is not supported on agent computers.", { code: "login_adapter_unsupported" });
   if (!input.agentId) {
     if (!input.selectComputer) throw badRequest("Select an agent computer for sign-in.", { code: "login_agent_required" });
     const settings = await instanceSettingsService(db).get();

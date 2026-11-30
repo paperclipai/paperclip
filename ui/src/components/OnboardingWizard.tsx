@@ -38,7 +38,7 @@ import type {
   Environment,
   InstanceSettings,
 } from "@paperclipai/shared";
-import { AGENT_ROLES, AGENT_ROLE_LABELS, ADAPTER_AUTH_MISSING_CHECK_CODE, environmentSupportsLoginPty, resolveCloudTrialModel } from "@paperclipai/shared";
+import { AGENT_ROLES, AGENT_ROLE_LABELS, ADAPTER_AUTH_MISSING_CHECK_CODE, environmentLoginRequiresAgent, environmentSupportsLoginPty, resolveCloudTrialModel } from "@paperclipai/shared";
 import { AdapterLoginPanel, ModelDropdown } from "./AgentConfigForm";
 import {
   CONNECT_SOURCE_NAMES,
@@ -1227,7 +1227,7 @@ function OnboardingWizardInner({
       createdCompanyId &&
       loginProviderSupportsPty,
   );
-  const loginRequiresAgent = canShowAdapterLogin && resolvedLoginEnvironment?.driver === "plugin";
+  const loginRequiresAgent = canShowAdapterLogin && environmentLoginRequiresAgent(resolvedLoginEnvironment);
   const loginAgentId = createdAgentId ?? setupAgentId;
   const loginAgentQuery = useQuery({
     queryKey: queryKeys.agents.detail(loginAgentId ?? "none"),

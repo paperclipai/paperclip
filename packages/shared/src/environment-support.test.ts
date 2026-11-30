@@ -112,5 +112,23 @@ describe("environment login PTY support", () => {
     expect(environmentSupportsLoginPty({ driver: "plugin", config: { pluginKey: "fixture", driverKey: "computer" } }, capabilities, "grok_local")).toBe(false);
     expect(environmentSupportsLoginPty({ driver: "plugin", config: { pluginKey: "fixture", driverKey: "computer" } }, capabilities, "codex_local")).toBe(false);
     expect(environmentSupportsLoginPty({ driver: "plugin", config: { pluginKey: "fixture", driverKey: "computer" } }, { ...capabilities, loginPtyDrivers: { "fixture:computer": { supportsLoginPty: true, supportsCodexLogin: true } } }, "codex_local")).toBe(true);
+    expect(environmentSupportsLoginPty({ driver: "plugin", config: { pluginKey: "fixture", driverKey: "computer" } }, capabilities, "claude_local")).toBe(true);
+  });
+
+  it("requires an agent only for a plugin environment", async () => {
+    const { environmentLoginRequiresAgent } = await import("./environment-support.js");
+    expect(environmentLoginRequiresAgent({ driver: "plugin" })).toBe(true);
+    expect(environmentLoginRequiresAgent({ driver: "sandbox" })).toBe(false);
+    expect(environmentLoginRequiresAgent({ driver: "local" })).toBe(false);
+    expect(environmentLoginRequiresAgent(null)).toBe(false);
+  });
+
+  it("names the adapters a plugin environment signs in and which read the credential back", async () => {
+    const { isPluginEnvironmentLoginAdapter, pluginEnvironmentLoginReadsCredential } = await import("./environment-support.js");
+    expect(isPluginEnvironmentLoginAdapter("claude_local")).toBe(true);
+    expect(isPluginEnvironmentLoginAdapter("codex_local")).toBe(true);
+    expect(isPluginEnvironmentLoginAdapter("grok_local")).toBe(false);
+    expect(pluginEnvironmentLoginReadsCredential("codex_local")).toBe(true);
+    expect(pluginEnvironmentLoginReadsCredential("claude_local")).toBe(false);
   });
 });

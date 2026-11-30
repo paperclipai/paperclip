@@ -30,7 +30,7 @@ import type {
   Agent,
   EnvBinding,
 } from "@paperclipai/shared";
-import { ADAPTER_AUTH_MISSING_CHECK_CODE, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
+import { ADAPTER_AUTH_MISSING_CHECK_CODE, environmentLoginRequiresAgent, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { agentsApi } from "@/api/agents";
 import { useAgentComputerLoginReady } from "@/lib/agent-computer-login";
@@ -371,7 +371,7 @@ function Setup({
       && transition.environmentId === environmentId && transition.runner === defaultRunner) return;
     resetTest();
   }, [companyId, environmentId, runner === "auto" ? defaultRunner : undefined]);
-  const loginOnComputer = environment?.driver === "plugin";
+  const loginOnComputer = environmentLoginRequiresAgent(environment);
   const canLogin = environmentSupportsLoginPty(environment, caps.data, connectionAdapter ?? adapterType);
   const loginComputerReady = useAgentComputerLoginReady({
     required: loginOnComputer,
