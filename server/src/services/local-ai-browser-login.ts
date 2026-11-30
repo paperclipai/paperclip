@@ -130,7 +130,13 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "googl
       },
     }).then((result) => {
       state.outcome = result.outcome === "success" ? "success" : "failure";
-      if (result.failureReason === "oauth_error") state.error = "Claude rejected the authorization code. Start sign-in again and use the code from the new sign-in tab.";
+      if (result.failureReason === "code_state_mismatch") {
+        state.error = "That code belongs to a different sign-in. Start sign-in again and paste the code from the new tab.";
+      } else if (result.failureReason === "oauth_error") {
+        state.error = "Claude could not finish sign-in. Start sign-in again and use the code from the new sign-in tab.";
+      } else if (result.outcome === "timeout" && result.codeSubmitted) {
+        state.error = "Claude did not confirm the code in time. Start sign-in again to get a new code.";
+      }
     })
       .catch(() => { state.outcome = "failure"; });
   } else {

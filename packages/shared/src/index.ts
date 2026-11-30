@@ -240,7 +240,7 @@ export {
   DECISION_HISTORY_OUTCOME_FILTERS,
   DECISION_HISTORY_SCOPES,
 } from "./types/attention.js";
-export { questionSetToAskUserQuestionsPayload } from "./question-set.js";
+export { onboardingWelcomeQuestionPayload, questionSetToAskUserQuestionsPayload } from "./question-set.js";
 export type {
   DecisionQueue,
   DecisionQueueItem,
@@ -475,6 +475,7 @@ export {
   RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
   ONBOARDING_CHAT_ORIGIN_KIND,
+  ONBOARDING_WELCOME_CHOICE_KEY_PREFIX,
   ISSUE_WATCHDOG_DISCOVERY_KINDS,
   ISSUE_SURFACE_VISIBILITIES,
   ISSUE_RECOVERY_ACTION_KINDS,

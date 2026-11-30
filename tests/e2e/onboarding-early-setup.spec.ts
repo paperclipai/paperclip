@@ -16,7 +16,7 @@ test.describe("Onboarding wizard", () => {
     await expect(
       page.getByRole("heading", { name: "What is the name of your organization?" }),
     ).toBeVisible({ timeout: 15_000 });
-    await page.getByPlaceholder("e.g. Northwind Labs").fill(COMPANY_NAME);
+    await page.getByRole("textbox", { name: "Name", exact: true }).fill(COMPANY_NAME);
     const draftCreated = page.waitForResponse((response) =>
       response.request().method() === "POST"
       && /^\/api\/companies\/[^/]+\/agents$/.test(new URL(response.url()).pathname), { timeout: 30_000 });

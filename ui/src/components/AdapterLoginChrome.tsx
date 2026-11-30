@@ -466,6 +466,7 @@ export function ProviderSubscriptionCard({
   providerName,
   authorizationUrl,
   onOpenAuthorization,
+  authorizationOpened = false,
   mode,
   loading,
   failure,
@@ -476,6 +477,7 @@ export function ProviderSubscriptionCard({
   providerName: string;
   authorizationUrl?: string;
   onOpenAuthorization?: () => void;
+  authorizationOpened?: boolean;
   failure?: "expired" | "failed";
   failureMessage?: string;
   onRetry?: () => void;
@@ -505,7 +507,7 @@ export function ProviderSubscriptionCard({
     );
   }
   if (mark && (mode === "submitted_code" || mode === "displayed_code")) {
-    const waiting = Boolean(openedUrl && openedUrl === authorizationUrl);
+    const waiting = authorizationOpened || Boolean(openedUrl && openedUrl === authorizationUrl);
     const signInInstruction = `Sign into your ${providerName} account`;
     return (
       <OnboardingLoginCard revealTogether loading={loading} instruction={
@@ -695,7 +697,9 @@ export function useLocalLoginPrimaryAction({
 }
 
 /** Shared instructions for local subscription setup in every authentication host. */
-export function LocalProviderLoginInstructions({ adapterType, login, hostedRedirect = false, primaryHandlesRetry = false, onSubmittingChange }: {
+export function LocalProviderLoginInstructions({ adapterType, login, hostedRedirect = false, primaryHandlesRetry = false, onSubmittingChange, authorizationOpened, onOpenAuthorization }: {
+  authorizationOpened?: boolean;
+  onOpenAuthorization?: (url: string) => void;
   adapterType: string;
   hostedRedirect?: boolean | "optional";
   /** Omit the inline retry link when an error/expiry is already surfaced on the primary footer CTA. */
@@ -779,11 +783,19 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
       <p role="status" className={cn("flex items-center gap-2 text-foreground", ANALYTICS_MASK_CLASS)}><Check className="size-4 shrink-0 text-(--status-task-icon-done)" />{login?.accountLabel ?? provider} is signed in. Click Connect to use this account.</p>
       {!showCommand && <button type="button" className="underline underline-offset-4" onClick={() => browserLogin ? login?.retry() : setShowCommand(true)}>Use a different account</button>}
     </> : !browserLogin && <p>{isolated ? `Sign in to ${provider} for this connection on the machine running Paperclip. Your existing terminal login stays separate.` : `Connect uses your local ${provider} account on the machine running Paperclip.`}</p>}
-    {awaitingBrowserSignIn && <p role="status">Preparing browser sign-in…</p>}
-    {(submitting || codeSubmitted) && !ready && !needsRetry && <p role="status">Finishing sign-in…</p>}
+    {awaitingBrowserSignIn && <p role="status" className={cn("flex items-center gap-2", onboardingSignIn && "justify-center")}>
+      <Loader2 aria-hidden="true" className="size-4 shrink-0 motion-safe:animate-spin" />
+      Preparing browser sign-in…
+    </p>}
+    {(submitting || codeSubmitted) && !ready && !needsRetry && <p role="status" className="flex items-center gap-2">
+      <Loader2 aria-hidden="true" className="size-4 shrink-0 animate-spin" />
+      Finishing sign-in…
+    </p>}
     {browserLogin && !ready && !submitting && !codeSubmitted && !needsRetry && safeAuthorizationUrl && <ProviderSubscriptionCard
       providerName={connectSourceName(adapterType)}
       authorizationUrl={safeAuthorizationUrl}
+      authorizationOpened={authorizationOpened}
+      onOpenAuthorization={onOpenAuthorization && (() => onOpenAuthorization(safeAuthorizationUrl))}
       mode={hostedGoogleRedirect && !optionalHostedGoogleRedirect ? "hosted_redirect" : adapterType === "antigravity_runtime" ? "browser_redirect" : adapterType === "claude_local" ? "submitted_code" : "displayed_code"}
     >
       {adapterType === "claude_local" ? <div className="flex flex-col gap-2">
