@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { Copy, Check, Loader2 } from "lucide-react";
 
@@ -72,6 +72,7 @@ export function connectSourceName(adapterType: string): string {
  */
 export function OnboardingLoginCard({
   instruction,
+  revealTogether = false,
   loading = false,
   children,
 }: {
@@ -81,6 +82,7 @@ export function OnboardingLoginCard({
    * be mono to read as a name rather than as prose.
    */
   instruction: ReactNode;
+  revealTogether?: boolean;
   /**
    * Show a spinner instead of the contents, at the same height.
    *
@@ -93,6 +95,25 @@ export function OnboardingLoginCard({
   loading?: boolean;
   children: ReactNode;
 }) {
+  if (revealTogether) {
+    return (
+      <div className="relative rounded-xl bg-muted/40 p-4">
+        <div
+          inert={loading}
+          className={cn("flex flex-col gap-4", loading ? "invisible" : "onboarding-subscription-reveal")}
+        >
+          <div className="pl-2 text-xs text-muted-foreground">{instruction}</div>
+          {children}
+        </div>
+        {loading && (
+          <div role="status" aria-label="Preparing the sign-in" className="absolute inset-0 grid place-items-center">
+            <Loader2 className="size-4 animate-spin text-muted-foreground" />
+          </div>
+        )}
+      </div>
+    );
+  }
+
   if (loading) {
     return (
       <div
@@ -104,6 +125,7 @@ export function OnboardingLoginCard({
       </div>
     );
   }
+
 
   return (
     <div className="flex min-h-(--sz-108px) flex-col gap-4 rounded-xl bg-muted/40 p-4">
@@ -339,6 +361,10 @@ export const onboardingCardInputClass =
   "placeholder:font-sans placeholder:text-sm placeholder:text-muted-foreground " +
   "outline-none focus-visible:ring-ring/50 focus-visible:ring-(length:--rad-3)";
 
+function focusWithoutScrolling(input: HTMLInputElement | null) {
+  input?.focus({ preventScroll: true });
+}
+
 /**
  * The card's single-line field, whatever the card is asking for.
  *
@@ -366,6 +392,7 @@ export function OnboardingCardField({
   disabled,
   label = "Authorization code",
   description,
+  describedBy,
   placeholder = "Paste authorization code here",
   masked = false,
   autoFocus = false,
@@ -378,6 +405,7 @@ export function OnboardingCardField({
   disabled?: boolean;
   label?: string;
   description?: string;
+  describedBy?: string;
   placeholder?: string;
   /**
    * Dots instead of the value. The key card asks for it because a provider key
@@ -400,10 +428,9 @@ export function OnboardingCardField({
   const descriptionId = useId();
   const input = (
     <input
-      // eslint-disable-next-line jsx-a11y/no-autofocus -- see the prop's note
-      autoFocus={autoFocus}
+      ref={autoFocus ? focusWithoutScrolling : undefined}
       aria-label={label}
-      aria-describedby={description ? descriptionId : undefined}
+      aria-describedby={description ? descriptionId : describedBy}
       type={masked ? "password" : "text"}
       autoComplete="off"
       spellCheck={false}
@@ -431,6 +458,8 @@ export function OnboardingCardField({
   );
 }
 
+export const OnboardingSignInMark = createContext<ReactNode>(null);
+
 /** Shared authentication presentation. Hosts retain their existing session lifecycle. */
 export function ProviderSubscriptionCard({
   providerName,
@@ -453,6 +482,31 @@ export function ProviderSubscriptionCard({
   loading?: boolean;
   children: ReactNode;
 }) {
+  const mark = useContext(OnboardingSignInMark);
+  if (mark && !failure && (mode === "submitted_code" || mode === "displayed_code")) {
+    return (
+      <OnboardingLoginCard revealTogether loading={loading} instruction={
+        <span className="grid gap-1">
+          <span>1. Sign into your {providerName} account{mode === "submitted_code" && " and copy the authorization code"}.</span>
+          <span>2. {mode === "submitted_code" ? "Return to this window and enter the authorization code." : "Enter the code below in the sign-in window."}</span>
+        </span>
+      }>
+        <div className="flex flex-wrap items-center gap-3">
+          <Button asChild className="gap-1 rounded-full py-0 pl-3 pr-6">
+            <a href={authorizationUrl} target="_blank" rel="noopener noreferrer" onClick={event => {
+              if (onOpenAuthorization) {
+                event.preventDefault();
+                onOpenAuthorization();
+              }
+            }}>
+              <span className="size-(--sz-30px) shrink-0">{mark}</span>Sign in
+            </a>
+          </Button>
+          <div className="min-h-(--sz-44px) min-w-0 flex-1 basis-44">{children}</div>
+        </div>
+      </OnboardingLoginCard>
+    );
+  }
   return (
     <OnboardingLoginCard
       loading={loading}
@@ -511,6 +565,7 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
   hostedRedirect?: boolean | "optional";
   login?: { isolated?: boolean; command?: string; authorizationUrl?: string | null; code?: string | null; accountLabel?: string | null; submitCode?: (code: string) => Promise<void>; preparing: boolean; status?: "ready" | "sign_in_required" | "expired" | null; error: string | null; retry: () => void };
 }) {
+  const onboardingSignIn = useContext(OnboardingSignInMark);
   const [showCommand, setShowCommand] = useState(false);
   const [browserCode, setBrowserCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -587,7 +642,7 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
           onSubmit={() => void submitBrowserCode()}
           disabled={submitting}
         />
-        <Button type="button" disabled={!browserCode.trim() || submitting} onClick={() => void submitBrowserCode()}>Submit code</Button>
+        {!onboardingSignIn && <Button type="button" disabled={!browserCode.trim() || submitting} onClick={() => void submitBrowserCode()}>Submit code</Button>}
       </div> : hostedGoogleRedirect ? <div className="flex flex-col gap-2">
         <p className="px-2 text-xs text-muted-foreground">
           {optionalHostedGoogleRedirect
