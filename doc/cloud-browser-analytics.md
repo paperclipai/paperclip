@@ -328,7 +328,8 @@ and attribute values are always masked.
     Google, JWTs, private key blocks), the value of a `label: value` or
     `name=value` assignment whose label says secret (`API_KEY`, `API key`,
     `password`, `DB_PASS`, a name that ends in `key`), secret command-line
-    flags (`--password value`), auth header credentials, URL passwords and
+    flags (`--password value`; a token that starts with `--` is the next
+    flag, not a value), auth header credentials, URL passwords and
     long mixed-case random tokens. rrweb records one text node at a time, so
     the function also reads the text before the node on its line: a bold
     label, a value in inline code, a value with bold or italic text inside it

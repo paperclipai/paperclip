@@ -190,7 +190,9 @@ function redactSecretAssignments(text: string, nodeStart: number, continues: (of
  * same words as an assignment label (`labelNamesSecret`), so `--api_key`,
  * `--access_key`, `--private-key`, `--key` and `--auth` count too. A quoted
  * value runs to its closing quote, past escaped quotes
- * (`"correct \"horse\" battery"`), or to the end of the line.
+ * (`"correct \"horse\" battery"`), or to the end of the line. An unquoted
+ * token that starts with `--` is the next flag, never a value: a flag such as
+ * `--auth` can stand alone, and the flag after it may be the secret one.
  */
 function redactSecretFlags(text: string): string {
   const names = /--[A-Za-z0-9_-]*/g;
@@ -206,6 +208,10 @@ function redactSecretFlags(text: string): string {
     values.lastIndex = valueStart;
     const value = values.exec(text);
     if (!value) continue;
+    // The next flag is not this flag's value: `--auth --password hunter2`
+    // must still reach `--password`. The scan goes on from the end of this
+    // name, so that flag is judged next.
+    if (value[0].startsWith("--")) continue;
     result += text.slice(copied, valueStart) + maskCharacters(value[0]);
     copied = values.lastIndex;
     names.lastIndex = copied;

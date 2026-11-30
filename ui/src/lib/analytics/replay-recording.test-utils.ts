@@ -10,6 +10,20 @@ export function recordedTextNode(node: Text): string {
   return node.data;
 }
 
+/** One mask character for each character that is not white space, like the recorder. */
+export const stars = (text: string) => text.replace(/\S/g, "*");
+
+/** Renders `html` and returns what a replay records for the text node that holds `text`. */
+export function recordedTextOf(html: string, text: string, record: (node: Text) => string = recordedTextNode): string {
+  document.body.innerHTML = html;
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const node = walker.currentNode as Text;
+    if (node.data.includes(text)) return record(node);
+  }
+  throw new Error(`text not rendered: ${text}`);
+}
+
 export function recordedText(root: Node = document.body): string {
   const doc = root.ownerDocument ?? (root as Document);
   const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
