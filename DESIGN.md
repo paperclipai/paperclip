@@ -161,8 +161,13 @@ current-activity slot names the run's startup stage. The claim continues
 `Preparing workspace`, `Restoring session`, `Connecting tools` or
 `Starting agent` (`Resuming session` when the provider resumed a saved
 session). The header keeps `Working`. A stage shimmers like `Thinking`, because
-work is in progress. Show each stage at once, and keep a shown stage for at
-least 500 ms; a change during that time shows the latest stage when it ends.
+work is in progress. Show a new stage only after it stays current for 300 ms, so
+a step too short to name never shows. Keep a shown stage for its reading time:
+50 ms per character, and at least 833 ms. When both times pass, show the
+latest stage; skip stages that came and went. When a task opens during startup,
+show its current stage at once: the stage can already be old, and `Thinking`
+would be wrong. The end of startup has no delay, but the last stage still stays
+for its reading time.
 `Thinking` begins when the agent's turn starts, and agent activity replaces it.
 A run that waits for one of its agent's concurrency slots is a hold too: show
 `Waiting for <agent> · N slots max · P of Q in line · Configure` (the shared
