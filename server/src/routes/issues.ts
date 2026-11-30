@@ -5965,6 +5965,9 @@ export function issueRoutes(
       reviewPolicy?: IssueReviewPolicy | null;
       /** Used only to name the task in denial copy (plan §6). */
       identifier?: string | null;
+      /** Read again from the issue when both are absent (run-lock check). */
+      checkoutRunId?: string | null;
+      executionRunId?: string | null;
     },
     options: { allowVisibleIssueWrite?: boolean } = {},
   ) {
@@ -6037,9 +6040,11 @@ export function issueRoutes(
       ) {
         return true;
       }
-      if (issue.status === "in_progress") {
+      if (issue.status === "in_progress" && (await liveIssueLockRunId(issue))) {
         // Run/checkout ownership stays assignee-scoped even though writes are
-        // open, so this lock clears on its own — the copy routes to comments.
+        // open, so this lock clears when that run ends — the copy routes to
+        // comments. The status alone is not a lock: an in_progress task whose
+        // run has ended stays in_progress until someone moves it (COR-6212).
         return denyIssueWrite(
           req,
           res,
@@ -6052,7 +6057,7 @@ export function issueRoutes(
           },
         );
       }
-      // Past the run lock the issue is idle, so only channels that have not
+      // Past the run lock no run holds the issue, so only channels that have not
       // adopted the default-open rule still refuse another agent's issue.
       if (!options.allowVisibleIssueWrite) {
         res.status(403).json({
@@ -6103,6 +6108,33 @@ export function issueRoutes(
       });
     }
     return true;
+  }
+
+  /**
+   * The id of a live run (queued, running, or waiting on a scheduled retry)
+   * that holds the issue's checkout or execution lock, or null when no lock is
+   * set or its run has ended. Lock fields are read from the caller's row when
+   * it carries them.
+   */
+  async function liveIssueLockRunId(issue: {
+    id: string;
+    companyId: string;
+    checkoutRunId?: string | null;
+    executionRunId?: string | null;
+  }): Promise<string | null> {
+    const lock = issue.checkoutRunId !== undefined || issue.executionRunId !== undefined
+      ? issue
+      : await svc.getById(issue.id);
+    if (!lock) return null;
+    const runIds = [...new Set([lock.checkoutRunId, lock.executionRunId])]
+      .filter((runId): runId is string => Boolean(runId));
+    for (const runId of runIds) {
+      const run = await heartbeat.getRun(runId);
+      if (run && run.companyId === issue.companyId && ["queued", "running", "scheduled_retry"].includes(run.status)) {
+        return run.id;
+      }
+    }
+    return null;
   }
 
   async function assertFreshTaskWatchdogSourceMutation(

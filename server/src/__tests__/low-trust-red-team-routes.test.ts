@@ -1149,6 +1149,15 @@ describeEmbeddedPostgres(
         expect(response.status, JSON.stringify(response.body)).toBe(201);
       }
 
+      // The run lock needs a live run behind it; in_progress alone is not
+      // a lock (COR-6212).
+      const [rootRun] = await db.insert(heartbeatRuns).values({
+        companyId: fixture.company.id, agentId: fixture.agents.cto.id, status: "running",
+        contextSnapshot: { issueId: fixture.issues.reviewRoot.id },
+      }).returning();
+      await db.update(issues).set({ checkoutRunId: rootRun!.id, executionRunId: rootRun!.id })
+        .where(eq(issues.id, fixture.issues.reviewRoot.id));
+
       const checkedOutPeerUpdate = await request(standardApp)
         .patch(`/api/issues/${fixture.issues.reviewRoot.id}`)
         .send({ status: "blocked" });
@@ -1171,6 +1180,10 @@ describeEmbeddedPostgres(
       expect(documentWrite.body.details.code).toBe(
         "issue_write_assignee_run_lock",
       );
+
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, rootRun!.id));
+      await db.update(issues).set({ checkoutRunId: null, executionRunId: null })
+        .where(eq(issues.id, fixture.issues.reviewRoot.id));
 
       for (const closedParent of [
         { assigneeAgentId: null, intent: { reopen: true } },
