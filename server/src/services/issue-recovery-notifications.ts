@@ -47,13 +47,11 @@ export async function notifyAgentRecovery(transaction: object, scope: { companyI
   const agentHint = JSON.stringify({ companyId: scope.companyId, agentId: scope.agentId });
   for (const queue of COMPANY_QUEUES) await notifyDeliveryWork(transaction, queue, companyHint);
   for (const queue of TASK_QUEUES) await notifyDeliveryWork(transaction, queue, agentHint);
-  await notifyDeliveryWork(transaction, DELIVERY_QUEUES.legacyControllerLease, companyHint);
 }
 
 export async function notifyCompanyRecovery(transaction: object, companyId: string) {
   const companyHint = JSON.stringify({ companyId });
   for (const queue of COMPANY_QUEUES) await notifyDeliveryWork(transaction, queue, companyHint);
-  await notifyDeliveryWork(transaction, DELIVERY_QUEUES.legacyControllerLease, companyHint);
 }
 
 export function issueRecoveryBackstopHint(companyId: string) {
