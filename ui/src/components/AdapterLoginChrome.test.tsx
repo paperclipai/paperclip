@@ -106,6 +106,23 @@ describe("the connect step's cards", () => {
     expect(container.querySelector("button")?.textContent).toBe("Sign in");
   });
 
+  it("opens the provider URL from the sign-in button without a caller handler", () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    try {
+      render(
+        <OnboardingSignInMark.Provider value={<span />}>
+          <ProviderSubscriptionCard providerName="OpenAI" mode="displayed_code"
+            authorizationUrl="https://example.test/login">{null}</ProviderSubscriptionCard>
+        </OnboardingSignInMark.Provider>,
+      );
+      flushSync(() => container.querySelector("button")!.click());
+      expect(open).toHaveBeenCalledWith("https://example.test/login", "_blank", "noopener,noreferrer");
+      expect(container.querySelector("a")).toBeNull();
+    } finally {
+      open.mockRestore();
+    }
+  });
+
   it("gives every card field the same input, from one declaration", () => {
     // The step asks for three different things in this row — a browser code, a
     // key — and they sit one toggle apart in the same canvas, so a divergence
