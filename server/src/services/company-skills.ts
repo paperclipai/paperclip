@@ -464,7 +464,7 @@ type RuntimeSkillSourceResolution =
   | { status: "available"; source: string }
   | { status: "missing"; source: string; detail: string };
 
-const skillInventoryRefreshPromises = new Map<string, Promise<void>>();
+const skillInventoryRefreshPromises = new WeakMap<Db, Map<string, Promise<void>>>();
 
 function selectCompanySkillColumns() {
   return {
@@ -3299,7 +3299,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   async function ensureSkillInventoryCurrent(companyId: string) {
     // Denied reads must not perform the lazy bundled-skill reconciliation.
     if (!visibility().canReadCompany(companyId)) return;
-    const existingRefresh = skillInventoryRefreshPromises.get(companyId);
+    let refreshes = skillInventoryRefreshPromises.get(db);
+    if (!refreshes) {
+      refreshes = new Map();
+      skillInventoryRefreshPromises.set(db, refreshes);
+    }
+    const existingRefresh = refreshes.get(companyId);
     if (existingRefresh) {
       await measureRunPhase("skills.inventory.wait", () => existingRefresh);
       return;
@@ -3320,12 +3325,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       await measureRunPhase("skills.inventory.local_sources", () => reconcileLocalPathSkillSources(companyId));
     })();
 
-    skillInventoryRefreshPromises.set(companyId, refreshPromise);
+    refreshes.set(companyId, refreshPromise);
     try {
       await refreshPromise;
     } finally {
-      if (skillInventoryRefreshPromises.get(companyId) === refreshPromise) {
-        skillInventoryRefreshPromises.delete(companyId);
+      if (refreshes.get(companyId) === refreshPromise) {
+        refreshes.delete(companyId);
       }
     }
   }
@@ -6519,15 +6524,25 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         ? await collectVersionFileInventoryFromDirectory(normalizeSourceLocatorDirectory(skill.sourceLocator)!) : undefined);
       if (files) {
         const candidate = await managedContent.prepare(companyId, files);
-        const saved = existing
-          ? await managedContent.publish(existing, candidate, values, { type: "system" }, {
-            ...options.publication, reuseCurrentVersion: true, validate: async tx => {
-              await visibility(tx).assertSkill(companyId, existing.id);
-              await options.publication?.validate?.(tx);
-            },
+        const publish = (database: DbOrTransaction, base: CompanySkill | null) => {
+          const content = database === db ? managedContent : managedSkillContent(database as Db, packageDb);
+          return base
+            ? content.publish(base, candidate, values, { type: "system" }, {
+              ...options.publication, reuseCurrentVersion: true, validate: async tx => {
+                await visibility(tx).assertSkill(companyId, base.id);
+                await options.publication?.validate?.(tx);
+              },
+            })
+            : content.create(values, candidate, { type: "system" }, options.publication);
+        };
+        const saved = !existing && incomingKind === "paperclip_bundled"
+          ? await database.transaction(async tx => {
+            await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${companyId}:${skill.slug}`}, 0))`);
+            const concurrent = await getByKey(companyId, skill.key, tx, options);
+            return concurrent?.currentVersionId ? concurrent : toCompanySkill((await publish(tx, concurrent)).skill);
           })
-          : await managedContent.create(values, candidate, { type: "system" }, options.publication);
-        out.push(toCompanySkill(saved.skill));
+          : toCompanySkill((await publish(database, existing)).skill);
+        out.push(saved);
         continue;
       }
       if (existing && importedSkillPersistValuesMatchExisting(existing, values)) {

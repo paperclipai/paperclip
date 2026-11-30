@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,7 +8,7 @@ import { agents, companies, companyMemberships, companySkills, companySkillSourc
   projectAccessMembers, projects, projectSkillSources } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { PAPERCLIP_FEEDBACK_SKILL_KEYS, PAPERCLIP_OPERATIONAL_SKILL_KEY } from "@paperclipai/adapter-utils/server-utils";
-import { companySkillService } from "../services/company-skills.js";
+import { companySkillService, ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { withSkillActor } from "../services/skill-access.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -77,4 +78,56 @@ describeDatabase("concurrent runtime skill preparation", () => {
     await db.delete(projectAccessMembers).where(and(eq(projectAccessMembers.projectId, project!.id), eq(projectAccessMembers.subjectId, readers[0]!.id)));
     expect(await read(readers[0]!.id)).toEqual([]);
   });
+
+  it.each(["commit", "rollback"] as const)("resolves first-agent skills while a competing installer will %s", async outcome => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "First-agent skill race", issuePrefix: `ST${companyId.slice(0, 6)}` });
+    const operation = new AsyncLocalStorage<"install" | "assign">();
+    const installing = Promise.withResolvers<void>();
+    const continueInstall = Promise.withResolvers<void>();
+    const independentRefresh = Promise.withResolvers<void>();
+    const finishTransaction = Promise.withResolvers<void>();
+    const rollback = new Error("Roll back the competing installation");
+    const readFile = fs.readFile.bind(fs);
+    let paused = false;
+    const read = vi.spyOn(fs, "readFile").mockImplementation(async (file, options) => {
+      if (String(file).endsWith("/first-task/SKILL.md")) {
+        if (operation.getStore() === "assign") independentRefresh.resolve();
+        if (operation.getStore() === "install" && !paused) {
+          paused = true;
+          installing.resolve();
+          await continueInstall.promise;
+        }
+      }
+      return readFile(file, options);
+    });
+    const installation = operation.run("install", () => db.transaction(async tx => {
+      await companySkillService(tx as unknown as typeof db).listFull(companyId);
+      await finishTransaction.promise;
+      if (outcome === "rollback") throw rollback;
+    })).catch(error => {
+      if (error !== rollback) throw error;
+    });
+    let assignment: Promise<unknown> | undefined;
+    try {
+      await installing.promise;
+      const requested = [...PAPERCLIP_CORE_SKILL_KEYS, ONBOARDING_FIRST_TASK_SKILL_KEY];
+      assignment = operation.run("assign", () => companySkillService(db).resolveRequestedSkillEntries(companyId, requested))
+        .then(value => ({ value }), error => ({ error }));
+      continueInstall.resolve();
+      await Promise.race([assignment, independentRefresh.promise]);
+      finishTransaction.resolve();
+      await installation;
+      expect(await assignment).toEqual({ value: {
+        resolved: requested.map(key => ({ key, versionId: null })), unresolved: [],
+      } });
+      const installed = await db.select({ key: companySkills.key }).from(companySkills).where(eq(companySkills.companyId, companyId));
+      for (const key of requested) expect(installed.filter(skill => skill.key === key)).toHaveLength(1);
+    } finally {
+      continueInstall.resolve();
+      finishTransaction.resolve();
+      await Promise.allSettled([installation, assignment]);
+      read.mockRestore();
+    }
+  }, 30_000);
 });
