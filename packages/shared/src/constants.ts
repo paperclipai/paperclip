@@ -534,6 +534,9 @@ export type IssueReferenceSourceKind = (typeof ISSUE_REFERENCE_SOURCE_KINDS)[num
 export const DOCUMENT_ANNOTATION_THREAD_STATUSES = ["open", "resolved"] as const;
 export type DocumentAnnotationThreadStatus = (typeof DOCUMENT_ANNOTATION_THREAD_STATUSES)[number];
 
+export const DOCUMENT_ANNOTATION_COMMENT_REACTIONS = ["done", "check", "thumbs_up", "question"] as const;
+export type DocumentAnnotationCommentReactionName = (typeof DOCUMENT_ANNOTATION_COMMENT_REACTIONS)[number];
+
 export const DOCUMENT_ANNOTATION_ANCHOR_STATES = ["active", "stale", "orphaned"] as const;
 export type DocumentAnnotationAnchorState = (typeof DOCUMENT_ANNOTATION_ANCHOR_STATES)[number];
 
@@ -1114,10 +1117,27 @@ export const RUN_LIVENESS_STATES = [
 ] as const;
 export type RunLivenessState = (typeof RUN_LIVENESS_STATES)[number];
 
+/**
+ * Startup steps of a run between its claim and its first agent turn, in the
+ * order they happen on every execution environment. A run moves only forward
+ * through this list within one execution attempt. The board shows the current
+ * step instead of a generic "Thinking" until the agent's turn starts.
+ */
+export const RUN_STARTUP_STAGES = [
+  "getting_ready",
+  "starting_environment",
+  "preparing_workspace",
+  "restoring_session",
+  "connecting_tools",
+  "starting_agent",
+] as const;
+export type RunStartupStage = (typeof RUN_STARTUP_STAGES)[number];
+
 export const LIVE_EVENT_TYPES = [
   "heartbeat.run.queued",
   "heartbeat.run.status",
   "heartbeat.run.progress",
+  "heartbeat.run.startup_stage",
   "heartbeat.run.event",
   "heartbeat.run.log",
   "heartbeat.run.activity",
@@ -1202,6 +1222,7 @@ export const PERMISSION_KEYS = [
   "tasks:assign",
   "tasks:assign_scope",
   "tasks:manage_active_checkouts",
+  "tasks:retry",
   "joins:approve",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];
