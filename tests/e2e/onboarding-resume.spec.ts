@@ -184,7 +184,7 @@ test.describe("Onboarding wizard", () => {
     await expect(
       page.getByRole("heading", { name: "What is the name of your organization?" }),
     ).toBeVisible({ timeout: 15_000 });
-    await page.getByPlaceholder("e.g. Northwind Labs").fill(`${COMPANY_NAME}-reload`);
+    await page.getByRole("textbox", { name: "Name", exact: true }).fill(`${COMPANY_NAME}-reload`);
     await page.getByRole("button", { name: /^Continue/ }).click();
 
     await page.waitForSelector("#onboarding-agent-name", { timeout: 30_000 });
@@ -253,10 +253,20 @@ test.describe("Onboarding wizard", () => {
     await expect.poll(() => resumedCompanyIds.length, { timeout: 15_000 }).toBeGreaterThan(beforeReopenReads);
     await assertResumedLogin();
 
+    const codeField = page.getByRole("textbox", { name: "Authorization code", exact: true });
+    await page.context().route(AUTHORIZATION_URL, route => route.fulfill({ contentType: "text/html", body: "<title>Test provider</title>" }));
+    const newTab = page.context().waitForEvent("page");
+    await signInButton.click();
+    const provider = await newTab;
+    await provider.bringToFront();
+    await page.bringToFront();
+    await expect(codeField).toBeEditable();
+    await provider.close();
     const beforeReloadReads = resumedCompanyIds.length;
     await page.reload();
     await expect.poll(() => resumedCompanyIds.length, { timeout: 15_000 }).toBeGreaterThan(beforeReloadReads);
     await assertResumedLogin();
+    await expect(codeField).toBeEditable();
 
     expect(pageErrors, pageErrors.join("\n")).toHaveLength(0);
   });
@@ -313,7 +323,7 @@ test.describe("Onboarding wizard", () => {
     await expect(
       page.getByRole("heading", { name: "What is the name of your organization?" }),
     ).toBeVisible({ timeout: 15_000 });
-    await page.getByPlaceholder("e.g. Northwind Labs").fill(`${COMPANY_NAME}-probe-gate`);
+    await page.getByRole("textbox", { name: "Name", exact: true }).fill(`${COMPANY_NAME}-probe-gate`);
     await page.getByRole("button", { name: /^Continue/ }).click();
 
     await page.waitForSelector("#onboarding-agent-name", { timeout: 30_000 });

@@ -442,6 +442,7 @@
 
   /* State/component-scoped — grouped for the tweak panel (tunable) */
   --motion-marker-enter: var(--motion-duration-base);
+  --motion-welcome-character-interval: 28ms;
   --motion-bubble-enter: var(--motion-duration-fast);
   --motion-cot-line-stagger: 40ms;
   --motion-cot-collapse: var(--motion-duration-base);
@@ -1332,6 +1333,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   :root {
     --motion-duration-instant: 0ms;
     --motion-duration-fast: 0ms;
+    --motion-welcome-character-interval: 0ms;
     --motion-duration-base: 0ms;
     --motion-duration-slow: 0ms;
     --motion-duration-deliberate: 0ms;
@@ -1391,6 +1393,16 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 @keyframes tc-cursor-blink {
   0%, 45% { opacity: 1; }
   55%, 100% { opacity: 0; }
+}
+@keyframes tc-onboarding-arrive {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.tc-onboarding-welcome {
+  animation: tc-onboarding-arrive var(--motion-duration-deliberate) var(--motion-ease-standard) var(--motion-duration-base) both;
+}
+.tc-onboarding-choices {
+  animation: tc-onboarding-arrive var(--motion-duration-slow) var(--motion-ease-standard) var(--motion-duration-fast) both;
 }
 .tc-enter-bubble { animation: tc-fade-rise var(--motion-bubble-enter) var(--motion-ease-out-expo) both; }
 .tc-enter-marker { animation: tc-fade-in var(--motion-marker-enter) var(--motion-ease-out) both; }
@@ -1577,6 +1589,8 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .tc-onboarding-welcome,
+  .tc-onboarding-choices,
   .tc-enter-bubble,
   .tc-enter-marker,
   .tc-enter-tool,
