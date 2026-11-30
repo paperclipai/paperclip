@@ -2795,13 +2795,13 @@ async function findRegisteredGitWorktreeByPath(repoRoot: string, worktreePath: s
   const raw = await runGit(["worktree", "list", "--porcelain"], repoRoot).catch(() => null);
   if (!raw) return null;
 
-  const expectedPath = await resolvePathForWorktreeComparison(worktreePath);
-  for (const entry of parseGitWorktreeListPorcelain(raw)) {
-    if (await resolvePathForWorktreeComparison(entry.worktree) === expectedPath) {
-      return entry;
-    }
-  }
-  return null;
+  const entries = parseGitWorktreeListPorcelain(raw);
+  const [expectedPath, entryPaths] = await Promise.all([
+    resolvePathForWorktreeComparison(worktreePath),
+    Promise.all(entries.map((entry) => resolvePathForWorktreeComparison(entry.worktree))),
+  ]);
+  const matchIndex = entryPaths.indexOf(expectedPath);
+  return matchIndex === -1 ? null : entries[matchIndex];
 }
 
 async function isGitCheckout(cwd: string): Promise<boolean> {
@@ -2892,13 +2892,14 @@ async function listLinkedGitWorktreePaths(repoRoot: string): Promise<
   if (proc.stdoutTruncated) {
     return { diagnostic: { command: "worktree_list", failure: "output_truncated" } };
   }
-  const paths = new Set<string>();
+  const worktrees: string[] = [];
   for (const line of proc.stdout.split("\n")) {
     if (!line.startsWith("worktree ")) continue;
     const worktree = line.slice("worktree ".length).trim();
     if (!worktree) continue;
-    paths.add(await resolvePathForWorktreeComparison(worktree));
+    worktrees.push(worktree);
   }
+  const paths = new Set(await Promise.all(worktrees.map(resolvePathForWorktreeComparison)));
   return { paths };
 }
 
