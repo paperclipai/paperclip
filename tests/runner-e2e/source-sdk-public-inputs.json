@@ -252,7 +252,7 @@
     "packages/shared/src/env-file.ts": "ee15f8dfa6610d3fd1eea3ca0846cc2c583f9070",
     "packages/shared/src/environment-custom-images.test.ts": "80d00f3581f13a782480700296b1295d8159ddae",
     "packages/shared/src/environment-custom-images.ts": "a81814b7f99e5c8871f50ffcf9dd93dc435dee27",
-    "packages/shared/src/environment-support.test.ts": "793d12508b18e0d8274e86b127f76a245c754faa",
+    "packages/shared/src/environment-support.test.ts": "d082845e80881308f1bc0261566b4cb2f99c3986",
     "packages/shared/src/environment-support.ts": "a7658dfe11625cb826dfe400697a1f70c3b10f4e",
     "packages/shared/src/execution-workspace-guards.ts": "5428546ab16ef5cb4d23edd914d0a15a83a94668",
     "packages/shared/src/external-agent-guidance.ts": "d815fc60b170717f0fdcff61bc30c8a1289f7fcc",
