@@ -67,12 +67,15 @@ if (bundledCliNpmDependencies.has("embedded-postgres")) {
 
 /** @type {import('esbuild').BuildOptions} */
 export default {
-  entryPoints: ["src/index.ts"],
+  entryPoints: {
+    index: "src/index.ts",
+    sdk: "src/sdk.ts",
+  },
   bundle: true,
   platform: "node",
   target: "node24",
   format: "esm",
-  outfile: "dist/index.js",
+  outdir: "dist",
   banner: { js: "#!/usr/bin/env node" },
   external: [...externals].sort(),
   treeShaking: true,
