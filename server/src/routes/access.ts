@@ -18,11 +18,13 @@ import { fileURLToPath } from "node:url";
 import { Router } from "express";
 import type { NextFunction, Request, Response } from "express";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, lte, ne } from "drizzle-orm";
+import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import {
   assets,
   agentApiKeys,
   authUsers,
+  boardApiKeys,
   companies,
   companyLogos,
   companyMemberships,
@@ -34,6 +36,7 @@ import {
 import {
   EXTERNAL_AGENT_TOOL_GUIDANCE,
   acceptInviteSchema,
+  clientScopesSchema,
   createCliAuthChallengeSchema,
   claimJoinRequestApiKeySchema,
   createBoardApiKeySchema,
@@ -2715,10 +2718,32 @@ export function accessRoutes(
     res.json({ claimed: true, userId: claimed.userId });
   });
 
+  const createCliAuthChallengeBodySchema = createCliAuthChallengeSchema
+    .extend({
+      challengeKind: z.enum(["board", "agent_key"]).optional().default("board"),
+      agentName: z.string().trim().min(1).max(120).optional().nullable(),
+      agentRole: z.string().trim().min(1).max(60).optional().nullable(),
+    })
+    .superRefine((value, ctx) => {
+      if (value.challengeKind === "agent_key" && !value.agentName?.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "agentName is required when challengeKind is 'agent_key'",
+          path: ["agentName"],
+        });
+      }
+    });
+
+  const createBoardApiKeyBodySchema = createBoardApiKeySchema.extend({
+    companyId: z.string().guid().optional().nullable(),
+    lockedProfile: z.string().trim().min(1).max(120).optional().nullable(),
+    scopes: clientScopesSchema.optional().nullable(),
+  });
+
   router.post(
     "/cli-auth/challenges",
     limitCliAuth(cliAuthCreateRateLimiter),
-    validate(createCliAuthChallengeSchema),
+    validate(createCliAuthChallengeBodySchema),
     async (req, res) => {
       const created = await boardAuth.createCliAuthChallenge(req.body);
       const approvalPath = buildCliAuthApprovalPath(
@@ -2795,6 +2820,8 @@ export function accessRoutes(
         status: approved.status,
         userId,
         keyId: approved.challenge.boardApiKeyId ?? null,
+        agentId: approved.challenge.approvedAgentId ?? null,
+        companyId: approved.challenge.requestedCompanyId ?? null,
         expiresAt: approved.challenge.expiresAt.toISOString(),
       });
     },
@@ -2844,24 +2871,39 @@ export function accessRoutes(
 
   router.post(
     "/board-api-keys",
-    validate(createBoardApiKeySchema),
+    validate(createBoardApiKeyBodySchema),
     async (req, res) => {
       if (req.actor.type !== "board" || !req.actor.userId) {
         throw unauthorized("Board authentication required");
       }
 
-      if (req.body.requestedCompanyId) {
-        assertCompanyAccess(req, req.body.requestedCompanyId);
+      const targetCompanyId = req.body.companyId ?? req.body.requestedCompanyId ?? null;
+      if (targetCompanyId) {
+        assertCompanyAccess(req, targetCompanyId);
+      }
+      if (req.actor.source === "board_key" && req.actor.keyId) {
+        const [callingKey] = await db
+          .select({ companyId: boardApiKeys.companyId })
+          .from(boardApiKeys)
+          .where(eq(boardApiKeys.id, req.actor.keyId));
+        if (callingKey?.companyId && callingKey.companyId !== targetCompanyId) {
+          throw forbidden("Board API key is scoped to another company", {
+            code: "company_scope_denied",
+          });
+        }
       }
 
       const key = await boardAuth.createNamedBoardApiKey({
         userId: req.actor.userId,
         name: req.body.name,
         expiresAt: req.body.expiresAt === undefined ? undefined : req.body.expiresAt,
+        companyId: req.body.companyId ?? null,
+        lockedProfile: req.body.lockedProfile ?? null,
+        scopes: req.body.scopes ?? null,
       });
       const companyIds = await boardAuth.resolveBoardActivityCompanyIds({
         userId: req.actor.userId,
-        requestedCompanyId: req.body.requestedCompanyId ?? null,
+        requestedCompanyId: targetCompanyId,
         boardApiKeyId: key.id,
       });
       for (const companyId of companyIds) {
@@ -2875,7 +2917,9 @@ export function accessRoutes(
           details: {
             boardApiKeyId: key.id,
             name: key.name,
-            requestedCompanyId: req.body.requestedCompanyId ?? null,
+            companyId: key.companyId ?? null,
+            lockedProfile: key.lockedProfile ?? null,
+            requestedCompanyId: targetCompanyId,
             expiresAt: key.expiresAt?.toISOString() ?? null,
           },
         });

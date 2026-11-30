@@ -1,0 +1,834 @@
+import { EventEmitter } from "node:events";
+import type { Request } from "express";
+import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
+import type { Db } from "@paperclipai/db";
+import {
+  agents,
+  boardApiKeys,
+  boardEvents,
+  channelAccessMembers,
+  channels,
+  companies,
+  issueLabels,
+  issueRelations,
+  issues,
+  labels,
+  projects,
+} from "@paperclipai/db";
+import {
+  clientScopesSchema,
+  deriveAgentUrlKey,
+  deriveProjectUrlKey,
+  formatEventCursor,
+  isUuidLike,
+  normalizeChannelPath,
+  normalizeIssueIdentifier,
+  type AgentIdentityPolicy,
+  type BoardEventType,
+  type BoardEventView,
+  type ClientScopes,
+  type CommentView,
+  type DeploymentMode,
+  type HeadlessIssueView,
+  type IssuePriority,
+  type IssueScope,
+  type IssueStatus,
+  type SchemaBlock,
+} from "@paperclipai/shared";
+import { badRequest, conflict, forbidden, notFound, unauthorized } from "../errors.js";
+import { publishLiveEvent } from "./live-events.js";
+
+export type DbOrTx = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+const boardEventEmitter = new EventEmitter();
+boardEventEmitter.setMaxListeners(0);
+
+export function subscribeCompanyBoardEvents(
+  companyId: string,
+  listener: (event: BoardEventView) => void,
+): () => void {
+  boardEventEmitter.on(companyId, listener);
+  return () => boardEventEmitter.off(companyId, listener);
+}
+
+export function publishCommittedBoardEvent(event: BoardEventView): void {
+  boardEventEmitter.emit(event.companyId, event);
+  publishLiveEvent({
+    companyId: event.companyId,
+    type: "activity.logged",
+    payload: {
+      boardEventSeq: event.seq,
+      boardEventCursor: event.cursor,
+      boardEventType: event.type,
+      channel: event.channel,
+      issueId: event.issueId,
+      identifier: event.identifier,
+    },
+  });
+}
+
+export function resolveCompanyAgentIdentityPolicy(
+  storedPolicy: AgentIdentityPolicy | null | undefined,
+  deploymentMode: DeploymentMode = "local_trusted",
+): AgentIdentityPolicy {
+  if (storedPolicy) return storedPolicy;
+  return deploymentMode === "local_trusted"
+    ? "open_local_profiles"
+    : "strict_agent_keys";
+}
+
+export interface HeadlessActorContext {
+  companyId: string;
+  companyName: string;
+  companyPrefix: string;
+  agentIdentityPolicy: AgentIdentityPolicy;
+  principalType: "local_trusted" | "user" | "agent";
+  userId: string | null;
+  agentId: string | null;
+  agentName: string | null;
+  agentRole: string | null;
+  actorProfile: string | null;
+  scopes: ClientScopes | null;
+  isInstanceAdmin: boolean;
+  responsibleUserId: string | null;
+}
+
+function channelMatchesScopePattern(channelPath: string, pattern: string): boolean {
+  const trimmed = pattern.trim().toLowerCase().replace(/^#/, "");
+  if (trimmed === "*" || trimmed === "**") return true;
+  if (trimmed.endsWith("/*")) {
+    const base = trimmed.slice(0, -2);
+    return channelPath === base || channelPath.startsWith(`${base}/`);
+  }
+  if (trimmed.endsWith("/")) {
+    const base = trimmed.slice(0, -1);
+    return channelPath === base || channelPath.startsWith(`${base}/`);
+  }
+  return channelPath === trimmed;
+}
+
+function actionMatchesScopePattern(action: string, pattern: string): boolean {
+  const trimmed = pattern.trim().toLowerCase();
+  if (trimmed === "*") return true;
+  if (trimmed.endsWith("*")) {
+    return action.toLowerCase().startsWith(trimmed.slice(0, -1));
+  }
+  return action.toLowerCase() === trimmed;
+}
+
+function mergeClientScopes(
+  keyScopes: ClientScopes | null,
+  headerScopes: ClientScopes | null,
+): ClientScopes | null {
+  if (!keyScopes && !headerScopes) return null;
+  if (!keyScopes) return headerScopes;
+  if (!headerScopes) return keyScopes;
+
+  const merged: ClientScopes = {};
+  if (keyScopes.channels && headerScopes.channels) {
+    merged.channels = headerScopes.channels.filter((ch) =>
+      keyScopes.channels!.some((allowed) =>
+        channelMatchesScopePattern(ch.replace(/\/\*?$/, ""), allowed),
+      ),
+    );
+  } else if (keyScopes.channels) {
+    merged.channels = keyScopes.channels;
+  } else if (headerScopes.channels) {
+    merged.channels = headerScopes.channels;
+  }
+
+  if (keyScopes.actions && headerScopes.actions) {
+    merged.actions = headerScopes.actions.filter((act) =>
+      keyScopes.actions!.some((allowed) => actionMatchesScopePattern(act, allowed)),
+    );
+  } else if (keyScopes.actions) {
+    merged.actions = keyScopes.actions;
+  } else if (headerScopes.actions) {
+    merged.actions = headerScopes.actions;
+  }
+
+  return merged;
+}
+
+export function enforceHeadlessScopes(
+  actor: Pick<HeadlessActorContext, "scopes">,
+  check: { action?: string; channelPath?: string },
+): void {
+  if (!actor.scopes) return;
+  if (check.action && actor.scopes.actions) {
+    const allowed = actor.scopes.actions.some((pattern) =>
+      actionMatchesScopePattern(check.action!, pattern),
+    );
+    if (!allowed) {
+      throw forbidden(`Caller scopes do not allow action '${check.action}'`, {
+        code: "scope_denied",
+        action: check.action,
+      });
+    }
+  }
+  if (check.channelPath && actor.scopes.channels) {
+    const normalized = normalizeChannelPath(check.channelPath, {
+      allowSubtreePrefix: true,
+    }).path;
+    const allowed = actor.scopes.channels.some((pattern) =>
+      channelMatchesScopePattern(normalized, pattern),
+    );
+    if (!allowed) {
+      throw forbidden(
+        `Caller scopes do not allow channel '${check.channelPath}'`,
+        {
+          code: "scope_denied",
+          channel: check.channelPath,
+        },
+      );
+    }
+  }
+}
+
+export async function resolveHeadlessActor(
+  db: Db,
+  req: Request,
+  companyId: string,
+  opts: {
+    deploymentMode?: DeploymentMode;
+    requiredAction?: string;
+    requiredChannel?: string;
+  } = {},
+): Promise<HeadlessActorContext> {
+  if (!req.actor || req.actor.type === "none") {
+    throw unauthorized("Authentication required");
+  }
+
+  const [company] = await db
+    .select({
+      id: companies.id,
+      name: companies.name,
+      issuePrefix: companies.issuePrefix,
+      agentIdentityPolicy: companies.agentIdentityPolicy,
+      defaultResponsibleUserId: companies.defaultResponsibleUserId,
+    })
+    .from(companies)
+    .where(eq(companies.id, companyId));
+
+  if (!company) {
+    throw notFound("Company not found");
+  }
+
+  const deploymentMode: DeploymentMode =
+    opts.deploymentMode ??
+    (req.actor.source === "local_implicit" ? "local_trusted" : "authenticated");
+  const policy = resolveCompanyAgentIdentityPolicy(
+    company.agentIdentityPolicy,
+    deploymentMode,
+  );
+
+  const rawProfileHeader = req.header("x-paperclip-actor-profile")?.trim() || null;
+  const rawScopesHeader = req.header("x-paperclip-actor-scopes")?.trim() || null;
+  let headerScopes: ClientScopes | null = null;
+  if (rawScopesHeader) {
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(rawScopesHeader);
+    } catch {
+      throw badRequest("Malformed X-Paperclip-Actor-Scopes header JSON");
+    }
+    const parsed = clientScopesSchema.safeParse(parsedJson);
+    if (!parsed.success) {
+      throw badRequest("Invalid X-Paperclip-Actor-Scopes header");
+    }
+    headerScopes = parsed.data;
+  }
+
+  if (req.actor.type === "agent") {
+    const actorAgentId = req.actor.agentId;
+    if (!actorAgentId || req.actor.companyId !== companyId) {
+      throw forbidden("Agent does not belong to this company");
+    }
+    const [agentRow] = await db
+      .select({
+        id: agents.id,
+        name: agents.name,
+        role: agents.role,
+      })
+      .from(agents)
+      .where(and(eq(agents.id, actorAgentId), eq(agents.companyId, companyId)));
+
+    if (!agentRow) {
+      throw unauthorized("Authenticated agent record not found");
+    }
+
+    const derivedSlug = deriveAgentUrlKey(agentRow.name, agentRow.id);
+    if (
+      rawProfileHeader &&
+      rawProfileHeader.toLowerCase() !== agentRow.name.toLowerCase() &&
+      rawProfileHeader.toLowerCase() !== derivedSlug.toLowerCase()
+    ) {
+      throw forbidden(
+        `Authenticated agent '@${agentRow.name}' cannot impersonate profile '${rawProfileHeader}'`,
+        { code: "profile_locked" },
+      );
+    }
+
+    const ctx: HeadlessActorContext = {
+      companyId: company.id,
+      companyName: company.name,
+      companyPrefix: company.issuePrefix,
+      agentIdentityPolicy: policy,
+      principalType: "agent",
+      userId: req.actor.onBehalfOfUserId ?? null,
+      agentId: agentRow.id,
+      agentName: agentRow.name,
+      agentRole: agentRow.role,
+      actorProfile: agentRow.name,
+      scopes: headerScopes,
+      isInstanceAdmin: false,
+      responsibleUserId:
+        req.actor.onBehalfOfUserId ?? company.defaultResponsibleUserId ?? null,
+    };
+    enforceHeadlessScopes(ctx, {
+      action: opts.requiredAction,
+      channelPath: opts.requiredChannel,
+    });
+    return ctx;
+  }
+
+  // Board actor (local_implicit, session, board_key, cloud_tenant, etc.)
+  const isLocalImplicit = req.actor.source === "local_implicit";
+  if (
+    !isLocalImplicit &&
+    !req.actor.isInstanceAdmin &&
+    !(req.actor.companyIds ?? []).includes(companyId)
+  ) {
+    throw forbidden("User does not have access to this company");
+  }
+
+  let keyScopes: ClientScopes | null = null;
+  let lockedProfile: string | null = null;
+  if (req.actor.source === "board_key" && req.actor.keyId) {
+    const [keyRow] = await db
+      .select({
+        companyId: boardApiKeys.companyId,
+        lockedProfile: boardApiKeys.lockedProfile,
+        scopes: boardApiKeys.scopes,
+      })
+      .from(boardApiKeys)
+      .where(eq(boardApiKeys.id, req.actor.keyId));
+
+    if (keyRow?.companyId && keyRow.companyId !== companyId) {
+      throw forbidden("Board API key is scoped to another company", {
+        code: "company_scope_denied",
+      });
+    }
+    lockedProfile = keyRow?.lockedProfile?.trim() || null;
+    keyScopes = keyRow?.scopes ?? null;
+  }
+
+  if (
+    lockedProfile &&
+    rawProfileHeader &&
+    rawProfileHeader.toLowerCase() !== lockedProfile.toLowerCase()
+  ) {
+    throw forbidden(
+      `Board API key is locked to profile '${lockedProfile}'`,
+      { code: "profile_locked" },
+    );
+  }
+
+  const effectiveProfile = lockedProfile ?? rawProfileHeader;
+
+  if (effectiveProfile) {
+    if (policy === "strict_agent_keys") {
+      throw forbidden(
+        `Company policy 'strict_agent_keys' requires a registered agent API key instead of ephemeral profile '${effectiveProfile}'`,
+        {
+          code: "agent_key_required",
+          next: [
+            `paperclipai agent connect ${effectiveProfile}`,
+            `paperclipai agent login --name ${effectiveProfile}`,
+          ],
+        },
+      );
+    }
+
+    // Check whether an active registered agent with this name or derived urlKey already exists.
+    const profileLower = effectiveProfile.toLowerCase();
+    const companyAgents = await db
+      .select({
+        id: agents.id,
+        name: agents.name,
+      })
+      .from(agents)
+      .where(
+        and(
+          eq(agents.companyId, companyId),
+          ne(agents.status, "terminated"),
+        ),
+      );
+    const registeredAgent = companyAgents.find(
+      (a) =>
+        a.name.trim().toLowerCase() === profileLower ||
+        deriveAgentUrlKey(a.name, a.id).toLowerCase() === profileLower,
+    );
+
+    if (registeredAgent) {
+      throw conflict(
+        `Profile '${effectiveProfile}' matches registered agent '@${registeredAgent.name}'. Use that agent's API key instead of an unverified profile header.`,
+        {
+          code: "profile_matches_registered_agent",
+          agentId: registeredAgent.id,
+          agentName: registeredAgent.name,
+          next: [
+            `paperclipai agent connect ${registeredAgent.name}`,
+            `paperclipai agent login --name ${registeredAgent.name}`,
+          ],
+        },
+      );
+    }
+  }
+
+  const scopes = mergeClientScopes(keyScopes, headerScopes);
+  const ctx: HeadlessActorContext = {
+    companyId: company.id,
+    companyName: company.name,
+    companyPrefix: company.issuePrefix,
+    agentIdentityPolicy: policy,
+    principalType: isLocalImplicit ? "local_trusted" : "user",
+    userId: req.actor.userId ?? null,
+    agentId: null,
+    agentName: null,
+    agentRole: null,
+    actorProfile: effectiveProfile,
+    scopes,
+    isInstanceAdmin: Boolean(req.actor.isInstanceAdmin),
+    responsibleUserId:
+      req.actor.userId && req.actor.userId !== "local-board"
+        ? req.actor.userId
+        : company.defaultResponsibleUserId ?? req.actor.userId ?? null,
+  };
+
+  enforceHeadlessScopes(ctx, {
+    action: opts.requiredAction,
+    channelPath: opts.requiredChannel,
+  });
+
+  return ctx;
+}
+
+export async function canAccessChannel(
+  dbOrTx: DbOrTx,
+  channel: {
+    id: string;
+    companyId: string;
+    visibility: string;
+    createdByUserId: string | null;
+    createdByAgentId: string | null;
+  },
+  actor: HeadlessActorContext,
+): Promise<boolean> {
+  if (channel.companyId !== actor.companyId) return false;
+  if (channel.visibility !== "private") return true;
+  if (actor.isInstanceAdmin || actor.principalType === "local_trusted") {
+    return true;
+  }
+  if (actor.agentId && channel.createdByAgentId === actor.agentId) return true;
+  if (actor.userId && channel.createdByUserId === actor.userId) return true;
+
+  const subjectConditions = [];
+  if (actor.agentId) {
+    subjectConditions.push(
+      and(
+        eq(channelAccessMembers.subjectType, "agent"),
+        eq(channelAccessMembers.subjectId, actor.agentId),
+      ),
+    );
+  }
+  if (actor.userId) {
+    subjectConditions.push(
+      and(
+        eq(channelAccessMembers.subjectType, "user"),
+        eq(channelAccessMembers.subjectId, actor.userId),
+      ),
+    );
+  }
+  if (subjectConditions.length === 0) return false;
+
+  const [member] = await dbOrTx
+    .select({ id: channelAccessMembers.id })
+    .from(channelAccessMembers)
+    .where(
+      and(
+        eq(channelAccessMembers.channelId, channel.id),
+        or(...subjectConditions),
+      ),
+    )
+    .limit(1);
+
+  return Boolean(member);
+}
+
+export async function assertChannelAccess(
+  dbOrTx: DbOrTx,
+  channel: {
+    id: string;
+    companyId: string;
+    path: string;
+    visibility: string;
+    createdByUserId: string | null;
+    createdByAgentId: string | null;
+  },
+  actor: HeadlessActorContext,
+): Promise<void> {
+  enforceHeadlessScopes(actor, { channelPath: channel.path });
+  const allowed = await canAccessChannel(dbOrTx, channel, actor);
+  if (!allowed) {
+    throw notFound(`Channel '${channel.path}' not found`);
+  }
+}
+
+export async function resolveProjectReference(
+  dbOrTx: DbOrTx,
+  companyId: string,
+  projectRef: string | null | undefined,
+): Promise<string | null> {
+  if (projectRef === undefined || projectRef === null) return null;
+  const trimmed = projectRef.trim();
+  if (!trimmed) return null;
+
+  if (isUuidLike(trimmed)) {
+    const [row] = await dbOrTx
+      .select({ id: projects.id })
+      .from(projects)
+      .where(and(eq(projects.companyId, companyId), eq(projects.id, trimmed)));
+    if (!row) throw notFound(`Project '${trimmed}' not found`);
+    return row.id;
+  }
+
+  const companyProjects = await dbOrTx
+    .select({ id: projects.id, name: projects.name })
+    .from(projects)
+    .where(eq(projects.companyId, companyId));
+
+  const lower = trimmed.toLowerCase();
+  const match =
+    companyProjects.find(
+      (p) => deriveProjectUrlKey(p.name, p.id).toLowerCase() === lower,
+    ) ?? companyProjects.find((p) => p.name.trim().toLowerCase() === lower);
+
+  if (!match) {
+    throw notFound(`Project '${trimmed}' not found`);
+  }
+  return match.id;
+}
+
+export async function resolveIssueByIdOrIdentifier(
+  dbOrTx: DbOrTx,
+  idOrIdentifier: string,
+  expectedCompanyId?: string,
+) {
+  const trimmed = idOrIdentifier.trim();
+  let row;
+  if (isUuidLike(trimmed)) {
+    [row] = await dbOrTx
+      .select()
+      .from(issues)
+      .where(
+        expectedCompanyId
+          ? and(eq(issues.id, trimmed), eq(issues.companyId, expectedCompanyId))
+          : eq(issues.id, trimmed),
+      );
+  } else {
+    const normalized = normalizeIssueIdentifier(trimmed) ?? trimmed.toUpperCase();
+    [row] = await dbOrTx
+      .select()
+      .from(issues)
+      .where(
+        expectedCompanyId
+          ? and(
+              sql`upper(${issues.identifier}) = ${normalized.toUpperCase()}`,
+              eq(issues.companyId, expectedCompanyId),
+            )
+          : sql`upper(${issues.identifier}) = ${normalized.toUpperCase()}`,
+      );
+  }
+  if (!row) {
+    throw notFound(`Issue '${idOrIdentifier}' not found`);
+  }
+  return row;
+}
+
+export async function appendBoardEvent(
+  dbOrTx: DbOrTx,
+  input: {
+    companyId: string;
+    type: BoardEventType;
+    channelId?: string | null;
+    channelPath?: string | null;
+    issueId?: string | null;
+    identifier?: string | null;
+    actor: Pick<
+      HeadlessActorContext,
+      "principalType" | "userId" | "agentId" | "agentName" | "actorProfile"
+    > | {
+      principalType: "system";
+      userId?: null;
+      agentId?: null;
+      agentName?: null;
+      actorProfile?: string | null;
+    };
+    payload?: Record<string, unknown>;
+  },
+): Promise<BoardEventView> {
+  const actorType: "user" | "agent" | "system" =
+    input.actor.principalType === "agent"
+      ? "agent"
+      : input.actor.principalType === "system"
+        ? "system"
+        : "user";
+  const actorId =
+    input.actor.principalType === "agent"
+      ? input.actor.agentId ?? null
+      : input.actor.principalType === "system"
+        ? "system"
+        : input.actor.userId ?? null;
+  const actorName =
+    input.actor.principalType === "agent"
+      ? input.actor.agentName ?? null
+      : null;
+  const actorProfile = input.actor.actorProfile ?? null;
+
+  const [inserted] = await dbOrTx
+    .insert(boardEvents)
+    .values({
+      companyId: input.companyId,
+      eventType: input.type,
+      channelId: input.channelId ?? null,
+      channelPath: input.channelPath ?? null,
+      issueId: input.issueId ?? null,
+      identifier: input.identifier ?? null,
+      actorType,
+      actorId,
+      actorName,
+      actorProfile,
+      payload: input.payload ?? {},
+    })
+    .returning();
+
+  const seq = Number(inserted!.seq);
+  return {
+    cursor: formatEventCursor(seq),
+    seq,
+    type: input.type,
+    companyId: input.companyId,
+    channel: input.channelPath ?? null,
+    issueId: input.issueId ?? null,
+    identifier: input.identifier ?? null,
+    actor: {
+      type: actorType,
+      id: actorId,
+      name: actorName,
+      profile: actorProfile,
+    },
+    payload: (inserted!.payload ?? {}) as Record<string, unknown>,
+    createdAt: inserted!.createdAt.toISOString(),
+  };
+}
+
+export async function getLatestCompanyEventCursor(
+  dbOrTx: DbOrTx,
+  companyId: string,
+): Promise<string> {
+  const [latest] = await dbOrTx
+    .select({ seq: boardEvents.seq })
+    .from(boardEvents)
+    .where(eq(boardEvents.companyId, companyId))
+    .orderBy(desc(boardEvents.seq))
+    .limit(1);
+  return formatEventCursor(latest ? Number(latest.seq) : 0);
+}
+
+export async function loadHeadlessIssueViews(
+  dbOrTx: DbOrTx,
+  issueRows: Array<typeof issues.$inferSelect>,
+  explicitCursor?: string,
+): Promise<HeadlessIssueView[]> {
+  if (issueRows.length === 0) return [];
+  const issueIds = issueRows.map((r) => r.id);
+  const channelIds = Array.from(
+    new Set(issueRows.map((r) => r.channelId).filter((x): x is string => Boolean(x))),
+  );
+  const companyId = issueRows[0]!.companyId;
+
+  const [channelRows, labelRows, blockerRows, latestEvents, fallbackCursor] =
+    await Promise.all([
+      channelIds.length > 0
+        ? dbOrTx
+            .select({ id: channels.id, path: channels.path })
+            .from(channels)
+            .where(inArray(channels.id, channelIds))
+        : Promise.resolve([]),
+      dbOrTx
+        .select({
+          issueId: issueLabels.issueId,
+          name: labels.name,
+        })
+        .from(issueLabels)
+        .innerJoin(labels, eq(issueLabels.labelId, labels.id))
+        .where(inArray(issueLabels.issueId, issueIds)),
+      dbOrTx
+        .select({
+          blockedIssueId: issueRelations.relatedIssueId,
+          blockerIssueId: issueRelations.issueId,
+          blockerStatus: issues.status,
+        })
+        .from(issueRelations)
+        .innerJoin(issues, eq(issueRelations.issueId, issues.id))
+        .where(
+          and(
+            eq(issueRelations.companyId, companyId),
+            eq(issueRelations.type, "blocks"),
+            inArray(issueRelations.relatedIssueId, issueIds),
+          ),
+        ),
+      explicitCursor
+        ? Promise.resolve([])
+        : dbOrTx
+            .select({
+              issueId: boardEvents.issueId,
+              maxSeq: sql<number>`max(${boardEvents.seq})`,
+            })
+            .from(boardEvents)
+            .where(
+              and(
+                eq(boardEvents.companyId, companyId),
+                inArray(boardEvents.issueId, issueIds),
+              ),
+            )
+            .groupBy(boardEvents.issueId),
+      explicitCursor
+        ? Promise.resolve(explicitCursor)
+        : getLatestCompanyEventCursor(dbOrTx, companyId),
+    ]);
+
+  const channelMap = new Map(channelRows.map((c) => [c.id, c.path]));
+  const tagMap = new Map<string, string[]>();
+  for (const row of labelRows) {
+    const arr = tagMap.get(row.issueId) ?? [];
+    arr.push(row.name);
+    tagMap.set(row.issueId, arr);
+  }
+  const blockerMap = new Map<string, string[]>();
+  for (const row of blockerRows) {
+    if (row.blockerStatus === "done" || row.blockerStatus === "cancelled") {
+      continue;
+    }
+    const arr = blockerMap.get(row.blockedIssueId) ?? [];
+    arr.push(row.blockerIssueId);
+    blockerMap.set(row.blockedIssueId, arr);
+  }
+  const seqMap = new Map<string, number>();
+  for (const row of latestEvents) {
+    if (row.issueId && row.maxSeq != null) {
+      seqMap.set(row.issueId, Number(row.maxSeq));
+    }
+  }
+
+  return issueRows.map((row) => {
+    const channelPath = row.channelId ? channelMap.get(row.channelId) ?? null : null;
+    const isPassivePost =
+      row.scope === "channel" &&
+      row.status === "backlog" &&
+      !row.assigneeAgentId &&
+      !row.assigneeUserId;
+    const issueSeq = seqMap.get(row.id);
+    const cursor =
+      explicitCursor ??
+      (issueSeq !== undefined ? formatEventCursor(issueSeq) : fallbackCursor);
+
+    return {
+      id: row.id,
+      companyId: row.companyId,
+      identifier: row.identifier ?? row.id,
+      title: row.title,
+      description: row.description ?? null,
+      status: row.status as IssueStatus,
+      scope: row.scope as IssueScope,
+      priority: row.priority as IssuePriority,
+      channelId: row.channelId ?? null,
+      channel: channelPath,
+      projectId: row.projectId ?? null,
+      assigneeAgentId: row.assigneeAgentId ?? null,
+      assigneeUserId: row.assigneeUserId ?? null,
+      actorProfile: row.createdByProfile ?? null,
+      kvLabels: (row.kvLabels ?? {}) as Record<string, string>,
+      tagLabels: tagMap.get(row.id) ?? [],
+      blocks: (row.schemaBlocks ?? []) as SchemaBlock[],
+      resultSchemaRef: row.resultSchemaRef ?? null,
+      blockedByIssueIds: blockerMap.get(row.id) ?? [],
+      isPassivePost,
+      claimEpoch: Number(row.claimEpoch ?? 0),
+      claimHolderProfile: row.claimHolderProfile ?? null,
+      claimHolderAgentId: row.claimHolderAgentId ?? null,
+      claimHolderUserId: row.claimHolderUserId ?? null,
+      claimLeaseExpiresAt: row.claimLeaseExpiresAt
+        ? row.claimLeaseExpiresAt.toISOString()
+        : null,
+      claimAttemptCount: row.claimAttemptCount ?? 0,
+      cursor,
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
+    };
+  });
+}
+
+export async function loadHeadlessIssueView(
+  dbOrTx: DbOrTx,
+  issueId: string,
+  explicitCursor?: string,
+): Promise<HeadlessIssueView> {
+  const [row] = await dbOrTx.select().from(issues).where(eq(issues.id, issueId));
+  if (!row) throw notFound("Issue not found");
+  const views = await loadHeadlessIssueViews(dbOrTx, [row], explicitCursor);
+  return views[0]!;
+}
+
+export function serializeCommentView(
+  row: {
+    id: string;
+    issueId: string;
+    body: string;
+    authorType?: string | null;
+    authorUserId?: string | null;
+    authorAgentId?: string | null;
+    actorProfile?: string | null;
+    kvLabels?: Record<string, string> | null;
+    schemaBlocks?: SchemaBlock[] | null;
+    blocks?: SchemaBlock[] | null;
+    noSync?: boolean | null;
+    createdAt: Date;
+  },
+  identifier: string,
+  cursor = "evt_0",
+): CommentView {
+  const authorType: "user" | "agent" | "system" =
+    row.authorType === "agent" || row.authorAgentId
+      ? "agent"
+      : row.authorType === "system"
+        ? "system"
+        : "user";
+
+  return {
+    id: row.id,
+    issueId: row.issueId,
+    identifier,
+    body: row.body,
+    authorType,
+    authorUserId: row.authorUserId ?? null,
+    authorAgentId: row.authorAgentId ?? null,
+    actorProfile: row.actorProfile ?? null,
+    kvLabels: (row.kvLabels ?? {}) as Record<string, string>,
+    blocks: (row.schemaBlocks ?? row.blocks ?? []) as SchemaBlock[],
+    internal: Boolean(row.noSync),
+    cursor,
+    createdAt: row.createdAt.toISOString(),
+  };
+}

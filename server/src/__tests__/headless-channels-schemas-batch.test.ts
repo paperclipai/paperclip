@@ -1,0 +1,677 @@
+import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  agents,
+  authUsers,
+  companies,
+  companyMemberships,
+  createDb,
+  issueRelations,
+  issues,
+  projects,
+  type Db,
+} from "@paperclipai/db";
+import { actorMiddleware } from "../middleware/auth.js";
+import { errorHandler } from "../middleware/error-handler.js";
+import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
+
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported
+  ? describe
+  : describe.skip;
+
+describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG", () => {
+  let db!: Db;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null =
+    null;
+
+  let companyId!: string;
+  let ownerUserId!: string;
+  let peerUserId!: string;
+  let webProjectId!: string;
+  let apiProjectId!: string;
+  let reviewerAgentId!: string;
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase(
+      "paperclip-headless-ch-schema-batch-",
+    );
+    db = createDb(tempDb.connectionString, { maxConnections: 10 });
+  }, 30_000);
+
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
+    await tempDb?.cleanup();
+  });
+
+  beforeEach(async () => {
+    ownerUserId = `user-owner-${randomUUID()}`;
+    peerUserId = `user-peer-${randomUUID()}`;
+    const prefix = `H${Math.floor(100 + Math.random() * 899)}`;
+
+    const [company] = await db
+      .insert(companies)
+      .values({
+        name: `Headless Test Co ${prefix}`,
+        issuePrefix: prefix,
+        agentIdentityPolicy: "open_local_profiles",
+      })
+      .returning();
+    companyId = company!.id;
+
+    await db.insert(authUsers).values([
+      {
+        id: ownerUserId,
+        name: "Owner User",
+        email: `${ownerUserId}@example.test`,
+        emailVerified: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      {
+        id: peerUserId,
+        name: "Peer User",
+        email: `${peerUserId}@example.test`,
+        emailVerified: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    ]);
+
+    await db.insert(companyMemberships).values([
+      {
+        companyId,
+        principalType: "user",
+        principalId: ownerUserId,
+        membershipRole: "owner",
+        status: "active",
+      },
+      {
+        companyId,
+        principalType: "user",
+        principalId: peerUserId,
+        membershipRole: "operator",
+        status: "active",
+      },
+    ]);
+
+    const [webProj, apiProj] = await db
+      .insert(projects)
+      .values([
+        { companyId, name: "Web App", status: "in_progress" },
+        { companyId, name: "API Server", status: "in_progress" },
+      ])
+      .returning();
+    webProjectId = webProj!.id;
+    apiProjectId = apiProj!.id;
+
+    const [reviewer] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "reviewer",
+        role: "qa",
+        adapterType: "process",
+        status: "idle",
+      })
+      .returning();
+    reviewerAgentId = reviewer!.id;
+  });
+
+  function createLocalApp() {
+    const app = express();
+    app.use(express.json());
+    app.use(
+      actorMiddleware(db, {
+        deploymentMode: "local_trusted",
+      }),
+    );
+    app.use(
+      "/api",
+      headlessChannelsSchemasRoutes(db, { deploymentMode: "local_trusted" }),
+    );
+    app.use(errorHandler);
+    return app;
+  }
+
+  function createAuthenticatedApp(sessionUserIdHeader = "x-test-user-id") {
+    const app = express();
+    app.use(express.json());
+    app.use(
+      actorMiddleware(db, {
+        deploymentMode: "authenticated",
+        resolveSession: async (req) => {
+          const uid = req.header(sessionUserIdHeader);
+          if (!uid) return null;
+          return {
+            session: { id: `sess-${uid}`, userId: uid },
+            user: { id: uid, name: uid, email: `${uid}@example.test` },
+          };
+        },
+      }),
+    );
+    app.use(
+      "/api",
+      headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }),
+    );
+    // Downstream sentinel to verify browser GET /issues/:id calls next()
+    app.get("/api/issues/:id", (_req, res) => {
+      res.status(200).json({ delegatedToIssueRoutes: true });
+    });
+    app.use(errorHandler);
+    return app;
+  }
+
+  it("1. creates channels lazily, distinguishes passive posts vs tasks, and reads subtrees", async () => {
+    const app = createLocalApp();
+
+    // Empty lazy channel read returns empty ChannelPage (no 404)
+    const emptyRead = await request(app)
+      .get(`/api/companies/${companyId}/channels/threads`)
+      .query({ channel: "#general" })
+      .expect(200);
+    expect(emptyRead.body.kind).toBe("channel");
+    expect(emptyRead.body.channel).toBe("general");
+    expect(emptyRead.body.items).toEqual([]);
+
+    // Passive post into #general
+    const generalPost = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .set("x-paperclip-actor-profile", "scout")
+      .send({
+        channel: "#general",
+        text: "Build started on main\nMore context on line 2",
+        labels: { env: "ci" },
+      })
+      .expect(201);
+
+    expect(generalPost.body.isPassivePost).toBe(true);
+    expect(generalPost.body.status).toBe("backlog");
+    expect(generalPost.body.scope).toBe("channel");
+    expect(generalPost.body.channel).toBe("general");
+    expect(generalPost.body.actorProfile).toBe("scout");
+    expect(generalPost.body.title).toBe("Build started on main");
+    expect(generalPost.body.kvLabels).toEqual({ env: "ci" });
+
+    // Passive post into #security/findings and queued task into #security/triage
+    await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .send({
+        channel: "#security/findings",
+        text: "Found CORS wildcard",
+        labels: { severity: "high" },
+      })
+      .expect(201);
+
+    const securityTask = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .send({
+        channel: "security/triage",
+        status: "todo",
+        for: "@reviewer",
+        title: "Verify CORS fix",
+      })
+      .expect(201);
+
+    expect(securityTask.body.isPassivePost).toBe(false);
+    expect(securityTask.body.status).toBe("todo");
+    expect(securityTask.body.assigneeAgentId).toBe(reviewerAgentId);
+
+    // Subtree read on security/ includes both security/findings and security/triage, excludes general
+    const subtreeRes = await request(app)
+      .get(`/api/companies/${companyId}/channels/threads`)
+      .query({ channel: "security/" })
+      .expect(200);
+
+    expect(subtreeRes.body.kind).toBe("channel");
+    expect(subtreeRes.body.channel).toBe("security/");
+    const channelsReturned = subtreeRes.body.items
+      .map((i: { channel: string }) => i.channel)
+      .sort();
+    expect(channelsReturned).toEqual(["security/findings", "security/triage"]);
+
+    // Channel list reflects counts
+    const listRes = await request(app)
+      .get(`/api/companies/${companyId}/channels`)
+      .query({ prefix: "security/" })
+      .expect(200);
+    expect(listRes.body.items).toHaveLength(2);
+    const triageCh = listRes.body.items.find(
+      (c: { path: string }) => c.path === "security/triage",
+    );
+    expect(triageCh.threadCount).toBe(1);
+    expect(triageCh.openTaskCount).toBe(1);
+    expect(triageCh.readyTaskCount).toBe(0); // assigned to reviewer
+
+    // Promote passive post in general from backlog -> todo via PATCH /issues/:id
+    const promoted = await request(app)
+      .patch(`/api/issues/${generalPost.body.identifier}`)
+      .send({ status: "todo", labels: { stage: "ready" } })
+      .expect(200);
+    expect(promoted.body.id).toBe(generalPost.body.id);
+    expect(promoted.body.status).toBe("todo");
+    expect(promoted.body.isPassivePost).toBe(false);
+    expect(promoted.body.kvLabels).toEqual({ env: "ci", stage: "ready" });
+  });
+
+  it("2. enforces private channel isolation from non-members while allowing creator", async () => {
+    const app = createAuthenticatedApp();
+
+    // Owner creates private channel
+    const createdCh = await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "exec/incident",
+        visibility: "private",
+        description: "Private incident room",
+      })
+      .expect(201);
+    expect(createdCh.body.visibility).toBe("private");
+
+    const privPost = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        channel: "exec/incident",
+        text: "Confidential incident summary",
+      })
+      .expect(201);
+
+    // Creator can list channel, read threads, and read issue
+    const ownerChannels = await request(app)
+      .get(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(
+      ownerChannels.body.items.some(
+        (c: { path: string }) => c.path === "exec/incident",
+      ),
+    ).toBe(true);
+
+    const ownerThreads = await request(app)
+      .get(`/api/companies/${companyId}/channels/threads`)
+      .set("x-test-user-id", ownerUserId)
+      .query({ channel: "exec/incident" })
+      .expect(200);
+    expect(ownerThreads.body.items).toHaveLength(1);
+
+    // Non-member peer cannot see private channel in list or read threads / issue
+    const peerChannels = await request(app)
+      .get(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", peerUserId)
+      .expect(200);
+    expect(
+      peerChannels.body.items.some(
+        (c: { path: string }) => c.path === "exec/incident",
+      ),
+    ).toBe(false);
+
+    await request(app)
+      .get(`/api/companies/${companyId}/channels/threads`)
+      .set("x-test-user-id", peerUserId)
+      .query({ channel: "exec/incident" })
+      .expect(404);
+
+    await request(app)
+      .get(`/api/issues/${privPost.body.identifier}`)
+      .set("x-test-user-id", peerUserId)
+      .expect(404);
+
+    // Browser UI request with sec-fetch-mode delegates via next() to standard issueRoutes
+    const browserRes = await request(app)
+      .get(`/api/issues/${privPost.body.identifier}`)
+      .set("x-test-user-id", ownerUserId)
+      .set("sec-fetch-mode", "cors")
+      .expect(200);
+    expect(browserRes.body.delegatedToIssueRoutes).toBe(true);
+  });
+
+  it("3. enforces optimistic reply concurrency with after cursor", async () => {
+    const app = createLocalApp();
+
+    const thread = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .send({ channel: "general", text: "Discuss rollout" })
+      .expect(201);
+
+    // after: "none" succeeds when 0 comments exist
+    const c1 = await request(app)
+      .post(`/api/issues/${thread.body.identifier}/comments`)
+      .set("x-paperclip-actor-profile", "alice")
+      .send({ body: "First comment", after: "none" })
+      .expect(201);
+    expect(c1.body.body).toBe("First comment");
+
+    // after matching c1.id succeeds
+    const c2 = await request(app)
+      .post(`/api/issues/${thread.body.identifier}/comments`)
+      .set("x-paperclip-actor-profile", "bob")
+      .send({ body: "Second comment", after: c1.body.id })
+      .expect(201);
+    expect(c2.body.body).toBe("Second comment");
+
+    // Stale after: c1.id now fails with 409 stale_reply_cursor
+    const staleRes = await request(app)
+      .post(`/api/issues/${thread.body.identifier}/comments`)
+      .set("x-paperclip-actor-profile", "charlie")
+      .send({ body: "Stale comment", after: c1.body.id })
+      .expect(409);
+
+    expect(staleRes.body.code).toBe("stale_reply_cursor");
+    expect(staleRes.body.details.latestCommentId).toBe(c2.body.id);
+
+    // GET /issues/:id returns full ThreadDetailView with both comments
+    const detail = await request(app)
+      .get(`/api/issues/${thread.body.identifier}`)
+      .expect(200);
+    expect(detail.body.kind).toBe("thread");
+    expect(detail.body.comments).toHaveLength(2);
+  });
+
+  it("4. performs atomic kv-labels CAS under concurrency and rejects reserved paperclip.* keys", async () => {
+    const app = createLocalApp();
+
+    const task = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .send({
+        channel: "reviews",
+        status: "todo",
+        title: "Review PR #42",
+        labels: { stage: "review" },
+      })
+      .expect(201);
+
+    // Concurrent CAS race: both require { stage: "review", reviewer: null }
+    const [resA, resB] = await Promise.all([
+      request(app)
+        .patch(`/api/issues/${task.body.identifier}/kv-labels`)
+        .send({
+          set: { reviewer: "agent-a", stage: "in_review" },
+          if: { stage: "review", reviewer: null },
+        }),
+      request(app)
+        .patch(`/api/issues/${task.body.identifier}/kv-labels`)
+        .send({
+          set: { reviewer: "agent-b", stage: "in_review" },
+          if: { stage: "review", reviewer: null },
+        }),
+    ]);
+
+    const statuses = [resA.status, resB.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 409]);
+
+    const winner = resA.status === 200 ? resA : resB;
+    const loser = resA.status === 409 ? resA : resB;
+
+    expect(winner.body.kvLabels.stage).toBe("in_review");
+    expect(["agent-a", "agent-b"]).toContain(winner.body.kvLabels.reviewer);
+    expect(loser.body.code).toBe("label_conflict");
+    expect(loser.body.details.conflictingKeys).toEqual(["stage", "reviewer"]);
+
+    // Reserved paperclip.* key rejected with 400
+    const reservedRes = await request(app)
+      .patch(`/api/issues/${task.body.identifier}/kv-labels`)
+      .send({ set: { "paperclip.pr": "https://github.com/org/repo/pull/1" } })
+      .expect(400);
+    expect(reservedRes.body.code).toBe("reserved_label");
+  });
+
+  it("5. validates built-in and custom immutable JSON schemas with fenced JSON fallback", async () => {
+    const app = createLocalApp();
+
+    // Built-in finding@1 works out of the box
+    const schemasList = await request(app)
+      .get(`/api/companies/${companyId}/schemas`)
+      .expect(200);
+    expect(
+      schemasList.body.items.some(
+        (s: { ref: string; builtIn: boolean }) =>
+          s.ref === "finding@1" && s.builtIn === true,
+      ),
+    ).toBe(true);
+
+    const findingPost = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .send({
+        channel: "security/findings",
+        schema: {
+          ref: "finding@1",
+          data: { severity: "high", title: "SQLi in search" },
+        },
+      })
+      .expect(201);
+    expect(findingPost.body.title).toBe("[finding@1]");
+    expect(findingPost.body.description).toContain("```json");
+    expect(findingPost.body.blocks).toEqual([
+      {
+        schema: "finding",
+        version: 1,
+        data: { severity: "high", title: "SQLi in search" },
+      },
+    ]);
+
+    // Register custom deploy-report@1
+    const deploySchemaDef = {
+      type: "object",
+      required: ["env", "sha"],
+      additionalProperties: false,
+      properties: {
+        env: { type: "string", enum: ["staging", "prod"] },
+        sha: { type: "string", minLength: 7 },
+      },
+    };
+
+    const createRes = await request(app)
+      .post(`/api/companies/${companyId}/schemas`)
+      .send({
+        ref: "deploy-report@1",
+        description: "Deployment report",
+        jsonSchema: deploySchemaDef,
+      })
+      .expect(201);
+    expect(createRes.body.created).toBe(true);
+    expect(createRes.body.schema.ref).toBe("deploy-report@1");
+
+    // Re-POST identical schema with reordered keys -> 200 created: false
+    const idempotentRes = await request(app)
+      .post(`/api/companies/${companyId}/schemas`)
+      .send({
+        ref: "deploy-report@1",
+        jsonSchema: {
+          properties: {
+            sha: { minLength: 7, type: "string" },
+            env: { enum: ["staging", "prod"], type: "string" },
+          },
+          additionalProperties: false,
+          required: ["env", "sha"],
+          type: "object",
+        },
+      })
+      .expect(200);
+    expect(idempotentRes.body.created).toBe(false);
+
+    // Re-POST mutated deploy-report@1 -> 409 schema_version_immutable
+    const mutatedRes = await request(app)
+      .post(`/api/companies/${companyId}/schemas`)
+      .send({
+        ref: "deploy-report@1",
+        jsonSchema: {
+          type: "object",
+          required: ["env", "sha", "actor"],
+        },
+      })
+      .expect(409);
+    expect(mutatedRes.body.code).toBe("schema_version_immutable");
+
+    // Invalid block against deploy-report@1 -> 422 schema_validation_failed
+    const badBlockRes = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .send({
+        channel: "deploys",
+        blocks: [
+          {
+            schema: "deploy-report",
+            version: 1,
+            data: { env: "dev", sha: "abc" },
+          },
+        ],
+      })
+      .expect(422);
+    expect(badBlockRes.body.code).toBe("schema_validation_failed");
+    expect(Array.isArray(badBlockRes.body.details.details)).toBe(true);
+
+    // Valid block without text -> 201 with fenced JSON description
+    const goodBlockRes = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .send({
+        channel: "deploys",
+        blocks: [
+          {
+            schema: "deploy-report",
+            version: 1,
+            data: { env: "prod", sha: "deadbeef" },
+          },
+        ],
+      })
+      .expect(201);
+    expect(goodBlockRes.body.title).toBe("[deploy-report@1]");
+    expect(goodBlockRes.body.description).toContain("```json");
+    expect(goodBlockRes.body.description).toContain("deadbeef");
+  });
+
+  it("6. creates batch plan.json DAGs, enforces ready filter, rejects cycles, and replays idempotently", async () => {
+    const app = createLocalApp();
+
+    // Cycle rejected with 422 cyclic_dependencies
+    const cycleRes = await request(app)
+      .post(`/api/companies/${companyId}/issues/batch`)
+      .send({
+        channel: "build/auth",
+        tasks: [
+          { key: "a", title: "Task A", needs: ["b"] },
+          { key: "b", title: "Task B", needs: ["a"] },
+        ],
+      })
+      .expect(422);
+    expect(cycleRes.body.code).toBe("cyclic_dependencies");
+
+    const planPayload = {
+      channel: "build/auth",
+      projectId: "web-app",
+      idempotencyKey: "plan-auth-001",
+      tasks: [
+        {
+          key: "review",
+          projectId: null,
+          title: "Review auth patch",
+          needs: ["patch"],
+          labels: { role: "reviewer" },
+        },
+        {
+          key: "patch",
+          title: "Patch token check",
+          labels: { role: "worker" },
+        },
+        {
+          key: "audit",
+          projectId: apiProjectId,
+          title: "Audit API endpoints",
+          labels: { role: "worker" },
+        },
+      ],
+    };
+
+    const batchRes = await request(app)
+      .post(`/api/companies/${companyId}/issues/batch`)
+      .send(planPayload)
+      .expect(201);
+
+    expect(batchRes.body.idempotentReplay).toBe(false);
+    expect(batchRes.body.tasks.map((t: { key: string }) => t.key)).toEqual([
+      "patch",
+      "review",
+      "audit",
+    ]);
+
+    const patchTask = batchRes.body.tasks.find(
+      (t: { key: string }) => t.key === "patch",
+    );
+    const reviewTask = batchRes.body.tasks.find(
+      (t: { key: string }) => t.key === "review",
+    );
+    const auditTask = batchRes.body.tasks.find(
+      (t: { key: string }) => t.key === "audit",
+    );
+
+    // Top-level projectId + per-task override (explicit null and UUID)
+    expect(patchTask.issue.projectId).toBe(webProjectId);
+    expect(reviewTask.issue.projectId).toBeNull();
+    expect(auditTask.issue.projectId).toBe(apiProjectId);
+    expect(reviewTask.issue.blockedByIssueIds).toEqual([patchTask.id]);
+
+    // Verify issue_relations row in Postgres
+    const relations = await db
+      .select()
+      .from(issueRelations)
+      .where(
+        and(
+          eq(issueRelations.companyId, companyId),
+          eq(issueRelations.relatedIssueId, reviewTask.id),
+        ),
+      );
+    expect(relations).toHaveLength(1);
+    expect(relations[0]!.issueId).toBe(patchTask.id);
+    expect(relations[0]!.type).toBe("blocks");
+
+    // GET /api/companies/:companyId/issues?ready=true returns ONLY patch and audit (review is blocked by patch)
+    const readyRes = await request(app)
+      .get(`/api/companies/${companyId}/issues`)
+      .query({ channel: "build/auth", ready: "true" })
+      .expect(200);
+    const readyIds = readyRes.body.items.map((i: { id: string }) => i.id).sort();
+    expect(readyIds).toEqual([auditTask.id, patchTask.id].sort());
+
+    // Mark patch done -> review becomes ready!
+    await db
+      .update(issues)
+      .set({ status: "done", completedAt: new Date() })
+      .where(eq(issues.id, patchTask.id));
+
+    const readyAfterDone = await request(app)
+      .get(`/api/companies/${companyId}/issues`)
+      .query({ channel: "build/auth", ready: "true", label: "role=reviewer" })
+      .expect(200);
+    expect(readyAfterDone.body.items.map((i: { id: string }) => i.id)).toEqual([
+      reviewTask.id,
+    ]);
+
+    // Idempotency replay with same payload -> 200 idempotentReplay: true
+    const replayRes = await request(app)
+      .post(`/api/companies/${companyId}/issues/batch`)
+      .send(planPayload)
+      .expect(200);
+    expect(replayRes.body.idempotentReplay).toBe(true);
+    expect(replayRes.body.tasks.map((t: { id: string }) => t.id)).toEqual(
+      batchRes.body.tasks.map((t: { id: string }) => t.id),
+    );
+
+    // Idempotency conflict with different payload -> 409 idempotency_conflict
+    const conflictRes = await request(app)
+      .post(`/api/companies/${companyId}/issues/batch`)
+      .send({
+        channel: "build/auth",
+        idempotencyKey: "plan-auth-001",
+        tasks: [{ key: "other", title: "Changed payload" }],
+      })
+      .expect(409);
+    expect(conflictRes.body.code).toBe("idempotency_conflict");
+  });
+});
