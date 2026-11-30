@@ -1,5 +1,5 @@
 {
-  "id": "f83b3c3e-fe2d-4552-b039-8ad65fa95cd0",
+  "id": "0dbd17dc-e105-4cba-808e-b1ff47e1d547",
   "prevId": "bd7706ab-f548-43f0-9dbb-4f1d52d9c135",
   "version": "7",
   "dialect": "postgresql",
@@ -37113,22 +37113,6 @@
           ],
           "isUnique": false,
           "where": "(\"heartbeat_runs\".\"result_json\"->'treeHoldResume'->>'state') is not null",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
-        "heartbeat_runs_budget_startup_cancellation_idx": {
-          "name": "heartbeat_runs_budget_startup_cancellation_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "jsonb_typeof(\"heartbeat_runs\".\"result_json\"->'startupCancellation'->'budgetEnforcement') = 'object'",
           "concurrently": true,
           "method": "btree",
           "with": {}

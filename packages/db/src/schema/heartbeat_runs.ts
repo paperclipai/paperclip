@@ -309,10 +309,6 @@ export const heartbeatRuns = pgTable(
       .on(table.status, sql`(${table.resultJson}->'treeHoldResume'->>'state')`)
       .where(sql`(${table.resultJson}->'treeHoldResume'->>'state') is not null`)
       .concurrently(),
-    budgetStartupCancellationIdx: index("heartbeat_runs_budget_startup_cancellation_idx")
-      .on(table.companyId)
-      .where(sql`jsonb_typeof(${table.resultJson}->'startupCancellation'->'budgetEnforcement') = 'object'`)
-      .concurrently(),
     companyOriginIssueIdx: index("heartbeat_runs_company_origin_issue_idx")
       .on(table.companyId, sql`coalesce(
         ${table.nativeIssueId}::text,
