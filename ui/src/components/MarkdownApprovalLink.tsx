@@ -1,6 +1,7 @@
 import { QueryClientContext, useQuery } from "@tanstack/react-query";
 import { useContext, type ReactNode } from "react";
 import { Link } from "@/lib/router";
+import type { Approval } from "@paperclipai/shared";
 import { approvalsApi } from "../api/approvals";
 import { useOptionalCompany } from "../context/CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -15,6 +16,29 @@ type ApprovalReferenceProps = {
   children: ReactNode;
 };
 
+const SHORT_ID_LENGTH = 8;
+const shortIdIndexes = new WeakMap<object, Map<string, Approval[]>>();
+
+/** Build the short-ID index once per approvals list; every reference then does an O(1) lookup. */
+function shortIdIndex(list: Approval[]): Map<string, Approval[]> {
+  let index = shortIdIndexes.get(list);
+  if (!index) {
+    index = new Map();
+    for (const approval of list) {
+      const key = approval.id.slice(0, SHORT_ID_LENGTH).toLowerCase();
+      const bucket = index.get(key);
+      if (bucket) bucket.push(approval);
+      else index.set(key, [approval]);
+    }
+    shortIdIndexes.set(list, index);
+  }
+  return index;
+}
+
+export function findApprovalsByShortId(list: Approval[] | undefined, id: string): Approval[] | undefined {
+  return list ? shortIdIndex(list).get(id.toLowerCase()) ?? [] : undefined;
+}
+
 function useApprovalReference({ id, href, companyPrefix }: Omit<ApprovalReferenceProps, "children">) {
   const company = useOptionalCompany();
   const selectedId = company?.selectedCompanyId;
@@ -28,8 +52,9 @@ function useApprovalReference({ id, href, companyPrefix }: Omit<ApprovalReferenc
     staleTime: 60_000,
     retry: false,
   });
-  const matches = short ? list.data?.filter((approval) =>
-    approval.companyId === selectedId && approval.id.toLowerCase().startsWith(id.toLowerCase())) : undefined;
+  const matches = short
+    ? findApprovalsByShortId(list.data, id)?.filter((approval) => approval.companyId === selectedId)
+    : undefined;
   const resolved = belongsToActiveRoute && matches?.length === 1 ? matches[0] : undefined;
   const detail = useQuery({
     queryKey: queryKeys.approvals.detail(id),

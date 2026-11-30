@@ -655,14 +655,3 @@ with a deterministic protocol fixture; production agent authority and other
 provider paths retain their independent verification requirements.
 
 Gaps: Slack/Discord/Telegram/email/iMessage and runtime paths independently not-run until driven.
-
-### Task approval projections
-
-Capability ID: `questions-and-approvals/governance`.
-
-The task description card reads the existing authorized approval detail endpoint; the
-Properties relationship list reads GET /api/issues/{id}/approvals. These read-only UI
-projections add no agent tool or write authority. Standalone Markdown does not create
-an issue-approval link or approve a decision. Loading, failed/retry, empty, ambiguous
-short ID and foreign-company states remain covered by UI component tests; this is not
-live decision-authority proof.
