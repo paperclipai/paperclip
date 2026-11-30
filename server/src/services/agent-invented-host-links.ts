@@ -13,6 +13,7 @@ import { loadConfig } from "../config.js";
 export const BOARD_ROUTE_ROOTS = new Set([
   "dashboard", "companies", "company", "skills", "teams-catalog", "org", "agents", "chats", "apps",
   "projects", "workspaces", "execution-workspaces", "issues", "tasks", "responsibilities", "routines", "goals", "artifacts",
+  "plugins",
   "tools", "approvals", "costs", "usage", "activity", "audit", "decisions", "inbox", "board-chat", "u",
   "design-guide", "search", "settings", "timeline", "cases", "status", "status-cards",
 ]);
