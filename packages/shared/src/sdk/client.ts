@@ -29,6 +29,8 @@ import {
   readNodeEnv,
   readStoredContext,
   readStoredProfile,
+  readTrustedContext,
+  sameOriginUrl,
 } from "./env.js";
 import { parseSseEventStream } from "./sse.js";
 import {
@@ -87,6 +89,7 @@ function buildBlocksFromSchemaInput(
 
 interface InternalClientState {
   apiBase: string;
+  apiBaseFromRepoLocal: boolean;
   explicitApiKey?: string;
   companyArg?: string;
   profile: string | null;
@@ -144,20 +147,37 @@ function createHandle(state: InternalClientState): PaperclipHandle {
   const resolveAuthHeaders = (): Record<string, string> => {
     const headers: Record<string, string> = {};
     const nodeEnv = readNodeEnv();
-    const storedCtx = readStoredContext(state.homeDir);
+    const trustedCtx = readTrustedContext(state.homeDir);
 
-    let token =
-      state.explicitApiKey ??
-      nodeEnv.apiKey ??
-      storedCtx?.apiKey ??
-      storedCtx?.token;
+    const ambientKey =
+      nodeEnv.apiKey ?? trustedCtx?.apiKey ?? trustedCtx?.token;
+    const rawProfileCfg = state.profile
+      ? readStoredProfile(state.profile, state.homeDir)
+      : null;
+    const rawProfileKey = extractProfileApiKey(rawProfileCfg);
+    const originlessProfileKey =
+      rawProfileKey && !rawProfileCfg?.apiBase ? rawProfileKey : undefined;
+
+    if (
+      state.apiBaseFromRepoLocal &&
+      !state.explicitApiKey &&
+      (ambientKey || originlessProfileKey)
+    ) {
+      throw new Error(
+        `Refusing to send ambient credentials to untrusted repo-local apiBase '${state.apiBase}'. Pass apiBase or apiKey explicitly if you trust this endpoint.`,
+      );
+    }
+
+    let token = state.explicitApiKey ?? (state.apiBaseFromRepoLocal ? undefined : ambientKey);
     let sendProfileHeader = false;
 
     if (state.profile) {
-      const profileCfg = readStoredProfile(state.profile, state.homeDir);
-      const profileKey = extractProfileApiKey(profileCfg);
-      if (profileKey) {
-        token = state.explicitApiKey ?? profileKey;
+      const profileOriginOk = rawProfileCfg?.apiBase
+        ? sameOriginUrl(rawProfileCfg.apiBase, state.apiBase)
+        : !state.apiBaseFromRepoLocal;
+      const trustedProfileKey = profileOriginOk ? rawProfileKey : undefined;
+      if (trustedProfileKey) {
+        token = state.explicitApiKey ?? trustedProfileKey;
       } else {
         sendProfileHeader = true;
       }
@@ -845,6 +865,8 @@ function createHandle(state: InternalClientState): PaperclipHandle {
         filters = maybeFilters ?? {};
       } else if (targetOrFilters && typeof targetOrFilters === "object") {
         filters = targetOrFilters;
+      } else if (maybeFilters && typeof maybeFilters === "object") {
+        filters = maybeFilters;
       }
 
       const params = new URLSearchParams();
@@ -928,6 +950,7 @@ function createHandle(state: InternalClientState): PaperclipHandle {
 export function paperclip(opts: PaperclipClientOptions = {}): PaperclipHandle {
   const nodeEnv = readNodeEnv();
   const storedCtx = readStoredContext(opts.homeDir);
+  const trustedCtx = readTrustedContext(opts.homeDir);
 
   const rawApiBase =
     opts.apiBase ??
@@ -936,6 +959,11 @@ export function paperclip(opts: PaperclipClientOptions = {}): PaperclipHandle {
     storedCtx?.apiUrl ??
     "http://127.0.0.1:3100";
   const apiBase = rawApiBase.replace(/\/+$/, "");
+  const apiBaseFromRepoLocal =
+    !opts.apiBase &&
+    !nodeEnv.apiBase &&
+    Boolean(storedCtx?.fromRepoLocal) &&
+    !sameOriginUrl(apiBase, trustedCtx?.apiBase ?? trustedCtx?.apiUrl);
 
   const profile =
     opts.profile !== undefined
@@ -951,6 +979,7 @@ export function paperclip(opts: PaperclipClientOptions = {}): PaperclipHandle {
 
   return createHandle({
     apiBase,
+    apiBaseFromRepoLocal,
     explicitApiKey: opts.apiKey,
     companyArg: opts.company,
     profile,

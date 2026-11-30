@@ -17,6 +17,7 @@ import { conflict, forbidden, notFound, unauthorized } from "../errors.js";
 import { assertCompanyAccess, boardAccessRequired, getActorInfo } from "../routes/authz.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { createHeadlessAgentInTransaction } from "./agent-lifecycle.js";
+import { authorizationService } from "./authorization.js";
 import {
   actionMatchesScopePattern,
   resolveHeadlessActor,
@@ -330,6 +331,19 @@ export function headlessIdentityService(
         throw notFound("Company not found");
       }
 
+      const authz = authorizationService(tx as unknown as Db);
+      const createDecision = await authz.decide({
+        actor: req.actor,
+        action: "agents:create",
+        resource: { type: "company", companyId },
+      });
+      if (!createDecision.allowed) {
+        throw forbidden(
+          createDecision.explanation ?? "Missing permission: agents:create",
+          { code: "forbidden", reason: createDecision.reason },
+        );
+      }
+
       const targetLower = trimmedName.toLowerCase();
       const existingAgents = await tx
         .select()
@@ -342,7 +356,20 @@ export function headlessIdentityService(
           deriveAgentUrlKey(a.name, a.id).toLowerCase() === targetLower,
       );
 
-      if (!agent) {
+      if (agent) {
+        const configureDecision = await authz.decide({
+          actor: req.actor,
+          action: "agent_config:update",
+          resource: { type: "agent", companyId, agentId: agent.id },
+        });
+        if (!configureDecision.allowed) {
+          throw forbidden(
+            configureDecision.explanation ??
+              "Missing permission to manage the target agent",
+            { code: "forbidden", reason: configureDecision.reason },
+          );
+        }
+      } else {
         agent = await createHeadlessAgentInTransaction(tx as unknown as Db, {
           companyId,
           name: trimmedName,

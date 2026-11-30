@@ -1,40 +1,10 @@
 import { z } from "zod";
 import type { IssuePriority, IssueStatus } from "../constants.js";
 import type { IssueScope } from "./identity.js";
+import { parseDurationMs } from "./pure.js";
 import { SCHEMA_REF_REGEX, schemaBlockSchema, type SchemaBlock } from "./schemas.js";
 
-const DURATION_RE = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)$/i;
-
-const UNIT_MULTIPLIERS_MS: Record<string, number> = {
-  ms: 1,
-  s: 1_000,
-  m: 60_000,
-  h: 3_600_000,
-  d: 86_400_000,
-};
-
-export function parseDurationMs(input: string | number): number {
-  if (typeof input === "number") {
-    if (!Number.isFinite(input) || input < 0) {
-      throw new Error(`Invalid duration number: ${input}`);
-    }
-    return Math.floor(input);
-  }
-  const trimmed = input.trim();
-  const match = DURATION_RE.exec(trimmed);
-  if (!match) {
-    throw new Error(
-      `Invalid duration "${input}": expected <number><ms|s|m|h|d> (e.g. "30s", "5m", "2h", "7d")`,
-    );
-  }
-  const amount = Number.parseFloat(match[1]!);
-  const unit = match[2]!.toLowerCase();
-  const multiplier = UNIT_MULTIPLIERS_MS[unit];
-  if (!Number.isFinite(amount) || amount < 0 || multiplier === undefined) {
-    throw new Error(`Invalid duration "${input}"`);
-  }
-  return Math.floor(amount * multiplier);
-}
+export { parseDurationMs };
 
 export const durationValueSchema = z
   .union([z.number().finite().nonnegative(), z.string().min(1)])

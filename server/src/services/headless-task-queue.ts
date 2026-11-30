@@ -11,6 +11,7 @@ import {
   issues,
   issueWorkProducts,
   labels,
+  projects,
 } from "@paperclipai/db";
 import {
   BUILT_IN_COMPANY_SCHEMAS,
@@ -295,7 +296,7 @@ export async function claimTask(
   }
 
   const projectIdFilter = parsed.projectId
-    ? await resolveProjectReference(db, companyId, parsed.projectId)
+    ? await resolveProjectReference(db, companyId, parsed.projectId, actor)
     : null;
 
   const tryClaimOnce = async (): Promise<TaskClaimView | null> => {
@@ -409,6 +410,29 @@ export async function claimTask(
             holdId: activePauseHold.holdId,
             rootIssueId: activePauseHold.rootIssueId,
           });
+        }
+
+        if (fresh.projectId) {
+          const [projectRow] = await tx
+            .select({
+              id: projects.id,
+              pausedAt: projects.pausedAt,
+              pauseReason: projects.pauseReason,
+            })
+            .from(projects)
+            .where(and(eq(projects.id, fresh.projectId), eq(projects.companyId, companyId)))
+            .limit(1);
+          if (projectRow?.pausedAt) {
+            throw conflict(
+              projectRow.pauseReason === "budget"
+                ? "Project is paused because its budget hard-stop was reached"
+                : "Project is paused",
+              {
+                code: "project_paused",
+                projectId: projectRow.id,
+              },
+            );
+          }
         }
 
         lockedIssue = fresh;
@@ -526,6 +550,14 @@ export async function claimTask(
             sql`EXISTS (SELECT 1 FROM issues WHERE issues.id = i.id AND ${opts.readCondition})`,
           );
         }
+        conditions.push(
+          sql`(i.project_id IS NULL OR NOT EXISTS (
+            SELECT 1 FROM projects p
+            WHERE p.id = i.project_id
+              AND p.company_id = i.company_id
+              AND p.paused_at IS NOT NULL
+          ))`,
+        );
 
         if (parsed.includeUntrusted !== true) {
           conditions.push(
@@ -1155,25 +1187,8 @@ export async function completeTaskClaim(
       },
     });
 
-    const eventsToPublish: BoardEventView[] = [];
-    const completedEvent = await appendBoardEvent(tx, {
-      companyId: issue.companyId,
-      type: "task.completed",
-      channelId: updated!.channelId,
-      channelPath: targetChannel?.path ?? null,
-      issueId: updated!.id,
-      identifier: updated!.identifier ?? updated!.id,
-      actor,
-      payload: {
-        claimEpoch: Number(updated!.claimEpoch ?? 0),
-        blocks: schemaBlocks,
-        ...(input.prUrl ? { prUrl: input.prUrl } : {}),
-        kvLabels: updated!.kvLabels ?? {},
-      },
-    });
-    eventsToPublish.push(completedEvent);
-
-    // Downstream DAG unblock check
+    // Check and lock dependent issues BEFORE acquiring the company board_events advisory lock
+    // so all issue row locks precede the board_events lock consistently across transactions.
     const dependentLinks = await tx
       .select({ relatedIssueId: issueRelations.relatedIssueId })
       .from(issueRelations)
@@ -1184,6 +1199,12 @@ export async function completeTaskClaim(
           eq(issueRelations.type, "blocks"),
         ),
       );
+
+    const pendingUnblockEvents: Array<{
+      dep: typeof issues.$inferSelect;
+      depChannelPath: string | null;
+      unblockPayload: Record<string, unknown>;
+    }> = [];
 
     if (dependentLinks.length > 0) {
       const dependentIds = Array.from(
@@ -1243,37 +1264,62 @@ export async function completeTaskClaim(
           const depChannelPath = dep.channelId
             ? depChannelMap.get(dep.channelId) ?? null
             : null;
-          const unblockPayload = {
-            unblockedByIssueId: updated!.id,
-            unblockedByIdentifier: updated!.identifier ?? updated!.id,
-            kvLabels: dep.kvLabels ?? {},
-          };
-          eventsToPublish.push(
-            await appendBoardEvent(tx, {
-              companyId: issue.companyId,
-              type: "task.unblocked",
-              channelId: dep.channelId,
-              channelPath: depChannelPath,
-              issueId: dep.id,
-              identifier: dep.identifier ?? dep.id,
-              actor,
-              payload: unblockPayload,
-            }),
-          );
-          eventsToPublish.push(
-            await appendBoardEvent(tx, {
-              companyId: issue.companyId,
-              type: "task.ready",
-              channelId: dep.channelId,
-              channelPath: depChannelPath,
-              issueId: dep.id,
-              identifier: dep.identifier ?? dep.id,
-              actor,
-              payload: unblockPayload,
-            }),
-          );
+          pendingUnblockEvents.push({
+            dep,
+            depChannelPath,
+            unblockPayload: {
+              unblockedByIssueId: updated!.id,
+              unblockedByIdentifier: updated!.identifier ?? updated!.id,
+              kvLabels: dep.kvLabels ?? {},
+            },
+          });
         }
       }
+    }
+
+    const eventsToPublish: BoardEventView[] = [];
+    const completedEvent = await appendBoardEvent(tx, {
+      companyId: issue.companyId,
+      type: "task.completed",
+      channelId: updated!.channelId,
+      channelPath: targetChannel?.path ?? null,
+      issueId: updated!.id,
+      identifier: updated!.identifier ?? updated!.id,
+      actor,
+      payload: {
+        claimEpoch: Number(updated!.claimEpoch ?? 0),
+        blocks: schemaBlocks,
+        ...(input.prUrl ? { prUrl: input.prUrl } : {}),
+        kvLabels: updated!.kvLabels ?? {},
+      },
+    });
+    eventsToPublish.push(completedEvent);
+
+    for (const item of pendingUnblockEvents) {
+      eventsToPublish.push(
+        await appendBoardEvent(tx, {
+          companyId: issue.companyId,
+          type: "task.unblocked",
+          channelId: item.dep.channelId,
+          channelPath: item.depChannelPath,
+          issueId: item.dep.id,
+          identifier: item.dep.identifier ?? item.dep.id,
+          actor,
+          payload: item.unblockPayload,
+        }),
+      );
+      eventsToPublish.push(
+        await appendBoardEvent(tx, {
+          companyId: issue.companyId,
+          type: "task.ready",
+          channelId: item.dep.channelId,
+          channelPath: item.depChannelPath,
+          issueId: item.dep.id,
+          identifier: item.dep.identifier ?? item.dep.id,
+          actor,
+          payload: item.unblockPayload,
+        }),
+      );
     }
 
     const issueView = await loadHeadlessIssueView(

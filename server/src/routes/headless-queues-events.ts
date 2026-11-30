@@ -396,7 +396,9 @@ export function headlessQueuesEventsRoutes(
       deploymentMode,
       requiredAction: "schedules.create",
     });
-    const schedule = await createSchedule(db, companyId, actor, req.body);
+    const schedule = await createSchedule(db, companyId, actor, req.body, {
+      authActor: req.actor,
+    });
     res.status(201).json(schedule);
   });
 
@@ -448,6 +450,7 @@ export function headlessQueuesEventsRoutes(
       const event = await waitForBoardEvent(db, companyId, actor, filters, {
         timeoutMs,
         signal: ac.signal,
+        authActor: req.actor,
       });
       if (res.writableFinished || ac.signal.aborted) return;
       if (!event) {
@@ -506,6 +509,8 @@ export function headlessQueuesEventsRoutes(
         parsedFilters,
         undefined,
         issueLabelCache,
+        undefined,
+        req.actor,
       );
       if (closed || !matches || ev.seq <= lastSentSeq) return;
       lastSentSeq = ev.seq;
@@ -555,7 +560,7 @@ export function headlessQueuesEventsRoutes(
             ...parsedFilters,
             afterSeq: replayCursorSeq,
           },
-          { limit: replayPageSize },
+          { limit: replayPageSize, authActor: req.actor },
         );
         for (const ev of missed) {
           if (closed) break;

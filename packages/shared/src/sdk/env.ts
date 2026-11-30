@@ -15,6 +15,16 @@ export interface StoredContextConfig {
   companyId?: string;
   defaultCompanyId?: string;
   profile?: string;
+  fromRepoLocal?: boolean;
+}
+
+export function sameOriginUrl(a?: string, b?: string): boolean {
+  if (!a || !b) return false;
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
 }
 
 interface MultiProfileContextFile {
@@ -140,9 +150,10 @@ function findRepoLocalContext(
   for (let depth = 0; depth < 12; depth++) {
     const localCtx = normalizeContextRecord(
       readJsonFileSync(path.join(dir, ".paperclip", "context.json")),
+      { allowCredentials: false },
     );
     if (localCtx && (localCtx.apiBase || localCtx.companyId)) {
-      return localCtx;
+      return { ...localCtx, fromRepoLocal: true };
     }
     if (!dotFileFallback) {
       const dotFile = normalizeContextRecord(
@@ -150,7 +161,7 @@ function findRepoLocalContext(
         { allowCredentials: false },
       );
       if (dotFile && (dotFile.apiBase || dotFile.companyId)) {
-        dotFileFallback = dotFile;
+        dotFileFallback = { ...dotFile, fromRepoLocal: true };
       }
     }
     if (fs.existsSync(path.join(dir, ".git"))) {
@@ -163,7 +174,7 @@ function findRepoLocalContext(
   return dotFileFallback;
 }
 
-export function readStoredContext(homeDirOverride?: string): StoredContextConfig | null {
+export function readTrustedContext(homeDirOverride?: string): StoredContextConfig | null {
   if (!isNodeRuntime()) return null;
   const fs = getNodeBuiltin<NodeFsLike>("fs");
   const os = getNodeBuiltin<NodeOsLike>("os");
@@ -177,9 +188,6 @@ export function readStoredContext(homeDirOverride?: string): StoredContextConfig
     );
   }
 
-  const repoLocal = findRepoLocalContext(fs, path);
-  if (repoLocal) return repoLocal;
-
   const envContextPath = process.env?.PAPERCLIP_CONTEXT?.trim();
   if (envContextPath) {
     const fromEnvPath = normalizeContextRecord(readJsonFileSync(envContextPath));
@@ -191,6 +199,23 @@ export function readStoredContext(homeDirOverride?: string): StoredContextConfig
   return normalizeContextRecord(
     readJsonFileSync(path.join(home, ".paperclip", "context.json")),
   );
+}
+
+export function readStoredContext(homeDirOverride?: string): StoredContextConfig | null {
+  if (!isNodeRuntime()) return null;
+  const fs = getNodeBuiltin<NodeFsLike>("fs");
+  const os = getNodeBuiltin<NodeOsLike>("os");
+  const path = getNodeBuiltin<NodePathLike>("path");
+  if (!fs || !os || !path) return null;
+
+  if (homeDirOverride !== undefined) {
+    return readTrustedContext(homeDirOverride);
+  }
+
+  const repoLocal = findRepoLocalContext(fs, path);
+  if (repoLocal) return repoLocal;
+
+  return readTrustedContext();
 }
 
 export function readStoredProfile(

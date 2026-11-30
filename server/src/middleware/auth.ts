@@ -400,6 +400,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           companyIds: scopedCompanyIds,
           memberships: scopedMemberships,
           isInstanceAdmin: hasKeyRestriction ? false : access.isInstanceAdmin,
+          ignoreInstanceAdmin: hasKeyRestriction ? true : undefined,
           keyId: boardKey.id,
           keyCompanyId: boardKey.companyId ?? null,
           keyLockedProfile: boardKey.lockedProfile ?? null,

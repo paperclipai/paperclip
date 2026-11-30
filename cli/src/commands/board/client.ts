@@ -278,8 +278,11 @@ export function resolveBoardClient(opts: BoardCommonOptions): ResolvedBoardClien
       : null;
 
   const profileApiBase = storedProfile?.apiBase?.trim();
-  const repoPaperclipJsonApiBase =
-    !explicitApiBase && !envApiBase && !profileApiBase && repoLocal?.source === "paperclip_json"
+  const repoEndpointApiBase =
+    !explicitApiBase &&
+    !envApiBase &&
+    !profileApiBase &&
+    (repoLocal?.source === "paperclip_json" || repoLocal?.source === "local_context")
       ? repoLocal.apiBase?.trim()
       : undefined;
 
@@ -299,26 +302,34 @@ export function resolveBoardClient(opts: BoardCommonOptions): ResolvedBoardClien
     }
   };
 
+  const untrustedRepoEndpoint =
+    Boolean(repoEndpointApiBase) &&
+    !sameOrigin(apiBase, contextProfile.apiBase);
+
   const explicitAsRequested = opts.as !== undefined && Boolean(opts.as.trim());
   const explicitFlagKey = opts.apiKey?.trim() || undefined;
   const envApiKey = process.env.PAPERCLIP_API_KEY?.trim() || undefined;
   const profileEnvKey = contextProfile.apiKeyEnvVarName
     ? process.env[contextProfile.apiKeyEnvVarName]?.trim() || undefined
     : undefined;
+  const hasOriginlessProfileKey = Boolean(
+    storedProfile?.apiKey && !storedProfile.apiBase,
+  );
   const trustedProfileKey =
     storedProfile?.apiKey &&
-    (!storedProfile.apiBase || sameOrigin(storedProfile.apiBase, apiBase))
+    ((storedProfile.apiBase && sameOrigin(storedProfile.apiBase, apiBase)) ||
+      (!storedProfile.apiBase && !untrustedRepoEndpoint))
       ? storedProfile.apiKey
       : undefined;
   const storedBoardKey = getStoredBoardCredential(apiBase)?.token;
 
-  const untrustedRepoEndpoint =
-    Boolean(repoPaperclipJsonApiBase) &&
-    !sameOrigin(apiBase, contextProfile.apiBase);
-
-  if (untrustedRepoEndpoint && !explicitFlagKey && (envApiKey || profileEnvKey)) {
+  if (
+    untrustedRepoEndpoint &&
+    !explicitFlagKey &&
+    (envApiKey || profileEnvKey || hasOriginlessProfileKey)
+  ) {
     throw new Error(
-      `Refusing to send ambient credentials to untrusted .paperclip.json apiBase '${apiBase}'. Pass --api-base or --api-key explicitly if you trust this endpoint.`,
+      `Refusing to send ambient credentials to untrusted ${repoLocal?.source === "local_context" ? ".paperclip/context.json" : ".paperclip.json"} apiBase '${apiBase}'. Pass --api-base or --api-key explicitly if you trust this endpoint.`,
     );
   }
 

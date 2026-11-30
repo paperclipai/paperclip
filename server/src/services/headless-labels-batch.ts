@@ -32,7 +32,9 @@ import {
 import {
   appendBoardEvent,
   assertChannelAccess,
+  assertProjectReadAccess,
   enforceHeadlessScopes,
+  loadHeadlessIssueView,
   loadHeadlessIssueViews,
   publishCommittedBoardEvent,
   resolveIssueByIdOrIdentifier,
@@ -293,7 +295,9 @@ export async function createBatchIssuesPlan(
       planDefaultProjectId =
         plan.projectId === null
           ? null
-          : await resolveProjectReference(tx, companyId, plan.projectId);
+          : await resolveProjectReference(tx, companyId, plan.projectId, actor);
+    } else if (planDefaultProjectId) {
+      await assertProjectReadAccess(tx, companyId, planDefaultProjectId, actor);
     }
 
     // Pre-resolve external dependencies
@@ -342,6 +346,7 @@ export async function createBatchIssuesPlan(
           tx,
           companyId,
           task.projectId,
+          actor,
         );
       }
 

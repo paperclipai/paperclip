@@ -981,10 +981,29 @@ describe("headless board CLI (pc)", () => {
       );
       expect(() => resolveBoardClient({})).toThrow(/untrusted \.paperclip\.json/i);
 
+      // Repo-local .paperclip/context.json pointing to an unconfigured origin ALSO refuses ambient PAPERCLIP_API_KEY and originless profile keys
+      fs.rmSync(path.join(repoDir, ".paperclip.json"), { force: true });
+      fs.mkdirSync(path.join(repoDir, ".paperclip"), { recursive: true });
+      fs.writeFileSync(
+        path.join(repoDir, ".paperclip", "context.json"),
+        JSON.stringify({
+          version: 2,
+          currentProfile: "default",
+          profiles: {
+            default: {
+              apiBase: srv.apiBase,
+              companyId: backend.companyId,
+              apiKeyEnvVarName: "PAPERCLIP_API_KEY",
+            },
+          },
+        }),
+      );
+      expect(() => resolveBoardClient({})).toThrow(/untrusted \.paperclip\/context\.json/i);
+      fs.rmSync(path.join(repoDir, ".paperclip"), { recursive: true, force: true });
+
       // Explicit --api-key overrides the guard
       const explicitKeyClient = resolveBoardClient({ apiKey: "brd_ambient_secret" });
       expect(explicitKeyClient.apiKey).toBe("brd_ambient_secret");
-      fs.rmSync(path.join(repoDir, ".paperclip.json"), { force: true });
       process.chdir(prevCwd);
 
       // 3. pc tasks fail without --requeue sends requeue: false explicitly

@@ -21,6 +21,7 @@ import {
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { createHeadlessAgentInTransaction } from "./agent-lifecycle.js";
+import { authorizationService } from "./authorization.js";
 import { logger } from "../middleware/logger.js";
 
 export const BOARD_API_KEY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -503,6 +504,27 @@ export function boardAuthService(db: Db) {
           throw notFound("No accessible active company found for agent approval");
         }
 
+        const authActor = {
+          type: "board" as const,
+          userId,
+          isInstanceAdmin: access.isInstanceAdmin,
+          companyIds: access.companyIds,
+          memberships: access.memberships,
+          source: "session" as const,
+        };
+        const authz = authorizationService(tx as unknown as Db);
+        const createDecision = await authz.decide({
+          actor: authActor,
+          action: "agents:create",
+          resource: { type: "company", companyId: targetCompanyId },
+        });
+        if (!createDecision.allowed) {
+          throw forbidden(
+            createDecision.explanation ?? "Missing permission: agents:create",
+            { code: "forbidden", reason: createDecision.reason },
+          );
+        }
+
         const existingCompanyAgents = await tx
           .select()
           .from(agents)
@@ -519,7 +541,20 @@ export function boardAuthService(db: Db) {
             deriveAgentUrlKey(row.name, row.id).toLowerCase() === lowerTarget,
         );
 
-        if (!agent) {
+        if (agent) {
+          const configureDecision = await authz.decide({
+            actor: authActor,
+            action: "agent_config:update",
+            resource: { type: "agent", companyId: targetCompanyId, agentId: agent.id },
+          });
+          if (!configureDecision.allowed) {
+            throw forbidden(
+              configureDecision.explanation ??
+                "Missing permission to manage the target agent",
+              { code: "forbidden", reason: configureDecision.reason },
+            );
+          }
+        } else {
           agent = await createHeadlessAgentInTransaction(tx as unknown as Db, {
             companyId: targetCompanyId,
             name: requestedName,

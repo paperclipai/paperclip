@@ -294,9 +294,18 @@ export async function executeTasksRun(
 
   let currentToken = claimed.claimToken;
   let currentEpoch = claimed.claimEpoch;
-  const leaseMs = opts.lease
+  const grantedLeaseMs = Number.isFinite(Date.parse(claimed.leaseExpiresAt))
+    ? Date.parse(claimed.leaseExpiresAt) - Date.now()
+    : Number.NaN;
+  const requestedLeaseMs = opts.lease
     ? Math.max(100, parseDurationMs(opts.lease))
-    : Math.max(1_000, Date.parse(claimed.leaseExpiresAt) - Date.now() || 300_000);
+    : Number.NaN;
+  const leaseMs =
+    Number.isFinite(grantedLeaseMs) && grantedLeaseMs > 0
+      ? grantedLeaseMs
+      : Number.isFinite(requestedLeaseMs)
+        ? requestedLeaseMs
+        : 300_000;
   const renewIntervalMs = Math.max(50, Math.floor(leaseMs / 3));
 
   const childEnv: NodeJS.ProcessEnv = {

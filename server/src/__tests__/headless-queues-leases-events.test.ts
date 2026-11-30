@@ -13,9 +13,11 @@ import {
 } from "vitest";
 import {
   agents,
+  authUsers,
   boardEvents,
   channels,
   companies,
+  companyMemberships,
   companySchemas,
   createDb,
   issueComments,
@@ -24,6 +26,7 @@ import {
   issueThreadInteractions,
   issueTreeHolds,
   issueWorkProducts,
+  projects,
   reconcileDatabaseWork,
   scheduledBoardPosts,
   type Db,
@@ -36,6 +39,7 @@ import {
   type TaskClaimView,
 } from "@paperclipai/shared";
 import { parseSseEventStream } from "@paperclipai/shared/sdk/sse";
+import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
@@ -129,6 +133,7 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     await reconcileDatabaseWork(db, DELIVERY_QUEUES.claimLeaseExpiry);
     await reconcileDatabaseWork(db, DELIVERY_QUEUES.scheduledBoardPosts);
     await db.execute(sql`truncate companies cascade`);
+    await db.delete(authUsers);
     issueSeq = 0;
   });
 
@@ -179,6 +184,9 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     opts: {
       title?: string;
       channelId?: string | null;
+      projectId?: string | null;
+      assigneeAgentId?: string | null;
+      visibility?: "open" | "private";
       priority?: "critical" | "high" | "medium" | "low";
       status?: string;
       kvLabels?: Record<string, string>;
@@ -191,6 +199,9 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
       .values({
         companyId,
         channelId: opts.channelId ?? null,
+        projectId: opts.projectId ?? null,
+        assigneeAgentId: opts.assigneeAgentId ?? null,
+        visibility: opts.visibility ?? "open",
         title: opts.title ?? `Task ${issueSeq}`,
         status: opts.status ?? "todo",
         scope: opts.channelId ? "channel" : "board",
@@ -201,6 +212,12 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
         resultSchemaRef: opts.resultSchemaRef ?? null,
       })
       .returning();
+    if (issue && opts.visibility === "private") {
+      await db
+        .update(issues)
+        .set({ privacyRootIssueId: issue.id })
+        .where(eq(issues.id, issue.id));
+    }
     return issue!;
   }
 
@@ -1049,5 +1066,169 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     );
     const [requeuedMulti] = await db.select().from(issues).where(eq(issues.id, uiTask.id));
     expect(requeuedMulti?.status).toBe("todo");
+  });
+
+  it("9. blocks paused project claims, redacts private-project events on /events/wait & /events/stream, and wakes assigned agents on issue schedules", async () => {
+    const { company, channel, agent } = await seedCompanyAndChannel("proj-pause-ev");
+
+    // 1. Paused project blocks both explicit and pool claims
+    const [pausedProject] = await db
+      .insert(projects)
+      .values({
+        companyId: company.id,
+        name: "Paused Budget Project",
+        visibility: "open",
+        pausedAt: new Date(),
+        pauseReason: "budget",
+      })
+      .returning();
+
+    const pausedProjTask = await seedTask(company.id, company.issuePrefix, {
+      title: "Paused project task",
+      channelId: channel.id,
+      projectId: pausedProject!.id,
+    });
+
+    const explicitPaused = await fetch(
+      `${baseUrl}/api/companies/${company.id}/tasks/claim`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ issueId: pausedProjTask.id }),
+      },
+    );
+    expect(explicitPaused.status).toBe(409);
+
+    const poolPaused = await fetch(
+      `${baseUrl}/api/companies/${company.id}/tasks/claim`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ channel: channel.path, wait: 0 }),
+      },
+    );
+    expect(poolPaused.status).toBe(204);
+
+    // 2. Issue-target scheduled post with post=false invokes onWakeAssignee
+    const assignedTask = await seedTask(company.id, company.issuePrefix, {
+      title: "Monitor task",
+      channelId: channel.id,
+      assigneeAgentId: agent.id,
+    });
+    const dueSchedRes = await fetch(
+      `${baseUrl}/api/companies/${company.id}/schedules`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          target: assignedTask.identifier,
+          message: "Check CI status",
+          in: "1s",
+          post: false,
+        }),
+      },
+    );
+    expect(dueSchedRes.status).toBe(201);
+    const dueSched = (await dueSchedRes.json()) as ScheduleView;
+    await db
+      .update(scheduledBoardPosts)
+      .set({ nextRunAt: new Date(Date.now() - 5_000) })
+      .where(eq(scheduledBoardPosts.id, dueSched.id));
+
+    const woken: Array<{ issueId: string; assigneeAgentId: string; scheduleId: string }> = [];
+    const wakeWorker = createScheduledBoardPostsWorker(db, {
+      onWakeAssignee: async (wake) => {
+        woken.push({
+          issueId: wake.issueId,
+          assigneeAgentId: wake.assigneeAgentId,
+          scheduleId: wake.scheduleId,
+        });
+      },
+    });
+    await wakeWorker.runDueScheduledPosts();
+    expect(woken).toEqual([
+      {
+        issueId: assignedTask.id,
+        assigneeAgentId: agent.id,
+        scheduleId: dueSched.id,
+      },
+    ]);
+
+    // 3. Authenticated app: private-project task events in an open channel must NOT leak over /events/wait or /events/stream
+    const ownerId = randomUUID();
+    const viewerId = randomUUID();
+    await db.insert(authUsers).values([
+      { id: ownerId, name: "Priv Owner", email: `${ownerId}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() },
+      { id: viewerId, name: "Priv Viewer", email: `${viewerId}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() },
+    ]);
+    await db.insert(companyMemberships).values([
+      { companyId: company.id, principalType: "user", principalId: ownerId, status: "active", membershipRole: "owner" },
+      { companyId: company.id, principalType: "user", principalId: viewerId, status: "active", membershipRole: "viewer" },
+    ]);
+
+    const [privProject] = await db
+      .insert(projects)
+      .values({ companyId: company.id, name: "Secret Proj", visibility: "private" })
+      .returning();
+    const privIssue = await seedTask(company.id, company.issuePrefix, {
+      title: "Secret Project Title Leak Test",
+      channelId: channel.id,
+      projectId: privProject!.id,
+      visibility: "private",
+    });
+
+    const leakedEv = await appendBoardEvent(db, {
+      companyId: company.id,
+      type: "task.created",
+      channelId: channel.id,
+      channelPath: channel.path,
+      issueId: privIssue.id,
+      identifier: privIssue.identifier,
+      actor: { principalType: "user", userId: ownerId, agentId: null, agentName: null, actorProfile: null },
+      payload: { title: "Secret Project Title Leak Test", description: "Confidential body" },
+    });
+
+    const authApp = express();
+    authApp.use(express.json());
+    authApp.use(
+      actorMiddleware(db, {
+        deploymentMode: "authenticated",
+        resolveSession: async (req) => {
+          const uid = req.header("x-test-user-id");
+          if (!uid) return null;
+          return {
+            session: { id: `sess-${uid}`, userId: uid },
+            user: { id: uid, name: uid, email: `${uid}@example.test` },
+          };
+        },
+      }),
+    );
+    authApp.use("/api", headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated" }));
+    authApp.use(errorHandler);
+    const authSrv = createServer(authApp);
+    await new Promise<void>((resolve) => authSrv.listen(0, "127.0.0.1", resolve));
+    const authPort = (authSrv.address() as { port: number }).port;
+    const authBase = `http://127.0.0.1:${authPort}`;
+
+    try {
+      const waitRes = await fetch(
+        `${authBase}/api/companies/${company.id}/events/wait?after=evt_${leakedEv.seq - 1}&event=task.created&timeoutMs=0`,
+        { headers: { "x-test-user-id": viewerId } },
+      );
+      expect(waitRes.status).toBe(204);
+
+      const streamRes = await fetch(
+        `${authBase}/api/companies/${company.id}/events/stream?after=evt_${leakedEv.seq - 1}`,
+        { headers: { "x-test-user-id": viewerId } },
+      );
+      expect(streamRes.status).toBe(200);
+      const reader = streamRes.body!.getReader();
+      const firstChunk = await reader.read();
+      await reader.cancel();
+      const text = Buffer.from(firstChunk.value ?? []).toString("utf8");
+      expect(text).not.toContain("Secret Project Title Leak Test");
+    } finally {
+      await new Promise<void>((resolve) => authSrv.close(() => resolve()));
+    }
   });
 });

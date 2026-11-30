@@ -1,29 +1,17 @@
 import { z } from "zod";
+import {
+  SCHEMA_NAME_REGEX,
+  SCHEMA_REF_REGEX,
+  parseSchemaRef,
+  type ParsedSchemaRef,
+} from "./pure.js";
 
-export const SCHEMA_NAME_REGEX = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-export const SCHEMA_REF_REGEX = /^([a-z0-9][a-z0-9_-]{0,63})@([1-9][0-9]*)$/;
-
-export interface ParsedSchemaRef {
-  name: string;
-  version: number;
-  ref: string;
-}
-
-export function parseSchemaRef(ref: string): ParsedSchemaRef {
-  const trimmed = ref.trim();
-  const match = SCHEMA_REF_REGEX.exec(trimmed);
-  if (!match) {
-    throw new Error(
-      `Invalid schema reference "${ref}": expected <name>@<positive-integer> (e.g. security-finding@1)`,
-    );
-  }
-  const name = match[1]!;
-  const version = Number.parseInt(match[2]!, 10);
-  if (!Number.isSafeInteger(version) || version < 1) {
-    throw new Error(`Invalid schema version in "${ref}"`);
-  }
-  return { name, version, ref: `${name}@${version}` };
-}
+export {
+  SCHEMA_NAME_REGEX,
+  SCHEMA_REF_REGEX,
+  parseSchemaRef,
+  type ParsedSchemaRef,
+};
 
 export type JsonSchemaType =
   | "string"

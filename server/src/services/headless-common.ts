@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { Request } from "express";
-import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -33,10 +33,15 @@ import {
   type IssuePriority,
   type IssueScope,
   type IssueStatus,
+  type LabelFilterExpr,
   type SchemaBlock,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, unauthorized } from "../errors.js";
-import { authorizationService, issueReadSqlCondition } from "./authorization.js";
+import {
+  authorizationService,
+  issueReadSqlCondition,
+  type AuthorizationActor,
+} from "./authorization.js";
 import { publishLiveEvent } from "./live-events.js";
 
 export type DbOrTx = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -610,39 +615,131 @@ export async function assertChannelAccess(
   }
 }
 
+export function allowsUnchanneledScope(
+  actor: Pick<HeadlessActorContext, "scopes">,
+): boolean {
+  if (!actor.scopes?.channels) return true;
+  return actor.scopes.channels.some((pattern) => {
+    const t = pattern.trim().toLowerCase();
+    return t === "*" || t === "**";
+  });
+}
+
+export function buildSqlIssueLabelFilterCondition(expr: LabelFilterExpr): SQL<boolean> {
+  switch (expr.kind) {
+    case "equals":
+      return sql<boolean>`${issues.kvLabels}->>${expr.key} = ${expr.value}`;
+    case "in":
+      return sql<boolean>`${issues.kvLabels}->>${expr.key} IN (${sql.join(
+        expr.values.map((v) => sql`${v}`),
+        sql`, `,
+      )})`;
+    case "exists":
+      return sql<boolean>`(jsonb_exists(${issues.kvLabels}, ${expr.key}) OR EXISTS (
+        SELECT 1
+        FROM ${issueLabels} il
+        INNER JOIN ${labels} l ON l.id = il.label_id
+        WHERE il.issue_id = ${issues.id} AND l.name = ${expr.key}
+      ))`;
+  }
+}
+
+export function buildAuthActorFromHeadless(
+  actor: HeadlessActorContext,
+): AuthorizationActor {
+  if (actor.principalType === "local_trusted") {
+    return {
+      type: "board",
+      userId: actor.userId ?? "local-board",
+      source: "local_implicit",
+      isInstanceAdmin: true,
+    };
+  }
+  if (actor.principalType === "agent" && actor.agentId) {
+    return {
+      type: "agent",
+      agentId: actor.agentId,
+      companyId: actor.companyId,
+      source: "agent_key",
+      ...(actor.userId ? { onBehalfOfUserId: actor.userId } : {}),
+    };
+  }
+  return {
+    type: "board",
+    userId: actor.userId ?? undefined,
+    companyIds: [actor.companyId],
+    isInstanceAdmin: actor.isInstanceAdmin,
+    ignoreInstanceAdmin: !actor.isInstanceAdmin,
+    source: "session",
+  };
+}
+
+function toAuthActor(
+  actorOrAuth: HeadlessActorContext | AuthorizationActor,
+): AuthorizationActor {
+  return "principalType" in actorOrAuth
+    ? buildAuthActorFromHeadless(actorOrAuth)
+    : actorOrAuth;
+}
+
+export async function assertProjectReadAccess(
+  dbOrTx: DbOrTx,
+  companyId: string,
+  projectId: string,
+  actorOrAuth: HeadlessActorContext | AuthorizationActor,
+  displayRef = projectId,
+): Promise<void> {
+  const decision = await authorizationService(dbOrTx as unknown as Db).decide({
+    actor: toAuthActor(actorOrAuth),
+    action: "project:read",
+    resource: { type: "project", companyId, projectId },
+    scope: { projectId },
+  });
+  if (!decision.allowed) {
+    throw notFound(`Project '${displayRef}' not found`);
+  }
+}
+
 export async function resolveProjectReference(
   dbOrTx: DbOrTx,
   companyId: string,
   projectRef: string | null | undefined,
+  actorOrAuth?: HeadlessActorContext | AuthorizationActor,
 ): Promise<string | null> {
   if (projectRef === undefined || projectRef === null) return null;
   const trimmed = projectRef.trim();
   if (!trimmed) return null;
 
+  let resolvedId: string;
   if (isUuidLike(trimmed)) {
     const [row] = await dbOrTx
       .select({ id: projects.id })
       .from(projects)
       .where(and(eq(projects.companyId, companyId), eq(projects.id, trimmed)));
     if (!row) throw notFound(`Project '${trimmed}' not found`);
-    return row.id;
+    resolvedId = row.id;
+  } else {
+    const companyProjects = await dbOrTx
+      .select({ id: projects.id, name: projects.name })
+      .from(projects)
+      .where(eq(projects.companyId, companyId));
+
+    const lower = trimmed.toLowerCase();
+    const match =
+      companyProjects.find(
+        (p) => deriveProjectUrlKey(p.name, p.id).toLowerCase() === lower,
+      ) ?? companyProjects.find((p) => p.name.trim().toLowerCase() === lower);
+
+    if (!match) {
+      throw notFound(`Project '${trimmed}' not found`);
+    }
+    resolvedId = match.id;
   }
 
-  const companyProjects = await dbOrTx
-    .select({ id: projects.id, name: projects.name })
-    .from(projects)
-    .where(eq(projects.companyId, companyId));
-
-  const lower = trimmed.toLowerCase();
-  const match =
-    companyProjects.find(
-      (p) => deriveProjectUrlKey(p.name, p.id).toLowerCase() === lower,
-    ) ?? companyProjects.find((p) => p.name.trim().toLowerCase() === lower);
-
-  if (!match) {
-    throw notFound(`Project '${trimmed}' not found`);
+  if (actorOrAuth) {
+    await assertProjectReadAccess(dbOrTx, companyId, resolvedId, actorOrAuth, trimmed);
   }
-  return match.id;
+  return resolvedId;
 }
 
 export async function resolveIssueByIdOrIdentifier(

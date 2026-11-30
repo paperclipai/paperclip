@@ -5,10 +5,13 @@ import {
   eq,
   gt,
   inArray,
+  isNotNull,
   isNull,
   like,
+  lt,
   notInArray,
   or,
+  sql,
 } from "drizzle-orm";
 import { Router, type Request, type Response, type NextFunction } from "express";
 import type { Db } from "@paperclipai/db";
@@ -62,9 +65,11 @@ import {
   validateWritableKvLabelsOrThrow,
 } from "../services/headless-channels.js";
 import {
+  allowsUnchanneledScope,
   appendBoardEvent,
   assertCanonicalIssueAccess,
   assertChannelAccess,
+  buildSqlIssueLabelFilterCondition,
   canAccessChannel,
   enforceHeadlessScopes,
   getLatestCompanyEventCursor,
@@ -806,23 +811,9 @@ export function headlessChannelsSchemasRoutes(
                   db,
                   targetIssue.companyId,
                   b.projectId,
+                  req.actor,
                 )
               : undefined;
-        if (nextProjectId) {
-          const projectDecision = await authorizationService(db).decide({
-            actor: req.actor,
-            action: "project:read",
-            resource: {
-              type: "project",
-              companyId: targetIssue.companyId,
-              projectId: nextProjectId,
-            },
-            scope: { projectId: nextProjectId },
-          });
-          if (!projectDecision.allowed) {
-            throw forbidden(projectDecision.explanation ?? "Project is private");
-          }
-        }
       }
 
       let nextAssigneeAgentId: string | null | undefined;
@@ -1191,6 +1182,7 @@ export function headlessChannelsSchemasRoutes(
           db,
           companyId,
           req.query.project,
+          req.actor,
         );
       }
 
@@ -1219,11 +1211,44 @@ export function headlessChannelsSchemasRoutes(
       ];
       if (channelIdsFilter) {
         conditions.push(inArray(issues.channelId, channelIdsFilter));
+      } else {
+        const companyChannels = await db
+          .select()
+          .from(channels)
+          .where(and(eq(channels.companyId, companyId), isNull(channels.archivedAt)));
+        const inaccessibleChannelIds: string[] = [];
+        for (const ch of companyChannels) {
+          let scopeOk = true;
+          try {
+            enforceHeadlessScopes(actor, { channelPath: ch.path });
+          } catch {
+            scopeOk = false;
+          }
+          if (!scopeOk || !(await canAccessChannel(db, ch, actor))) {
+            inaccessibleChannelIds.push(ch.id);
+          }
+        }
+        if (!allowsUnchanneledScope(actor)) {
+          conditions.push(isNotNull(issues.channelId));
+        }
+        if (inaccessibleChannelIds.length > 0) {
+          conditions.push(
+            or(
+              isNull(issues.channelId),
+              notInArray(issues.channelId, inaccessibleChannelIds),
+            )!,
+          );
+        }
       }
       if (statusFilters.length > 0) {
         conditions.push(inArray(issues.status, statusFilters));
       } else if (readyFilter) {
         conditions.push(eq(issues.status, "todo"));
+      }
+      if (explicitHeadless && statusFilters.length === 0 && !readyFilter) {
+        conditions.push(
+          sql`NOT (${issues.scope} = 'channel' AND ${issues.status} = 'backlog' AND ${issues.assigneeAgentId} IS NULL AND ${issues.assigneeUserId} IS NULL)`,
+        );
       }
       if (projectIdFilter !== undefined && projectIdFilter !== null) {
         conditions.push(eq(issues.projectId, projectIdFilter));
@@ -1231,12 +1256,29 @@ export function headlessChannelsSchemasRoutes(
       if (assigneeFilterAgentId) {
         conditions.push(eq(issues.assigneeAgentId, assigneeFilterAgentId));
       }
+      if (assigneeProfileFilter) {
+        conditions.push(sql`lower(${issues.createdByProfile}) = ${assigneeProfileFilter}`);
+      }
       if (readyFilter) {
         conditions.push(isNull(issues.assigneeAgentId));
         conditions.push(isNull(issues.assigneeUserId));
         conditions.push(isNull(issues.conversationAgentId));
         conditions.push(isNull(issues.claimTokenHash));
         conditions.push(isNull(issues.claimLeaseExpiresAt));
+        conditions.push(
+          sql`NOT EXISTS (
+            SELECT 1
+            FROM ${issueRelations} ir
+            INNER JOIN ${issues} bi ON bi.id = ir.issue_id
+            WHERE ir.company_id = ${issues.companyId}
+              AND ir.related_issue_id = ${issues.id}
+              AND ir.type = 'blocks'
+              AND bi.status NOT IN ('done', 'cancelled')
+          )`,
+        );
+      }
+      for (const expr of parsedLabelFilters) {
+        conditions.push(buildSqlIssueLabelFilterCondition(expr));
       }
 
       if (typeof req.query.after === "string" && req.query.after.trim()) {
@@ -1284,97 +1326,14 @@ export function headlessChannelsSchemasRoutes(
 
       const snapshotCursor = await getLatestCompanyEventCursor(db, companyId);
 
-      const hasJsPostFilter =
-        readyFilter ||
-        Boolean(assigneeProfileFilter) ||
-        parsedLabelFilters.length > 0 ||
-        !channelIdsFilter;
       const candidateRows = await db
         .select()
         .from(issues)
         .where(and(...conditions))
         .orderBy(desc(issues.createdAt), desc(issues.id))
-        .limit(hasJsPostFilter ? Math.max(limit * 5, 250) : limit);
+        .limit(limit);
 
-      // Filter out issues in private/out-of-scope channels when listing across all channels
-      let accessibleRows = candidateRows;
-      if (!channelIdsFilter) {
-        const rowChannelIds = Array.from(
-          new Set(
-            candidateRows
-              .map((r) => r.channelId)
-              .filter((id): id is string => Boolean(id)),
-          ),
-        );
-        const channelById = new Map<string, typeof channels.$inferSelect>();
-        if (rowChannelIds.length > 0) {
-          const chRows = await db
-            .select()
-            .from(channels)
-            .where(inArray(channels.id, rowChannelIds));
-          for (const ch of chRows) {
-            channelById.set(ch.id, ch);
-          }
-        }
-        const channelAccessCache = new Map<string, boolean>();
-        const filtered: Array<typeof issues.$inferSelect> = [];
-        for (const row of candidateRows) {
-          if (!row.channelId) {
-            filtered.push(row);
-            continue;
-          }
-          let allowed = channelAccessCache.get(row.channelId);
-          if (allowed === undefined) {
-            const ch = channelById.get(row.channelId);
-            if (!ch) {
-              allowed = true;
-            } else {
-              let scopeOk = true;
-              try {
-                enforceHeadlessScopes(actor, { channelPath: ch.path });
-              } catch {
-                scopeOk = false;
-              }
-              allowed = scopeOk && (await canAccessChannel(db, ch, actor));
-            }
-            channelAccessCache.set(row.channelId, allowed);
-          }
-          if (allowed) filtered.push(row);
-        }
-        accessibleRows = filtered;
-      }
-
-      const views = await loadHeadlessIssueViews(db, accessibleRows);
-      const filteredViews = views.filter((v) => {
-        if (explicitHeadless && statusFilters.length === 0 && !readyFilter && v.isPassivePost) {
-          return false;
-        }
-        if (readyFilter) {
-          if (
-            v.status !== "todo" ||
-            v.assigneeAgentId !== null ||
-            v.assigneeUserId !== null ||
-            v.claimLeaseExpiresAt !== null ||
-            v.blockedByIssueIds.length > 0
-          ) {
-            return false;
-          }
-        }
-        if (assigneeProfileFilter) {
-          if (v.actorProfile?.toLowerCase() !== assigneeProfileFilter) {
-            return false;
-          }
-        }
-        if (parsedLabelFilters.length > 0) {
-          const matchesAll = parsedLabelFilters.every((expr) =>
-            matchesLabelFilter(v.kvLabels, v.tagLabels, expr),
-          );
-          if (!matchesAll) return false;
-        }
-        return true;
-      });
-
-      const items = filteredViews.slice(0, limit);
+      const items = await loadHeadlessIssueViews(db, candidateRows);
       res.json({ items, cursor: snapshotCursor });
     },
   );

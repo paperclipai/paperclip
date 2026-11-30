@@ -48,12 +48,15 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { ensureChannel } from "./headless-channels.js";
+import { heartbeatService } from "./heartbeat.js";
 import { logger } from "../middleware/logger.js";
 import {
   appendBoardEvent,
   assertChannelAccess,
+  buildAuthActorFromHeadless,
   canAccessChannel,
   enforceHeadlessScopes,
   getLatestCompanyEventCursor,
@@ -1435,6 +1438,8 @@ export async function eventMatchesFiltersAndAccess(
     string,
     { kvLabels: Record<string, string>; tagLabels: string[] }
   >(),
+  readableIssueIds?: Set<string>,
+  authActor?: AuthorizationActor,
 ): Promise<boolean> {
   if (ev.type === "labels.changed" && ev.issueId) {
     issueLabelCache.delete(ev.issueId);
@@ -1442,6 +1447,30 @@ export async function eventMatchesFiltersAndAccess(
   if (!matchesNonDbEventFilters(ev, parsed)) return false;
   if (!(await canActorAccessEventChannel(db, companyId, actor, ev.channel, channelCache))) {
     return false;
+  }
+  if (ev.issueId) {
+    if (readableIssueIds) {
+      if (!readableIssueIds.has(ev.issueId)) {
+        return false;
+      }
+    } else {
+      const effectiveAuthActor = authActor ?? buildAuthActorFromHeadless(actor);
+      const readCondition = await issueReadSqlCondition(db, effectiveAuthActor);
+      const [readable] = await db
+        .select({ id: issues.id })
+        .from(issues)
+        .where(
+          and(
+            eq(issues.companyId, companyId),
+            eq(issues.id, ev.issueId),
+            readCondition,
+          ),
+        )
+        .limit(1);
+      if (!readable) {
+        return false;
+      }
+    }
   }
   if (!(await eventMatchesLabelFilters(db, ev, parsed.labelExprs, issueLabelCache))) {
     return false;
@@ -1454,13 +1483,14 @@ export async function queryBoardEventsAfter(
   companyId: string,
   actor: HeadlessActorContext,
   filtersOrParsed: BoardEventFilterInput | ParsedBoardEventFilters,
-  opts: { limit?: number } = {},
+  opts: { limit?: number; authActor?: AuthorizationActor } = {},
 ): Promise<BoardEventView[]> {
   const parsed =
     "afterSeq" in filtersOrParsed
       ? filtersOrParsed
       : parseBoardEventFilters(filtersOrParsed);
   const limit = Math.min(Math.max(1, opts.limit ?? 100), 500);
+  const effectiveAuthActor = opts.authActor ?? buildAuthActorFromHeadless(actor);
   const channelCache = new Map<string, boolean>();
   const issueLabelCache = new Map<
     string,
@@ -1492,6 +1522,27 @@ export async function queryBoardEventsAfter(
 
     if (rows.length === 0) break;
 
+    const batchIssueIds = Array.from(
+      new Set(rows.map((r) => r.issueId).filter((id): id is string => Boolean(id))),
+    );
+    const readableIssueIds = new Set<string>();
+    if (batchIssueIds.length > 0) {
+      const readCondition = await issueReadSqlCondition(db, effectiveAuthActor);
+      const readableRows = await db
+        .select({ id: issues.id })
+        .from(issues)
+        .where(
+          and(
+            eq(issues.companyId, companyId),
+            inArray(issues.id, batchIssueIds),
+            readCondition,
+          ),
+        );
+      for (const r of readableRows) {
+        readableIssueIds.add(r.id);
+      }
+    }
+
     for (const row of rows) {
       const ev = serializeBoardEventRow(row);
       cursorSeq = Math.max(cursorSeq, ev.seq);
@@ -1504,6 +1555,8 @@ export async function queryBoardEventsAfter(
           parsed,
           channelCache,
           issueLabelCache,
+          readableIssueIds,
+          effectiveAuthActor,
         )
       ) {
         results.push(ev);
@@ -1522,10 +1575,15 @@ export async function waitForBoardEvent(
   companyId: string,
   actor: HeadlessActorContext,
   filters: BoardEventFilterInput,
-  opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+  opts: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    authActor?: AuthorizationActor;
+  } = {},
 ): Promise<BoardEventView | null> {
   const parsed = parseBoardEventFilters(filters);
   const timeoutMs = Math.min(Math.max(0, opts.timeoutMs ?? 30_000), 120_000);
+  const effectiveAuthActor = opts.authActor ?? buildAuthActorFromHeadless(actor);
   const channelCache = new Map<string, boolean>();
   const issueLabelCache = new Map<
     string,
@@ -1550,6 +1608,8 @@ export async function waitForBoardEvent(
       parsed,
       channelCache,
       issueLabelCache,
+      undefined,
+      effectiveAuthActor,
     )
       .then((ok) => {
         if (ok && resolveWaiter) {
@@ -1564,6 +1624,7 @@ export async function waitForBoardEvent(
   try {
     const existing = await queryBoardEventsAfter(db, companyId, actor, parsed, {
       limit: 1,
+      authActor: effectiveAuthActor,
     });
     if (existing.length > 0) {
       return existing[0]!;
@@ -1583,6 +1644,8 @@ export async function waitForBoardEvent(
           parsed,
           channelCache,
           issueLabelCache,
+          undefined,
+          effectiveAuthActor,
         )
       ) {
         return ev;
@@ -1619,6 +1682,7 @@ export async function createSchedule(
   companyId: string,
   actor: HeadlessActorContext,
   rawInput: unknown,
+  opts: { authActor?: AuthorizationActor } = {},
 ): Promise<ScheduleView> {
   const input = SchedulePostSchema.parse(rawInput ?? {});
   enforceHeadlessScopes(actor, { action: "schedules.create" });
@@ -1670,6 +1734,18 @@ export async function createSchedule(
 
     if (isIssueReferenceTarget(input.target)) {
       const issue = await resolveIssueByIdOrIdentifier(tx, input.target, companyId);
+      const readCondition = await issueReadSqlCondition(
+        tx as unknown as Db,
+        opts.authActor ?? buildAuthActorFromHeadless(actor),
+      );
+      const [readable] = await tx
+        .select({ id: issues.id })
+        .from(issues)
+        .where(and(eq(issues.id, issue.id), readCondition))
+        .limit(1);
+      if (!readable) {
+        throw notFound(`Issue '${input.target}' not found`);
+      }
       if (issue.channelId) {
         const [ch] = await tx
           .select()
@@ -1863,7 +1939,24 @@ export async function cancelSchedule(
   return { cancelled: true };
 }
 
-export function createScheduledBoardPostsWorker(db: Db) {
+export interface ScheduledPostWakeup {
+  companyId: string;
+  issueId: string;
+  assigneeAgentId: string;
+  scheduleId: string;
+  commentId: string;
+  authorType: "agent" | "user" | "system";
+  authorAgentId: string | null;
+  authorUserId: string | null;
+}
+
+export function createScheduledBoardPostsWorker(
+  db: Db,
+  opts: {
+    onWakeAssignee?: (wake: ScheduledPostWakeup) => Promise<void>;
+  } = {},
+) {
+  const heartbeat = opts.onWakeAssignee ? null : heartbeatService(db);
   let cachedNextDueMs: number | null = null;
 
   async function refreshNextDueAt(): Promise<number | null> {
@@ -1900,7 +1993,11 @@ export function createScheduledBoardPostsWorker(db: Db) {
 
         const dueIds = Array.from(dueResult).map((r) => r.id);
         if (dueIds.length === 0) {
-          return { executedCount: 0, events: [] as BoardEventView[] };
+          return {
+            executedCount: 0,
+            events: [] as BoardEventView[],
+            wakeups: [] as ScheduledPostWakeup[],
+          };
         }
 
         const dueRows = await tx
@@ -1911,6 +2008,7 @@ export function createScheduledBoardPostsWorker(db: Db) {
 
         const now = new Date();
         const events: BoardEventView[] = [];
+        const wakeups: ScheduledPostWakeup[] = [];
 
         for (const row of dueRows) {
           const scheduleActor = row.authorAgentId
@@ -1992,6 +2090,28 @@ export function createScheduledBoardPostsWorker(db: Db) {
                   },
                 }),
               );
+
+              if (
+                !row.postOnly &&
+                issue.assigneeAgentId &&
+                issue.status !== "done" &&
+                issue.status !== "cancelled"
+              ) {
+                wakeups.push({
+                  companyId: row.companyId,
+                  issueId: issue.id,
+                  assigneeAgentId: issue.assigneeAgentId,
+                  scheduleId: row.id,
+                  commentId: comment!.id,
+                  authorType: row.authorAgentId
+                    ? "agent"
+                    : row.authorUserId
+                      ? "user"
+                      : "system",
+                  authorAgentId: row.authorAgentId ?? null,
+                  authorUserId: row.authorAgentId ? null : (row.authorUserId ?? null),
+                });
+              }
             }
           } else if (row.channelId) {
             const [ch] = await tx
@@ -2172,11 +2292,50 @@ export function createScheduledBoardPostsWorker(db: Db) {
           }
         }
 
-        return { executedCount: dueRows.length, events };
+        return { executedCount: dueRows.length, events, wakeups };
       });
 
       for (const ev of committed.events) {
         publishCommittedBoardEvent(ev);
+      }
+
+      for (const wake of committed.wakeups) {
+        try {
+          if (opts.onWakeAssignee) {
+            await opts.onWakeAssignee(wake);
+          } else if (heartbeat) {
+            await heartbeat.wakeup(wake.assigneeAgentId, {
+              source: "automation",
+              triggerDetail: "system",
+              reason: "scheduled_monitor",
+              payload: {
+                issueId: wake.issueId,
+                scheduleId: wake.scheduleId,
+                commentId: wake.commentId,
+                mutation: "schedule",
+              },
+              idempotencyKey: `schedule:${wake.scheduleId}:${wake.commentId}`,
+              requestedByActorType: wake.authorType,
+              requestedByActorId:
+                wake.authorType === "agent"
+                  ? wake.authorAgentId ?? "unknown-agent"
+                  : wake.authorType === "user"
+                    ? wake.authorUserId ?? "board"
+                    : "scheduler",
+              contextSnapshot: {
+                issueId: wake.issueId,
+                taskId: wake.issueId,
+                scheduleId: wake.scheduleId,
+                wakeReason: "scheduled_monitor",
+              },
+            });
+          }
+        } catch (err) {
+          logger.warn(
+            { err, scheduleId: wake.scheduleId, issueId: wake.issueId },
+            "Failed to wake assignee for scheduled issue monitor",
+          );
+        }
       }
 
       totalExecuted += committed.executedCount;

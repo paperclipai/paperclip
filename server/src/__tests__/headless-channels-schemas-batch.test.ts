@@ -953,4 +953,136 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
     expect(unreadIds).toContain(assignedChannelTask.body.id);
     expect(unreadIds).not.toContain(passiveChannelPost.body.id);
   });
+
+  it("7. enforces project:read in resolveProjectReference, filters tasks/threads in SQL before LIMIT, and cascades parent channel privatization", async () => {
+    const app = express();
+    app.use(express.json());
+    app.use(
+      actorMiddleware(db, {
+        deploymentMode: "authenticated",
+        resolveSession: async (req) => {
+          const uid = req.header("x-test-user-id");
+          if (!uid) return null;
+          return {
+            session: { id: `sess-${uid}`, userId: uid },
+            user: { id: uid, name: uid, email: `${uid}@example.test` },
+          };
+        },
+      }),
+    );
+    app.use(
+      "/api",
+      headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }),
+    );
+    app.use(errorHandler);
+
+    // 1. Private project is rejected with 404 in channel defaultProjectId, post projectId, and batch projectId for non-members
+    const [privProj] = await db
+      .insert(projects)
+      .values({ companyId, name: "Locked Project", visibility: "private" })
+      .returning();
+
+    await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", peerUserId)
+      .send({ path: "proj-probe", defaultProjectId: privProj!.id })
+      .expect(404);
+    await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .set("x-test-user-id", peerUserId)
+      .send({ channel: "general", text: "Probe post", projectId: privProj!.id })
+      .expect(404);
+    await request(app)
+      .post(`/api/companies/${companyId}/issues/batch`)
+      .set("x-test-user-id", peerUserId)
+      .send({
+        channel: "general",
+        projectId: privProj!.id,
+        tasks: [{ key: "k1", title: "Should fail 404" }],
+      })
+      .expect(404);
+
+    // 2. Privatizing an open parent channel cascades visibility='private' to open descendant channels and issues
+    await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "cascade" })
+      .expect(201);
+    const childPost = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ channel: "cascade/sub", text: "Initially open subchannel post" })
+      .expect(201);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "cascade", visibility: "private" })
+      .expect(201);
+
+    await request(app)
+      .get(`/api/issues/${childPost.body.identifier}?view=thread`)
+      .set("x-test-user-id", peerUserId)
+      .expect(404);
+    await request(app)
+      .get(`/api/companies/${companyId}/channels/threads?channel=cascade/sub`)
+      .set("x-test-user-id", peerUserId)
+      .expect(404);
+
+    // 3. Matching label older than 260 newer nonmatching rows is still returned by GET /tasks and GET /channels/threads
+    const chRes = await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "bulk-filter" })
+      .expect(201);
+    const bulkChannelId = chRes.body.id as string;
+
+    const baseTime = Date.now() - 300_000;
+    const bulkRows: Array<typeof issues.$inferInsert> = [];
+    const oldMatchId = randomUUID();
+    bulkRows.push({
+      id: oldMatchId,
+      companyId,
+      channelId: bulkChannelId,
+      title: "Needle in haystack",
+      status: "todo",
+      scope: "channel",
+      priority: "medium",
+      issueNumber: 5000,
+      identifier: "NEEDLE-5000",
+      kvLabels: { env: "prod" },
+      createdAt: new Date(baseTime - 10_000),
+      updatedAt: new Date(baseTime - 10_000),
+    });
+    for (let i = 1; i <= 265; i += 1) {
+      bulkRows.push({
+        companyId,
+        channelId: bulkChannelId,
+        title: `Noise task ${i}`,
+        status: "todo",
+        scope: "channel",
+        priority: "medium",
+        issueNumber: 5000 + i,
+        identifier: `NOISE-${5000 + i}`,
+        kvLabels: { env: "dev" },
+        createdAt: new Date(baseTime + i * 100),
+        updatedAt: new Date(baseTime + i * 100),
+      });
+    }
+    await db.insert(issues).values(bulkRows);
+
+    const tasksRes = await request(app)
+      .get(`/api/companies/${companyId}/issues`)
+      .set("x-test-user-id", ownerUserId)
+      .query({ channel: "bulk-filter", label: "env=prod", limit: "1" })
+      .expect(200);
+    expect(tasksRes.body.items.map((t: { id: string }) => t.id)).toEqual([oldMatchId]);
+
+    const threadsRes = await request(app)
+      .get(`/api/companies/${companyId}/channels/threads`)
+      .set("x-test-user-id", ownerUserId)
+      .query({ channel: "bulk-filter", label: "env=prod", limit: "1" })
+      .expect(200);
+    expect(threadsRes.body.items.map((t: { id: string }) => t.id)).toEqual([oldMatchId]);
+  });
 });

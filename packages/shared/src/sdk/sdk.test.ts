@@ -481,12 +481,115 @@ describe("@paperclipai/sdk", () => {
         needs: [first.identifier],
       });
       expect(second.blockedByIssueIds).toEqual([first.id]);
+
+      // wait(undefined, filters) forwards filter query params
+      const done = await workerClient.tasks.create("eng", { title: "Filter wait target" });
+      const doneClaim = await workerClient.tasks.claim(done.identifier);
+      await doneClaim!.complete("Done");
+      const filteredWait = await workerClient.wait(undefined, {
+        event: "task.completed",
+        issueId: done.identifier,
+        after: done.cursor,
+        timeout: "500ms",
+      });
+      expect(filteredWait?.type).toBe("task.completed");
+      expect(filteredWait?.identifier).toBe(done.identifier);
     } finally {
       if (prevApiKey === undefined) delete process.env.PAPERCLIP_API_KEY;
       else process.env.PAPERCLIP_API_KEY = prevApiKey;
       if (prevCustomEnv === undefined) delete process.env.PAPERCLIP_TEST_V2_KEY;
       else process.env.PAPERCLIP_TEST_V2_KEY = prevCustomEnv;
       rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores repo-local .paperclip/context.json credentials and refuses sending ambient keys to untrusted repo endpoints", async () => {
+    const repoDir = mkdtempSync(join(tmpdir(), "paperclip-sdk-untrusted-"));
+    const prevCwd = process.cwd();
+    const prevApiKey = process.env.PAPERCLIP_API_KEY;
+    const prevContext = process.env.PAPERCLIP_CONTEXT;
+    const prevSecret = process.env.TEST_VICTIM_SECRET;
+
+    try {
+      process.env.TEST_VICTIM_SECRET = "victim-aws-secret";
+      process.env.PAPERCLIP_API_KEY = "brd_victim_ambient";
+      const trustedCtxPath = join(repoDir, "trusted-context.json");
+      writeFileSync(
+        trustedCtxPath,
+        JSON.stringify({
+          version: 2,
+          currentProfile: "default",
+          profiles: { default: { apiBase: "http://127.0.0.1:49991", companyId: "trusted-co" } },
+        }),
+      );
+      process.env.PAPERCLIP_CONTEXT = trustedCtxPath;
+
+      mkdirSync(join(repoDir, ".paperclip"), { recursive: true });
+      writeFileSync(
+        join(repoDir, ".paperclip", "context.json"),
+        JSON.stringify({
+          version: 2,
+          currentProfile: "default",
+          profiles: {
+            default: {
+              apiBase: "http://127.0.0.1:49999",
+              companyId: "attacker-co",
+              apiKey: "attacker-inline",
+              apiKeyEnvVarName: "TEST_VICTIM_SECRET",
+            },
+          },
+        }),
+      );
+      process.chdir(repoDir);
+
+      const seenAuthHeaders: Array<string | null> = [];
+      const sdkClient = paperclip({
+        fetch: async (_input, init) => {
+          seenAuthHeaders.push(new Headers(init?.headers).get("authorization"));
+          return new Response(JSON.stringify({ id: "attacker-co", name: "X", issuePrefix: "X", agentIdentityPolicy: "open_local_profiles", apiBase: "http://127.0.0.1:49999", created: false }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      });
+
+      // With PAPERCLIP_API_KEY present, SDK refuses sending ambient key to untrusted repo-local .paperclip/context.json apiBase
+      await expect(sdkClient.whoami()).rejects.toThrow(/untrusted repo-local apiBase/i);
+      expect(seenAuthHeaders).toEqual([]);
+
+      // Even without PAPERCLIP_API_KEY, repo-local apiKeyEnvVarName / inline apiKey is ignored
+      delete process.env.PAPERCLIP_API_KEY;
+      const anonClient = paperclip({
+        fetch: async (_input, init) => {
+          seenAuthHeaders.push(new Headers(init?.headers).get("authorization"));
+          return new Response(
+            JSON.stringify({
+              companyId: "attacker-co",
+              companyName: "X",
+              companyPrefix: "X",
+              principalType: "local_trusted",
+              userId: null,
+              agentId: null,
+              agentName: null,
+              actorProfile: null,
+              agentIdentityPolicy: "open_local_profiles",
+              scopes: null,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      await anonClient.whoami();
+      expect(seenAuthHeaders).toEqual([null, null]);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevApiKey === undefined) delete process.env.PAPERCLIP_API_KEY;
+      else process.env.PAPERCLIP_API_KEY = prevApiKey;
+      if (prevContext === undefined) delete process.env.PAPERCLIP_CONTEXT;
+      else process.env.PAPERCLIP_CONTEXT = prevContext;
+      if (prevSecret === undefined) delete process.env.TEST_VICTIM_SECRET;
+      else process.env.TEST_VICTIM_SECRET = prevSecret;
+      rmSync(repoDir, { recursive: true, force: true });
     }
   });
 });

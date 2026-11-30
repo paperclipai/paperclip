@@ -14,6 +14,10 @@ import {
   companyMemberships,
   createDb,
   getEmbeddedPostgresTestSupport,
+  instanceUserRoles,
+  issues,
+  principalPermissionGrants,
+  projects,
   startEmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
 import { findServerAdapter, listEnabledServerAdapters } from "../adapters/registry.js";
@@ -22,6 +26,8 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { accessRoutes } from "../routes/access.js";
 import { assertCompanyAccess } from "../routes/authz.js";
 import { headlessIdentityRoutes } from "../routes/headless-identity.js";
+import { issueRoutes } from "../routes/issues.js";
+import { authorizationService, issueReadSqlCondition } from "../services/authorization.js";
 import { enforceHeadlessScopes, resolveHeadlessActor } from "../services/headless-common.js";
 
 const external = process.env.PAPERCLIP_TEST_DATABASE_URL;
@@ -51,9 +57,13 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
     await db.delete(cliAuthChallenges);
     await db.delete(boardApiKeys);
     await db.delete(agentApiKeys);
+    await db.delete(issues);
+    await db.delete(projects);
     await db.delete(agents);
+    await db.delete(principalPermissionGrants);
     await db.delete(companyMemberships);
     await db.delete(companies);
+    await db.delete(instanceUserRoles);
     await db.delete(authUsers);
   });
 
@@ -305,6 +315,12 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
       { companyId: companyAId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" },
       { companyId: companyBId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" },
     ]);
+    await db.insert(principalPermissionGrants).values([
+      { companyId: companyAId, principalType: "user", principalId: userId, permissionKey: "agents:create", grantedByUserId: userId },
+      { companyId: companyAId, principalType: "user", principalId: userId, permissionKey: "agents:configure", grantedByUserId: userId },
+      { companyId: companyBId, principalType: "user", principalId: userId, permissionKey: "agents:create", grantedByUserId: userId },
+      { companyId: companyBId, principalType: "user", principalId: userId, permissionKey: "agents:configure", grantedByUserId: userId },
+    ]);
 
     const app = buildAuthenticatedApp(new Set([userId]));
 
@@ -491,6 +507,10 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
       { companyId, principalType: "user", principalId: ownerId, status: "active", membershipRole: "owner" },
       { companyId, principalType: "user", principalId: viewerId, status: "active", membershipRole: "viewer" },
     ]);
+    await db.insert(principalPermissionGrants).values([
+      { companyId, principalType: "user", principalId: ownerId, permissionKey: "agents:create", grantedByUserId: ownerId },
+      { companyId, principalType: "user", principalId: ownerId, permissionKey: "agents:configure", grantedByUserId: ownerId },
+    ]);
 
     const app = buildAuthenticatedApp(new Set([ownerId, viewerId]));
 
@@ -573,5 +593,151 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
       .get(`/api/whoami?companyId=${companyId}`)
       .set("Authorization", `Bearer ${ephemeralToken}`)
       .expect(401);
+  });
+
+  it("requires agents:create + manage rights on connectAgent & agent_key CLI approval and denies instance_admin bypass on restricted board_keys", async () => {
+    const adminId = randomUUID();
+    const memberId = randomUUID();
+    const creatorId = randomUUID();
+    const companyAId = randomUUID();
+    const companyBId = randomUUID();
+    const now = new Date();
+
+    await db.insert(authUsers).values([
+      { id: adminId, name: "Inst Admin", email: `${adminId}@example.invalid`, createdAt: now, updatedAt: now },
+      { id: memberId, name: "Plain Member", email: `${memberId}@example.invalid`, createdAt: now, updatedAt: now },
+      { id: creatorId, name: "Creator", email: `${creatorId}@example.invalid`, createdAt: now, updatedAt: now },
+    ]);
+    await db.insert(instanceUserRoles).values({
+      userId: adminId,
+      role: "instance_admin",
+    });
+    await db.insert(companies).values([
+      { id: companyAId, name: "Authz Alpha", issuePrefix: "AA", agentIdentityPolicy: "delegated_profiles" },
+      { id: companyBId, name: "Authz Beta", issuePrefix: "AB", agentIdentityPolicy: "delegated_profiles" },
+    ]);
+    await db.insert(companyMemberships).values([
+      { companyId: companyAId, principalType: "user", principalId: adminId, status: "active", membershipRole: "operator" },
+      { companyId: companyAId, principalType: "user", principalId: memberId, status: "active", membershipRole: "member" },
+      { companyId: companyAId, principalType: "user", principalId: creatorId, status: "active", membershipRole: "owner" },
+      { companyId: companyBId, principalType: "user", principalId: creatorId, status: "active", membershipRole: "owner" },
+    ]);
+    await db.insert(principalPermissionGrants).values([
+      { companyId: companyAId, principalType: "user", principalId: creatorId, permissionKey: "agents:create", grantedByUserId: creatorId },
+      { companyId: companyAId, principalType: "user", principalId: creatorId, permissionKey: "agents:configure", grantedByUserId: creatorId },
+    ]);
+
+    const [ceoAgent] = await db
+      .insert(agents)
+      .values({
+        companyId: companyAId,
+        name: "ceo",
+        role: "ceo",
+        adapterType: "headless",
+        status: "idle",
+      })
+      .returning();
+
+    const app = buildAuthenticatedApp(new Set([adminId, memberId, creatorId]));
+    app.use("/api", issueRoutes(db, { deploymentMode: "authenticated" } as any));
+    app.get("/api/test-decide-issue", async (req, res) => {
+      const targetCompany = req.header("x-test-company-id")!;
+      const targetIssueId = req.header("x-test-issue-id")!;
+      const decision = await authorizationService(db).decide({
+        actor: req.actor,
+        action: "issue:read",
+        resource: { type: "issue", companyId: targetCompany, issueId: targetIssueId },
+      });
+      const cond = await issueReadSqlCondition(db, req.actor);
+      const rows = await db
+        .select({ id: issues.id })
+        .from(issues)
+        .where(eq(issues.id, targetIssueId));
+      const readableRows = await db
+        .select({ id: issues.id })
+        .from(issues)
+        .where(cond);
+      res.json({
+        allowed: decision.allowed,
+        reason: decision.reason,
+        ignoreInstanceAdmin: Boolean(req.actor.ignoreInstanceAdmin),
+        total: rows.length,
+        readable: readableRows.some((r) => r.id === targetIssueId),
+      });
+    });
+
+    // 1. Plain member without agents:create cannot connect existing 'ceo' or new agent
+    await request(app)
+      .post(`/api/companies/${companyAId}/agents/connect`)
+      .set("X-Test-Session", memberId)
+      .send({ name: ceoAgent!.name })
+      .expect(403);
+    await request(app)
+      .post(`/api/companies/${companyAId}/agents/connect`)
+      .set("X-Test-Session", memberId)
+      .send({ name: "rogue-member-bot" })
+      .expect(403);
+
+    // 2. Plain member without agents:create cannot approve an agent_key CLI challenge for 'ceo' or new agent
+    const challengeRes = await request(app)
+      .post("/api/cli-auth/challenges")
+      .send({
+        command: "paperclipai agent login --name ceo",
+        clientName: "paperclipai cli",
+        requestedAccess: "board",
+        requestedCompanyId: companyAId,
+        challengeKind: "agent_key",
+        agentName: "ceo",
+      })
+      .expect(201);
+    await request(app)
+      .post(`/api/cli-auth/challenges/${challengeRes.body.id}/approve`)
+      .set("X-Test-Session", memberId)
+      .send({ token: challengeRes.body.token })
+      .expect(403);
+
+    // 3. Restricted board_key owned by instance_admin cannot elevate via instance_user_roles DB fallback
+    const [privProjB] = await db
+      .insert(projects)
+      .values({ companyId: companyBId, name: "Private Beta", visibility: "private" })
+      .returning();
+    const [privIssueB] = await db
+      .insert(issues)
+      .values({
+        companyId: companyBId,
+        projectId: privProjB!.id,
+        visibility: "private",
+        title: "Secret in Beta",
+        status: "todo",
+        scope: "board",
+        issueNumber: 1,
+        identifier: "AB-1",
+        createdByUserId: creatorId,
+        responsibleUserId: creatorId,
+      })
+      .returning();
+    await db.update(issues).set({ privacyRootIssueId: privIssueB!.id }).where(eq(issues.id, privIssueB!.id));
+
+    const restrictedKey = await request(app)
+      .post("/api/board-api-keys")
+      .set("X-Test-Session", adminId)
+      .send({
+        name: "Scopes-Only Key",
+        scopes: { actions: ["*"] },
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      })
+      .expect(201);
+
+    const probe = await request(app)
+      .get("/api/test-decide-issue")
+      .set("Authorization", `Bearer ${restrictedKey.body.token}`)
+      .set("x-test-company-id", companyBId)
+      .set("x-test-issue-id", privIssueB!.id)
+      .expect(200);
+    expect(probe.body).toMatchObject({
+      allowed: false,
+      ignoreInstanceAdmin: true,
+      readable: false,
+    });
   });
 });

@@ -1,4 +1,7 @@
 import { z } from "zod";
+import { formatEventCursor, parseEventCursor } from "./pure.js";
+
+export { formatEventCursor, parseEventCursor };
 
 export const BOARD_EVENT_TYPES = [
   "thread.posted",
@@ -42,20 +45,4 @@ export interface BoardEventView {
   actor: BoardEventActor;
   payload: Record<string, unknown>;
   createdAt: string;
-}
-
-const EVENT_CURSOR_RE = /^evt_([0-9]+)$/;
-
-export function formatEventCursor(seq: number): string {
-  if (!Number.isSafeInteger(seq) || seq < 0) {
-    throw new Error(`Invalid event sequence number: ${seq}`);
-  }
-  return `evt_${seq}`;
-}
-
-export function parseEventCursor(cursor: string): number | null {
-  const match = EVENT_CURSOR_RE.exec(cursor.trim());
-  if (!match) return null;
-  const parsed = Number.parseInt(match[1]!, 10);
-  return Number.isSafeInteger(parsed) ? parsed : null;
 }

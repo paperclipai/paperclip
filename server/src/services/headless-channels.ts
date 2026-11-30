@@ -67,6 +67,8 @@ import {
 import {
   appendBoardEvent,
   assertChannelAccess,
+  assertProjectReadAccess,
+  buildSqlIssueLabelFilterCondition,
   canAccessChannel,
   enforceHeadlessScopes,
   getLatestCompanyEventCursor,
@@ -320,7 +322,7 @@ export async function ensureChannel(
     resolvedDefaultProjectId =
       input.defaultProjectId === null
         ? null
-        : await resolveProjectReference(dbOrTx, companyId, input.defaultProjectId);
+        : await resolveProjectReference(dbOrTx, companyId, input.defaultProjectId, actor);
   }
 
   let validatedQueueConfig: ChannelQueueConfig | undefined;
@@ -512,6 +514,43 @@ export async function ensureChannel(
       .returning();
     if (updated?.visibility === "private" && existing.visibility !== "private") {
       await addChannelCreatorMembership(dbOrTx, companyId, updated.id, actor);
+      const childChannels = await dbOrTx
+        .select({ id: channels.id, visibility: channels.visibility })
+        .from(channels)
+        .where(
+          and(
+            eq(channels.companyId, companyId),
+            isNull(channels.archivedAt),
+            like(channels.path, `${updated.path}/%`),
+          ),
+        );
+      const newlyPrivatizedChildIds = childChannels
+        .filter((c) => c.visibility !== "private")
+        .map((c) => c.id);
+      if (newlyPrivatizedChildIds.length > 0) {
+        await dbOrTx
+          .update(channels)
+          .set({ visibility: "private", updatedAt: updates.updatedAt })
+          .where(inArray(channels.id, newlyPrivatizedChildIds));
+        for (const childId of newlyPrivatizedChildIds) {
+          await addChannelCreatorMembership(dbOrTx, companyId, childId, actor);
+        }
+      }
+      const affectedChannelIds = [updated.id, ...childChannels.map((c) => c.id)];
+      await dbOrTx
+        .update(issues)
+        .set({
+          visibility: "private",
+          privacyRootIssueId: sql`coalesce(${issues.privacyRootIssueId}, ${issues.id})`,
+          updatedAt: updates.updatedAt,
+        })
+        .where(
+          and(
+            eq(issues.companyId, companyId),
+            inArray(issues.channelId, affectedChannelIds),
+            ne(issues.visibility, "private"),
+          ),
+        );
     }
     if (updated && opts.publications) {
       await logActivity(
@@ -932,7 +971,9 @@ export async function createChannelPost(
       projectId =
         input.projectId === null
           ? null
-          : await resolveProjectReference(tx, companyId, input.projectId);
+          : await resolveProjectReference(tx, companyId, input.projectId, actor);
+    } else if (projectId) {
+      await assertProjectReadAccess(tx, companyId, projectId, actor);
     }
 
     const assigneeAgentId = await resolveAssigneeAgent(tx, companyId, {
@@ -1196,6 +1237,9 @@ export async function listChannelThreads(
   if (statusFilters.length > 0) {
     issueConditions.push(inArray(issues.status, statusFilters));
   }
+  for (const expr of parsedLabelFilters) {
+    issueConditions.push(buildSqlIssueLabelFilterCondition(expr));
+  }
 
   if (query.after && query.after.trim().length > 0) {
     const afterTrimmed = query.after.trim();
@@ -1244,27 +1288,14 @@ export async function listChannelThreads(
 
   const snapshotCursor = await getLatestCompanyEventCursor(db, companyId);
 
-  const baseQuery = db
+  const candidateRows = await db
     .select()
     .from(issues)
     .where(and(...issueConditions))
-    .orderBy(desc(issues.createdAt), desc(issues.id));
-  const candidateRows =
-    parsedLabelFilters.length === 0
-      ? await baseQuery.limit(limit)
-      : await baseQuery.limit(Math.max(limit * 4, 200));
+    .orderBy(desc(issues.createdAt), desc(issues.id))
+    .limit(limit);
 
-  const views = await loadHeadlessIssueViews(db, candidateRows);
-  const filteredViews =
-    parsedLabelFilters.length > 0
-      ? views.filter((v) =>
-          parsedLabelFilters.every((expr) =>
-            matchesLabelFilter(v.kvLabels, v.tagLabels, expr),
-          ),
-        )
-      : views;
-
-  const pageViews = filteredViews.slice(0, limit);
+  const pageViews = await loadHeadlessIssueViews(db, candidateRows);
   const pageIssueIds = pageViews.map((v) => v.id);
 
   const replyCounts = new Map<string, number>();
