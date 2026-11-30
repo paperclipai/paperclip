@@ -5,7 +5,7 @@ import { notifyInstructionCommit, type InstructionCommitScope } from "./instruct
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { registerScopedDeadlineWork } from "./scoped-deadline-work.js";
-import { agentDirectoryWorkingCopyService, isAgentDirectoryCopy } from "./agent-directory-working-copies.js";
+import { AgentDirectoryOperationBusyError, agentDirectoryWorkingCopyService, isAgentDirectoryCopy } from "./agent-directory-working-copies.js";
 import { createHash } from "node:crypto";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
@@ -22,7 +22,7 @@ import { conflict, notFound } from "../errors.js";
 import { agentInstructionsService, agentInstructionsBundleMode } from "./agent-instructions.js";
 import { agentInstructionRevisionService } from "./agent-instruction-revisions.js";
 import { resolveInstructionActor } from "./agent-instruction-authorization.js";
-import { assertInstructionPathSafe, instructionBytes, instructionPath, materializeInstructionBytes, MAX_INSTRUCTION_BYTES, readInstructionBytes, instructionGitExcludeProgram } from "./agent-instruction-files.js";
+import { assertInstructionPathSafe, instructionBytes, instructionPath, materializeInstructionBytes, MAX_INSTRUCTION_BYTES, readInstructionBytes, instructionGitExcludeProgram, excludeRuntimeFromRemoteGit } from "./agent-instruction-files.js";
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { remoteExecutionHasStopped } from "./remote-execution-termination.js";
 import type { AuthorizationActor } from "./authorization.js";
@@ -248,9 +248,7 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
         assets: [{ key: "instructions", localDir: localRoot, followSymlinks: false }],
       });
       if (staged.assetDirs.instructions !== executionRoot) throw new Error("Instruction copy staging path changed");
-      const excluded = await runAdapterExecutionTargetShellCommand(input.runId, target,
-        `node -e ${quote(instructionGitExcludeProgram)} ${quote(target.remoteCwd)}`, { cwd: target.remoteCwd, env: {}, timeoutSec: 15 });
-      if (excluded.exitCode !== 0 || excluded.timedOut) throw new Error("Could not exclude private instructions from Git staging");
+      await excludeRuntimeFromRemoteGit(input.runId, target, "Could not exclude private instructions from Git staging");
     }
     // A refresh does not supersede the completed turn until every local and
     // remote staging step succeeds. Keep its receipt and stop evidence intact
@@ -483,13 +481,14 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
       : { nextAttemptAt: evidence === "directory_unavailable" ? retryAt : new Date(Date.now() + INSTRUCTION_COPY_RETRY_MS) }, true,
       sql`EXISTS (SELECT 1 FROM ${heartbeatRuns} WHERE ${heartbeatRuns.id} = ${copies.runId}
         AND ${heartbeatRuns.companyId} = ${copies.companyId}
-        AND ${heartbeatRuns.status} IN ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))`);
+        AND ${heartbeatRuns.status} IN ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))
+        AND date_trunc('milliseconds', ${copies.updatedAt}) = ${current.copy.updatedAt.toISOString()}::timestamptz`);
     const settled = claimed && evidence !== null ? await collectRecovered(claimed, evidence, retryAt) : claimed;
     const remaining = settled === undefined || settled === null ? (await readCollection(entry))?.copy
       : collectionCandidate(settled) ? settled : null;
     if (!remaining) return null;
     const next = { ...entry, dueAt: remaining.nextAttemptAt?.getTime() ?? 0 };
-    if (next.dueAt <= Date.now()) throw new Error("Instruction collection remains unresolved without a future retry");
+    if (next.dueAt <= Date.now() && claimed) throw new Error("Instruction collection remains unresolved without a future retry");
     return next;
   }
   async function recoverStopped() {
@@ -563,7 +562,8 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
     if (claimed) {
       try { await directories.release(claimed); }
       catch (error) {
-        await deferCleanup();
+        const deferred = await deferCleanup();
+        if (error instanceof AgentDirectoryOperationBusyError) return directoryCleanupEntry(deferred);
         throw error;
       }
     }

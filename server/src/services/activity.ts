@@ -1,12 +1,15 @@
+import { dashboardActivityCondition, dashboardAuditConversationCondition } from "./responsibility-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { skillAccessService } from "./skill-access.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
+import { acceptedFirstTurnCommentIdsSql } from "./queued-comment-delivery.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import { heartbeatRunContextSnapshotOnce, heartbeatRunJsonOnce, heartbeatRunResultJsonOnce } from "./heartbeat-run-json.js";
 import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   authUsers,
   documentRevisions,
@@ -36,6 +39,7 @@ export interface ActivityFilters {
   limit?: number;
   readCondition?: SQL<boolean>;
   caseReadCondition?: SQL<boolean>;
+  dashboardUserId?: string | null;
 }
 
 const DEFAULT_ACTIVITY_LIMIT = 100;
@@ -60,6 +64,37 @@ export function activityActorFallbackName(actorType: string, actorId: string) {
   if (actorType === "agent") return "An agent";
   if (actorType === "plugin") return "A plugin";
   return "Paperclip";
+}
+
+/** Wake reasons recorded when a person presses Retry on a failed run or task. */
+const PERSON_RETRY_WAKE_REASONS = new Set(["retry_failed_run", "task_retry"]);
+
+export type RunRetriedBy = { kind: "person"; personName: string; summary: string } | { kind: "automatic"; summary: string };
+
+/**
+ * Who started a retry run, in plain words. A run's own invocation fields do
+ * not say this: a person's Retry is an on-demand run whose responsible user
+ * may also own automatic retries. The run's wake request records whether a
+ * person pressed Retry; automatic recovery creates an automation run. Returns
+ * null for a run that is not a retry or whose starter is not recorded, rather
+ * than guessing.
+ */
+export function describeRunRetry(
+  run: { retryOfRunId: string | null; taskRetryRequestId?: string | null; invocationSource: string | null },
+  wake: { reason: string | null; requestedByActorType: string | null } | null,
+  personName: string | null,
+): RunRetriedBy | null {
+  if (!run.retryOfRunId && !run.taskRetryRequestId) return null;
+  // The run's own start decides first: automatic recovery after a person's
+  // Task Retry inherits that Retry's request, but the person did not start it.
+  if (run.invocationSource === "automation") {
+    return { kind: "automatic", summary: "Paperclip retried the failed run automatically; no person pressed Retry." };
+  }
+  if (wake?.requestedByActorType === "user" && wake.reason && PERSON_RETRY_WAKE_REASONS.has(wake.reason)) {
+    const name = personName?.trim() || "A board member";
+    return { kind: "person", personName: name, summary: `${name} pressed Retry on the failed run. Paperclip did not retry it automatically.` };
+  }
+  return null;
 }
 
 export function activityService(db: Db) {
@@ -161,6 +196,13 @@ export function activityService(db: Db) {
           then ${heartbeatRunResultJsonOnce} -> 'workspaceRestoreFailure' end,
         'workspaceRestorePath', case when length(${heartbeatRunResultJsonOnce} ->> 'workspaceRestorePath') <= 180
           then ${heartbeatRunResultJsonOnce} -> 'workspaceRestorePath' end,
+        -- A failed /swarm offers Retry unless the swarm route said the person must
+        -- change something first (task-interruption-presentation.ts decides the same).
+        'providerFailure', case when ${heartbeatRuns.errorCode} = 'antigravity_swarm_unavailable'
+          and jsonb_typeof(${heartbeatRunResultJsonOnce} -> 'providerFailure') = 'object'
+          then jsonb_strip_nulls(jsonb_build_object(
+            'provider', ${heartbeatRunResultJsonOnce} #>> '{providerFailure,provider}',
+            'retryability', ${heartbeatRunResultJsonOnce} #>> '{providerFailure,retryability}')) end,
         'finalResponseRecorded', case when jsonb_typeof(${heartbeatRunResultJsonOnce} -> 'finalResponseRecorded') = 'boolean'
           then ${heartbeatRunResultJsonOnce} -> 'finalResponseRecorded' end,
         'billingType', coalesce(${heartbeatRunResultJsonOnce} -> 'billingType', ${heartbeatRunResultJsonOnce} -> 'billing_type'),
@@ -386,6 +428,7 @@ export function activityService(db: Db) {
   return {
     list: async (filters: ActivityFilters) => {
       const conditions = [eq(activityLog.companyId, filters.companyId), await skillAccessService(db).activityCondition(filters.companyId),
+        dashboardActivityCondition(filters.dashboardUserId), dashboardAuditConversationCondition(filters.dashboardUserId),
         filters.caseReadCondition ?? sql<boolean>`${activityLog.entityType} <> 'case'`];
       const limit = normalizeActivityLimit(filters.limit);
 
@@ -489,17 +532,19 @@ export function activityService(db: Db) {
           or coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
             ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId})`,
         ...(selectedRunIds ? [inArray(heartbeatRuns.id, selectedRunIds)] : []),
-        or(
-          eq(heartbeatRuns.issueId, issueId),
-          sql`exists (
-            select 1
-            from ${activityLog}
-            where ${activityLog.companyId} = ${companyId}
-              and ${activityLog.entityType} = 'issue'
-              and ${activityLog.entityId} = ${issueId}
-              and ${activityLog.runId} = ${heartbeatRuns.id}
-          )`,
-        ),
+        // The task's runs: linked directly, or through the task's activity.
+        // Collect the candidate ids first, each half by its own index. An
+        // OR with a per-run EXISTS walks every run of the company instead.
+        sql`${heartbeatRuns.id} in (
+          select hr.id from ${heartbeatRuns} hr
+          where hr.company_id = ${companyId} and hr.issue_id = ${issueId}
+          union
+          select al.run_id from ${activityLog} al
+          where al.company_id = ${companyId}
+            and al.entity_type = 'issue'
+            and al.entity_id = ${issueId}
+            and al.run_id is not null
+        )`,
       );
       const limitedRunIds = limit === undefined
         ? undefined
@@ -553,10 +598,14 @@ export function activityService(db: Db) {
           lastUsefulActionAt: heartbeatRuns.lastUsefulActionAt,
           nextAction: heartbeatRuns.nextAction,
           wakeCommentIds: sql<string[] | null>`${heartbeatRunContextSnapshotOnce} -> 'wakeCommentIds'`,
+          // Queued messages this run's own accepted first turn took.
+          firstTurnCommentIds: acceptedFirstTurnCommentIdsSql(heartbeatRuns),
           queuedCommentSourceWakeIds: sql<string[] | null>`${heartbeatRunContextSnapshotOnce} -> 'queuedCommentSourceWakeIds'`,
           wakeCommentId: sql<string | null>`${heartbeatRunContextSnapshotOnce} ->> 'wakeCommentId'`,
           contextCommentId: sql<string | null>`${heartbeatRunContextSnapshotOnce} ->> 'commentId'`,
           contextIssueId: sql<string | null>`${heartbeatRunContextSnapshotOnce} ->> 'issueId'`,
+          // A person's Task Retry links its saved request here instead of retryOfRunId.
+          taskRetryRequestId: sql<string | null>`${heartbeatRunContextSnapshotOnce} ->> 'taskRetryRequestId'`,
         })
         .from(heartbeatRuns)
         .innerJoin(
@@ -571,9 +620,9 @@ export function activityService(db: Db) {
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
       const runs = await runsQuery;
 
-      if (runs.length === 0) return runs;
+      if (runs.length === 0) return [];
       const runIds = runs.map((run) => run.runId);
-      if (runIds.length === 0) return runs;
+      if (runIds.length === 0) return [];
 
       const exhaustionRowsQuery = db
         .select({
@@ -619,12 +668,39 @@ export function activityService(db: Db) {
           .where(and(eq(issueDocuments.companyId, companyId), eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, "plan")))
           .limit(1)
         : Promise.resolve([]);
-      const [exhaustionRows, leaseRows, executionByRunId, [savedPlan]] = await Promise.all([
+      const retryWakeId = (run: (typeof runs)[number]) => run.taskRetryRequestId && UUID_PATTERN.test(run.taskRetryRequestId)
+        ? run.taskRetryRequestId : run.retryOfRunId ? run.wakeupRequestId : null;
+      const retryWakeIds = [...new Set(runs.flatMap(run => { const id = retryWakeId(run); return id ? [id] : []; }))];
+      const retryWakesQuery = retryWakeIds.length
+        ? db.select({
+          id: agentWakeupRequests.id,
+          reason: agentWakeupRequests.reason,
+          requestedByActorType: agentWakeupRequests.requestedByActorType,
+          requestedByActorId: agentWakeupRequests.requestedByActorId,
+        }).from(agentWakeupRequests)
+          .where(and(eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.id, retryWakeIds)))
+        : Promise.resolve([]);
+      const [exhaustionRows, leaseRows, executionByRunId, [savedPlan], retryWakes] = await Promise.all([
         exhaustionRowsQuery,
         leaseRowsQuery,
         executionProjectionsForRuns(db, companyId, runIds, new Date(), { retryDatabaseReads: true }),
         savedPlanQuery,
+        retryWakesQuery,
       ]);
+      const retryWakeById = new Map(retryWakes.map(wake => [wake.id, wake]));
+      const retryPersonIds = [...new Set(retryWakes.flatMap(wake =>
+        wake.requestedByActorType === "user" && wake.requestedByActorId && wake.requestedByActorId !== "local-board" ? [wake.requestedByActorId] : []))];
+      const retryPersonNames = new Map((retryPersonIds.length
+        ? await db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers).where(inArray(authUsers.id, retryPersonIds))
+        : []).filter(row => row.name?.trim()).map(row => [row.id, row.name!.trim()]));
+      const retriedBy = (run: (typeof runs)[number]) => {
+        const wakeId = retryWakeId(run);
+        const wake = wakeId ? retryWakeById.get(wakeId) ?? null : null;
+        const actorId = wake?.requestedByActorId ?? null;
+        const personName = wake?.requestedByActorType === "user" && actorId
+          ? retryPersonNames.get(actorId) ?? activityActorFallbackName("user", actorId) : null;
+        return describeRunRetry(run, wake, personName);
+      };
       const retryExhaustedReasonByRunId = new Map<string, string>();
       for (const row of exhaustionRows) {
         if (!row.message || retryExhaustedReasonByRunId.has(row.runId)) continue;
@@ -683,6 +759,7 @@ export function activityService(db: Db) {
               }
             : null,
           retryExhaustedReason: retryExhaustedReasonByRunId.get(run.runId) ?? null,
+          retriedBy: retriedBy(run),
         };
       });
     },
