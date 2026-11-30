@@ -12188,6 +12188,36 @@ export function issueService(db: Db) {
             patch.privacyRootIssueId = receiptExisting.id;
           }
         }
+        const effectiveNextProjectId = patch.projectId !== undefined ? patch.projectId : receiptExisting.projectId;
+        if (
+          effectiveNextProjectId !== receiptExisting.projectId &&
+          issueData.executionWorkspaceId === undefined &&
+          issueData.projectWorkspaceId === undefined &&
+          issueData.executionWorkspacePreference === undefined &&
+          issueData.executionWorkspaceSettings === undefined
+        ) {
+          Object.assign(
+            patch,
+            await executionWorkspaceService(db).reconcileProjectWorkspaceForProjectMove(
+              {
+                companyId: receiptExisting.companyId,
+                task: receiptExisting,
+                nextProjectId: effectiveNextProjectId ?? null,
+                assigneeAgentId: nextAssigneeAgentId,
+                assigneeAdapterOverrides:
+                  issueData.assigneeAdapterOverrides !== undefined
+                    ? issueData.assigneeAdapterOverrides
+                    : receiptExisting.assigneeAdapterOverrides,
+                executionPolicy:
+                  issueData.executionPolicy !== undefined
+                    ? issueData.executionPolicy
+                    : receiptExisting.executionPolicy,
+                isolatedWorkspacesEnabled,
+              },
+              tx,
+            ),
+          );
+        }
         if (actorAgentId && actorRunId) {
           // Recheck under a run lock: a request admitted before Stop must not
           // commit a late Done after cancellation revoked its credentials.

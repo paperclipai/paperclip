@@ -1,5 +1,10 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { effectiveProjectWorkspacePolicy } from "./project-workspace-provider.js";
+import {
+  deriveProjectDefaultWorkspaceBinding,
+  hasActiveTaskWorkspaceRunHolder,
+  isProjectDerivedWorkspaceBindingStale,
+} from "./project-move-workspace-reconciliation.js";
 import { readRemoteWorkspaceAuthority, readWorkspaceProviderBinding } from "@paperclipai/shared";
 import { cleanupRemoteWorkspaceAllocation, inspectRemoteWorkspacePersistence, type DestroyRemoteWorkspaceLease } from "./remote-workspace-lifecycle.js";
 import { inspectPluginWorkspace, removePluginWorkspace, restorePluginWorkspace, pluginWorkspaceSupportsMergeAncestry, type WorkspaceWorkers } from "./plugin-workspaces.js";
@@ -1824,6 +1829,82 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     return db.transaction(tx => releaseAncestorWorkspaceBinding(tx, input));
   }
 
+  async function reconcileProjectWorkspaceForProjectMove(input: {
+    companyId: string;
+    task: typeof issues.$inferSelect;
+    nextProjectId: string | null;
+    assigneeAgentId?: string | null;
+    assigneeAdapterOverrides?: unknown;
+    executionPolicy?: unknown;
+    isolatedWorkspacesEnabled: boolean;
+  }, tx: DbTransaction) {
+    const stale = await isProjectDerivedWorkspaceBindingStale(tx, {
+      companyId: input.companyId,
+      task: { ...input.task, projectId: input.nextProjectId },
+      previousProjectId: input.task.projectId,
+    });
+    if (!stale) return {};
+    const holder = await hasActiveTaskWorkspaceRunHolder(tx, {
+      companyId: input.companyId, issueId: input.task.id, executionRunId: input.task.executionRunId,
+    });
+    if (holder || await hasPendingTaskWorkspaceRecovery(tx, { companyId: input.companyId, issueId: input.task.id })) return {};
+    const derived = await deriveProjectDefaultWorkspaceBinding(tx, {
+      companyId: input.companyId,
+      projectId: input.nextProjectId,
+      assigneeAgentId: input.assigneeAgentId,
+      assigneeAdapterOverrides: input.assigneeAdapterOverrides,
+      executionPolicy: input.executionPolicy,
+      isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
+      resolveSourceWorkspaceStrategy,
+    });
+    return {
+      ...derived,
+      workspaceBindingRevision: input.task.workspaceBindingRevision + 1,
+    };
+  }
+
+  /** Reconciles unbound tasks whose project-derived workspace still points to a previous project after a move on an older release. */
+  async function reconcileStaleProjectWorkspaceAtAdmission(input: { companyId: string; issueId: string; runId: string }) {
+    const [candidate] = await db.select({
+      projectId: issues.projectId,
+      executionWorkspaceId: issues.executionWorkspaceId,
+      projectWorkspaceId: issues.projectWorkspaceId,
+      workspaceSelection: issues.workspaceSelection,
+      workspacePendingSelection: issues.workspacePendingSelection,
+    }).from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).limit(1);
+    if (!candidate || candidate.executionWorkspaceId != null || candidate.workspacePendingSelection != null
+      || candidate.workspaceSelection?.source !== "project"
+      || candidate.workspaceSelection.selection.kind !== "configured_source") return false;
+    if (!await isProjectDerivedWorkspaceBindingStale(db, { companyId: input.companyId, task: candidate })) return false;
+    const experimental = await instanceSettingsService(db).getExperimental();
+    return db.transaction(async tx => {
+      const [task] = await measureRunPhase("workspace.row_lock", () => tx.select().from(issues).where(and(
+        eq(issues.id, input.issueId), eq(issues.companyId, input.companyId),
+      )).for("update"));
+      if (!task || !await isProjectDerivedWorkspaceBindingStale(tx, { companyId: input.companyId, task })) return false;
+      const holder = await hasActiveTaskWorkspaceRunHolder(tx, {
+        companyId: input.companyId, issueId: input.issueId, executionRunId: task.executionRunId, excludeRunId: input.runId,
+      });
+      if (holder || await hasPendingTaskWorkspaceRecovery(tx, { companyId: input.companyId, issueId: input.issueId, excludeRunId: input.runId })) return false;
+      const derived = await deriveProjectDefaultWorkspaceBinding(tx, {
+        companyId: input.companyId,
+        projectId: task.projectId,
+        assigneeAgentId: task.assigneeAgentId,
+        assigneeAdapterOverrides: task.assigneeAdapterOverrides,
+        executionPolicy: task.executionPolicy,
+        isolatedWorkspacesEnabled: experimental.enableIsolatedWorkspaces,
+        resolveSourceWorkspaceStrategy,
+      });
+      await notifyStatusCardIssueChange(tx, input.companyId);
+      await tx.update(issues).set({
+        ...derived,
+        workspaceBindingRevision: task.workspaceBindingRevision + 1,
+        updatedAt: new Date(),
+      }).where(eq(issues.id, task.id));
+      return true;
+    });
+  }
+
   async function bindTaskWorkspace(companyId: string, issueId: string, workspaceId: string, patch: TaskWorkspaceBindingPatch = {}) {
     return db.transaction(async tx => {
       const [task] = await measureRunPhase("workspace.row_lock", () => tx.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).for("no key update"));
@@ -2931,7 +3012,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     assertTaskRepositoryPublicationAllowed: executionWorkspaceRepositoryService(db).assertPublicationAllowed,
     prepareConfiguredRepositoryCopy: executionWorkspaceRepositoryService(db).prepareConfiguredRepositoryCopy,
     assertTaskRepositoryRecoveryBinding: executionWorkspaceRepositoryService(db).assertRecoveryBinding,
-    resolveSourceWorkspaceStrategy, validateSelection, validateStoredSelectionForRun, inspectTaskWorkspace, selectTaskWorkspace, applyPendingTaskWorkspaceSelection, releaseAncestorWorkspaceBindingAtAdmission, bindTaskWorkspace, prepareTaskWorkspaceUpdate, assertTaskWorkspaceUpdateAccess,
+    resolveSourceWorkspaceStrategy, validateSelection, validateStoredSelectionForRun, inspectTaskWorkspace, selectTaskWorkspace, applyPendingTaskWorkspaceSelection, releaseAncestorWorkspaceBindingAtAdmission, reconcileProjectWorkspaceForProjectMove, reconcileStaleProjectWorkspaceAtAdmission, bindTaskWorkspace, prepareTaskWorkspaceUpdate, assertTaskWorkspaceUpdateAccess,
     listOverview: async (
       companyId: string,
       filters: WorkspaceOverviewQuery,
