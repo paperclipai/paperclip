@@ -407,8 +407,6 @@ export function syncProductAnalytics(
   options: ProductAnalyticsOptions & { immediate?: boolean },
 ): () => void {
   if (consent !== "granted") {
-    // Hold only this page's bounded product-event queue while the choice is
-    // pending. Loading PostHog and sending events still require consent.
     if (!state && consent === "ask") state = createAnalyticsState(config, consent);
     stopProductAnalytics(consent);
     return () => undefined;
