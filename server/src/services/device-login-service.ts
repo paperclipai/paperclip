@@ -1211,7 +1211,7 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
     }
 
     const terminal: AdapterAuthSessionStatus =
-      outcome === "timeout" || (outcome === "failure" && now() >= ctx.expiresAt)
+      outcome === "timeout"
         ? "timed_out"
         : outcome === "cancelled"
           ? "cancelled"
