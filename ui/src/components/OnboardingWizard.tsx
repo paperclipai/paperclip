@@ -1399,7 +1399,7 @@ function OnboardingWizardInner({
     void agentsApi.get(id, companyId).then(agent => {
       if (!stillTheSameCompany(companyId) || agent.id !== id || agent.companyId !== companyId
         || agent.pauseReason !== "setup" || agent.metadata?.setupAdapterPending !== true) return;
-      if (!agentName.trim() && agent.name !== AGENT_ROLE_LABELS[agent.role]) setAgentName(agent.name);
+      if (agent.name !== AGENT_ROLE_LABELS[agent.role]) setAgentName(current => current.trim() ? current : agent.name);
       setSetupPrepared(true);
     }).catch(() => {}).finally(() => {
       preparingSetup.current.delete(companyId);
