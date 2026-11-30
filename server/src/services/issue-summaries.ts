@@ -6,8 +6,7 @@ import { directHumanCommentCondition } from "./issue-participation.js";
 import { inboxVisibleForUserCondition, mineParticipationIssueIds, unreadForUserCondition } from "./issues.js";
 import { externalConversationStateSql } from "./slack-conversation-state.js";
 
-/** A bounded projection with the columns needed by task-read authorization.
- * `ids` holds lowercase task UUIDs or uppercase identifiers (`ABC-12`). */
+/** A bounded projection with the columns needed by task-read authorization. */
 export async function listIssueSummaries(
   db: Db,
   companyId: string,

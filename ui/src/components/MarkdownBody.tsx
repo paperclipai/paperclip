@@ -146,7 +146,6 @@ interface MarkdownBodyProps {
   resolveWorkspaceFileRef?: WorkspaceFileRefResolver;
 }
 
-/** What an issue mention draws: a summary, or a cached full issue until one loads. */
 type IssueMention = Pick<IssueSummary, "identifier" | "title" | "status"> & TaskStatusPresentationInput;
 
 let mermaidLoaderPromise: Promise<typeof import("mermaid").default> | null = null;
@@ -170,9 +169,6 @@ function MarkdownIssueLink({
     ?? company?.selectedCompanyId ?? null;
   const [engaged, setEngaged] = useState(false);
   const [linkNode, setLinkNode] = useState<HTMLAnchorElement | null>(null);
-  // A transcript can mention dozens of tasks. Load a mention's status only once
-  // it nears the viewport (or is hovered/focused), and batch the mentions that
-  // load together into one summaries request instead of a full read each.
   useEffect(() => {
     if (engaged || !linkNode || typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver((entries) => {
@@ -186,7 +182,6 @@ function MarkdownIssueLink({
     enabled: engaged && !!companyId && (!chatReference || documentLink),
     placeholderData: queryClient.getQueryData<Issue>(queryKeys.issues.detail(issuePathId))
       ?? getCachedIssueDetail(queryClient, issuePathId),
-    // A mention that unmounts before its batch is sent drops out of it.
     queryFn: ({ signal }) => loadIssueLinkSummary(companyId!, issuePathId, signal),
     staleTime: 60_000,
   });
@@ -198,11 +193,8 @@ function MarkdownIssueLink({
       <MessageCircle aria-hidden className="relative -top-px mr-1 inline-block size-4 align-middle" />{chatReference.label}
     </Link>;
   }
-  // Mention of an issue this viewer can't read (the summaries endpoint omits it,
-  // indistinguishable from deleted by design) → existence-only locked chip
+  // Mention of an issue this viewer can't read → existence-only locked chip
   // (never a title or a link), matching the locked-stub treatment on edges.
-  // A UUID mention carries no company prefix, so a miss in the selected
-  // company stays a plain link.
   if (data === null && prefix) {
     return <LockedIssueChip identifier={issuePathId} unavailable />;
   }

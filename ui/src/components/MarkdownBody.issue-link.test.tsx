@@ -63,7 +63,6 @@ it("loads the status of mentions that near the viewport in one batched request, 
   expect(mockIssuesApi.summaries).toHaveBeenCalledTimes(1);
   expect(mockIssuesApi.summaries).toHaveBeenCalledWith("company-1", ["pap-2", "pap-3"]);
   expect(mockIssuesApi.get).not.toHaveBeenCalled();
-  // PAP-3 is missing from the response (unreadable): locked chip. PAP-4 is off screen: plain link.
   const mention = (identifier: string) => [...container.querySelectorAll("a, span")].find((node) => node.textContent === identifier || node.getAttribute("aria-label")?.includes(identifier));
   expect(mention("PAP-3")?.tagName).toBe("SPAN");
   expect(mention("PAP-4")?.getAttribute("data-mention-pending")).toBe("true");

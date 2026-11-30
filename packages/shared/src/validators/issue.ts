@@ -60,7 +60,6 @@ function normalizeIssueRef(value: string): string | null {
 
 export const issueSummariesQuerySchema = z.object({
   navigation: z.literal("true").optional(),
-  // Task UUIDs or identifiers: markdown mentions only know the identifier.
   ids: z.string().transform((value) => value.split(",").map(normalizeIssueRef))
     .pipe(z.array(z.string()).min(1).max(ISSUE_SUMMARIES_MAX_IDS))
     .transform((ids) => [...new Set(ids)]),

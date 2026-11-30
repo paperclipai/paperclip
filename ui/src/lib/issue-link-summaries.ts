@@ -29,12 +29,6 @@ async function flush(companyId: string) {
   }
 }
 
-/**
- * The status summary for one issue mention. Mentions that load in the same
- * task share one `issues/summaries` request (up to 50 per request) instead of
- * one full issue read each. Resolves `null` when the issue is missing or not
- * readable, as the endpoint omits those.
- */
 export function loadIssueLinkSummary(companyId: string, issueRef: string, signal?: AbortSignal) {
   return new Promise<IssueSummary | null>((resolve, reject) => {
     const queue = queues.get(companyId);
