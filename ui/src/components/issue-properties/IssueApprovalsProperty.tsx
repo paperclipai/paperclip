@@ -20,7 +20,6 @@ export function IssueApprovalsProperty({ issueId, companyId, companyPrefix }: {
     queryFn: () => issuesApi.listApprovals(issueId),
     enabled: Boolean(issueId && companyId),
     staleTime: 30_000,
-    retry: false,
   });
   const approvals = (query.data ?? []).filter((approval) => approval.companyId === companyId).sort((a, b) => {
     const waiting = (status: string) => status === "pending" || status === "revision_requested";
@@ -32,11 +31,11 @@ export function IssueApprovalsProperty({ issueId, companyId, companyPrefix }: {
   return (
     <PropertyRow label="Approvals" wrap>
       {query.isPending && companyId ? <span role="status" className="text-xs text-muted-foreground">Loading approvals...</span> : null}
-      {query.isError ? <div role="alert" className="space-y-1 text-xs text-muted-foreground">
+      {query.error && !query.data ? <div role="alert" className="space-y-1 text-xs text-muted-foreground">
         <span>Approvals could not be loaded.</span>
         <Button variant="ghost" size="sm" onClick={() => { void query.refetch(); }}>Retry approvals</Button>
       </div> : null}
-      {!query.isPending && !query.isError && approvals.length === 0 ? <span className="text-sm text-muted-foreground">None</span> : null}
+      {query.data && approvals.length === 0 ? <span className="text-sm text-muted-foreground">None</span> : null}
       {visible.map((approval) => (
         <Link key={approval.id} to={`${companyPrefix ? `/${companyPrefix}` : ""}/approvals/${approval.id}`} className="flex w-full min-w-0 items-start justify-between gap-2 text-sm hover:underline" title={approvalSubject(approval.payload) ?? undefined}>
           <span className="min-w-0 break-words">{approvalSubject(approval.payload) ?? typeLabel[approval.type] ?? "Approval"}</span>

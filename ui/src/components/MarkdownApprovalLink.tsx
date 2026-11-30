@@ -50,7 +50,6 @@ function useApprovalReference({ id, href, companyPrefix }: Omit<ApprovalReferenc
     queryFn: () => approvalsApi.list(selectedId!),
     enabled: Boolean(short && selectedId && belongsToActiveRoute),
     staleTime: 60_000,
-    retry: false,
   });
   const matches = short
     ? findApprovalsByShortId(list.data, id)?.filter((approval) => approval.companyId === selectedId)
@@ -61,7 +60,6 @@ function useApprovalReference({ id, href, companyPrefix }: Omit<ApprovalReferenc
     queryFn: () => approvalsApi.get(id),
     enabled: Boolean(!short && selectedId),
     staleTime: 60_000,
-    retry: false,
   });
   const data = short ? resolved : detail.data;
   const approval = data && data.companyId === selectedId ? data : undefined;
