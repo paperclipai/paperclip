@@ -51,6 +51,22 @@ export function resolveEffectiveParallelSpeedup(cpus = os.availableParallelism()
   return 1;
 }
 
+// The duration weights come from 8-vCPU runners, where serial specs get a fast
+// core to themselves and parallel specs share 4 workers. On 4-vCPU GitHub-hosted
+// runners (2 workers) serial specs run slower than their weights and parallel
+// specs run faster than weight / speedup. Over hosted PR runs 46423658483,
+// 46422531627, 46420745048, 46419917065 and 46409346442 the serial shard took a
+// median 1.27x its estimate and parallel shards 0.88x theirs, so serial work
+// costs ~1.45x more wall-clock than the plan assumed. Without this factor the
+// planner put all 16 serial specs on one hosted shard (median 11.2m, up to
+// 14.4m) while the three parallel shards finished in ~5m.
+export const SERIAL_SLOWDOWN_2W = 1.45;
+
+export function resolveSerialSlowdown(cpus = os.availableParallelism()) {
+  const workers = Math.max(1, Math.min(4, Math.floor(cpus / 2)));
+  return workers === 2 ? SERIAL_SLOWDOWN_2W : 1;
+}
+
 export function isSerialE2eSpec(file) {
   return SERIAL_SPECS.includes(path.posix.basename(file.split(path.sep).join("/")));
 }
@@ -67,12 +83,13 @@ export function listE2eSpecs(e2eDir = E2E_DIR, repoRoot = REPO_ROOT) {
 // Isolate instance-mutating specs onto dedicated serial shards so every other
 // shard runs purely parallel-safe specs with `workers > 1` and `fullyParallel`.
 // Choose the serial/parallel shard split that minimizes projected max wall-clock
-// across all shards (serial shards run at 1x, parallel shards at 1/parallelWorkers).
+// across all shards (serial shards run at serialSlowdown x their weight,
+// parallel shards at 1/parallelWorkers).
 export function partitionE2eShards(
   files,
   shardCount,
   durations = {},
-  { parallelWorkers = EFFECTIVE_PARALLEL_SPEEDUP } = {},
+  { parallelWorkers = EFFECTIVE_PARALLEL_SPEEDUP, serialSlowdown = 1 } = {},
 ) {
   const serialFiles = files.filter(isSerialE2eSpec);
   const parallelFiles = files.filter((file) => !isSerialE2eSpec(file));
@@ -97,7 +114,7 @@ export function partitionE2eShards(
     const serialShards = partitionGeneralServerSuites(serialFiles, serialShardCount, durations).map((shard) => ({
       ...shard,
       mode: "serial",
-      estimatedWallMs: shard.totalWeight,
+      estimatedWallMs: shard.totalWeight * serialSlowdown,
     }));
     const parallelShards = partitionGeneralServerSuites(parallelFiles, parallelShardCount, durations).map((shard) => ({
       ...shard,
@@ -124,17 +141,18 @@ export function selectE2eShard(files, shardIndex, shardCount, durations = {}, op
 }
 
 function parseArgs(argv) {
-  const args = { shardIndex: 0, shardCount: 1, parallelSpeedup: null };
+  const args = { shardIndex: 0, shardCount: 1, parallelSpeedup: null, serialSlowdown: null };
   for (let index = 0; index < argv.length; index += 1) {
     if (argv[index] === "--shard-index") args.shardIndex = Number(argv[index + 1]);
     if (argv[index] === "--shard-count") args.shardCount = Number(argv[index + 1]);
     if (argv[index] === "--parallel-speedup") args.parallelSpeedup = Number(argv[index + 1]);
+    if (argv[index] === "--serial-slowdown") args.serialSlowdown = Number(argv[index + 1]);
   }
   return args;
 }
 
 function main(argv) {
-  const { shardIndex, shardCount, parallelSpeedup } = parseArgs(argv);
+  const { shardIndex, shardCount, parallelSpeedup, serialSlowdown } = parseArgs(argv);
   if (!Number.isInteger(shardCount) || shardCount < 1) {
     throw new Error(`--shard-count must be a positive integer, got ${shardCount}`);
   }
@@ -148,11 +166,21 @@ function main(argv) {
       : Number.isFinite(envSpeedup) && envSpeedup > 0
         ? envSpeedup
         : resolveEffectiveParallelSpeedup();
+  const envSlowdown = Number.parseFloat(process.env.PAPERCLIP_E2E_SERIAL_SLOWDOWN ?? "");
+  const effectiveSlowdown =
+    Number.isFinite(serialSlowdown) && serialSlowdown > 0
+      ? serialSlowdown
+      : Number.isFinite(envSlowdown) && envSlowdown > 0
+        ? envSlowdown
+        : resolveSerialSlowdown();
 
   const specs = listE2eSpecs();
   const durations = loadShardDurations(DURATIONS_MANIFEST);
   process.stdout.write(
-    `${selectE2eShard(specs, shardIndex, shardCount, durations, { parallelWorkers: effectiveSpeedup }).join(" ")}\n`,
+    `${selectE2eShard(specs, shardIndex, shardCount, durations, {
+      parallelWorkers: effectiveSpeedup,
+      serialSlowdown: effectiveSlowdown,
+    }).join(" ")}\n`,
   );
 }
 

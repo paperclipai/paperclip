@@ -16,7 +16,9 @@ import {
   isSerialE2eSpec,
   listE2eSpecs,
   partitionE2eShards,
+  SERIAL_SLOWDOWN_2W,
   resolveEffectiveParallelSpeedup,
+  resolveSerialSlowdown,
   selectE2eShard,
 } from "../e2e-shard.mjs";
 
@@ -184,6 +186,41 @@ test("resolveEffectiveParallelSpeedup matches Playwright worker scaling for 4-vC
   assert.equal(resolveEffectiveParallelSpeedup(6), 2.55);
   assert.equal(resolveEffectiveParallelSpeedup(8), EFFECTIVE_PARALLEL_SPEEDUP_4W);
   assert.equal(resolveEffectiveParallelSpeedup(16), EFFECTIVE_PARALLEL_SPEEDUP_4W);
+});
+
+test("resolveSerialSlowdown only calibrates 2-worker (4-vCPU hosted) runners", () => {
+  assert.equal(resolveSerialSlowdown(2), 1);
+  assert.equal(resolveSerialSlowdown(4), SERIAL_SLOWDOWN_2W);
+  assert.equal(resolveSerialSlowdown(5), SERIAL_SLOWDOWN_2W);
+  assert.equal(resolveSerialSlowdown(8), 1);
+});
+
+test("4-shard hosted partitioning splits serial specs across two shards with the hosted calibration", () => {
+  const durations = loadShardDurations(durationsManifest);
+  const specs = listE2eSpecs();
+  const options = { parallelWorkers: EFFECTIVE_PARALLEL_SPEEDUP, serialSlowdown: SERIAL_SLOWDOWN_2W };
+  const shards = partitionE2eShards(specs, TARGET_HOSTED_SHARD_COUNT, durations, options);
+  assert.equal(shards.length, TARGET_HOSTED_SHARD_COUNT);
+  assert.deepEqual([...shards.flatMap((shard) => shard.files)].sort(), [...specs].sort());
+  const serialShards = shards.filter((shard) => shard.mode === "serial");
+  assert.ok(
+    serialShards.length >= 2,
+    `hosted runs must not put every serial spec on one shard: ${serialShards.map((s) => s.files.length).join(",")}`,
+  );
+  // The default CLI path on a 4-vCPU runner must pick up the same calibration.
+  const serialCountsFromCli = Array.from({ length: TARGET_HOSTED_SHARD_COUNT }, (_, index) =>
+    runShard([
+      "--shard-index",
+      String(index),
+      "--shard-count",
+      String(TARGET_HOSTED_SHARD_COUNT),
+      "--parallel-speedup",
+      String(EFFECTIVE_PARALLEL_SPEEDUP),
+      "--serial-slowdown",
+      String(SERIAL_SLOWDOWN_2W),
+    ]),
+  ).filter((files) => files.some(isSerialE2eSpec)).length;
+  assert.equal(serialCountsFromCli, serialShards.length);
 });
 
 test("16-shard AWS partitioning stays complete, segregated, and balanced under 85s estimated wall-clock", () => {
