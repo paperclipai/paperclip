@@ -12,16 +12,15 @@ import remarkGfm from "remark-gfm";
 import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { MarkdownUrlLink } from "./MarkdownUrlLink";
-import { recognizeLinkPreview, type LinkPreviewState } from "@paperclipai/shared";
+import { recognizeLinkPreview, type Issue, type IssueSummary, type LinkPreviewState } from "@paperclipai/shared";
 import { Link, useCaseHref } from "@/lib/router";
 import { useTheme } from "../context/ThemeContext";
 import { useOptionalCompany } from "../context/CompanyContext";
 import { mentionChipInlineStyle, parseMentionChipHref } from "../lib/mention-chips";
-import { issuesApi } from "../api/issues";
-import { ApiError } from "../api/client";
 import { LockedIssueChip } from "./LockedIssueChip";
 import { agentsApi } from "../api/agents";
 import { getCachedIssueDetail } from "../lib/issueDetailCache";
+import { loadIssueLinkSummary } from "../lib/issue-link-summaries";
 import { queryKeys } from "../lib/queryKeys";
 import { parseIssueReferenceFromHref, remarkLinkIssueReferences } from "../lib/issue-reference";
 import { remarkLinkCaseReferences } from "../lib/case-reference";
@@ -42,7 +41,7 @@ import {
 } from "../lib/remark-workspace-file-refs";
 import { remarkSoftBreaks } from "../lib/remark-soft-breaks";
 import { StatusIcon } from "./StatusIcon";
-import { taskStatusIconProps } from "../lib/task-status-presentation";
+import { taskStatusIconProps, type TaskStatusPresentationInput } from "../lib/task-status-presentation";
 import { WorkspaceFileLink } from "./WorkspaceFileLink";
 import { ExternalObjectStatusIcon } from "./ExternalObjectStatusIcon";
 import {
@@ -147,6 +146,9 @@ interface MarkdownBodyProps {
   resolveWorkspaceFileRef?: WorkspaceFileRefResolver;
 }
 
+/** What an issue mention draws: a summary, or a cached full issue until one loads. */
+type IssueMention = Pick<IssueSummary, "identifier" | "title" | "status"> & TaskStatusPresentationInput;
+
 let mermaidLoaderPromise: Promise<typeof import("mermaid").default> | null = null;
 
 function MarkdownIssueLink({
@@ -162,11 +164,15 @@ function MarkdownIssueLink({
 }) {
   const queryClient = useQueryClient();
   const chatReference = useCoordinatorChatReference(issuePathId);
+  const company = useOptionalCompany();
+  const prefix = issuePathId.match(/^([A-Za-z][A-Za-z0-9]*)-\d+$/)?.[1]?.toUpperCase();
+  const companyId = company?.companies.find((candidate) => candidate.issuePrefix.toUpperCase() === prefix)?.id
+    ?? company?.selectedCompanyId ?? null;
   const [engaged, setEngaged] = useState(false);
   const [linkNode, setLinkNode] = useState<HTMLAnchorElement | null>(null);
-  // A transcript can mention dozens of tasks. Fetch a mention's status only once
-  // it nears the viewport (or is hovered/focused), so a long thread pays for the
-  // links the reader reaches, not for every link it contains.
+  // A transcript can mention dozens of tasks. Load a mention's status only once
+  // it nears the viewport (or is hovered/focused), and batch the mentions that
+  // load together into one summaries request instead of a full read each.
   useEffect(() => {
     if (engaged || !linkNode || typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver((entries) => {
@@ -175,17 +181,14 @@ function MarkdownIssueLink({
     observer.observe(linkNode);
     return () => observer.disconnect();
   }, [engaged, linkNode]);
-  const { data, error } = useQuery({
-    queryKey: queryKeys.issues.detail(issuePathId),
-    enabled: engaged && (!chatReference || documentLink),
-    placeholderData: getCachedIssueDetail(queryClient, issuePathId),
-    // Forward the signal so a mention that unmounts mid-read cancels it.
-    queryFn: ({ signal }) => issuesApi.get(issuePathId, { signal }),
+  const { data } = useQuery<IssueMention | null>({
+    queryKey: [...queryKeys.issues.summaries(companyId ?? "__none__"), "mention", issuePathId.toLowerCase()],
+    enabled: engaged && !!companyId && (!chatReference || documentLink),
+    placeholderData: queryClient.getQueryData<Issue>(queryKeys.issues.detail(issuePathId))
+      ?? getCachedIssueDetail(queryClient, issuePathId),
+    // A mention that unmounts before its batch is sent drops out of it.
+    queryFn: ({ signal }) => loadIssueLinkSummary(companyId!, issuePathId, signal),
     staleTime: 60_000,
-    // A private issue 404s on direct fetch (indistinguishable from deleted, by
-    // design). Don't burn retries on it — settle straight to the locked chip.
-    retry: (failureCount, err) =>
-      !(err instanceof ApiError && err.status === 404) && failureCount < 3,
   });
 
   if (chatReference && !documentLink) {
@@ -195,9 +198,12 @@ function MarkdownIssueLink({
       <MessageCircle aria-hidden className="relative -top-px mr-1 inline-block size-4 align-middle" />{chatReference.label}
     </Link>;
   }
-  // Mention of an issue this viewer can't read → existence-only locked chip
+  // Mention of an issue this viewer can't read (the summaries endpoint omits it,
+  // indistinguishable from deleted by design) → existence-only locked chip
   // (never a title or a link), matching the locked-stub treatment on edges.
-  if (error instanceof ApiError && error.status === 404) {
+  // A UUID mention carries no company prefix, so a miss in the selected
+  // company stays a plain link.
+  if (data === null && prefix) {
     return <LockedIssueChip identifier={issuePathId} unavailable />;
   }
 

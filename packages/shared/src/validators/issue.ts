@@ -49,13 +49,6 @@ import {
 import { objectWithoutDefaults } from "./partial.js";
 import { questionSetToAskUserQuestionsPayload } from "../question-set.js";
 
-export const issueSummariesQuerySchema = z.object({
-  navigation: z.literal("true").optional(),
-  ids: z.string().transform((value) => value.split(",").map((id) => id.trim().toLowerCase()))
-    .pipe(z.array(z.string().guid()).min(1).max(ISSUE_SUMMARIES_MAX_IDS))
-    .transform((ids) => [...new Set(ids)]),
-}).strict();
-
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** A task reference as the UI routes use it: a UUID or an identifier such as `ABC-12`. */
@@ -64,6 +57,14 @@ function normalizeIssueRef(value: string): string | null {
   if (UUID_RE.test(trimmed)) return trimmed.toLowerCase();
   return normalizeIssueIdentifier(trimmed);
 }
+
+export const issueSummariesQuerySchema = z.object({
+  navigation: z.literal("true").optional(),
+  // Task UUIDs or identifiers: markdown mentions only know the identifier.
+  ids: z.string().transform((value) => value.split(",").map(normalizeIssueRef))
+    .pipe(z.array(z.string()).min(1).max(ISSUE_SUMMARIES_MAX_IDS))
+    .transform((ids) => [...new Set(ids)]),
+}).strict();
 
 export const issueChatBootstrapQuerySchema = z.object({
   ids: z.string()

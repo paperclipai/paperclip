@@ -8,7 +8,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { ThemeProvider } from "../context/ThemeContext";
 import { MarkdownBody } from "./MarkdownBody";
 
-const mockIssuesApi = vi.hoisted(() => ({ get: vi.fn() }));
+const mockIssuesApi = vi.hoisted(() => ({ get: vi.fn(), summaries: vi.fn() }));
 
 vi.mock("@/lib/router", async () => {
   const React = await import("react");
@@ -20,6 +20,9 @@ vi.mock("@/lib/router", async () => {
   };
 });
 vi.mock("../api/issues", () => ({ issuesApi: mockIssuesApi }));
+vi.mock("../context/CompanyContext", () => ({
+  useOptionalCompany: () => ({ companies: [{ id: "company-1", issuePrefix: "PAP" }], selectedCompanyId: "company-1" }),
+}));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -28,14 +31,14 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-it("fetches an issue mention's status once it nears the viewport, without hover (#15547)", async () => {
+it("loads the status of mentions that near the viewport in one batched request, without hover (#15547)", async () => {
   const observed = new Map<Element, IntersectionObserverCallback>();
   vi.stubGlobal("IntersectionObserver", class {
     constructor(private callback: IntersectionObserverCallback) {}
     observe(node: Element) { observed.set(node, this.callback); }
     disconnect() {}
   });
-  mockIssuesApi.get.mockResolvedValue({ id: "PAP-2", identifier: "PAP-2", title: "Child", status: "done" });
+  mockIssuesApi.summaries.mockResolvedValue([{ id: "id-2", identifier: "PAP-2", title: "Child", status: "done" }]);
 
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
@@ -43,20 +46,26 @@ it("fetches an issue mention's status once it nears the viewport, without hover 
     root.render(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <ThemeProvider>
-          <MarkdownBody>{"See PAP-2 and PAP-3."}</MarkdownBody>
+          <MarkdownBody>{"See PAP-2, PAP-3 and PAP-4."}</MarkdownBody>
         </ThemeProvider>
       </QueryClientProvider>,
     );
   });
-  expect(mockIssuesApi.get).not.toHaveBeenCalled();
+  expect(mockIssuesApi.summaries).not.toHaveBeenCalled();
 
-  const [link, callback] = [...observed].find(([node]) => node.textContent === "PAP-2")!;
   await act(async () => {
-    callback([{ isIntersecting: true, target: link } as IntersectionObserverEntry], {} as IntersectionObserver);
+    for (const [link, callback] of observed) {
+      if (link.textContent !== "PAP-4") callback([{ isIntersecting: true, target: link } as IntersectionObserverEntry], {} as IntersectionObserver);
+    }
   });
 
-  expect(mockIssuesApi.get).toHaveBeenCalledTimes(1);
-  expect(mockIssuesApi.get).toHaveBeenCalledWith("PAP-2", expect.objectContaining({ signal: expect.any(AbortSignal) }));
   await vi.waitFor(() => expect(container.innerHTML).toContain("var(--status-task-icon-done)"));
+  expect(mockIssuesApi.summaries).toHaveBeenCalledTimes(1);
+  expect(mockIssuesApi.summaries).toHaveBeenCalledWith("company-1", ["pap-2", "pap-3"]);
+  expect(mockIssuesApi.get).not.toHaveBeenCalled();
+  // PAP-3 is missing from the response (unreadable): locked chip. PAP-4 is off screen: plain link.
+  const mention = (identifier: string) => [...container.querySelectorAll("a, span")].find((node) => node.textContent === identifier || node.getAttribute("aria-label")?.includes(identifier));
+  expect(mention("PAP-3")?.tagName).toBe("SPAN");
+  expect(mention("PAP-4")?.getAttribute("data-mention-pending")).toBe("true");
   act(() => root.unmount());
 });

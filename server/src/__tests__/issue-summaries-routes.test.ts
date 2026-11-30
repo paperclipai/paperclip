@@ -231,6 +231,9 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
         "companyId", "displayStatus", "externalConversationState", "id", "identifier", "status", "title", "updatedAt",
       ]);
       expect(res.body[0].externalConversationState).toBeNull();
+      await ctx.db.update(issues).set({ identifier: "SUM-7" }).where(eq(issues.id, f.rows[0]!.id));
+      const byIdentifier = await request(app(f.actor)).get(url(f.companyId)).query({ ids: `sum-7,${f.rows[1]!.id},${f.rows[0]!.id}` }).expect(200);
+      expect(byIdentifier.body.map((row: { id: string }) => row.id)).toEqual([f.rows[0]!.id, f.rows[1]!.id]);
       expect(forbiddenRead).not.toHaveBeenCalled();
     } finally { spy.mockRestore(); }
   });

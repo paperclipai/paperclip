@@ -56,8 +56,8 @@ establish list order, then enriches only visible rows in batches of at most 50.
 
 ## Navigation summaries
 
-`GET /api/companies/{companyId}/issues/summaries?ids={comma-separated UUIDs}`
-returns a bounded title/status projection. Missing, hidden, and unreadable tasks
+`GET /api/companies/{companyId}/issues/summaries?ids={comma-separated task UUIDs or identifiers}`
+returns a bounded title/status projection for up to 50 tasks. Missing, hidden, and unreadable tasks
 are omitted. The response does not include task bodies or mark tasks read.
 
 Board callers can add `navigation=true` to receive `parentId`, `isUnreadForMe`,
