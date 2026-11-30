@@ -491,8 +491,6 @@ function joinWakePayloadSections(structuredWakePrompt: string, structuredWakeJso
   return sections.join("\n");
 }
 
-// Streamed deltas carry their own word-boundary whitespace (e.g. " world").
-// Keep them verbatim; trimming here glues words together once chunks are joined.
 export function readAssistantChunk(data: Record<string, unknown>): string | null {
   if (typeof data.delta === "string" && data.delta.length > 0) return data.delta;
   return nonEmpty(data.text);
