@@ -5,7 +5,7 @@ import { useQueryView } from "@/components/QueryView";
 import type { AgentRunner, AgentRunnerChoice } from "@paperclipai/shared";
 import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualify-claude-setup";
 import { blocksAgentCreate, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
-import { agentComputerHostsLogin } from "../lib/agent-computer-login";
+import { agentComputerHostsLogin, useAgentComputerLoginReady } from "../lib/agent-computer-login";
 import { agentHarnessType, agentRunner } from "@paperclipai/shared";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
 import { healthApi } from "@/api/health";
@@ -1251,34 +1251,35 @@ function OnboardingWizardInner({
     enabled: loginRequiresAgent && Boolean(loginAgentId) && credentialMode !== "api"
       && effectiveOnboardingOpen && step === 4,
     refetchInterval: (query) => {
-      // Polls until the computer can host the login, and pauses on a failed
-      // preparation, which waits for the Retry below.
+      // Polls until the computer can host the login. It pauses on a failed
+      // read or a failed preparation, each of which waits for its Retry below.
       const agent = query.state.data;
+      if (query.state.status === "error") return false;
       return agent && (agent.lifecycleError || agentComputerHostsLogin(agent, resolvedLoginEnvironmentId,
         instanceSettingsForLogin?.defaultEnvironmentId ?? null)) ? false : 1000;
     },
   });
   const loginAgent = loginAgentQuery.data?.id === loginAgentId ? loginAgentQuery.data : null;
-  const loginComputerHosts = Boolean(loginAgent && agentComputerHostsLogin(
-    loginAgent, resolvedLoginEnvironmentId, instanceSettingsForLogin?.defaultEnvironmentId ?? null));
-  // Readiness is latched per agent and environment. Each change to the draft's
-  // configuration — a model pick, the subscription binding saved at the end of
-  // the sign-in — sends it back through preparation of the same computer, and
-  // that must not replace a sign-in already on screen with the wait.
-  const loginComputerKey = loginRequiresAgent && loginAgentId
-    ? JSON.stringify([loginAgentId, resolvedLoginEnvironmentId]) : null;
-  const [preparedLoginComputer, setPreparedLoginComputer] = useState<string | null>(null);
-  useEffect(() => {
-    if (loginComputerHosts && loginComputerKey) setPreparedLoginComputer(loginComputerKey);
-  }, [loginComputerHosts, loginComputerKey]);
-  const loginComputerReady = !loginRequiresAgent || loginComputerHosts
-    || (loginComputerKey !== null && preparedLoginComputer === loginComputerKey);
-  const loginComputerError = loginRequiresAgent && !loginComputerReady ? loginAgent?.lifecycleError ?? null : null;
+  const loginComputerReady = useAgentComputerLoginReady({
+    required: loginRequiresAgent,
+    agent: loginAgent,
+    environmentId: resolvedLoginEnvironmentId,
+    instanceDefaultEnvironmentId: instanceSettingsForLogin?.defaultEnvironmentId ?? null,
+  });
+  // A failed read says nothing about the preparation, so it is not shown as
+  // one: it has its own message and retries the read, not the preparation.
+  const loginComputerReadFailed = loginRequiresAgent && !loginComputerReady && loginAgentQuery.isError;
+  const loginComputerError = !loginRequiresAgent || loginComputerReady ? null
+    : loginComputerReadFailed ? "Could not check your agent's computer." : loginAgent?.lifecycleError ?? null;
   const [retryingLoginComputer, setRetryingLoginComputer] = useState(false);
   async function retryLoginComputer() {
-    if (!loginAgent || !createdCompanyId || retryingLoginComputer) return;
+    if (!createdCompanyId || retryingLoginComputer) return;
     setRetryingLoginComputer(true);
     try {
+      if (loginComputerReadFailed || !loginAgent) {
+        await loginAgentQuery.refetch();
+        return;
+      }
       const agent = await agentsApi.retryLifecycle(loginAgent.id, createdCompanyId);
       queryClient.setQueryData(queryKeys.agents.detail(agent.id), agent);
       setError(null);
@@ -3475,7 +3476,7 @@ function OnboardingWizardInner({
                       <div className="space-y-2">
                         <p role="alert" className="text-sm text-destructive">{loginComputerError}</p>
                         <Button type="button" variant="outline" disabled={retryingLoginComputer} onClick={() => void retryLoginComputer()}>
-                          Retry preparation
+                          {loginComputerReadFailed ? "Retry" : "Retry preparation"}
                         </Button>
                       </div>
                     ) : connectStepNeedsLogin &&

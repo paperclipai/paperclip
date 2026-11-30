@@ -1,4 +1,7 @@
+import { useEffect, useState } from "react";
 import type { Agent } from "@paperclipai/shared";
+
+type LoginComputerAgent = Pick<Agent, "id" | "adapterType" | "defaultEnvironmentId" | "lifecycleState" | "status">;
 
 /**
  * Whether this agent's computer can host a sign-in in `environmentId` now.
@@ -13,7 +16,7 @@ import type { Agent } from "@paperclipai/shared";
  * sign-in provides.
  */
 export function agentComputerHostsLogin(
-  agent: Pick<Agent, "adapterType" | "defaultEnvironmentId" | "lifecycleState" | "status">,
+  agent: Omit<LoginComputerAgent, "id">,
   environmentId: string | null,
   instanceDefaultEnvironmentId: string | null,
 ): boolean {
@@ -21,4 +24,29 @@ export function agentComputerHostsLogin(
   if ((agent.defaultEnvironmentId ?? instanceDefaultEnvironmentId) !== environmentId) return false;
   if (agent.lifecycleState === "verifying") return !["terminated", "pending_approval"].includes(agent.status);
   return agent.lifecycleState === "ready" && !["paused", "terminated", "pending_approval"].includes(agent.status);
+}
+
+/**
+ * Whether a sign-in on `agent`'s computer may be on screen.
+ *
+ * Latched per agent and environment once the computer first hosts a login.
+ * Each change to a setup draft's configuration — a model pick, the
+ * subscription binding saved at the end of the sign-in — sends it back
+ * through preparation of the same computer, and that must not unmount a
+ * sign-in already on screen. Always true when the login needs no agent.
+ */
+export function useAgentComputerLoginReady(input: {
+  required: boolean;
+  agent: LoginComputerAgent | null | undefined;
+  environmentId: string | null;
+  instanceDefaultEnvironmentId: string | null;
+}): boolean {
+  const { required, agent, environmentId, instanceDefaultEnvironmentId } = input;
+  const hosts = Boolean(required && agent && agentComputerHostsLogin(agent, environmentId, instanceDefaultEnvironmentId));
+  const key = required && agent ? JSON.stringify([agent.id, environmentId]) : null;
+  const [prepared, setPrepared] = useState<string | null>(null);
+  useEffect(() => {
+    if (hosts && key) setPrepared(key);
+  }, [hosts, key]);
+  return !required || hosts || (key !== null && prepared === key);
 }

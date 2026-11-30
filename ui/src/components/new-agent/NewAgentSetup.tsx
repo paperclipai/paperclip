@@ -33,6 +33,7 @@ import type {
 import { ADAPTER_AUTH_MISSING_CHECK_CODE, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { agentsApi } from "@/api/agents";
+import { useAgentComputerLoginReady } from "@/lib/agent-computer-login";
 import { ApiError } from "@/api/client";
 import { adaptersApi } from "@/api/adapters";
 import { environmentsApi } from "@/api/environments";
@@ -370,10 +371,17 @@ function Setup({
       && transition.environmentId === environmentId && transition.runner === defaultRunner) return;
     resetTest();
   }, [companyId, environmentId, runner === "auto" ? defaultRunner : undefined]);
-  // A plugin environment hosts the sign-in on this agent's own computer, which
-  // the draft prepares before the connection step is enabled (`ready`).
+  // A plugin environment hosts the sign-in on this agent's own computer. The
+  // sign-in mounts only once the draft has prepared that computer: the
+  // disabled fieldset blocks clicks but not the panel's automatic start.
   const loginOnComputer = environment?.driver === "plugin";
   const canLogin = environmentSupportsLoginPty(environment, caps.data, connectionAdapter ?? adapterType);
+  const loginComputerReady = useAgentComputerLoginReady({
+    required: loginOnComputer,
+    agent: created,
+    environmentId,
+    instanceDefaultEnvironmentId: settings.data?.defaultEnvironmentId ?? null,
+  });
   const envKey =
     isKimi ? "KIMI_API_KEY" : SETUP_CREDENTIAL_KEYS[adapterType] ?? providerKeys[provider] ?? "API_KEY";
   const savedKey = userSecrets.data?.find(
@@ -1072,6 +1080,7 @@ function Setup({
                       canLogin={canLogin}
                       requiresAgent={loginOnComputer}
                       agentId={loginOnComputer ? created?.id : undefined}
+                      loginHostPending={!loginComputerReady}
                       localEnvironment={environment?.driver === "local"}
                       advancedConnection={{
                         value: aiBinding,
