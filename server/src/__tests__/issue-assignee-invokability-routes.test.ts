@@ -44,6 +44,11 @@ const mockHeartbeatService = vi.hoisted(() => ({
 
 const mockObserveCrossIssueInfluence = vi.hoisted(() => vi.fn(async () => null));
 
+vi.mock("../services/task-workspace-access.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/task-workspace-access.js")>()),
+  assertAssigneeCanAccessTaskUpdate: vi.fn(async () => undefined),
+}));
+
 vi.mock("../services/cross-issue-influence-limit.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../services/cross-issue-influence-limit.js")>(),
   observeCrossIssueInfluence: mockObserveCrossIssueInfluence,
