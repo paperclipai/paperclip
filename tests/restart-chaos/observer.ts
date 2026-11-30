@@ -1,11 +1,12 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { stableRequestId } from "./plan-primitives.js";
 import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { ChaosApiError, type ChaosApi } from "./api.js";
-import { ACTIVE_RUN_STATUSES, isStalledSample, STALL_LIMIT_MS } from "./grader.js";
+import { ACTIVE_RUN_STATUSES, creditedQueueWaits, creditedRunQueuedMs, isStalledSample, STALL_LIMIT_MS } from "./grader.js";
 import type { ChaosLab } from "./seed.js";
 import type { Timeline } from "./timeline.js";
 import type {
@@ -17,6 +18,9 @@ import type { UiRetryClick } from "./board-ui.js";
 import { runOracleCommand } from "./oracle-sandbox.js";
 import { awaitingQuestionAnswer, collectQuestionArtifacts, questionStep } from "./question-handoff.js";
 import { isSessionFault, rotateAgentSession } from "./session-faults.js";
+import { awaitingRewake, collectRewakeArtifacts, isRewakeWorkload, rewakeStep } from "./rewake.js";
+import { withLongTurn } from "./long-turn.js";
+import { collectStagingMixArtifacts, followUpAfterEndRange, holdsRetry, stagingMixDefinition, stagingMixStep } from "./staging-mix.js";
 import { captureRemoteWorkspaceFiles, readRemoteWorkspaceFile } from "./remote-workspace-files.js";
 import { taskFaultSchedule } from "./scheduler.js";
 import { g1ChildTitle, g1Decision, workloadDefinitions, type WorkloadAgents } from "./workloads.js";
@@ -28,6 +32,8 @@ const IGNORED_DIRECTORIES = new Set([".git", ".bench", "__pycache__", "node_modu
 const MAX_SNAPSHOT_FILES = 2_000;
 
 /** Relative paths of workspace files, excluding VCS and cache directories. */
+
+export { stableRequestId } from "./plan-primitives.js";
 export async function listWorkspaceFiles(root: string): Promise<string[]> {
   const out: string[] = [];
   const walk = async (relative: string) => {
@@ -45,6 +51,11 @@ export async function listWorkspaceFiles(root: string): Promise<string[]> {
 }
 
 export const QUEUED_TRIGGER_MAX_EMPTY_SAMPLES = 3;
+
+export function bannerRestDue(since: number, now: number, raw = process.env.RESTART_CHAOS_MIX_BANNER_REST_SECONDS): boolean {
+  if (raw === undefined || raw === "" || !/^[0-9]+$/.test(raw)) return false;
+  return now - since >= Number(raw) * 1000;
+}
 
 function stillQueued(runs: readonly RunSample[]): boolean {
   return runs.some(run => run.status === "queued" && !run.startedAt) && !runs.some(run => run.startedAt || run.status === "running");
@@ -201,11 +212,13 @@ export class TaskObserver {
   readonly record: TaskRecord;
   issue: Json | null = null;
   private restCandidateSince: number | null = null;
+  private bannerSince: number | null = null;
   private childrenSettledAt: number | null = null;
   private childStallCheckedAt: number | null = null;
   private stallSince: number | null = null;
   /** First sample of the current stretch with the server ready (H1 holds the pause across it). */
   private readySince: number | null = null;
+  private readonly queueWaitsExtended = new Set<string>();
   private readonly faultSchedule: ScheduledFault[];
   private readonly pendingFaults: ScheduledFault[];
   done = false;
@@ -233,7 +246,10 @@ export class TaskObserver {
   /** Q1–Q3: the board's side of the journey (journey-driver.ts). */
   readonly journey: JourneyDriver | null;
 
-  get definition() { return workloadDefinitions[this.plan.workload]; }
+  /** The workload, with `--long-turn-minutes` tool work in front of its first turn (long-turn.ts). */
+  get definition() {
+    return this.plan.stagingMix ? stagingMixDefinition(this.plan.stagingMix) : withLongTurn(workloadDefinitions[this.plan.workload], this.plan.longTurnMinutes);
+  }
 
   /**
    * Crash-point suite: create the issue without an assignee, so no wake is
@@ -252,6 +268,7 @@ export class TaskObserver {
     for (;;) {
       try {
         await this.api.patch(`/api/issues/${this.record.issueId}`, { assigneeAgentId: this.journey?.assigneeAgentId ?? this.lab.agents[this.plan.adapter].id });
+        await this.postStartComment();
         break;
       } catch (error) {
         const transient = error instanceof ChaosApiError && (error.status === null || error.status >= 500);
@@ -269,6 +286,14 @@ export class TaskObserver {
     this.timeline.add("task_released", { taskId: this.plan.taskId, issueId: this.record.issueId });
   }
 
+  private async postStartComment(): Promise<void> {
+    if (!this.definition.startComment || !this.record.issueId) return;
+    const body = this.definition.startComment(this.plan.nonce);
+    const existing = await this.api.get<Json[]>(`/api/issues/${this.record.issueId}/comments`);
+    if (existing.some(comment => comment.body === body)) return;
+    await this.api.post<Json>(`/api/issues/${this.record.issueId}/comments`, { body, clientRequestId: stableRequestId(`start-${this.plan.taskId}-${this.plan.nonce}`) });
+  }
+
   async launch(options: { assign?: boolean } = {}): Promise<void> {
     const definition = this.definition;
     const assign = options.assign !== false;
@@ -279,13 +304,14 @@ export class TaskObserver {
       const issue = await this.api.post<Json>(`/api/companies/${this.lab.companyId}/issues`, {
         title: definition.title(this.plan.nonce),
         description: definition.description(this.plan.nonce, this.workloadAgents()),
-        status: "todo",
+        status: definition.startComment ? "backlog" : "todo",
         priority: "medium",
         ...(assign ? { assigneeAgentId: this.journey?.assigneeAgentId ?? this.lab.agents[this.plan.adapter].id } : {}),
         ...(definition.usesRepository ? { projectId: this.lab.projectId } : {}),
       });
       this.record.issueId = String(issue.id);
       this.record.identifier = issue.identifier ?? null;
+      if (assign) await this.postStartComment();
       // K14: which build launched the task, so a replay starts it on the same one.
       if (this.supervisor.serverBuild) this.record.serverBuildAtLaunch = this.supervisor.serverBuild;
       this.record.createdAt = Date.now();
@@ -466,14 +492,28 @@ export class TaskObserver {
   /** Outages extend the deadline: R1 allows budget plus outage time. */
   extendDeadline(ms: number) { if (this.record.deadlineAt !== null) this.record.deadlineAt += ms; }
 
+  private extendForQueueWaits() {
+    for (const wait of creditedQueueWaits(this.record)) {
+      if (this.queueWaitsExtended.has(wait.runId)) continue;
+      this.queueWaitsExtended.add(wait.runId);
+      this.extendDeadline(wait.startedAt - wait.createdAt);
+    }
+  }
+
   async poll(now = Date.now()): Promise<void> {
     if (this.done || !this.record.issueId) return;
     const sample = await this.sample(now);
     this.record.samples.push(sample);
+    this.extendForQueueWaits();
     await this.captureRemoteFilesAtDone(sample);
     this.readySince = sample.reachable && sample.serverReady ? (this.readySince ?? now) : null;
     await this.observeBenchProgress();
+    const afterEndPosts = this.record.stagingMix?.afterEndFollowUps?.length ?? 0;
     await this.governanceStep(sample, now);
+    if ((this.record.stagingMix?.afterEndFollowUps?.length ?? 0) > afterEndPosts) {
+      this.restCandidateSince = null;
+      return;
+    }
     if (this.journey && await this.journey.step({ sample, now, pendingFaults: this.pendingFaults,
       quiet: sample.reachable && sample.serverReady && !this.supervisor.faultInProgress })) this.restCandidateSince = null;
     if (await this.observeChildStalls(now)) {
@@ -488,6 +528,10 @@ export class TaskObserver {
       // The comment response is not the agent's answer: require fresh samples.
       this.restCandidateSince = null;
       return;
+    }
+    if (isStalledSample(sample) && this.definition.collect.childDocuments && this.record.issueId) {
+      const children = await this.collectChildren(this.record.issueId).catch(() => null);
+      if (children?.length && childrenPending(children)) sample.waitingOnChildren = true;
     }
     // A task waiting on the board (G1's approval, H1's paused company) is in a named wait, not a stall.
     this.stallSince = isStalledSample(sample) && !this.awaitingBoard() ? (this.stallSince ?? now) : null;
@@ -508,7 +552,10 @@ export class TaskObserver {
         if (this.done) return;
       }
     }
-    if (this.record.deadlineAt !== null && now > this.record.deadlineAt && !this.supervisor.faultInProgress) {
+    const queuedMs = Math.min(creditedRunQueuedMs(this.record, now), this.definition.budgetMs);
+    if (this.record.deadlineAt !== null && now > this.record.deadlineAt + queuedMs && !this.supervisor.faultInProgress) {
+      if (this.restCandidateSince !== null && this.restCandidateSince <= this.record.deadlineAt
+        && now - this.restCandidateSince < REST_CONFIRM_MS) return;
       this.record.timedOut = true;
       this.record.finalStatus = sample.issueStatus ?? this.record.finalStatus;
       this.done = true;
@@ -521,8 +568,10 @@ export class TaskObserver {
   private async runEvidence(run: RunSample): Promise<RunSample> {
     if (run.status !== "running") return run;
     const cursor = this.runEventCursors.get(run.id) ?? { seq: 0, lastAt: null, openTools: 0, process: null };
+    let eventsRead = false;
     for (let page = 0; page < 3; page += 1) {
       const events = await this.api.get<Json[]>(`/api/heartbeat-runs/${run.id}/events?afterSeq=${cursor.seq}&limit=${RUN_EVENT_PAGE}`, 5_000).catch(() => null);
+      if (Array.isArray(events)) eventsRead = true;
       if (!events?.length) break;
       for (const event of events) {
         if (typeof event.seq === "number" && event.seq > cursor.seq) cursor.seq = event.seq;
@@ -537,6 +586,7 @@ export class TaskObserver {
     }
     this.runEventCursors.set(run.id, cursor);
     return { ...run, lastEvidenceAt: latestIso([run.lastEvidenceAt, cursor.lastAt]),
+      ...(eventsRead && cursor.seq === 0 ? { preparing: true } : {}),
       ...(cursor.openTools > 0 ? { toolInFlight: true } : {}),
       ...(cursor.turnActive ? { providerTurnActive: true } : {}),
       ...(cursor.process && this.processAlive(cursor.process.pid, cursor.process.startedAt) ? { processAlive: true } : {}) };
@@ -667,17 +717,41 @@ export class TaskObserver {
     }
     if (!await this.clearDiskFullAtRest(now)) { this.restCandidateSince = null; return; }
     if (status !== "done" && (!this.record.retry || faultSinceRetry) && sample.interruption?.canRetry) {
-      if (this.record.retry) (this.record.priorRetries ??= []).push(this.record.retry);
-      this.record.retry = await this.retry(sample, now);
-      this.restCandidateSince = null;
-      if (this.record.retry.accepted && this.record.deadlineAt !== null) this.record.deadlineAt = Math.max(this.record.deadlineAt, now + RETRY_BUDGET_MS);
-      return;
+      if (this.plan.stagingMix?.retryDuringWave && holdsRetry(this.record, this.plan.stagingMix.holdMs, now)) { this.restCandidateSince = null; return; }
+      if (!this.plan.stagingMix || this.plan.stagingMix.retryDuringWave) { await this.boardRetry(sample, now); return; }
+      this.bannerSince ??= now;
+      if (!bannerRestDue(this.bannerSince, now)) {
+        this.restCandidateSince = null;
+        return;
+      }
+    } else {
+      this.bannerSince = null;
     }
     this.record.restAt = this.restCandidateSince ?? now;
     this.record.finalStatus = status;
     this.done = true;
     this.timeline.add("task_rested", { taskId: this.plan.taskId, status, interruption: sample.interruption?.state ?? null,
       canRetry: sample.interruption?.canRetry ?? false, retried: Boolean(this.record.retry) });
+  }
+
+  reopen(now: number): void {
+    this.done = false;
+    this.record.restAt = null;
+    this.record.timedOut = false;
+    this.record.deadlineAt = now + RETRY_BUDGET_MS;
+  }
+
+  async retryAfterSettle(sample: TaskSample, now: number): Promise<void> {
+    this.reopen(now);
+    await this.boardRetry(sample, now);
+    this.record.deadlineAt = now + RETRY_BUDGET_MS;
+  }
+
+  private async boardRetry(sample: TaskSample, now: number): Promise<void> {
+    if (this.record.retry) (this.record.priorRetries ??= []).push(this.record.retry);
+    this.record.retry = await this.retry(sample, now);
+    this.restCandidateSince = null;
+    if (this.record.retry.accepted && this.record.deadlineAt !== null) this.record.deadlineAt = Math.max(this.record.deadlineAt, now + RETRY_BUDGET_MS);
   }
 
   /** Exactly one click, with the same body ui/src/hooks/useTaskRetry.ts sends. */
@@ -820,6 +894,10 @@ export class TaskObserver {
     if (this.plan.workload === "G1") return Boolean(governance?.approvalSeenAt) && !governance?.decision;
     if (this.plan.workload === "H1") return Boolean(governance?.budgetPausedAt) && !governance?.resume && !governance?.pauseLostAt;
     if (this.plan.workload === "Q1" || this.plan.workload === "Q4") return awaitingQuestionAnswer(this.record);
+    if (isRewakeWorkload(this.plan.workload)) return awaitingRewake(this.record);
+    const afterEnd = followUpAfterEndRange();
+    if (afterEnd && this.plan.stagingMix?.followUpAfterMs != null) return (this.record.stagingMix?.afterEndFollowUps?.length ?? 0) < afterEnd.count;
+    if (this.plan.stagingMix?.followUpAfterMs != null && !this.record.stagingMix?.followUp) return true;
     return false;
   }
 
@@ -861,6 +939,15 @@ export class TaskObserver {
         boardMayAct: this.boardMayAct(sample, "answered"), sequence: this.plan.workload === "Q4",
         note: (kind, data) => this.timeline.add(kind, { taskId: this.plan.taskId, ...data }),
         ...(sessionFault ? { beforeAnswer: () => rotateAgentSession(this.api, this.lab.agents[this.plan.adapter].id, this.plan.index, now, sessionFault) } : {}) });
+    }
+    if (this.plan.stagingMix) {
+      await stagingMixStep({ api: this.api, record: this.record, task: this.plan.stagingMix, nonce: this.plan.nonce, sample, now,
+        faultInProgress: this.supervisor.faultInProgress, retry: (current, at) => this.boardRetry(current, at),
+        note: (kind, data) => this.timeline.add(kind, { taskId: this.plan.taskId, ...data }) });
+    }
+    if (isRewakeWorkload(this.plan.workload)) {
+      await rewakeStep({ api: this.api, record: this.record, plan: this.plan, issueId: this.record.issueId, agentId: this.lab.agents[this.plan.adapter].id,
+        sample, now, boardMayAct: this.boardMayAct(sample), note: (kind, data) => this.timeline.add(kind, { taskId: this.plan.taskId, ...data }) });
     }
   }
 
@@ -978,6 +1065,18 @@ export class TaskObserver {
     return children;
   }
 
+  /** H2: the owner at rest and every run's terminal state (an `issue_reassigned` cancel is the staging failure). */
+  private async collectHandoff(issueId: string, issue: Json | null | undefined): Promise<NonNullable<OracleArtifacts["handoff"]>> {
+    const runs = await this.api.get<Json[]>(`/api/issues/${issueId}/runs`).catch(() => null);
+    const text = (value: unknown) => typeof value === "string" ? value : null;
+    return {
+      assigneeAgentId: text(issue?.assigneeAgentId), assigneeUserId: text(issue?.assigneeUserId),
+      createdByUserId: text(issue?.createdByUserId),
+      executionBlocker: Boolean(issue?.executionBlocker), activeRecoveryAction: Boolean(issue?.activeRecoveryAction),
+      runs: Array.isArray(runs) ? runs.map(toRunSample).map(run => ({ id: run.id, status: run.status, errorCode: run.errorCode })) : null,
+    };
+  }
+
   async collectArtifacts(): Promise<OracleArtifacts> {
     const definition = this.definition;
     const issueId = this.record.issueId!;
@@ -988,7 +1087,7 @@ export class TaskObserver {
       const document = await this.api.get<Json>(`/api/issues/${issueId}/documents/${key}`).catch(() => null);
       documents[key] = typeof document?.body === "string" ? document.body : null;
     }
-    const comments = await this.api.get<Json[]>(`/api/issues/${issueId}/comments`).catch(() => []);
+    const comments = await this.api.get<Json[]>(`/api/issues/${issueId}/comments`).catch(() => null);
     const workspacePath = await this.workspacePath();
     const snapshotPath = this.record.preFaultWorkspacePath ?? workspacePath;
     if (snapshotPath && this.record.preFaultFiles) {
@@ -1039,8 +1138,14 @@ export class TaskObserver {
       ...(this.plan.workload === "G1" ? { approvals: await this.collectApprovals(issueId) } : {}),
       ...(this.plan.workload === "H1" ? await this.finalPauseCheck(issueId) : {}),
       ...(this.record.governance ? { governance: this.record.governance } : {}),
-      ...(this.plan.workload === "Q1" || this.plan.workload === "Q4" ? { question: await collectQuestionArtifacts(this.api, issueId, this.record) } : {}),
+      ...(this.plan.workload === "Q1" || this.plan.workload === "Q4" || this.plan.workload === "W2Q" ? { question: await collectQuestionArtifacts(this.api, issueId, this.record) } : {}),
+      ...(isRewakeWorkload(this.plan.workload) ? { rewake: await collectRewakeArtifacts(this.api, issueId, this.record) } : {}),
+      // The task's runs, for the shape checks (`no_failed_attempt`, the long turn's own evidence).
+      runs: await this.api.get<Json[]>(`/api/issues/${issueId}/runs`, 10_000).then(rows => (rows ?? []).map(run => ({ id: String(run.runId ?? run.id),
+        status: String(run.status), errorCode: run.errorCode ?? null, createdAt: run.createdAt ?? null, finishedAt: run.finishedAt ?? null }))).catch(() => []),
       ...(this.journey ? { journey: await this.journey.collect(issueId).finally(() => this.journey!.close()) } : {}),
+      ...(this.plan.workload === "H2" ? { handoff: await this.collectHandoff(issueId, issue) } : {}),
+      ...(this.plan.stagingMix ? { stagingMix: collectStagingMixArtifacts(this.record, comments) } : {}),
     };
   }
 
