@@ -11,6 +11,7 @@ const mockAgentService = vi.hoisted(() => ({
 const mockHeartbeatService = vi.hoisted(() => ({
   list: vi.fn(async () => []),
   buildRunOutputSilence: vi.fn(),
+  buildRunOutputSilences: vi.fn(),
   decorateActiveRunStatus: vi.fn(),
   getRunIssueSummary: vi.fn(),
   getActiveRunIssueSummaryForAgent: vi.fn(),
@@ -344,6 +345,7 @@ describe("agent live run routes", () => {
     });
     mockInstanceSettingsService.listCompanyIds.mockResolvedValue(["company-1"]);
     mockHeartbeatService.buildRunOutputSilence.mockResolvedValue(null);
+    mockHeartbeatService.buildRunOutputSilences.mockImplementation(async (runs: unknown[]) => runs.map(() => null));
     mockHeartbeatService.decorateActiveRunStatus.mockImplementation((run) => ({
       ...run,
       currentStatusMessage: null,
@@ -838,9 +840,9 @@ describe("agent live run routes", () => {
     expect(res.body).toHaveLength(50);
     expect(mockRunSecretRedactionRegistry.redactForRuns).toHaveBeenCalledTimes(1);
     expect(mockRunSecretRedactionRegistry.redactForRun).not.toHaveBeenCalled();
-    expect(mockHeartbeatService.buildRunOutputSilence).toHaveBeenCalledTimes(
-      50,
-    );
+    expect(mockHeartbeatService.buildRunOutputSilence).not.toHaveBeenCalled();
+    expect(mockHeartbeatService.buildRunOutputSilences).toHaveBeenCalledTimes(1);
+    expect(mockHeartbeatService.buildRunOutputSilences.mock.calls[0]![0]).toHaveLength(50);
   });
 
   it("treats explicit zero or invalid live run limit as the capped default", async () => {
@@ -1112,6 +1114,31 @@ describe("agent live run routes", () => {
     expect(res.status, JSON.stringify(res.body)).toBe(202);
     expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({ action: "agent:wake" }));
     expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(routeAgentId, expect.objectContaining({ manualUserWake: true }));
+  });
+
+  it.each([
+    ["heartbeat.task_required", "task_required", "Paperclip Runner requires a task"],
+    ["heartbeat.scheduling_suppressed", "wakeup_skipped", "Wakeup was skipped."],
+  ])("reports %s skipped wakeup receipt accurately for a taskless Paperclip Runner agent", async (receiptReason, expectedReason, expectedMessage) => {
+    mockAgentService.getById.mockResolvedValue({
+      id: routeAgentId,
+      companyId: "company-1",
+      adapterType: "paperclip_runner",
+      status: "active",
+    });
+    mockHeartbeatService.wakeup.mockImplementationOnce(async (_id: string, opts?: { onSkip?: (reason: string) => void }) => {
+      opts?.onSkip?.(receiptReason);
+      return null;
+    });
+    const res = await requestApp(await createApp(), url => request(url)
+      .post(`/api/agents/${routeAgentId}/wakeup`)
+      .send({ source: "on_demand", triggerDetail: "manual" }));
+    expect(res.status, JSON.stringify(res.body)).toBe(202);
+    expect(res.body).toMatchObject({
+      status: "skipped",
+      reason: expectedReason,
+      message: expect.stringContaining(expectedMessage),
+    });
   });
 
   describe("exact native model-rejected review retry", () => {
