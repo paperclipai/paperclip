@@ -1363,6 +1363,12 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
    them live by writing the tokens on :root. Keep timing here, in tokens — the
    components only add class names.
    ──────────────────────────────────────────────────────────────────────── */
+@media (prefers-reduced-motion: no-preference) {
+  .onboarding-subscription-reveal {
+    animation: tc-fade-rise var(--onboarding-motion-card-enter) ease-out;
+  }
+}
+
 @keyframes tc-fade-rise {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: none; }
