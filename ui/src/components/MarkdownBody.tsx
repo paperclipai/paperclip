@@ -163,13 +163,24 @@ function MarkdownIssueLink({
   const queryClient = useQueryClient();
   const chatReference = useCoordinatorChatReference(issuePathId);
   const [engaged, setEngaged] = useState(false);
+  const [linkNode, setLinkNode] = useState<HTMLAnchorElement | null>(null);
+  // A transcript can mention dozens of tasks. Fetch a mention's status only once
+  // it nears the viewport (or is hovered/focused), so a long thread pays for the
+  // links the reader reaches, not for every link it contains.
+  useEffect(() => {
+    if (engaged || !linkNode || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) setEngaged(true);
+    }, { rootMargin: "200px" });
+    observer.observe(linkNode);
+    return () => observer.disconnect();
+  }, [engaged, linkNode]);
   const { data, error } = useQuery({
     queryKey: queryKeys.issues.detail(issuePathId),
-    // A transcript can mention dozens of tasks. Their full detail projections
-    // are hover information, not prerequisites for reading this conversation.
     enabled: engaged && (!chatReference || documentLink),
     placeholderData: getCachedIssueDetail(queryClient, issuePathId),
-    queryFn: () => issuesApi.get(issuePathId),
+    // Forward the signal so a mention that unmounts mid-read cancels it.
+    queryFn: ({ signal }) => issuesApi.get(issuePathId, { signal }),
     staleTime: 60_000,
     // A private issue 404s on direct fetch (indistinguishable from deleted, by
     // design). Don't burn retries on it — settle straight to the locked chip.
@@ -219,6 +230,7 @@ function MarkdownIssueLink({
 
   return (
     <Link
+      ref={setLinkNode}
       to={href}
       data-mention-kind="issue"
       disableIssueQuicklook={pending}
