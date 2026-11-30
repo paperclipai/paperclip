@@ -195,8 +195,8 @@ test.describe("Onboarding wizard", () => {
     await source.waitFor({ timeout: 30_000 });
     await source.click();
 
-    const cardInstruction = page.getByText("then come back and enter authorization code");
-    const authorizationLink = page.getByRole("link", { name: /^Sign in to / });
+    const cardInstruction = page.getByText("Return to this window and enter the authorization code.");
+    const authorizationLink = page.getByRole("link", { name: "Sign in", exact: true });
 
     await expect(cardInstruction).toBeVisible({ timeout: 30_000 });
     await expect(authorizationLink).toBeVisible({ timeout: 15_000 });
