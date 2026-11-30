@@ -53,6 +53,12 @@ it("holds each label for its reading time, at least five-sixths of a second", ()
   expect(startupLabelHoldMs(null)).toBe(0);
 });
 
+it("shows the current stage at once when the line first appears", () => {
+  vi.useFakeTimers();
+  const { result } = renderHeldLabel("Preparing workspace");
+  expect(result.current).toBe("Preparing workspace");
+});
+
 it("shows a new stage once it has stayed current for the show delay", () => {
   vi.useFakeTimers();
   const { result, rerender } = renderHeldLabel("Getting ready");

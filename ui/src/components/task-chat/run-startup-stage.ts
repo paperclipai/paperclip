@@ -54,6 +54,8 @@ function heldLabelWaitMs(label: string | null, since: number, shown: string | nu
  * the last label is still held so that it can be read.
  */
 export function useHeldLabel(label: string | null): string | null {
+  // The first label shows at once: a task opened during startup may show a stage that has been current for a while,
+  // and the default in its place, `Thinking`, would be wrong.
   const [shown, setShown] = useState(label);
   const shownAtRef = useRef(Date.now());
   // When the current label value first arrived.
