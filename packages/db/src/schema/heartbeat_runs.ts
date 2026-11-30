@@ -301,6 +301,18 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, sql`(${table.contextSnapshot} -> 'paperclipIssue' ->> 'id')`, table.createdAt.desc())
       .concurrently(),
     // Match creation provenance precedence, including empty legacy IDs.
+    budgetUnfinishedIdx: index("heartbeat_runs_budget_unfinished_idx")
+      .on(table.companyId)
+      .where(sql`(${table.costAccountingPending} or coalesce(${table.usageJson}->>'accountingLateReceiptPending', 'false') = 'true')`)
+      .concurrently(),
+    treeHoldResumeStateIdx: index("heartbeat_runs_tree_hold_resume_state_idx")
+      .on(table.status, sql`(${table.resultJson}->'treeHoldResume'->>'state')`)
+      .where(sql`(${table.resultJson}->'treeHoldResume'->>'state') is not null`)
+      .concurrently(),
+    budgetStartupCancellationIdx: index("heartbeat_runs_budget_startup_cancellation_idx")
+      .on(table.companyId)
+      .where(sql`jsonb_typeof(${table.resultJson}->'startupCancellation'->'budgetEnforcement') = 'object'`)
+      .concurrently(),
     companyOriginIssueIdx: index("heartbeat_runs_company_origin_issue_idx")
       .on(table.companyId, sql`coalesce(
         ${table.nativeIssueId}::text,
