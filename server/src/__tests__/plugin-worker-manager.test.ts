@@ -408,6 +408,7 @@ describe("plugin-worker-manager stderr failure context", () => {
           agentId: "agent-1",
           runId: "run-1",
           companyId: "company-a",
+          authenticationSource: "agent_jwt",
         },
         renderEnvironment: null,
       })).resolves.toEqual({
@@ -524,6 +525,7 @@ describe("plugin-worker-manager stderr failure context", () => {
           agentId: "agent-1",
           runId: "run-1",
           companyId: "company-a",
+          authenticationSource: "agent_jwt",
         },
         renderEnvironment: null,
       })).rejects.toMatchObject({
@@ -573,6 +575,7 @@ describe("plugin-worker-manager stderr failure context", () => {
           agentId: "agent-1",
           runId: "run-1",
           companyId: "company-a",
+          authenticationSource: "agent_jwt",
         },
         renderEnvironment: null,
       })).rejects.toMatchObject({
@@ -715,6 +718,7 @@ describe("plugin host company context guards", () => {
             agentId: "agent-1",
             runId: "run-1",
             companyId: "company-a",
+            authenticationSource: "agent_jwt",
           },
           renderEnvironment: null,
         })).rejects.toMatchObject({
