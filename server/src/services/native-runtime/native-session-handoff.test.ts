@@ -77,4 +77,21 @@ describe("renderNativeSessionHandoff", () => {
       expect.objectContaining({ id: "c-own", author: "agent", authorAgentId: "agent-self", body: "OWN REPLY" }),
     ]));
   });
+
+  it("points a fresh session at harness-neutral AGENT_HOME memory", () => {
+    const packet = renderNativeSessionHandoff({
+      issueId: "issue-switch",
+      generation: null,
+      omittedEntriesAtLeast: 0,
+      entries: [{ kind: "original_request", id: "c-user", body: "Continue on the backup harness.", author: "user" }],
+    });
+    const lines = packet.split("\n");
+    expect(lines[0]).toBe("## Fresh session handoff");
+    expect(packet).not.toContain("\n\n");
+    const guidance = lines.find(line => line.startsWith("Built-in harness memory"));
+    expect(guidance).toContain("AGENT_HOME");
+    expect(guidance).toContain("MEMORY.md");
+    expect(lines.indexOf(guidance!)).toBe(lines.length - 2);
+    expect(JSON.parse(lines.at(-1)!).schema).toBe("paperclip.native-session-handoff.v1");
+  });
 });
