@@ -3761,14 +3761,24 @@ export function agentRoutes(
       const type = req.params.type as string;
       await assertCanCreateAgentsForCompany(req, companyId);
       const environmentId = asNonEmptyString(req.query.environmentId);
+      // A plugin environment hosts the sign-in on an agent's own computer,
+      // where a subscription adapter runs through the Paperclip runner. The
+      // signal reads only host-local state, which says nothing about that
+      // computer, so it answers "unknown" there rather than refusing the
+      // environment.
+      const onAgentComputer = environmentId
+        ? (await environmentsSvc.getById(environmentId))?.driver === "plugin"
+        : false;
       if (environmentId) {
-        await assertAdapterTestEnvironmentForCompany(companyId, environmentId, type);
+        await assertAdapterTestEnvironmentForCompany(companyId, environmentId, onAgentComputer ? "paperclip_runner" : type);
       }
       res.setHeader("Cache-Control", "no-store");
 
       let status: AdapterAuthSignal = "unknown";
       try {
-        if (type === "claude_local") {
+        if (onAgentComputer) {
+          // Stays "unknown"; see above.
+        } else if (type === "claude_local") {
           status = await evaluateClaudeAuthSignal(req, companyId, environmentId);
         } else if (type === "codex_local") {
           status = await evaluateCodexAuthSignal(req, companyId, environmentId);

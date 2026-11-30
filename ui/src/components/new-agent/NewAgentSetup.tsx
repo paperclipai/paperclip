@@ -30,7 +30,7 @@ import type {
   Agent,
   EnvBinding,
 } from "@paperclipai/shared";
-import { ADAPTER_AUTH_MISSING_CHECK_CODE, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
+import { ADAPTER_AUTH_MISSING_CHECK_CODE, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { agentsApi } from "@/api/agents";
 import { ApiError } from "@/api/client";
@@ -370,13 +370,10 @@ function Setup({
       && transition.environmentId === environmentId && transition.runner === defaultRunner) return;
     resetTest();
   }, [companyId, environmentId, runner === "auto" ? defaultRunner : undefined]);
-  const sandboxProvider =
-    typeof environment?.config?.provider === "string"
-      ? environment.config.provider
-      : "";
-  const canLogin =
-    environment?.driver === "sandbox" &&
-    caps.data?.sandboxProviders?.[sandboxProvider]?.supportsLoginPty === true;
+  // A plugin environment hosts the sign-in on this agent's own computer, which
+  // the draft prepares before the connection step is enabled (`ready`).
+  const loginOnComputer = environment?.driver === "plugin";
+  const canLogin = environmentSupportsLoginPty(environment, caps.data, connectionAdapter ?? adapterType);
   const envKey =
     isKimi ? "KIMI_API_KEY" : SETUP_CREDENTIAL_KEYS[adapterType] ?? providerKeys[provider] ?? "API_KEY";
   const savedKey = userSecrets.data?.find(
@@ -978,7 +975,7 @@ function Setup({
             {environmentError}
           </p>
         )}
-        {preparingComputer && <p role="status" className="text-sm text-muted-foreground">Preparing your agent computer…</p>}
+        {preparingComputer && <p role="status" className="text-sm text-muted-foreground">Preparing your agent's computer…</p>}
         {created?.lifecycleError && <div className="space-y-2">
           <p role="alert" className="text-sm text-destructive">{created.lifecycleError}</p>
           <Button disabled={busy} onClick={() => {
@@ -1073,6 +1070,8 @@ function Setup({
                       adapterType={connectionAdapter}
                       environmentId={environmentId}
                       canLogin={canLogin}
+                      requiresAgent={loginOnComputer}
+                      agentId={loginOnComputer ? created?.id : undefined}
                       localEnvironment={environment?.driver === "local"}
                       advancedConnection={{
                         value: aiBinding,

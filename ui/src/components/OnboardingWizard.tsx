@@ -5,6 +5,7 @@ import { useQueryView } from "@/components/QueryView";
 import type { AgentRunner, AgentRunnerChoice } from "@paperclipai/shared";
 import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualify-claude-setup";
 import { blocksAgentCreate, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
+import { agentComputerHostsLogin } from "../lib/agent-computer-login";
 import { agentHarnessType, agentRunner } from "@paperclipai/shared";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
 import { healthApi } from "@/api/health";
@@ -37,7 +38,7 @@ import type {
   Environment,
   InstanceSettings,
 } from "@paperclipai/shared";
-import { AGENT_ROLES, AGENT_ROLE_LABELS, ADAPTER_AUTH_MISSING_CHECK_CODE, resolveCloudTrialModel } from "@paperclipai/shared";
+import { AGENT_ROLES, AGENT_ROLE_LABELS, ADAPTER_AUTH_MISSING_CHECK_CODE, environmentSupportsLoginPty, resolveCloudTrialModel } from "@paperclipai/shared";
 import { AdapterLoginPanel, ModelDropdown } from "./AgentConfigForm";
 import {
   CONNECT_SOURCE_NAMES,
@@ -1171,9 +1172,9 @@ function OnboardingWizardInner({
   adapterSetupSelectionRef.current = adapterType === "codex_local" && runner === "auto" && resolvedLoginEnvironment?.driver === "sandbox"
     ? JSON.stringify([createdCompanyId, adapterType, runner, model, command, args, url, credentialMode, apiKey,
       selectedSavedKey, selectedApiKey?.binding, savedSubscription?.binding, resolvedLoginEnvironmentId, resolvedLoginEnvironment.config]) : "";
-  // Sandbox provider capabilities for the login pseudo-terminal gate, loaded
-  // only when the adapter declares a login capability — the same query the
-  // agent configuration form runs (AgentConfigForm.tsx:652-658).
+  // Environment capabilities for the login pseudo-terminal gate, loaded only
+  // when the adapter declares a login capability — the same query the agent
+  // configuration form runs.
   const { data: loginEnvironmentCapabilities } = useQuery({
     queryKey: createdCompanyId
       ? queryKeys.environments.capabilities(createdCompanyId)
@@ -1185,16 +1186,16 @@ function OnboardingWizardInner({
       effectiveOnboardingOpen &&
       step === 4,
   });
-  const loginEnvironmentProvider =
-    typeof resolvedLoginEnvironment?.config?.provider === "string"
-      ? resolvedLoginEnvironment.config.provider
-      : null;
-  const loginProviderSupportsPty =
-    loginEnvironmentProvider != null &&
-    loginEnvironmentCapabilities?.sandboxProviders?.[loginEnvironmentProvider]?.supportsLoginPty ===
-      true;
+  // The shared rule covers both login hosts: a temporary sandbox whose provider
+  // declares the capability, and a plugin environment whose driver does — an
+  // agent's own computer.
+  const loginProviderSupportsPty = environmentSupportsLoginPty(
+    resolvedLoginEnvironment,
+    loginEnvironmentCapabilities,
+    adapterType,
+  );
   // The same capability gate the agent configuration form uses to show its
-  // login panel (AgentConfigForm.tsx:1064), minus the form's fourth input — a
+  // login panel, minus the form's fourth input — a
   // full adapter test result. The cheap auth signal below stands in for that
   // input here, so this gate alone only decides whether the login mechanism
   // could ever apply to the current adapter and environment.
@@ -1228,11 +1229,65 @@ function OnboardingWizardInner({
 
   const canShowAdapterLogin = Boolean(
     adapterCaps.login != null &&
-      resolvedLoginEnvironment?.driver === "sandbox" &&
       resolvedLoginEnvironmentId &&
       createdCompanyId &&
       loginProviderSupportsPty,
   );
+  /**
+   * A plugin environment hosts the sign-in on an agent's own computer, so the
+   * login targets this step's agent rather than a temporary sandbox.
+   *
+   * That computer exists only once the agent's lifecycle has prepared it. The
+   * setup draft starts preparing as soon as its source and environment are
+   * saved, and holds at `verifying` until the hire — the state the login
+   * accepts. Until then the step shows the preparation instead of a sign-in
+   * that would be refused.
+   */
+  const loginRequiresAgent = canShowAdapterLogin && resolvedLoginEnvironment?.driver === "plugin";
+  const loginAgentId = createdAgentId ?? setupAgentId;
+  const loginAgentQuery = useQuery({
+    queryKey: queryKeys.agents.detail(loginAgentId ?? "none"),
+    queryFn: () => agentsApi.get(loginAgentId!, createdCompanyId!),
+    enabled: loginRequiresAgent && Boolean(loginAgentId) && credentialMode !== "api"
+      && effectiveOnboardingOpen && step === 4,
+    refetchInterval: (query) => {
+      // Polls until the computer can host the login, and pauses on a failed
+      // preparation, which waits for the Retry below.
+      const agent = query.state.data;
+      return agent && (agent.lifecycleError || agentComputerHostsLogin(agent, resolvedLoginEnvironmentId,
+        instanceSettingsForLogin?.defaultEnvironmentId ?? null)) ? false : 1000;
+    },
+  });
+  const loginAgent = loginAgentQuery.data?.id === loginAgentId ? loginAgentQuery.data : null;
+  const loginComputerHosts = Boolean(loginAgent && agentComputerHostsLogin(
+    loginAgent, resolvedLoginEnvironmentId, instanceSettingsForLogin?.defaultEnvironmentId ?? null));
+  // Readiness is latched per agent and environment. Each change to the draft's
+  // configuration — a model pick, the subscription binding saved at the end of
+  // the sign-in — sends it back through preparation of the same computer, and
+  // that must not replace a sign-in already on screen with the wait.
+  const loginComputerKey = loginRequiresAgent && loginAgentId
+    ? JSON.stringify([loginAgentId, resolvedLoginEnvironmentId]) : null;
+  const [preparedLoginComputer, setPreparedLoginComputer] = useState<string | null>(null);
+  useEffect(() => {
+    if (loginComputerHosts && loginComputerKey) setPreparedLoginComputer(loginComputerKey);
+  }, [loginComputerHosts, loginComputerKey]);
+  const loginComputerReady = !loginRequiresAgent || loginComputerHosts
+    || (loginComputerKey !== null && preparedLoginComputer === loginComputerKey);
+  const loginComputerError = loginRequiresAgent && !loginComputerReady ? loginAgent?.lifecycleError ?? null : null;
+  const [retryingLoginComputer, setRetryingLoginComputer] = useState(false);
+  async function retryLoginComputer() {
+    if (!loginAgent || !createdCompanyId || retryingLoginComputer) return;
+    setRetryingLoginComputer(true);
+    try {
+      const agent = await agentsApi.retryLifecycle(loginAgent.id, createdCompanyId);
+      queryClient.setQueryData(queryKeys.agents.detail(agent.id), agent);
+      setError(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not retry preparing your agent's computer.");
+    } finally {
+      setRetryingLoginComputer(false);
+    }
+  }
   // The cheap signal, re-read whenever the adapter type or the resolved login
   // environment changes (both are part of the query key). It reports whether
   // the host already holds a usable credential, with no adapter environment
@@ -1517,7 +1572,10 @@ function OnboardingWizardInner({
   */
   const connectCollapsed =
     connectPhase !== "idle" && connectPhase !== "unwindRow" && sourceSelected;
-  const connectProgress = sourceSelected && !setupPrepared && !createdAgentId && !setupError ? "Creating your agent…" : adapterEnvLoading ? "Testing connection…" : loading ? "Connecting…" : null;
+  // A sign-in on the agent's own computer waits for that computer. A saved
+  // subscription needs no sign-in, so the hire does not wait for it here.
+  const loginComputerPreparing = connectStepNeedsLogin && !loginComputerReady && !loginComputerError;
+  const connectProgress = sourceSelected && !setupPrepared && !createdAgentId && !setupError ? "Creating your agent…" : loginComputerPreparing ? "Preparing your agent's computer…" : adapterEnvLoading ? "Testing connection…" : loading ? "Connecting…" : null;
   const connectHasCard = credentialMode === "api" || connectStepNeedsLogin || connectStepHasNoSandbox || Boolean(connectProgress);
   const connectCardLive =
     connectHasCard &&
@@ -3413,7 +3471,15 @@ function OnboardingWizardInner({
                           setModel("");
                         }}>Use a different API key</Button>}
                       </OnboardingLoginCard>
+                    ) : connectStepNeedsLogin && loginComputerError ? (
+                      <div className="space-y-2">
+                        <p role="alert" className="text-sm text-destructive">{loginComputerError}</p>
+                        <Button type="button" variant="outline" disabled={retryingLoginComputer} onClick={() => void retryLoginComputer()}>
+                          Retry preparation
+                        </Button>
+                      </div>
                     ) : connectStepNeedsLogin &&
+                      loginComputerReady &&
                       createdCompanyId &&
                       resolvedLoginEnvironmentId ? (
                       /* The same panel the agent configuration form shows after
@@ -3424,10 +3490,12 @@ function OnboardingWizardInner({
                          No "Use saved login" control: the hire step already
                          applies a stored login on its own. */
                       <AdapterLoginPanel
-                        key={`${adapterType}:${resolvedLoginEnvironmentId}`}
+                        key={`${adapterType}:${resolvedLoginEnvironmentId}:${loginRequiresAgent ? loginAgentId : ""}`}
                         companyId={createdCompanyId}
                         adapterType={adapterType}
                         environmentId={resolvedLoginEnvironmentId}
+                        requiresAgent={loginRequiresAgent}
+                        agentId={loginRequiresAgent ? loginAgentId ?? undefined : undefined}
                         chrome="onboarding"
                         aiConnection={managedSubscriptionIntent}
                         autoStart

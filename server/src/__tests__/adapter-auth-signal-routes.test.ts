@@ -251,6 +251,59 @@ describe("adapter auth-signal route", () => {
     expect(mockEvaluateCodexCredentialReadiness).not.toHaveBeenCalled();
   });
 
+  it.each(["claude_local", "codex_local"])(
+    "returns unknown for %s on a plugin environment without reading the host",
+    async (type) => {
+      // A plugin environment hosts the sign-in on an agent's own computer. The
+      // host holds a ready login and the environment a token, and neither says
+      // anything about that computer.
+      mockEnvironmentService.getById.mockResolvedValue({
+        id: ENVIRONMENT_1,
+        companyId: COMPANY_1,
+        name: "Agent computer",
+        driver: "plugin",
+        status: "active",
+        config: { pluginKey: "computer-plugin", driverKey: "tasks", driverConfig: {} },
+        envVars: { CLAUDE_CODE_OAUTH_TOKEN: { type: "plain", value: "token" } },
+      });
+      mockEvaluateCodexCredentialReadiness.mockResolvedValue({
+        managed: true,
+        authMode: "subscription",
+        ready: true,
+        effectiveHome: "/tmp/codex-home",
+        sharedSourceHome: "/tmp/codex-shared-home",
+      });
+      const app = await createApp();
+
+      const res = await request(app).get(authSignalPath(COMPANY_1, type, ENVIRONMENT_1));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body).toEqual({ status: "unknown" });
+      expect(mockEvaluateCodexCredentialReadiness).not.toHaveBeenCalled();
+      expect(mockSecretService.resolveEnvBindings).not.toHaveBeenCalled();
+      expect(mockSecretService.readClaudeOAuthUserSecretStatus).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects a plugin environment that belongs to another company", async () => {
+    mockEnvironmentService.getById.mockResolvedValue({
+      id: ENVIRONMENT_1,
+      companyId: OTHER_COMPANY,
+      name: "Agent computer",
+      driver: "plugin",
+      status: "active",
+      config: { pluginKey: "computer-plugin", driverKey: "tasks", driverConfig: {} },
+      envVars: {},
+    });
+    mockEnvironmentService.listBoundCompanyIds.mockResolvedValue([OTHER_COMPANY]);
+    const app = await createApp();
+
+    const res = await request(app).get(authSignalPath(COMPANY_1, "claude_local", ENVIRONMENT_1));
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe("environment_company_mismatch");
+  });
+
   it("returns present for codex_local on a sandbox environment that holds its own API key", async () => {
     mockEnvironmentService.getById.mockResolvedValue({
       id: ENVIRONMENT_1,
