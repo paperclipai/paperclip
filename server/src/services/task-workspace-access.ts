@@ -12,6 +12,7 @@ import { ProjectAccessDeniedError } from "./project-access-denial.js";
 import { taskWorkspaceSelectionSchema, type TaskWorkspaceSelection } from "@paperclipai/shared";
 import { taskWorkspaceSelectableCondition } from "./task-workspace-selection.js";
 import { heartbeatRunIsControllerOnly } from "./heartbeat/external-provider.js";
+import type { executionWorkspaceService } from "./execution-workspaces.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -178,6 +179,62 @@ export async function assertAssigneeCanAccessTaskProject(
       { code: "agent_not_assignable", reason: "assignee_lacks_project_access", companyId, assigneeAgentId },
     );
   }
+}
+
+type TaskUpdateWorkspaces = Pick<ReturnType<typeof executionWorkspaceService>,
+  "prepareTaskWorkspaceUpdate" | "reconcileProjectWorkspaceForProjectMove">;
+
+export async function assertAssigneeCanAccessTaskUpdate(
+  db: Db,
+  input: {
+    companyId: string; issueId: string; assigneeAgentId: string;
+    update: Partial<Pick<typeof issues.$inferInsert, "projectId" | "executionWorkspaceId" | "projectWorkspaceId"
+      | "executionWorkspacePreference" | "executionWorkspaceSettings" | "assigneeAdapterOverrides" | "executionPolicy">>;
+  },
+  deps: {
+    workspaces: TaskUpdateWorkspaces;
+    isolatedWorkspacesEnabled: () => Promise<boolean>;
+    resolveStoppingRun: () => Promise<{ id: string; runtimeMode?: string | null } | null>;
+  },
+) {
+  const { projectId, assigneeAdapterOverrides, executionPolicy, ...workspaceUpdate } = input.update;
+  const changesBinding = projectId !== undefined || Object.values(workspaceUpdate).some(value => value !== undefined);
+  const isolatedWorkspacesEnabled = changesBinding && await deps.isolatedWorkspacesEnabled();
+  const stoppingRun = changesBinding ? await deps.resolveStoppingRun() : null;
+  const workspaceFields = Object.fromEntries(Object.entries(isolatedWorkspacesEnabled
+    ? workspaceUpdate : { projectWorkspaceId: workspaceUpdate.projectWorkspaceId })
+    .filter(([, value]) => value !== undefined)) as typeof workspaceUpdate;
+  const explicitWorkspaceFieldsChanged = Object.keys(workspaceFields).length > 0;
+  const excludeRunIds = stoppingRun?.runtimeMode === "native" ? [stoppingRun.id, null] : [stoppingRun?.id ?? null];
+  await db.transaction(async tx => {
+    const [task] = await tx.select().from(issues)
+      .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)));
+    if (!task) return;
+    const nextProjectId = projectId === undefined ? task.projectId : projectId;
+    for (const [index, excludeRunId] of excludeRunIds.entries()) {
+      let binding: Partial<typeof issues.$inferInsert>;
+      try {
+        binding = explicitWorkspaceFieldsChanged
+          ? await deps.workspaces.prepareTaskWorkspaceUpdate({
+            companyId: task.companyId, issueId: task.id, patch: workspaceFields, excludeRunId,
+          }, tx)
+          : nextProjectId !== task.projectId
+            ? await deps.workspaces.reconcileProjectWorkspaceForProjectMove({
+              companyId: task.companyId, task, nextProjectId, assigneeAgentId: input.assigneeAgentId,
+              assigneeAdapterOverrides: assigneeAdapterOverrides !== undefined ? assigneeAdapterOverrides : task.assigneeAdapterOverrides,
+              executionPolicy: executionPolicy !== undefined ? executionPolicy : task.executionPolicy,
+              isolatedWorkspacesEnabled, excludeRunId,
+            }, tx)
+            : {};
+      } catch (error) {
+        if (index > 0) continue;
+        throw error;
+      }
+      await assertAssigneeCanAccessTaskProject(tx, {
+        ...task, ...workspaceFields, ...binding, projectId: nextProjectId, assigneeAgentId: input.assigneeAgentId,
+      } as typeof issues.$inferSelect);
+    }
+  });
 }
 
 async function assigneeRunsAreControllerOnly(db: Db | DbTransaction, companyId: string, agentId: string) {
