@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
@@ -13,6 +14,7 @@ import {
   issues,
   issueThreadInteractions,
   labels,
+  projects,
   scheduledBoardPosts,
 } from "@paperclipai/db";
 import {
@@ -1354,8 +1356,11 @@ export async function waitForBoardEvent(
       return existing[0]!;
     }
 
-    checkingInitial = false;
-    for (const ev of buffered) {
+    // Drain any events buffered during the initial query while keeping
+    // checkingInitial=true so newly arriving events keep buffering until we
+    // synchronously install resolveWaiter below (zero missed-event window).
+    while (buffered.length > 0) {
+      const ev = buffered.shift()!;
       if (
         await eventMatchesFiltersAndAccess(
           db,
@@ -1387,6 +1392,7 @@ export async function waitForBoardEvent(
       };
       const onAbort = () => finish(null);
       resolveWaiter = finish;
+      checkingInitial = false;
       const timer = setTimeout(() => finish(null), timeoutMs);
       opts.signal?.addEventListener("abort", onAbort, { once: true });
     });
@@ -1819,13 +1825,35 @@ export function createScheduledBoardPostsWorker(db: Db) {
                 row.message,
               );
               const status = row.postOnly ? "backlog" : "todo";
+              let issueVisibility: "open" | "private" =
+                ch.visibility === "private" ? "private" : "open";
+              if (ch.defaultProjectId && issueVisibility !== "private") {
+                const [projRow] = await tx
+                  .select({ visibility: projects.visibility })
+                  .from(projects)
+                  .where(
+                    and(
+                      eq(projects.id, ch.defaultProjectId),
+                      eq(projects.companyId, row.companyId),
+                    ),
+                  )
+                  .limit(1);
+                if (projRow?.visibility === "private") {
+                  issueVisibility = "private";
+                }
+              }
+              const newIssueId = randomUUID();
 
               const [createdIssue] = await tx
                 .insert(issues)
                 .values({
+                  id: newIssueId,
                   companyId: row.companyId,
                   channelId: ch.id,
                   projectId: ch.defaultProjectId ?? null,
+                  visibility: issueVisibility,
+                  privacyRootIssueId:
+                    issueVisibility === "private" ? newIssueId : null,
                   title,
                   description,
                   status,

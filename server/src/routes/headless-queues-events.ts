@@ -1,5 +1,6 @@
 import { Router, type Request, type Response } from "express";
-import type { Db } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
+import { channels, type Db } from "@paperclipai/db";
 import {
   parseDurationMs,
   type BoardEventType,
@@ -8,7 +9,10 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, notFound, unauthorized } from "../errors.js";
 import {
+  assertCanonicalIssueAccess,
+  assertChannelAccess,
   resolveHeadlessActor,
+  resolveHeadlessIssueReadCondition,
   resolveIssueByIdOrIdentifier,
   subscribeCompanyBoardEvents,
   type HeadlessActorContext,
@@ -121,6 +125,7 @@ async function resolveIssueAndActor(
   idOrIdentifier: string,
   deploymentMode: DeploymentMode | undefined,
   requiredAction: string,
+  canonicalAction: "issue:read" | "issue:comment" | "issue:mutate" = "issue:mutate",
 ): Promise<{ issue: Awaited<ReturnType<typeof resolveIssueByIdOrIdentifier>>; actor: HeadlessActorContext }> {
   if (!req.actor || req.actor.type === "none") {
     throw unauthorized("Authentication required");
@@ -147,6 +152,18 @@ async function resolveIssueAndActor(
     deploymentMode,
     requiredAction,
   });
+
+  await assertCanonicalIssueAccess(db, req, issue, canonicalAction);
+  if (issue.channelId) {
+    const [ch] = await db
+      .select()
+      .from(channels)
+      .where(eq(channels.id, issue.channelId))
+      .limit(1);
+    if (ch) {
+      await assertChannelAccess(db, ch, actor);
+    }
+  }
 
   return { issue, actor };
 }
@@ -178,7 +195,10 @@ export function headlessQueuesEventsRoutes(
     res.on("close", onClose);
 
     try {
-      const claimed = await claimTask(db, companyId, actor, req.body, ac.signal);
+      const readCondition = await resolveHeadlessIssueReadCondition(db, req);
+      const claimed = await claimTask(db, companyId, actor, req.body, ac.signal, {
+        readCondition,
+      });
       if (res.writableFinished || ac.signal.aborted) return;
       if (!claimed) {
         res.status(204).end();

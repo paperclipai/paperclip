@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -32,7 +32,7 @@ import {
   type SchemaBlock,
   type TaskClaimView,
 } from "@paperclipai/shared";
-import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
+import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import {
   appendBoardEvent,
@@ -235,6 +235,7 @@ export async function claimTask(
   actor: HeadlessActorContext,
   rawReq: unknown,
   signal?: AbortSignal,
+  opts?: { readCondition?: SQL },
 ): Promise<TaskClaimView | null> {
   const parsed = TaskClaimRequestSchema.parse(rawReq ?? {});
 
@@ -304,6 +305,16 @@ export async function claimTask(
           parsed.issueId,
           companyId,
         );
+        if (opts?.readCondition) {
+          const [readable] = await tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(and(eq(issues.id, resolved.id), opts.readCondition))
+            .limit(1);
+          if (!readable) {
+            throw notFound("Issue not found");
+          }
+        }
         await tx.execute(
           sql`SELECT id FROM issues WHERE id = ${resolved.id} AND company_id = ${companyId} FOR UPDATE`,
         );
@@ -477,6 +488,11 @@ export async function claimTask(
 
         if (projectIdFilter) {
           conditions.push(sql`i.project_id = ${projectIdFilter}`);
+        }
+        if (opts?.readCondition) {
+          conditions.push(
+            sql`EXISTS (SELECT 1 FROM issues WHERE issues.id = i.id AND ${opts.readCondition})`,
+          );
         }
 
         if (parsed.includeUntrusted !== true) {

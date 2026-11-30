@@ -787,7 +787,6 @@ describe("headless board CLI (pc)", () => {
 
   it("handles Commander --no-context boolean option in preAction and upCommand via program.parseAsync", async () => {
     const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-up-parse-"));
-    tempDirs.push(repoDir);
     execFileSync("git", ["init", "-q"], { cwd: repoDir });
 
     const prevCwd = process.cwd();
@@ -854,9 +853,10 @@ describe("headless board CLI (pc)", () => {
       };
 
       // Default (options.context === true from --no-context default): does not crash applyDataDirOverride and keeps .paperclip/context.json
+      const realRepoDir = fs.realpathSync(repoDir);
       const defaultRes = await runWithArgs(["node", "pc", "up", "--local"]);
-      expect(fs.realpathSync(path.dirname(defaultRes.paperclipContext!))).toBe(
-        fs.realpathSync(path.join(repoDir, ".paperclip")),
+      expect(path.dirname(defaultRes.paperclipContext!)).toBe(
+        path.join(realRepoDir, ".paperclip"),
       );
       expect(defaultRes.updateContextCalls).toHaveLength(1);
 
@@ -909,6 +909,7 @@ describe("headless board CLI (pc)", () => {
       else process.env.PAPERCLIP_INSTANCE_ID = prevInstance;
       if (prevPort === undefined) delete process.env.PORT;
       else process.env.PORT = prevPort;
+      fs.rmSync(repoDir, { recursive: true, force: true });
     }
   });
 });

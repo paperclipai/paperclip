@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { createHash, randomUUID } from "node:crypto";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   channels,
@@ -7,6 +7,7 @@ import {
   issueBatchIdempotencyKeys,
   issueRelations,
   issues,
+  projects,
 } from "@paperclipai/db";
 import {
   applyKvLabelMutation,
@@ -252,6 +253,11 @@ export async function createBatchIssuesPlan(
 
   const result = await db.transaction(async (tx) => {
     if (plan.idempotencyKey) {
+      // Serialize concurrent requests sharing the same (companyId, idempotencyKey)
+      // before reading or writing any tasks so losers never commit duplicates.
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext(${companyId}), hashtext(${plan.idempotencyKey}))`,
+      );
       const [existingIdemp] = await tx
         .select()
         .from(issueBatchIdempotencyKeys)
@@ -387,6 +393,30 @@ export async function createBatchIssuesPlan(
     const cursorByIssueId = new Map<string, string>();
     const keyByIssueId = new Map<string, string | null>();
 
+    // Pre-fetch private project visibility for all referenced projects
+    const referencedProjectIds = Array.from(
+      new Set(
+        resolvedTaskConfigs
+          .map((c) => c.projectId)
+          .filter((id): id is string => Boolean(id)),
+      ),
+    );
+    const privateProjectIds = new Set<string>();
+    if (referencedProjectIds.length > 0) {
+      const projRows = await tx
+        .select({ id: projects.id, visibility: projects.visibility })
+        .from(projects)
+        .where(
+          and(
+            eq(projects.companyId, companyId),
+            inArray(projects.id, referencedProjectIds),
+          ),
+        );
+      for (const p of projRows) {
+        if (p.visibility === "private") privateProjectIds.add(p.id);
+      }
+    }
+
     for (let i = 0; i < plan.tasks.length; i += 1) {
       const task = plan.tasks[i]!;
       const cfg = resolvedTaskConfigs[i]!;
@@ -400,13 +430,23 @@ export async function createBatchIssuesPlan(
           : task.blocks.length > 0
             ? formatBlocksAsFencedJson(task.blocks)
             : null;
+      const taskVisibility: "open" | "private" =
+        channel?.visibility === "private" ||
+        (cfg.projectId !== null && privateProjectIds.has(cfg.projectId))
+          ? "private"
+          : "open";
+      const taskIssueId = randomUUID();
+      const privacyRootIssueId = taskVisibility === "private" ? taskIssueId : null;
 
       const [inserted] = await tx
         .insert(issues)
         .values({
+          id: taskIssueId,
           companyId,
           projectId: cfg.projectId,
           channelId: channel?.id ?? null,
+          visibility: taskVisibility,
+          privacyRootIssueId,
           title: task.title,
           description,
           status: "todo",

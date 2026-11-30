@@ -19,6 +19,7 @@ import {
   issueRelations,
   issues,
   issueThreadInteractions,
+  projects,
 } from "@paperclipai/db";
 import {
   createChannelInputSchema,
@@ -40,7 +41,8 @@ import {
   type SchemaBlock,
   type ThreadDetailView,
 } from "@paperclipai/shared";
-import { badRequest, conflict } from "../errors.js";
+import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
+import { authorizationService } from "../services/authorization.js";
 import {
   logActivity,
   publishActivity,
@@ -58,6 +60,7 @@ import {
 } from "../services/headless-channels.js";
 import {
   appendBoardEvent,
+  assertCanonicalIssueAccess,
   assertChannelAccess,
   canAccessChannel,
   enforceHeadlessScopes,
@@ -66,6 +69,7 @@ import {
   loadHeadlessIssueViews,
   publishCommittedBoardEvent,
   resolveHeadlessActor,
+  resolveHeadlessIssueReadCondition,
   resolveIssueByIdOrIdentifier,
   resolveProjectReference,
   serializeCommentView,
@@ -203,7 +207,9 @@ export function headlessChannelsSchemasRoutes(
       });
 
       const view = await db.transaction(async (tx) => {
-        const ch = await ensureChannel(tx, companyId, actor, parsed.data);
+        const ch = await ensureChannel(tx, companyId, actor, parsed.data, {
+          allowUpdateExisting: true,
+        });
         const views = await buildChannelViews(tx, companyId, [ch]);
         return views[0]!;
       });
@@ -261,6 +267,7 @@ export function headlessChannelsSchemasRoutes(
         label: label.length > 0 ? label : undefined,
         after,
         limit,
+        readCondition: await resolveHeadlessIssueReadCondition(db, req),
       });
       res.json(page);
     },
@@ -272,6 +279,17 @@ export function headlessChannelsSchemasRoutes(
       deploymentMode,
       requiredAction: "label",
     });
+    await assertCanonicalIssueAccess(db, req, issue, "issue:mutate");
+    if (issue.channelId) {
+      const [ch] = await db
+        .select()
+        .from(channels)
+        .where(eq(channels.id, issue.channelId))
+        .limit(1);
+      if (ch) {
+        await assertChannelAccess(db, ch, actor);
+      }
+    }
     const updated = await mutateIssueKvLabels(
       db,
       issue.id,
@@ -388,6 +406,7 @@ export function headlessChannelsSchemasRoutes(
         deploymentMode,
         requiredAction: "post",
       });
+      await assertCanonicalIssueAccess(db, req, targetIssue, "issue:comment");
 
       let channelPath: string | null = null;
       if (targetIssue.channelId) {
@@ -658,6 +677,7 @@ export function headlessChannelsSchemasRoutes(
         deploymentMode,
         requiredAction: "tasks.create",
       });
+      await assertCanonicalIssueAccess(db, req, targetIssue, "issue:mutate");
 
       let channelPath: string | null = null;
       if (targetIssue.channelId) {
@@ -724,6 +744,15 @@ export function headlessChannelsSchemasRoutes(
           });
         }
         nextScope = b.scope as IssueScope;
+        if (targetIssue.conversationAgentId && nextScope !== "chat") {
+          throw unprocessable("Conversation issues must keep scope 'chat'");
+        }
+        if (!targetIssue.conversationAgentId && nextScope === "chat") {
+          throw unprocessable("Non-conversation issues cannot have scope 'chat'");
+        }
+        if (req.actor.type === "agent" && nextScope !== targetIssue.scope) {
+          throw forbidden("Agents cannot change issue scope");
+        }
       }
 
       let nextResultSchemaRef: string | null | undefined;
@@ -756,6 +785,21 @@ export function headlessChannelsSchemasRoutes(
                   b.projectId,
                 )
               : undefined;
+        if (nextProjectId) {
+          const projectDecision = await authorizationService(db).decide({
+            actor: req.actor,
+            action: "project:read",
+            resource: {
+              type: "project",
+              companyId: targetIssue.companyId,
+              projectId: nextProjectId,
+            },
+            scope: { projectId: nextProjectId },
+          });
+          if (!projectDecision.allowed) {
+            throw forbidden(projectDecision.explanation ?? "Project is private");
+          }
+        }
       }
 
       let nextAssigneeAgentId: string | null | undefined;
@@ -794,7 +838,25 @@ export function headlessChannelsSchemasRoutes(
         if (nextResultSchemaRef !== undefined) {
           updates.resultSchemaRef = nextResultSchemaRef;
         }
-        if (nextProjectId !== undefined) updates.projectId = nextProjectId;
+        if (nextProjectId !== undefined) {
+          updates.projectId = nextProjectId;
+          if (nextProjectId) {
+            const [projRow] = await tx
+              .select({ visibility: projects.visibility })
+              .from(projects)
+              .where(
+                and(
+                  eq(projects.id, nextProjectId),
+                  eq(projects.companyId, locked.companyId),
+                ),
+              )
+              .limit(1);
+            if (projRow?.visibility === "private") {
+              updates.visibility = "private";
+              updates.privacyRootIssueId = locked.privacyRootIssueId ?? locked.id;
+            }
+          }
+        }
         if (nextAssigneeAgentId !== undefined) {
           updates.assigneeAgentId = nextAssigneeAgentId;
         }
@@ -1064,9 +1126,11 @@ export function headlessChannelsSchemasRoutes(
         }
       }
 
+      const readCondition = await resolveHeadlessIssueReadCondition(db, req);
       const conditions = [
         eq(issues.companyId, companyId),
         isNull(issues.hiddenAt),
+        readCondition,
       ];
       if (channelIdsFilter) {
         conditions.push(inArray(issues.channelId, channelIdsFilter));
@@ -1133,11 +1197,17 @@ export function headlessChannelsSchemasRoutes(
         }
       }
 
+      const hasJsPostFilter =
+        readyFilter ||
+        Boolean(assigneeProfileFilter) ||
+        parsedLabelFilters.length > 0 ||
+        !channelIdsFilter;
       const candidateRows = await db
         .select()
         .from(issues)
         .where(and(...conditions))
-        .orderBy(desc(issues.createdAt), desc(issues.id));
+        .orderBy(desc(issues.createdAt), desc(issues.id))
+        .limit(hasJsPostFilter ? Math.max(limit * 5, 250) : limit);
 
       // Filter out issues in private/out-of-scope channels when listing across all channels
       let accessibleRows = candidateRows;
@@ -1253,6 +1323,7 @@ export function headlessChannelsSchemasRoutes(
         deploymentMode,
         requiredAction: "read",
       });
+      await assertCanonicalIssueAccess(db, req, targetIssue, "issue:read");
 
       if (targetIssue.channelId) {
         const [ch] = await db

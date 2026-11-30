@@ -36,6 +36,7 @@ import {
   type SchemaBlock,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, unauthorized } from "../errors.js";
+import { authorizationService, issueReadSqlCondition } from "./authorization.js";
 import { publishLiveEvent } from "./live-events.js";
 
 export type DbOrTx = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -464,6 +465,64 @@ export async function canAccessChannel(
     .limit(1);
 
   return Boolean(member);
+}
+
+export async function assertCanonicalIssueAccess(
+  db: Db,
+  req: Request,
+  issue: {
+    id: string;
+    companyId: string;
+    projectId: string | null;
+    parentId: string | null;
+    assigneeAgentId: string | null;
+    assigneeUserId: string | null;
+    status: string;
+  },
+  action: "issue:read" | "issue:comment" | "issue:mutate",
+): Promise<void> {
+  const access = authorizationService(db);
+  const resource = {
+    type: "issue" as const,
+    companyId: issue.companyId,
+    issueId: issue.id,
+    projectId: issue.projectId,
+    parentIssueId: issue.parentId,
+    assigneeAgentId: issue.assigneeAgentId,
+    assigneeUserId: issue.assigneeUserId,
+    status: issue.status,
+  };
+  const scope = {
+    issueId: issue.id,
+    projectId: issue.projectId,
+    parentIssueId: issue.parentId,
+    assigneeAgentId: issue.assigneeAgentId,
+    assigneeUserId: issue.assigneeUserId,
+  };
+  const readDecision = await access.decide({
+    actor: req.actor,
+    action: "issue:read",
+    resource,
+    scope,
+  });
+  if (!readDecision.allowed) {
+    throw notFound("Issue not found");
+  }
+  if (action !== "issue:read") {
+    const writeDecision = await access.decide({
+      actor: req.actor,
+      action,
+      resource,
+      scope,
+    });
+    if (!writeDecision.allowed) {
+      throw forbidden(writeDecision.explanation ?? "Forbidden");
+    }
+  }
+}
+
+export async function resolveHeadlessIssueReadCondition(db: Db, req: Request) {
+  return issueReadSqlCondition(db, req.actor);
 }
 
 export async function assertChannelAccess(

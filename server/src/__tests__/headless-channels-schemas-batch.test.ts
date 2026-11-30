@@ -17,6 +17,7 @@ import {
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
+import { issueRoutes } from "../routes/issues.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -673,5 +674,166 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
       })
       .expect(409);
     expect(conflictRes.body.code).toBe("idempotency_conflict");
+  });
+
+  it("6. enforces issue/project/channel privacy on headless and canonical routes, guards channel metadata updates, and serializes concurrent batch idempotency", async () => {
+    const app = express();
+    app.use(express.json());
+    app.use(
+      actorMiddleware(db, {
+        deploymentMode: "authenticated",
+        resolveSession: async (req) => {
+          const uid = req.header("x-test-user-id");
+          if (!uid) return null;
+          return {
+            session: { id: `sess-${uid}`, userId: uid },
+            user: { id: uid, name: uid, email: `${uid}@example.test` },
+          };
+        },
+      }),
+    );
+    app.use(
+      "/api",
+      headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }),
+    );
+    app.use("/api", issueRoutes(db, { deploymentMode: "authenticated" } as any));
+    app.use(errorHandler);
+
+    // 1. Private channel persists visibility='private' and stays invisible across both headless & canonical routes
+    await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "exec/secret", visibility: "private" })
+      .expect(201);
+
+    const secretPost = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ channel: "exec/secret", text: "Private board plan" })
+      .expect(201);
+
+    const [secretRow] = await db
+      .select({ visibility: issues.visibility })
+      .from(issues)
+      .where(eq(issues.id, secretPost.body.id));
+    expect(secretRow?.visibility).toBe("private");
+
+    // Non-member peerUserId gets 404 on headless & canonical issue reads and mutations
+    await request(app)
+      .get(`/api/issues/${secretPost.body.identifier}`)
+      .set("x-test-user-id", peerUserId)
+      .expect(404);
+    await request(app)
+      .get(`/api/issues/${secretPost.body.identifier}?view=thread`)
+      .set("x-test-user-id", peerUserId)
+      .expect(404);
+    await request(app)
+      .get(`/api/issues/${secretPost.body.identifier}`)
+      .set("x-test-user-id", peerUserId)
+      .set("sec-fetch-mode", "cors")
+      .expect(404);
+    await request(app)
+      .patch(`/api/issues/${secretPost.body.identifier}`)
+      .set("x-test-user-id", peerUserId)
+      .send({ labels: { leaked: "true" } })
+      .expect(404);
+    await request(app)
+      .post(`/api/issues/${secretPost.body.identifier}/comments`)
+      .set("x-test-user-id", peerUserId)
+      .send({ body: "Probe comment" })
+      .expect(404);
+    await request(app)
+      .patch(`/api/issues/${secretPost.body.identifier}/kv-labels`)
+      .set("x-test-user-id", peerUserId)
+      .send({ set: { probe: "1" } })
+      .expect(404);
+
+    const canonicalListRes = await request(app)
+      .get(`/api/companies/${companyId}/issues?scope=channel`)
+      .set("x-test-user-id", peerUserId)
+      .expect(200);
+    expect(canonicalListRes.body.map((r: { id: string }) => r.id)).not.toContain(
+      secretPost.body.id,
+    );
+
+    // 2. Standalone private issue & private-project issue cannot be read via ?view=thread or mutated via headless PATCH/comments
+    const [privateProject] = await db
+      .insert(projects)
+      .values({ companyId, name: "Secret Project", visibility: "private" })
+      .returning();
+    const [privIssue] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        projectId: privateProject!.id,
+        visibility: "private",
+        title: "Top secret task",
+        status: "todo",
+        scope: "board",
+        issueNumber: 9001,
+        identifier: "PRIV-9001",
+        createdByUserId: ownerUserId,
+        responsibleUserId: ownerUserId,
+      })
+      .returning();
+    privIssue!.privacyRootIssueId = privIssue!.id;
+    await db
+      .update(issues)
+      .set({ privacyRootIssueId: privIssue!.id })
+      .where(eq(issues.id, privIssue!.id));
+
+    await request(app)
+      .get(`/api/issues/${privIssue!.identifier}?view=thread`)
+      .set("x-test-user-id", peerUserId)
+      .expect(404);
+    await request(app)
+      .patch(`/api/issues/${privIssue!.identifier}`)
+      .set("x-test-user-id", peerUserId)
+      .send({ labels: { x: "y" } })
+      .expect(404);
+    await request(app)
+      .post(`/api/issues/${privIssue!.identifier}/comments`)
+      .set("x-test-user-id", peerUserId)
+      .send({ body: "Should fail", kvLabels: { a: "b" } })
+      .expect(404);
+
+    // 3. Non-creator/non-admin peer cannot overwrite open channel metadata via POST /channels
+    await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "team/ops", description: "Ops channel" })
+      .expect(201);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", peerUserId)
+      .send({ path: "team/ops", visibility: "private" })
+      .expect(403);
+
+    // 4. Concurrent batch requests with the same idempotencyKey create tasks only once
+    const concurrentPlan = {
+      channel: "team/ops",
+      idempotencyKey: "concurrent-batch-1",
+      tasks: [
+        { key: "a", title: "Task A" },
+        { key: "b", title: "Task B", needs: ["a"] },
+      ],
+    };
+    const [r1, r2] = await Promise.all([
+      request(app)
+        .post(`/api/companies/${companyId}/issues/batch`)
+        .set("x-test-user-id", ownerUserId)
+        .send(concurrentPlan),
+      request(app)
+        .post(`/api/companies/${companyId}/issues/batch`)
+        .set("x-test-user-id", ownerUserId)
+        .send(concurrentPlan),
+    ]);
+    expect([r1.status, r2.status].sort()).toEqual([200, 201]);
+    const opsIssues = await db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.title, "Task A")));
+    expect(opsIssues).toHaveLength(1);
   });
 });

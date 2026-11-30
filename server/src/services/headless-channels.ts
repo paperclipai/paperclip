@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   and,
   asc,
@@ -11,6 +12,7 @@ import {
   notInArray,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
@@ -20,11 +22,13 @@ import {
   channelAccessMembers,
   channels,
   companies,
+  companyMemberships,
   issueComments,
   issueLabels,
   issueRelations,
   issues,
   labels,
+  projects,
 } from "@paperclipai/db";
 import {
   channelQueueConfigSchema,
@@ -54,7 +58,7 @@ import {
   type IssueStatus,
   type SchemaBlock,
 } from "@paperclipai/shared";
-import { badRequest, notFound } from "../errors.js";
+import { badRequest, forbidden, notFound } from "../errors.js";
 import {
   logActivity,
   publishActivity,
@@ -304,6 +308,7 @@ export async function ensureChannel(
   companyId: string,
   actor: HeadlessActorContext,
   input: EnsureChannelInput | CreateChannelInput,
+  opts: { allowUpdateExisting?: boolean } = {},
 ): Promise<typeof channels.$inferSelect> {
   const normalized = normalizeChannelPathOrThrow(input.path, {
     allowSubtreePrefix: false,
@@ -415,15 +420,61 @@ export async function ensureChannel(
     await assertChannelAccess(dbOrTx, existing, actor);
   }
 
+  if (!opts.allowUpdateExisting) {
+    return existing;
+  }
+
   const updates: Partial<typeof channels.$inferInsert> = {};
-  if (input.description !== undefined) updates.description = input.description;
-  if (input.visibility !== undefined) updates.visibility = input.visibility;
-  if (resolvedDefaultProjectId !== undefined) {
+  if (input.description !== undefined && input.description !== existing.description) {
+    updates.description = input.description;
+  }
+  if (input.visibility !== undefined && input.visibility !== existing.visibility) {
+    updates.visibility = input.visibility;
+  }
+  if (
+    resolvedDefaultProjectId !== undefined &&
+    resolvedDefaultProjectId !== existing.defaultProjectId
+  ) {
     updates.defaultProjectId = resolvedDefaultProjectId;
   }
-  if (validatedQueueConfig !== undefined) updates.queueConfig = validatedQueueConfig;
+  if (
+    validatedQueueConfig !== undefined &&
+    JSON.stringify(validatedQueueConfig) !== JSON.stringify(existing.queueConfig ?? {})
+  ) {
+    updates.queueConfig = validatedQueueConfig;
+  }
 
   if (Object.keys(updates).length > 0) {
+    enforceHeadlessScopes(actor, {
+      action: "channels.manage",
+      channelPath: existing.path,
+    });
+    const isOwnerOrCreator =
+      actor.isInstanceAdmin ||
+      actor.principalType === "local_trusted" ||
+      (Boolean(actor.userId) && existing.createdByUserId === actor.userId) ||
+      (Boolean(actor.agentId) && existing.createdByAgentId === actor.agentId);
+    let canManage = isOwnerOrCreator;
+    if (!canManage && actor.userId && actor.principalType === "user") {
+      const [membership] = await dbOrTx
+        .select({ role: companyMemberships.membershipRole })
+        .from(companyMemberships)
+        .where(
+          and(
+            eq(companyMemberships.companyId, companyId),
+            eq(companyMemberships.principalType, "user"),
+            eq(companyMemberships.principalId, actor.userId),
+            eq(companyMemberships.status, "active"),
+            inArray(companyMemberships.membershipRole, ["owner", "admin"]),
+          ),
+        )
+        .limit(1);
+      canManage = Boolean(membership);
+    }
+    if (!canManage) {
+      throw forbidden("Only the channel creator or a company admin can update channel settings");
+    }
+
     updates.updatedAt = new Date();
     const [updated] = await dbOrTx
       .update(channels)
@@ -807,13 +858,30 @@ export async function createChannelPost(
     const identifier = `${companyRow!.issuePrefix}-${issueNumber}`;
     const scope: IssueScope = input.board ? "board" : "channel";
     const priority: IssuePriority = input.priority ?? "medium";
+    let issueVisibility: "open" | "private" =
+      channel.visibility === "private" ? "private" : "open";
+    if (projectId && issueVisibility !== "private") {
+      const [projRow] = await tx
+        .select({ visibility: projects.visibility })
+        .from(projects)
+        .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)))
+        .limit(1);
+      if (projRow?.visibility === "private") {
+        issueVisibility = "private";
+      }
+    }
+    const newIssueId = randomUUID();
+    const privacyRootIssueId = issueVisibility === "private" ? newIssueId : null;
 
     const [inserted] = await tx
       .insert(issues)
       .values({
+        id: newIssueId,
         companyId,
         projectId,
         channelId: channel.id,
+        visibility: issueVisibility,
+        privacyRootIssueId,
         title: resolvedTitle,
         description: resolvedDescription,
         status: requestedStatus,
@@ -919,6 +987,7 @@ export interface ListChannelThreadsQuery {
   label?: string | string[];
   after?: string;
   limit?: number;
+  readCondition?: SQL;
 }
 
 function toStringArray(val: string | string[] | undefined): string[] {
@@ -1013,6 +1082,7 @@ export async function listChannelThreads(
     eq(issues.companyId, companyId),
     inArray(issues.channelId, accessibleChannelIds),
     isNull(issues.hiddenAt),
+    ...(query.readCondition ? [query.readCondition] : []),
   ];
   if (statusFilters.length > 0) {
     issueConditions.push(inArray(issues.status, statusFilters));
@@ -1063,11 +1133,15 @@ export async function listChannelThreads(
     }
   }
 
-  const candidateRows = await db
+  const baseQuery = db
     .select()
     .from(issues)
     .where(and(...issueConditions))
     .orderBy(desc(issues.createdAt), desc(issues.id));
+  const candidateRows =
+    parsedLabelFilters.length === 0
+      ? await baseQuery.limit(limit)
+      : await baseQuery.limit(Math.max(limit * 4, 200));
 
   const views = await loadHeadlessIssueViews(db, candidateRows);
   const filteredViews =
