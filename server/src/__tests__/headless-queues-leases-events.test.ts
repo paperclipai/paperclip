@@ -322,8 +322,11 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     expect(claimRes.status).toBe(200);
     const claim1 = (await claimRes.json()) as TaskClaimView;
 
-    // Wait past 1s TTL WITHOUT running the lease expiry reconciler -> laptop-sleep-safe renew succeeds!
-    await new Promise((r) => setTimeout(r, 1150));
+    // Backdate claimLeaseExpiresAt past TTL WITHOUT running the lease expiry reconciler -> laptop-sleep-safe renew succeeds!
+    await db
+      .update(issues)
+      .set({ claimLeaseExpiresAt: new Date(Date.now() - 5_000) })
+      .where(eq(issues.id, task.id));
 
     const sleepRenewRes = await fetch(
       `${baseUrl}/api/issues/${task.id}/claim/renew`,
@@ -344,8 +347,11 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     expect(renewed.claimEpoch).toBe(claim1.claimEpoch);
     expect(renewed.claimToken).toBe(claim1.claimToken);
 
-    // Now let the renewed 1s lease expire AND run the lease expiry worker
-    await new Promise((r) => setTimeout(r, 1150));
+    // Backdate renewed lease past expiry AND run the lease expiry worker
+    await db
+      .update(issues)
+      .set({ claimLeaseExpiresAt: new Date(Date.now() - 5_000) })
+      .where(eq(issues.id, task.id));
     const worker = createClaimLeaseExpiryWorker(db);
     const expiredCount = await worker.expireDueClaimLeases();
     expect(expiredCount).toBe(1);
