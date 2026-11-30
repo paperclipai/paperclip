@@ -732,6 +732,7 @@ function OnboardingWizardInner({
   const [setupError, setSetupError] = useState(false);
   const [setupAttempt, setSetupAttempt] = useState(0);
   const preparingSetup = useRef(new Set<string>());
+  const earlySetupTried = useRef(new Set<string>());
   const [restoredSetup, setRestoredSetup] = useState<Agent | null>(null);
   const setupSave = useRef<Promise<unknown>>(Promise.resolve());
   const [createdCompanyGoalId, setCreatedCompanyGoalId] = useState<string | null>(
@@ -1390,6 +1391,56 @@ function OnboardingWizardInner({
   const connectStepReady = Boolean(setupPrepared || createdAgentId) && sourceSelected && !adapterEnvLoading && !savedKeys.loading && runnerDiscoveryReady && !browserSignInUnavailable && connectionModelReady;
 
   useEffect(() => {
+    if (step !== 3 || !createdCompanyId || !setupAgentId || createdAgentId || setupPrepared
+      || preparingSetup.current.has(createdCompanyId) || setupError) return;
+    const companyId = createdCompanyId;
+    const id = setupAgentId;
+    preparingSetup.current.add(companyId);
+    void agentsApi.get(id, companyId).then(agent => {
+      if (!stillTheSameCompany(companyId) || agent.id !== id || agent.companyId !== companyId
+        || agent.pauseReason !== "setup" || agent.metadata?.setupAdapterPending !== true) return;
+      if (agent.name !== AGENT_ROLE_LABELS[agent.role]) setAgentName(current => current.trim() ? current : agent.name);
+      setSetupPrepared(true);
+    }).catch(() => {}).finally(() => {
+      preparingSetup.current.delete(companyId);
+      setSetupAttempt(attempt => attempt + 1);
+    });
+  }, [step, createdCompanyId, setupAgentId, createdAgentId, setupPrepared, setupError]);
+
+  useEffect(() => {
+    if (step !== 3 || !createdCompanyId || !adapterRegistryLoaded || setupAgentId || createdAgentId
+      || setupPrepared || preparingSetup.current.has(createdCompanyId) || earlySetupTried.current.has(createdCompanyId)
+      || setupError) return;
+    const companyId = createdCompanyId;
+    earlySetupTried.current.add(companyId);
+    preparingSetup.current.add(companyId);
+    const id = crypto.randomUUID();
+    void (async () => {
+      if ((await agentsApi.list(companyId)).some(agent => agent.status !== "terminated")) return null;
+      const provisionalAdapter = disabledTypes.has("process") ? recommendedAdapters[0]?.type : "process";
+      if (!provisionalAdapter || !stillTheSameCompany(companyId)) return null;
+      setSetupAgentId(id);
+      return agentsApi.create(companyId, {
+        setupId: id, name: AGENT_ROLE_LABELS[agentRole], appearance: agentAppearance,
+        role: agentRole, adapterType: provisionalAdapter, adapterConfig: {},
+        metadata: { setupAdapterPending: true },
+        onboardingFirstAgent: true, runtimeConfig: buildNewAgentRuntimeConfig({ heartbeatEnabled: false }),
+      });
+    })().then(agent => {
+      if (!agent || !stillTheSameCompany(companyId)) return;
+      setSetupAgentId(agent.id);
+      if (agent.pauseReason !== "setup" && agent.status !== "pending_approval") setCreatedAgentId(agent.id);
+      setSetupPrepared(true);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
+    }).catch(() => {
+      if (stillTheSameCompany(companyId)) setSetupAgentId(current => current === id ? null : current);
+    }).finally(() => {
+      preparingSetup.current.delete(companyId);
+      setSetupAttempt(attempt => attempt + 1);
+    });
+  }, [step, createdCompanyId, adapterRegistryLoaded, setupAgentId, createdAgentId, setupPrepared, setupError]);
+
+  useEffect(() => {
     if (step !== 4 || !createdCompanyId || !agentName.trim() || !adapterRegistryLoaded
       || createdAgentId || setupPrepared || preparingSetup.current.has(createdCompanyId) || setupError
       || (!sourceSelected && setupNameConflict === JSON.stringify([createdCompanyId, agentName.trim().toLowerCase()]))) return;
@@ -1435,9 +1486,11 @@ function OnboardingWizardInner({
         if (!restoring && agent.name) setAgentName(current => current.trim() === agentName.trim() ? agent.name : current);
         if (restoring && agent.adapterConfig) {
           setRestoredSetup(agent);
-          setAgentName(agent.name);
-          setAgentRole(agent.role);
-          setAgentAppearance(resolveAgentAppearance(agent.appearance, agent.id));
+          if (!(agent.metadata?.setupAdapterPending === true && agentName.trim())) {
+            setAgentName(agent.name);
+            setAgentRole(agent.role);
+            setAgentAppearance(resolveAgentAppearance(agent.appearance, agent.id));
+          }
           const config = agent.adapterConfig;
           if (agent.metadata?.setupAdapterPending === true) {
             setRunner("auto");
@@ -2262,7 +2315,7 @@ function OnboardingWizardInner({
     return { ...runtimeConfig, ...(!existingAgent ? buildNewAgentRuntimeConfig({ heartbeatEnabled }) : {}), ...(binding ? { aiConnection: binding } : {}) };
   }
 
-  const setupSnapshot = step === 4 && setupPrepared && setupAgentId && !createdAgentId && !loading
+  const setupSnapshot = (step === 3 || step === 4) && setupPrepared && setupAgentId && !createdAgentId && !loading
     ? JSON.stringify({ name: agentName.trim() || AGENT_ROLE_LABELS[agentRole], appearance: agentAppearance,
       ...(sourceSelected && runnerDiscoveryReady ? {
         adapterType, runner,
@@ -2276,14 +2329,19 @@ function OnboardingWizardInner({
     if (!setupSnapshot || !setupAgentId || !createdCompanyId) return;
     const companyId = createdCompanyId;
     const id = setupAgentId;
-    setupSave.current = setupSave.current.catch(() => {}).then(async () => {
-      if (!stillTheSameCompany(companyId) || hiringAgentRef.current !== null) return;
-      await agentsApi.update(id, JSON.parse(setupSnapshot), companyId);
-    });
-    void setupSave.current.catch(cause => {
-      if (stillTheSameCompany(companyId)) setError(cause instanceof Error ? cause.message : "Could not save agent setup.");
-    });
-  }, [setupSnapshot, setupAgentId, createdCompanyId]);
+    const save = () => {
+      setupSave.current = setupSave.current.catch(() => {}).then(async () => {
+        if (!stillTheSameCompany(companyId) || hiringAgentRef.current !== null) return;
+        await agentsApi.update(id, JSON.parse(setupSnapshot), companyId);
+      });
+      void setupSave.current.catch(cause => {
+        if (stillTheSameCompany(companyId)) setError(cause instanceof Error ? cause.message : "Could not save agent setup.");
+      });
+    };
+    if (step !== 3) { save(); return; }
+    const timer = setTimeout(save, 400);
+    return () => clearTimeout(timer);
+  }, [setupSnapshot, setupAgentId, createdCompanyId, step]);
 
   async function runAdapterEnvironmentTest(
     adapterConfigOverride?: Record<string, unknown>,
