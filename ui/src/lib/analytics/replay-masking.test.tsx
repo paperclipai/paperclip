@@ -22,6 +22,8 @@ import { ChatConversationList } from "@/pages/apps/chat/ChatConversationList";
 import { VoiceTranscript } from "@/components/voice/VoiceTranscript";
 import { RunTranscriptView } from "@/components/transcript/RunTranscriptView";
 import { IssueQuicklookCard } from "@/components/IssueLinkQuicklook";
+import { ArtifactPreview } from "@/components/artifacts/ArtifactCard";
+import { DocumentCard } from "@/components/artifacts/RichArtifactCards";
 import * as CompanyContext from "@/context/CompanyContext";
 import * as MarkdownPlainText from "@/lib/markdown-plain-text";
 import { buildPostHogInitOptions } from "./product-analytics";
@@ -32,6 +34,7 @@ import {
   ANALYTICS_WORK_CONTENT_CLASS,
   REPLAY_WORK_CONTENT_ATTRIBUTE,
   maskReplayText,
+  cutKeepsRedaction,
   redactReplaySecrets,
   workContentClassForCompany,
 } from "./privacy";
@@ -87,7 +90,6 @@ function renderTaskPreview(description: string): string {
 const WORK_CONTENT_SURFACES: Array<{ file: string; content: string }> = [
   { file: "components/IssueLinkQuicklook.tsx", content: "data-slot=\"task-preview-description\"" },
   { file: "components/task-side-panel/TaskAttachmentPanel.tsx", content: "File is empty." },
-  { file: "components/artifacts/ArtifactCard.tsx", content: "{preview}" },
   { file: "components/artifacts/RichArtifactCards.tsx", content: "<PatchLines text={body} />" },
   { file: "components/artifacts/RichArtifactCards.tsx", content: "<ReactMarkdown" },
   { file: "components/artifacts/RichArtifactCards.tsx", content: "{columns.map(" },
@@ -95,6 +97,9 @@ const WORK_CONTENT_SURFACES: Array<{ file: string; content: string }> = [
 ];
 
 const MASKED_SURFACES: Array<{ file: string; content: string }> = [
+  // The server strips hyphens and underscores from this text and cuts it at
+  // 280 characters, so the board cannot find a credential in it.
+  { file: "components/artifacts/ArtifactCard.tsx", content: "{preview}" },
   { file: "components/LinkPreview.tsx", content: "{preview.title}" },
   { file: "components/LinkPreview.tsx", content: "{target.canonicalUrl}" },
   { file: "components/ExternalObjectPill.tsx", content: "{valueLabel}" },
@@ -648,6 +653,51 @@ describe("session replay text masking", () => {
         .toBe(`Use ${token} for the review.`);
     } finally {
       company.mockRestore();
+      document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
+    }
+  });
+
+  it("always masks the text preview on an artifact card", () => {
+    // `normalizePreviewText` on the server turns `glpat-AbC...` into
+    // `glpat AbC...` and cuts the text, so no token format matches it.
+    document.documentElement.setAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE, "visible");
+    try {
+      for (const previewText of ["Use glpat AbCdEfGhIjKlMnOpQr12 for the review.", "Ship the Q3 launch plan by Friday"]) {
+        const html = renderToStaticMarkup(
+          <ArtifactPreview artifact={{ mediaKind: "document", contentPath: null, title: "Notes", source: "document", previewText }} />,
+        );
+        expect(recordedTextOf(html, previewText.slice(0, 8))).toBe(stars(previewText));
+      }
+    } finally {
+      document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
+    }
+  });
+
+  it("says when a cut changes what the redaction masks before it", () => {
+    const lead = "Rotate the deploy credential before Friday. ";
+    const token = "ghp_abcdefghijklmnopqrstuvwxyz0123";
+    // The cut leaves `ghp_abcdef`, too short to match the GitHub format.
+    expect(cutKeepsRedaction(`${lead}${token} done`, lead.length + 10)).toBe(false);
+    // A credential that ends before the cut is masked either way.
+    expect(cutKeepsRedaction(`${lead}${token} and then tell the team`, lead.length + token.length + 8)).toBe(true);
+    expect(cutKeepsRedaction(`${lead}No credential in this text at all.`, lead.length + 5)).toBe(true);
+    expect(cutKeepsRedaction("short", 4_000)).toBe(true);
+  });
+
+  it("masks a document card preview when its 4,000-character cut crosses a credential", () => {
+    const card = (body: string) => renderToStaticMarkup(
+      <DocumentCard title="Runbook" summary="Deploy steps" author="Ana" updatedAt="2026-11-30" filename="runbook.md" body={body} />,
+    );
+    const prose = "Deploy the staging cluster step by step. ";
+    const lead = prose.repeat(97).slice(0, 3_990);
+    document.documentElement.setAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE, "visible");
+    try {
+      // The preview ends inside the token: `ghp_abcdef` would record in clear.
+      expect(recordedTextOf(card(`${lead}ghp_abcdefghijklmnopqrstuvwxyz0123 and confirm.`), "Deploy the staging"))
+        .not.toMatch(/[A-Za-z]/);
+      // A long document with no credential at the cut still shows.
+      expect(recordedTextOf(card(prose.repeat(200)), "Deploy the staging")).toContain("Deploy the staging cluster");
+    } finally {
       document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
     }
   });

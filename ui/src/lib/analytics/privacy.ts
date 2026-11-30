@@ -525,6 +525,18 @@ function redactWorkContentText(text: string, parent: HTMLElement, root: Element)
 }
 
 /**
+ * True when showing only the first `shown` characters of `text` leaves the
+ * redaction of that part unchanged. A surface that cuts work content (a
+ * preview of the first 4,000 characters) can cut a credential in two, and the
+ * part left is too short to match its format. When the cut changes what is
+ * masked before it, the surface must use `ANALYTICS_MASK_CLASS`.
+ */
+export function cutKeepsRedaction(text: string, shown: number): boolean {
+  if (text.length <= shown) return true;
+  return redactReplaySecrets(text).slice(0, shown) === redactReplaySecrets(text.slice(0, shown));
+}
+
+/**
  * Session replay `maskTextFn`. rrweb calls it only for text inside
  * `ANALYTICS_MASK_TEXT_SELECTOR`. The nearest marker decides: work content
  * shows when the page allows it, with secrets inside it still masked

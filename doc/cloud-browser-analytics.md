@@ -350,6 +350,14 @@ and attribute values are always masked.
     masks, because a credential that crosses the cut is too short to match
     its format. Opening the full task still uses the normal work-content
     rule.
+  - A surface that shows cut or rewritten work content cannot rely on the
+    redaction, because a cut credential is too short to match its format and
+    a rewrite can remove the separator the format needs. The document card
+    preview shows the first 4,000 characters and masks when that cut changes
+    what the redaction masks before it (`cutKeepsRedaction`). The text
+    preview on an artifact card always masks: the server strips hyphens and
+    underscores from it and cuts it at 280 characters
+    (`normalizePreviewText`), and the board never sees the source.
   - A missing or disabled deployment opt-in, loading, a failed latest fetch
     (even with an older answer cached), a list that waits on a refresh, no
     company and replay off all keep work content masked. The check keeps its
