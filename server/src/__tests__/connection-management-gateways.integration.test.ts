@@ -42,7 +42,7 @@ vi.mock("../services/chat-channels/github/webhook-recovery-work.js", async impor
 import { createConnectionManagementHarness, type ConnectionManagementLifecycle, type ConnectionManagementProviderHandler, type ConnectionManagementServer } from "./helpers/connection-management-harness.js";
 
 // All requests traverse the assembled server and production bearer middleware.
-// No req.actor injection or special permission grants establish access.
+// No req.actor injection establishes access. The harness adds only an explicit tool-management grant.
 describe("connection management gateway tokens, AI accounts, and grant scopes", () => {
   let server!: ConnectionManagementServer;
   let lifecycle!: ConnectionManagementLifecycle;
