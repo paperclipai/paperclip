@@ -130,6 +130,43 @@ describe("browser product events", () => {
     );
   });
 
+  it("discards pending events on Decline and ignores events until a later Accept", async () => {
+    syncProductAnalytics(config, "ask", { load, schedule });
+    captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
+    syncProductAnalytics(config, "denied", { load, schedule });
+    captureProductAnalyticsEvent("onboarding_step_completed", { step: "create_agent" });
+    await startAnalytics();
+    expect(client.capture).not.toHaveBeenCalled();
+    captureProductAnalyticsEvent("onboarding_opened", { step: "connect_model" });
+    expect(captured()).toEqual([["onboarding_opened", { step: "connect_model" }]]);
+  });
+
+  it("bounds the pending-consent queue to 50 events", async () => {
+    syncProductAnalytics(config, "ask", { load, schedule });
+    for (let index = 0; index < 50; index++) {
+      captureProductAnalyticsEvent("onboarding_step_viewed", { step: "create_agent" });
+    }
+    captureProductAnalyticsEvent("onboarding_step_viewed", { step: "review" });
+    await startAnalytics();
+    expect(client.capture).toHaveBeenCalledTimes(50);
+    expect(captured()).not.toContainEqual(["onboarding_step_viewed", { step: "review" }]);
+  });
+
+  it("queues while consent is pending again after the client has initialized", async () => {
+    setProductAnalyticsUser({ id: "user-1", email: null, name: null });
+    await startAnalytics();
+    syncProductAnalytics(config, "ask", { load, schedule });
+    captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
+    expect(client.capture).not.toHaveBeenCalled();
+    setProductAnalyticsUser({ id: "user-2", email: null, name: null });
+    expect(client.identify).toHaveBeenCalledTimes(1);
+    captureProductAnalyticsEvent("onboarding_opened", { step: "connect_model" });
+    await startAnalytics();
+    expect(captured()).toEqual([["onboarding_opened", { step: "connect_model" }]]);
+    expect(client.identify).toHaveBeenLastCalledWith("user-2", {});
+    expect(client.init).toHaveBeenCalledTimes(1);
+  });
+
   it("drops held events when consent is withdrawn before posthog-js loads", async () => {
     syncProductAnalytics(config, "granted", { load, schedule });
     captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
@@ -140,13 +177,14 @@ describe("browser product events", () => {
     expect(client.capture).not.toHaveBeenCalled();
   });
 
-  it("drops held events when the signed-in person changes before posthog-js loads", async () => {
+  it.each(["granted", "ask"] as const)("drops held events on a person change while consent is %s", async (consent) => {
     setProductAnalyticsUser({ id: "user-1", email: null, name: null });
-    syncProductAnalytics(config, "granted", { load, schedule });
+    syncProductAnalytics(config, consent, { load, schedule });
     captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
     setProductAnalyticsUser(null);
     setProductAnalyticsUser({ id: "user-2", email: null, name: null });
     captureProductAnalyticsEvent("onboarding_opened", { step: "connect_model" });
+    syncProductAnalytics(config, "granted", { load, schedule });
     scheduled!();
     await flush();
     expect(captured()).toEqual([["onboarding_opened", { step: "connect_model" }]]);
@@ -256,13 +294,24 @@ describe("onboarding funnel events", () => {
     ]);
   });
 
-  it("captures nothing in the wizard when consent is not granted", async () => {
+  it("sends queued wizard events after consent without reopening the wizard", async () => {
     syncProductAnalytics(config, "ask", { load, schedule, immediate: true });
     const wizard = renderWizard({ open: true, step: 3 });
     act(() => wizard.result.current.opened(3, 3));
     wizard.rerender({ open: true, step: 4, connectOutcome: "subscription" });
     act(() => wizard.result.current.dismissed(4));
     expect(client.capture).not.toHaveBeenCalled();
+    expect(client.init).not.toHaveBeenCalled();
+    expect(scheduled).toBeNull();
+
+    await startAnalytics();
+    expect(captured()).toEqual([
+      ["onboarding_opened", { step: "create_agent" }],
+      ["onboarding_step_viewed", { step: "create_agent" }],
+      ["onboarding_step_completed", { step: "create_agent" }],
+      ["onboarding_step_viewed", { step: "connect_model" }],
+      ["onboarding_dismissed", { step: "connect_model" }],
+    ]);
   });
 
   it("captures structured onboarding failures and drops unsafe provider strings", async () => {

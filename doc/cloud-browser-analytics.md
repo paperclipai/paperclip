@@ -237,11 +237,14 @@ This value is used only for location, never for limits.
 
 The in-workspace onboarding wizard (`ui/src/components/OnboardingWizard.tsx`)
 captures four browser events through `ui/src/lib/analytics/onboarding-analytics.ts`.
-They follow the same consent rules as every other browser event: without a
-browser analytics config or with consent not granted, nothing is captured.
-Events from before posthog-js loads wait in a short queue (at most 50) and keep
-their original time. Withdrawing consent or a change of signed-in person drops
-the queue.
+Without a browser analytics config or after consent is declined, these events
+are discarded. While the choice is pending, events wait only in page memory
+in a bounded queue (at most 50); PostHog does not load and nothing is sent.
+Accepting consent flushes that queue after PostHog loads, preserving event
+order and original timestamps. This also covers events emitted after consent
+while posthog-js is still loading. Declining consent or changing the signed-in
+person drops the queue. Reloading the page loses pending events; they are
+never persisted in browser storage.
 
 | Event | When | Properties |
 | --- | --- | --- |
