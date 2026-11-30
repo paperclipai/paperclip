@@ -84,6 +84,12 @@ test("release metadata rejects incompatible native, harness and protocol contrac
   }
 });
 
+async function standaloneSleep() {
+  if (process.platform !== "linux") return "/bin/sleep";
+  const multicall = (await readFile("/bin/sleep")).equals(await readFile("/bin/echo"));
+  return multicall ? "/usr/bin/gnusleep" : "/bin/sleep";
+}
+
 async function withOwnedChildren(root, action) {
   const owned = [];
   const start = (command, args, argv0) => {
@@ -112,33 +118,23 @@ async function withOwnedChildren(root, action) {
 test("atomically publishes while the previous executable is running", { skip: process.platform === "win32", timeout: 15_000 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), "runnerd-stage-test-"));
   const destination = path.join(root, "paperclip-runnerd");
-  // A long-running fixture whose behavior does not depend on the staged file's name.
-  // Staging copies the source and publishes it under a new basename; a coreutils binary
-  // copied that way fails on uutils multicall builds (Ubuntu 26.04 ships Rust coreutils),
-  // which resolve the applet from the executable's own basename, not argv0. A shebang
-  // sleeper runs /bin/sh and defers to the real `sleep`, so its name is irrelevant. Kept
-  // outside `root` so the staging-cleanup assertion still sees only the destination.
-  const fixtures = await mkdtemp(path.join(tmpdir(), "runnerd-stage-fixtures-"));
-  const sleeper = path.join(fixtures, "sleeper");
-  await writeFile(sleeper, '#!/bin/sh\nexec sleep "$@"\n', { mode: 0o755 });
-  try {
-    await withOwnedChildren(root, async start => {
-      await stageRunnerBinary(sleeper, destination);
-      const previous = await stat(destination);
-      const old = start(destination, ["30"]);
-      await old.spawned;
-      await stageRunnerBinary(sleeper, destination);
-      const published = await stat(destination);
-      assert.notEqual(published.ino, previous.ino);
-      assert.equal(published.mode & 0o777, 0o755);
-      assert.equal(old.child.exitCode, null);
-      assert.equal(old.child.signalCode, null);
-      assert.deepEqual(await readdir(root), ["paperclip-runnerd"]);
-      const next = start(destination, ["0"]);
-      await next.spawned; await next.closed;
-      assert.equal(next.child.exitCode, 0);
-    });
-  } finally { await rm(fixtures, { recursive: true, force: true }); }
+  const sleep = await standaloneSleep();
+  await withOwnedChildren(root, async start => {
+    await stageRunnerBinary(sleep, destination);
+    const previous = await stat(destination);
+    const old = start(destination, ["30"], "sleep");
+    await old.spawned;
+    await stageRunnerBinary(sleep, destination);
+    const published = await stat(destination);
+    assert.notEqual(published.ino, previous.ino);
+    assert.equal(published.mode & 0o777, 0o755);
+    assert.equal(old.child.exitCode, null);
+    assert.equal(old.child.signalCode, null);
+    assert.deepEqual(await readdir(root), ["paperclip-runnerd"]);
+    const next = start(destination, ["0"], "sleep");
+    await next.spawned; await next.closed;
+    assert.equal(next.child.exitCode, 0);
+  });
 });
 
 test("a source rebuild selects fresh dev bytes while preserving release binaries and their manifest", { skip: process.platform === "win32", timeout: 15_000 }, async () => {

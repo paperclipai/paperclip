@@ -44,6 +44,7 @@ import {
 import {
   PRP_BLOCK_TOOL_NAME,
   PRP_COMPLETION_TOOL_NAME,
+  prpSemanticResultConflictMessage,
 } from "../../contracts/completion-result.js";
 import type {
   HarnessDriver,
@@ -367,6 +368,7 @@ export class OpenCodeServerDriver implements HarnessDriver {
         reason: redact(String(error), [
           this.#options.environment?.OPENROUTER_API_KEY,
           this.#options.environment?.PAPERCLIP_AI_PROVIDER_KEY,
+          this.#options.environment?.PAPERCLIP_OPENROUTER_PROXY_TOKEN,
         ]),
       };
     }
@@ -1325,7 +1327,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         }
         const fingerprint = canonicalJson(validation.result);
         if (this.#resultFingerprint && this.#resultFingerprint !== fingerprint)
-          throw new Error("A different semantic result was already committed");
+          throw new Error(prpSemanticResultConflictMessage(this.#result));
         // Wait for the bound controller before committing or resolving the
         // provider call. A rejection remains repairable in this same turn.
         const feedback = this.#completionFeedback
@@ -1337,7 +1339,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         if (typeof feedback !== "string" || !feedback.trim())
           throw new Error("Completion feedback omitted its response text");
         if (this.#resultFingerprint && this.#resultFingerprint !== fingerprint)
-          throw new Error("A different semantic result was already committed");
+          throw new Error(prpSemanticResultConflictMessage(this.#result));
         if (!this.#resultFingerprint) {
           this.#result = structuredClone(validation.result);
           this.#resultFingerprint = fingerprint;
@@ -2711,6 +2713,7 @@ async function startRuntime(input: {
     bridge.secret,
     providerEnvironment.OPENROUTER_API_KEY,
     providerEnvironment.PAPERCLIP_AI_PROVIDER_KEY,
+    providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN,
   ].filter((value): value is string => Boolean(value));
   input.trace?.addSensitiveValues(sensitiveValues);
   // Configured secrets must never reach OpenCode's captured tool output, its
@@ -2742,7 +2745,12 @@ async function startRuntime(input: {
   const [modelProvider, ...modelIdParts] = input.options.model.split("/");
   const providerModelId = modelIdParts.join("/");
   const providerRoute = modelProvider === "openrouter"
-    ? { baseUrl: "https://openrouter.ai/api/v1", key: providerEnvironment.OPENROUTER_API_KEY ?? "" }
+    ? providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL
+      ? {
+          baseUrl: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL,
+          key: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN ?? "",
+        }
+      : { baseUrl: "https://openrouter.ai/api/v1", key: providerEnvironment.OPENROUTER_API_KEY ?? "" }
     : modelProvider === "paperclip" && input.options.environment?.PAPERCLIP_AI_PROVIDER_URL
       ? { baseUrl: input.options.environment.PAPERCLIP_AI_PROVIDER_URL, key: input.options.environment.PAPERCLIP_AI_PROVIDER_KEY ?? "" }
       : null;
