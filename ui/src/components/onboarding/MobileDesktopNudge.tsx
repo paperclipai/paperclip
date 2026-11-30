@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import { Check, Copy, Monitor } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { copyTextToClipboard } from "@/lib/clipboard";
 
 const DESKTOP_WIDTH = "(min-width: 40rem)";
 
@@ -34,7 +35,7 @@ export function MobileDesktopNudge({ destination, onDismiss }: { destination: st
 
   async function copyLink() {
     try {
-      await navigator.clipboard.writeText(destination);
+      await copyTextToClipboard(destination);
       setCopyState("copied");
     } catch {
       setCopyState("manual");

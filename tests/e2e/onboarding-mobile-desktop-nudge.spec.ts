@@ -96,6 +96,7 @@ test("a Cloud mobile visitor copies the canonical tenant, can sign in there on d
           throw new DOMException("Clipboard access denied", "NotAllowedError");
         },
       });
+      Object.defineProperty(document, "execCommand", { value: () => false });
     });
     await copied.click();
     await expect(nudge.getByText("Automatic copy is unavailable. Copy the selected link manually.")).toBeVisible();
