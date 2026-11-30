@@ -94,6 +94,8 @@ describe("the connect step's cards", () => {
     expect(open).toHaveBeenCalledOnce();
     expect(container.querySelector("button")?.disabled).toBe(true);
     expect(container.textContent).toContain(waitingLabel);
+    const reopen = container.querySelector(`a[aria-label="Reopen ${providerName} sign-in"]`);
+    expect(reopen?.getAttribute("href")).toBe("https://example.test/login");
     expect(container.querySelector("input")?.disabled).toBe(false);
     flushSync(() => root!.render(card("expired")));
     expect(container.textContent).toContain("Your setup is saved.");

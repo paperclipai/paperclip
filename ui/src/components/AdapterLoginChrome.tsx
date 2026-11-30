@@ -505,15 +505,22 @@ export function ProviderSubscriptionCard({
     );
   }
   if (mark && (mode === "submitted_code" || mode === "displayed_code")) {
+    const waiting = Boolean(openedUrl && openedUrl === authorizationUrl);
+    const signInInstruction = `Sign into your ${providerName} account`;
     return (
       <OnboardingLoginCard revealTogether loading={loading} instruction={
         <span className="grid gap-1">
-          <span>1. Sign into your {providerName} account{mode === "submitted_code" && " and copy the authorization code"}.</span>
+          <span>1. {waiting ? (
+            <a href={authorizationUrl} target="_blank" rel="noopener noreferrer"
+              aria-label={`Reopen ${providerName} sign-in`} className="underline underline-offset-2 hover:text-foreground">
+              {signInInstruction}
+            </a>
+          ) : signInInstruction}{mode === "submitted_code" && " and copy the authorization code"}.</span>
           <span>2. {mode === "submitted_code" ? "Return to this window and enter the authorization code." : "Enter the code below in the sign-in window."}</span>
         </span>
       }>
         <div className="flex flex-wrap items-center gap-3">
-          {openedUrl && openedUrl === authorizationUrl ? (
+          {waiting ? (
             <Button type="button" disabled className="rounded-full px-5">
               <Loader2 className="size-4 motion-safe:animate-spin" />
               {mode === "submitted_code" ? "Waiting for code…" : "Waiting for sign-in…"}
