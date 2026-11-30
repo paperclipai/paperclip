@@ -24,24 +24,27 @@ afterEach(async () => {
 });
 async function fixture(options: { preexisting?: boolean; intentFails?: boolean; sendFails?: boolean; foreignRun?: boolean;
   compactRuns?: boolean; unrelatedActivity?: number; ignoreActivityScope?: boolean; priorAgentStatus?: string; mixedAgentHistory?: boolean;
-  provisioningActor?: "board" | "owned-agent"; pendingReset?: "queued" | "running"; unmarkedReset?: boolean } = {}) {
+  provisioningActor?: "board" | "owned-agent"; pendingReset?: "queued" | "running"; unmarkedReset?: "succeeded" | "failed" | "cancelled" } = {}) {
   const f = options.compactRuns ? compactChatContinuityFixture() : chatContinuityFixture();
   const directory = await mkdtemp(path.join(os.tmpdir(), "chat-continuity-flow-"));
   directories.push(directory);
   let stage = options.preexisting ? 0 : -1;
   const messages: string[] = [], actions: string[] = [];
+  let resetPrepared = false;
   const realTimeout = globalThis.setTimeout;
   vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) =>
-    realTimeout(callback, delay === 1000 ? 0 : delay, ...args)) as typeof setTimeout);
-  let resetReads = 0;
+    realTimeout(() => {
+      if (delay === 1000 && stage === 3) resetPrepared = true;
+      callback(...args);
+    }, delay === 1000 ? 0 : delay)) as typeof setTimeout);
   const current = () => f.points[stage]!;
   const observedRuns = () => {
     const runs = structuredClone(current().runs);
-    if (stage === 3 && (options.unmarkedReset || options.pendingReset && resetReads <= 2)) {
+    if (stage === 3 && (options.unmarkedReset || options.pendingReset && !resetPrepared)) {
       const reset = runs.find(run => run.id === "run-2")!;
       delete reset.contextSnapshot.conversationReset;
       reset.resultJson = null;
-      if (options.pendingReset && !options.unmarkedReset) reset.status = options.pendingReset;
+      reset.status = options.unmarkedReset ?? options.pendingReset;
     }
     return runs;
   };
@@ -64,7 +67,6 @@ async function fixture(options: { preexisting?: boolean; intentFails?: boolean; 
     }
     if (route === "/api/companies/company/chats/agent") return stage < 0 ? null : structuredClone(current().chat);
     if (route === "/api/issues/chat/runs") {
-      resetReads += stage === 3 ? 1 : 0;
       return observedRuns().map(run => ({ runId: run.id, agentId: run.agentId, status: run.status,
         contextIssueId: run.contextSnapshot.issueId, wakeCommentId: run.contextSnapshot.wakeCommentId,
         resultJson: run.contextSnapshot.conversationReset ? { conversationReset: true } : {} }));
@@ -126,9 +128,17 @@ describe("chat continuity journey controls", () => {
     });
   });
   it("rejects a completed extra provider run in place of the reset", async () => {
-    const f = await fixture({ unmarkedReset: true });
+    const f = await fixture({ unmarkedReset: "succeeded" });
     await expect(f.run()).rejects.toThrow("chat_continuity_extra_run");
     expect(f.messages).toEqual([f.scenario.remember, f.scenario.recall, "/new"]);
+    expect(f.evidence.checks.every(check => !check.passed)).toBe(true);
+  });
+  it.each(["failed", "cancelled"] as const)("rejects a %s extra run before another poll or user message", async unmarkedReset => {
+    const f = await fixture({ unmarkedReset });
+    await expect(f.run()).rejects.toThrow("chat_continuity_run_mismatch");
+    expect(f.messages).toEqual([f.scenario.remember, f.scenario.recall, "/new"]);
+    const runs = f.get.mock.calls.filter(([route]) => route === "/api/heartbeat-runs/run-2");
+    expect(runs).toHaveLength(1);
     expect(f.evidence.checks.every(check => !check.passed)).toBe(true);
   });
   it("uses ordinary user messages once, owns the fresh chat before dispatch, and retains the independently graded result", async () => {

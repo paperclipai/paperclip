@@ -18,7 +18,7 @@ afterEach(async () => {
   for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true });
 });
 
-async function fixture(options: { exhausted?: boolean; neverCompletes?: boolean } = {}) {
+async function fixture(options: { exhausted?: boolean; neverCompletes?: boolean; lateRetry?: boolean; succeeds?: boolean } = {}) {
   let now = Date.now();
   vi.spyOn(Date, "now").mockImplementation(() => now);
   const realTimeout = globalThis.setTimeout;
@@ -35,21 +35,24 @@ async function fixture(options: { exhausted?: boolean; neverCompletes?: boolean 
     contextSnapshot: { issueId: "task", paperclipEnvironment: { id: "environment" } },
     runnerProfileJson: { nativeExecutionInput: { provider: { kind: "opencode", model: "model" } } },
     execution: { phase: "retry_scheduled", cause: "native_session_interrupted", attempt: options.exhausted ? 3 : 1,
-      maxAttempts: 3, recoveryOwner: "agent", retryAt: new Date(Date.now() + 1_000).toISOString() } };
+      maxAttempts: 3, recoveryOwner: "agent", retryAt: new Date(Date.now() + (options.lateRetry ? 6_000 : 1_000)).toISOString() } };
   let observations = 0;
   const get = vi.fn(async (route: string) => {
     if (route === "/api/projects/project") return { companyId: "company", workspaces: [{ id: "primary", isPrimary: true,
       repoUrl: repositoryContinuationSource.url, repoRef: repositoryContinuationSource.commit }] };
     if (route === "/api/issues/task") {
       observations += 1;
-      return { id: "task", companyId: "company", assigneeAgentId: "agent", projectId: "project", status: "in_progress" };
+      return { id: "task", companyId: "company", assigneeAgentId: "agent", projectId: "project", status: options.succeeds && observations > 1 ? "done" : "in_progress" };
     }
     if (route === "/api/issues/task/runs") return [{ runId: "run" }];
     if (route === "/api/heartbeat-runs/run") {
       // Prove the observer keeps reading the same native run after its scheduled retry.
+      if (observations > 1 && options.succeeds) return { ...structuredClone(run), status: "succeeded", nativePhase: "committed",
+        resultJson: { finalizationPhase: "committed" } };
       if (observations > 1 && !options.neverCompletes) throw new Error("same-run recovery observed again");
       return structuredClone(run);
     }
+    if (route === "/api/issues/task/workspace") throw new Error("recovered workspace reached");
     if (route.endsWith("/comments?order=asc") || route.endsWith("/interactions")) return [];
     throw new Error(`Unexpected read: ${route}`);
   });
@@ -82,4 +85,21 @@ it("does not extend the campaign deadline for a recovery that never completes", 
   const f = await fixture({ neverCompletes: true });
   const assertion = expect(f.promise).rejects.toThrow("repository_task_not_completed");
   await assertion;
+});
+
+it("reaches the workspace oracle after the same run recovers successfully", async () => {
+  const f = await fixture({ succeeds: true });
+  await expect(f.promise).rejects.toThrow("recovered workspace reached");
+  const saved = JSON.parse(await readFile(path.join(f.directory, "repository-latest-task.json"), "utf8"));
+  expect(saved.currentIssue.status).toBe("done");
+  expect(saved.taskRuns).toHaveLength(1);
+  expect(saved.taskRuns[0]).toMatchObject({ id: "run", status: "succeeded", nativePhase: "committed" });
+  expect(f.get.mock.calls.some(([route]) => route === "/api/issues/task/workspace")).toBe(true);
+  expect(mocks.create).toHaveBeenCalledTimes(1);
+});
+
+it("rejects a retry scheduled after the original campaign deadline", async () => {
+  const f = await fixture({ lateRetry: true });
+  await expect(f.promise).rejects.toThrow("agent_run_failed");
+  expect(f.get.mock.calls.filter(([route]) => route === "/api/heartbeat-runs/run")).toHaveLength(1);
 });
