@@ -458,6 +458,7 @@ export function OnboardingCardField({
   );
 }
 
+export const OnboardingSignInRetry = createContext<(() => void) | null>(null);
 export const OnboardingSignInMark = createContext<ReactNode>(null);
 
 /** Shared authentication presentation. Hosts retain their existing session lifecycle. */
@@ -483,7 +484,27 @@ export function ProviderSubscriptionCard({
   children: ReactNode;
 }) {
   const mark = useContext(OnboardingSignInMark);
-  if (mark && !failure && (mode === "submitted_code" || mode === "displayed_code")) {
+  const retry = useContext(OnboardingSignInRetry) ?? onRetry;
+  const [openedUrl, setOpenedUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (loading || failure) setOpenedUrl(null);
+  }, [loading, failure]);
+  if (mark && failure) {
+    return (
+      <OnboardingLoginCard revealTogether instruction={<span role="alert" className="grid gap-1">
+        <span>{failureMessage ?? (failure === "expired" ? "This sign-in expired. Retry signing in to get a new code." : "Sign-in didn’t finish. Try signing in again.")}</span>
+        <span>Your setup is saved.</span>
+      </span>}>
+        <div className="flex min-h-(--sz-44px) items-center gap-3">
+          {retry && <Button type="button" className="gap-1 rounded-full py-0 pl-3 pr-6" onClick={retry}>
+            <span className="size-(--sz-30px) shrink-0">{mark}</span>Retry sign in
+          </Button>}
+          {children}
+        </div>
+      </OnboardingLoginCard>
+    );
+  }
+  if (mark && (mode === "submitted_code" || mode === "displayed_code")) {
     return (
       <OnboardingLoginCard revealTogether loading={loading} instruction={
         <span className="grid gap-1">
@@ -492,8 +513,14 @@ export function ProviderSubscriptionCard({
         </span>
       }>
         <div className="flex flex-wrap items-center gap-3">
-          <Button asChild className="gap-1 rounded-full py-0 pl-3 pr-6">
+          {openedUrl && openedUrl === authorizationUrl ? (
+            <Button type="button" disabled className="rounded-full px-5">
+              <Loader2 className="size-4 motion-safe:animate-spin" />
+              {mode === "submitted_code" ? "Waiting for code…" : "Waiting for sign-in…"}
+            </Button>
+          ) : <Button asChild className="gap-1 rounded-full py-0 pl-3 pr-6">
             <a href={authorizationUrl} target="_blank" rel="noopener noreferrer" onClick={event => {
+              setOpenedUrl(authorizationUrl ?? null);
               if (onOpenAuthorization) {
                 event.preventDefault();
                 onOpenAuthorization();
@@ -501,7 +528,7 @@ export function ProviderSubscriptionCard({
             }}>
               <span className="size-(--sz-30px) shrink-0">{mark}</span>Sign in
             </a>
-          </Button>
+          </Button>}
           <div className="min-h-(--sz-44px) min-w-0 flex-1 basis-44">{children}</div>
         </div>
       </OnboardingLoginCard>
@@ -741,6 +768,13 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
   const safeAuthorizationUrl = isHttpAuthorizationUrl(login?.authorizationUrl) ? login.authorizationUrl : null;
   const awaitingBrowserSignIn = browserLogin && !ready && !login?.authorizationUrl && !needsRetry;
   const showInlineRetry = Boolean(login && !login.preparing && !ready && !awaitingBrowserSignIn && (isolated || login.error) && !(primaryHandlesRetry && needsRetry));
+  if (onboardingSignIn && login && needsRetry && !ready) {
+    return <ProviderSubscriptionCard providerName={connectSourceName(adapterType)}
+      mode={adapterType === "claude_local" ? "submitted_code" : "displayed_code"}
+      failure={login.status === "expired" ? "expired" : "failed"}
+      failureMessage={login.status === "expired" ? undefined : login.error ?? undefined}
+      onRetry={login.retry}>{null}</ProviderSubscriptionCard>;
+  }
   return <div className="min-w-0 max-w-full space-y-3 text-sm text-muted-foreground">
     {ready ? <>
       <p role="status" className={cn("flex items-center gap-2 text-foreground", ANALYTICS_MASK_CLASS)}><Check className="size-4 shrink-0 text-(--status-task-icon-done)" />{login?.accountLabel ?? provider} is signed in. Click Connect to use this account.</p>
