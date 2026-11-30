@@ -27,7 +27,6 @@ function permissions(pathname: string): number {
 }
 
 function expectOwnerOnlyPermissions(pathname: string): void {
-  // Windows does not expose POSIX owner/group bits through stat().mode.
   if (process.platform !== "win32") {
     expect(permissions(pathname)).toBe(0o600);
   }
