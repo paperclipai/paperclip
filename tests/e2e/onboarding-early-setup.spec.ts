@@ -37,6 +37,7 @@ test.describe("Onboarding wizard", () => {
     await page.reload();
     await nameField.waitFor({ timeout: 30_000 });
     await nameField.fill("Grace");
+    await expect.poll(async () => (await readDraft()).name, { timeout: 15_000 }).toBe("Grace");
     await page.getByRole("button", { name: "Next" }).click();
 
     await expect(page.getByRole("radio").first()).toBeVisible({ timeout: 30_000 });
