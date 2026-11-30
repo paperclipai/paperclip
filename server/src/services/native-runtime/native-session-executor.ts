@@ -6411,11 +6411,19 @@ async function priorRemoteSandboxLeasesEnded(db: Db, input: {
   companyId: string; runId: string; currentProviderLeaseId?: string;
 }): Promise<boolean> {
   try {
-    const leases = await db.select({ status: environmentLeases.status, releasedAt: environmentLeases.releasedAt,
-      providerLeaseId: environmentLeases.providerLeaseId }).from(environmentLeases)
+    const leases = await db.select({
+      status: environmentLeases.status,
+      releasedAt: environmentLeases.releasedAt,
+      cleanupStatus: environmentLeases.cleanupStatus,
+      providerLeaseId: environmentLeases.providerLeaseId,
+    }).from(environmentLeases)
       .where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId)));
-    return leases.length > 0 && leases.every(lease => (lease.status === "released" || lease.status === "expired")
-      && lease.releasedAt !== null && lease.providerLeaseId !== input.currentProviderLeaseId);
+    return leases.length > 0 && leases.every(lease =>
+      (lease.status === "released" || lease.status === "expired"
+        || (lease.status === "failed" && lease.cleanupStatus === "success"))
+      && lease.cleanupStatus !== "failed"
+      && lease.releasedAt !== null
+      && lease.providerLeaseId !== input.currentProviderLeaseId);
   } catch {
     return false;
   }
@@ -12828,8 +12836,11 @@ async function executePaperclipNativeSessionAttempt(
         trace.activate(runnerSessionStartupScope);
         const providerTurnWait = nativeProviderStartedTurns(input.execution.provider)
           ? await nativeProviderTurnWaitOptions(input.db, input.execution.binding) : undefined;
-        const runExecution = () =>
-          executeNativeSession({
+        const runExecution = async () => {
+          const stateLossCheckpoint = pluginCheckpointRetired && !existingWarmSession
+            ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
+            : null;
+          return executeNativeSession({
             resumeInterruptedTurn: input.restartRecovery?.kind === "resume_dead_runner"
               || input.restartRecovery?.kind === "reattach_remote_runner" || scheduledResumeContinuation,
             providerTurnWait,
@@ -12939,8 +12950,8 @@ async function executePaperclipNativeSessionAttempt(
             },
             existingSession: existingWarmSession,
             persistedSession: persistedWarmSession,
-            replaceAfterConfirmedProviderStateLoss: pluginCheckpointRetired && persistedWarmSession
-              ? providerSessionReplaceableAfterStateLoss(persistedWarmSession, input.execution) : false,
+            replaceAfterConfirmedProviderStateLoss: stateLossCheckpoint
+              ? providerSessionReplaceableAfterStateLoss(stateLossCheckpoint, input.execution) : false,
             keepSessionOpen: warmSessionId !== null,
             sessionGoalControl: input.sessionGoalControl,
             resumeSessionGoalHeartbeat: input.resumeSessionGoalHeartbeat,
@@ -13253,6 +13264,7 @@ async function executePaperclipNativeSessionAttempt(
               }
             },
           });
+        };
         let result: Awaited<ReturnType<typeof runExecution>>;
         try {
           result = await trace.run(runnerSessionStartupScope, runExecution);
