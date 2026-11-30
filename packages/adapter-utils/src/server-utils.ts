@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
+import { projectInheritedHostEnvironment } from "./inherited-host-env.js";
 import {
   buildLocalProcessSandboxSpawnTarget,
   type LocalProcessSandboxOptions,
@@ -3667,6 +3668,33 @@ export function sanitizeInheritedPaperclipEnv(
   return env;
 }
 
+/**
+ * Build the server environment a spawned child inherits before its explicit
+ * env is merged on top. A local child receives only host context, `LC_*`, the
+ * provider keys of `profile` (see `inherited-host-env.ts`), and the
+ * `PAPERCLIP_*` runtime keys that `sanitizeInheritedPaperclipEnv` keeps.
+ * Server-only secrets such as DATABASE_URL never reach it.
+ *
+ * An SSH client keeps the sanitized server env: it is not the agent, the remote
+ * command receives only the explicit env, and the client may need host SSH
+ * context such as SSH_AUTH_SOCK.
+ *
+ * Exported for adapters that start a local probe without `runChildProcess`,
+ * so the probe inherits exactly what a run inherits.
+ */
+export function buildInheritedChildProcessEnv(
+  profile: string | null,
+  remoteExecution = false,
+): NodeJS.ProcessEnv {
+  const sanitized = sanitizeInheritedPaperclipEnv(process.env);
+  if (remoteExecution) return sanitized;
+  const inherited: NodeJS.ProcessEnv = projectInheritedHostEnvironment(sanitized, profile);
+  for (const [key, value] of Object.entries(sanitized)) {
+    if (key.startsWith("PAPERCLIP_") && typeof value === "string") inherited[key] = value;
+  }
+  return inherited;
+}
+
 export function defaultPathForPlatform() {
   if (process.platform === "win32") {
     return "C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\Wbem";
@@ -4864,6 +4892,13 @@ export async function runChildProcess(
     stdin?: string;
     remoteExecution?: RemoteExecutionSpec | null;
     localProcessSandbox?: LocalProcessSandboxOptions | null;
+    /**
+     * Adapter profile (for example "claude" or "opencode") whose provider keys
+     * a local child may inherit from the server env, on top of host context.
+     * Without one the child inherits host context only. `env` is never
+     * filtered by this profile.
+     */
+    inheritedEnvProfile?: string | null;
   },
 ): Promise<RunProcessResult> {
   const onLogError =
@@ -4871,7 +4906,10 @@ export async function runChildProcess(
     ((err, id, msg) => console.warn({ err, runId: id }, msg));
   return new Promise<RunProcessResult>((resolve, reject) => {
     const rawMerged: NodeJS.ProcessEnv = {
-      ...sanitizeInheritedPaperclipEnv(process.env),
+      ...buildInheritedChildProcessEnv(
+        opts.inheritedEnvProfile ?? null,
+        Boolean(opts.remoteExecution),
+      ),
       ...opts.env,
     };
 

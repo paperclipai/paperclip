@@ -318,6 +318,39 @@ describe("runAdapterExecutionTargetProcess", () => {
     expect(stopped).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { target: { kind: "local" } as const, label: "a local target" },
+    { target: null, label: "no target" },
+  ])("threads the inherited env profile into the local child for $label", async ({ target }) => {
+    // Fixture values only; the child prints key names, never values.
+    vi.stubEnv("DATABASE_URL", "fake-db");
+    vi.stubEnv("OPENROUTER_API_KEY", "fake-openrouter");
+    try {
+      const childEnvKeys = async (inheritedEnvProfile?: string) => {
+        const result = await runAdapterExecutionTargetProcess(randomUUID(), target, process.execPath, [
+          "-e", "process.stdout.write(JSON.stringify(Object.keys(process.env)))",
+        ], {
+          cwd: process.cwd(), env: { EXPLICIT_VALUE: "visible" }, timeoutSec: 15, graceSec: 1,
+          onLog: async () => {}, ...(inheritedEnvProfile ? { inheritedEnvProfile } : {}),
+        });
+        expect(result.exitCode).toBe(0);
+        return JSON.parse(result.stdout) as string[];
+      };
+
+      const withProfile = await childEnvKeys("opencode");
+      expect(withProfile).toContain("OPENROUTER_API_KEY");
+      expect(withProfile).toContain("EXPLICIT_VALUE");
+      expect(withProfile).not.toContain("DATABASE_URL");
+
+      const withoutProfile = await childEnvKeys();
+      expect(withoutProfile).not.toContain("OPENROUTER_API_KEY");
+      expect(withoutProfile).toContain("EXPLICIT_VALUE");
+      expect(withoutProfile).not.toContain("DATABASE_URL");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("sanitizes inherited host env before SSH process execution", async () => {
     vi.stubEnv("PATH", "/host/bin:/usr/bin");
     vi.stubEnv("HOME", "/Users/local");
