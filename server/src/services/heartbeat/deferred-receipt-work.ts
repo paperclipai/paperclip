@@ -14,6 +14,15 @@ type NativeIntentOptions = DeferredExecutionScope & {
   onError(error: unknown): void;
 };
 
+const interruptedLegacyRun = sql`exists (select 1 from heartbeat_runs r
+  where r.company_id = ${agentWakeupRequests.companyId} and r.agent_id = ${agentWakeupRequests.agentId}
+    and r.runtime_mode = 'legacy' and r.status = 'cancelled'
+    and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`;
+
+export function interruptedLegacyWake() {
+  return sql<boolean>`${interruptedLegacyRun}`;
+}
+
 export function registerDeferredReceiptWork(
   db: Db,
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -67,10 +76,7 @@ export function registerDeferredReceiptWork(
           chatRetryAt: sql<string | null>`${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`}`,
           delayed: sql<boolean>`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null
             or ${agentWakeupRequests.payload}->'executionWait' is not null`,
-          interruptedLegacy: sql<boolean>`exists (select 1 from heartbeat_runs r
-            where r.company_id = ${agentWakeupRequests.companyId} and r.agent_id = ${agentWakeupRequests.agentId}
-              and r.runtime_mode = 'legacy' and r.status = 'cancelled'
-              and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`,
+          interruptedLegacy: interruptedLegacyWake(),
         };
         const eligible = and(
           scope ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
