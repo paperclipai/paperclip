@@ -510,12 +510,7 @@ export function ProviderSubscriptionCard({
     return (
       <OnboardingLoginCard revealTogether loading={loading} instruction={
         <span className="grid gap-1">
-          <span>1. {waiting ? (
-            <a href={authorizationUrl} target="_blank" rel="noopener noreferrer"
-              aria-label={`Reopen ${providerName} sign-in`} className="underline underline-offset-2 hover:text-foreground">
-              {signInInstruction}
-            </a>
-          ) : signInInstruction}{mode === "submitted_code" && " and copy the authorization code"}.</span>
+          <span>1. {signInInstruction}{mode === "submitted_code" && " and copy the authorization code"}.</span>
           <span>2. {mode === "submitted_code" ? "Return to this window and enter the authorization code." : "Enter the code below in the sign-in window."}</span>
         </span>
       }>
@@ -525,16 +520,13 @@ export function ProviderSubscriptionCard({
               <Loader2 className="size-4 motion-safe:animate-spin" />
               {mode === "submitted_code" ? "Waiting for code…" : "Waiting…"}
             </Button>
-          ) : <Button asChild className="gap-1 rounded-full py-0 pl-3 pr-6">
-            <a href={authorizationUrl} target="_blank" rel="noopener noreferrer" onClick={event => {
-              setOpenedUrl(authorizationUrl ?? null);
-              if (onOpenAuthorization) {
-                event.preventDefault();
-                onOpenAuthorization();
-              }
-            }}>
-              <span className="size-(--sz-30px) shrink-0">{mark}</span>Sign in
-            </a>
+          ) : <Button type="button" disabled={!authorizationUrl} className="gap-1 rounded-full py-0 pl-3 pr-6" onClick={() => {
+            if (!authorizationUrl) return;
+            setOpenedUrl(authorizationUrl);
+            if (onOpenAuthorization) onOpenAuthorization();
+            else window.open(authorizationUrl, "_blank", "noopener,noreferrer");
+          }}>
+            <span className="size-(--sz-30px) shrink-0">{mark}</span>Sign in
           </Button>}
           <div className="min-h-(--sz-44px) min-w-0 flex-1 basis-44">{children}</div>
         </div>

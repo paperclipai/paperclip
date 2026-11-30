@@ -90,12 +90,11 @@ describe("the connect step's cards", () => {
       </OnboardingSignInMark.Provider>
     );
     render(card());
-    flushSync(() => container.querySelector("a")!.click());
+    flushSync(() => container.querySelector("button")!.click());
     expect(open).toHaveBeenCalledOnce();
     expect(container.querySelector("button")?.disabled).toBe(true);
     expect(container.textContent).toContain(waitingLabel);
-    const reopen = container.querySelector(`a[aria-label="Reopen ${providerName} sign-in"]`);
-    expect(reopen?.getAttribute("href")).toBe("https://example.test/login");
+    expect(container.querySelector("a")).toBeNull();
     expect(container.querySelector("input")?.disabled).toBe(false);
     flushSync(() => root!.render(card("expired")));
     expect(container.textContent).toContain("Your setup is saved.");
@@ -104,7 +103,7 @@ describe("the connect step's cards", () => {
     button.click();
     expect(retry).toHaveBeenCalledOnce();
     flushSync(() => root!.render(card()));
-    expect(container.querySelector("a")?.textContent).toBe("Sign in");
+    expect(container.querySelector("button")?.textContent).toBe("Sign in");
   });
 
   it("gives every card field the same input, from one declaration", () => {
