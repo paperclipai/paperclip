@@ -17,6 +17,7 @@
   "titleNeedsGeneration": false,
   "description": "Uses [@Detail project](project://<id:2>)",
   "status": "in_progress",
+  "scope": "board",
   "statusVersion": 0,
   "lastStatusDecisionId": null,
   "workMode": "standard",

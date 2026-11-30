@@ -362,8 +362,8 @@ describeEmbeddedPostgres("issues.scope visibility and lifecycle", () => {
     ).rejects.toMatchObject({ status: 422 });
   });
 
-  it("forbids agent actors from forging scope='board' on POST or PATCH", async () => {
-    const { companyId, userId } = await seedCompanyWithBoardAccess(ctx.db, "Issue Scope Agent Authz");
+  it("forbids agent actors from forging scope='board' on POST, child POST, decomposition POST, or PATCH", async () => {
+    const { companyId, userId, actor: boardActor } = await seedCompanyWithBoardAccess(ctx.db, "Issue Scope Agent Authz");
     const [agent] = await ctx.db
       .insert(agents)
       .values({ companyId, name: "Caller", role: "engineer", adapterType: "process" })
@@ -385,10 +385,24 @@ describeEmbeddedPostgres("issues.scope visibility and lifecycle", () => {
       onBehalfOfMemberships: [],
     } as unknown as Parameters<typeof routeApp>[1];
     const agentApp = routeApp(ctx.db, agentActor, issueRoutes);
+    const boardApp = routeApp(ctx.db, boardActor, issueRoutes);
 
     await request(agentApp)
       .post(`/api/companies/${companyId}/issues`)
       .send({ title: "Spoofed board task", status: "todo", scope: "board" })
+      .expect(403);
+
+    await request(agentApp)
+      .post(`/api/issues/${agentTask.id}/children`)
+      .send({ title: "Spoofed board child", status: "todo", scope: "board" })
+      .expect(403);
+
+    await request(agentApp)
+      .post(`/api/issues/${agentTask.id}/accepted-plan-decompositions`)
+      .send({
+        acceptedPlanRevisionId: randomUUID(),
+        children: [{ title: "Spoofed plan child", status: "todo", scope: "board" }],
+      })
       .expect(403);
 
     await request(agentApp)
@@ -397,12 +411,28 @@ describeEmbeddedPostgres("issues.scope visibility and lifecycle", () => {
       .expect(403);
     expect((await svc.getById(agentTask.id))?.scope).toBe("agent");
 
-    // A normal agent-created issue defaults to 'agent' cleanly.
+    // Direct service creation by an agent without handoff provenance also rejects scope='board'.
+    await expect(
+      svc.create(companyId, {
+        title: "Direct service spoof",
+        status: "todo",
+        scope: "board",
+        createdByAgentId: agent!.id,
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+
+    // A normal agent-created issue or child defaults to 'agent' cleanly.
     const createdByAgent = await request(agentApp)
       .post(`/api/companies/${companyId}/issues`)
       .send({ title: "Ordinary agent task", status: "todo" })
       .expect(201);
     expect(createdByAgent.body.scope).toBe("agent");
+
+    const boardChild = await request(boardApp)
+      .post(`/api/issues/${agentTask.id}/children`)
+      .send({ title: "Board child", status: "todo", scope: "board" })
+      .expect(201);
+    expect(boardChild.body.scope).toBe("board");
     expect(userId).toBeTruthy();
   });
 

@@ -171,7 +171,6 @@ import {
   deriveDefaultIssueScope,
   extractAgentMentionIds,
   extractProjectMentionIds,
-  ISSUE_SCOPES,
   issueCommentAuthorTypeSchema,
   issueCommentMetadataSchema,
   issueCommentPresentationSchema,
@@ -11215,6 +11214,17 @@ export function issueService(db: Db) {
               .then((rows) => rows.length > 0));
           if (!originPublic) originIssueId = null;
         }
+        const trustedBoardHandoff =
+          isExplicitBoardHandoff ??
+          Boolean(handoffSource || (runSourceIssueIsConversation && !issueData.parentId));
+        if (
+          issueData.scope === "board" &&
+          issueData.createdByAgentId != null &&
+          issueData.createdByUserId == null &&
+          !trustedBoardHandoff
+        ) {
+          throw forbidden("Only board users or chat handoffs can create issues with scope 'board'");
+        }
         const derivedScope = deriveDefaultIssueScope({
           scope: issueData.scope ?? null,
           conversationAgentId: issueData.conversationAgentId ?? null,
@@ -11222,9 +11232,7 @@ export function issueService(db: Db) {
           createdByAgentId: issueData.createdByAgentId ?? null,
           createdByUserId: issueData.createdByUserId ?? null,
           originKind: issueData.originKind ?? "manual",
-          isExplicitBoardHandoff:
-            isExplicitBoardHandoff ??
-            Boolean(handoffSource || (runSourceIssueIsConversation && !issueData.parentId)),
+          isExplicitBoardHandoff: trustedBoardHandoff,
         });
         const values = {
           ...issueData,

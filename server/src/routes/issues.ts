@@ -245,6 +245,7 @@ import {
   routineService,
   workProductService,
 } from "../services/index.js";
+import { parseScopeFilter } from "../services/issue-visibility.js";
 import {
   runnerGoalService,
   RunnerGoalActionError,
@@ -3455,20 +3456,33 @@ function parseIssueListScopeQueryParam(
   if (!entries || entries.some((entry) => typeof entry !== "string")) {
     return { ok: false, error: `scope must be one of ${ISSUE_SCOPES.join(", ")}` };
   }
-  const scopes = [
-    ...new Set(
-      entries
-        .flatMap((entry) => entry.split(","))
-        .map((scope) => scope.trim())
-        .filter(Boolean),
-    ),
-  ];
-  for (const scope of scopes) {
-    if (!ISSUE_SCOPES.includes(scope as (typeof ISSUE_SCOPES)[number])) {
-      return { ok: false, error: `Invalid issue scope '${scope}'; expected one of ${ISSUE_SCOPES.join(", ")}` };
-    }
+  try {
+    const scopes = parseScopeFilter(entries);
+    return { ok: true, value: scopes.length > 0 ? scopes.join(",") : undefined };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : `scope must be one of ${ISSUE_SCOPES.join(", ")}`,
+    };
   }
-  return { ok: true, value: scopes.length > 0 ? scopes.join(",") : undefined };
+}
+
+function assertActorMayWriteIssueScope(
+  req: Request,
+  requestedScope: unknown,
+  existingScope?: string | null,
+) {
+  if (
+    req.actor.type === "agent" &&
+    requestedScope === "board" &&
+    existingScope !== "board"
+  ) {
+    throw forbidden(
+      existingScope === undefined
+        ? "Only board users can create issues with scope 'board'"
+        : "Only board users can promote issues to scope 'board'",
+    );
+  }
 }
 
 async function coordinateIssueListGet(input: {
@@ -13499,9 +13513,7 @@ export function issueRoutes(
       );
       let deduplicationReason: "idempotency_key" | "recent_open_title" | null =
         null;
-      if (req.actor.type === "agent" && createBody.scope === "board") {
-        throw forbidden("Only board users can create issues with scope 'board'");
-      }
+      assertActorMayWriteIssueScope(req, createBody.scope);
       const createInput = {
         ...createBody,
         workspaceSelectionActor: req.actor,
@@ -13821,6 +13833,7 @@ export function issueRoutes(
           ? { assigneeAgentId: normalizedAssigneeAgentId }
           : {}),
       };
+      assertActorMayWriteIssueScope(req, createBody.scope);
       // Board users nest freely, and watchdog follow-ups are located by parent.
       // Other agents build at most parent → child trees: a child of a child is
       // placed beside it instead (never rejected).
@@ -14095,6 +14108,7 @@ export function issueRoutes(
             ? { assigneeAgentId: normalizedAssigneeAgentId }
             : {}),
         };
+        assertActorMayWriteIssueScope(req, childBody.scope);
         requestedChildren.push(childBody);
         assertNoAgentHostWorkspaceCommandMutation(
           req,
@@ -14916,9 +14930,7 @@ export function issueRoutes(
       // An authorized agent may restrict a task; widening access remains an owner/admin action.
       if (req.body.visibility !== undefined && !(req.actor.type === "agent" && req.body.visibility === "private")
         && !(await resolveManagedIssueForPrivacy(req, res, existing))) return;
-      if (req.actor.type === "agent" && req.body.scope === "board" && existing.scope !== "board") {
-        throw forbidden("Only board users can promote issues to scope 'board'");
-      }
+      assertActorMayWriteIssueScope(req, req.body.scope, existing.scope);
       // MCP task changes cannot stop a run or implicitly decide a pending review.
       const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
         ["status", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "parentId", "projectId"].some(key => req.body[key] !== undefined);
