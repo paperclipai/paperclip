@@ -919,7 +919,7 @@ export async function createApp(
   api.use(responsibilityMetricRoutes(db));
   api.use(responsibilityRunRoutes(db));
   api.use(onboardingSeedRoutes(db));
-  api.use(onboardingChatRoutes(db, connectionIntentHeartbeat));
+  api.use(onboardingChatRoutes(db));
   api.use(boardChatRoutes(db, { deploymentMode: opts.deploymentMode }));
   api.use(voiceSessionRoutes(db, chatChannels.voice));
   api.use(approvalRoutes(db, { pluginWorkerManager: workerManager }));

@@ -109,6 +109,8 @@ import type {
 import {
   acceptIssueThreadInteractionSchema,
   askUserQuestionsPayloadSchema,
+  ONBOARDING_WELCOME_CHOICE_KEY_PREFIX,
+  onboardingWelcomeQuestionPayload,
   askUserQuestionsResultSchema,
   cancelIssueThreadInteractionSchema,
   connectionIntentPayloadSchema,
@@ -6791,16 +6793,25 @@ export function issueThreadInteractionService(
       const interaction = hydrateInteraction(
         current,
       ) as AskUserQuestionsInteraction;
+      const welcome = interaction.idempotencyKey === `${ONBOARDING_WELCOME_CHOICE_KEY_PREFIX}${issue.id}`
+        && !current.createdByAgentId && !current.createdByUserId;
+      const payload = welcome ? onboardingWelcomeQuestionPayload() : interaction.payload;
       const normalizedAnswers = normalizeQuestionAnswers({
-        questions: interaction.payload.questions,
-        textQuestionIds: new Set((interaction.payload.questionSet?.questions ?? [])
+        questions: payload.questions,
+        textQuestionIds: new Set((payload.questionSet?.questions ?? [])
           .filter((question) => question.answerMode === "text")
           .map((question) => question.id)),
         answers: input.answers,
       });
-      if (interaction.payload.questionSet) {
+      if (welcome) {
+        const wantsTask = normalizedAnswers.find(answer => answer.questionId === "what_next")?.optionIds.includes("do_task");
+        const description = normalizedAnswers.find(answer => answer.questionId === "task_description")?.otherText?.trim();
+        if (wantsTask && !description) throw unprocessable("Describe your task before continuing.");
+        if (!wantsTask && description) throw unprocessable("Select the task option to submit a task description.");
+      }
+      if (payload.questionSet) {
         try {
-          await parseQuestionInteractionAnswers(interaction.payload.questionSet, normalizedAnswers, interaction.payload.questions);
+          await parseQuestionInteractionAnswers(payload.questionSet, normalizedAnswers, payload.questions);
         } catch (error) {
           throw unprocessable(
             error instanceof Error ? error.message : "Invalid question response",
@@ -6833,6 +6844,7 @@ export function issueThreadInteractionService(
         const [row] = await tx
           .update(issueThreadInteractions)
           .set({
+            ...(welcome ? { payload } : {}),
             status: "answered",
             result: {
               version: 1,

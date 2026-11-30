@@ -12,12 +12,14 @@ Board users open their own onboarding conversation with
 It returns a conversation record, creates no execution task or project, and does
 not start an agent turn. Existing conversations are reused.
 
-After the thread is visible, call
+After the model connection has finished and the first agent is runnable, call
 `POST /api/companies/{companyId}/chats/{agentRef}/onboarding/greeting` (empty body).
-It returns `{ "started": true }` when the welcome is queued or already owed, or
-`{ "started": false }` when unnecessary. Requests are company-scoped and
-owner-bound. Refreshes do not repeat a successful welcome. Normal pause, budget
-and agent admission gates apply.
+The wizard queues the live welcome while the person reviews setup. Chat can
+retry this on visible entry without duplicating a successful welcome. The
+response supplies `started` and the greeting's `runId` when available. Requests
+are company-scoped and owner-bound. Normal pause, budget and admission gates
+apply. The welcome animates in the first chat, then the app offers its three
+starting choices as a regular `ask_user_questions` interaction.
 
 ## List Issues
 
