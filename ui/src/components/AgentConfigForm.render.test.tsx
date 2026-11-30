@@ -7,7 +7,8 @@ import type { Agent, Environment } from "@paperclipai/shared";
 import { getEnvironmentCapabilities } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ToastProvider } from "../context/ToastContext";
-import { AdapterTypeDropdown, AgentConfigForm } from "./AgentConfigForm";
+import { OnboardingSignInMark } from "./AdapterLoginChrome";
+import { AdapterLoginPanel, AdapterTypeDropdown, AgentConfigForm } from "./AgentConfigForm";
 import { isBlockedFromReplay } from "@/lib/analytics/replay-recording.test-utils";
 import { ApiError } from "../api/client";
 import { CodexLocalConfigFields } from "../adapters/codex-local/config-fields";
@@ -234,6 +235,35 @@ describe("AgentConfigForm session replay masking", () => {
     roots = [];
     document.body.innerHTML = "";
     vi.clearAllMocks();
+  });
+
+  it("shows expiry for an ended OpenAI session after its code deadline", async () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    mockAgentsApi.getAdapterAuthLoginStatus.mockResolvedValue({
+      sessionId: "session-1", environmentId: "sandbox-1", status: "waiting_for_user",
+      expiresAt: new Date(Date.now() - 1).toISOString(),
+      prompt: { url: "https://auth.example.test/device", code: "WXYZ-1234" },
+    });
+    await act(() => root.render(
+      <QueryClientProvider client={client}>
+        <OnboardingSignInMark.Provider value={<span />}>
+          <AdapterLoginPanel companyId="company-1" environmentId="sandbox-1"
+            adapterType="codex_local" autoStart chrome="onboarding" />
+        </OnboardingSignInMark.Provider>
+      </QueryClientProvider>,
+    ));
+    await vi.waitFor(() => expect(container.textContent).toContain("WXYZ-1234"));
+    expect(container.textContent).not.toContain("This sign-in expired.");
+    client.setQueryData(["adapter-login-status", "company-1", "codex_local", "session-1"], {
+      sessionId: "session-1", environmentId: "sandbox-1", status: "failed", prompt: null,
+      expiresAt: new Date(Date.now() - 1).toISOString(),
+      failure: { reason: "login_command_failed", message: null },
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("This sign-in expired."));
+    expect(container.textContent).toContain("Retry sign in");
   });
 
   it("blocks the displayed login code from session replay", async () => {
