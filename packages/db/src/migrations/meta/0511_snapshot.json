@@ -1,5 +1,5 @@
 {
-  "id": "2cc13a19-e7a2-4561-be70-733611070aa0",
+  "id": "081cc14c-5504-4a93-8b4c-e5945f3936c3",
   "prevId": "bd7706ab-f548-43f0-9dbb-4f1d52d9c135",
   "version": "7",
   "dialect": "postgresql",
@@ -45616,10 +45616,6 @@
         "issues_scope_check": {
           "name": "issues_scope_check",
           "value": "\"issues\".\"scope\" in ('board', 'channel', 'agent', 'chat')"
-        },
-        "issues_conversation_scope_check": {
-          "name": "issues_conversation_scope_check",
-          "value": "(\"issues\".\"conversation_agent_id\" is null) or (\"issues\".\"scope\" = 'chat')"
         },
         "issues_conversation_identity_check": {
           "name": "issues_conversation_identity_check",

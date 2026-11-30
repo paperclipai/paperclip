@@ -736,7 +736,6 @@ export type {
 } from "./external-object.js";
 export type {
   CompactIssue,
-  IssueFilters,
   IssueInboxArchiveFilter,
   IssueSummary,
   Issue,

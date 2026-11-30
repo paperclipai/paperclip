@@ -8648,11 +8648,11 @@ export function issueService(db: Db) {
         conditions.push(scopes.length === 1 ? eq(issues.scope, scopes[0]!) : inArray(issues.scope, scopes));
       } else if (!filters?.q?.trim() && !filters?.issueIds) {
         conditions.push(nonChatAndChannelIssueCondition());
-        // Explicit child navigation includes waiting chat tasks, just like
-        // readable-child counts. Ambient lists still omit idle conversations.
-        if (!filters?.parentId && !filters?.parentIds && !filters?.descendantOf && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId && inboxArchive?.mode !== "archived") {
-          conditions.push(nonIdleSlackIssueCondition());
-        }
+      }
+      // Explicit child navigation includes waiting chat tasks, just like
+      // readable-child counts. Ambient lists still omit idle conversations.
+      if (!filters?.q?.trim() && !filters?.issueIds && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.descendantOf && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId && inboxArchive?.mode !== "archived") {
+        conditions.push(nonIdleSlackIssueCondition());
       }
       if (filters?.afterId) conditions.push(gt(issues.id, filters.afterId));
       if (filters?.readCondition) conditions.push(filters.readCondition);
@@ -9060,9 +9060,9 @@ export function issueService(db: Db) {
         conditions.push(scopes.length === 1 ? eq(issues.scope, scopes[0]!) : inArray(issues.scope, scopes));
       } else if (!filters?.q?.trim() && !filters?.issueIds) {
         conditions.push(nonChatAndChannelIssueCondition());
-        if (!filters?.parentId && !filters?.parentIds && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
-          conditions.push(nonIdleSlackIssueCondition());
-        }
+      }
+      if (!filters?.q?.trim() && !filters?.issueIds && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
+        conditions.push(nonIdleSlackIssueCondition());
       }
       const displayStatuses = parseStatusFilter(filters?.displayStatus);
       if (displayStatuses.length) conditions.push(inArray(issueDisplayStatusSql(), displayStatuses));

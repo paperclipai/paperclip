@@ -1051,53 +1051,6 @@ export interface Issue {
 
 export type IssueInboxArchiveFilter = "include" | "archived";
 
-export interface IssueFilters {
-  attention?: "blocked";
-  status?: string | readonly string[];
-  displayStatus?: string | readonly string[];
-  scope?: IssueScope | string;
-  assigneeAgentId?: string | null;
-  participantAgentId?: string;
-  issueIds?: string[];
-  listProjection?: "index" | "rows";
-  parentIds?: string[];
-  oneChildPerParent?: boolean;
-  assigneeUserId?: string;
-  touchedByUserId?: string;
-  touchedCandidates?: "participation";
-  inboxArchivedByUserId?: string;
-  inboxArchive?: { userId: string; mode: IssueInboxArchiveFilter };
-  unreadForUserId?: string;
-  readStateForUserId?: string;
-  projectId?: string;
-  workspaceId?: string;
-  executionWorkspaceId?: string;
-  parentId?: string;
-  descendantOf?: string;
-  createdFromIssueId?: string;
-  labelId?: string;
-  originKind?: string;
-  originKindPrefix?: string;
-  originId?: string;
-  includeAgentCreatedTasks?: boolean;
-  creationVisibilityUserId?: string;
-  includeRoutineExecutions?: boolean;
-  excludeRoutineExecutions?: boolean;
-  includePluginOperations?: boolean;
-  includeBlockedBy?: boolean;
-  includeBlockedInboxAttention?: boolean;
-  includeLiveDescendantSummary?: boolean;
-  hasPlanDocument?: boolean;
-  q?: string;
-  limit?: number;
-  offset?: number;
-  sortField?: "updated" | "created" | "id";
-  afterId?: string;
-  sortDir?: "asc" | "desc";
-  updatedSince?: string;
-  updatedBefore?: string;
-}
-
 export type CompactIssue = Pick<
   Issue,
   | "listProjection"
