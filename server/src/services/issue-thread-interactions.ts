@@ -148,6 +148,7 @@ import { logger } from "../middleware/logger.js";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
+import { emitAgentTaskCompleted } from "./agent-task-run-telemetry.js";
 import { emitPlanApprovedAfterCommit } from "./product-telemetry.js";
 import { authorizationService } from "./authorization.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
@@ -2710,6 +2711,7 @@ export function issueThreadInteractionService(
 
     const now = new Date();
     const postCommitActivityPublications: ActivityPublication[] = [];
+    let completedTask: Parameters<typeof emitAgentTaskCompleted>[1] | null = null;
     const result = await db.transaction(async (tx) => {
       await assertInteractionRunWriteAllowed(tx as unknown as Db, args.issue, args.actor, [JSON.stringify(args.input)]);
       await notifyChatConfirmationResolution(tx, args.current);
@@ -2895,6 +2897,16 @@ export function issueThreadInteractionService(
             assigneeUserId: completedIssue.assigneeUserId ?? null,
             status: completedIssue.status,
           };
+          if (issueContext.status !== "done" && completedIssue.status === "done" && args.actor.agentId) {
+            completedTask = {
+              companyId: args.issue.companyId,
+              agentId: args.actor.agentId,
+              issueId: args.issue.id,
+              taskCreatedByUserId: completedIssue.createdByUserId,
+              taskAssignedByUserId: completedIssue.responsibleUserId,
+              runOwnerUserId: null,
+            };
+          }
         }
       } else if (
         shouldReturnAcceptedConfirmationToCreatorAgent({
@@ -2994,6 +3006,7 @@ export function issueThreadInteractionService(
     const publish = async (committedDb: Db) => {
       for (const publication of postCommitActivityPublications) publishActivity(publication);
       await emitInteractionResolvedTelemetry(committedDb, result.interaction);
+      if (completedTask) void emitAgentTaskCompleted(committedDb, completedTask);
     };
     if (args.mutationOptions?.deferConfirmationCommitEffects) args.mutationOptions.deferConfirmationCommitEffects(publish);
     else await publish(db);

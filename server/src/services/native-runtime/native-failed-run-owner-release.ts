@@ -5,7 +5,8 @@ import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recover
 import { settleNativeTerminalWake } from "./native-run-projection.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
-import { activityLog, environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
+import { activityLog, afterTransactionCommit, environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
+import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { logger } from "../../middleware/logger.js";
 import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { proveOwnerGone, type LocalOwnerStamp } from "../owner-proof.js";
@@ -46,7 +47,7 @@ type Release =
   | { kind: "expired_owner"; runId: string; leaseOwner: string; attempt: number; controllerGeneration: number }
   | { kind: "operator_containment"; runId: string; leaseOwner: string; attempt: number;
       companyId: string; issueId: string; actionId: string; authorityDigest: string; actorId: string; controllerGeneration: number;
-      actionOutcome: ExecutionReconciliation["actionOutcome"]; outcomeEvidence: string };
+      actionOutcome: ExecutionReconciliation["actionOutcome"]; outcomeEvidence: string; telemetryDb?: Db };
 
 /** Environment leases that `agentExecutionsHaveStopped` would still treat as live. */
 const unsettledRunEnvironmentLease = sql`exists (
@@ -327,6 +328,12 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
         processPid: null, processGroupId: null, processStartedAt: null, executionControlDeadlineAt: null } : {}),
     }).where(eq(heartbeatRuns.id, run.id)).returning();
     if (release.kind === "operator_containment" && settledRun) {
+      if (run.status !== settledRun.status) {
+        const telemetryDb = release.telemetryDb ?? db;
+        afterTransactionCommit(() => {
+          void emitAgentTaskRun(telemetryDb, settledRun);
+        });
+      }
       await preserveNativeFailedWorkspace(tx, settledRun);
       await settleNativeTerminalWake(tx, settledRun);
       await notifyNativeStatusReassessment(tx, scope);
@@ -426,6 +433,7 @@ export async function settleOperatorContainedNativeOwner(db: Db, input: {
   companyId: string; issueId: string; runId: string; actionId: string;
   authorityDigest: string; actorId: string;
   actionOutcome: ExecutionReconciliation["actionOutcome"]; outcomeEvidence: string;
+  telemetryDb?: Db;
 }): Promise<boolean> {
   const [owner] = await db.select().from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
