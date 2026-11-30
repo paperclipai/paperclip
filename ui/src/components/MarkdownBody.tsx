@@ -21,6 +21,7 @@ import { LockedIssueChip } from "./LockedIssueChip";
 import { agentsApi } from "../api/agents";
 import { getCachedIssueDetail } from "../lib/issueDetailCache";
 import { loadIssueLinkSummary } from "../lib/issue-link-summaries";
+import { extractCompanyPrefixFromPath } from "../lib/company-routes";
 import { queryKeys } from "../lib/queryKeys";
 import { parseIssueReferenceFromHref, remarkLinkIssueReferences } from "../lib/issue-reference";
 import { remarkLinkCaseReferences } from "../lib/case-reference";
@@ -164,9 +165,10 @@ function MarkdownIssueLink({
   const queryClient = useQueryClient();
   const chatReference = useCoordinatorChatReference(issuePathId);
   const company = useOptionalCompany();
-  const prefix = issuePathId.match(/^([A-Za-z][A-Za-z0-9]*)-\d+$/)?.[1]?.toUpperCase();
-  const companyId = company?.companies.find((candidate) => candidate.issuePrefix.toUpperCase() === prefix)?.id
-    ?? company?.selectedCompanyId ?? null;
+  const identifierPrefix = issuePathId.match(/^([A-Za-z][A-Za-z0-9]*)-\d+$/)?.[1]?.toUpperCase();
+  const prefix = identifierPrefix ?? extractCompanyPrefixFromPath(href.split(/[?#]/, 1)[0]!)?.toUpperCase();
+  const prefixCompanyId = company?.companies.find((candidate) => candidate.issuePrefix.toUpperCase() === prefix)?.id;
+  const companyId = prefixCompanyId ?? company?.selectedCompanyId ?? null;
   const [engaged, setEngaged] = useState(false);
   const [linkNode, setLinkNode] = useState<HTMLAnchorElement | null>(null);
   useEffect(() => {
@@ -195,7 +197,7 @@ function MarkdownIssueLink({
   }
   // Mention of an issue this viewer can't read → existence-only locked chip
   // (never a title or a link), matching the locked-stub treatment on edges.
-  if (data === null && prefix) {
+  if (data === null && (identifierPrefix || prefixCompanyId)) {
     return <LockedIssueChip identifier={issuePathId} unavailable />;
   }
 

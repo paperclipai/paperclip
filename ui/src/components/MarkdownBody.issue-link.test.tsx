@@ -21,7 +21,7 @@ vi.mock("@/lib/router", async () => {
 });
 vi.mock("../api/issues", () => ({ issuesApi: mockIssuesApi }));
 vi.mock("../context/CompanyContext", () => ({
-  useOptionalCompany: () => ({ companies: [{ id: "company-1", issuePrefix: "PAP" }], selectedCompanyId: "company-1" }),
+  useOptionalCompany: () => ({ companies: [{ id: "company-1", issuePrefix: "PAP" }, { id: "company-2", issuePrefix: "BBB" }], selectedCompanyId: "company-1" }),
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -46,7 +46,7 @@ it("loads the status of mentions that near the viewport in one batched request, 
     root.render(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <ThemeProvider>
-          <MarkdownBody>{"See PAP-2, PAP-3 and PAP-4."}</MarkdownBody>
+          <MarkdownBody>{"See PAP-2, PAP-3 and PAP-4, and [other](/BBB/issues/11111111-1111-4111-8111-111111111111)."}</MarkdownBody>
         </ThemeProvider>
       </QueryClientProvider>,
     );
@@ -60,8 +60,9 @@ it("loads the status of mentions that near the viewport in one batched request, 
   });
 
   await vi.waitFor(() => expect(container.innerHTML).toContain("var(--status-task-icon-done)"));
-  expect(mockIssuesApi.summaries).toHaveBeenCalledTimes(1);
-  expect(mockIssuesApi.summaries).toHaveBeenCalledWith("company-1", ["pap-2", "pap-3"]);
+  expect(mockIssuesApi.summaries).toHaveBeenCalledTimes(2);
+  expect(mockIssuesApi.summaries).toHaveBeenCalledWith("company-1", ["pap-2", "pap-3"], expect.anything());
+  expect(mockIssuesApi.summaries).toHaveBeenCalledWith("company-2", ["11111111-1111-4111-8111-111111111111"], expect.anything());
   expect(mockIssuesApi.get).not.toHaveBeenCalled();
   const mention = (identifier: string) => [...container.querySelectorAll("a, span")].find((node) => node.textContent === identifier || node.getAttribute("aria-label")?.includes(identifier));
   expect(mention("PAP-3")?.tagName).toBe("SPAN");

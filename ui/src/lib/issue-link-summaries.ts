@@ -9,23 +9,34 @@ function matches(summary: IssueSummary, ref: string) {
   return summary.id.toLowerCase() === ref || summary.identifier?.toLowerCase() === ref;
 }
 
-async function flush(companyId: string) {
-  const waiters = (queues.get(companyId) ?? []).filter((waiter) => {
+function liveWaiters(waiters: Waiter[]) {
+  return waiters.filter((waiter) => {
     if (!waiter.signal?.aborted) return true;
     waiter.reject(waiter.signal.reason);
     return false;
   });
+}
+
+async function flush(companyId: string) {
+  let pending = liveWaiters(queues.get(companyId) ?? []);
   queues.delete(companyId);
-  const refs = [...new Set(waiters.map((waiter) => waiter.ref))];
-  for (let start = 0; start < refs.length; start += ISSUE_SUMMARIES_MAX_IDS) {
-    const chunk = refs.slice(start, start + ISSUE_SUMMARIES_MAX_IDS);
-    const chunkWaiters = waiters.filter((waiter) => chunk.includes(waiter.ref));
+  while (pending.length) {
+    const chunk = [...new Set(pending.map((waiter) => waiter.ref))].slice(0, ISSUE_SUMMARIES_MAX_IDS);
+    const chunkWaiters = pending.filter((waiter) => chunk.includes(waiter.ref));
+    const controller = new AbortController();
+    const abortIfAbandoned = () => {
+      if (chunkWaiters.every((waiter) => waiter.signal?.aborted)) controller.abort();
+    };
+    for (const waiter of chunkWaiters) waiter.signal?.addEventListener("abort", abortIfAbandoned, { once: true });
     try {
-      const summaries = await issuesApi.summaries(companyId, chunk);
+      const summaries = await issuesApi.summaries(companyId, chunk, { signal: controller.signal });
       for (const waiter of chunkWaiters) waiter.resolve(summaries.find((summary) => matches(summary, waiter.ref)) ?? null);
     } catch (error) {
       for (const waiter of chunkWaiters) waiter.reject(error);
+    } finally {
+      for (const waiter of chunkWaiters) waiter.signal?.removeEventListener("abort", abortIfAbandoned);
     }
+    pending = liveWaiters(pending.filter((waiter) => !chunk.includes(waiter.ref)));
   }
 }
 
