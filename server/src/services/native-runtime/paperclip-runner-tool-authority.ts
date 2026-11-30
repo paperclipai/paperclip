@@ -2287,6 +2287,7 @@ export class PaperclipRunnerToolAuthority {
         parentDepthPolicy,
         ...(parentIssueId ? { expectedParentId: placedParentId } : {}),
         ...(workspaceSourceIssueId ? { inheritExecutionWorkspaceFromIssueId: workspaceSourceIssueId } : {}),
+        ...(context.issue.conversationAgentId && !parentIssueId ? { scope: "board" as const, isExplicitBoardHandoff: true } : {}),
         createdByAgentId: this.binding.agentId,
         originKind: "manual" as const,
         originId: durableIdempotencyKey,
