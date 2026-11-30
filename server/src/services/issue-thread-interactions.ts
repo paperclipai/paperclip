@@ -14,7 +14,7 @@ import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { projectGitHubInteractionErrors } from "./tool-access/github-action-error-projection.js";
 import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
-import { historicalQuestionCondition } from "./issue-question-context.js";
+import { hasGovernedPayload, historicalQuestionCondition } from "./issue-question-context.js";
 import {
   currentContinuationOrigins,
   deliveredContinuationCommentIds,
@@ -147,6 +147,8 @@ import { z } from "zod";
 import { logger } from "../middleware/logger.js";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
+import { withTelemetryCompany } from "../telemetry-company-scope.js";
+import { emitPlanApprovedAfterCommit } from "./product-telemetry.js";
 import { authorizationService } from "./authorization.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { resolveDeploymentMode } from "../config-file.js";
@@ -226,6 +228,8 @@ type CreateInteractionOptions = {
   supersedePendingSiblingInteractions?: boolean;
   replayAcceptedInteractionIds?: readonly string[];
   requireAcceptedReplay?: boolean;
+  /** Runs once, in the insert transaction, only when this call created the card (never on an idempotent replay). */
+  afterInsertInTransaction?: (tx: Db, row: IssueThreadInteractionRow) => Promise<void>;
 };
 
 type InteractionWakeup = (
@@ -558,6 +562,7 @@ type IssueResolutionContext = {
   reviewPolicy: IssueReviewPolicy | null;
   createdByAgentId: string | null;
   createdByUserId: string | null;
+  responsibleUserId?: string | null;
   executionPolicy?: unknown;
   executionState?: unknown;
 };
@@ -690,7 +695,7 @@ async function isEquivalentAcceptedReplay(
   if (
     !replayAcceptedInteractionIds.includes(row.id)
     || !isRequestConfirmationLikeKind(row.kind)
-    || ["toolAction", "secretProposal", "connectionAuthorization", "qualityReview"].some(key => Object.hasOwn(row.payload, key))
+    || hasGovernedPayload(row.payload)
     || row.status !== "accepted"
     || row.result?.outcome !== "accepted"
     || !row.resolvedAt
@@ -1797,7 +1802,7 @@ async function emitInteractionResolvedTelemetry(
       ? (roleByAgentId.get(interaction.createdByAgentId) ?? undefined)
       : undefined;
 
-    trackInteractionResolved(telemetryClient, {
+    withTelemetryCompany(interaction.companyId, () => trackInteractionResolved(telemetryClient, {
       interactionKind:
         interaction.kind === "connection_intent" || interaction.kind === "suggest_routine"
           || interaction.kind === "propose_responsibility_bar" || interaction.kind === "propose_automation"
@@ -1814,7 +1819,7 @@ async function emitInteractionResolvedTelemetry(
       }),
       legacyInheritedRestriction:
         interaction.resolverPolicyProvenance === "legacy_inherited_restriction",
-    });
+    }));
   } catch (error) {
     console.error(
       "[paperclip] Failed to emit interaction.resolved telemetry",
@@ -1823,7 +1828,8 @@ async function emitInteractionResolvedTelemetry(
   }
 }
 
-function emitInteractionCreatedTelemetry(args: {
+function emitInteractionCreatedTelemetry({ companyId, ...args }: {
+  companyId: string;
   interactionKind: IssueThreadInteractionKind;
   usedDeprecatedResolverPolicyAlias: boolean;
 }) {
@@ -1831,7 +1837,7 @@ function emitInteractionCreatedTelemetry(args: {
   if (!telemetryClient) return;
 
   try {
-    trackInteractionCreated(telemetryClient, {
+    withTelemetryCompany(companyId, () => trackInteractionCreated(telemetryClient, {
       ...args,
       interactionKind:
         args.interactionKind === "connection_intent" || args.interactionKind === "suggest_routine"
@@ -1839,7 +1845,7 @@ function emitInteractionCreatedTelemetry(args: {
           || args.interactionKind === "propose_dashboard_changes"
           ? "other"
           : args.interactionKind,
-    });
+    }));
   } catch (error) {
     console.error(
       "[paperclip] Failed to emit interaction.created telemetry",
@@ -2728,6 +2734,7 @@ export function issueThreadInteractionService(
           reviewPolicy: issues.reviewPolicy,
           createdByAgentId: issues.createdByAgentId,
           createdByUserId: issues.createdByUserId,
+          responsibleUserId: issues.responsibleUserId,
           executionPolicy: issues.executionPolicy,
           executionState: issues.executionState,
         })
@@ -2837,6 +2844,15 @@ export function issueThreadInteractionService(
         acceptedPlanTarget?.issueId === issueContext.id &&
         acceptedPlanTarget.key === "plan" &&
         issueContext.workMode === "planning";
+      if (lockedCurrent.kind === "request_confirmation" && acceptedPlanTarget?.issueId === issueContext.id
+        && acceptedPlanTarget.key === "plan") {
+        emitPlanApprovedAfterCommit({
+          companyId: issueContext.companyId,
+          actor: args.actor,
+          startsExecution: acceptedPlanStartsExecution,
+          task: { createdByUserId: issueContext.createdByUserId ?? null, responsibleUserId: issueContext.responsibleUserId ?? null },
+        });
+      }
       if (isNativeCompletionReview(lockedCurrent)) {
         const otherPending = await tx.select({ id: issueThreadInteractions.id })
           .from(issueThreadInteractions).where(and(
@@ -3363,6 +3379,7 @@ export function issueThreadInteractionService(
 
       const interaction = hydrateInteraction(created) as ConnectionIntentInteraction;
       if (inserted) emitInteractionCreatedTelemetry({
+        companyId: issue.companyId,
         interactionKind: "connection_intent",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -3555,6 +3572,7 @@ export function issueThreadInteractionService(
         return row!;
       });
       emitInteractionCreatedTelemetry({
+        companyId: issue.companyId,
         interactionKind: "suggest_routine",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -3881,6 +3899,7 @@ export function issueThreadInteractionService(
         return { row: row!, replacedIds: replaced.map((entry) => entry.id) };
       });
       emitInteractionCreatedTelemetry({
+        companyId: issue.companyId,
         interactionKind: "propose_responsibility_bar",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -4056,6 +4075,7 @@ export function issueThreadInteractionService(
         return { row: row!, replacedIds: replaced.map((entry) => entry.id) };
       });
       emitInteractionCreatedTelemetry({
+        companyId: issue.companyId,
         interactionKind: "propose_dashboard_changes",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -4231,6 +4251,7 @@ export function issueThreadInteractionService(
         return { row: row!, replacedIds: replaced.map((entry) => entry.id) };
       });
       emitInteractionCreatedTelemetry({
+        companyId: issue.companyId,
         interactionKind: "propose_automation",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -5305,6 +5326,7 @@ export function issueThreadInteractionService(
             })
             .returning();
 
+          await options.afterInsertInTransaction?.(tx as unknown as Db, row);
           if (row.addresseeAgentId || row.addresseeUserId) {
             const [privacyIssue] = await tx.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
             await ensureAssignmentIssueAccessGrant(tx, { ...privacyIssue!,
@@ -5457,6 +5479,7 @@ export function issueThreadInteractionService(
       }
       const interaction = hydrateInteraction(created);
       emitInteractionCreatedTelemetry({
+        companyId: issue.companyId,
         interactionKind: interaction.kind,
         usedDeprecatedResolverPolicyAlias,
       });
