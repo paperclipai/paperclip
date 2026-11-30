@@ -83,7 +83,6 @@ describe("AgentProviderConnection sign-in on an agent's computer", () => {
     render(queryClient, true);
 
     await vi.waitFor(() => expect(host.textContent).toContain("Sign-in starts when your agent's computer is ready."));
-    // A slow preparation: the auth signal has answered, and still no sign-in starts.
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(mocks.loginPanel).not.toHaveBeenCalled();
 

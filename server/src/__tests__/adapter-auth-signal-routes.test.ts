@@ -254,9 +254,6 @@ describe("adapter auth-signal route", () => {
   it.each(["claude_local", "codex_local"])(
     "returns unknown for %s on a plugin environment without reading the host",
     async (type) => {
-      // A plugin environment hosts the sign-in on an agent's own computer. The
-      // host holds a ready login and the environment a token, and neither says
-      // anything about that computer.
       mockEnvironmentService.getById.mockResolvedValue({
         id: ENVIRONMENT_1,
         companyId: COMPANY_1,

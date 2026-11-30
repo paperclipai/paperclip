@@ -1172,9 +1172,6 @@ function OnboardingWizardInner({
   adapterSetupSelectionRef.current = adapterType === "codex_local" && runner === "auto" && resolvedLoginEnvironment?.driver === "sandbox"
     ? JSON.stringify([createdCompanyId, adapterType, runner, model, command, args, url, credentialMode, apiKey,
       selectedSavedKey, selectedApiKey?.binding, savedSubscription?.binding, resolvedLoginEnvironmentId, resolvedLoginEnvironment.config]) : "";
-  // Environment capabilities for the login pseudo-terminal gate, loaded only
-  // when the adapter declares a login capability — the same query the agent
-  // configuration form runs.
   const { data: loginEnvironmentCapabilities } = useQuery({
     queryKey: createdCompanyId
       ? queryKeys.environments.capabilities(createdCompanyId)
@@ -1186,16 +1183,13 @@ function OnboardingWizardInner({
       effectiveOnboardingOpen &&
       step === 4,
   });
-  // The shared rule covers both login hosts: a temporary sandbox whose provider
-  // declares the capability, and a plugin environment whose driver does — an
-  // agent's own computer.
   const loginProviderSupportsPty = environmentSupportsLoginPty(
     resolvedLoginEnvironment,
     loginEnvironmentCapabilities,
     adapterType,
   );
   // The same capability gate the agent configuration form uses to show its
-  // login panel, minus the form's fourth input — a
+  // login panel (AgentConfigForm.tsx:1064), minus the form's fourth input — a
   // full adapter test result. The cheap auth signal below stands in for that
   // input here, so this gate alone only decides whether the login mechanism
   // could ever apply to the current adapter and environment.
@@ -1233,16 +1227,6 @@ function OnboardingWizardInner({
       createdCompanyId &&
       loginProviderSupportsPty,
   );
-  /**
-   * A plugin environment hosts the sign-in on an agent's own computer, so the
-   * login targets this step's agent rather than a temporary sandbox.
-   *
-   * That computer exists only once the agent's lifecycle has prepared it. The
-   * setup draft starts preparing as soon as its source and environment are
-   * saved, and holds at `verifying` until the hire — the state the login
-   * accepts. Until then the step shows the preparation instead of a sign-in
-   * that would be refused.
-   */
   const loginRequiresAgent = canShowAdapterLogin && resolvedLoginEnvironment?.driver === "plugin";
   const loginAgentId = createdAgentId ?? setupAgentId;
   const loginAgentQuery = useQuery({
@@ -1251,8 +1235,6 @@ function OnboardingWizardInner({
     enabled: loginRequiresAgent && Boolean(loginAgentId) && credentialMode !== "api"
       && effectiveOnboardingOpen && step === 4,
     refetchInterval: (query) => {
-      // Polls until the computer can host the login. It pauses on a failed
-      // read or a failed preparation, each of which waits for its Retry below.
       const agent = query.state.data;
       if (query.state.status === "error") return false;
       return agent && (agent.lifecycleError || agentComputerHostsLogin(agent, resolvedLoginEnvironmentId,
@@ -1266,8 +1248,6 @@ function OnboardingWizardInner({
     environmentId: resolvedLoginEnvironmentId,
     instanceDefaultEnvironmentId: instanceSettingsForLogin?.defaultEnvironmentId ?? null,
   });
-  // A failed read says nothing about the preparation, so it is not shown as
-  // one: it has its own message and retries the read, not the preparation.
   const loginComputerReadFailed = loginRequiresAgent && !loginComputerReady && loginAgentQuery.isError;
   const loginComputerError = !loginRequiresAgent || loginComputerReady ? null
     : loginComputerReadFailed ? "Could not check your agent's computer." : loginAgent?.lifecycleError ?? null;
@@ -1573,8 +1553,6 @@ function OnboardingWizardInner({
   */
   const connectCollapsed =
     connectPhase !== "idle" && connectPhase !== "unwindRow" && sourceSelected;
-  // A sign-in on the agent's own computer waits for that computer. A saved
-  // subscription needs no sign-in, so the hire does not wait for it here.
   const loginComputerPreparing = connectStepNeedsLogin && !loginComputerReady && !loginComputerError;
   const connectProgress = sourceSelected && !setupPrepared && !createdAgentId && !setupError ? "Creating your agent…" : loginComputerPreparing ? "Preparing your agent's computer…" : adapterEnvLoading ? "Testing connection…" : loading ? "Connecting…" : null;
   const connectHasCard = credentialMode === "api" || connectStepNeedsLogin || connectStepHasNoSandbox || Boolean(connectProgress);

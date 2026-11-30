@@ -59,11 +59,6 @@ export function AgentProviderConnection({
   canLogin: boolean;
   requiresAgent?: boolean;
   agentId?: string;
-  /**
-   * The sign-in host is still being prepared — an agent's computer that its
-   * lifecycle has not prepared yet. The login panel starts on mount, so it
-   * stays unmounted until the host can take the sign-in.
-   */
   loginHostPending?: boolean;
   localEnvironment?: boolean;
   onConnected: (connection: ProviderConnection) => void;

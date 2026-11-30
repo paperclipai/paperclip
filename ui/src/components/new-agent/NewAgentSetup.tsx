@@ -371,9 +371,6 @@ function Setup({
       && transition.environmentId === environmentId && transition.runner === defaultRunner) return;
     resetTest();
   }, [companyId, environmentId, runner === "auto" ? defaultRunner : undefined]);
-  // A plugin environment hosts the sign-in on this agent's own computer. The
-  // sign-in mounts only once the draft has prepared that computer: the
-  // disabled fieldset blocks clicks but not the panel's automatic start.
   const loginOnComputer = environment?.driver === "plugin";
   const canLogin = environmentSupportsLoginPty(environment, caps.data, connectionAdapter ?? adapterType);
   const loginComputerReady = useAgentComputerLoginReady({
