@@ -91,18 +91,48 @@ const ACPX_INHERITED_PROVIDER_ENV_KEYS: ProviderEnvKeyMap = {
   grok: new Set(["XAI_API_KEY"]),
 };
 
+// The LLM provider API keys that the ACPX lists above name.
+const ACPX_PROVIDER_API_KEYS: readonly string[] = [
+  ...new Set(
+    Object.values(ACPX_INHERITED_PROVIDER_ENV_KEYS)
+      .flatMap((keys) => [...keys])
+      .filter((key) => key.endsWith("_API_KEY")),
+  ),
+];
+
+// The credential names that the pinned Pi SDK reads. This list follows
+// PI_CREDENTIAL_NAMES in packages/paperclip-runner/src/drivers/acpx/pi-provider-config.ts.
+// It leaves out COPILOT_GITHUB_TOKEN (a GitHub credential) and
+// PAPERCLIP_PI_PROVIDERS (Paperclip configuration that the server reads).
+const PI_SDK_CREDENTIAL_ENV_KEYS: readonly string[] = [
+    "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_OAUTH_TOKEN", "GEMINI_API_KEY", "GOOGLE_CLOUD_API_KEY", "XAI_API_KEY",
+    "GROQ_API_KEY", "CEREBRAS_API_KEY", "MISTRAL_API_KEY", "DEEPSEEK_API_KEY", "NVIDIA_API_KEY",
+    "AZURE_OPENAI_API_KEY", "AI_GATEWAY_API_KEY", "ZAI_API_KEY", "ZAI_CODING_CN_API_KEY",
+    "MINIMAX_API_KEY", "MINIMAX_CN_API_KEY", "MOONSHOT_API_KEY", "HF_TOKEN",
+    "FIREWORKS_API_KEY", "TOGETHER_API_KEY", "BASETEN_API_KEY", "OPENCODE_API_KEY",
+    "KIMI_API_KEY", "META_API_KEY", "CLOUDFLARE_API_KEY", "XIAOMI_API_KEY",
+    "XIAOMI_TOKEN_PLAN_CN_API_KEY", "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
+    "XIAOMI_TOKEN_PLAN_SGP_API_KEY", "ANT_LING_API_KEY", "QWEN_TOKEN_PLAN_API_KEY",
+    "QWEN_TOKEN_PLAN_CN_API_KEY", "TYPESAFE_API_KEY", "RADIUS_API_KEY",
+    "AWS_BEARER_TOKEN_BEDROCK",
+];
+
 // Local-lane additions: keys a local CLI adapter's process reads from the
 // inherited server environment beyond the ACPX map above, where dropping them
 // would break a normal setup. The ACP lane never sees these.
 const LOCAL_ADAPTER_INHERITED_PROVIDER_ENV_KEYS: ProviderEnvKeyMap = {
-  // OpenCode resolves `{env:NAME}` placeholders in its config from its own
-  // environment, and its `openai`, `openrouter`, and `deepseek` providers read
-  // these keys when the config sets no `apiKey`.
+  // OpenCode providers read their API key from the environment when the config
+  // sets no `apiKey`, and OpenCode resolves `{env:NAME}` placeholders in its
+  // config from its own environment. The profile allows the provider API keys
+  // that the ACPX lists name, plus OpenRouter and DeepSeek.
   opencode: new Set([
-    "OPENAI_API_KEY",
+    ...ACPX_PROVIDER_API_KEYS,
     "OPENROUTER_API_KEY",
     "DEEPSEEK_API_KEY",
   ]),
+  // Pi discovers provider credentials from its environment.
+  pi: new Set(PI_SDK_CREDENTIAL_ENV_KEYS),
   // grok-local leaves GROK_HOME unset when the company home has no usable
   // login, so the CLI falls back to the host GROK_HOME (or ~/.grok) (#13568).
   grok: new Set(["GROK_HOME"]),

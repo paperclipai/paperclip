@@ -132,12 +132,12 @@ describe("buildInheritedChildProcessEnv", () => {
   });
 
   it("projects a local child onto host context, the profile keys, and the kept Paperclip runtime keys", () => {
-    const keys = Object.keys(buildInheritedChildProcessEnv("pi"));
+    const keys = Object.keys(buildInheritedChildProcessEnv("codex"));
 
-    expect(keys).toContain("OPENROUTER_API_KEY");
+    expect(keys).toContain("OPENAI_API_KEY");
     expect(keys).toContain("PAPERCLIP_RUNTIME_API_URL");
     expect(keys).toContain("PAPERCLIP_LISTEN_PORT");
-    for (const key of [...SERVER_ONLY_KEYS, "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]) {
+    for (const key of [...SERVER_ONLY_KEYS, "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]) {
       expect(keys).not.toContain(key);
     }
   });

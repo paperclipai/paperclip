@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { projectInheritedHostEnvironment } from "./inherited-host-env.js";
 
@@ -29,6 +30,8 @@ const FAKE_SERVER_ENV: NodeJS.ProcessEnv = {
   CURSOR_API_KEY: "fake-cursor",
   ZAI_API_KEY: "fake-zai",
   MINIMAX_API_KEY: "fake-minimax",
+  AWS_SECRET_ACCESS_KEY: "fake-aws-secret",
+  COPILOT_GITHUB_TOKEN: "fake-copilot-github",
 };
 
 const HOST_KEYS = ["HOME", "HTTPS_PROXY", "LANG", "LC_ALL", "PATH"];
@@ -44,10 +47,16 @@ describe("projectInheritedHostEnvironment", () => {
     ["", []],
     ["process", []],
     ["unknown-profile", []],
-    ["claude", ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]],
+    ["claude", ["ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]],
     ["codex", ["CODEX_API_KEY", "OPENAI_API_KEY"]],
-    ["opencode", ["DEEPSEEK_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"]],
-    ["pi", ["OPENROUTER_API_KEY"]],
+    ["opencode", [
+      "ANTHROPIC_API_KEY", "CODEX_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "KIMI_API_KEY",
+      "OPENAI_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY",
+    ]],
+    ["pi", [
+      "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "KIMI_API_KEY", "MINIMAX_API_KEY",
+      "OPENAI_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY", "ZAI_API_KEY",
+    ]],
     ["gemini", ["GEMINI_API_KEY"]],
     ["kimi", ["KIMI_API_KEY"]],
     ["grok", ["GROK_HOME", "XAI_API_KEY"]],
@@ -62,7 +71,7 @@ describe("projectInheritedHostEnvironment", () => {
     "constructor", "__proto__", "toString", "hasOwnProperty",
   ])("never projects server-only secrets for the %s profile", (profile) => {
     const keys = projectedKeys(profile);
-    for (const key of ["DATABASE_URL", "BETTER_AUTH_SECRET", "GH_TOKEN", "GITHUB_TOKEN"]) {
+    for (const key of ["DATABASE_URL", "BETTER_AUTH_SECRET", "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN"]) {
       expect(keys).not.toContain(key);
     }
     expect(keys.filter((key) => key.startsWith("PAPERCLIP_"))).toEqual([]);
@@ -84,5 +93,24 @@ describe("projectInheritedHostEnvironment", () => {
       lc_time: "C",
       openrouter_api_key: "fake-openrouter",
     });
+  });
+
+  it("gives the pi profile the credential names of the pinned Pi SDK, without GitHub and Paperclip names", () => {
+    // The Paperclip runner lists the credential names the pinned Pi SDK reads.
+    // The local pi profile follows that list, so the two lanes stay in step.
+    const source = readFileSync(
+      new URL("../../paperclip-runner/src/drivers/acpx/pi-provider-config.ts", import.meta.url),
+      "utf8",
+    );
+    const block = /PI_CREDENTIAL_NAMES = Object\.freeze\(\[([\s\S]*?)\]\)/.exec(source)?.[1] ?? "";
+    const sdkNames = [...block.matchAll(/"([A-Z0-9_]+)"/g)].map((match) => match[1]!);
+    expect(sdkNames).toContain("ANTHROPIC_API_KEY");
+    const env = Object.fromEntries(sdkNames.map((name) => [name, "fake-value"]));
+
+    const projected = Object.keys(projectInheritedHostEnvironment(env, "pi")).sort();
+
+    expect(projected).toEqual(
+      sdkNames.filter((name) => name !== "COPILOT_GITHUB_TOKEN" && !name.startsWith("PAPERCLIP_")).sort(),
+    );
   });
 });
