@@ -10,7 +10,7 @@ vi.mock("../services/claude-code-version-failure.js", async (importOriginal) => 
 
 vi.mock("../services/task-workspace-access.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../services/task-workspace-access.js")>()),
-  assertAssigneeCanAccessTaskProject: vi.fn(async () => undefined),
+  assertAssigneeCanAccessTaskUpdate: vi.fn(async () => undefined),
 }));
 vi.mock("../services/activity-log.js", () => ({
   logActivity: vi.fn(async () => undefined),
