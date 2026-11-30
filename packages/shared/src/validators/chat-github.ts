@@ -42,6 +42,16 @@ export const githubReviewPolicySchema = z
     publishInline: z.boolean(),
     allowApprove: z.boolean(),
     allowRequestChanges: z.boolean(),
+    modelTierRules: z
+      .object({
+        highChangedLines: z.number().int().min(1).max(100000),
+        highChangedFiles: z.number().int().min(1).max(3000),
+        sensitivePaths: shortList,
+        sideEffectPaths: shortList,
+        maxPaths: shortList,
+      })
+      .strict()
+      .optional(),
     ratingThreshold: z.union([
       z.literal(1),
       z.literal(2),

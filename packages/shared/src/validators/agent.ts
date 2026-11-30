@@ -1,5 +1,6 @@
 import { agentAppearanceSchema } from "../agent-appearance.js";
 import { aiRuntimeConnectionBindingSchema as aiConnectionBindingSchema } from "../ai-connection-router.js";
+import { agentModelTiersConfigSchema } from "../model-tiers.js";
 import { z } from "zod";
 import {
   AGENT_ICON_NAMES,
@@ -74,6 +75,7 @@ export const createAgentInstructionsBundleSchema = z.object({
 
 export const agentRuntimeConfigSchema = z.object({
   aiConnection: aiConnectionBindingSchema.optional(),
+  modelTiers: agentModelTiersConfigSchema.optional(),
   cloudTrialInference: z.boolean().optional(),
   debug: z.object({
     providerTrace: z.literal("raw").optional(),

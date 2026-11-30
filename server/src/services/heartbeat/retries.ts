@@ -22,6 +22,15 @@ import {
 } from "../conversation-continuation.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import {
+  MODEL_TIER_ESCALATION_CONTEXT_KEY,
+  MODEL_TIER_ESCALATION_RETRY_REASON,
+  MODEL_TIER_MAX_ESCALATIONS,
+  MODEL_TIER_SELECTION_CONTEXT_KEY,
+  readModelTierSelection,
+  type ModelTierEscalation,
+  type ModelTierSelection,
+} from "@paperclipai/shared";
+import {
   executionFailureRetryCount,
   executionRetryAttemptCount,
   accountingForScheduledRetry,
@@ -499,6 +508,48 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     applyRunDispatchPostCommitEffects,
   } = dependencies;
 
+  /** The reviewer asked for a stronger model: the same work runs again at once on the requested tier. */
+  async function scheduleModelTierEscalationRetry(
+    escalatedRun: typeof heartbeatRuns.$inferSelect,
+    agent: typeof agents.$inferSelect,
+    escalation: ModelTierEscalation,
+  ): Promise<boolean> {
+    const now = new Date();
+    const previous = readModelTierSelection(escalatedRun.contextSnapshot);
+    const selection: ModelTierSelection = {
+      tier: escalation.tier,
+      source: "escalation",
+      reasons: [
+        { signal: "escalation" as const, category: `from_${previous?.tier ?? "unknown"}`, detail: escalation.reason, files: [] },
+        ...(previous?.reasons ?? []),
+      ].slice(0, 40),
+      scoredHeadSha: previous?.scoredHeadSha ?? null,
+      scoredBaseSha: previous?.scoredBaseSha ?? null,
+      escalations: (previous?.escalations ?? 0) + 1,
+      decidedAt: now.toISOString(),
+    };
+    const retry = await scheduleBoundedRetryForRun(escalatedRun, agent, {
+      now,
+      delayMs: 0,
+      retryReason: MODEL_TIER_ESCALATION_RETRY_REASON,
+      wakeReason: MODEL_TIER_ESCALATION_RETRY_REASON,
+      // Escalations have their own budget, so they never use the run's failure retries.
+      maxAttempts: MODEL_TIER_MAX_ESCALATIONS,
+      contextPatch: { [MODEL_TIER_SELECTION_CONTEXT_KEY]: selection, [MODEL_TIER_ESCALATION_CONTEXT_KEY]: null },
+    });
+    const scheduled = retry.outcome === "scheduled";
+    await appendRunEvent(escalatedRun, {
+      eventType: "lifecycle",
+      stream: "system",
+      level: scheduled ? "info" : "warn",
+      message: scheduled
+        ? `Rerunning this review on the ${escalation.tier} model tier`
+        : `The rerun on the ${escalation.tier} model tier could not be scheduled`,
+      payload: { modelTierEscalation: escalation, modelTier: selection, retryScheduled: scheduled },
+    });
+    return scheduled;
+  }
+
   async function scheduleBoundedRetryForRun(
     run: typeof heartbeatRuns.$inferSelect,
     agent: typeof agents.$inferSelect,
@@ -510,6 +561,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       maxAttempts?: number;
       delayMs?: number;
       preserveWakeContext?: boolean;
+      /** Keys set on the retry's context after everything else, for a retry that changes how it runs. */
+      contextPatch?: Record<string, unknown>;
     },
   ) {
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
@@ -847,6 +900,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             }
           : {}),
         ...(codexTransientFallbackMode ? { codexTransientFallbackMode } : {}),
+        ...(opts?.contextPatch ?? {}),
       },
       "normal_model",
     );
@@ -2206,6 +2260,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
   return {
     scheduleBoundedRetryForRun,
+    scheduleModelTierEscalationRetry,
     timerClaimWasFirstHeartbeat,
     scheduleInteractionContinuationInfrastructureRetryIfEligible,
     findSharedWorkspaceHolder,

@@ -126,6 +126,20 @@ export const GITHUB_BOT_TOOLS = [
       ["event", "reviewedCommit", "body", "idempotencyKey"],
     ),
   },
+  {
+    name: "escalate_review",
+    title: "Rerun this review on a stronger model",
+    description:
+      "Ask Paperclip to rerun this review on a higher model tier when the change is riskier than its starting tier: sensitive logic (auth, crypto, tenant isolation, injection, destructive data changes, access control, concurrency) or side effects outside the diff (schema, public API, events, shared code, consumers in other services). Call it before you publish anything: a review that already published cannot be rerun. The tier only goes up, at most twice per review. After a successful call, stop at once: do not call any other tool, do not publish, and end your turn with one short line.",
+    risk: "read",
+    schema: objectSchema(
+      {
+        tier: { enum: ["high", "max"] },
+        reason: { ...text, minLength: 20, maxLength: 600 },
+      },
+      ["tier", "reason"],
+    ),
+  },
 ] as const;
 
 /** Called only by explicit bot-tool configuration, within its audited transaction. */
@@ -279,24 +293,31 @@ export async function githubBotToolsForSession(
         isNull(toolCatalogEntries.quarantinedAt),
       ),
     );
-  // Add the scoped editing companion only to an already enabled bot with an
-  // active, reviewed reply capability. Existing profiles, grants, disabled
-  // tools and quarantine decisions are never reset during discovery.
-  const progress = GITHUB_BOT_TOOLS.find(tool => tool.name === "update_comment")!;
-  for (const row of rows) {
-    if (row.entry.name !== "github_bot:comment" || !row.configuration.toolsEnabled ||
-        !["active", "verifying"].includes(row.endpoint.status) ||
-        rows.some(other => other.connection.id === row.connection.id && other.entry.name === "github_bot:update_comment")) continue;
-    const versionHash = createHash("sha256").update(JSON.stringify(progress)).digest("hex");
-    const [entry] = await db.insert(toolCatalogEntries).values({
-      companyId: row.endpoint.companyId, applicationId: row.connection.applicationId,
-      connectionId: row.connection.id, entryKind: "tool", name: "github_bot:update_comment",
-      toolName: progress.name, title: progress.title, description: progress.description,
-      inputSchema: progress.schema, riskLevel: "write", isReadOnly: false, isWrite: true,
-      versionHash, schemaHash: versionHash, status: "active",
-      reviewedByUserId: row.entry.reviewedByUserId, reviewedAt: row.entry.reviewedAt,
-    }).onConflictDoNothing().returning();
-    if (entry) rows.push({ ...row, entry });
+  // Add each companion tool only to an already enabled bot with its active,
+  // reviewed anchor capability. Existing profiles, grants, disabled tools and
+  // quarantine decisions are never reset during discovery.
+  const companions = [
+    { tool: "update_comment", anchor: "comment" },
+    { tool: "escalate_review", anchor: "read_pull_request" },
+  ] as const;
+  for (const companion of companions) {
+    const definition = GITHUB_BOT_TOOLS.find(tool => tool.name === companion.tool)!;
+    const isWrite = definition.risk === "write";
+    for (const row of [...rows]) {
+      if (row.entry.name !== `github_bot:${companion.anchor}` || !row.configuration.toolsEnabled ||
+          !["active", "verifying"].includes(row.endpoint.status) ||
+          rows.some(other => other.connection.id === row.connection.id && other.entry.name === `github_bot:${companion.tool}`)) continue;
+      const versionHash = createHash("sha256").update(JSON.stringify(definition)).digest("hex");
+      const [entry] = await db.insert(toolCatalogEntries).values({
+        companyId: row.endpoint.companyId, applicationId: row.connection.applicationId,
+        connectionId: row.connection.id, entryKind: "tool", name: `github_bot:${companion.tool}`,
+        toolName: definition.name, title: definition.title, description: definition.description,
+        inputSchema: definition.schema, riskLevel: definition.risk, isReadOnly: !isWrite, isWrite,
+        versionHash, schemaHash: versionHash, status: "active",
+        reviewedByUserId: row.entry.reviewedByUserId, reviewedAt: row.entry.reviewedAt,
+      }).onConflictDoNothing().returning();
+      if (entry) rows.push({ ...row, entry });
+    }
   }
   return rows
     .filter(

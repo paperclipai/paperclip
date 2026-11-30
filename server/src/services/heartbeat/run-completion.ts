@@ -8,7 +8,7 @@ import { PREDECESSOR_RETIREMENT_FALLBACK_KEY, readPredecessorRetirementFallback,
 import { releaseUnchangedFallbackWorkspace } from "./predecessor-retirement-fallback.js";
 import { hasNativeExecutionStartEvidence } from "../native-runtime/native-restart-recovery.js";
 import { isSandboxProviderDiskFullError, NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
-import { CLOUD_TRIAL_EXHAUSTED_ERROR_CODE, withoutSqlStatementText } from "@paperclipai/shared";
+import { CLOUD_TRIAL_EXHAUSTED_ERROR_CODE, MODEL_TIER_ESCALATED_ERROR_CODE, readModelTierEscalation, withoutSqlStatementText } from "@paperclipai/shared";
 import { isCloudTrialExhaustedError } from "../cloud-trial-inference.js";
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
@@ -106,7 +106,8 @@ export interface HeartbeatRunCompletionDependencies extends Pick<RunState,
     "finalizeIssueCommentPolicy" | "handleIssueReviewPathDisposition" | "handleRunLivenessContinuation" |
     "handleSuccessfulRunHandoff" | "updateRuntimeState">,
   Pick<ReturnType<typeof createHeartbeatRetries>,
-    "scheduleBoundedRetryForRun" | "scheduleInteractionContinuationInfrastructureRetryIfEligible" | "timerClaimWasFirstHeartbeat">,
+    "scheduleBoundedRetryForRun" | "scheduleInteractionContinuationInfrastructureRetryIfEligible" | "timerClaimWasFirstHeartbeat" |
+    "scheduleModelTierEscalationRetry">,
   Pick<ReturnType<typeof createHeartbeatRunControl>, "releaseIssueExecutionAndPromote">,
   Pick<HeartbeatRetryDependencies, "finalizeAgentStatus">,
   Pick<ReturnType<typeof createHeartbeatQueue>, "enqueueWakeup"> {
@@ -471,6 +472,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     scheduleBoundedRetryForRun,
     scheduleInteractionContinuationInfrastructureRetryIfEligible,
     timerClaimWasFirstHeartbeat,
+    scheduleModelTierEscalationRetry,
     releaseIssueExecutionAndPromote,
     finalizeAgentStatus,
     enqueueWakeup,
@@ -523,6 +525,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     } else {
       outcome = "failed";
     }
+    // A review the reviewer escalated ends without its result and reruns on the requested tier, also when its turn
+    // then failed or timed out. Only Stop keeps it from rerunning.
+    const modelTierEscalation = outcome !== "cancelled" ? readModelTierEscalation(latestRun?.contextSnapshot) : null;
+    if (modelTierEscalation) outcome = "failed";
 
     const nextSessionState = resolveNextSessionState({
       adapterType: agent.adapterType,
@@ -543,8 +549,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       usageBasis: adapterResult.usageBasis ?? null,
     });
     const normalizedUsage = sessionUsageResolution.normalizedUsage;
-    const runErrorMessage =
-      outcome === "cancelled"
+    const runErrorMessage = modelTierEscalation
+      ? redactCurrentUserText(`Escalated to the ${modelTierEscalation.tier} model tier: ${modelTierEscalation.reason}`, currentUserRedactionOptions)
+      : outcome === "cancelled"
         ? redactCurrentUserText(withoutSqlStatementText(latestRun?.error ?? adapterResult.errorMessage ?? "Cancelled"), currentUserRedactionOptions)
         : outcome === "succeeded"
           ? null
@@ -555,8 +562,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             );
     const recordedResponsibleUserDenialCode =
       normalizeResponsibleUserDenialCode(latestRun?.errorCode);
-    const runErrorCode =
-      outcome === "timed_out"
+    const runErrorCode = modelTierEscalation
+      ? MODEL_TIER_ESCALATED_ERROR_CODE
+      : outcome === "timed_out"
         ? "timeout"
         : outcome === "cancelled"
           ? (latestRun?.errorCode ?? "cancelled")
@@ -892,7 +900,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         await settleAgent();
         return;
       }
+      // An escalated review posts nothing; its rerun on the higher tier answers.
       const skipRunIssueComment =
+        Boolean(modelTierEscalation) ||
         parseObject(livenessRun.contextSnapshot).skipIssueComment === true;
       let resolvedPresentationDecision: RunPresentationDecision | null =
         null;
@@ -1031,7 +1041,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           `[paperclip] Failed to resolve run presentation: ${err instanceof Error ? err.message : String(err)}\n`,
         );
       }
-      if (outcome === "failed" && isMaxTurnExhaustionRun(livenessRun)) {
+      if (modelTierEscalation) {
+        await scheduleModelTierEscalationRetry(livenessRun, agent, modelTierEscalation);
+      } else if (outcome === "failed" && isMaxTurnExhaustionRun(livenessRun)) {
         const policy = parseMaxTurnContinuationPolicy(agent);
         if (policy.enabled && policy.maxAttempts > 0) {
           await scheduleBoundedRetryForRun(livenessRun, agent, {

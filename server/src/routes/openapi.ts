@@ -6397,6 +6397,23 @@ for (const segment of costSummaryPaths) {
   });
 }
 
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/costs/model-tiers",
+  tags: ["costs"],
+  summary: "Pull requests an agent reviewed per model tier",
+  description: "Counts each pull request once, on the highest model tier its runs used in the window, with escalations and tokens per tier from the runs' usage records.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({
+      agentId: z.string().uuid(),
+      from: z.union([z.iso.datetime({ offset: true }), z.iso.date()]).describe("Inclusive start bound."),
+      to: z.union([z.iso.datetime({ offset: true }), z.iso.date()]).describe("Exclusive end bound."),
+    }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
 registry.registerPath({ method: "post", path: "/api/companies/{companyId}/costs/retry-accounting", tags: ["costs"],
   summary: "Retry recording a run's saved cost data",
   description: "Requires company cost-read and board write access. Viewers and agents cannot retry. Replays accounting evidence only; never starts provider work or invents missing usage. A board user retries with Retry cost recording on the run's row on the [Costs page](/<prefix>/activity/costs).",

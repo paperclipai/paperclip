@@ -579,7 +579,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
           ),
         );
       const requiredTools = GITHUB_BOT_TOOLS.filter(
-        (tool) => tool.name !== "formal_review",
+        (tool) => tool.name !== "formal_review" && tool.name !== "escalate_review",
       );
       const denied: string[] = requiredTools
         .filter(
@@ -616,6 +616,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
         });
         if (
           entry.toolName !== "formal_review" &&
+          entry.toolName !== "escalate_review" &&
           !decision.allowed &&
           decision.decision !== "require_approval"
         ) {

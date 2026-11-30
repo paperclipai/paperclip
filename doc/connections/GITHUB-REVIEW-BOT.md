@@ -333,3 +333,7 @@ webhook-ingress overrides preserved.
 Existing chat connections do not gain review execution or broader permissions
 until explicitly configured. GitHub.com and UI-managed settings are the initial
 scope; cross-repository indexing and auto-fix are not included.
+
+## Model tiers
+
+When the bot's agent has model tiers (`runtimeConfig.modelTiers`), each review starts on a low, high or max model chosen from the pull request's changes before the run starts: what the changed lines touch (auth, secrets, tenant scoping, injection, destructive data changes, access control, consistency), what they can affect outside the diff (schema, APIs, events, removed exports, infra, config, dependencies), and their size. A follow-up push is scored on the whole pull request, because its review assesses the whole change again. The reviewer can call `escalate_review` to rerun on a higher tier when it finds risk the rules missed; it must do so before publishing anything, and the escalated run posts nothing. Set thresholds and extra paths with `modelTierRules` in the review policy.

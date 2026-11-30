@@ -132,6 +132,7 @@ import {
   isWorkspaceBusyDeferral,
   createHeartbeatRetries,
 } from "./heartbeat/retries.js";
+import { prepareRunModelTier } from "./model-tier-selection.js";
 export {
   BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS,
   WORKSPACE_BUSY_RETRY_WAKE_REASON,
@@ -1086,6 +1087,7 @@ export function heartbeatService(
     nextScheduledRetryAt,
     retryScheduledRetryNow,
     scheduleBoundedRetry,
+    scheduleModelTierEscalationRetry,
   } = createHeartbeatRetries(db, {
     hasCaseHandoffForRun: async (run) => Boolean(await pendingCaseHandoffForRun(db, run.id, run.companyId)),
     appendRunEvent,
@@ -1943,6 +1945,7 @@ export function heartbeatService(
     scheduleBoundedRetryForRun,
     scheduleInteractionContinuationInfrastructureRetryIfEligible,
     timerClaimWasFirstHeartbeat,
+    scheduleModelTierEscalationRetry,
     releaseIssueExecutionAndPromote,
     finalizeAgentStatus,
     enqueueWakeup,
@@ -2919,6 +2922,20 @@ export function heartbeatService(
         policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
         services: { issuesSvc, getPinnedSkillTestContext },
       }));
+      // Router pools pick their own model; every other run takes its tier's model when the agent has tiers.
+      const runModelTier = requestedAiBinding?.mode === "router" ? null : await prepareRunModelTier(db, {
+        run, agent, context, issueId: readNonEmptyString(context.issueId), now: new Date(),
+      }).catch((error: unknown) => {
+        logger.warn({ err: error, runId: run.id }, "model tier unavailable; the run uses the agent's configured model");
+        return null;
+      });
+      if (runModelTier) {
+        await appendRunEvent(run, {
+          eventType: "lifecycle", stream: "system", level: "info",
+          message: `Running on the ${runModelTier.selection.tier} model tier (${String(runModelTier.adapterConfigOverrides.model)})`,
+          payload: { modelTier: runModelTier.selection, adapterConfigOverrides: runModelTier.adapterConfigOverrides },
+        });
+      }
       const selectWorkspace = async () => {
         const sourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
           agentConfig: config,
@@ -2928,6 +2945,8 @@ export function heartbeatService(
           legacyUseProjectWorkspace:
             issueAssigneeOverrides?.useProjectWorkspace ?? null,
           adapterConfigOverrides: {
+            // A model set explicitly on the task wins over its automatic tier.
+            ...(runModelTier?.adapterConfigOverrides ?? {}),
             ...Object.fromEntries(Object.entries(issueAssigneeOverrides?.adapterConfig ?? {}).filter(([key]) => requestedAiBinding?.mode !== "router" || !["provider", "acpxAgent", "model", "modelReasoningEffort", "reasoningEffort", "effort", "variant"].includes(key))),
             ...(requestedAiBinding?.mode === "router" ? parseObject(parseObject(context.aiRouterSelection).runtimeConfig) : {}),
           },

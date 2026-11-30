@@ -53,6 +53,23 @@ GET /api/companies/{companyId}/costs/by-project
 
 Returns per-project cost breakdown.
 
+## Model Tiers of Reviewed Pull Requests
+
+```
+GET /api/companies/{companyId}/costs/model-tiers?agentId={agentId}&from={from}&to={to}
+```
+
+For an agent with model tiers (`runtimeConfig.modelTiers`), returns which tier each pull request it reviewed ran on in the window. `agentId`, `from` and `to` are required; `from` is inclusive and `to` exclusive, each an ISO date or an ISO date-time with an offset. Needs the same cost-read access as the other cost reports.
+
+The response has:
+
+- `pullRequests`: pull requests reviewed in the window. Each counts once, on the highest tier any of its runs used.
+- `byTier`: for `low`, `high` and `max`, the pull requests, runs and tokens. Tokens come from the runs' cost events.
+- `escalations`: runs the reviewer escalated to a higher tier.
+- `untieredRuns` and `untieredTokens`: the agent's other runs in the window.
+- `tokensByModel`: tokens per model across all the agent's runs in the window.
+- `items`: one entry per pull request, with its repository, number, URL, final and starting tier, whether it was escalated, its run count and the main scoring reasons.
+
 ## Report Period
 
 The cost reports above use the current UTC calendar month by default. To change the period, add query parameters:
