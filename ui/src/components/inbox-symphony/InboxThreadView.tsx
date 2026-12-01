@@ -231,7 +231,10 @@ export function InboxReplyBox({
   note,
   onSend,
   autoFocusSignal,
+  compact = false,
 }: {
+  /** Folded to the prototype's one-line ask bar until focused or typed in. */
+  compact?: boolean;
   to: string;
   placeholder?: string;
   sendLabel?: string;
@@ -242,16 +245,37 @@ export function InboxReplyBox({
 }) {
   const [body, setBody] = useState("");
   const [area, setArea] = useState<HTMLTextAreaElement | null>(null);
+  const [open, setOpen] = useState(!compact);
   useEffect(() => {
-    if (autoFocusSignal) area?.focus();
+    if (!autoFocusSignal) return;
+    setOpen(true);
+    area?.focus();
   }, [autoFocusSignal, area]);
   const send = async () => {
     if (!body.trim() || busy) return;
     await onSend(body);
     setBody("");
   };
+  if (!open) {
+    return (
+      <button
+        type="button"
+        data-inbox-reply="folded"
+        onClick={() => setOpen(true)}
+        onFocus={() => setOpen(true)}
+        className="flex h-12 w-full items-center gap-3 rounded-xl border border-border bg-(--rf-panel) px-4 text-left text-sm text-muted-foreground hover:border-(--rf-hairline-strong)"
+      >
+        <span className="flex-1">{placeholder ?? `Reply to ${to}…`}</span>
+        <Kbd keys="R" />
+      </button>
+    );
+  }
   return (
-    <div className="flex flex-col rounded-xl border border-(--rf-hairline-strong) bg-(--rf-raised)" data-inbox-reply>
+    <div
+      className="flex flex-col rounded-xl border border-(--rf-hairline-strong) bg-(--rf-raised)"
+      data-inbox-reply
+      onBlur={(event) => { if (compact && !body.trim() && !event.currentTarget.contains(event.relatedTarget as Node | null)) setOpen(false); }}
+    >
       <div className="flex items-center gap-2.5 px-5 pt-5">
         <span aria-hidden="true" className="flex size-6 items-center justify-center rounded-full bg-foreground text-[11px] font-semibold text-background">Me</span>
         <span className="flex h-7 items-center gap-1.5 rounded-md border border-(--rf-hairline-strong) px-2 text-[13px] text-foreground">
@@ -262,6 +286,7 @@ export function InboxReplyBox({
       <div className="px-5 pb-4 pt-2 sm:pl-[52px]">
         <textarea
           ref={setArea}
+          autoFocus={compact}
           value={body}
           rows={2}
           aria-label={`Reply to ${to}`}

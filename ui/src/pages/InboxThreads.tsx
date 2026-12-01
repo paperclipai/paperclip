@@ -356,11 +356,21 @@ export function InboxThreads() {
           </>
         )}
         zero={loading ? <span className="text-sm text-muted-foreground">Loading…</span> : (
-          <span className="text-sm text-muted-foreground">
-            Agents' questions, approvals, failed runs, and your Gmail, Calendar, Linear and Texts land here.
-          </span>
+          <div className="flex flex-col gap-3">
+            <button
+              type="button"
+              onClick={() => openNewIssue()}
+              className="flex h-12 items-center border-b border-(--rf-hairline-strong) text-left text-[15px] text-(--rf-ink-3) hover:text-muted-foreground"
+            >
+              Give an agent something to do…
+              <Kbd keys="N" className="ml-auto" />
+            </button>
+            <span className="text-[13px] text-muted-foreground">
+              Agents' questions, approvals, failed runs, and your Gmail, Calendar, Linear and Texts land here.
+            </span>
+          </div>
         )}
-        footer={tab === "needs" && list.length > 0 && counts.closed > 0 ? (
+        footer={tab === "needs" && counts.closed > 0 ? (
           <InboxThreadFooter>
             {counts.closed} more {counts.closed === 1 ? "was" : "were"} answered this week. They're in Closed.
           </InboxThreadFooter>

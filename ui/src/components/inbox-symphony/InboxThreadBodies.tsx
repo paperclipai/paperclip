@@ -79,6 +79,7 @@ export function InboxTaskReply({ issueId, to, focusSignal }: { issueId: string; 
   });
   return (
     <InboxReplyBox
+      compact
       to={to}
       placeholder="Reply to the agent…"
       busy={reply.isPending}
