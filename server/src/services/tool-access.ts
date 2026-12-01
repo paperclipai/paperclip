@@ -1,4 +1,7 @@
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
+import { AWS_MCP_ISSUER_CONFIG_KEY, AWS_ROLE_ARN_PATTERN, awsMcpMethodUsesIssuer, isAwsMcpConnection, type AwsMcpClients } from "./connectors/aws/mcp-credentials.js";
+import { awsRoleSetup } from "./connectors/aws/setup.js";
+import { workloadIdentityIssuer, workloadIdentityIssuerOrigin, workloadIdentityService } from "./workload-identity.js";
 import { RepositoryCatalogUnavailableError, findRepositoryCatalogUnavailableError } from "./repository-catalog-unavailable-error.js";
 import { notifyVoiceChange } from "./voice/voice-recovery-notifications.js";
 import { notifyToolConnectionHealth, writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
@@ -10,6 +13,7 @@ import { createConnectionCredentialValidation } from "./tool-access/connections/
 import { createConnectionGrants } from "./tool-access/connections/grants.js";
 import { createConnectionInstalls } from "./tool-access/connections/installs.js";
 import { createConnectionRemoval } from "./tool-access/connections/removal.js";
+import { createFirstSignInDrafts } from "./tool-access/connections/first-sign-in.js";
 import { createToolRemoteHttp } from "./tool-access/remote-http.js";
 import { classifyRisk, normalizeToolDescriptor, type McpToolDescriptor } from "./tool-access/catalog/descriptors.js";
 export { classifyRisk, isGmailToolPermanentlyBlocked, isGoogleWorkspaceToolAllowed, type McpToolDescriptor } from "./tool-access/catalog/descriptors.js";
@@ -29,6 +33,7 @@ import { toApplication } from "./tool-access/applications/projection.js";
 import { groupedActions } from "./tool-access/catalog/action-summary.js";
 import { createConnectionSetupPolicy, assertSupportedConnection } from "./tool-access/connections/setup-policy.js";
 import { createOrganizationGrantStore } from "./tool-access/connections/organization-grant.js";
+import { createAgentGrantStore } from "./tool-access/connections/agent-grant.js";
 import { createPersonalConnectionIdentity } from "./tool-access/connections/personal-identity.js";
 import { createOAuthStateStore } from "./tool-access/oauth/state.js";
 import { createOAuthCatalogCompletion } from "./tool-access/oauth/catalog-completion.js";
@@ -94,7 +99,7 @@ import { defaultConnectionAgentInstructions, paperclipPeerAgentInstructions, pap
 import { isBrowserUseConnection } from "./browser-use-client.js";
 
 import { COGNEE_STDIO_TEMPLATE } from "./cognee-connection.js";
-import { isRemoteMcpConnectorMethod } from "@paperclipai/shared";
+import { isCatalogEntryBlocked, isCatalogEntryOffered, isCatalogEntryRemovedByProvider, isRemoteMcpConnectorMethod, type AwsConnectionSetup } from "@paperclipai/shared";
 
 import { githubBotRequest } from "./chat-github-client.js";
 import { syncConnectionCredentialBindings } from "./connection-credential-bindings.js";
@@ -147,9 +152,11 @@ import { toolAccessPolicyService } from "./tool-access-policy.js";
 
 import { googleChatToolDescription } from "./google-chat-tool-policy.js";
 import { gmailArchiveToolDescription } from "./gmail-archive-tool-policy.js";
+import { googleWorkspaceCatalogToolTitle } from "./google-workspace-rest-dispatch.js";
 
 import { createToolRuntimeSupervisor } from "./tool-runtime-supervisor.js";
 
+import { paperclipGoogleSignInAvailable } from "./google-sign-in-availability.js";
 import { appWithPaperclipCloudConnectorAvailability, paperclipCloudConnectorCapabilitiesFromEnv, createPaperclipCloudConnector, isPaperclipCloudConnectorStrategy, paperclipCloudConnectorConfigFromEnv, type PaperclipCloudConnector } from "./paperclip-cloud-connector.js";
 import { createVercelConnectClient, deriveVercelConnectSubject, vercelConnectIntegrationStatus, type VercelConnectClient } from "./vercel-connect.js";
 
@@ -172,6 +179,8 @@ type ToolAccessServiceOptions = {
   paperclipCloudConnector?: PaperclipCloudConnector | null;
   /** Test seam for Vercel Connect without live vendor traffic. */
   vercelConnectClient?: VercelConnectClient | null;
+  /** Test seam for the AWS calls behind minted AWS MCP credentials. */
+  awsMcpClients?: AwsMcpClients;
 };
 
 const GOOGLE_SHEETS_SPREADSHEET_SCHEMA = {
@@ -588,6 +597,7 @@ function toCatalogEntryForConnection(
   const rawCatalogEntry = toCatalogEntry(row);
   const catalogEntry = {
     ...rawCatalogEntry,
+    title: googleWorkspaceCatalogToolTitle(asRecord(connection.config).sourceTemplateKey, row.toolName, rawCatalogEntry.title),
     inputSchema: projectedConnectionToolInputSchema(
       connection,
       rawCatalogEntry.inputSchema ?? {},
@@ -750,6 +760,7 @@ export function toolAccessService(
   const { resolveInstalledConnectionsForAgent, listConnectionInstalls } = connectionInstalls;
   const audit = createToolAccessAudit(db);
   const ensureDefaultOrganizationGrant = createOrganizationGrantStore(db);
+  const agentGrants = createAgentGrantStore(db);
   const { mintConnectionTokenForAgent, loadBrokerRunContext } = createConnectionTokenBroker(db, { now, secrets, policySvc, audit, getConnectionRow, ensureDefaultOrganizationGrant });
   const profileService = createToolProfileService(db, now);
   const profileDetails = profileService.getProfile;
@@ -772,7 +783,7 @@ export function toolAccessService(
     const profiles = connectorWasProvided
       ? (await currentCloudConnector()?.getCapabilities() ?? [])
       : await paperclipCloudConnectorCapabilitiesFromEnv();
-    return appWithPaperclipCloudConnectorAvailability(app, profiles);
+    return appWithPaperclipCloudConnectorAvailability(app, profiles, paperclipGoogleSignInAvailable());
   }
   const vercelConnect =
     options.vercelConnectClient === undefined
@@ -781,6 +792,7 @@ export function toolAccessService(
   const runtimeSupervisor = createToolRuntimeSupervisor(db, options);
   const connectionGrantsService = createConnectionGrants(db, { getConnectionRow, assertSecretRefs, vercelConnect, currentCloudConnector, secrets });
   const removeConnection = createConnectionRemoval(db, { options, secrets, runtimeSupervisor, vercelConnect, currentCloudConnector, getConnectionRow });
+  const firstSignInDrafts = createFirstSignInDrafts(db, { removeConnection });
   /**
    * Connection setup resolves connector definitions synchronously. Refresh the
    * plugin-provided part of the catalog from the plugins table first, so a
@@ -835,7 +847,7 @@ export function toolAccessService(
   const { refreshManagedGitHubGrantAccess, syncGitHubGrantBindings, sweepGitHubConnectionContinuity, nextGitHubConnectionContinuityAt, githubConnectionContinuitySchedule } = createGitHubGrantContinuity(db, { now, currentCloudConnector, refreshOAuthGrantCredentials, resolveOAuthGrantSecret });
   const vercelCredentials = createVercelCredentialService(db, now, vercelConnect);
   const { resolveVercelCredentialHeaders, vercelGrantForConnection } = vercelCredentials;
-  const credentialAccess = createConnectionCredentialAccess(db, { secrets, audit, vercel: vercelCredentials, resolveOAuthGrantSecret, maybeRefreshOAuthCredentials, refreshOAuthGrantCredentials });
+  const credentialAccess = createConnectionCredentialAccess(db, { secrets, audit, vercel: vercelCredentials, resolveOAuthGrantSecret, maybeRefreshOAuthCredentials, refreshOAuthGrantCredentials, awsMcpClients: options.awsMcpClients });
   const { vaultGrantForConnection, resolveCredentialHeaders, resolvedRemoteEndpoint } = credentialAccess;
   const setupPolicy = createConnectionSetupPolicy(db);
   const { assertConnectorConnectionSetupEnabled, assertExperimentalConnectorSetupEnabled } = setupPolicy;
@@ -1900,6 +1912,25 @@ export function toolAccessService(
           "The selected provider does not match this incomplete connection",
         );
       }
+    } else if (requestedResumeConnection && !galleryEntry && input.resumeConnectionId) {
+      const storedSource =
+        asRecord(requestedResumeConnection.config).sourceTemplateKey ??
+        asRecord(requestedResumeConnection.transportConfig).sourceTemplateKey ??
+        asRecord(existingApplication?.metadata).sourceTemplateKey ??
+        asRecord(existingApplication?.metadata).galleryKey ??
+        asRecord(existingApplication?.metadata).source;
+      if (typeof storedSource === "string" && getConnectableAppDefinition(storedSource)) {
+        throw badRequest(
+          "The selected provider does not match this incomplete connection",
+        );
+      }
+      const storedEndpoint = linkEndpoint(asRecord(requestedResumeConnection.config).url);
+      const requestedEndpoint = linkEndpoint(input.link);
+      if (storedEndpoint && requestedEndpoint && storedEndpoint !== requestedEndpoint) {
+        throw badRequest(
+          "The server URL does not match this incomplete connection",
+        );
+      }
     }
     // Reconnect is not a second identity decision. Removed connections retain
     // their row precisely so the next credential can be attached to the same
@@ -2075,8 +2106,28 @@ export function toolAccessService(
         `${galleryEntry?.name ?? "This app"} supports only ${method.grantKinds.join(" or ")} credentials`,
       );
     }
-    const dedicatedAgentId =
+    // OAuth names the agent in its state and the callback writes that agent's
+    // grant. A curated method without sign-in (`none` or `api_key`) has no
+    // callback, so connect itself must create the agent's grant.
+    const createsAgentGrantAtConnect = Boolean(
+      requestedGrantKind === "agent" && galleryEntry && method && method.auth !== "oauth" && !remoteMcpConnector,
+    );
+    let dedicatedAgentId =
       requestedGrantKind === "agent" ? (input.subjectAgentId ?? null) : null;
+    if (createsAgentGrantAtConnect && !dedicatedAgentId) {
+      // Continuing the same identity (resume or reconnect) without naming the
+      // agent keeps its one active agent. A fresh connect that only recovered
+      // an archived row is a new identity decision and must name the agent.
+      const retainedAgentGrant = retainsIdentity && retainedConnection
+        ? await agentGrants.activeAgentGrant(companyId, retainedConnection.id)
+        : null;
+      dedicatedAgentId = retainedAgentGrant?.subjectAgentId ?? null;
+      if (!dedicatedAgentId) {
+        throw badRequest("Choose the agent that uses this connection", {
+          code: "connection_subject_agent_required",
+        });
+      }
+    }
     if (dedicatedAgentId) {
       const [subjectAgent] = await db
         .select({ id: agents.id })
@@ -2087,7 +2138,7 @@ export function toolAccessService(
         .limit(1);
       if (!subjectAgent)
         throw badRequest(
-          "Dedicated GitHub identity requires an agent in this company",
+          "A dedicated agent identity requires an agent in this company",
         );
     }
     const credentialSource: ToolConnectionCredentialSource =
@@ -2229,12 +2280,36 @@ export function toolAccessService(
               "",
           }
         : { templateId: method?.defaults?.templateKey };
+    // The issuer an AWS role is asked to trust, recorded so a later change of this instance's address
+    // gets a clear message instead of a role refusal. Testing a draft keeps the issuer recorded at the
+    // draft step; saving the draft again, any other setup, or a reconnect records the current address.
+    const recordedAwsIssuer = !input.reconnectConnectionId && !input.saveDraft && retainedConnection?.status === "draft"
+      ? asRecord(retainedConnection.config)[AWS_MCP_ISSUER_CONFIG_KEY]
+      : undefined;
+    const awsIssuerOrigin = workloadIdentityIssuerOrigin();
+    const awsRoleIssuer = !awsMcpMethodUsesIssuer(galleryEntry?.slug, method?.key) ? null
+      : typeof recordedAwsIssuer === "string" ? recordedAwsIssuer
+        : awsIssuerOrigin.available ? workloadIdentityIssuer(awsIssuerOrigin.origin, companyId) : null;
+    const preservedAccessMarkers = retainedConnection && retainedConnection.status !== "archived"
+      ? {
+          ...(asRecord(retainedConnection.config).agentAccessConfigured === true ? { agentAccessConfigured: true } : {}),
+          ...(transport === "mcp_remote" && asRecord(retainedConnection.config).mcpAgentAccessConfigured === true
+            ? { mcpAgentAccessConfigured: true }
+            : {}),
+        }
+      : {};
     let config: Record<string, unknown> = galleryEntry
       ? {
           ...baseConfig,
+          ...preservedAccessMarkers,
+          ...(awsRoleIssuer ? { [AWS_MCP_ISSUER_CONFIG_KEY]: awsRoleIssuer } : {}),
           sourceTemplateKey: galleryEntry.slug,
           connectionMethodKey: method?.key,
-          methodConfig: normalizedMethodConfig?.values ?? {},
+          methodConfig: input.saveDraft && awsMcpMethodUsesIssuer(galleryEntry.slug, method?.key)
+            // A role ARN is only kept once AWS accepted it in a test, so an unchecked ARN never reaches
+            // the setup steps (which tell an AWS administrator to update that role).
+            ? Object.fromEntries(Object.entries(normalizedMethodConfig?.values ?? {}).filter(([key]) => key !== "roleArn"))
+            : normalizedMethodConfig?.values ?? {},
           ...(galleryEntry.slug === "google-workspace" && retainedConnection?.status === "draft"
             ? { workspaceSetup: retainedConnection.config.workspaceSetup }
             : {}),
@@ -2268,6 +2343,7 @@ export function toolAccessService(
         }
       : {
           ...baseConfig,
+          ...preservedAccessMarkers,
           quarantineNewEntries: false,
           unverifiedServer: true,
           // Peer tool prefix, fixed when the identity is created. A retained
@@ -2393,8 +2469,22 @@ export function toolAccessService(
       retainedMethodKey === method?.key &&
       (!remoteMcpConnector || (baseConfig.url === retainedConfig.url && genericAuthKind === retainedConnection.authKind)),
     );
+    // A dedicated agent's API key lives on its grant, not on the connection.
+    const [retainedAgentGrant] = canRetainCredentialMaterial && createsAgentGrantAtConnect && retainedConnection && dedicatedAgentId
+      ? await db
+          .select({ credentialSecretRefs: connectionGrants.credentialSecretRefs })
+          .from(connectionGrants)
+          .where(and(
+            eq(connectionGrants.companyId, companyId),
+            eq(connectionGrants.connectionId, retainedConnection.id),
+            eq(connectionGrants.kind, "agent"),
+            eq(connectionGrants.subjectAgentId, dedicatedAgentId),
+          ))
+          .limit(1)
+      : [];
     const retainedCredentialSecretRefs = canRetainCredentialMaterial
       ? (retainedPersonalIdentity?.grant?.credentialSecretRefs ??
+        retainedAgentGrant?.credentialSecretRefs ??
         retainedConnection?.credentialSecretRefs ??
         [])
       : [];
@@ -2803,6 +2893,19 @@ export function toolAccessService(
       } else if (dedicatedAgentId) {
         // Managed OAuth creates the credential-bearing grant in the callback.
         // Keep the connection free of organization secrets from the outset.
+        // Without sign-in, the agent's grant is written here, carrying the
+        // API key when the method has one. The grant alone gives no tools:
+        // the agent still needs an install of the active connection.
+        if (createsAgentGrantAtConnect) {
+          const mutation = await agentGrants.upsertConnectAgentGrant({
+            companyId,
+            connectionId: connectionRow.id,
+            subjectAgentId: dedicatedAgentId,
+            credentialSecretRefs,
+            actor,
+          });
+          if (revivedConnectionPrevious) revivedGrantMutation = mutation;
+        }
       } else {
         const organizationGrant = await ensureDefaultOrganizationGrant(
           connectionRow,
@@ -2872,7 +2975,13 @@ export function toolAccessService(
       );
       await ensureRuntimeSlot(connectionRow);
 
-      if (input.saveDraft && remoteMcpConnector) {
+      // Minted-credential methods (AWS role) need the connection to exist before the
+      // provider can trust it, so they may also save a draft without contacting it.
+      // AWS validates the issuer's discovery document when the customer registers it, so publish the key now.
+      if (input.saveDraft && awsMcpMethodUsesIssuer(galleryEntry?.slug, method?.key)) {
+        await workloadIdentityService(db).ensureActiveKey(companyId);
+      }
+      if (input.saveDraft && (remoteMcpConnector || method?.credentialMinter)) {
         return { connectionId: connectionRow.id, application: toApplication(applicationRow), connection: toConnection(connectionRow),
           catalog: [], actions: { readOnly: [], canMakeChanges: [] }, suggestedDefaults: { access: "all_agents", askFirstRiskLevels: [] } };
       }
@@ -2913,13 +3022,25 @@ export function toolAccessService(
           allowUnauthenticatedProbe: unauthenticatedPersonalProbe,
         });
       } catch (error) {
+        const healthFailureCode =
+          error instanceof HttpError ? asRecord(error.details).code : null;
+        // A new personal OAuth draft has no user grant until the callback, so
+        // its probe stops at "needs the current user's authorization" before
+        // any request reaches the server. That is the same sign-in-required
+        // state as a 401 challenge, not a failed setup: keep the draft and
+        // start sign-in instead of deleting it and returning its dead link.
+        const personalOAuthDraftNeedsSignIn =
+          healthFailureCode === "user_authorization_required" &&
+          genericAuthKind === "oauth" &&
+          Boolean(personalIdentityUserId) &&
+          !retainedPersonalIdentity?.grant;
         if (
           (!galleryEntry || remoteMcpConnector) &&
           input.authMode !== "none" &&
           input.authMode !== "bearer" &&
           input.authMode !== "custom_headers" &&
           error instanceof HttpError &&
-          asRecord(error.details).code === "oauth_challenge"
+          (healthFailureCode === "oauth_challenge" || personalOAuthDraftNeedsSignIn)
         ) {
           const [oauthConnection] = await db
             .select()
@@ -3045,6 +3166,7 @@ export function toolAccessService(
     } catch (error) {
       if (personalPublicSetupEstablished) throw error;
       let identityRollbackError: unknown = null;
+      let removedConnectionId: string | null = null;
       let preserveConcurrentRevival = false;
       if (connectionRow && revivedConnectionPrevious) {
         const attemptedConnection = connectionRow;
@@ -3176,10 +3298,11 @@ export function toolAccessService(
         }
       } else if (connectionRow) {
         const failedConnectionId = connectionRow.id;
-        await writeToolConnectionHealthChange(db, { companyId, id: failedConnectionId }, tx => tx
+        const removed = await writeToolConnectionHealthChange(db, { companyId, id: failedConnectionId }, tx => tx
           .delete(toolConnections)
           .where(eq(toolConnections.id, failedConnectionId)))
-          .catch(() => undefined);
+          .then(() => true, () => false);
+        if (removed) removedConnectionId = failedConnectionId;
       }
       if (
         !preserveConcurrentRevival &&
@@ -3223,8 +3346,28 @@ export function toolAccessService(
           },
         );
       }
-      throw error;
+      throw withoutRemovedConnectionLinks(error, removedConnectionId);
     }
+  }
+
+  // A setup failure deletes its new draft, so a credential error raised while
+  // probing it must not hand the caller a link to that draft: the link would
+  // open a connection that no longer exists. Edit the error in place so its
+  // remote-failure classification, keyed by identity, still applies.
+  function withoutRemovedConnectionLinks(error: unknown, removedConnectionId: string | null): unknown {
+    if (!removedConnectionId || !(error instanceof HttpError)) return error;
+    const details = asRecord(error.details);
+    const removedPath = `/apps/${removedConnectionId}/permissions`;
+    if (details.setupUrl !== removedPath && details.reconnectUrl !== removedPath) return error;
+    const rest = { ...details };
+    delete rest.setupUrl;
+    delete rest.reconnectUrl;
+    error.details = {
+      ...rest,
+      connectionRemoved: true,
+      nextStep: "This setup was not saved. Start the connection again; do not send a link to this setup.",
+    };
+    return error;
   }
 
   async function assertCatalogEntriesForConnection(
@@ -3326,11 +3469,11 @@ export function toolAccessService(
       connection.id,
       input.askFirstCatalogEntryIds,
     );
-    if (enabledRows.some((entry) => entry.status === "disabled" && !(entry.quarantineReason === "mcp_tool_removed" && isRemoteMcpConnectorMethod(connection.config.sourceTemplateKey, connection.config.connectionMethodKey)))) {
+    if (enabledRows.some(isCatalogEntryBlocked)) {
       throw badRequest("Disabled actions cannot be enabled");
     }
     if (reviewedIds.length > 0) {
-      await assertCatalogEntriesForConnection(
+      const reviewedRows = await assertCatalogEntriesForConnection(
         companyId,
         connection.id,
         reviewedIds,
@@ -3345,7 +3488,7 @@ export function toolAccessService(
             eq(toolCatalogEntries.status, "quarantined"),
           ),
         );
-      const reviewedIdSet = new Set(reviewedIds);
+      const reviewedIdSet = new Set(reviewedRows.filter((entry) => !isCatalogEntryRemovedByProvider(entry)).map((entry) => entry.id));
       if (
         quarantinedRows.length !== reviewedIdSet.size ||
         quarantinedRows.some((entry) => !reviewedIdSet.has(entry.id))
@@ -3358,7 +3501,7 @@ export function toolAccessService(
     if (input.access !== "all_agents")
       await assertAgentsInCompany(companyId, input.access.agentIds);
 
-    const entries: CreateToolProfileEntryForProfile[] = enabledRows.map(
+    const entries: CreateToolProfileEntryForProfile[] = enabledRows.filter(isCatalogEntryOffered).map(
       (entry) => ({
         selectorType: "catalog_entry",
         effect: "include",
@@ -3460,8 +3603,19 @@ export function toolAccessService(
                 priority: prior.priority,
                 metadata: prior.metadata,
               });
+          const priorCatalogEntryIds = [...new Set(priorEntries.flatMap((prior) => prior.catalogEntryId ? [prior.catalogEntryId] : []))];
+          const removedPriorCatalogEntryIds = new Set(
+            (priorCatalogEntryIds.length > 0
+              ? await tx
+                  .select({ id: toolCatalogEntries.id, status: toolCatalogEntries.status, quarantineReason: toolCatalogEntries.quarantineReason })
+                  .from(toolCatalogEntries)
+                  .where(and(eq(toolCatalogEntries.companyId, companyId), inArray(toolCatalogEntries.id, priorCatalogEntryIds)))
+              : []
+            ).filter(isCatalogEntryRemovedByProvider).map((entry) => entry.id),
+          );
           for (const prior of priorEntries)
             if (
+              !(prior.effect === "include" && prior.catalogEntryId && removedPriorCatalogEntryIds.has(prior.catalogEntryId)) &&
               !entries.some(
                 (entry) =>
                   entry.catalogEntryId &&
@@ -3640,6 +3794,7 @@ export function toolAccessService(
               inArray(toolCatalogEntries.id, enabledIds),
               ne(toolCatalogEntries.status, "quarantined"),
               ne(toolCatalogEntries.status, "disabled"),
+              ne(toolCatalogEntries.status, "removed"),
             ),
           );
       }
@@ -3648,7 +3803,7 @@ export function toolAccessService(
         {
           companyId,
           connection,
-          askFirstEntries: askFirstRows,
+          askFirstEntries: askFirstRows.filter(isCatalogEntryOffered),
           disableStale: !input.preserveExistingAccess,
           actor,
         },
@@ -3660,10 +3815,15 @@ export function toolAccessService(
         .update(toolConnections)
         .set({
           status: "active", enabled: true,
-          ...(connection.connectionPurpose === "tool" && connection.transport === "mcp_remote" ? {
-            config: sql`${toolConnections.config} || '{"mcpAgentAccessConfigured":true}'::jsonb`,
-            transportConfig: sql`${toolConnections.transportConfig} || '{"mcpAgentAccessConfigured":true}'::jsonb`,
-          } : {}),
+          ...(connection.connectionPurpose === "tool" ? (() => {
+            const accessMarker = connection.transport === "mcp_remote"
+              ? '{"agentAccessConfigured":true,"mcpAgentAccessConfigured":true}'
+              : '{"agentAccessConfigured":true}';
+            return {
+              config: sql`${toolConnections.config} || ${accessMarker}::jsonb`,
+              transportConfig: sql`${toolConnections.transportConfig} || ${accessMarker}::jsonb`,
+            };
+          })() : {}),
           ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
           updatedAt: new Date(),
         })
@@ -3783,8 +3943,20 @@ export function toolAccessService(
       undefined,
       actor,
     );
+    // A dedicated agent's key lives on its grant, which is what the gateway
+    // reads for a per-agent connection. Rotate it there.
+    const agentGrant = connection.credentialPolicy === "per_agent"
+      ? await agentGrants.activeAgentGrant(companyId, connection.id)
+      : null;
+    if (connection.credentialPolicy === "per_agent" && !agentGrant) {
+      throw conflict("This connection has no agent to update. Connect it again and choose its agent.", {
+        code: "connection_subject_agent_required",
+      });
+    }
+    const grantIdentity = Boolean(personalIdentity || agentGrant);
     const credentialSecretRefs = [
       ...(personalIdentity?.grant?.credentialSecretRefs ??
+        agentGrant?.credentialSecretRefs ??
         connection.credentialSecretRefs),
     ];
     const credentialRefs: McpConnectionCredentialRef[] = [
@@ -3866,13 +4038,19 @@ export function toolAccessService(
           });
         }
       }
+      if (agentGrant) {
+        await tx
+          .update(connectionGrants)
+          .set({ credentialSecretRefs, updatedAt })
+          .where(eq(connectionGrants.id, agentGrant.id));
+      }
       const [nextConnection] = await tx
         .update(toolConnections)
         .set({
           credentialRefs,
-          // Personal reconnect rotates the existing user's grant. The
+          // Personal and agent reconnects rotate that identity's grant. The
           // connection-level organization slot stays exactly as it was.
-          credentialSecretRefs: personalIdentity
+          credentialSecretRefs: grantIdentity
             ? connection.credentialSecretRefs
             : credentialSecretRefs,
           lastError: null,
@@ -3881,7 +4059,7 @@ export function toolAccessService(
         .where(eq(toolConnections.id, connection.id))
         .returning();
       await syncConnectionCredentialBindings(tx, nextConnection,
-        personalIdentity ? credentialSecretRefs : []);
+        grantIdentity ? credentialSecretRefs : []);
       return nextConnection;
     });
     const health = await checkConnectionHealth(updated.id, actor);
@@ -3910,6 +4088,45 @@ export function toolAccessService(
       method.defaults.serverUrl,
     );
     return preflightConnectionMetadata(app, method, method.defaults, serverUrl, () => options.now?.() ?? new Date());
+  }
+
+  /** The values and template a customer needs to create an AWS role for this connection. */
+  async function getAwsSetup(
+    companyId: string, connectionId: string, options: { accessLevel?: "read_only" | "full" } = {},
+  ): Promise<AwsConnectionSetup> {
+    const [row] = await db.select().from(toolConnections)
+      .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, companyId)));
+    if (!row) throw notFound("Tool connection not found");
+    if (!isAwsMcpConnection(row) || row.config.connectionMethodKey !== "aws-role") {
+      throw unprocessable("This connection does not use an AWS role.", { code: "aws_role_setup_unavailable" });
+    }
+    // Without a usable public address Paperclip cannot sign, so a recorded issuer would only look usable.
+    const origin = workloadIdentityIssuerOrigin();
+    if (!origin.available) return { available: false, reason: origin.reason };
+    const issuer = workloadIdentityIssuer(origin.origin, companyId);
+    // Paperclip signs only as its current address, so a draft set up for an older one could never pass
+    // the test: it is saved again first. Reconnecting a connection records the current address, so it
+    // gets setup for that address.
+    const recorded = row.config[AWS_MCP_ISSUER_CONFIG_KEY];
+    if (row.status === "draft" && typeof recorded === "string" && recorded !== issuer) {
+      return { available: false, reason: "address_changed" };
+    }
+    const methodConfig = asRecord(row.config.methodConfig);
+    const setup = awsRoleSetup({
+      issuer, connectionId: row.id,
+      accessLevel: options.accessLevel ?? (methodConfig.accessLevel === "full" ? "full" : "read_only"),
+    });
+    return {
+      available: true,
+      ...setup,
+      // The setup steps tell an AWS administrator to update this role, so only the role made for this
+      // connection (named after it, so no other role shares the name) on a finished connection is
+      // offered. A draft's unchecked value, or any other role, could point that update at an unrelated role.
+      savedRoleArn: row.status !== "draft" && typeof methodConfig.roleArn === "string"
+        && methodConfig.roleArn.split(":role/")[1] === setup.roleName && AWS_ROLE_ARN_PATTERN.test(methodConfig.roleArn)
+        ? methodConfig.roleArn : null,
+      issuerPublished: Boolean(await workloadIdentityService(db).publicKeySet(companyId)),
+    };
   }
 
   return {
@@ -4020,6 +4237,7 @@ export function toolAccessService(
     rotateMachineSignIn: clientCredentials.rotateMachineSignIn,
     completeMachineSignInRotation: clientCredentials.completeMachineSignInRotation,
     getMachineSignIn: clientCredentials.getMachineSignIn,
+    getAwsSetup,
 
     reconnectGalleryApp: withPluginApps(reconnectGalleryApp),
 
@@ -4660,6 +4878,7 @@ export function toolAccessService(
       await annotateAiGrantHealth(connections);
       await annotateGitHubAuthorization(connections, viewerUserId);
       await annotateSavedOAuthClientSecret(connections, viewerUserId);
+      await firstSignInDrafts.annotateFirstSignInPending(companyId, rows, connections);
       return connections;
     },
 
@@ -4788,6 +5007,7 @@ export function toolAccessService(
 
     listConnectionInstalls,
     putConnectionInstalls: connectionInstalls.putConnectionInstalls,
+    ensureAgentConnectionInstalls: connectionInstalls.ensureAgentConnectionInstalls,
 
     updateConnection: async (
       connectionId: string,
@@ -4906,6 +5126,8 @@ export function toolAccessService(
     },
 
     archiveConnection: removeConnection,
+
+    abandonFirstSignIn: firstSignInDrafts.abandonFirstSignIn,
 
     checkHealth: checkConnectionHealth,
 

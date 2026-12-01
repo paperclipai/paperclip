@@ -34,9 +34,19 @@ import {
 export interface ProductAnalyticsClient {
   init(token: string, config: PostHogInitOptions): unknown;
   register(properties: Record<string, unknown>): void;
-  identify(distinctId: string, personProperties?: Record<string, unknown>): void;
+  identify(
+    distinctId: string,
+    personProperties?: Record<string, unknown>,
+    personPropertiesSetOnce?: Record<string, unknown>,
+  ): void;
   group(groupType: string, groupKey: string): void;
   reset(): void;
+  capture?(event: string, properties?: Record<string, unknown>, options?: { timestamp?: Date }): unknown;
+  opt_out_capturing?(): void;
+  opt_in_capturing?(): void;
+  has_opted_out_capturing?(): boolean;
+  startSessionRecording?(): void;
+  stopSessionRecording?(): void;
 }
 
 /** An event as posthog-js hands it to `before_send`. */
@@ -195,6 +205,12 @@ function superProperties(config: BrowserAnalyticsConfig) {
   return {
     deployment_source: "cloud",
     environment: config.environment,
+    ...(typeof config.cloudTrialInferenceEnabled === "boolean"
+      ? {
+          cloud_trial_inference_enabled: config.cloudTrialInferenceEnabled,
+          "$feature/cloud-trial-inference": config.cloudTrialInferenceEnabled ? "treatment" : "control",
+        }
+      : {}),
   };
 }
 
@@ -203,11 +219,30 @@ type State = {
   client: ProductAnalyticsClient | null;
   cancelSchedule: (() => void) | null;
   loading: boolean;
+  queued: QueuedProductEvent[];
 };
+
+type QueuedProductEvent = {
+  event: string;
+  properties: Record<string, string>;
+  timestamp: Date;
+};
+
+const MAX_QUEUED_PRODUCT_EVENTS = 50;
 
 let state: State | null = null;
 let wantedUser: ProductAnalyticsUser | null = null;
 let identifiedUserId: string | null = null;
+
+function createAnalyticsState(config: BrowserAnalyticsConfig): State {
+  return {
+    config,
+    client: null,
+    cancelSchedule: null,
+    loading: false,
+    queued: [],
+  };
+}
 
 function applyIdentity(client: ProductAnalyticsClient, config: BrowserAnalyticsConfig) {
   const user = wantedUser;
@@ -216,7 +251,13 @@ function applyIdentity(client: ProductAnalyticsClient, config: BrowserAnalyticsC
     const personProperties: Record<string, string> = {};
     if (user.email) personProperties.email = user.email;
     if (user.name) personProperties.name = user.name;
-    client.identify(user.id, personProperties);
+    if (typeof config.cloudTrialInferenceEnabled === "boolean") {
+      client.identify(user.id, personProperties, {
+        cloud_trial_inference_cohort: config.cloudTrialInferenceEnabled ? "treatment" : "control",
+      });
+    } else {
+      client.identify(user.id, personProperties);
+    }
     client.group(WORKSPACE_GROUP_TYPE, config.stackId);
     identifiedUserId = user.id;
     return;
@@ -229,6 +270,42 @@ function applyIdentity(client: ProductAnalyticsClient, config: BrowserAnalyticsC
   }
 }
 
+function sendProductEvent(client: ProductAnalyticsClient, queued: QueuedProductEvent) {
+  client.capture?.(queued.event, queued.properties, { timestamp: queued.timestamp });
+}
+
+export function captureProductAnalyticsEvent(event: string, properties: Record<string, string> = {}): void {
+  const current = state;
+  if (!current) return;
+  const queued = { event, properties: { ...properties }, timestamp: new Date() };
+  if (current.client) {
+    sendProductEvent(current.client, queued);
+    return;
+  }
+  if (current.queued.length < MAX_QUEUED_PRODUCT_EVENTS) current.queued.push(queued);
+}
+
+function optIn(client: ProductAnalyticsClient, config: BrowserAnalyticsConfig) {
+  client.opt_in_capturing?.();
+  if (config.replayEnabled) client.startSessionRecording?.();
+}
+
+function flushQueuedProductEvents(current: State, client: ProductAnalyticsClient) {
+  const queued = current.queued;
+  current.queued = [];
+  for (const event of queued) sendProductEvent(client, event);
+}
+
+function initialize(current: State, client: ProductAnalyticsClient) {
+  const { config } = current;
+  client.init(config.token, buildPostHogInitOptions(config, window.location.hostname));
+  if (client.has_opted_out_capturing?.()) optIn(client, config);
+  client.register(superProperties(config));
+  current.client = client;
+  applyIdentity(client, config);
+  flushQueuedProductEvents(current, client);
+}
+
 /**
  * Start browser analytics for this page session. Idempotent: posthog-js is a
  * page-wide singleton, so later calls (session refetches) keep the first
@@ -239,7 +316,7 @@ export function startProductAnalytics(
   options: ProductAnalyticsOptions,
 ): void {
   if (state) return;
-  const current: State = { config, client: null, cancelSchedule: null, loading: false };
+  const current = createAnalyticsState(config);
   state = current;
   const load = options.load ?? loadPostHog;
   current.cancelSchedule = options.schedule(() => {
@@ -249,13 +326,10 @@ export function startProductAnalytics(
     cancel?.();
     if (state !== current || current.loading) return;
     current.loading = true;
-    load(config)
+    load(current.config)
       .then((client) => {
         if (state !== current) return;
-        client.init(config.token, buildPostHogInitOptions(config, window.location.hostname));
-        client.register(superProperties(config));
-        current.client = client;
-        applyIdentity(client, config);
+        initialize(current, client);
       })
       .catch(() => {
         // Analytics must never break the board. A failed script load leaves it
@@ -267,6 +341,7 @@ export function startProductAnalytics(
 
 /** Set (or clear, on sign-out) the signed-in user. Safe to call before posthog-js loads. */
 export function setProductAnalyticsUser(user: ProductAnalyticsUser | null): void {
+  if (wantedUser && wantedUser.id !== user?.id && state) state.queued = [];
   wantedUser = user;
   if (state?.client) applyIdentity(state.client, state.config);
 }

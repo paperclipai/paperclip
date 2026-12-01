@@ -10,6 +10,7 @@ import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js
 import { isUniqueViolation } from "../db-errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import type { ImportIssueDocumentRow } from "./import-write-types.js";
+import { emitPlanCreatedAfterCommit } from "./product-telemetry.js";
 
 // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
 export const ISSUE_DOCUMENT_BATCH_MAX_BYTES = 8 * 1024 * 1024;
@@ -221,9 +222,9 @@ export function documentService(db: Db) {
       return revision ? { ...revision, isLatest: revision.latestRevisionId === revision.id } : null;
     },
 
-    listIssueDocumentRevisions: async (issueId: string, rawKey: string) => {
+    listIssueDocumentRevisions: async (issueId: string, rawKey: string, options: { limit?: number } = {}) => {
       const key = normalizeDocumentKey(rawKey);
-      return db
+      const query = db
         .select({
           id: documentRevisions.id,
           companyId: documentRevisions.companyId,
@@ -245,6 +246,8 @@ export function documentService(db: Db) {
         .innerJoin(documentRevisions, eq(documentRevisions.documentId, documents.id))
         .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key)))
         .orderBy(desc(documentRevisions.revisionNumber));
+      // Newest first, so a limit keeps the most recent revisions.
+      return options.limit === undefined ? query : query.limit(options.limit);
     },
 
     upsertIssueDocument: async (input: {
@@ -263,7 +266,8 @@ export function documentService(db: Db) {
     }, options: { initialTaskCreation?: boolean } = {}) => {
       const key = normalizeDocumentKey(input.key);
       const issue = await db
-        .select({ id: issues.id, companyId: issues.companyId })
+        .select({ id: issues.id, companyId: issues.companyId, createdByUserId: issues.createdByUserId,
+          responsibleUserId: issues.responsibleUserId })
         .from(issues)
         .where(eq(issues.id, input.issueId))
         .then((rows) => rows[0] ?? null);
@@ -462,10 +466,11 @@ export function documentService(db: Db) {
               .set({ updatedAt: now })
               .where(eq(issueDocuments.documentId, existing.id));
 
+            const { latestBody: _previousBody, ...existingMetadata } = existing;
             return {
               created: false as const,
               document: {
-                ...existing,
+                ...existingMetadata,
                 title: input.title ?? null,
                 format: input.format,
                 body: input.body,
@@ -539,6 +544,15 @@ export function documentService(db: Db) {
             createdAt: now,
             updatedAt: now,
           });
+          if (key === "plan") {
+            emitPlanCreatedAfterCommit({
+              companyId: issue.companyId,
+              createdByAgentId: input.createdByAgentId,
+              createdByUserId: input.createdByUserId,
+              atTaskCreation: options.initialTaskCreation === true,
+              task: issue,
+            });
+          }
 
           return {
             created: true as const,
@@ -740,11 +754,12 @@ export function documentService(db: Db) {
           .set({ updatedAt: now })
           .where(eq(issueDocuments.documentId, existing.id));
 
+        const { latestBody: _previousBody, ...existingMetadata } = existing;
         return {
           restoredFromRevisionId: revision.id,
           restoredFromRevisionNumber: revision.revisionNumber,
           document: {
-            ...existing,
+            ...existingMetadata,
             title: revision.title ?? null,
             format: revision.format,
             body: revision.body,

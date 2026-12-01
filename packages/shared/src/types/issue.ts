@@ -31,6 +31,7 @@ import type {
   IssueRecoveryActionOwnerType,
   IssueBlockerStallRelation,
   IssueRecoveryActionStatus,
+  IssueScope,
   IssueWorkMode,
   IssueThreadInteractionContinuationPolicy,
   IssueThreadInteractionCanonicalResolverPolicy,
@@ -913,6 +914,7 @@ export type IssueSummary = Pick<
   parentId?: string | null;
   /** Viewer participates under the Mine rule, regardless of inbox archive state. Navigation only. */
   isParticipantForMe?: boolean;
+  isArchivedForMe?: boolean;
   isUnreadForMe?: boolean;
   subtaskCount?: number;
   unreadSubtaskCount?: number;
@@ -956,6 +958,7 @@ export interface Issue {
   description: string | null;
   descriptionTruncated?: boolean;
   status: IssueStatus;
+  scope?: IssueScope;
   workMode: IssueWorkMode;
   priority: IssuePriority;
   reviewPolicy: IssueReviewPolicy | null;
@@ -1037,6 +1040,7 @@ export interface Issue {
   lastActivityAt?: Date | null;
   isUnreadForMe?: boolean;
   unreadMessageCount?: number;
+  isArchivedForMe?: boolean;
   archivedAt?: Date | null;
   archivedByActorType?: "user" | "agent" | null;
   archivedByAgentId?: string | null;
@@ -1044,6 +1048,8 @@ export interface Issue {
   createdAt: Date;
   updatedAt: Date;
 }
+
+export type IssueInboxArchiveFilter = "include" | "archived";
 
 export type CompactIssue = Pick<
   Issue,
@@ -1061,6 +1067,7 @@ export type CompactIssue = Pick<
   | "description"
   | "displayStatus"
   | "status"
+  | "scope"
   | "workMode"
   | "priority"
   | "reviewPolicy"
@@ -1101,6 +1108,7 @@ export type CompactIssue = Pick<
   lastExternalCommentAt?: Date | null;
   lastActivityAt?: Date | null;
   isUnreadForMe?: boolean;
+  isArchivedForMe?: boolean;
   archivedAt?: Date | null;
   archivedByActorType?: "user" | "agent" | null;
   archivedByAgentId?: string | null;
@@ -1153,6 +1161,12 @@ export interface IssueComment {
   deletedByRunId?: string | null;
   sourceTrust?: SourceTrustMetadata | null;
   followUpRequested?: boolean;
+  /**
+   * Server-derived and read-only: the user's message asked the assignee's
+   * native command (Google Antigravity's `/swarm`), as recorded by the server
+   * when it accepted the request. Never taken from comment text or metadata.
+   */
+  nativeCommand?: "swarm";
   createdAt: Date;
   updatedAt: Date;
 }
@@ -1264,6 +1278,7 @@ export interface IssueCommentMetadataSection {
 
 export interface IssueCommentMetadata {
   version: 1;
+  onboardingWelcomeAgentId?: string;
   chatMessage?: {
     sourceTaskId: string;
     sourceTaskIdentifier: string;

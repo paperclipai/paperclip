@@ -34,6 +34,7 @@ import {
   workloadIdentityIssuerOrigin,
   workloadIdentityService,
 } from "../services/workload-identity.js";
+import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
 
 const ORIGIN = "https://acme.paperclip.app";
 const actor = { actorType: "user" as const, actorId: "board-user" };
@@ -68,13 +69,13 @@ describe("company workload identity issuer", () => {
   async function company() {
     const id = randomUUID();
     await db.insert(companies).values({
-      id, name: `Identity ${id.slice(0, 6)}`, issuePrefix: `W${id.slice(0, 4).toUpperCase()}`,
+      id, name: `Identity ${id.slice(0, 6)}`, issuePrefix: uniqueIssuePrefix("W"),
       defaultResponsibleUserId: "workload-identity-owner",
     });
     return id;
   }
 
-  async function connection(companyId: string, state: { status?: "draft" | "active" | "disabled"; enabled?: boolean } = {}) {
+  async function connection(companyId: string, state: { status?: "draft" | "active" | "disabled" | "archived"; enabled?: boolean } = {}) {
     const [application] = await db.insert(toolApplications).values({
       companyId, applicationKey: `aws-${randomUUID()}`, name: `AWS ${randomUUID().slice(0, 8)}`, type: "mcp_http", status: "active",
     }).returning();
@@ -273,13 +274,16 @@ describe("company workload identity issuer", () => {
     ))).toHaveLength(0);
   });
 
-  it("stops issuing tokens for a disabled, draft or switched-off connection", async () => {
+  it("stops issuing tokens for a disabled, archived or switched-off connection, but lets setup test a draft", async () => {
     const companyId = await company();
-    for (const state of [{ status: "disabled" as const }, { status: "draft" as const }, { enabled: false }]) {
+    for (const state of [{ status: "disabled" as const }, { status: "archived" as const }, { enabled: false }]) {
       const connectionId = await connection(companyId, state);
       await expect(service().signConnectionToken({ companyId, connectionId, audience: "sts.amazonaws.com" }))
         .rejects.toMatchObject({ status: 422, details: { code: "workload_identity_connection_inactive" } });
     }
+    const draft = await connection(companyId, { status: "draft", enabled: false });
+    expect((await service().signConnectionToken({ companyId, connectionId: draft, audience: "sts.amazonaws.com" })).subject)
+      .toBe(`connection:${draft}`);
   });
 
   it("writes a rotation's activity entry only when the key change commits", async () => {
