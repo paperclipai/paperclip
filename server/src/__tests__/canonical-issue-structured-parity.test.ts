@@ -1,0 +1,546 @@
+import { createHash, randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  activityLog,
+  agentApiKeys,
+  agents,
+  authUsers,
+  boardEvents,
+  channelAccessMembers,
+  channels,
+  companies,
+  companyMemberships,
+  companySchemas,
+  createDb,
+  heartbeatRuns,
+  issueComments,
+  issueCreateIdempotencyKeys,
+  issueLabels,
+  issueRelations,
+  issues,
+  type Db,
+} from "@paperclipai/db";
+import { actorMiddleware } from "../middleware/auth.js";
+import { errorHandler } from "../middleware/error-handler.js";
+import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
+import { headlessIdentityRoutes } from "../routes/headless-identity.js";
+import { issueRoutes } from "../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
+
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported
+  ? describe
+  : describe.skip;
+
+describeEmbeddedPostgres(
+  "canonical issue routes structured coordination parity",
+  () => {
+    let db!: Db;
+    let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null =
+      null;
+    let companyId!: string;
+    const ownerUserId = "user-parity-owner";
+    const peerUserId = "user-parity-peer";
+    let workerAgentId!: string;
+    let reviewerAgentId!: string;
+    let workerToken!: string;
+
+    beforeAll(async () => {
+      tempDb = await startEmbeddedPostgresTestDatabase(
+        "paperclip-canonical-structured-parity-",
+      );
+      db = createDb(tempDb.connectionString);
+    }, 60_000);
+
+    afterAll(async () => {
+      await tempDb?.cleanup();
+    });
+
+    function buildApp() {
+      const app = express();
+      app.use(express.json());
+      app.use(
+        actorMiddleware(db, {
+          deploymentMode: "authenticated",
+          resolveSession: async (req) => {
+            const uid = req.header("x-test-user-id");
+            if (!uid) return null;
+            return {
+              session: { id: `sess-${uid}`, userId: uid },
+              user: { id: uid, name: uid, email: `${uid}@example.test` },
+            };
+          },
+        }),
+      );
+      const storage = createStorageService(
+        createLocalDiskStorageProvider("/tmp/paperclip-parity-unused-storage"),
+      );
+      app.use(
+        "/api",
+        headlessIdentityRoutes(db, { deploymentMode: "authenticated" }),
+      );
+      app.use(
+        "/api",
+        headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }),
+      );
+      app.use("/api", issueRoutes(db, storage));
+      app.use(errorHandler);
+      return app;
+    }
+
+    beforeEach(async () => {
+      await db.delete(activityLog);
+      await db.delete(boardEvents);
+      await db.delete(issueComments);
+      await db.delete(issueRelations);
+      await db.delete(issueLabels);
+      await db.delete(issueCreateIdempotencyKeys);
+      await db.delete(heartbeatRuns);
+      await db.delete(issues);
+      await db.delete(channelAccessMembers);
+      await db.delete(channels);
+      await db.delete(companySchemas);
+      await db.delete(agentApiKeys);
+      await db.delete(agents);
+      await db.delete(companyMemberships);
+      await db.delete(companies);
+      await db.delete(authUsers);
+
+      await db.insert(authUsers).values([
+        {
+          id: ownerUserId,
+          name: "Owner User",
+          email: "owner@example.test",
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        {
+          id: peerUserId,
+          name: "Peer User",
+          email: "peer@example.test",
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      ]);
+
+      const [company] = await db
+        .insert(companies)
+        .values({
+          name: "Structured Parity Co",
+          issuePrefix: "PAR",
+          defaultResponsibleUserId: ownerUserId,
+        })
+        .returning();
+      companyId = company!.id;
+
+      await db.insert(companyMemberships).values([
+        {
+          companyId,
+          principalType: "user",
+          principalId: ownerUserId,
+          membershipRole: "owner",
+          status: "active",
+        },
+        {
+          companyId,
+          principalType: "user",
+          principalId: peerUserId,
+          membershipRole: "member",
+          status: "active",
+        },
+      ]);
+
+      const [workerAgent, reviewerAgent] = await db
+        .insert(agents)
+        .values([
+          {
+            companyId,
+            name: "worker-bot",
+            role: "engineer",
+            adapterType: "process",
+            status: "idle",
+          },
+          {
+            companyId,
+            name: "reviewer-bot",
+            role: "qa",
+            adapterType: "process",
+            status: "idle",
+          },
+        ])
+        .returning();
+      workerAgentId = workerAgent!.id;
+      reviewerAgentId = reviewerAgent!.id;
+      workerToken = `pcp_test_${randomUUID()}`;
+      await db.insert(agentApiKeys).values({
+        agentId: workerAgentId,
+        companyId,
+        name: "worker-test-key",
+        keyHash: createHash("sha256").update(workerToken, "utf8").digest("hex"),
+        responsibleUserId: ownerUserId,
+      });
+    });
+
+    async function bindRunningAgentRun(issueId: string, agentId: string) {
+      const [run] = await db
+        .insert(heartbeatRuns)
+        .values({
+          id: randomUUID(),
+          companyId,
+          agentId,
+          invocationSource: "assignment",
+          status: "running",
+          responsibleUserId: ownerUserId,
+          startedAt: new Date(),
+          contextSnapshot: { issueId, taskId: issueId },
+        })
+        .returning();
+      await db
+        .update(issues)
+        .set({
+          status: "in_progress",
+          checkoutRunId: run!.id,
+          executionRunId: run!.id,
+          executionLockedAt: new Date(),
+        })
+        .where(eq(issues.id, issueId));
+      return run!;
+    }
+
+    it("creates, updates, comments, lists, and exposes heartbeat-context with channels, kvLabels, schemaBlocks, and private channel isolation", async () => {
+      const app = buildApp();
+
+      // Owner creates a private channel; peerUserId must fail closed with 404 on canonical issue create
+      const privCh = await request(app)
+        .post(`/api/companies/${companyId}/channels`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ path: "sec/incident", visibility: "private" })
+        .expect(201);
+
+      await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", peerUserId)
+        .send({
+          title: "Unauthorized private channel task",
+          channel: "sec/incident",
+        })
+        .expect(404);
+
+      await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", peerUserId)
+        .send({
+          title: "Unauthorized private channel UUID task",
+          channel: privCh.body.id,
+        })
+        .expect(404);
+
+      // Owner creates canonical issue in #build/auth with kvLabels, resultSchemaRef, explicit + fenced schemaBlocks
+      const descriptionWithFence = [
+        "Investigate auth cookie handling.",
+        "",
+        "```json schema=finding@1",
+        '{"severity":"high","title":"Missing HttpOnly flag"}',
+        "```",
+      ].join("\n");
+
+      const createdRes = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          title: "Harden auth cookies",
+          description: descriptionWithFence,
+          channel: "#build/auth",
+          resultSchemaRef: "test-report@1",
+          kvLabels: { stage: "triage", env: "staging" },
+          schemaBlocks: [
+            // Duplicate of fenced block with reversed key order -> deduplicated to 1 finding@1 block
+            {
+              schema: "finding",
+              version: 1,
+              data: { title: "Missing HttpOnly flag", severity: "high" },
+            },
+          ],
+        })
+        .expect(201);
+
+      expect(createdRes.body.scope).toBe("channel");
+      expect(createdRes.body.channelId).toBeTruthy();
+      expect(createdRes.body.channelPath).toBe("build/auth");
+      expect(createdRes.body.resultSchemaRef).toBe("test-report@1");
+      expect(createdRes.body.kvLabels).toEqual({
+        stage: "triage",
+        env: "staging",
+      });
+      expect(createdRes.body.schemaBlocks).toEqual([
+        {
+          schema: "finding",
+          version: 1,
+          data: { title: "Missing HttpOnly flag", severity: "high" },
+        },
+      ]);
+
+      const issueId = createdRes.body.id as string;
+
+      // Heartbeat context returns channelId, channelPath, kvLabels, resultSchemaRef, schemaBlocks
+      const hbRes = await request(app)
+        .get(`/api/issues/${issueId}/heartbeat-context`)
+        .set("x-test-user-id", ownerUserId)
+        .expect(200);
+      expect(hbRes.body.issue).toMatchObject({
+        id: issueId,
+        channelId: createdRes.body.channelId,
+        channelPath: "build/auth",
+        kvLabels: { stage: "triage", env: "staging" },
+        resultSchemaRef: "test-report@1",
+        schemaBlocks: [
+          {
+            schema: "finding",
+            version: 1,
+            data: { title: "Missing HttpOnly flag", severity: "high" },
+          },
+        ],
+      });
+
+      // Scoped caller without build/* channel scope gets channelPath: null on heartbeat-context
+      const scopedHbRes = await request(app)
+        .get(`/api/issues/${issueId}/heartbeat-context`)
+        .set("x-test-user-id", peerUserId)
+        .set(
+          "x-paperclip-actor-scopes",
+          JSON.stringify({ channels: ["ops/*"] }),
+        )
+        .expect(200);
+      expect(scopedHbRes.body.issue.channelPath).toBeNull();
+
+      // Owner also creates an issue in private channel sec/incident
+      const privIssueRes = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          title: "Confidential incident task",
+          channel: "sec/incident",
+          kvLabels: { stage: "triage" },
+        })
+        .expect(201);
+
+      // Peer gets 404 on heartbeat-context of private-channel issue
+      await request(app)
+        .get(`/api/issues/${privIssueRes.body.id}/heartbeat-context`)
+        .set("x-test-user-id", peerUserId)
+        .expect(404);
+
+      // Canonical GET /api/companies/:companyId/issues supports ?channel=build/* & ?kvLabel= and hides private channels
+      const subtreeListRes = await request(app)
+        .get(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", peerUserId)
+        .query({ channel: "build/*", kvLabel: "stage=triage" })
+        .expect(200);
+      expect(Array.isArray(subtreeListRes.body)).toBe(true);
+      expect(subtreeListRes.body.map((r: { id: string }) => r.id)).toEqual([
+        issueId,
+      ]);
+
+      const peerPrivateChannelList = await request(app)
+        .get(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", peerUserId)
+        .query({ channel: "sec/*" })
+        .expect(200);
+      expect(peerPrivateChannelList.body).toEqual([]);
+
+      const peerKvList = await request(app)
+        .get(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", peerUserId)
+        .query({ kvLabel: "stage=triage" })
+        .expect(200);
+      expect(peerKvList.body.map((r: { id: string }) => r.id)).toEqual([
+        issueId,
+      ]);
+
+      // Canonical POST /api/issues/:id/comments extracts schema fences + explicit schemaBlocks + kvLabels
+      const commentRes = await request(app)
+        .post(`/api/issues/${issueId}/comments`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          body: "Added second finding:\n\n```json schema=finding@1\n{\"severity\":\"medium\",\"title\":\"Missing Secure attribute\"}\n```",
+          kvLabels: { phase: "audit" },
+          schemaBlocks: [
+            {
+              schema: "git-commit",
+              version: 1,
+              data: { sha: "abcdef1234567" },
+            },
+          ],
+        })
+        .expect(201);
+      expect(commentRes.body.kvLabels).toEqual({ phase: "audit" });
+      expect(commentRes.body.schemaBlocks).toEqual([
+        {
+          schema: "git-commit",
+          version: 1,
+          data: { sha: "abcdef1234567" },
+        },
+        {
+          schema: "finding",
+          version: 1,
+          data: { severity: "medium", title: "Missing Secure attribute" },
+        },
+      ]);
+
+      // Canonical PATCH /api/issues/:id merges kvLabels (set + null unset) and clears channel -> resets scope to board
+      const clearedChannelPatch = await request(app)
+        .patch(`/api/issues/${issueId}`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          kvLabels: { stage: "review", env: null },
+          channel: null,
+        })
+        .expect(200);
+      expect(clearedChannelPatch.body.channelId).toBeNull();
+      expect(clearedChannelPatch.body.channelPath).toBeNull();
+      expect(clearedChannelPatch.body.scope).toBe("board");
+      expect(clearedChannelPatch.body.kvLabels).toEqual({ stage: "review" });
+    });
+
+    it("enforces resultSchemaRef with 422 result_schema_validation_failed when an agent transitions to done, while allowing in_review stage yields and board overrides", async () => {
+      const app = buildApp();
+
+      // Register a custom schema to prove custom + built-in schema resolution
+      await request(app)
+        .post(`/api/companies/${companyId}/schemas`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          ref: "audit-verdict@1",
+          jsonSchema: {
+            type: "object",
+            required: ["approved", "checksRun"],
+            additionalProperties: false,
+            properties: {
+              approved: { type: "boolean" },
+              checksRun: { type: "integer", minimum: 1 },
+            },
+          },
+        })
+        .expect(201);
+
+      // 1. Task with review stage: agent marking done transitions to in_review (NOT done) -> allowed without result block
+      const stagedRes = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          title: "Staged review task",
+          assigneeAgentId: workerAgentId,
+          status: "todo",
+          resultSchemaRef: "audit-verdict@1",
+          executionPolicy: {
+            stages: [
+              {
+                type: "review",
+                participants: [{ type: "agent", agentId: reviewerAgentId }],
+              },
+            ],
+          },
+        })
+        .expect(201);
+      const stagedRun = await bindRunningAgentRun(
+        stagedRes.body.id,
+        workerAgentId,
+      );
+
+      const yieldToReviewRes = await request(app)
+        .patch(`/api/issues/${stagedRes.body.id}`)
+        .set("Authorization", `Bearer ${workerToken}`)
+        .set("x-paperclip-run-id", stagedRun.id)
+        .send({ status: "done", comment: "Ready for review stage." })
+        .expect(200);
+      expect(yieldToReviewRes.body.status).toBe("in_review");
+
+      // 2. Direct completion task: agent marking done without valid audit-verdict@1 block -> 422 self-documenting error
+      const directRes = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          title: "Direct structured deliverable task",
+          assigneeAgentId: workerAgentId,
+          status: "todo",
+          resultSchemaRef: "audit-verdict@1",
+        })
+        .expect(201);
+      const directIssueId = directRes.body.id as string;
+      const directRun = await bindRunningAgentRun(directIssueId, workerAgentId);
+
+      const missingBlockRes = await request(app)
+        .patch(`/api/issues/${directIssueId}`)
+        .set("Authorization", `Bearer ${workerToken}`)
+        .set("x-paperclip-run-id", directRun.id)
+        .send({ status: "done", comment: "Finished without structured block." })
+        .expect(422);
+      expect(missingBlockRes.body.code).toBe("result_schema_validation_failed");
+      expect(missingBlockRes.body.details).toMatchObject({
+        code: "result_schema_validation_failed",
+        requiredResultSchema: "audit-verdict@1",
+        jsonSchema: {
+          type: "object",
+          required: ["approved", "checksRun"],
+        },
+      });
+
+      // Invalid data against JSON Schema also fails with 422
+      const invalidBlockRes = await request(app)
+        .patch(`/api/issues/${directIssueId}`)
+        .set("Authorization", `Bearer ${workerToken}`)
+        .set("x-paperclip-run-id", directRun.id)
+        .send({
+          status: "done",
+          comment:
+            '```json schema=audit-verdict@1\n{"approved":true,"checksRun":0}\n```',
+        })
+        .expect(422);
+      expect(invalidBlockRes.body.code).toBe("result_schema_validation_failed");
+
+      // Valid fenced block in closure comment -> 200 done + persisted on comment
+      const validDoneRes = await request(app)
+        .patch(`/api/issues/${directIssueId}`)
+        .set("Authorization", `Bearer ${workerToken}`)
+        .set("x-paperclip-run-id", directRun.id)
+        .send({
+          status: "done",
+          comment:
+            'Completed audit.\n\n```json schema=audit-verdict@1\n{"approved":true,"checksRun":5}\n```',
+        })
+        .expect(200);
+      expect(validDoneRes.body.status).toBe("done");
+      expect(validDoneRes.body.comment.schemaBlocks).toEqual([
+        {
+          schema: "audit-verdict",
+          version: 1,
+          data: { approved: true, checksRun: 5 },
+        },
+      ]);
+
+      // 3. Board human actor remains allowed to manually close a task without the result schema block
+      const boardCloseTask = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          title: "Manual board override task",
+          resultSchemaRef: "audit-verdict@1",
+        })
+        .expect(201);
+      const boardClosed = await request(app)
+        .patch(`/api/issues/${boardCloseTask.body.id}`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ status: "done" })
+        .expect(200);
+      expect(boardClosed.body.status).toBe("done");
+    });
+  },
+);
