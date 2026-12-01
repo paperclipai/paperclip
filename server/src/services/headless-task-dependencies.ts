@@ -68,6 +68,7 @@ function toAuthorizationActor(actor: HeadlessActorContext): AuthorizationActor {
     return {
       type: "agent",
       agentId: actor.agentId,
+      companyId: actor.companyId,
     };
   }
   if (actor.principalType === "local_trusted") {

@@ -535,6 +535,15 @@ describeEmbeddedPostgres("headless task workflows, claim filters, and channel ad
     const depsForB = await agentB.tasks.dependencies(publicTask.identifier);
     expect(depsForB.blockedBy).toEqual([]);
 
+    // Valid public dependency can be added and read by an agent
+    const publicBlocker = await board.tasks.create("pub/work", "Public blocker");
+    const addedByAgent = await agentB.tasks.updateDependencies(publicTask.identifier, {
+      add: [publicBlocker.identifier],
+    });
+    expect(addedByAgent.blockedBy.map((d) => d.id)).toEqual([publicBlocker.id]);
+    const listedByAgent = await agentB.tasks.dependencies(publicTask.identifier);
+    expect(listedByAgent.blockedBy.map((d) => d.id)).toEqual([publicBlocker.id]);
+
     // 3. Stale worker claim token cannot cancel an already-completed task
     const raceTask = await board.tasks.create("pub/work", "Race cancel test");
     const staleClaim = await board.as("stale-worker").tasks.claim(raceTask.identifier);

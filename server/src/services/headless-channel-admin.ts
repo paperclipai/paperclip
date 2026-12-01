@@ -38,13 +38,15 @@ import {
 } from "./headless-common.js";
 import {
   assertCanConfigureManagedPool,
-  createManagedChannelPoolWorker,
   dispatchManagedChannelPool,
   dispatchManagedChannelPoolBestEffort,
   dispatchManagedChannelPoolsForCompletedIssue,
   dispatchManagedChannelPoolsForCompletedIssueBestEffort,
-  recoverManagedChannelPools,
 } from "./headless-managed-pool.js";
+import {
+  createManagedChannelPoolWorker,
+  recoverManagedChannelPools,
+} from "./headless-managed-pool-worker.js";
 
 export {
   assertCanConfigureManagedPool,
