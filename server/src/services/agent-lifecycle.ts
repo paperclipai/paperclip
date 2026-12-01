@@ -112,6 +112,13 @@ export function requestAgentHireInTransaction(tx: Db, publications: ActivityPubl
   return lifecycle.requestAgentHireInTransaction(tx, createAgentLifecycleEffects(), publications, ...args);
 }
 
+export function createHeadlessAgentInTransaction(
+  tx: Db,
+  input: Parameters<typeof lifecycle.createHeadlessAgentInTransaction>[2],
+) {
+  return lifecycle.createHeadlessAgentInTransaction(tx, createAgentLifecycleEffects(), input);
+}
+
 function trackedDriver(driver: lifecycle.LifecycleDriver): lifecycle.LifecycleDriver {
   return { ...driver, runHost: agent => trackIdleWork(driver.runHost(agent)),
     runPlugin: (agent, pluginId) => trackIdleWork(driver.runPlugin(agent, pluginId)) };

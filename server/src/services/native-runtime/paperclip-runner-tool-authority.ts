@@ -204,7 +204,18 @@ function nativeToolAllowedInMode(operationId: string, workMode: string): boolean
 const RECOVERABLE_READ_ERRORS = new Set([
   "paperclip_runner_document_not_found", "paperclip_runner_agent_not_found",
   "paperclip_runner_approval_not_found", "paperclip_runner_tool_input_invalid",
+  "paperclip_runner_read_result_too_large",
 ]);
+// A tool result travels as one durable PRP command. A document read larger than
+// that bound cannot be journaled: it would disconnect the run, and restart
+// recovery would read it again and fail the run. Return a small named error.
+function boundedDocumentRead<T>(tool: string, result: T): T {
+  const bytes = Buffer.byteLength(JSON.stringify(result) ?? "");
+  if (bytes <= RUNNER_TOOL_RESULT_MAX_BYTES) return result;
+  throw new Error(`paperclip_runner_read_result_too_large: The ${tool} result is ${bytes} bytes, above the `
+    + `${RUNNER_TOOL_RESULT_MAX_BYTES}-byte limit for one tool result.`
+    + (tool === "list_document_revisions" ? " Request fewer revisions with a smaller limit, such as limit: 1." : ""));
+}
 const idSimilarity = (left: string, right: string) => {
   const a = left.toLowerCase(), b = right.toLowerCase();
   let prefix = 0;
@@ -1125,21 +1136,24 @@ export class PaperclipRunnerToolAuthority {
         };
       }
       case "list_documents":
-        return { documents: await this.#visibleMuseDocuments(context.issue,
-          await documentService(this.db).listIssueDocuments(this.binding.issueId)) };
+        return boundedDocumentRead(call.tool, { documents: await this.#visibleMuseDocuments(context.issue,
+          await documentService(this.db).listIssueDocuments(this.binding.issueId)) });
       case "read_document": {
         const document = await documentService(this.db).getIssueDocumentByKey(this.binding.issueId, requiredString(input.key));
         if (!document) throw new Error("paperclip_runner_document_not_found");
         const [visible] = await this.#visibleMuseDocuments(context.issue, [document]);
-        return { document: visible };
+        return boundedDocumentRead(call.tool, { document: visible });
       }
       case "list_document_revisions": {
         const key = requiredString(input.key);
         const service = documentService(this.db);
-        const revisions = await service.listIssueDocumentRevisions(this.binding.issueId, key);
-        if (!this.binding.museRuntime || revisions.length === 0) return { revisions };
+        // Honor the advertised limit (default 50, maximum 200), newest first.
+        const revisions = await service.listIssueDocumentRevisions(this.binding.issueId, key,
+          { limit: boundedLimit(input.limit, 50, 200) });
+        if (!this.binding.museRuntime || revisions.length === 0) return boundedDocumentRead(call.tool, { revisions });
         const document = await service.getIssueDocumentByKey(this.binding.issueId, key);
-        return { revisions: await this.#projectMuseDocumentContent(context.issue, revisions, document ? [document] : []) };
+        return boundedDocumentRead(call.tool,
+          { revisions: await this.#projectMuseDocumentContent(context.issue, revisions, document ? [document] : []) });
       }
       case "write_document": return this.#writeDocument(input);
       case "list_agents":
@@ -2287,6 +2301,7 @@ export class PaperclipRunnerToolAuthority {
         parentDepthPolicy,
         ...(parentIssueId ? { expectedParentId: placedParentId } : {}),
         ...(workspaceSourceIssueId ? { inheritExecutionWorkspaceFromIssueId: workspaceSourceIssueId } : {}),
+        ...(context.issue.conversationAgentId && !parentIssueId ? { scope: "board" as const, isExplicitBoardHandoff: true } : {}),
         createdByAgentId: this.binding.agentId,
         originKind: "manual" as const,
         originId: durableIdempotencyKey,

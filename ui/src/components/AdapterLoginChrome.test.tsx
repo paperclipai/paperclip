@@ -9,9 +9,12 @@ import {
   LocalProviderLoginInstructions,
   OnboardingLoginCard,
   OnboardingCardField,
+  OnboardingSignInMark,
+  ProviderSubscriptionCard,
   OnboardingLoginCodeRow,
   onboardingCardInputClass,
   resolveLocalLoginPrimaryAction,
+  WAITING_HELP_DELAY_MS,
 } from "./AdapterLoginChrome";
 import { isBlockedFromReplay, replayLeaks } from "@/lib/analytics/replay-recording.test-utils";
 
@@ -72,6 +75,89 @@ describe("the connect step's cards", () => {
     root = createRoot(container);
     flushSync(() => root!.render(node));
   }
+
+  it.each([
+    ["submitted_code", "Claude", "Waiting for code…"],
+    ["displayed_code", "OpenAI", "Waiting…"],
+  ] as const)("keeps waiting and retry inside the %s card", (mode, providerName, waitingLabel) => {
+    const open = vi.fn();
+    const retry = vi.fn();
+    const card = (failure?: "expired") => (
+      <OnboardingSignInMark.Provider value={<span />}>
+        <ProviderSubscriptionCard providerName={providerName} mode={mode} failure={failure}
+          authorizationUrl="https://example.test/login" onOpenAuthorization={open} onRetry={retry}>
+          {failure ? null : <input aria-label="Code" />}
+        </ProviderSubscriptionCard>
+      </OnboardingSignInMark.Provider>
+    );
+    render(card());
+    flushSync(() => container.querySelector("button")!.click());
+    expect(open).toHaveBeenCalledOnce();
+    expect(container.querySelector("button")?.disabled).toBe(true);
+    expect(container.textContent).toContain(waitingLabel);
+    expect(container.querySelector("a")).toBeNull();
+    expect(container.querySelector("input")?.disabled).toBe(false);
+    const reopenButton = [...container.querySelectorAll("button")].find((b) => b.textContent === "Open sign-in link again");
+    expect(reopenButton).toBeTruthy();
+    flushSync(() => reopenButton!.click());
+    expect(open).toHaveBeenCalledTimes(2);
+    flushSync(() => root!.render(card("expired")));
+    expect(container.textContent).toContain("Your setup is saved.");
+    const button = container.querySelector("button")!;
+    expect(button.textContent).toBe("Retry sign in");
+    button.click();
+    expect(retry).toHaveBeenCalledOnce();
+    flushSync(() => root!.render(card()));
+    expect(container.querySelector("button")?.textContent).toBe("Sign in");
+  });
+
+  it("opens the provider URL from the sign-in button without a caller handler", () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    try {
+      render(
+        <OnboardingSignInMark.Provider value={<span />}>
+          <ProviderSubscriptionCard providerName="OpenAI" mode="displayed_code"
+            authorizationUrl="https://example.test/login">{null}</ProviderSubscriptionCard>
+        </OnboardingSignInMark.Provider>,
+      );
+      flushSync(() => container.querySelector("button")!.click());
+      expect(open).toHaveBeenCalledWith("https://example.test/login", "_blank", "noopener,noreferrer");
+      expect(container.querySelector("a")).toBeNull();
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  it("shows a recovery action after waiting for WAITING_HELP_DELAY_MS", () => {
+    vi.useFakeTimers();
+    const refresh = vi.fn();
+    try {
+      render(
+        <OnboardingSignInMark.Provider value={<span />}>
+          <ProviderSubscriptionCard
+            providerName="OpenAI"
+            mode="displayed_code"
+            authorizationUrl="https://example.test/login"
+            onOpenAuthorization={() => {}}
+            onRefresh={refresh}
+          >
+            {null}
+          </ProviderSubscriptionCard>
+        </OnboardingSignInMark.Provider>,
+      );
+      flushSync(() => container.querySelector("button")!.click());
+      expect(container.textContent).not.toContain("Get a new link");
+      flushSync(() => {
+        vi.advanceTimersByTime(WAITING_HELP_DELAY_MS);
+      });
+      const retryButton = [...container.querySelectorAll("button")].find((b) => b.textContent === "Get a new link");
+      expect(retryButton).toBeTruthy();
+      flushSync(() => retryButton!.click());
+      expect(refresh).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("gives every card field the same input, from one declaration", () => {
     // The step asks for three different things in this row — a browser code, a
@@ -368,6 +454,43 @@ describe("session replay", () => {
     expect(submitButton).toBeDefined();
     await act(async () => { submitButton!.click(); });
     expect(submitCode).toHaveBeenCalledWith("4/0code-value");
+  });
+
+  it("validates and normalizes pasted Claude codes in LocalProviderLoginInstructions", async () => {
+    const submitCode = vi.fn(async () => {});
+    const container = await render(
+      <LocalProviderLoginInstructions
+        adapterType="claude_local"
+        login={{
+          ...login,
+          authorizationUrl: "https://claude.ai/oauth/authorize?IQ2RDWoHouqywHRo76dCv-ms1Qxya8PGzuNNvHH1OX8o",
+          submitCode,
+        }}
+      />,
+    );
+    const input = container.querySelector('input[aria-label="Authorization code"]') as HTMLInputElement;
+    expect(input).not.toBeNull();
+
+    // Invalid input with spaces shows an inline alert without calling submitCode.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "not a valid code");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit code") as HTMLButtonElement;
+    await act(async () => { submitButton.click(); });
+    expect(submitCode).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("doesn’t look like an authorization code");
+
+    // Pasting a full callback URL normalizes to code#state before submitting.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        input,
+        "https://platform.claude.com/oauth/code/callback?code=abc123&state=xyz789",
+      );
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { submitButton.click(); });
+    expect(submitCode).toHaveBeenCalledWith("abc123#xyz789");
   });
 
   it("keeps the direct local Antigravity prompt without a paste field when hostedRedirect is false", async () => {

@@ -142,6 +142,22 @@ export interface NativeOpenCodeTurnFailureDiagnostic {
   exitCode?: number;
   signal?: string;
   connectionError?: string;
+  /** Whether the kernel recorded an OOM kill in `opencode serve`'s cgroup, for a signal death. */
+  memoryKill?: "observed" | "not_observed";
+  /** The nearest cgroup memory limit over `opencode serve`, and that cgroup's peak use. */
+  memoryLimitBytes?: number;
+  memoryPeakBytes?: number;
+  /** `opencode serve`'s resident set at the last memory sample, and its high-water mark. */
+  opencodeRssBytes?: number;
+  opencodePeakRssBytes?: number;
+  /** The limited cgroup's anonymous, shared and file memory at the last sample. */
+  cgroupAnonBytes?: number;
+  cgroupShmemBytes?: number;
+  cgroupFileBytes?: number;
+  /** The largest other process at the last sample: a kernel task name and its resident set. */
+  largestProcessName?: string;
+  largestProcessRssBytes?: number;
+  memorySampleAgeMs?: number;
   /** The stream failure's HTTP status, or else the provider error's status. */
   httpStatus?: number;
   /** The provider error's category and retryability, when the turn carried one. */
@@ -161,6 +177,40 @@ function runnerFailureCodeField(value: unknown, codes: ReadonlySet<string> = NAT
   return { runnerFailureCode: codes.has(value) ? value : "unrecognized" };
 }
 
+type OpenCodeMemoryCountKey =
+  | "memoryLimitBytes" | "memoryPeakBytes" | "opencodeRssBytes" | "opencodePeakRssBytes"
+  | "cgroupAnonBytes" | "cgroupShmemBytes" | "cgroupFileBytes" | "largestProcessRssBytes" | "memorySampleAgeMs";
+
+/** A kernel count: a safe integer, positive for a limit, otherwise zero or more. */
+function memoryCountField<K extends OpenCodeMemoryCountKey>(key: K, value: unknown, minimum = 0): { [P in K]?: number } {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= minimum
+    ? { [key]: value } as { [P in K]?: number } : {};
+}
+
+/** Kernel task names are at most 15 bytes; the driver reports any other name as `other`. */
+const OPENCODE_PROCESS_NAME = /^[A-Za-z0-9._+:-]{1,15}$/;
+
+function openCodeMemoryFields(
+  entry: Record<string, unknown>,
+): Pick<NativeOpenCodeTurnFailureDiagnostic, OpenCodeMemoryCountKey | "memoryKill" | "largestProcessName"> {
+  const { memoryKill, largestProcessName } = entry;
+  return {
+    ...(memoryKill === "observed" || memoryKill === "not_observed"
+      ? { memoryKill: memoryKill as "observed" | "not_observed" } : {}),
+    ...memoryCountField("memoryLimitBytes", entry.memoryLimitBytes, 1),
+    ...memoryCountField("memoryPeakBytes", entry.memoryPeakBytes, 1),
+    ...memoryCountField("opencodeRssBytes", entry.opencodeRssBytes),
+    ...memoryCountField("opencodePeakRssBytes", entry.opencodePeakRssBytes),
+    ...memoryCountField("cgroupAnonBytes", entry.cgroupAnonBytes),
+    ...memoryCountField("cgroupShmemBytes", entry.cgroupShmemBytes),
+    ...memoryCountField("cgroupFileBytes", entry.cgroupFileBytes),
+    ...(typeof largestProcessName === "string" && OPENCODE_PROCESS_NAME.test(largestProcessName)
+      ? { largestProcessName: largestProcessName as string } : {}),
+    ...memoryCountField("largestProcessRssBytes", entry.largestProcessRssBytes),
+    ...memoryCountField("memorySampleAgeMs", entry.memorySampleAgeMs),
+  };
+}
+
 function openCodeStreamFailureFields(value: unknown): Omit<NativeOpenCodeTurnFailureDiagnostic, "provider" | "category" | "runnerFailureCode"> {
   const entry = record(value);
   const kind = entry.kind ?? entry.streamFailure;
@@ -171,6 +221,7 @@ function openCodeStreamFailureFields(value: unknown): Omit<NativeOpenCodeTurnFai
     ...(typeof exitCode === "number" && Number.isInteger(exitCode) && exitCode >= 0 && exitCode <= 255 ? { exitCode } : {}),
     ...(typeof signal === "string" && OPENCODE_EXIT_SIGNALS.has(signal) ? { signal } : {}),
     ...(typeof connectionError === "string" && OPENCODE_CONNECTION_ERRORS.has(connectionError) ? { connectionError } : {}),
+    ...openCodeMemoryFields(entry),
     ...httpStatusField(entry.httpStatus),
   };
 }

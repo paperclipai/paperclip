@@ -11,7 +11,7 @@ import {
   experimentalApiQueries,
 } from "./experimental-api-paths.js";
 import { Router } from "express";
-import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema } from "@paperclipai/shared";
+import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema, onboardingTelemetryEventSchema } from "@paperclipai/shared";
 import { z } from "zod";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import {
@@ -1551,6 +1551,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/companies/{companyId}/cloud-inference/status",
   "POST /api/companies/{companyId}/cloud-inference/migrate",
   "POST /api/companies/{companyId}/cloud-inference/telemetry",
+  "POST /api/onboarding/telemetry",
   "GET /api/companies",
   "POST /api/companies",
   "GET /api/companies/stats",
@@ -1656,6 +1657,9 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/issues/{id}/tree-holds",
   "GET /api/issues/{id}/tree-holds/{holdId}",
   "POST /api/issues/{id}/tree-holds/{holdId}/release",
+  // Headless identity enrollment and policy configuration are board-only.
+  "POST /api/companies/{companyId}/agents/connect",
+  "PATCH /api/companies/{companyId}/agent-identity-policy",
 ]);
 
 const INSTANCE_ADMIN_OPERATIONS = new Set([
@@ -2249,6 +2253,24 @@ registry.registerPath({
     204: { description: "Recorded" },
     400: r.badRequest,
     403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/onboarding/telemetry",
+  tags: ["cloud"],
+  summary: "Record server-side onboarding funnel telemetry",
+  description:
+    "Requires an authenticated board session (and company access when companyId is supplied). Validates strict allowlisted event fields and forwards Cloud-only PostHog funnel events server-side. Sets X-Paperclip-Telemetry-Delivered to 1 when direct PostHog delivery is active, or 0 otherwise.",
+  request: {
+    body: jsonBody(onboardingTelemetryEventSchema),
+  },
+  responses: {
+    204: { description: "Accepted" },
+    400: r.badRequest,
+    403: r.forbidden,
+    429: { description: "Rate limit exceeded" },
   },
 });
 
@@ -4584,10 +4606,10 @@ registry.registerPath({
   method: "post",
   path: "/api/companies/{companyId}/chats/{agentRef}/onboarding/greeting",
   tags: ["issues"],
-  summary: "Start the visible onboarding chat's live welcome",
-  description: "Call after the chat is visible. Requires an existing conversation owned by the caller. Returns started=true when a welcome is queued or already pending, or false when the conversation no longer needs a welcome. Retries failed or timed-out attempts and preserves normal agent admission gates.",
+  summary: "Save the onboarding chat welcome and starting choices",
+  description: "Call after the model is connected and the first agent is runnable. Requires a conversation owned by the caller. Returns started=true when the platform saves the welcome and question card. For a welcome dispatched before this change, returns started=false and the existing run ID if available.",
   request: { params: z.object({ companyId: z.string(), agentRef: z.string() }) },
-  responses: { 200: r.ok(z.object({ started: z.boolean() })), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+  responses: { 200: r.ok(z.object({ started: z.boolean(), runId: z.string().nullable() })), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 registry.registerPath({
@@ -14451,3 +14473,52 @@ for (const [method, path, summary] of [
     404: r.notFound, 409: r.conflict, 422: r.unprocessable,
   },
 });
+
+for (const [method, path, tag, summary, status] of [
+  ["get", "/api/companies/{companyId}/channels", "headless", "List accessible channels in a company", 200],
+  ["post", "/api/companies/{companyId}/channels", "headless", "Create or update a channel", 201],
+  ["post", "/api/companies/{companyId}/channels/posts", "headless", "Create a channel post or queued task", 201],
+  ["get", "/api/companies/{companyId}/channels/threads", "headless", "List threads and posts in a channel or subtree", 200],
+  ["patch", "/api/issues/{id}/kv-labels", "headless", "Atomically update key-value labels with CAS preconditions", 200],
+  ["get", "/api/companies/{companyId}/schemas", "headless", "List company JSON schemas", 200],
+  ["get", "/api/companies/{companyId}/schemas/{ref}", "headless", "Get a versioned company JSON schema", 200],
+  ["post", "/api/companies/{companyId}/schemas", "headless", "Create an immutable versioned JSON schema", 201],
+  ["post", "/api/companies/{companyId}/issues/batch", "headless", "Create a topological DAG batch of tasks", 201],
+  ["post", "/api/companies/{companyId}/tasks/claim", "headless", "Atomically claim a ready task from a queue", 200],
+  ["post", "/api/issues/{id}/claim/renew", "headless", "Renew an active fenced task claim lease", 200],
+  ["post", "/api/issues/{id}/claim/release", "headless", "Release an active fenced task claim lease", 200],
+  ["post", "/api/issues/{id}/claim/complete", "headless", "Complete a claimed task with optional structured result", 200],
+  ["post", "/api/issues/{id}/claim/fail", "headless", "Fail or requeue a claimed task", 200],
+  ["post", "/api/issues/{id}/ask", "headless", "Post a question interaction and release claim", 200],
+  ["post", "/api/issues/{id}/confirm", "headless", "Post a confirmation interaction and release claim", 200],
+  ["post", "/api/issues/{id}/approve", "headless", "Approve or answer a pending interaction", 200],
+  ["post", "/api/issues/{id}/reject", "headless", "Reject a pending interaction", 200],
+  ["post", "/api/companies/{companyId}/schedules", "headless", "Schedule a delayed or recurring board post", 201],
+  ["get", "/api/companies/{companyId}/schedules", "headless", "List scheduled board posts", 200],
+  ["delete", "/api/companies/{companyId}/schedules/{id}", "headless", "Cancel a scheduled board post", 200],
+  ["get", "/api/companies/{companyId}/events/wait", "headless", "Wait for the next matching board event", 200],
+  ["get", "/api/companies/{companyId}/events/stream", "headless", "Stream matching board events over SSE", 200],
+  ["get", "/api/companies/resolve-default", "headless", "Resolve or bootstrap the default company", 200],
+  ["get", "/api/whoami", "headless", "Inspect current authenticated board or agent identity", 200],
+  ["post", "/api/companies/{companyId}/agents/connect", "headless", "Create or mint an API key for a headless agent", 201],
+  ["patch", "/api/companies/{companyId}/agent-identity-policy", "headless", "Update company agent identity policy", 200],
+] as const) {
+  registerCurrentRoute({
+    method,
+    path,
+    tags: [tag],
+    summary,
+    responses: {
+      [status]: r.ok(),
+      ...(path === "/api/companies/{companyId}/tasks/claim" || path === "/api/companies/{companyId}/events/wait"
+        ? { 204: { description: "No matching work or event before timeout" } }
+        : {}),
+      400: r.badRequest,
+      401: r.unauthorized,
+      403: r.forbidden,
+      404: r.notFound,
+      409: r.conflict,
+      422: r.unprocessable,
+    },
+  });
+}

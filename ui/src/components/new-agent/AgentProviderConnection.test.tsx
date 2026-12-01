@@ -66,7 +66,7 @@ afterEach(() => {
   host.remove();
 });
 
-function renderConnection(adapterType: "antigravity_runtime" | "claude_local" | "codex_local", localEnvironment: boolean) {
+function renderConnection(adapterType: "antigravity_runtime" | "claude_local" | "codex_local", localEnvironment: boolean, defaultAccountDialog = false, onComplete = vi.fn()) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const provider = adapterType === "antigravity_runtime" ? "google" : adapterType === "claude_local" ? "anthropic" : "openai";
   flushSync(() => {
@@ -82,6 +82,7 @@ function renderConnection(adapterType: "antigravity_runtime" | "claude_local" | 
           onConnected={() => {}}
           testConnection={async () => true}
           managedAccount={{
+            defaultAccountDialog,
             intent: {
               provider,
               method: "subscription",
@@ -90,13 +91,47 @@ function renderConnection(adapterType: "antigravity_runtime" | "claude_local" | 
               agentIds: [],
               allAgents: true,
             },
-            onComplete: () => {},
+            onComplete,
           }}
         />
       </QueryClientProvider>,
     );
   });
 }
+
+describe("Connect account dialog", () => {
+  it.each([
+    ["claude_local", "Waiting for code…"],
+    ["codex_local", "Waiting…"],
+  ] as const)("keeps %s sign-in in the panel", async (adapter, waiting) => {
+    mocks.healthGet.mockResolvedValue({ localAiLoginSupported: true });
+    mocks.checkLocalLogin.mockResolvedValue({
+      status: "sign_in_required", authorizationUrl: "https://example.test/login", code: "TEST-CODE",
+    });
+    renderConnection(adapter, true, true);
+    const button = (label: string) => Array.from(host.querySelectorAll("button")).find(b => b.textContent === label);
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    try {
+      await vi.waitFor(() => expect(button("Sign in")?.disabled).toBe(false));
+      flushSync(() => button("Sign in")!.click());
+      expect(open).toHaveBeenCalledOnce();
+      expect(button(waiting)?.disabled).toBe(true);
+      expect(button("Next")?.disabled).toBe(true);
+      expect(host.querySelector("a")).toBeNull();
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  it("saves a ready account and completes once", async () => {
+    mocks.healthGet.mockResolvedValue({ localAiLoginSupported: true });
+    mocks.checkLocalLogin.mockResolvedValue({ status: "ready" });
+    const complete = vi.fn();
+    renderConnection("codex_local", true, true, complete);
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledOnce());
+    expect(mocks.connectLocal).toHaveBeenCalledOnce();
+  });
+});
 
 describe("AgentProviderConnection hosted Google sign-in gating", () => {
   it("enables hosted Google redirect sign-in for antigravity_runtime on non-local environments", async () => {

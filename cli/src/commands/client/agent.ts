@@ -25,6 +25,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { registerBoardAgentAuthCommands } from "../board/agent-auth.js";
 import {
   addCommonClientOptions,
   apiPath,
@@ -228,6 +229,7 @@ function buildAgentEnvExports(input: {
 
 export function registerAgentCommands(program: Command): void {
   const agent = program.command("agent").description("Agent operations");
+  registerBoardAgentAuthCommands(agent);
 
   addCommonClientOptions(
     agent
