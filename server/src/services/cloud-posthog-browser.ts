@@ -67,6 +67,7 @@ export function resolveBrowserAnalyticsConfig(
     environment: config.environment ?? (isCloudStagingInstance(env) ? "staging" : "production"),
     stackId: config.stackId,
     replayEnabled: config.replayEnabled,
+    replayWorkContentEnabled: config.replayWorkContentEnabled,
     // Consent banner is disabled during private beta; sending false also keeps
     // any cached older UI bundle from prompting during rollout.
     consentRequired: false,

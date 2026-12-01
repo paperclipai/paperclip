@@ -1,6 +1,8 @@
 import type { Request, Response } from "express";
 import type { z } from "zod";
 
+type LoginTarget = { agentId: string | undefined; environment: { driver: string } };
+
 /**
  * The result of the shared adapter login start-route spine. The spine returns it
  * when every guard passes. `ownerUserId` is the immutable session owner from the
@@ -9,7 +11,7 @@ import type { z } from "zod";
 export interface AdapterLoginStartResolution<TData> {
   ownerUserId: string;
   data: TData;
-  targetAgentId: string | undefined;
+  target: LoginTarget;
 }
 
 /**
@@ -57,7 +59,7 @@ export interface AdapterLoginStartSpineInput<TData extends { environmentId: stri
   /**
    * Checks the sign-in environment and resolves its computer target, when required.
    */
-  resolveTargetAgentId: (data: TData) => Promise<string | undefined>;
+  resolveTarget: (data: TData) => Promise<LoginTarget>;
 }
 
 /**
@@ -102,6 +104,6 @@ export async function runAdapterLoginStartSpine<TData extends { environmentId: s
     if (stop) return null;
   }
 
-  const targetAgentId = await input.resolveTargetAgentId(data);
-  return { ownerUserId, data, targetAgentId };
+  const target = await input.resolveTarget(data);
+  return { ownerUserId, data, target };
 }

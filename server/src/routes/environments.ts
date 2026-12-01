@@ -824,6 +824,7 @@ export function environmentRoutes(
       `${driver.pluginKey}:${driver.driverKey}`, {
         supportsLoginPty: driver.supportsLoginPty === true,
         loginAdapters: driver.loginAdapters,
+        ...(driver.supportsAgentlessLogin ? { supportsAgentlessLogin: true } : {}),
       },
     ])) });
   });

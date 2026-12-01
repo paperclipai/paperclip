@@ -828,6 +828,31 @@ export const issuesApi = {
     api.post<IssueAccessGrant>(`/issues/${id}/access-grants/${grantId}/revoke`, {}),
   setVisibility: (id: string, visibility: IssueVisibility) =>
     api.patch<IssueUpdateResponse>(`/issues/${id}`, { visibility }),
+  updateKvLabels: (
+    id: string,
+    payload: {
+      set?: Record<string, string>;
+      delete?: string[];
+      unset?: string[];
+      ifMatch?: Record<string, string | null>;
+      if?: Record<string, string | null>;
+    },
+  ) => {
+    const body: {
+      set?: Record<string, string>;
+      unset?: string[];
+      if?: Record<string, string | null>;
+    } = {};
+    if (payload.set !== undefined) body.set = payload.set;
+    const unset = payload.unset ?? payload.delete;
+    if (unset !== undefined) body.unset = unset;
+    const cas = payload.if ?? payload.ifMatch;
+    if (cas !== undefined) body.if = cas;
+    return api.patch<{ id: string; kvLabels: Record<string, string>; cursor: string }>(
+      `/issues/${encodeURIComponent(id)}/kv-labels`,
+      body,
+    );
+  },
   listApprovals: (id: string) => api.get<Approval[]>(`/issues/${id}/approvals`),
   linkApproval: (id: string, approvalId: string) =>
     api.post<Approval[]>(`/issues/${id}/approvals`, { approvalId }),

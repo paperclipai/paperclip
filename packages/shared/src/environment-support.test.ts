@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   adapterSupportsRemoteManagedEnvironments,
+  environmentLoginRequiresAgent,
+  environmentSupportsLoginPty,
   getEnvironmentCapabilities,
   isSandboxProviderSupportedForAdapter,
   supportedEnvironmentDriversForAdapter,
@@ -118,4 +120,15 @@ describe("environment login PTY support", () => {
     expect(environmentSupportsLoginPty(computer, none)).toBe(false);
     expect(environmentSupportsLoginPty(computer, none, "claude_local")).toBe(false);
   });
+});
+
+it("offers the declared adapters for a plugin login that needs no agent", () => {
+  const environment = { driver: "plugin", config: { pluginKey: "test", driverKey: "temporary" } };
+  const capabilities = { ...getEnvironmentCapabilities(["codex_local"]), loginPtyDrivers: {
+    "test:temporary": { supportsLoginPty: true, loginAdapters: ["codex_local"], supportsAgentlessLogin: true },
+  } };
+  expect(environmentLoginRequiresAgent(environment, capabilities)).toBe(false);
+  expect(environmentLoginRequiresAgent(environment)).toBe(true);
+  expect(environmentSupportsLoginPty(environment, capabilities, "codex_local")).toBe(true);
+  expect(environmentSupportsLoginPty(environment, capabilities, "claude_local")).toBe(false);
 });

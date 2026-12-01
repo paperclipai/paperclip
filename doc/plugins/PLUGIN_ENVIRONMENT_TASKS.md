@@ -638,6 +638,12 @@ that harness as unavailable there. A driver without `supportedAdapters` keeps
 the earlier behavior: every Runner harness, Claude sign-in, and Codex sign-in
 when the worker reads credentials back.
 
+An environment driver that can allocate a dedicated sign-in sandbox may also
+declare `supportsAgentlessLogin: true`. Core can then acquire a
+`purpose: "login"` lease without an agent ID, including for a company's first
+connection. The driver scopes the login and its cleanup to that allocation.
+`requiresAgent` continues to govern ordinary agent provisioning.
+
 ## Login allocations on an existing computer
 
 A login-capable environment driver can host authorization on a saved agent's
