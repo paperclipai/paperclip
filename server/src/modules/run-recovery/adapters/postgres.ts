@@ -13,11 +13,18 @@ export const QUEUED_RUN_STUCK_ACTION = "heartbeat.queued_run_stuck";
 
 const EXTERNAL_DRIVERS = ["openai_dot_mcp", "grok_bot_mcp", "muse_external"];
 
-/** Raised to Sentry when a queued run has nothing that will wake it. */
+/**
+ * Raised to Sentry when a queued run has nothing that will wake it. One Sentry
+ * issue per blocker kind, however many runs it holds up.
+ */
 export class StuckQueuedRunError extends Error {
+  readonly sentryFingerprint: readonly string[];
+  readonly sentryTags: Readonly<Record<string, string>>;
   constructor(readonly blocker: string, message: string) {
     super(`Queued run cannot start: ${message}`);
     this.name = "StuckQueuedRunError";
+    this.sentryFingerprint = ["queued-run-stuck", blocker];
+    this.sentryTags = { error_code: "queued_run_stuck", blocker_kind: blocker };
   }
 }
 
