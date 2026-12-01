@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEPENDENCY_SCRIPT_INPUTS, cachePlan } from "../../../scripts/ci-dependency-cache.mjs";
+import { DEPENDENCY_SCRIPT_INPUTS, cachePlan, runtimeScope } from "../../../scripts/ci-dependency-cache.mjs";
 import { findWorkspacePostinstallScripts, replayWorkspacePostinstalls } from "../../../scripts/replay-workspace-postinstall.mjs";
 
 const entries = {
@@ -217,4 +217,20 @@ test('paired test timings remain available when lifecycle hooks disable material
     'server/src/services/workspace-git-snapshot-streaming.test.ts']) assert.ok(scope.includes(file));
   assert.doesNotMatch(scope, /scripts\/ci-dependency-cache|\.github\/actions\/setup-ci-dependencies/);
   assert.match(step('Exercise restored dependencies for cache-only changes'), /pnpm exec vitest run --project @paperclipai\/shared/);
+});
+
+test('runtime scope shares the cache across Node patch releases but not across majors or ABIs', () => {
+  // Post-merge (the only cache saver) and PR runners resolve `node-version: 24` to different
+  // patch releases from their own tool caches, so a patch-exact key never matched on PRs.
+  const runtime = (node, modules = '137') => runtimeScope({
+    versions: { node, modules }, root: '/work/paperclip', platform: 'linux', arch: 'x64', libc: '2.39',
+    pnpm: '9.15.4', store: '/store',
+  });
+  const key = (scope) => plan(entries, scope).dependencyKey;
+  assert.equal(key(runtime('24.22.3')), key(runtime('24.23.0')));
+  assert.notEqual(key(runtime('24.23.0')), key(runtime('26.0.0')));
+  assert.notEqual(key(runtime('24.23.0')), key(runtime('24.23.0', '138')));
+  for (const [field, value] of [['root', '/other'], ['platform', 'darwin'], ['arch', 'arm64'], ['libc', '2.40'], ['pnpm', '10.0.0'], ['store', '/other-store']]) {
+    assert.notEqual(key({ ...runtime('24.23.0'), [field]: value }), key(runtime('24.23.0')), field);
+  }
 });
