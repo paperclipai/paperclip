@@ -146,6 +146,7 @@ const InstanceExperimentalSettings = lazy(() => import("./pages/InstanceExperime
 const InstanceAccess = lazy(() => import("./pages/InstanceAccess").then((module) => ({ default: module.InstanceAccess })));
 const ProfileSettings = lazy(() => import("./pages/ProfileSettings").then((module) => ({ default: module.ProfileSettings })));
 const NotificationSettings = lazy(() => import("./pages/NotificationSettings").then((module) => ({ default: module.NotificationSettings })));
+const FinanceSettings = lazy(() => import("./pages/FinanceSettings").then((module) => ({ default: module.FinanceSettings })));
 const PluginManager = lazy(() => import("./pages/PluginManager").then((module) => ({ default: module.PluginManager })));
 const PluginSettings = lazy(() => import("./pages/PluginSettings").then((module) => ({ default: module.PluginSettings })));
 const AdapterManager = lazy(() => import("./pages/AdapterManager").then((module) => ({ default: module.AdapterManager })));
@@ -193,6 +194,7 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="company/settings/agents/:providerSlug" element={<AiProviderSettings />} />
       <Route path="company/settings/connections" element={<CompanyConnections />} />
       <Route path="company/settings/notifications" element={<NotificationSettings />} />
+      <Route path="company/settings/finance" element={<FinanceSettings />} />
       <Route path="company/settings/instructions" element={<CompanyInstructions />} />
       <Route path="company/settings/usage" element={<SettingsUsage />} />
       <Route path="company/settings/appearance" element={<SettingsAppearance />} />
@@ -922,6 +924,7 @@ export function App() {
           <Route path="execution-workspaces/:workspaceId/runtime-logs" element={<UnprefixedExecutionWorkspaceRedirect />} />
           <Route path="execution-workspaces/:workspaceId/issues" element={<UnprefixedExecutionWorkspaceRedirect />} />
           <Route path="execution-workspaces/:workspaceId/routines" element={<UnprefixedExecutionWorkspaceRedirect />} />
+          <Route path="company/settings/finance" element={<UnprefixedBoardRedirect />} />
           <Route path=":companyPrefix" element={streamlinedUiEnabled ? <Layout /> : <ProductionLayout />}>
             {boardRoutes(streamlinedUiEnabled, combinedInboxTasksEnabled)}
           </Route>
