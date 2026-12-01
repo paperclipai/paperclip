@@ -1,6 +1,8 @@
 # Cloud beta: tell users what session replay shows
 
 Status: plan only, 2026-11-30. Nothing in this plan is built.
+Target: the content switch is turned on for production on Friday, December 4,
+2026.
 Owner: Michael (GTM). Engineering decisions: Dotta and Devin.
 This plan is not legal advice. The legal points are questions for the advisor.
 
@@ -43,6 +45,9 @@ Made by Michael on 2026-11-30.
    objects gets session replay turned off for their organization.
 9. Wording: "product analytics, including session replay", not "we record".
 10. The notice in the product is the announcement card (see below).
+11. The target for the switch in production is Friday, December 4, 2026.
+12. Existing users get two days' notice before the switch. The group of active
+    beta accounts is small.
 
 Answered by Devin on 2026-11-30: "detailed telemetry", which the Terms and the
 Privacy Policy describe, is not built yet. When it ships it is opt-in for
@@ -144,13 +149,28 @@ Later, not needed for the switch:
    switch off.
 3. **Release.** #22820 must be in a release that every hosted stack runs.
    Production can lag `master` by days, so this sets the earliest switch date.
-4. **Notice period, at least 7 days before the switch (recommended).** Publish
-   the policies. Deploy the sign-up line and the invite email. Send the email.
-   Publish the notice in the product.
+4. **Notice period, two days before the switch.** Publish the policies. Deploy
+   the sign-up line and the invite email. Send the email. Publish the notice
+   in the product.
 5. **The switch.** Set it on staging. Check one ordinary company and one with
    a Google or Slack connection in a real replay. Then set it for production.
 6. **After.** Handle objections and deletion requests. Keep the daily check
    on saved clips running.
+
+## Proposed dates
+
+The dates work back from the target. They are a proposal until the owners of
+each step confirm them.
+
+| Day | What happens |
+| --- | --- |
+| Tuesday, December 1 | The legal advisor signs off the Privacy Policy and the Terms. #22820 merges with the switch off. |
+| Wednesday, December 2 | A release carries #22820 to every hosted stack. The policies are published. The sign-up line and the invite email ship. The email goes to existing users. The notice in the product is published. |
+| Thursday, December 3 | The switch is set on staging. One ordinary company and one with a Google or Slack connection are checked in a real replay. |
+| Friday, December 4 | The switch is set for production. |
+
+If a step slips, the switch moves with it. The two days of notice and the
+checks on staging are not shortened to keep the date.
 
 ## Open questions
 
@@ -158,8 +178,9 @@ Later, not needed for the switch:
   `PAPERCLIP_POSTHOG_REPLAY_ENABLED=0` on one stack? Owner: Devin.
 - **AI feedback sharing in the policies.** The Terms and the Privacy Policy do
   not describe it today. The advisor decides the wording. Owner: Michael.
-- **Notice period.** At least 7 days is a recommendation, not a decision.
-  Owner: Michael.
+- **Release timing.** Can a release reach every hosted stack on Wednesday,
+  December 2? Owner: Dotta and Devin.
+- **The proposed dates.** Each owner confirms their day. Owner: Michael.
 - **Users in the EU, the UK and Switzerland.** The consent banner was removed
   for the private beta in
   [#23333](https://github.com/paperclipai/paperclip/pull/23333). Whether these
@@ -171,8 +192,10 @@ Later, not needed for the switch:
   policy needs a named owner for the work behind it: saved clips, deletion,
   the provider settings and the per-stack switch.
 - **The notice reaches users after the switch.** The order above puts every
-  notice at least one notice period before the switch. Do not set the switch
-  early.
+  notice two days before the switch. Do not set the switch early.
+- **A short path to Friday.** Three pull requests are not open yet, #22820 has
+  no approving review, and the policies wait for the legal advisor. Any one of
+  them can move the date.
 - **A key pasted into a task or chat.** Typed fields are always masked. Text
   shown as work content is masked only where the redaction in #22820
   recognises a secret. The wording says "we detect", not "never".
