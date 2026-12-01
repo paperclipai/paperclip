@@ -3627,6 +3627,13 @@
       "when": 1796146559213,
       "tag": "0519_task_contracts",
       "breakpoints": true
+    },
+    {
+      "idx": 520,
+      "version": "7",
+      "when": 1796152791245,
+      "tag": "0520_finance_bank_sources",
+      "breakpoints": true
     }
   ]
 }
