@@ -2,7 +2,7 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 import type { ComponentProps } from "react";
 import { Inbox } from "@/pages/Inbox";
 import { instanceExperimentalSettingsSchema } from "@paperclipai/shared";
-import { storybookIssues } from "../../fixtures/paperclipData";
+import { storybookAuthSession, storybookIssues } from "../../fixtures/paperclipData";
 import {
   prepareFixtureApi,
   type FixtureState,
@@ -34,6 +34,17 @@ const meta = {
           path: "/api/companies/company-storybook/issues",
           read: () =>
             parameters.fixtureState === "empty" ? [] : storybookIssues,
+        },
+        {
+          // Mine reads one aggregate snapshot, not the issue list.
+          path: "/api/companies/company-storybook/inbox/mine",
+          read: () => ({
+            userId: storybookAuthSession.user.id,
+            issues: parameters.fixtureState === "empty" ? [] : storybookIssues,
+            contextIssues: [],
+            failureRuns: [],
+            failureIssueIds: [],
+          }),
         },
         {
           path: /^\/api\/companies\/company-storybook\/(approvals|join-requests|heartbeat-runs)$/,

@@ -18,6 +18,7 @@ import { Layout } from "@/components/Layout";
 import { MobileBottomNav } from "@/components/MobileBottomNav";
 import { PageTabBar } from "@/components/PageTabBar";
 import { Sidebar } from "@/components/Sidebar";
+import { SIDEBAR_RAIL_WIDTH, SidebarRailProvider } from "@/hooks/useSidebarRail";
 import { PluginLauncherProvider } from "@/plugins/launchers";
 import { SidebarAccountMenu } from "@/components/SidebarAccountMenu";
 import { SidebarCompanyMenu } from "@/components/SidebarCompanyMenu";
@@ -84,9 +85,15 @@ function SidebarShell({ collapsed = false }: { collapsed?: boolean }) {
   return (
     <div className="h-[520px] overflow-hidden border border-border bg-background">
       <div className="flex h-full min-h-0">
-        <div className={cn("overflow-hidden transition-[width]", collapsed ? "w-0" : "w-60")}>
-          <Sidebar />
-        </div>
+        {/* Collapsed is the real 56px icon rail, not a zero-width pane. */}
+        <SidebarRailProvider value={{ collapsed, setCollapsed: () => undefined, toggleCollapsed: () => undefined }}>
+          <div
+            className={cn("overflow-hidden transition-[width]", !collapsed && "w-60")}
+            style={collapsed ? { width: SIDEBAR_RAIL_WIDTH } : undefined}
+          >
+            <Sidebar />
+          </div>
+        </SidebarRailProvider>
       </div>
     </div>
   );
