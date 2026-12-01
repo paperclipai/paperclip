@@ -75,6 +75,7 @@ export function buildSettingsNavGroups({
     {
       label: "Agents",
       items: items(
+        { key: "agent-defaults", label: "Agent defaults", to: "/company/settings/agent-defaults", end: true, keywords: "default model connection everyday light gpt claude new agents" },
         { key: "ai-accounts", label: "AI accounts", to: SETTINGS_AI_ACCOUNTS_HREF, end: true, keywords: "claude codex openai provider subscription sign in" },
         ...AI_PROVIDER_PAGES.map((page) => ({ key: `ai-${page.slug}`, label: page.title, to: aiProviderPageHref(page.slug), end: true, keywords: "provider account sign in" })),
         { key: "instructions", label: "Instructions", to: "/company/settings/instructions", end: true, keywords: "rules agents prompt" },

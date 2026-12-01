@@ -37,6 +37,7 @@ const builtInPrefixItems: readonly CompanySettingsNavItem[] = [
 const builtInSuffixItems: readonly CompanySettingsNavItem[] = [
   { value: "secrets", label: "Secrets", href: "/company/settings/secrets", hiddenKey: "company.secrets" },
   { value: "instance-environments", label: "Environments", href: `${INSTANCE_SETTINGS_PATH_PREFIX}/environments`, hiddenKey: "instance.environments" },
+  { value: "agent-defaults", label: "Agent defaults", href: "/company/settings/agent-defaults" },
   { value: "ai-accounts", label: "AI accounts", href: "/company/settings/ai-accounts" },
   { value: "connections", label: "Connections", href: "/company/settings/connections" },
   { value: "instance-access", label: "Access", href: `${INSTANCE_SETTINGS_PATH_PREFIX}/access`, hiddenKey: "instance.access" },
@@ -56,6 +57,7 @@ export type CompanySettingsTab =
   | "instance-profile"
   | "instance-environments"
   | "ai-accounts"
+  | "agent-defaults"
   | "connections"
   | "instructions"
   | "usage"
@@ -81,6 +83,10 @@ export function getCompanySettingsTab(
   pluginSlots?: readonly CompanySettingsPluginSlotLike[],
 ): CompanySettingsTab {
   const normalizedPath = pathname.replace(/\/+$/, "");
+
+  if (matchesSettingsPath(normalizedPath, "/company/settings/agent-defaults")) {
+    return "agent-defaults";
+  }
 
   if (matchesSettingsPath(normalizedPath, "/company/settings/ai-accounts") || matchesSettingsPath(normalizedPath, "/company/settings/agents")) {
     return "ai-accounts";

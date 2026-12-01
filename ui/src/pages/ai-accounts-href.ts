@@ -1,5 +1,8 @@
 export const AI_ACCOUNTS_SETTINGS_PATH = "/company/settings/ai-accounts";
 
+/** Settings → Agent defaults: the company-wide connection and model new agents start on. */
+export const AGENT_DEFAULTS_SETTINGS_PATH = "/company/settings/agent-defaults";
+
 /**
  * Settings → AI accounts. `provider` opens that provider's connect flow;
  * `reconnect` opens the reconnect flow for one saved account.
