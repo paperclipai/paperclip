@@ -74,7 +74,7 @@ export function GiveToAgentMenu({
     () => agents.filter((agent) => agent.status !== "terminated").slice().sort((a, b) => a.name.localeCompare(b.name)),
     [agents],
   );
-  const noun = item.kind === "project" ? "project" : item.kind === "routine" ? "routine" : "task";
+  const noun = item.kind === "project" ? "project" : item.kind === "routine" ? "loop" : "task";
   return (
     <span className="inline-flex shrink-0 items-center gap-1">
       {result ? (

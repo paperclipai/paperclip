@@ -207,14 +207,14 @@ function OwnerDashboard({ selectedCompanyId, ownerUserId }: { selectedCompanyId:
                   triggerDataAttr="data-outline-v2-filter"
                 >
                   <div className="task-filters-grid">
-                    <FilterGroup title="Routines" optionsKey="routines">
+                    <FilterGroup title="Loops" optionsKey="routines">
                       <FilterRow
-                        label="Has routines"
+                        label="Has loops"
                         checked={routineFilter === "has_routines"}
                         onToggle={() => setRoutineFilter((current) => (current === "has_routines" ? "all" : "has_routines"))}
                       />
                       <FilterRow
-                        label="No routines"
+                        label="No loops"
                         checked={routineFilter === "no_routines"}
                         onToggle={() => setRoutineFilter((current) => (current === "no_routines" ? "all" : "no_routines"))}
                       />

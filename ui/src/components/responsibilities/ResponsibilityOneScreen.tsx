@@ -29,11 +29,11 @@ import {
 import type { ResponsibilityViewProps } from "./view-props";
 
 const CAP: Record<WorkItemKind, number> = { project: 3, task: 4, routine: 3 };
-const TITLE: Record<WorkItemKind, string> = { project: "Projects", task: "Tasks", routine: "Routines" };
+const TITLE: Record<WorkItemKind, string> = { project: "Projects", task: "Tasks", routine: "Loops" };
 const EMPTY: Record<WorkItemKind, string> = {
   project: "No open projects.",
   task: "No open tasks.",
-  routine: "No routines.",
+  routine: "No loops.",
 };
 
 /** Words for screen readers before the reason; the icon and the reason say it on screen. */

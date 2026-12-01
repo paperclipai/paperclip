@@ -119,7 +119,7 @@ describe("DashboardOutlineV2", () => {
     const fundraisingAvatars = fundraisingRow?.querySelector("[data-routine-agents]");
     expect(fundraisingAvatars?.getAttribute("data-routine-agents")).toBe("agent-codex");
     expect(fundraisingAvatars?.getAttribute("role")).toBe("img");
-    expect(fundraisingAvatars?.getAttribute("aria-label")).toBe("Routine agents: CodexCoder");
+    expect(fundraisingAvatars?.getAttribute("aria-label")).toBe("Loop agents: CodexCoder");
     expect(fundraisingAvatars?.getAttribute("aria-hidden")).toBeNull();
     expect(fundraisingAvatars?.querySelectorAll('[data-slot="agent-avatar"]')).toHaveLength(1);
     expect(fundraisingRow?.querySelector("a")?.textContent).toBe(fundraisingBehind.standard);
@@ -132,7 +132,7 @@ describe("DashboardOutlineV2", () => {
 
     const multiRow = container.querySelector('[data-responsibility-id="resp-multi"]');
     const multiAvatars = multiRow?.querySelector("[data-routine-agents]");
-    expect(multiAvatars?.getAttribute("aria-label")).toBe("Routine agents: Alpha, Beta, Gamma, Delta, Epsilon");
+    expect(multiAvatars?.getAttribute("aria-label")).toBe("Loop agents: Alpha, Beta, Gamma, Delta, Epsilon");
     expect(multiAvatars?.getAttribute("title")).toBe("Alpha, Beta, Gamma, Delta, Epsilon");
     expect(multiAvatars?.querySelectorAll('[data-slot="agent-avatar"]')).toHaveLength(4);
     expect(multiAvatars?.textContent).toContain("+1");
@@ -224,7 +224,7 @@ describe("DashboardOutlineV2", () => {
       onClearFilter,
     });
     const empty = container.querySelector("[data-outline-v2-no-match]");
-    expect(empty?.textContent).toContain("None of your responsibilities have routines yet.");
+    expect(empty?.textContent).toContain("None of your responsibilities have loops yet.");
     const clearButton = empty?.querySelector("button");
     expect(clearButton?.textContent).toBe("Clear filter");
     act(() => clearButton?.click());

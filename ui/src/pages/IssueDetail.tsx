@@ -1056,10 +1056,10 @@ export function IssueDetailLoadingState({
                 <Badge
                   variant="outline"
                   className="border-(--rf-hairline-strong) bg-(--rf-raised) text-(length:--text-nano) text-(--rf-ink-2)"
-                  title={`Routine execution from routine ${headerSeed.originId}`}
+                  title={`Loop run from loop ${headerSeed.originId}`}
                 >
                   <Repeat className="h-3 w-3" />
-                  Routine
+                  Loop
                 </Badge>
               ) : null}
               {/* Seeded header — same anatomy as the resolved one below, so the
@@ -7917,10 +7917,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           <Link
             to={`/routines/${issue.originId}`}
             className="inline-flex items-center gap-1 rounded-full bg-(--rf-raised) border border-(--rf-hairline-strong) px-2 py-0.5 text-(length:--text-nano) font-medium text-(--rf-ink-2) shrink-0 hover:bg-(--rf-raised) transition-colors"
-            title={`Routine execution from routine ${issue.originId}`}
+            title={`Loop run from loop ${issue.originId}`}
           >
             <Repeat className="h-3 w-3" />
-            Routine
+            Loop
           </Link>
         )}
 

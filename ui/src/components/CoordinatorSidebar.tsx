@@ -42,7 +42,7 @@ const moreDestinations = [
   { label: "Dashboard", to: "/dashboard", icon: LayoutDashboard },
   { label: "Projects", to: "/projects", icon: Folder },
   { label: "Loops", to: "/routines", icon: Repeat },
-  { label: "Artifacts", to: "/artifacts", icon: Boxes },
+  { label: "Files", to: "/artifacts", icon: Boxes },
   { label: "Agents", to: "/agents/all", icon: Network },
   { label: "Skills", to: "/skills", icon: Boxes },
   { label: "Plugins", to: "/apps", icon: Unplug },

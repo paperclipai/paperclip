@@ -401,7 +401,7 @@ describe("handing items to agents and who is working", () => {
       routines: [{ assigneeAgentId: "a", status: "archived" }],
       projects: [{ leadAgentId: "c", status: "completed", archivedAt: null }, { leadAgentId: "b", status: "planned", archivedAt: null }],
     })).toEqual([{ agentId: "b", tasks: 1, routines: 0, projects: 1 }]);
-    expect(describeAgentWork({ tasks: 2, routines: 1, projects: 0 })).toBe("2 tasks, 1 routine");
+    expect(describeAgentWork({ tasks: 2, routines: 1, projects: 0 })).toBe("2 tasks, 1 loop");
   });
 });
 

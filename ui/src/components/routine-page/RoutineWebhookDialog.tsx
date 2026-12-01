@@ -93,7 +93,7 @@ export function RoutineWebhookDialog({
           <DialogDescription>
             {trigger
               ? `Starts “${routineTitle}” when ${github ? "GitHub" : "another app"} sends an event.`
-              : "Start this routine when something happens in another app."}
+              : "Start this loop when something happens in another app."}
           </DialogDescription>
         </DialogHeader>
 

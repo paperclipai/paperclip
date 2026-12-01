@@ -572,7 +572,7 @@ export function IssueFiltersPopover({
                     checked={state.routineTasksOnly === true}
                     onCheckedChange={(checked) => onChange({ routineTasksOnly: checked === true })}
                   />
-                  <span className="text-sm">Routine tasks</span>
+                  <span className="text-sm">Loop tasks</span>
                 </label> : null}
               </div> : null}
             </div>

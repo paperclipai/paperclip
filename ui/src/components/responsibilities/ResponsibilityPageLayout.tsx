@@ -315,7 +315,7 @@ export function ResponsibilityPageLayout({
         <SectionHeading
           id="responsibility-work-summary-heading"
           title="Across the work"
-          question="What its projects, tasks and routines need, and what they are getting done."
+          question="What its projects, tasks and loops need, and what they are getting done."
         />
         {responsibility.rollup.workSummary.length > 0 ? (
           <WorkSignalList
@@ -325,7 +325,7 @@ export function ResponsibilityPageLayout({
           />
         ) : (
           <p className="text-sm text-muted-foreground">
-            Nothing to report yet. Once projects, tasks or routines are filed here, what they need shows up here.
+            Nothing to report yet. Once projects, tasks or loops are filed here, what they need shows up here.
           </p>
         )}
       </section>
@@ -335,7 +335,7 @@ export function ResponsibilityPageLayout({
       <section aria-labelledby="responsibility-routines-heading" className="flex flex-col gap-2">
         <SectionHeading
           id="responsibility-routines-heading"
-          title="Routines"
+          title="Loops"
           count={responsibility.routines.length}
           question="Tasks that repeat."
           action={editable ? picker("routine") : null}
@@ -364,7 +364,7 @@ export function ResponsibilityPageLayout({
           </ul>
         ) : (
           <p className="text-sm text-muted-foreground">
-            No routines yet. A routine is work that repeats, like a weekly review. Add one you already have.
+            No loops yet. A loop is work that repeats, like a weekly review. Add one you already have.
           </p>
         )}
       </section>

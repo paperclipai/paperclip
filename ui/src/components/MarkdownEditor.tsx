@@ -1769,7 +1769,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
                 )}
                 {option.kind === "routine" && (
   <span className="ml-auto text-(length:--text-nano) text-muted-foreground">
-                    Routine
+                    Loop
                   </span>
                 )}
                 {option.kind === "action" && (

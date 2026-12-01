@@ -44,7 +44,7 @@ function readableSource(source: string) {
 }
 
 function routineRunTitle(run: RoutineRunSummary) {
-  return run.linkedIssue?.title ?? run.trigger?.label ?? "Routine run";
+  return run.linkedIssue?.title ?? run.trigger?.label ?? "Loop run";
 }
 
 function RoutineScopedRuns({
@@ -59,7 +59,7 @@ function RoutineScopedRuns({
   if (view.kind === "loading" || view.kind === "reconnecting") {
     return (
       <div className="border-y border-border py-14 text-center text-sm text-muted-foreground">
-        Loading routine runs…
+        Loading loop runs…
       </div>
     );
   }
@@ -68,7 +68,7 @@ function RoutineScopedRuns({
     return (
       <QueryErrorState
         error={view.error}
-        action="load routine runs"
+        action="load loop runs"
         onRetry={view.retry}
         retrying={view.isFetching}
       />
@@ -76,18 +76,18 @@ function RoutineScopedRuns({
   }
 
   if (runs.length === 0) {
-    return <EmptyState icon={Activity} message="No routine runs yet." />;
+    return <EmptyState icon={Activity} message="No loop runs yet." />;
   }
 
   return (
     <div className="space-y-4">
       <div>
-        <h2 className="text-lg font-semibold text-foreground">Routine runs</h2>
+        <h2 className="text-lg font-semibold text-foreground">Loop runs</h2>
         <p className="mt-1 max-w-2xl text-sm text-muted-foreground">
-          Executions created by this routine, newest first.
+          Executions created by this loop, newest first.
         </p>
       </div>
-      <ul className="divide-y divide-border border-y border-border" aria-label="Routine runs">
+      <ul className="divide-y divide-border border-y border-border" aria-label="Loop runs">
         {runs.map((run) => {
           const content = (
             <>
@@ -122,7 +122,7 @@ function RoutineScopedRuns({
           );
         })}
       </ul>
-      <p className="text-xs text-muted-foreground">Showing the {RUN_LIMIT} most recent routine runs.</p>
+      <p className="text-xs text-muted-foreground">Showing the {RUN_LIMIT} most recent loop runs.</p>
     </div>
   );
 }

@@ -71,7 +71,7 @@ const TARGET_TYPES: Array<{ value: ToolProfileBindingTargetType; label: string }
   { value: "company", label: "Company" },
   { value: "agent", label: "Agent" },
   { value: "project", label: "Project" },
-  { value: "routine", label: "Routine" },
+  { value: "routine", label: "Loop" },
   { value: "issue", label: "Issue ID" },
 ];
 
@@ -928,7 +928,7 @@ export function ProfilesTab({ companyId }: { companyId: string }) {
     <div className="space-y-4">
       <ToolsPageHeader
         title="Access profiles"
-        description="Reusable bundles of allowed applications, connections, and tools, assignable to agents, projects, routines, or issues."
+        description="Reusable bundles of allowed applications, connections, and tools, assignable to agents, projects, loops, or issues."
         actions={
           <Button size="sm" onClick={() => setCreateOpen(true)}>
             <Plus className="mr-1 h-4 w-4" />
@@ -1205,9 +1205,9 @@ export function ProfilesTab({ companyId }: { companyId: string }) {
             ) : null}
             {targetType === "routine" ? (
               <div className="space-y-1.5">
-                <Label>Routine</Label>
+                <Label>Loop</Label>
                 <Select value={targetRoutineId} onValueChange={setTargetRoutineId}>
-                  <SelectTrigger><SelectValue placeholder="Select a routine" /></SelectTrigger>
+                  <SelectTrigger><SelectValue placeholder="Select a loop" /></SelectTrigger>
                   <SelectContent>
                     {routineOptions.map((routine) => <SelectItem key={routine.id} value={routine.id}>{routine.title}</SelectItem>)}
                   </SelectContent>

@@ -39,7 +39,7 @@ export function ResponsibilityWhatsMoving({ responsibility, agentsById, now, not
         <h2 id="moving-summary-heading" className="text-base font-semibold text-foreground">What's moving</h2>
         {rollup.workSummary.length === 0 ? (
           <p className="text-sm text-muted-foreground">
-            Nothing to report yet. Once projects, tasks or routines are filed here, what they need shows up here.
+            Nothing to report yet. Once projects, tasks or loops are filed here, what they need shows up here.
           </p>
         ) : (
           <Card elevation="low" className="gap-5 px-5 py-4">
@@ -74,7 +74,7 @@ export function ResponsibilityWhatsMoving({ responsibility, agentsById, now, not
             </ul>
           </Card>
         ) : (
-          <p className="text-sm text-muted-foreground">No open projects, tasks or routines are filed here.</p>
+          <p className="text-sm text-muted-foreground">No open projects, tasks or loops are filed here.</p>
         )}
         {work.finished > 0 || responsibility.tasksTruncated ? (
           <p className="text-xs text-muted-foreground">

@@ -349,9 +349,9 @@ export function RoutineRunVariablesDialog({
           {routineName && (
             <p className="text-muted-foreground text-sm">{routineName}</p>
           )}
-          <DialogTitle>Run routine</DialogTitle>
+          <DialogTitle>Run loop</DialogTitle>
           <DialogDescription>
-            Choose the agent and optional project for this one run. Routine defaults are prefilled and won&apos;t be changed.
+            Choose the agent and optional project for this one run. Loop defaults are prefilled and won&apos;t be changed.
           </DialogDescription>
         </DialogHeader>
 
@@ -588,7 +588,7 @@ export function RoutineRunVariablesDialog({
             }}
             disabled={isPending || !canSubmit}
           >
-            {isPending ? "Running..." : "Run routine"}
+            {isPending ? "Running..." : "Run loop"}
           </Button>
         </DialogFooter>
       </DialogContent>

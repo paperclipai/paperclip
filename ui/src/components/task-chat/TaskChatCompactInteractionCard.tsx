@@ -136,8 +136,8 @@ const KIND_COPY = {
     icon: Plug,
   },
   suggest_routine: {
-    fallbackTitle: "Routine offer",
-    label: "Routine",
+    fallbackTitle: "Loop offer",
+    label: "Loop",
     icon: Repeat,
   },
   propose_responsibility_bar: {

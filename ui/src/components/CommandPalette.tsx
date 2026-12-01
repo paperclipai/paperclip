@@ -294,7 +294,7 @@ export function CommandPalette() {
     { id: "projects", label: "Projects", icon: FolderOpen },
     { id: "loops", label: "Loops", icon: Repeat },
     { id: "overview", label: "Overview", icon: ChartNoAxesColumn },
-    { id: "files", label: "Artifacts", icon: Package },
+    { id: "files", label: "Files", icon: Package },
     { id: "agents", label: "Agents", icon: Bot },
     { id: "settings", label: "Settings", icon: Settings },
   ];

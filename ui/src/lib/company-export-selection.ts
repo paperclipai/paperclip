@@ -42,7 +42,7 @@ export const EXPORT_CATEGORY_LABELS: Record<ExportCategoryKey, string> = {
   agents: "Agents",
   projects: "Projects",
   skills: "Skills",
-  routines: "Routines",
+  routines: "Loops",
   tasks: "Tasks",
   attachments: "Attachments",
 };

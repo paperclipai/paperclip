@@ -1168,7 +1168,7 @@ export function CompanyExport() {
                     )}
                     title={
                       disabled
-                        ? "Attachments travel with tasks and routines; re-enable one of them to include attachments."
+                        ? "Attachments travel with tasks and loops; re-enable one of them to include attachments."
                         : undefined
                     }
                   >
@@ -1189,7 +1189,7 @@ export function CompanyExport() {
               })}
             </div>
             <p className="mt-2 text-xs text-muted-foreground">
-              Task and routine history is opt-in because it can be large.
+              Task and loop history is opt-in because it can be large.
             </p>
           </div>
           <div className="border-b border-border px-3 py-2 shrink-0">

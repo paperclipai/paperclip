@@ -59,7 +59,7 @@ import type { ResponsibilityViewProps } from "./view-props";
 export const ONE_SCREEN_V2_SECTIONS = ["routines", "skills", "projects", "tasks", "runs", "artifacts"] as const;
 type SectionKey = (typeof ONE_SCREEN_V2_SECTIONS)[number];
 const SECTION_TITLE: Record<SectionKey, string> = {
-  routines: "Routines",
+  routines: "Loops",
   skills: "Skills",
   projects: "Projects",
   tasks: "Tasks",
@@ -351,11 +351,11 @@ export function ResponsibilityOneScreenV2({
   const whoFor = (agentId: string | null) => (agentId ? <WhoAvatar agentId={agentId} agentsById={agentsById} /> : null);
   const runnable = routines.filter((routine) => routine.status === "active");
   const runsAdd = !isActive ? null : runnable.length === 0 ? (
-    <DisabledAdd label="Run a routine now" reason={routines.length === 0 ? "No routines to run yet" : "No active routine to run"} />
+    <DisabledAdd label="Run a loop now" reason={routines.length === 0 ? "No loops to run yet" : "No active loop to run"} />
   ) : (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button type="button" size="icon-xs" variant="ghost" className="text-muted-foreground" aria-label="Run a routine now" disabled={runNow.isPending} data-section-add="">
+        <Button type="button" size="icon-xs" variant="ghost" className="text-muted-foreground" aria-label="Run a loop now" disabled={runNow.isPending} data-section-add="">
           <Plus aria-hidden="true" />
         </Button>
       </DropdownMenuTrigger>
@@ -444,8 +444,8 @@ export function ResponsibilityOneScreenV2({
           title={SECTION_TITLE.routines}
           add={editable ? picker("routine", (
             <AddMenu
-              label="Add a routine"
-              newLabel="New routine"
+              label="Add a loop"
+              newLabel="New loop"
               onNew={isActive ? () => setNewRoutine(true) : undefined}
               existing
               onExisting={() => setPicking("routine")}

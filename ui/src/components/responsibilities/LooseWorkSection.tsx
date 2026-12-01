@@ -221,7 +221,7 @@ export function LooseWorkSection({
       ) : null}
       {loose.routineCount > 0 ? (
         <LooseList
-          title="Routines"
+          title="Loops"
           count={loose.routineCount}
           items={loose.routines}
           render={(routine) => (

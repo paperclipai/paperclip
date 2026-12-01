@@ -222,7 +222,7 @@ function ResponsibilityView({ responsibility, companyId }: { responsibility: Res
           <AlertDialogHeader>
             <AlertDialogTitle>Delete {responsibility.title}?</AlertDialogTitle>
             <AlertDialogDescription>
-              This removes the responsibility, its bar and its number. The projects, tasks and routines filed under it
+              This removes the responsibility, its bar and its number. The projects, tasks and loops filed under it
               stay. To stop owning it but keep its history, let it go instead.
             </AlertDialogDescription>
           </AlertDialogHeader>

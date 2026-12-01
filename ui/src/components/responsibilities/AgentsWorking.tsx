@@ -60,7 +60,7 @@ export function AgentsAtWorkList({
   agentsById: ReadonlyMap<string, Agent>;
 }) {
   if (agents.length === 0) {
-    return <span className="text-sm text-muted-foreground">No agent is working on this yet. Give one a task, a routine or a project below.</span>;
+    return <span className="text-sm text-muted-foreground">No agent is working on this yet. Give one a task, a loop or a project below.</span>;
   }
   return (
     <ul className="flex flex-wrap items-center gap-x-4 gap-y-1">

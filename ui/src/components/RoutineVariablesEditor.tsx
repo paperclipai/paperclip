@@ -410,12 +410,12 @@ const BUILTIN_VARIABLE_DOCS: BuiltinVariableDoc[] = [
   {
     name: "date",
     example: "2026-04-28",
-    description: "Current date in YYYY-MM-DD format (UTC) at the time the routine runs.",
+    description: "Current date in YYYY-MM-DD format (UTC) at the time the loop runs.",
   },
   {
     name: "timestamp",
     example: "April 28, 2026 at 12:17 PM UTC",
-    description: "Human-readable date and time (UTC) at the time the routine runs.",
+    description: "Human-readable date and time (UTC) at the time the loop runs.",
   },
 ];
 
@@ -426,7 +426,7 @@ export function RoutineVariablesHint() {
     <>
       <div className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-border/70 px-3 py-2 text-xs text-muted-foreground">
         <span>
-          Use `{"{{variable_name}}"}` placeholders in the title or instructions to prompt for inputs when the routine runs.
+          Use `{"{{variable_name}}"}` placeholders in the title or instructions to prompt for inputs when the loop runs.
         </span>
         <button
           type="button"
@@ -441,7 +441,7 @@ export function RoutineVariablesHint() {
       <Dialog open={helpOpen} onOpenChange={setHelpOpen}>
         <DialogContent className="sm:max-w-xl">
           <DialogHeader>
-            <DialogTitle>Routine variables</DialogTitle>
+            <DialogTitle>Loop variables</DialogTitle>
             <DialogDescription>
               How to prompt for inputs and which variables Paperclip fills in automatically.
             </DialogDescription>

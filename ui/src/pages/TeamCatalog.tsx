@@ -807,7 +807,7 @@ export function TeamDetailPane({
         <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
           <MetricTile label="Agents" value={team.counts.agents} Icon={Users2} />
           <MetricTile label="Projects" value={team.counts.projects} Icon={FolderKanban} />
-          <MetricTile label="Routines" value={team.counts.routines} Icon={Repeat} />
+          <MetricTile label="Loops" value={team.counts.routines} Icon={Repeat} />
           <MetricTile label="Required skills" value={skillCount(team)} Icon={Boxes} />
         </div>
 
@@ -2103,7 +2103,7 @@ export function ApplyProgress({ team }: { team: CatalogTeam }) {
       <div>
         <p className="font-medium">Installing {team.name}…</p>
         <p className="text-xs text-muted-foreground">
-          Resolving skills, importing agents, projects, and routines. This may take a moment.
+          Resolving skills, importing agents, projects, and loops. This may take a moment.
         </p>
       </div>
     </div>
@@ -2160,7 +2160,7 @@ export function ApplySuccess({
       <ul className="space-y-1 text-sm">
         <li><a className="text-primary hover:underline" href="/agents/all">View imported agents →</a></li>
         <li><a className="text-primary hover:underline" href="/projects">View imported projects →</a></li>
-        <li><a className="text-primary hover:underline" href="/routines">View routines →</a></li>
+        <li><a className="text-primary hover:underline" href="/routines">View loops →</a></li>
         <li><a className="text-primary hover:underline" href="/activity">View activity log →</a></li>
       </ul>
       <div className="flex justify-end">
@@ -2272,7 +2272,7 @@ export function TeamCard({
         <p className="text-xs text-muted-foreground">
           {team.counts.agents} agent{team.counts.agents === 1 ? "" : "s"} ·{" "}
           {team.counts.projects} project{team.counts.projects === 1 ? "" : "s"} ·{" "}
-          {team.counts.routines} routine{team.counts.routines === 1 ? "" : "s"}
+          {team.counts.routines} loop{team.counts.routines === 1 ? "" : "s"}
         </p>
       </div>
 

@@ -154,7 +154,7 @@ export function SidebarRail() {
         <SidebarNavItem compact to="/projects" label="Projects" icon={FolderOpen} shortcut={navShortcutKeys("projects")} />
         <SidebarNavItem compact to="/routines" label="Loops" icon={Repeat} shortcut={navShortcutKeys("loops")} />
         <SidebarNavItem compact to="/overview" label="Overview" icon={ChartNoAxesColumn} shortcut={navShortcutKeys("overview")} />
-        <SidebarNavItem compact to="/artifacts" label="Artifacts" icon={Package} shortcut={navShortcutKeys("files")} />
+        <SidebarNavItem compact to="/artifacts" label="Files" icon={Package} shortcut={navShortcutKeys("files")} />
         <SidebarNavItem compact to="/agents" label="Agents" icon={Users} shortcut={navShortcutKeys("agents")} />
       </nav>
 

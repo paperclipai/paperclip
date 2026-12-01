@@ -353,7 +353,7 @@ export function BuiltInBundlePanel({
 
         {/* Routine — zero-token-by-default; the weekly schedule ships off. */}
         <BundleRow
-          label="Routine"
+          label="Loop"
           secondary={bundle.routine.title}
           chips={
             <>
@@ -377,7 +377,7 @@ export function BuiltInBundlePanel({
                 {onRunRoutine && (
                   <ConfirmActionButton
                     title="Run Reflection Coach once?"
-                    body="Paperclip will create one routine task now. This does not enable the weekly schedule or turn on background work."
+                    body="Paperclip will create one loop task now. This does not enable the weekly schedule or turn on background work."
                     triggerLabel="Run once"
                     confirmLabel="Run once"
                     pending={routineActionPending === "run"}
@@ -398,7 +398,7 @@ export function BuiltInBundlePanel({
                   : onEnableSchedule && (
                     <ConfirmActionButton
                       title="Enable the weekly schedule?"
-                      body="Paperclip will allow Reflection Coach to create routine tasks on the weekly schedule. It can spend tokens when those tasks run."
+                      body="Paperclip will allow Reflection Coach to create loop tasks on the weekly schedule. It can spend tokens when those tasks run."
                       triggerLabel="Enable weekly"
                       confirmLabel="Enable weekly"
                       pending={routineActionPending === "enable"}
@@ -408,7 +408,7 @@ export function BuiltInBundlePanel({
                 {driftVariant(routine) && (
                   <ResourceActionButton
                     resource={routine}
-                    label="routine"
+                    label="loop"
                     onConfirm={() => onResetResource("routine")}
                     pending={resettingResource === "routine"}
                   />

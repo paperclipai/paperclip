@@ -243,7 +243,7 @@ export function MakeRoutineDialog({
       >
         <form className="flex flex-col gap-5" onSubmit={submit} data-make-routine-dialog="">
           <DialogHeader>
-            <DialogTitle>{fresh ? "New routine" : "Make it a routine"}</DialogTitle>
+            <DialogTitle>{fresh ? "New loop" : "Make it a loop"}</DialogTitle>
             <DialogDescription>
               {fresh ? "An agent does this on a schedule." : "An agent repeats this on a schedule, so it no longer needs you to start it."}
             </DialogDescription>
@@ -334,7 +334,7 @@ export function MakeRoutineDialog({
               ))}
             </NativeSelect>
             {available.length === 0 ? (
-              <span className="text-xs text-muted-foreground">Add an agent first: a routine needs one to run it.</span>
+              <span className="text-xs text-muted-foreground">Add an agent first: a loop needs one to run it.</span>
             ) : null}
           </label>
 
@@ -343,8 +343,8 @@ export function MakeRoutineDialog({
               <>
                 The task itself stays as it is.{" "}
                 {filedUnder.length > 0
-                  ? `The routine is filed under ${joinTitles(filedUnder)}, like the task.`
-                  : "The routine is filed wherever the task is."}
+                  ? `The loop is filed under ${joinTitles(filedUnder)}, like the task.`
+                  : "The loop is filed wherever the task is."}
               </>
             )}
           </p>
@@ -360,7 +360,7 @@ export function MakeRoutineDialog({
               Cancel
             </Button>
             <Button type="submit" disabled={!canSubmit}>
-              {create.isPending ? "Making the routine…" : fresh ? "Make the routine" : "Make it a routine"}
+              {create.isPending ? "Making the loop…" : fresh ? "Make the loop" : "Make it a loop"}
             </Button>
           </DialogFooter>
         </form>

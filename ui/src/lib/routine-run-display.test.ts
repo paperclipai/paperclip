@@ -61,7 +61,7 @@ describe("runRowSubtitle", () => {
   it("labels other known skip reasons", () => {
     expect(
       runRowSubtitle({ status: "skipped", failureReason: "paused", triggerPayload: null }, variables),
-    ).toBe("Skipped — routine paused");
+    ).toBe("Skipped — loop paused");
   });
 
   it("falls back to variable values for a skip with no known reason", () => {

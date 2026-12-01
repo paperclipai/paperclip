@@ -858,7 +858,7 @@ function assignmentLabel(
   if (binding.targetType === "company") return "Organization default";
   if (binding.targetType === "agent") return maps.agentsById.get(binding.targetId) ?? "Unknown agent";
   if (binding.targetType === "project") return maps.projectsById.get(binding.targetId) ?? "Unknown project";
-  if (binding.targetType === "routine") return maps.routinesById.get(binding.targetId) ?? "Unknown routine";
+  if (binding.targetType === "routine") return maps.routinesById.get(binding.targetId) ?? "Unknown loop";
   if (binding.targetId === companyId) return "Organization";
   return binding.targetId;
 }
@@ -867,6 +867,6 @@ function assignmentTypeLabel(type: ToolProfileBinding["targetType"]): string {
   if (type === "company") return "Organization default";
   if (type === "agent") return "Agent";
   if (type === "project") return "Project";
-  if (type === "routine") return "Routine";
+  if (type === "routine") return "Loop";
   return "Scoped assignment";
 }

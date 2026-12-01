@@ -61,13 +61,13 @@ export function RoutineCreateDialog({
       onOpenChange(false);
       pushToast(
         missing.length > 0
-          ? { title: "Routine created", body: `Couldn’t save ${missing.join(" and ")}. Open Edit to try again.`, tone: "warn" }
-          : { title: "Routine created", tone: "success" },
+          ? { title: "Loop created", body: `Couldn’t save ${missing.join(" and ")}. Open Edit to try again.`, tone: "warn" }
+          : { title: "Loop created", tone: "success" },
       );
       await queryClient.invalidateQueries({ queryKey: queryKeys.routines.list(companyId) });
       navigate(routinePath(routine.id));
     },
-    onError: (cause) => setError(describeError(cause, { action: "create the routine" }).body),
+    onError: (cause) => setError(describeError(cause, { action: "create the loop" }).body),
   });
 
   return (

@@ -45,10 +45,10 @@ const actionLabels: Record<string, string> = {
   "routine.webhook_test_rejected": "Connection test rejected",
   "routine.webhook_received": "Webhook event received",
   "routine.webhook_rejected": "Webhook authentication failed",
-  "routine.created": "Routine created", "routine.updated": "Routine updated",
+  "routine.created": "Loop created", "routine.updated": "Loop updated",
   "routine.trigger_created": "Trigger added", "routine.trigger_updated": "Trigger updated",
   "routine.trigger_deleted": "Trigger removed", "routine.trigger_removed": "Trigger removed", "routine.trigger_restored": "Trigger restored", "routine.trigger_setup_finished": "Webhook setup finished", "routine.trigger_test_started": "Started testing a webhook", "routine.trigger_secret_rotated": "Webhook key replaced",
-  "routine.run_triggered": "Routine started", "routine.run_created": "Run created",
+  "routine.run_triggered": "Loop started", "routine.run_created": "Run created",
 };
 function actionLabel(action: string) {
   return actionLabels[action] ?? action.replace(/^routine[._]/, "").replaceAll("_", " ").replaceAll(".", " ").replace(/^./, (char) => char.toUpperCase());
