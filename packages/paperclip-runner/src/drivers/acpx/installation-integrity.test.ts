@@ -17,6 +17,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
+import { createInterface } from "node:readline";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 
@@ -177,7 +178,7 @@ describe("ACPX installation integrity", () => {
       const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue(os);
       const archSpy = vi.spyOn(process, "arch", "get").mockReturnValue(cpu);
       try {
-        await expect(verifyQualifiedAcpxInstallation(profile, (...args) => resolver(...args))).rejects.toThrow("runtime omitted its verified platform executable package");
+        await expect(verifyQualifiedAcpxInstallation(profile, (name, issuer) => resolver(name, issuer))).rejects.toThrow("runtime omitted its verified platform executable package");
         await expect(verifyQualifiedAcpxInstallation(profile, resolver)).rejects.toThrow(/digest mismatch/);
         vi.stubEnv("PAPERCLIP_ACPX_PROVIDER_PACKAGE_ROOT", root);
         vi.stubEnv("PAPERCLIP_ACPX_PROVIDER_PACKAGE_MANIFEST", undefined);
@@ -284,7 +285,7 @@ describe("ACPX installation integrity", () => {
       }
       // A callback without an explicit selected package authority cannot
       // adopt the published server's platform declaration implicitly.
-      await expect(verifyQualifiedAcpxInstallation(profile, (...args) => resolver(...args))).rejects.toThrow(
+      await expect(verifyQualifiedAcpxInstallation(profile, (name, issuer) => resolver(name, issuer))).rejects.toThrow(
         "runtime omitted its verified platform executable package",
       );
       await expect(verifyQualifiedAcpxInstallation(profile, resolver)).rejects.toThrow(staleBundledAlias
@@ -855,6 +856,43 @@ describe("ACPX installation integrity", () => {
       const command = await installation.openCommand();
       await command.close();
     },
+  );
+
+  it.runIf(["linux", "darwin"].includes(process.platform))(
+    "initializes the installed DSH ACP profile through the verified command",
+    async () => {
+      const home = await mkdtemp(join(tmpdir(), "paperclip-dsh-launch-"));
+      temporaryDirectories.push(home);
+      const installation = await verifyQualifiedAcpxInstallation(
+        resolveQualifiedAcpxProfile("dsh", "deepseek-v4-flash"),
+      );
+      const command = await installation.openCommand();
+      const child = command.spawn(["acp"], {
+        cwd: home,
+        env: { HOME: home, DSH_HOME: home, PATH: process.env.PATH,
+          NARB_DISABLE_NATIVE_CACHE: "1", DSH_TELEMETRY_MODE: "DISABLED" },
+      });
+      const closed = once(child, "close");
+      const lines = createInterface({ input: child.stdout! });
+      let stderr = "";
+      child.stderr?.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+      try {
+        const received = once(lines, "line", { signal: AbortSignal.timeout(15_000) });
+        child.stdin!.write(JSON.stringify({
+          jsonrpc: "2.0", id: 1, method: "initialize",
+          params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "paperclip-test", version: "1" } },
+        }) + "\n");
+        const line = await Promise.race([received.then(([value]) => value), closed.then(() => null)]);
+        expect(line, stderr).not.toBeNull();
+        expect(JSON.parse(line)).toMatchObject({ id: 1, result: { protocolVersion: 1 } });
+      } finally {
+        lines.close();
+        child.stdin?.end();
+        child.kill();
+        await command.close();
+      }
+    },
+    60_000,
   );
 
   it("resolves the shipped builtin launcher without an npm package", async () => {

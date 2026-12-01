@@ -13,7 +13,7 @@ const names = (block: string | undefined) => [...(block ?? "").matchAll(/"([A-Za
 const acpxSidecar = runnerSource("acpx_sidecar_transport.rs");
 const rustAcpxCredentialNames = (agent: string) =>
   names(new RegExp(`"${agent}" => &\\[([^\\]]*)\\]`, "u").exec(acpxSidecar)?.[1]);
-const rustCandidateAgents = names(/if matches!\(agent, ([^)]*)\) \{[^}]*keys\.push\("PAPERCLIP_ACPX_CREDENTIAL_BINDING"\)/u.exec(acpxSidecar)?.[1]);
+const rustCandidateAgents = names(/if matches!\(\s*agent,\s*([^)]*)\) \{[^}]*keys\.push\("PAPERCLIP_ACPX_CREDENTIAL_BINDING"\)/u.exec(acpxSidecar)?.[1]);
 const rustOpenCodeNames = names(/const OPENCODE_PROVIDER_ENVIRONMENT_KEYS: &\[&str\] = &\[([^\]]*)\];/u.exec(runnerSource("codex_provider.rs"))?.[1]);
 const acpxAgents = Object.keys(ACPX_CREDENTIAL_NAMES) as (keyof typeof ACPX_CREDENTIAL_NAMES)[];
 const providers = Object.entries(ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS);
@@ -25,6 +25,8 @@ describe("plugin Runner provider credential names", () => {
     expect(rustAcpxCredentialNames("antigravity")).toContain("GEMINI_API_KEY");
     expect(rustAcpxCredentialNames("antigravity")).toContain("PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET");
     expect(rustCandidateAgents).toContain("antigravity");
+    expect(rustAcpxCredentialNames("dsh")).toContain("DEEPSEEK_API_KEY");
+    expect(rustCandidateAgents).toContain("dsh");
     expect(rustOpenCodeNames).toContain("OPENROUTER_API_KEY");
   });
 

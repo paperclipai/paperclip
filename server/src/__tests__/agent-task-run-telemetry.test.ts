@@ -572,6 +572,7 @@ describe("Paperclip runner adapter_type coverage", () => {
       "acpx:pi": "pi_local",
       "acpx:kimi": "kimi_local",
       "acpx:antigravity": "antigravity_runtime",
+      "acpx:dsh": "other",
     });
   });
 });

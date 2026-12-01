@@ -147,7 +147,8 @@ export function agentRunFailureCause(input: {
 }
 
 export function telemetryAdapterType(agent: { adapterType: string; adapterConfig: unknown }): string {
-  return agentHarnessName(agent.adapterType, parseObject(agent.adapterConfig));
+  const harness = agentHarnessName(agent.adapterType, parseObject(agent.adapterConfig));
+  return harness === "acpx:dsh" ? "other" : harness;
 }
 
 function providerFailureCategory(resultJson: unknown): string | null {

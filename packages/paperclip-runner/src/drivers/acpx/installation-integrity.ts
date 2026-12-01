@@ -920,7 +920,7 @@ async function verifyQualifiedAcpxInstallationWithSignal(
       let currentRuntimeExecutable: FileHandle | null = null;
       try {
         signal.throwIfAborted();
-        currentDependencyAncestors = profile.agent === "dsh" && process.platform === "darwin"
+        currentDependencyAncestors = profile.agent === "dsh"
           ? []
           : await openDependencyAncestors(dependencyAncestors);
         if (runtimeExecutable !== null) {
@@ -948,7 +948,9 @@ async function verifyQualifiedAcpxInstallationWithSignal(
             "ACPX provider executable identity changed after verification",
           );
         }
-        const privateSnapshot = process.platform === "darwin"
+        // DSH discovers profile bundles on disk, so it needs the sealed
+        // package links on Linux as well as macOS.
+        const privateSnapshot = process.platform === "darwin" || profile.agent === "dsh"
           ? await createAcpxPrivateSnapshot(
               [commandDirectory, ...dependencyAncestors.map((root) => root.path)],
               currentRuntimeExecutable,
@@ -967,7 +969,7 @@ async function verifyQualifiedAcpxInstallationWithSignal(
           try {
             signal.throwIfAborted();
             // Bind copied trees to the identities retained by the verified lease.
-            if (profile.agent === "dsh" && process.platform === "darwin") {
+            if (profile.agent === "dsh") {
               for (const expected of dependencyAncestors) {
                 const current = await openVerifiedCommandDirectory(expected.path, "provider dependency ancestor");
                 try {
@@ -1993,10 +1995,10 @@ function snapshotBootstrap(format: AcpxCommandFormat, guarded = false, dependenc
     `delete process.env.${ACPX_DEPENDENCY_FD_COUNT_ENV};`,
     `const providerRuntimeEnvironmentVariable = process.env.${VERIFIED_PROVIDER_RUNTIME_TARGET_ENV};`,
     `delete process.env.${VERIFIED_PROVIDER_RUNTIME_TARGET_ENV};`,
-    `const snapshotHandoff = process.platform === "darwin" ? JSON.parse(process.env.${ACPX_PRIVATE_SNAPSHOT_ENV} || "null") : null;`,
+    `const snapshotHandoff = process.platform === "darwin" || ${entryRoot} ? JSON.parse(process.env.${ACPX_PRIVATE_SNAPSHOT_ENV} || "null") : null;`,
     'let privateSnapshot = null; if (snapshotHandoff) { const manifest = fs.readFileSync(snapshotHandoff.path); if (require("node:crypto").createHash("sha256").update(manifest).digest("hex") !== snapshotHandoff.digest) throw new Error("ACPX snapshot manifest digest mismatch"); privateSnapshot = JSON.parse(manifest); }',
     `delete process.env.${ACPX_PRIVATE_SNAPSHOT_ENV};`,
-    'if (process.platform !== "linux" && !(process.platform === "darwin" && privateSnapshot && Array.isArray(privateSnapshot.roots) && privateSnapshot.roots.length === dependencyAncestorCount + 1)) throw new Error("ACPX provider requires verified package snapshots");',
+    `if ((process.platform !== "linux" || ${entryRoot}) && !(privateSnapshot && Array.isArray(privateSnapshot.roots) && privateSnapshot.roots.length === dependencyAncestorCount + 1)) throw new Error("ACPX provider requires verified package snapshots");`,
     'const verifySnapshotBytes = (path, bytes) => { if (privateSnapshot && require("node:crypto").createHash("sha256").update(bytes).digest("hex") !== privateSnapshot.digests[path]) throw new Error("ACPX private snapshot digest mismatch"); };',
     'if (privateSnapshot && providerRuntimeExecutableCount === 1) verifySnapshotBytes(privateSnapshot.executable, fs.readFileSync(privateSnapshot.executable));',
     `if (!Number.isSafeInteger(dependencyAncestorCount) || dependencyAncestorCount < 0 || dependencyAncestorCount > ${dependencyLimit}) throw new Error("ACPX provider dependency ancestry is invalid");`,
@@ -2027,7 +2029,7 @@ function snapshotBootstrap(format: AcpxCommandFormat, guarded = false, dependenc
     "const commandPath = resolve(commandDirectory, commandName);",
     `const guardSnapshotModuleLookupImpl = ${guardSnapshotModuleLookup.toString()};`,
     "const guardSnapshotModuleLookup = (platform, filesystemLookup, lookup) => guardSnapshotModuleLookupImpl(platform, filesystemLookup, lookup, privateSnapshot !== null);",
-    `const directory = process.platform === "linux" ? "/proc/self/fd/${COMMAND_DIRECTORY_FD}" : privateSnapshot.roots[0];`,
+    `const directory = privateSnapshot ? privateSnapshot.roots[0] : "/proc/self/fd/${COMMAND_DIRECTORY_FD}";`,
     "const directoryUrl = pathToFileURL(`${directory}/`).href;",
     "const pinnedTarget = new URL(commandName, directoryUrl).href;",
     'const target = pinnedTarget;',

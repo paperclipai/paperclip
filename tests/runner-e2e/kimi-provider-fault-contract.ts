@@ -25,7 +25,7 @@ function compiledBuilders() {
     source = bytes.toString("utf8");
   } finally { closeSync(fd); }
   const declarations: string[] = [];
-  for (const name of ["COMMAND_SOURCE_FD", "COMMAND_DIRECTORY_FD", "DEPENDENCY_ANCESTOR_FD_START", "MAX_DEPENDENCY_ANCESTORS", "MAX_AGENT_COMMAND_BYTES", "VERIFIED_PROVIDER_RUNTIME_TARGET_ENV", "ACPX_PRIVATE_SNAPSHOT_ENV"]) {
+  for (const name of ["COMMAND_SOURCE_FD", "COMMAND_DIRECTORY_FD", "DEPENDENCY_ANCESTOR_FD_START", "ACPX_DEPENDENCY_FD_COUNT_ENV", "MAX_DEPENDENCY_ANCESTORS", "MAX_AGENT_COMMAND_BYTES", "VERIFIED_PROVIDER_RUNTIME_TARGET_ENV", "ACPX_PRIVATE_SNAPSHOT_ENV"]) {
     const found = [...source.matchAll(new RegExp(`^var ${name} = ([^\\n]+);$`, "gm"))];
     requireValue(found.length === 1 && /^(?:[0-9 *+()]+|"[A-Z0-9_]+")$/u.test(found[0]![1]!), "compiled_constant");
     declarations.push(found[0]![0]);
