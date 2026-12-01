@@ -12,12 +12,17 @@ Board users open their own onboarding conversation with
 It returns a conversation record, creates no execution task or project, and does
 not start an agent turn. Existing conversations are reused.
 
-After the thread is visible, call
+After the model connection has finished and the first agent is runnable, call
 `POST /api/companies/{companyId}/chats/{agentRef}/onboarding/greeting` (empty body).
-It returns `{ "started": true }` when the welcome is queued or already owed, or
-`{ "started": false }` when unnecessary. Requests are company-scoped and
-owner-bound. Refreshes do not repeat a successful welcome. Normal pause, budget
-and agent admission gates apply.
+The wizard saves the personalized welcome and its standard `ask_user_questions`
+card while the person reviews setup. This request does not start a model run.
+Chat can retry the request on entry. It uses the same welcome and card if they
+already exist. Requests are company-scoped and owner-bound.
+
+The response includes `started`, which is true when the request creates the
+welcome. The `runId` is null unless a greeting dispatched by an earlier
+version is still active. The chat animates the greeting and then shows the
+three choices. Submitting a choice wakes the connected agent.
 
 ## List Issues
 
@@ -30,6 +35,7 @@ Query parameters:
 | Param | Description |
 |-------|-------------|
 | `status` | Filter by status (comma-separated: `todo,in_progress`) |
+| `scope` | Filter by surface scope (`board`, `channel`, `agent`, `chat`); accepts comma-separated values (`scope=board,agent`) or repeated query parameters (`scope=board&scope=agent`). Invalid values return `400` |
 | `assigneeAgentId` | Filter by assigned agent |
 | `projectId` | Filter by project |
 | `view` | `index`: collection rows without bodies or diagnostics; `rows`: rows with diagnostic summaries but no bodies; `compact`: existing board row contract |
@@ -42,6 +48,8 @@ Query parameters:
 | `updatedBefore` | ISO 8601 timestamp; return only issues whose stored `updatedAt` is strictly before it. An invalid value returns `400` |
 
 Results sorted by priority.
+
+Default exclusions: when `scope`, `q`, and `ids` are omitted, `GET /api/companies/{companyId}/issues` and `GET /api/companies/{companyId}/issues/count` exclude `chat` and `channel` scoped issues. `GET /api/companies/{companyId}/issues/count` accepts the same `scope` query syntax and returns `400` on invalid values.
 
 `inboxArchive` requires a signed-in board user. The filter cannot be combined
 with `attention`. When `inboxArchive` is present, each result includes the
@@ -89,6 +97,7 @@ POST /api/companies/{companyId}/issues
   "title": "Implement caching layer",
   "description": "Add Redis caching for hot queries",
   "status": "todo",
+  "scope": "board",
   "priority": "high",
   "assigneeAgentId": "{agentId}",
   "parentId": "{parentIssueId}",
@@ -96,6 +105,8 @@ POST /api/companies/{companyId}/issues
   "goalId": "{goalId}"
 }
 ```
+
+`scope` is optional (`board` | `channel` | `agent` | `chat`). When omitted, the server derives `chat` for 1:1 conversations, `board` for manual human issues and explicit chat-to-board handoffs, and `agent` for agent-created or automated issues. Passing a non-`chat` scope on a 1:1 conversation or `scope: "chat"` on a non-conversation issue returns `422`. Agent actors cannot pass `scope: "board"` directly (`403`).
 
 ## Update Issue
 
@@ -110,7 +121,7 @@ Headers: X-Paperclip-Run-Id: {runId}
 
 The optional `comment` field adds a comment in the same call. For execution-policy review or approval decisions, the decision comment must be included in this same `PATCH`; a prior `POST /api/issues/{issueId}/comments` does not satisfy the stage decision guard.
 
-Updatable fields: `title`, `description`, `status`, `priority`, `assigneeAgentId`, `projectId`, `goalId`, `parentId`, `billingCode`.
+Updatable fields: `title`, `description`, `status`, `scope`, `priority`, `assigneeAgentId`, `projectId`, `goalId`, `parentId`, `billingCode`. Existing 1:1 conversation issues must keep `scope: "chat"` and non-conversation issues cannot be set to `scope: "chat"` (`422`). Agent actors cannot promote issues to `scope: "board"` (`403`).
 
 For `PATCH /api/issues/{issueId}`, `assigneeAgentId` may be either the agent UUID or the agent shortname/urlKey within the same company.
 

@@ -38,6 +38,7 @@ import { assertNoCaseHandoffMutation, cancelCaseHandoffsForIssue, completeTermin
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { resolveProjectDefaultWorkspaceId } from "./project-default-workspace.js";
+import { deriveProjectDefaultWorkspaceBinding } from "./project-move-workspace-reconciliation.js";
 import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
@@ -160,12 +161,14 @@ import type {
   IssueBlockedInboxAttention,
   IssueBlockedInboxIssueRef,
   IssueRelationIssueSummary,
+  IssueScope,
   IssueWatchdogSummary,
   LowTrustBoundary,
   SuccessfulRunHandoffState,
 } from "@paperclipai/shared";
 import {
   clampIssueRequestDepth,
+  deriveDefaultIssueScope,
   extractAgentMentionIds,
   extractProjectMentionIds,
   issueCommentAuthorTypeSchema,
@@ -265,7 +268,14 @@ import {
   type IssueGraphLivenessInput,
   type IssueLivenessFinding,
 } from "./recovery/issue-graph-liveness.js";
-import { visibleIssueCondition } from "./issue-visibility.js";
+import {
+  nonChatAndChannelIssueCondition,
+  nonChatAndPassiveChannelCondition,
+  parseScopeFilter,
+  surfaceScopeCondition,
+  visibleIssueCondition,
+} from "./issue-visibility.js";
+export { parseScopeFilter };
 import { finalizeStatusCardsForStalledGeneration } from "./status-card-finalization.js";
 import { finalizeSummarySlotsForTerminalIssue } from "./summary-slot-finalization.js";
 import {
@@ -1889,6 +1899,7 @@ export interface IssueFilters {
   attention?: "blocked";
   status?: string | readonly string[];
   displayStatus?: string | readonly string[];
+  scope?: IssueScope | string | readonly IssueScope[];
   /**
    * Filter by assignee agent ID.
    * - `string` (UUID): match issues assigned to that agent.
@@ -2077,6 +2088,8 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   initialPlan?: string | null;
   /** Internal, server-derived provenance for an accepted in-app chat suggestion. */
   conversationHandoff?: { conversationId: string; sessionGeneration: number };
+  /** True for explicit chat-to-board handoffs that should default to scope 'board'. */
+  isExplicitBoardHandoff?: boolean;
   labelIds?: string[];
   blockedByIssueIds?: string[];
   inheritExecutionWorkspaceFromIssueId?: string | null;
@@ -2769,7 +2782,7 @@ export async function runWorkspaceIsFinalized(
   return heartbeatRunIsTerminalOrMissing(dbOrTx, runId);
 }
 
-async function listIssueDependencyReadinessMap(
+export async function listIssueDependencyReadinessMap(
   dbOrTx: Pick<Db, "select">,
   companyId: string,
   issueIds: string[],
@@ -3423,6 +3436,7 @@ async function withIssueLabels(
     const issueLabels = labelsByIssueId.get(row.id) ?? [];
     return {
       ...row,
+      ...("claimTokenHash" in row ? { claimTokenHash: null } : {}),
       labels: issueLabels,
       labelIds: issueLabels.map((label) => label.id),
       watchdog: watchdogByIssueId.get(row.id) ?? null,
@@ -5307,6 +5321,7 @@ const issueListSelect = {
   id: issues.id,
   companyId: issues.companyId,
   projectId: issues.projectId,
+  channelId: issues.channelId,
   projectWorkspaceId: issues.projectWorkspaceId,
   goalId: issues.goalId,
   parentId: issues.parentId,
@@ -5334,6 +5349,7 @@ const issueListSelect = {
     END
   `,
   status: issues.status,
+  scope: issues.scope,
   displayStatus: issueDisplayStatusSql(),
   statusVersion: issues.statusVersion,
   lastStatusDecisionId: issues.lastStatusDecisionId,
@@ -5349,7 +5365,19 @@ const issueListSelect = {
   executionLockedAt: issues.executionLockedAt,
   createdByAgentId: issues.createdByAgentId,
   createdByUserId: issues.createdByUserId,
+  createdByProfile: issues.createdByProfile,
   responsibleUserId: issues.responsibleUserId,
+  kvLabels: issues.kvLabels,
+  schemaBlocks: issues.schemaBlocks,
+  resultSchemaRef: issues.resultSchemaRef,
+  claimEpoch: issues.claimEpoch,
+  claimTokenHash: sql<null>`null`,
+  claimHolderAgentId: issues.claimHolderAgentId,
+  claimHolderUserId: issues.claimHolderUserId,
+  claimHolderProfile: issues.claimHolderProfile,
+  claimLeasedAt: issues.claimLeasedAt,
+  claimLeaseExpiresAt: issues.claimLeaseExpiresAt,
+  claimAttemptCount: issues.claimAttemptCount,
   issueNumber: issues.issueNumber,
   identifier: issues.identifier,
   originKind: issues.originKind,
@@ -6704,9 +6732,11 @@ function assertValidAssigneeAgentFilter(
 
 function creationVisibilityCondition(companyId: string, filters?: IssueFilters) {
   if (filters?.includeAgentCreatedTasks !== false) return undefined;
+  if (parseScopeFilter(filters?.scope).length > 0) return undefined;
+  const boardScopeCondition = eq(issues.scope, "board");
   return filters.creationVisibilityUserId
-    ? or(humanCreatedIssueCondition(), touchedByUserCondition(companyId, filters.creationVisibilityUserId))!
-    : humanCreatedIssueCondition();
+    ? or(boardScopeCondition, touchedByUserCondition(companyId, filters.creationVisibilityUserId))!
+    : boardScopeCondition;
 }
 
 async function blockedInboxIssueConditions(
@@ -6719,6 +6749,8 @@ async function blockedInboxIssueConditions(
     visibleIssueCondition(),
     notInArray(issues.status, [...BLOCKED_INBOX_TERMINAL_STATUSES]),
   ];
+  const { condition: scopeCondition } = surfaceScopeCondition(filters);
+  if (scopeCondition) conditions.push(scopeCondition);
   if (filters?.readCondition) conditions.push(filters.readCondition);
   const creationCondition = creationVisibilityCondition(companyId, filters);
   if (creationCondition) conditions.push(creationCondition);
@@ -7225,7 +7257,7 @@ export function issueService(db: Db) {
 
   async function getIssueByUuid(id: string) {
     const row = await retryIdempotentDatabaseOperation(() => db
-      .select({ ...getTableColumns(issues), displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
+      .select({ ...getTableColumns(issues), claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
       .from(issues)
       .where(eq(issues.id, id))
       .then((rows) => rows[0] ?? null));
@@ -7236,7 +7268,7 @@ export function issueService(db: Db) {
 
   async function getIssueByIdentifier(identifier: string) {
     const row = await retryIdempotentDatabaseOperation(() => db
-      .select({ ...getTableColumns(issues), displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
+      .select({ ...getTableColumns(issues), claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
       .from(issues)
       .where(eq(issues.identifier, identifier.toUpperCase()))
       .then((rows) => rows[0] ?? null));
@@ -8224,6 +8256,12 @@ export function issueService(db: Db) {
     actorRunId: string;
   }) {
     return db.transaction(async (tx) => {
+      // Lock the issue before the run, like the terminal-lock clears and stale
+      // adoption. Locking the run first deadlocks with a concurrent ownership
+      // check that holds this issue and waits for this run.
+      await tx.execute(
+        sql`select ${issues.id} from ${issues} where ${issues.id} = ${input.issueId} for update`,
+      );
       await tx.execute(
         sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.actorRunId} for update`,
       );
@@ -8558,7 +8596,7 @@ export function issueService(db: Db) {
         .from(participated).innerJoin(issues, eq(issues.id, sql`"mine_participants"."id"`)).where(and(
         eq(issues.companyId, companyId),
         visibleIssueCondition(),
-        isNull(issues.conversationAgentId),
+        nonChatAndPassiveChannelCondition(companyId, userId),
         nonPluginOperationIssueCondition(),
         ne(issues.status, "cancelled"),
         inboxVisibleForUserCondition(companyId, userId),
@@ -8616,13 +8654,12 @@ export function issueService(db: Db) {
         ? sql<boolean>`NOT (${inboxVisibleForUserCondition(companyId, inboxArchive.userId)})`
         : undefined;
       if (inboxArchive?.mode === "archived" && archivedCondition) conditions.push(archivedCondition);
-      if (!filters?.q?.trim() && !filters?.issueIds) {
-        conditions.push(isNull(issues.conversationAgentId));
-        // Explicit child navigation includes waiting chat tasks, just like
-        // readable-child counts. Ambient lists still omit idle conversations.
-        if (!filters?.parentId && !filters?.parentIds && !filters?.descendantOf && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId && inboxArchive?.mode !== "archived") {
-          conditions.push(nonIdleSlackIssueCondition());
-        }
+      const { scopes, condition: scopeCondition } = surfaceScopeCondition({ ...filters, companyId });
+      if (scopeCondition) conditions.push(scopeCondition);
+      // Explicit child navigation includes waiting chat tasks, just like
+      // readable-child counts. Ambient lists still omit idle conversations.
+      if (!filters?.q?.trim() && !filters?.issueIds && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.descendantOf && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId && inboxArchive?.mode !== "archived") {
+        conditions.push(nonIdleSlackIssueCondition());
       }
       if (filters?.afterId) conditions.push(gt(issues.id, filters.afterId));
       if (filters?.readCondition) conditions.push(filters.readCondition);
@@ -9025,11 +9062,10 @@ export function issueService(db: Db) {
       if (filters?.readCondition) conditions.push(filters.readCondition);
       const creationCondition = creationVisibilityCondition(companyId, filters);
       if (creationCondition) conditions.push(creationCondition);
-      if (!filters?.q?.trim()) {
-        conditions.push(isNull(issues.conversationAgentId));
-        if (!filters?.parentId && !filters?.parentIds && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
-          conditions.push(nonIdleSlackIssueCondition());
-        }
+      const { scopes, condition: scopeCondition } = surfaceScopeCondition({ ...filters, companyId });
+      if (scopeCondition) conditions.push(scopeCondition);
+      if (!filters?.q?.trim() && !filters?.issueIds && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
+        conditions.push(nonIdleSlackIssueCondition());
       }
       const displayStatuses = parseStatusFilter(filters?.displayStatus);
       if (displayStatuses.length) conditions.push(inArray(issueDisplayStatusSql(), displayStatuses));
@@ -10634,6 +10670,7 @@ export function issueService(db: Db) {
         workspaceSelection, workspaceSelectionSource = "explicit", workspaceSelectionActor,
         initialPlan,
         conversationHandoff,
+        isExplicitBoardHandoff,
         generateConversationTitle,
         labelIds: inputLabelIds,
         blockedByIssueIds,
@@ -10676,6 +10713,12 @@ export function issueService(db: Db) {
       }
       if (data.assigneeAgentId && data.assigneeUserId) {
         throw unprocessable("Issue can only have one assignee");
+      }
+      if (issueData.conversationAgentId != null && issueData.scope !== undefined && issueData.scope !== null && issueData.scope !== "chat") {
+        throw unprocessable("Conversation issues must have scope 'chat'");
+      }
+      if (issueData.conversationAgentId == null && issueData.scope === "chat") {
+        throw unprocessable("Non-conversation issues cannot have scope 'chat'");
       }
       if (data.assigneeAgentId) {
         await assertAssignableAgent(db, companyId, data.assigneeAgentId, {
@@ -11013,32 +11056,19 @@ export function issueService(db: Db) {
             ) as Record<string, unknown> | null;
         }
         if (!executionWorkspaceId && !projectWorkspaceId && issueData.projectId && workspaceIntent?.selection.kind !== "task_directory") {
-          const project = await tx
-            .select({
-              executionWorkspacePolicy: projects.executionWorkspacePolicy,
-            })
-            .from(projects)
-            .where(
-              and(
-                eq(projects.id, issueData.projectId),
-                eq(projects.companyId, companyId),
-              ),
-            )
-            .then((rows) => rows[0] ?? null);
-          const projectPolicy = parseProjectExecutionWorkspacePolicy(
-            project?.executionWorkspacePolicy,
-          );
-          projectWorkspaceId = await resolveProjectDefaultWorkspaceId(tx, {
-            companyId, projectId: issueData.projectId, policy: projectPolicy,
+          const derived = await deriveProjectDefaultWorkspaceBinding(tx, {
+            companyId,
+            projectId: issueData.projectId,
+            assigneeAgentId: issueData.assigneeAgentId,
+            assigneeAdapterOverrides: issueData.assigneeAdapterOverrides,
+            executionPolicy: issueData.executionPolicy,
+            isolatedWorkspacesEnabled,
+            existingExecutionWorkspaceSettings: executionWorkspaceSettings,
+            resolveSourceWorkspaceStrategy: (input, reader) =>
+              executionWorkspaceService(db).resolveSourceWorkspaceStrategy(input, reader),
           });
-          if (projectWorkspaceId && isolatedWorkspacesEnabled) {
-            const sourceStrategy = await executionWorkspaceService(db).resolveSourceWorkspaceStrategy({ companyId,
-              assigneeAgentId: issueData.assigneeAgentId, assigneeAdapterOverrides: issueData.assigneeAdapterOverrides,
-              executionWorkspaceSettings, executionWorkspacePolicy: projectPolicy, sourceWorkspaceId: projectWorkspaceId,
-              typedSelection: false, projectId: issueData.projectId, executionPolicy: issueData.executionPolicy }, tx);
-            if (sourceStrategy === "git_worktree") workspaceIntent = { version: 1, source: "project",
-              selection: { kind: "configured_source", projectWorkspaceId, mode: "managed_isolated" } };
-          }
+          projectWorkspaceId = derived.projectWorkspaceId;
+          if (derived.workspaceSelection) workspaceIntent = derived.workspaceSelection;
         }
         if (projectWorkspaceId && workspaceSelectionActor) {
           const [readableSource] = await tx.select({ id: projectWorkspaces.id, projectId: projectWorkspaces.projectId, executionWorkspacePolicy: projects.executionWorkspacePolicy }).from(projectWorkspaces)
@@ -11131,13 +11161,18 @@ export function issueService(db: Db) {
         }) : null;
         // The task the creating run was bound to, when a run created this task.
         let runSourceIssueId: string | null = null;
+        let runSourceIssueIsConversation = false;
         const sourceRunId = issueData.originRunId ?? actorRunId;
         if (sourceRunId && isUuidLike(sourceRunId)) {
           const [sourceRun] = await tx.select().from(heartbeatRuns)
             .where(and(eq(heartbeatRuns.id, sourceRunId), eq(heartbeatRuns.companyId, companyId)));
           // Same binding rules as creation-source reads: native identity, issue
           // scope, then legacy task context (including identifiers), company-scoped.
-          if (sourceRun) runSourceIssueId = (await loadRunBoundIssue(tx as unknown as Db, sourceRun))?.id ?? null;
+          if (sourceRun) {
+            const runBoundIssue = await loadRunBoundIssue(tx as unknown as Db, sourceRun);
+            runSourceIssueId = runBoundIssue?.id ?? null;
+            runSourceIssueIsConversation = Boolean(runBoundIssue?.conversationAgentId);
+          }
         }
         // Privacy follows structure: the requested parent (even when placed
         // beside it), the chat that handed this off, or the run's task.
@@ -11200,8 +11235,29 @@ export function issueService(db: Db) {
               .then((rows) => rows.length > 0));
           if (!originPublic) originIssueId = null;
         }
+        const trustedBoardHandoff =
+          isExplicitBoardHandoff ??
+          Boolean(handoffSource || (runSourceIssueIsConversation && !issueData.parentId));
+        if (
+          issueData.scope === "board" &&
+          issueData.createdByAgentId != null &&
+          issueData.createdByUserId == null &&
+          !trustedBoardHandoff
+        ) {
+          throw forbidden("Only board users or chat handoffs can create issues with scope 'board'");
+        }
+        const derivedScope = deriveDefaultIssueScope({
+          scope: issueData.scope ?? null,
+          conversationAgentId: issueData.conversationAgentId ?? null,
+          channelId: null,
+          createdByAgentId: issueData.createdByAgentId ?? null,
+          createdByUserId: issueData.createdByUserId ?? null,
+          originKind: issueData.originKind ?? "manual",
+          isExplicitBoardHandoff: trustedBoardHandoff,
+        });
         const values = {
           ...issueData,
+          scope: derivedScope,
           workspaceSelection: workspaceIntent,
           visibility,
           privacyRootIssueId,
@@ -11537,6 +11593,11 @@ export function issueService(db: Db) {
             responsibleUserId: null,
             requestDepth: clampIssueRequestDepth(undefined),
             originKind: "manual",
+            scope: deriveDefaultIssueScope({
+              createdByAgentId: null,
+              createdByUserId: null,
+              originKind: "manual",
+            }),
             // The caller resolves parentId against ids in this same batch, so a
             // parent always lands in the same insert (rows arrive parents-first).
             parentId: row.parentId ?? null,
@@ -11774,12 +11835,17 @@ export function issueService(db: Db) {
         await assertExecutionTaskParent(dbOrTx, existing.companyId, data.parentId);
       }
       if (existing.conversationAgentId) {
+        if (data.scope !== undefined && data.scope !== "chat") {
+          throw unprocessable("Conversation issues must keep scope 'chat'");
+        }
         if ((data.assigneeAgentId !== undefined && data.assigneeAgentId !== existing.conversationAgentId)
           || data.assigneeUserId || data.conversationAgentId !== undefined || data.conversationUserId !== undefined
           || data.conversationState !== undefined || data.conversationSessionGeneration !== undefined
           || data.conversationBoundaryCommentId !== undefined || data.status === "done" || data.status === "cancelled") {
           throw unprocessable("Conversation identity is fixed; finish the reply instead of completing or reassigning the conversation");
         }
+      } else if (data.scope === "chat") {
+        throw unprocessable("Non-conversation issues cannot have scope 'chat'");
       }
 
       const {
@@ -12144,8 +12210,12 @@ export function issueService(db: Db) {
           }
           Object.assign(patch, transition.patch);
         }
-        if (issueData.executionWorkspaceId !== undefined || issueData.projectWorkspaceId !== undefined ||
-            issueData.executionWorkspacePreference !== undefined || issueData.executionWorkspaceSettings !== undefined) {
+        const explicitWorkspaceFieldsChanged =
+          issueData.executionWorkspaceId !== undefined ||
+          issueData.projectWorkspaceId !== undefined ||
+          issueData.executionWorkspacePreference !== undefined ||
+          issueData.executionWorkspaceSettings !== undefined;
+        if (explicitWorkspaceFieldsChanged) {
           Object.assign(patch, await executionWorkspaceService(db).prepareTaskWorkspaceUpdate({
             companyId: receiptExisting.companyId, issueId: receiptExisting.id, patch,
           }, tx));
@@ -12187,6 +12257,30 @@ export function issueService(db: Db) {
           } else if (issueData.visibility === "private") {
             patch.privacyRootIssueId = receiptExisting.id;
           }
+        }
+        const effectiveNextProjectId = patch.projectId !== undefined ? patch.projectId : receiptExisting.projectId;
+        if (effectiveNextProjectId !== receiptExisting.projectId && !explicitWorkspaceFieldsChanged) {
+          Object.assign(
+            patch,
+            await executionWorkspaceService(db).reconcileProjectWorkspaceForProjectMove(
+              {
+                companyId: receiptExisting.companyId,
+                task: receiptExisting,
+                nextProjectId: effectiveNextProjectId ?? null,
+                assigneeAgentId: nextAssigneeAgentId,
+                assigneeAdapterOverrides:
+                  issueData.assigneeAdapterOverrides !== undefined
+                    ? issueData.assigneeAdapterOverrides
+                    : receiptExisting.assigneeAdapterOverrides,
+                executionPolicy:
+                  issueData.executionPolicy !== undefined
+                    ? issueData.executionPolicy
+                    : receiptExisting.executionPolicy,
+                isolatedWorkspacesEnabled,
+              },
+              tx,
+            ),
+          );
         }
         if (actorAgentId && actorRunId) {
           // Recheck under a run lock: a request admitted before Stop must not
@@ -12368,7 +12462,7 @@ export function issueService(db: Db) {
           await completeTerminalCaseHandoffsForIssue(tx, { companyId: updated.companyId, issueId: updated.id,
             publications: activityPublications });
         }
-        if (workspaceSelectionActor && updated.workspaceBindingRevision !== receiptExisting.workspaceBindingRevision) {
+        if (explicitWorkspaceFieldsChanged && workspaceSelectionActor && updated.workspaceBindingRevision !== receiptExisting.workspaceBindingRevision) {
           await executionWorkspaceService(db).assertTaskWorkspaceUpdateAccess({
             task: updated, actor: workspaceSelectionActor,
           }, tx);

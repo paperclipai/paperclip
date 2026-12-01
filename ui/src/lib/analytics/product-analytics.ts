@@ -218,9 +218,7 @@ type State = {
   config: BrowserAnalyticsConfig;
   client: ProductAnalyticsClient | null;
   cancelSchedule: (() => void) | null;
-  pendingClient: ProductAnalyticsClient | null;
   loading: boolean;
-  optedOut: boolean;
   queued: QueuedProductEvent[];
 };
 
@@ -235,6 +233,16 @@ const MAX_QUEUED_PRODUCT_EVENTS = 50;
 let state: State | null = null;
 let wantedUser: ProductAnalyticsUser | null = null;
 let identifiedUserId: string | null = null;
+
+function createAnalyticsState(config: BrowserAnalyticsConfig): State {
+  return {
+    config,
+    client: null,
+    cancelSchedule: null,
+    loading: false,
+    queued: [],
+  };
+}
 
 function applyIdentity(client: ProductAnalyticsClient, config: BrowserAnalyticsConfig) {
   const user = wantedUser;
@@ -268,7 +276,7 @@ function sendProductEvent(client: ProductAnalyticsClient, queued: QueuedProductE
 
 export function captureProductAnalyticsEvent(event: string, properties: Record<string, string> = {}): void {
   const current = state;
-  if (!current || current.optedOut) return;
+  if (!current) return;
   const queued = { event, properties: { ...properties }, timestamp: new Date() };
   if (current.client) {
     sendProductEvent(current.client, queued);
@@ -277,14 +285,15 @@ export function captureProductAnalyticsEvent(event: string, properties: Record<s
   if (current.queued.length < MAX_QUEUED_PRODUCT_EVENTS) current.queued.push(queued);
 }
 
-function optOut(client: ProductAnalyticsClient) {
-  client.opt_out_capturing?.();
-  client.stopSessionRecording?.();
-}
-
 function optIn(client: ProductAnalyticsClient, config: BrowserAnalyticsConfig) {
   client.opt_in_capturing?.();
   if (config.replayEnabled) client.startSessionRecording?.();
+}
+
+function flushQueuedProductEvents(current: State, client: ProductAnalyticsClient) {
+  const queued = current.queued;
+  current.queued = [];
+  for (const event of queued) sendProductEvent(client, event);
 }
 
 function initialize(current: State, client: ProductAnalyticsClient) {
@@ -294,9 +303,7 @@ function initialize(current: State, client: ProductAnalyticsClient) {
   client.register(superProperties(config));
   current.client = client;
   applyIdentity(client, config);
-  const queued = current.queued;
-  current.queued = [];
-  for (const event of queued) sendProductEvent(client, event);
+  flushQueuedProductEvents(current, client);
 }
 
 /**
@@ -308,27 +315,8 @@ export function startProductAnalytics(
   config: BrowserAnalyticsConfig,
   options: ProductAnalyticsOptions,
 ): void {
-  if (state) {
-    if (!state.optedOut) return;
-    state.optedOut = false;
-    if (state.client) {
-      optIn(state.client, state.config);
-    } else if (state.pendingClient) {
-      const client = state.pendingClient;
-      state.pendingClient = null;
-      initialize(state, client);
-    }
-    return;
-  }
-  const current: State = {
-    config,
-    client: null,
-    pendingClient: null,
-    cancelSchedule: null,
-    loading: false,
-    optedOut: false,
-    queued: [],
-  };
+  if (state) return;
+  const current = createAnalyticsState(config);
   state = current;
   const load = options.load ?? loadPostHog;
   current.cancelSchedule = options.schedule(() => {
@@ -338,11 +326,10 @@ export function startProductAnalytics(
     cancel?.();
     if (state !== current || current.loading) return;
     current.loading = true;
-    load(config)
+    load(current.config)
       .then((client) => {
         if (state !== current) return;
-        if (current.optedOut) current.pendingClient = client;
-        else initialize(current, client);
+        initialize(current, client);
       })
       .catch(() => {
         // Analytics must never break the board. A failed script load leaves it
@@ -374,40 +361,9 @@ export function resetProductAnalyticsIdentity(): void {
  * through `setProductAnalyticsUser(null)`.
  */
 export function cancelPendingProductAnalytics(): void {
-  if (!state || state.client || state.pendingClient || state.loading) return;
+  if (!state || state.client || state.loading) return;
   state.cancelSchedule?.();
   state = null;
-}
-
-function stopProductAnalytics(): void {
-  if (!state) return;
-  if (!state.client && !state.pendingClient && !state.loading) {
-    state.cancelSchedule?.();
-    state = null;
-    return;
-  }
-  state.optedOut = true;
-  state.queued = [];
-  if (state.client) optOut(state.client);
-}
-
-export function syncProductAnalytics(
-  config: BrowserAnalyticsConfig,
-  consent: "granted" | "denied" | "ask",
-  options: ProductAnalyticsOptions & { immediate?: boolean },
-): () => void {
-  if (consent !== "granted") {
-    stopProductAnalytics();
-    return () => undefined;
-  }
-  const schedule: ProductAnalyticsOptions["schedule"] = options.immediate
-    ? (start) => {
-        start();
-        return () => undefined;
-      }
-    : options.schedule;
-  startProductAnalytics(config, { ...options, schedule });
-  return cancelPendingProductAnalytics;
 }
 
 export function resetProductAnalyticsForTest(): void {

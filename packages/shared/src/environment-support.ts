@@ -60,7 +60,7 @@ export interface EnvironmentProviderCapability {
 
 export interface EnvironmentCapabilities {
   /** Namespaced plugin driver keys that can host a login on a saved agent. */
-  loginPtyDrivers?: Record<string, { supportsLoginPty: boolean; supportsCodexLogin?: boolean }>;
+  loginPtyDrivers?: Record<string, { supportsLoginPty: boolean; loginAdapters: string[] }>;
   adapters: AdapterEnvironmentSupport[];
   drivers: Record<EnvironmentDriver, EnvironmentSupportStatus>;
   sandboxProviders: Record<SandboxEnvironmentProvider, EnvironmentProviderCapability>;
@@ -203,14 +203,18 @@ export function getEnvironmentCapabilities(
   };
 }
 
+export function environmentLoginRequiresAgent(environment: { driver: string } | null | undefined): boolean {
+  return environment?.driver === "plugin";
+}
+
 /** Shared presentation rule for both temporary sandboxes and existing computers. */
 export function environmentSupportsLoginPty(environment: { driver: string; config: Record<string, unknown> } | null | undefined, capabilities: EnvironmentCapabilities | null | undefined, adapterType?: string): boolean {
   if (!environment || !capabilities) return false;
   if (environment.driver === "sandbox") return typeof environment.config.provider === "string" && capabilities.sandboxProviders[environment.config.provider]?.supportsLoginPty === true;
-  if (environment.driver === "plugin") {
+  if (environmentLoginRequiresAgent(environment)) {
     const driver = capabilities.loginPtyDrivers?.[`${environment.config.pluginKey}:${environment.config.driverKey}`];
     return driver?.supportsLoginPty === true
-      && (adapterType === undefined || adapterType === "claude_local" || (adapterType === "codex_local" && driver.supportsCodexLogin === true));
+      && (adapterType === undefined ? driver.loginAdapters.length > 0 : driver.loginAdapters.includes(adapterType));
   }
   return false;
 }

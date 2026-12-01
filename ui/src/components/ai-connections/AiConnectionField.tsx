@@ -1,4 +1,6 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { AnimatePresence, MotionConfig, motion, useIsPresent, useReducedMotion } from "motion/react";
+import { CARD_ENTER, CARD_EXIT } from "../onboarding/onboarding-motion";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   aiConnectionBindingSchema,
@@ -29,6 +31,36 @@ import {
 } from "@/components/ui/dialog";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+
+function AccountDialogBody({ view, children }: { view: string; children: ReactNode }) {
+  const body = useRef<HTMLDivElement>(null);
+  const [height, setHeight] = useState<number>();
+  const reduced = useReducedMotion();
+  useLayoutEffect(() => {
+    const element = body.current;
+    if (!element) return;
+    const measure = () => setHeight(element.offsetHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  return <motion.div initial={false} animate={{ height: height ?? "auto" }}
+    transition={reduced ? { duration: 0 } : CARD_ENTER}>
+    <div ref={body} className="relative">
+      <AnimatePresence initial={false} mode="popLayout">
+        <motion.div key={view} initial={{ opacity: 0 }} animate={{ opacity: 1 }}
+          exit={{ opacity: 0, transition: CARD_EXIT }} transition={CARD_ENTER}>
+          <AccountDialogView>{children}</AccountDialogView>
+        </motion.div>
+      </AnimatePresence>
+    </div>
+  </motion.div>;
+}
+
+function AccountDialogView({ children }: { children: ReactNode }) {
+  return <div inert={!useIsPresent()}>{children}</div>;
+}
 
 export function aiProviderForAdapter(
   adapterType: string,
@@ -86,6 +118,16 @@ export function AiConnectionField({
   const [pendingAdoption, setPendingAdoption] = useState<AiRuntimeConnectionBinding>();
   const [connecting, setConnecting] = useState(false);
   const [advancedSetup, setAdvancedSetup] = useState(false);
+  const viewGeneration = useRef(0);
+  const generation = viewGeneration.current;
+  const showSetup = (advanced: boolean) => {
+    viewGeneration.current++;
+    setAdvancedSetup(advanced);
+  };
+  const closeConnection = () => {
+    viewGeneration.current++;
+    setConnecting(false);
+  };
   const [reconnecting, setReconnecting] = useState<AiManagedConnectionSummary>();
   const [allAgents, setAllAgents] = useState(true);
   const [savedAccount, setSavedAccount] = useState<{ connectionId: string; grantId: string; method: AiAuthMethod }>();
@@ -116,13 +158,13 @@ export function AiConnectionField({
     onSuccess: async (result) => {
       await client.invalidateQueries({ queryKey: ["ai-connections", companyId] });
       changeBinding({ provider: provider!, method: result.method, mode: "responsible_user" });
-      setConnecting(false);
+      closeConnection();
     },
   });
   const openConnection = (reconnect?: AiManagedConnectionSummary) => {
     returnFocus.current = document.activeElement as HTMLElement;
     setReconnecting(reconnect);
-    setAdvancedSetup(!reconnect && (preferAdvanced || provider === "openrouter"));
+    showSetup(!reconnect && (preferAdvanced || provider === "openrouter"));
     setAllAgents(accounts.data?.canManageConnections ?? false);
     setSavedAccount(undefined);
     selectDefault.reset();
@@ -220,29 +262,30 @@ export function AiConnectionField({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      <Dialog open={connecting} onOpenChange={(open) => { if (!selectDefault.isPending) setConnecting(open); }}>
-        <DialogContent className={cn("max-h-(--sz-85vh) overflow-y-auto sm:max-w-2xl", ANALYTICS_MASK_CLASS)} onCloseAutoFocus={restoreFocus}>
-          <DialogHeader>
-            <DialogTitle>{reconnecting ? "Reconnect account" : "Connect account"}</DialogTitle>
-            <DialogDescription>
-              {advancedSetup ? "Choose a provider connection for this agent." : reconnecting ? "Sign in again to repair your current default account. Its agent access stays the same." : "This account will become your default for this provider. Your tasks will use it; other users keep their own default."}
+      <Dialog open={connecting} onOpenChange={(open) => { if (!open && !selectDefault.isPending) closeConnection(); }}>
+        <DialogContent className={cn("max-h-(--sz-85vh) overflow-y-auto scrollbar-none connect-account-dialog gap-6 p-6 sm:max-w-2xl sm:p-10", ANALYTICS_MASK_CLASS)} onCloseAutoFocus={restoreFocus}>
+          <DialogHeader className="items-center gap-1 text-center sm:text-center">
+            <DialogTitle className="text-2xl font-normal text-foreground">{reconnecting ? "Reconnect account" : "Connect account"}</DialogTitle>
+            <DialogDescription className="text-base leading-relaxed">
+              {advancedSetup ? "Choose a provider connection for this agent." : reconnecting ? "Sign in again to repair your current default account. Its agent access stays the same." : <>This account will become your default for this provider.<br />Your tasks will use it. Other users keep their own default.</>}
             </DialogDescription>
           </DialogHeader>
+          <MotionConfig reducedMotion="user">
+          <AccountDialogBody view={advancedSetup ? "advanced" : "account"}>
           {advancedSetup ? <AiProviderSetup
+            providerGrid
+            hideProviderHeading
             companyId={companyId} agentId={agentId} environmentId={environmentId}
             advancedOnly={preferAdvanced}
             initialProtocol={adapterType === "claude_local" ? "messages" : adapterType === "codex_local" ? "responses" : "chat"}
-            onCancel={() => preferAdvanced ? setConnecting(false) : setAdvancedSetup(false)}
+            onCancel={() => preferAdvanced ? closeConnection() : showSetup(false)}
             onComplete={binding => {
+              if (generation !== viewGeneration.current) return;
               void client.invalidateQueries({ queryKey: ["ai-connections", companyId] });
-              setConnecting(false);
+              closeConnection();
               changeBinding(binding);
             }}
           /> : <>
-          {!reconnecting && !savedAccount && <label className="flex items-center gap-2 text-sm">
-            <Checkbox checked={allAgents} disabled={!accounts.data?.canManageConnections} onCheckedChange={(checked) => setAllAgents(checked === true)} />
-            Allow all agents in this company to use this account for my tasks
-          </label>}
           {savedAccount ? <div className="space-y-4">
             {selectDefault.error ? <>
               <p role="alert" className="text-sm text-destructive">{describeError(selectDefault.error).body}</p>
@@ -250,6 +293,16 @@ export function AiConnectionField({
             </> : <p role="status" className="text-sm text-muted-foreground">Selecting your default account…</p>}
           </div> :
           <AiConnectionCredentialStep
+            defaultAccountDialog
+            onOtherModels={reconnecting ? undefined : () => showSetup(true)}
+            defaults={!reconnecting && <label className="flex items-center gap-2 text-sm">
+            <Checkbox checked={allAgents} disabled={!accounts.data?.canManageConnections} onCheckedChange={(checked) => setAllAgents(checked === true)} />
+            Allow all agents in this company to use this account for my tasks
+          </label>}
+            advancedProviders={!reconnecting && provider !== "anthropic" && provider !== "openai" && <details>
+              <summary className="cursor-pointer text-sm text-muted-foreground">Advanced providers</summary>
+              <Button type="button" variant="ghost" onClick={() => showSetup(true)}>Choose another provider or gateway</Button>
+            </details>}
             companyId={companyId}
             provider={provider}
             initialMethod={reconnecting?.method ?? method}
@@ -261,17 +314,17 @@ export function AiConnectionField({
             allAgents={allAgents}
             environmentId={environmentId}
             loginAgentId={agentId}
-            onCancel={() => setConnecting(false)}
+            onCancel={() => closeConnection()}
             onComplete={(result) => {
+              if (generation !== viewGeneration.current) return;
               setSavedAccount(result);
               selectDefault.mutate(result);
             }}
           />}
-          {!reconnecting && !savedAccount && <details>
-            <summary className="cursor-pointer text-sm text-muted-foreground">Advanced providers</summary>
-            <Button type="button" variant="ghost" onClick={() => setAdvancedSetup(true)}>Choose another provider or gateway</Button>
-          </details>}
+
           </>}
+          </AccountDialogBody>
+          </MotionConfig>
         </DialogContent>
       </Dialog>
     </div>

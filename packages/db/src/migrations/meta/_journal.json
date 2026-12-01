@@ -3564,6 +3564,20 @@
       "when": 1795635927842,
       "tag": "0510_clear_speedball",
       "breakpoints": true
+    },
+    {
+      "idx": 511,
+      "version": "7",
+      "when": 1796075417353,
+      "tag": "0511_simple_the_hunter",
+      "breakpoints": true
+    },
+    {
+      "idx": 512,
+      "version": "7",
+      "when": 1796072868844,
+      "tag": "0512_stormy_the_hood",
+      "breakpoints": true
     }
   ]
 }

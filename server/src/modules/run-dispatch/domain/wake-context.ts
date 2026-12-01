@@ -196,8 +196,14 @@ export function allowsDependencyBlockedWake(
   interactionWakeReasons: ReadonlySet<string>,
   verifiedBlockerStall: boolean,
   verifiedInteractionResponse = false,
+  verifiedIssueMonitor = false,
 ): boolean {
-  return allowsIssueInteractionWake(contextSnapshot, interactionWakeReasons) || verifiedBlockerStall || verifiedInteractionResponse;
+  return (
+    allowsIssueInteractionWake(contextSnapshot, interactionWakeReasons) ||
+    verifiedBlockerStall ||
+    verifiedInteractionResponse ||
+    verifiedIssueMonitor
+  );
 }
 
 export function isResolvedInteractionContinuationWakeContext(contextSnapshot: unknown): boolean {

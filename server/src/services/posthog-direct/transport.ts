@@ -11,6 +11,7 @@ import {
   getResolvedCloudTrialInferenceEnabled,
   onCloudTrialInferenceCohortChange,
 } from "../cloud-posthog-cohort.js";
+import { onCloudRuntimeIdentityChange } from "../cloud-runtime-identity.js";
 import {
   buildCloudDirectEvent,
   buildPostHogDirectEvent,
@@ -103,6 +104,8 @@ export function createPostHogDirectTransport(
   let clientPromise: Promise<PostHogNodeClient> | null = null;
   let pendingAnnouncement: { startup: WorkspaceStartup; occurredAt: string } | null = null;
   let announcedCohort: boolean | null = null;
+  let announcedIdentity: { stackSlug: string | null; primaryHost: string | null } | null = null;
+  let latestIdentity: { stackSlug: string; primaryHost: string } | null = null;
   let explicitCloudTrialInferenceEnabled: boolean | null = null;
 
   const effectiveCloudTrialInferenceEnabled = (): boolean =>
@@ -134,6 +137,59 @@ export function createPostHogDirectTransport(
   const unsubscribeCohortChange = onCloudTrialInferenceCohortChange((enabled) => {
     if (explicitCloudTrialInferenceEnabled !== null) return;
     syncWorkspaceGroupCohort(enabled);
+  });
+
+  const identifyWorkspaceGroup = (
+    client: PostHogNodeClient,
+    activeConfig: CloudPostHogConfig,
+    identity: { stackSlug: string | null; primaryHost: string | null },
+  ) => {
+    client.groupIdentify({
+      groupType: POSTHOG_WORKSPACE_GROUP_TYPE,
+      groupKey: activeConfig.stackId,
+      disableGeoip: true,
+      properties: {
+        stack_slug: identity.stackSlug,
+        primary_host: identity.primaryHost,
+        environment: activeConfig.environment,
+        cloud_trial_inference_enabled: activeConfig.cloudTrialInferenceEnabled,
+        cloud_trial_inference_cohort: cloudTrialInferenceCohort(activeConfig.cloudTrialInferenceEnabled),
+      },
+    });
+  };
+
+  const syncWorkspaceGroupIdentity = (stackId: string, stackSlug: string, primaryHost: string) => {
+    if (stackId !== config.stackId) return;
+    // Always record the latest claimed identity so an in-flight or retried
+    // startup announcement uses it instead of stale warm-pool values.
+    latestIdentity = { stackSlug, primaryHost };
+    if (
+      !announcedIdentity ||
+      (announcedIdentity.stackSlug === stackSlug && announcedIdentity.primaryHost === primaryHost) ||
+      !clientPromise
+    ) {
+      return;
+    }
+    announcedIdentity = { stackSlug, primaryHost };
+    const activeConfig = currentConfig();
+    void clientPromise
+      .then(async (client) => {
+        identifyWorkspaceGroup(client, activeConfig, { stackSlug, primaryHost });
+        await client.flush();
+      })
+      .catch(() => {
+        // Best-effort analytics must never interrupt Cloud runtime identity claims.
+      });
+  };
+
+  const unsubscribeIdentityChange = onCloudRuntimeIdentityChange((identity) => {
+    let primaryHost: string;
+    try {
+      primaryHost = new URL(identity.canonicalOrigin).hostname;
+    } catch {
+      return;
+    }
+    syncWorkspaceGroupIdentity(identity.stackId, identity.stackSlug, primaryHost);
   });
 
   const currentConfig = (): CloudPostHogConfig => {
@@ -175,19 +231,13 @@ export function createPostHogDirectTransport(
     { startup, occurredAt }: { startup: WorkspaceStartup; occurredAt: string },
   ) {
     const activeConfig = currentConfig();
+    const identity = latestIdentity ?? {
+      stackSlug: startup.stackSlug,
+      primaryHost: startup.primaryHost,
+    };
     announcedCohort = activeConfig.cloudTrialInferenceEnabled;
-    client.groupIdentify({
-      groupType: POSTHOG_WORKSPACE_GROUP_TYPE,
-      groupKey: activeConfig.stackId,
-      disableGeoip: true,
-      properties: {
-        stack_slug: startup.stackSlug,
-        primary_host: startup.primaryHost,
-        environment: activeConfig.environment,
-        cloud_trial_inference_enabled: activeConfig.cloudTrialInferenceEnabled,
-        cloud_trial_inference_cohort: cloudTrialInferenceCohort(activeConfig.cloudTrialInferenceEnabled),
-      },
-    });
+    announcedIdentity = { ...identity };
+    identifyWorkspaceGroup(client, activeConfig, identity);
     capture(
       client,
       buildWorkspaceStartedEvent(
@@ -312,6 +362,7 @@ export function createPostHogDirectTransport(
 
     async shutdown(): Promise<void> {
       unsubscribeCohortChange();
+      unsubscribeIdentityChange();
       if (!clientPromise) return;
       const client = await clientPromise.catch(() => null);
       if (!client) return;

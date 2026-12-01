@@ -473,10 +473,19 @@ All browser error reports, including global promise rejections, include:
 - `browser_build_mode`: `development` or `production`, from the loaded bundle.
 - `browser_rejection_kind`: the primitive type of an unhandled rejected value
   (or `null`). The diagnostic does not read object properties or copy the value.
+- `browser_thrown_kind`: for an uncaught error that reaches `window.onerror`,
+  `error` (an `Error` with stack frames), `error_stackless` (an `Error` with no
+  frames), or the primitive type of a thrown non-`Error` value. A thrown string
+  has no stack, so Sentry shows only the frame where the browser reported it,
+  such as React's event dispatch. The diagnostic does not copy the value.
 - `browser_state`: document readiness, visibility, and a boolean indicating
   the `translated-ltr` or `translated-rtl` root class used by browser translation.
   The marker is evidence of DOM translation, not proof of the error's cause;
   its absence does not exclude other translators or DOM-changing extensions.
+  `automation` is `true` when `navigator.webdriver` reports a WebDriver-controlled
+  browser. A value of `false` does not prove that a person was using the page.
+  `error` means at least one stack line has the shape of a V8, Firefox, or
+  Safari frame; message text alone does not count.
 
 Boundary state is captured at the failure, before asynchronous reporting.
 Global reports without that snapshot read document state before sending.
@@ -495,6 +504,17 @@ setup is complete, the page reports "Can't find variable: __firefox__" or
 Paperclip code defines or reads `__firefox__`, so these errors do not come
 from Paperclip. The built-in `ignoreErrors` option drops them. All other
 errors from the same browser are still sent.
+
+The browser also does not send an error that a browser extension's own script
+threw. The built-in `denyUrls` option lists the extension URL schemes
+(`chrome-extension://`, `moz-extension://`, `safari-extension://`,
+`safari-web-extension://`, and `ms-browser-extension://`) and the Jam
+bug-capture extension's script URL (`webpack://jam-extension/`), which Jam
+reports instead of an extension URL. Sentry compares only the innermost stack
+frame that has a real file name, so an error that Paperclip code throws is
+still sent when an extension frame is lower on the same stack. Jam's
+navigation listener can throw "RangeError: Invalid string length" when its
+recorded network events become too large to serialize.
 
 ### Fail-open behavior
 

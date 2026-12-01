@@ -183,6 +183,7 @@ export async function stageManagedCodexCredential(input: {
   sourcePath?: string;
   /** Extra sibling credential/log paths covered by this lease's durable cleanup intent and crash quarantine. */
   additionalCleanupPaths?: readonly string[];
+  validateDocument?: (bytes: Buffer) => void;
 }): Promise<ManagedCodexCredentialLease> {
   const home = await resolvePrivateAgentHome(input.agentHomeDirectory);
   // Join an older failed close before claiming the next generation. This
@@ -233,6 +234,7 @@ async function stageClaimedManagedCodexCredential(
     environment?: NodeJS.ProcessEnv;
     sourcePath?: string;
     additionalCleanupPaths?: readonly string[];
+    validateDocument?: (bytes: Buffer) => void;
   },
   home: string,
   ownerGeneration: CredentialLeaseGeneration,
@@ -310,6 +312,7 @@ async function stageClaimedManagedCodexCredential(
     : await readManagedCredential(input.sourcePath!);
   try {
     validateCredentialDocument(credential);
+    input.validateDocument?.(credential);
     // As with API-key mode, an intent-publication failure occurs before any
     // credential mutation and therefore needs no process-only quarantine.
     await createCredentialCleanupIntent(intentPath, home);
@@ -797,7 +800,7 @@ function boundedInlineCredential(value: string): Buffer {
   return bytes;
 }
 
-async function readManagedCredential(sourcePath: string): Promise<Buffer> {
+export async function readManagedCredential(sourcePath: string): Promise<Buffer> {
   let handle: FileHandle;
   try {
     handle = await open(
