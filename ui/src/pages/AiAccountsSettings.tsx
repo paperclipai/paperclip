@@ -1,16 +1,20 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bot, ChevronRight, KeyRound, Monitor, Plus, RefreshCw } from "lucide-react";
 import {
   aiConnectionCatalogSlug,
+  CURRENT_AGENT_MODELS,
   aiProviderSetupPreset,
   type AiManagedConnectionSummary,
 } from "@paperclipai/shared";
 import { aiConnectionsApi } from "@/api/ai-connections";
+import { costsApi } from "@/api/costs";
+import { defaultModelsApi } from "@/api/default-models";
 import { describeError } from "@/api/errors";
 import { AiProviderSetup } from "@/components/ai-connections/AiProviderSetup";
 import { AI_PROVIDERS } from "@/components/ai-connections/model";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { SettingsGroup, SettingsPage, SettingsPageHeader, SettingsRow } from "@/components/settings/SettingsGroup";
 import { Button } from "@/components/ui/button";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
@@ -18,6 +22,8 @@ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { Link, useParams, useSearchParams } from "@/lib/router";
 import { AiConnectionUsagePanel } from "@/components/ai-connections/AiConnectionUsagePanel";
 import { AGENT_DEFAULTS_SETTINGS_PATH } from "@/pages/ai-accounts-href";
+import { queryKeys } from "@/lib/queryKeys";
+import { currentWeekRange, describeWeekUsage, summarizeUsageByProvider } from "@/lib/settings-usage";
 import { cn } from "@/lib/utils";
 import { AppLogo } from "@/pages/apps/AppLogo";
 
@@ -289,6 +295,24 @@ export function AiProviderPanel({ companyId, page }: { companyId: string; page: 
     setFlow(null);
   };
   const list = (accounts.data?.connections ?? []).filter(page.matches);
+  const defaults = useQuery({
+    queryKey: ["default-models", companyId],
+    queryFn: () => defaultModelsApi.get(companyId),
+    enabled: list.length > 0,
+  });
+  const provider = page.setup.initialProvider;
+  const weekRange = useMemo(() => currentWeekRange(), []);
+  const week = useQuery({
+    queryKey: queryKeys.usageByProvider(companyId, weekRange.from, weekRange.to),
+    queryFn: () => costsApi.byProvider(companyId, weekRange.from, weekRange.to),
+    enabled: !!provider,
+    staleTime: 10_000,
+  });
+  const weekUsage = provider ? summarizeUsageByProvider(week.data).get(provider) : undefined;
+  const showWeek = week.isSuccess && (provider === "anthropic" || provider === "openai" || !!weekUsage);
+  const providerDefaults = defaults.data?.defaults.filter((row) =>
+    row.configured && list.some((account) => account.id === row.connectionId && account.grantId === row.grantId),
+  ) ?? [];
   const currentUserId = accounts.data?.currentUserId;
   const canManage = accounts.data?.canManageConnections ?? false;
   const canReconnect = (account: AiManagedConnectionSummary) =>
@@ -296,20 +320,14 @@ export function AiProviderPanel({ companyId, page }: { companyId: string; page: 
   const checkedAt = accounts.dataUpdatedAt ? new Date(accounts.dataUpdatedAt) : null;
 
   return (
-    <div className="max-w-4xl space-y-8">
-      <div className="space-y-1">
-        <div className="flex items-center gap-2">
-          <span aria-hidden="true">{page.icon}</span>
-          <h1 className="text-lg font-semibold">{page.title}</h1>
-        </div>
-        <p className="text-sm text-muted-foreground">{page.subtitle}</p>
-      </div>
+    <SettingsPage>
+      <SettingsPageHeader title={page.title} description={page.subtitle} />
 
-      <section aria-labelledby="ai-provider-signed-in" className="space-y-3">
+      <section aria-labelledby="ai-provider-signed-in" className="flex flex-col gap-3">
         <div className="flex items-center gap-3">
-          <h2 id="ai-provider-signed-in" className="flex-1 text-sm font-medium">Signed in</h2>
-          {checkedAt ? <span className="text-xs text-muted-foreground">{accounts.isFetching ? "Checking…" : `Checked ${checkedAt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`}</span> : null}
-          <Button variant="outline" size="sm" disabled={accounts.isFetching} onClick={() => void accounts.refetch()}>Refresh</Button>
+          <h2 id="ai-provider-signed-in" className="flex-1 text-(length:--sz-15px) font-medium">Signed in</h2>
+          {checkedAt ? <span className="text-compact text-muted-foreground">{accounts.isFetching ? "Checking…" : `Checked ${checkedAt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`}</span> : null}
+          <Button variant="outline" size="sm" className="text-compact" disabled={accounts.isFetching} onClick={() => void accounts.refetch()}>Refresh</Button>
         </div>
         {notice && !flow ? <p role="status" className="text-sm text-muted-foreground">{notice}</p> : null}
         {accounts.isPending || accountsView.kind === "reconnecting" ? (
@@ -317,48 +335,53 @@ export function AiProviderPanel({ companyId, page }: { companyId: string; page: 
         ) : accountsView.kind === "error" ? (
           <QueryErrorState size="inline" error={accounts.error} action="load AI accounts" onRetry={accountsView.retry} retrying={accountsView.isFetching} />
         ) : (
-          <div className="grid gap-3 md:grid-cols-2">
+          <div className="flex flex-col gap-3">
             {list.map((account) => {
               const status = STATUS[account.status];
               return (
-                <div key={`${account.id}:${account.grantId}`} className={cn("flex flex-col gap-3 rounded-lg border border-border p-4", account.isDefault && account.status === "connected" && "bg-muted/40")}>
+                <div key={`${account.id}:${account.grantId}`} className="flex flex-col gap-3 rounded-xl border border-input bg-muted/40 p-5">
                   <div className="flex items-start gap-3">
                     <div className="min-w-0 flex-1">
-                      <p className="flex flex-wrap items-center gap-x-2 text-sm">
+                      <p className="flex flex-wrap items-center gap-x-2 text-(length:--sz-15px)">
                         <span className={cn("font-medium text-foreground", ANALYTICS_MASK_CLASS)}>{account.name}</span>
-                        {account.isDefault ? <span className={cn("text-xs", account.status === "connected" ? "text-(--status-task-done)" : "text-muted-foreground")}>{account.status === "connected" ? "In use" : "Default, not working"}</span> : null}
+                        {account.isDefault ? <span className={account.status === "connected" ? "font-mono text-micro uppercase tracking-eyebrow text-(--rf-held)" : "text-compact text-muted-foreground"}>{account.status === "connected" ? "In use" : "Default, not working"}</span> : null}
                       </p>
-                      <p className={cn("text-xs text-muted-foreground", ANALYTICS_MASK_CLASS)}>
-                        {providerLine(account)}{account.accountLabel ? ` · ${account.accountLabel}` : ""} · {account.ownership === "shared" ? "Shared with all agents" : `Personal${account.ownerName ? ` · ${account.ownerName}` : ""}`}
+                      <p className={cn("flex flex-wrap items-baseline gap-x-2 text-compact text-muted-foreground", ANALYTICS_MASK_CLASS)}>
+                        <span>{providerLine(account)}{account.accountLabel ? ` · ${account.accountLabel}` : ""}</span>
+                        <span className="font-mono text-micro uppercase tracking-eyebrow" title={account.ownership === "shared" ? "Shared with all agents" : undefined}>
+                          {account.ownership === "shared" ? "Shared" : "Personal"}
+                          {account.ownership === "shared" && <span className="sr-only"> with all agents</span>}
+                        </span>
+                        {account.ownership === "personal" && account.ownerName ? <span>{account.ownerName}</span> : null}
                       </p>
                     </div>
-                    <span className={cn("text-xs", status.tone)}>{status.label}</span>
+                    <span className={cn("text-compact", account.status === "needs_attention" ? "text-(--rf-held)" : status.tone)}>{status.label}</span>
                   </div>
-                  {account.status === "connected" && account.usageProbeSupported ? <AiConnectionUsagePanel account={account} /> : null}
+                  {account.status === "connected" && account.usageProbeSupported ? <AiConnectionUsagePanel account={account} compact /> : null}
                   <div className="flex flex-wrap items-center gap-1">
                     {!account.isDefault && account.canSetDefault && account.status === "connected" ? (
-                      <Button variant="ghost" size="sm" disabled={setDefault.isPending} onClick={() => setDefault.mutate(account)}>Use by default</Button>
+                      <Button variant="ghost" size="sm" className="text-compact" disabled={setDefault.isPending} onClick={() => setDefault.mutate(account)}>Use by default</Button>
                     ) : null}
                     {canReconnect(account) ? (
-                      <Button variant={account.status === "connected" ? "ghost" : "outline"} size="sm" onClick={() => { setNotice(null); setFlow({ kind: "reconnect", account }); }}>
+                      <Button variant="ghost" size="sm" className="text-compact" onClick={() => { setNotice(null); setFlow({ kind: "reconnect", account }); }}>
                         <RefreshCw className="size-3.5" aria-hidden="true" />Reconnect
                       </Button>
                     ) : null}
-                    <Button variant="ghost" size="sm" asChild><Link to={`/apps/${account.id}/permissions`}>Manage</Link></Button>
+                    <Button variant="ghost" size="sm" className="text-compact" asChild><Link to={`/apps/${account.id}/permissions`}>Manage</Link></Button>
                   </div>
                 </div>
               );
             })}
             {list.length === 0 ? (
-              <div className="flex flex-col items-start gap-1 rounded-lg border border-dashed border-border p-4 md:col-span-2">
-                <p className="text-sm text-foreground">No {page.title} account yet</p>
-                <p className="text-xs text-muted-foreground">Add one below. New accounts are shared with every agent unless you change it.</p>
+              <div className="flex flex-col items-start gap-2 rounded-xl border border-dashed border-input p-5">
+                <p className="font-mono text-micro uppercase tracking-eyebrow text-muted-foreground">No accounts yet</p>
+                <p className="text-compact text-muted-foreground">Add one below. New accounts are shared with every agent unless you change it.</p>
               </div>
             ) : null}
           </div>
         )}
         {flow ? (
-          <section aria-label={flow.kind === "reconnect" ? `Reconnect ${flow.account.name}` : `Add ${page.title} account`} className="rounded-lg border border-border p-5">
+          <section aria-label={flow.kind === "reconnect" ? `Reconnect ${flow.account.name}` : `Add ${page.title} account`} className="rounded-xl border border-border p-5">
             {flow.kind === "reconnect" ? (
               <AiProviderSetup key={`reconnect:${flow.account.id}`} companyId={companyId} reconnect={flow.account}
                 onCancel={() => setFlow(null)} onComplete={() => finish(`${flow.account.name} is reconnected.`)} />
@@ -369,12 +392,33 @@ export function AiProviderPanel({ companyId, page }: { companyId: string; page: 
           </section>
         ) : (
           <button type="button" onClick={() => { setNotice(null); setFlow({ kind: "connect", title: page.title, setup: page.setup }); }}
-            className="flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-dashed border-border text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
+            className="flex h-11 w-full items-center justify-center gap-2 rounded-xl border border-dashed border-input text-compact text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
             <Plus className="size-4" aria-hidden="true" />Add account
           </button>
         )}
         {setDefault.error ? <p role="alert" className="text-sm text-destructive">{describeError(setDefault.error).body}</p> : null}
       </section>
-    </div>
+      {showWeek || providerDefaults.length > 0 ? (
+        <SettingsGroup title="In Paperclip">
+          {providerDefaults.map((row) => (
+            <SettingsRow
+              key={row.category}
+              label="Default model"
+              description={row.category === "everyday" ? "Everyday agents" : "Light jobs"}
+            >
+              <span className="text-compact">{CURRENT_AGENT_MODELS.find((model) => model.id === row.model)?.label ?? row.model}</span>
+              <Button variant="ghost" size="sm" className="text-compact" asChild>
+                <Link to={AGENT_DEFAULTS_SETTINGS_PATH}>Agent defaults</Link>
+              </Button>
+            </SettingsRow>
+          ))}
+          {showWeek ? (
+            <SettingsRow label="This week">
+              <span className="text-compact tabular-nums text-muted-foreground">{describeWeekUsage(weekUsage)}</span>
+            </SettingsRow>
+          ) : null}
+        </SettingsGroup>
+      ) : null}
+    </SettingsPage>
   );
 }
