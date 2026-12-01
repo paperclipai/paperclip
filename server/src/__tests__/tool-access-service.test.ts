@@ -13894,7 +13894,19 @@ describeEmbeddedPostgres("tool access service", () => {
     );
   });
 
-  it("supports confidential DCR clients without exposing their registration secret", async () => {
+  it.each([
+    {
+      requestedMethod: "client_secret_basic",
+      // Supabase's live response omits the auth method it accepted.
+      registeredMethod: undefined,
+      effectiveMethod: "client_secret_basic",
+    },
+    {
+      requestedMethod: "none",
+      registeredMethod: "client_secret_post",
+      effectiveMethod: "client_secret_post",
+    },
+  ])("uses $effectiveMethod when DCR requested $requestedMethod", async ({ requestedMethod, registeredMethod, effectiveMethod }) => {
     vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SUPABASE_CLIENT_ID", "");
     vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SUPABASE_CLIENT_SECRET", "");
     vi.stubEnv("PAPERCLIP_TOOL_OAUTH_CLIENT_ID", "");
@@ -13939,7 +13951,7 @@ describeEmbeddedPostgres("tool access service", () => {
               "https://api.supabase.com/platform/oauth/apps/register",
             code_challenge_methods_supported: ["S256"],
             token_endpoint_auth_methods_supported: [
-              "client_secret_basic",
+              requestedMethod,
               "client_secret_post",
             ],
           });
@@ -13950,25 +13962,30 @@ describeEmbeddedPostgres("tool access service", () => {
             unknown
           >;
           expect(requestBody.token_endpoint_auth_method).toBe(
-            "client_secret_basic",
+            requestedMethod,
           );
           return mcpHttpResponse({
             client_id: "supabase-dcr-client",
             client_secret: "supabase-dcr-secret",
             redirect_uris: [redirectUri],
-            // Supabase's live DCR response intentionally omits the request
-            // metadata it accepted and returns only client material + redirects.
+            token_endpoint_auth_method: registeredMethod,
             client_secret_expires_at: 0,
           });
         }
         if (href === "https://api.supabase.com/v1/oauth/token") {
-          const headers = init?.headers as Record<string, string>;
-          expect(headers.Authorization).toBe(
-            `Basic ${Buffer.from("supabase-dcr-client:supabase-dcr-secret").toString("base64")}`,
-          );
+          const headers = new Headers(init?.headers);
           const body = init?.body as URLSearchParams;
-          expect(body.get("client_id")).toBeNull();
-          expect(body.get("client_secret")).toBeNull();
+          if (effectiveMethod === "client_secret_basic") {
+            expect(headers.get("authorization")).toBe(
+              `Basic ${Buffer.from("supabase-dcr-client:supabase-dcr-secret").toString("base64")}`,
+            );
+            expect(body.get("client_id")).toBeNull();
+            expect(body.get("client_secret")).toBeNull();
+          } else {
+            expect(headers.get("authorization")).toBeNull();
+            expect(body.get("client_id")).toBe("supabase-dcr-client");
+            expect(body.get("client_secret")).toBe("supabase-dcr-secret");
+          }
           expect(body.get("code")).toBe("supabase-code");
           return mcpHttpResponse({
             access_token: "supabase-access-token",
@@ -14029,7 +14046,7 @@ describeEmbeddedPostgres("tool access service", () => {
       oauth: {
         clientId: "supabase-dcr-client",
         clientRegistrationSource: "dcr",
-        clientTokenEndpointAuthMethod: "client_secret_basic",
+        clientTokenEndpointAuthMethod: effectiveMethod,
       },
     });
     expect(connection.credentialSecretRefs).toEqual(
@@ -14948,7 +14965,7 @@ describeEmbeddedPostgres("tool access service", () => {
 
   it.each([
     [
-      "a confidential token endpoint auth method",
+      "a confidential token endpoint auth method without a secret",
       {
         client_id: "notion-dcr-client",
         token_endpoint_auth_method: "client_secret_basic",
