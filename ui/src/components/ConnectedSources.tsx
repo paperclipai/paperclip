@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2, RefreshCw } from "lucide-react";
 import type { ExternalInboxSourceStatus } from "@paperclipai/shared";
@@ -11,6 +11,7 @@ import { Button } from "./ui/button";
 import { Card } from "./ui/card";
 import { Input } from "./ui/input";
 import { ToggleSwitch } from "./ui/toggle-switch";
+import { ConnectedTextsSource } from "./ConnectedTextsSource";
 
 /** The sources the server can sync (SYNCABLE_SOURCES in server/src/services/external-inbox/service.ts). */
 export type ConnectableSource = "gmail" | "calendar" | "linear";
@@ -67,6 +68,8 @@ export interface ConnectedSourcesPanelProps {
   syncing?: boolean;
   onSetSource: (input: { source: ConnectableSource; account: string; enabled: boolean }) => void;
   onSync: () => void;
+  /** Extra rows at the end of the card (Texts). */
+  children?: ReactNode;
 }
 
 export function ConnectedSourcesPanel({
@@ -77,6 +80,7 @@ export function ConnectedSourcesPanel({
   syncing,
   onSetSource,
   onSync,
+  children,
 }: ConnectedSourcesPanelProps) {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const anyOn = sources.some((s) => s.enabled);
@@ -178,6 +182,7 @@ export function ConnectedSourcesPanel({
             </div>
           );
         })}
+        {children}
       </Card>
     </section>
   );
@@ -232,6 +237,8 @@ export function ConnectedSources({ companyId }: { companyId: string }) {
       syncing={sync.isPending}
       onSetSource={(input) => setSource.mutate(input)}
       onSync={() => sync.mutate()}
-    />
+    >
+      <ConnectedTextsSource companyId={companyId} />
+    </ConnectedSourcesPanel>
   );
 }
