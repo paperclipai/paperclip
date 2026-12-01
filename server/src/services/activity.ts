@@ -4,6 +4,7 @@ import { skillAccessService } from "./skill-access.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import { acceptedFirstTurnCommentIdsSql } from "./queued-comment-delivery.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
+import { heartbeatRunContextSnapshotOnce, heartbeatRunJsonOnce, heartbeatRunResultJsonOnce } from "./heartbeat-run-json.js";
 import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -162,71 +163,71 @@ export function activityService(db: Db) {
     case
       when ${heartbeatRuns.resultJson} is null then null
       else jsonb_strip_nulls(jsonb_build_object(
-        'conversationReset', ${heartbeatRuns.resultJson} -> 'conversationReset',
-        'executionCancellation', case when ${heartbeatRuns.resultJson} ? 'executionCancellation'
+        'conversationReset', ${heartbeatRunResultJsonOnce} -> 'conversationReset',
+        'executionCancellation', case when ${heartbeatRunResultJsonOnce} ? 'executionCancellation'
           then jsonb_build_object('state', case
-            when jsonb_typeof(${heartbeatRuns.resultJson} -> 'executionCancellation') = 'object'
-              and ${heartbeatRuns.resultJson} #>> '{executionCancellation,state}' in ('requested', 'acknowledged')
-            then ${heartbeatRuns.resultJson} #>> '{executionCancellation,state}' else 'unknown' end) end,
+            when jsonb_typeof(${heartbeatRunResultJsonOnce} -> 'executionCancellation') = 'object'
+              and ${heartbeatRunResultJsonOnce} #>> '{executionCancellation,state}' in ('requested', 'acknowledged')
+            then ${heartbeatRunResultJsonOnce} #>> '{executionCancellation,state}' else 'unknown' end) end,
         'nativeCancellation', case
-          when jsonb_typeof(${heartbeatRuns.resultJson} -> 'nativeCancellation') = 'object'
-            and ${heartbeatRuns.resultJson} #>> '{nativeCancellation,schema}' = 'paperclip.native-cancellation.v1'
-            and ${heartbeatRuns.resultJson} #>> '{nativeCancellation,runId}' = ${heartbeatRuns.id}::text
-            and ${heartbeatRuns.resultJson} #>> '{nativeCancellation,companyId}' = ${heartbeatRuns.companyId}::text
-            and ${heartbeatRuns.resultJson} #>> '{nativeCancellation,dispatchState}' in ('pending', 'acknowledged')
+          when jsonb_typeof(${heartbeatRunResultJsonOnce} -> 'nativeCancellation') = 'object'
+            and ${heartbeatRunResultJsonOnce} #>> '{nativeCancellation,schema}' = 'paperclip.native-cancellation.v1'
+            and ${heartbeatRunResultJsonOnce} #>> '{nativeCancellation,runId}' = ${heartbeatRuns.id}::text
+            and ${heartbeatRunResultJsonOnce} #>> '{nativeCancellation,companyId}' = ${heartbeatRuns.companyId}::text
+            and ${heartbeatRunResultJsonOnce} #>> '{nativeCancellation,dispatchState}' in ('pending', 'acknowledged')
           then jsonb_build_object('schema', 'paperclip.native-cancellation.v1',
             'runId', ${heartbeatRuns.id}, 'companyId', ${heartbeatRuns.companyId},
-            'dispatchState', ${heartbeatRuns.resultJson} #>> '{nativeCancellation,dispatchState}') end,
+            'dispatchState', ${heartbeatRunResultJsonOnce} #>> '{nativeCancellation,dispatchState}') end,
         'configurationIncomplete', case
-          when ${heartbeatRuns.resultJson} -> 'configurationIncomplete' ->> 'reason' = 'workspace_base_ref_unresolved'
+          when ${heartbeatRunResultJsonOnce} -> 'configurationIncomplete' ->> 'reason' = 'workspace_base_ref_unresolved'
           then jsonb_build_object('reason', 'workspace_base_ref_unresolved')
           when ${heartbeatRuns.errorCode} = 'configuration_incomplete'
-          and (${heartbeatRuns.resultJson} #>> '{configurationIncomplete,selectionFailure}' = 'ai_connection_credential_not_shared'
+          and (${heartbeatRunResultJsonOnce} #>> '{configurationIncomplete,selectionFailure}' = 'ai_connection_credential_not_shared'
             or ${heartbeatRuns.error} = 'This credential is not shared with the responsible user')
           then jsonb_build_object(
-            'selectionFailure', case when ${heartbeatRuns.resultJson} #>> '{configurationIncomplete,selectionFailure}' = 'ai_connection_credential_not_shared'
+            'selectionFailure', case when ${heartbeatRunResultJsonOnce} #>> '{configurationIncomplete,selectionFailure}' = 'ai_connection_credential_not_shared'
               then 'ai_connection_credential_not_shared' end,
             'credentialAccess', jsonb_build_object(
-              'connectionName', ${credentialAccessConnectionNameSql(viewerUserId)}
+              'connectionName', ${credentialAccessConnectionNameSql(viewerUserId, heartbeatRunResultJsonOnce)}
             )
           ) end,
-        'workspaceRestoreFailure', case when ${heartbeatRuns.resultJson} ->> 'workspaceRestoreFailure'
+        'workspaceRestoreFailure', case when ${heartbeatRunResultJsonOnce} ->> 'workspaceRestoreFailure'
           in (${workspaceRestoreFailureCodesSql})
-          then ${heartbeatRuns.resultJson} -> 'workspaceRestoreFailure' end,
-        'workspaceRestorePath', case when length(${heartbeatRuns.resultJson} ->> 'workspaceRestorePath') <= 180
-          then ${heartbeatRuns.resultJson} -> 'workspaceRestorePath' end,
+          then ${heartbeatRunResultJsonOnce} -> 'workspaceRestoreFailure' end,
+        'workspaceRestorePath', case when length(${heartbeatRunResultJsonOnce} ->> 'workspaceRestorePath') <= 180
+          then ${heartbeatRunResultJsonOnce} -> 'workspaceRestorePath' end,
         -- A failed /swarm offers Retry unless the swarm route said the person must
         -- change something first (task-interruption-presentation.ts decides the same).
         'providerFailure', case when ${heartbeatRuns.errorCode} = 'antigravity_swarm_unavailable'
-          and jsonb_typeof(${heartbeatRuns.resultJson} -> 'providerFailure') = 'object'
+          and jsonb_typeof(${heartbeatRunResultJsonOnce} -> 'providerFailure') = 'object'
           then jsonb_strip_nulls(jsonb_build_object(
-            'provider', ${heartbeatRuns.resultJson} #>> '{providerFailure,provider}',
-            'retryability', ${heartbeatRuns.resultJson} #>> '{providerFailure,retryability}')) end,
-        'finalResponseRecorded', case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'finalResponseRecorded') = 'boolean'
-          then ${heartbeatRuns.resultJson} -> 'finalResponseRecorded' end,
-        'billingType', coalesce(${heartbeatRuns.resultJson} -> 'billingType', ${heartbeatRuns.resultJson} -> 'billing_type'),
-        'billing_type', coalesce(${heartbeatRuns.resultJson} -> 'billing_type', ${heartbeatRuns.resultJson} -> 'billingType'),
+            'provider', ${heartbeatRunResultJsonOnce} #>> '{providerFailure,provider}',
+            'retryability', ${heartbeatRunResultJsonOnce} #>> '{providerFailure,retryability}')) end,
+        'finalResponseRecorded', case when jsonb_typeof(${heartbeatRunResultJsonOnce} -> 'finalResponseRecorded') = 'boolean'
+          then ${heartbeatRunResultJsonOnce} -> 'finalResponseRecorded' end,
+        'billingType', coalesce(${heartbeatRunResultJsonOnce} -> 'billingType', ${heartbeatRunResultJsonOnce} -> 'billing_type'),
+        'billing_type', coalesce(${heartbeatRunResultJsonOnce} -> 'billing_type', ${heartbeatRunResultJsonOnce} -> 'billingType'),
         'costUsd', coalesce(
-          ${heartbeatRuns.resultJson} -> 'costUsd',
-          ${heartbeatRuns.resultJson} -> 'cost_usd',
-          ${heartbeatRuns.resultJson} -> 'total_cost_usd'
+          ${heartbeatRunResultJsonOnce} -> 'costUsd',
+          ${heartbeatRunResultJsonOnce} -> 'cost_usd',
+          ${heartbeatRunResultJsonOnce} -> 'total_cost_usd'
         ),
         'cost_usd', coalesce(
-          ${heartbeatRuns.resultJson} -> 'cost_usd',
-          ${heartbeatRuns.resultJson} -> 'costUsd',
-          ${heartbeatRuns.resultJson} -> 'total_cost_usd'
+          ${heartbeatRunResultJsonOnce} -> 'cost_usd',
+          ${heartbeatRunResultJsonOnce} -> 'costUsd',
+          ${heartbeatRunResultJsonOnce} -> 'total_cost_usd'
         ),
         'total_cost_usd', coalesce(
-          ${heartbeatRuns.resultJson} -> 'total_cost_usd',
-          ${heartbeatRuns.resultJson} -> 'cost_usd',
-          ${heartbeatRuns.resultJson} -> 'costUsd'
+          ${heartbeatRunResultJsonOnce} -> 'total_cost_usd',
+          ${heartbeatRunResultJsonOnce} -> 'cost_usd',
+          ${heartbeatRunResultJsonOnce} -> 'costUsd'
         ),
-        'stopReason', ${heartbeatRuns.resultJson} -> 'stopReason',
-        'effectiveTimeoutSec', ${heartbeatRuns.resultJson} -> 'effectiveTimeoutSec',
-        'effectiveTimeoutMs', ${heartbeatRuns.resultJson} -> 'effectiveTimeoutMs',
-        'timeoutConfigured', ${heartbeatRuns.resultJson} -> 'timeoutConfigured',
-        'timeoutSource', ${heartbeatRuns.resultJson} -> 'timeoutSource',
-        'timeoutFired', ${heartbeatRuns.resultJson} -> 'timeoutFired'
+        'stopReason', ${heartbeatRunResultJsonOnce} -> 'stopReason',
+        'effectiveTimeoutSec', ${heartbeatRunResultJsonOnce} -> 'effectiveTimeoutSec',
+        'effectiveTimeoutMs', ${heartbeatRunResultJsonOnce} -> 'effectiveTimeoutMs',
+        'timeoutConfigured', ${heartbeatRunResultJsonOnce} -> 'timeoutConfigured',
+        'timeoutSource', ${heartbeatRunResultJsonOnce} -> 'timeoutSource',
+        'timeoutFired', ${heartbeatRunResultJsonOnce} -> 'timeoutFired'
       ))
     end
   `.as("resultJson");
@@ -524,6 +525,43 @@ export function activityService(db: Db) {
     ) => {
       if (selectedRunIds && !selectedRunIds.length) return [];
       if (!options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
+      const runsWhere = and(
+        eq(heartbeatRuns.companyId, companyId),
+        sql`(not exists (select 1 from ${issues} where ${issues.id} = ${issueId}
+          and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)
+          or coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+            ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId})`,
+        ...(selectedRunIds ? [inArray(heartbeatRuns.id, selectedRunIds)] : []),
+        // The task's runs: linked directly, or through the task's activity.
+        // Collect the candidate ids first, each half by its own index. An
+        // OR with a per-run EXISTS walks every run of the company instead.
+        sql`${heartbeatRuns.id} in (
+          select hr.id from ${heartbeatRuns} hr
+          where hr.company_id = ${companyId} and hr.issue_id = ${issueId}
+          union
+          select al.run_id from ${activityLog} al
+          where al.company_id = ${companyId}
+            and al.entity_type = 'issue'
+            and al.entity_id = ${issueId}
+            and al.run_id is not null
+        )`,
+      );
+      const limitedRunIds = limit === undefined
+        ? undefined
+        : (await db
+          .select({ runId: heartbeatRuns.id })
+          .from(heartbeatRuns)
+          .innerJoin(
+            agents,
+            and(
+              eq(agents.id, heartbeatRuns.agentId),
+              eq(agents.companyId, heartbeatRuns.companyId),
+            ),
+          )
+          .where(runsWhere)
+          .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+          .limit(limit)).map((row) => row.runId);
+      if (limitedRunIds && !limitedRunIds.length) return [];
       const runsQuery = db
         .select({
           runId: heartbeatRuns.id,
@@ -547,8 +585,8 @@ export function activityService(db: Db) {
           usageJson: summarizedUsageJson,
           resultJson: summarizedResultJson(viewerUserId),
           // Bounded cause of a generic failure code; validated below, legacy rows have none.
-          failureCause: sql<string | null>`case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'failureCause') = 'string'
-            then left(${heartbeatRuns.resultJson} ->> 'failureCause', ${RUN_FAILURE_CAUSE_MAX_LENGTH + 1}) end`,
+          failureCause: sql<string | null>`case when jsonb_typeof(${heartbeatRunResultJsonOnce} -> 'failureCause') = 'string'
+            then left(${heartbeatRunResultJsonOnce} ->> 'failureCause', ${RUN_FAILURE_CAUSE_MAX_LENGTH + 1}) end`,
           logBytes: heartbeatRuns.logBytes,
           retryOfRunId: heartbeatRuns.retryOfRunId,
           scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
@@ -559,15 +597,15 @@ export function activityService(db: Db) {
           continuationAttempt: heartbeatRuns.continuationAttempt,
           lastUsefulActionAt: heartbeatRuns.lastUsefulActionAt,
           nextAction: heartbeatRuns.nextAction,
-          wakeCommentIds: sql<string[] | null>`${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds'`,
+          wakeCommentIds: sql<string[] | null>`${heartbeatRunContextSnapshotOnce} -> 'wakeCommentIds'`,
           // Queued messages this run's own accepted first turn took.
           firstTurnCommentIds: acceptedFirstTurnCommentIdsSql(heartbeatRuns),
-          queuedCommentSourceWakeIds: sql<string[] | null>`${heartbeatRuns.contextSnapshot} -> 'queuedCommentSourceWakeIds'`,
-          wakeCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`,
-          contextCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'commentId'`,
-          contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+          queuedCommentSourceWakeIds: sql<string[] | null>`${heartbeatRunContextSnapshotOnce} -> 'queuedCommentSourceWakeIds'`,
+          wakeCommentId: sql<string | null>`${heartbeatRunContextSnapshotOnce} ->> 'wakeCommentId'`,
+          contextCommentId: sql<string | null>`${heartbeatRunContextSnapshotOnce} ->> 'commentId'`,
+          contextIssueId: sql<string | null>`${heartbeatRunContextSnapshotOnce} ->> 'issueId'`,
           // A person's Task Retry links its saved request here instead of retryOfRunId.
-          taskRetryRequestId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'taskRetryRequestId'`,
+          taskRetryRequestId: sql<string | null>`${heartbeatRunContextSnapshotOnce} ->> 'taskRetryRequestId'`,
         })
         .from(heartbeatRuns)
         .innerJoin(
@@ -577,31 +615,10 @@ export function activityService(db: Db) {
             eq(agents.companyId, heartbeatRuns.companyId),
           ),
         )
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, companyId),
-            sql`(not exists (select 1 from ${issues} where ${issues.id} = ${issueId}
-              and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)
-              or coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
-                ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId})`,
-            ...(selectedRunIds ? [inArray(heartbeatRuns.id, selectedRunIds)] : []),
-            // The task's runs: linked directly, or through the task's activity.
-            // Collect the candidate ids first, each half by its own index. An
-            // OR with a per-run EXISTS walks every run of the company instead.
-            sql`${heartbeatRuns.id} in (
-              select hr.id from ${heartbeatRuns} hr
-              where hr.company_id = ${companyId} and hr.issue_id = ${issueId}
-              union
-              select al.run_id from ${activityLog} al
-              where al.company_id = ${companyId}
-                and al.entity_type = 'issue'
-                and al.entity_id = ${issueId}
-                and al.run_id is not null
-            )`,
-          ),
-        )
+        .leftJoinLateral(heartbeatRunJsonOnce, sql`true`)
+        .where(and(runsWhere, ...(limitedRunIds ? [inArray(heartbeatRuns.id, limitedRunIds)] : [])))
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
-      const runs = await (limit === undefined ? runsQuery : runsQuery.limit(limit));
+      const runs = await runsQuery;
 
       if (runs.length === 0) return [];
       const runIds = runs.map((run) => run.runId);
