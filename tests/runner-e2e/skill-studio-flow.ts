@@ -60,8 +60,6 @@ export async function editCreatedSkillThroughStudio(input: {
     await expect(page.getByRole("heading", { name: skillName, exact: true })).toBeVisible();
     await expect(page.getByText(input.marker, { exact: true })).toBeVisible();
   } catch {
-    // Browser errors can contain URLs, form values and skill contents. Keep only
-    // the closed step code; do not attach the raw error as a message or cause.
     throw new SkillStudioFlowError(step);
   }
 }
