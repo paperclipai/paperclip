@@ -5,6 +5,7 @@ import { useCompany } from "../context/CompanyContext";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
+import { ConnectedSources } from "@/components/ConnectedSources";
 import {
   NOTIFICATION_GROUPS,
   clearNotifications,
@@ -75,6 +76,8 @@ export function NotificationSettings() {
           Choose what shows there and what also reaches you as a desktop alert.
         </p>
       </div>
+
+      {selectedCompanyId ? <ConnectedSources companyId={selectedCompanyId} /> : null}
 
       <Card className="block rounded-xl border-border/70 p-0">
         <div className="flex items-center gap-4 px-5 py-4">
