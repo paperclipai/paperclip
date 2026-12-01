@@ -20,7 +20,13 @@ import {
 } from "./AdapterLoginChrome";
 import { useLocalAiLogin } from "./ai-connections/useLocalAiLogin";
 import { aiConnectionsApi } from "@/api/ai-connections";
+import { authApi } from "@/api/auth";
 import { cloudInferenceApi } from "@/api/cloud-inference";
+import {
+  FREE_INFERENCE_ONBOARDING_VARIANT,
+  getCloudTrialOnboardingVariant,
+  type CloudTrialInferenceStatusCompat,
+} from "@/lib/cloud-trial-gate";
 import { aiProviderForAdapter } from "./ai-connections/AiConnectionField";
 import { useConnectionModelsState } from "./ai-connections/useConnectionModels";
 import type { AiConnectionBinding } from "@paperclipai/shared";
@@ -981,12 +987,37 @@ function OnboardingWizardInner({
     queryFn: () => instanceSettingsApi.getExperimental(),
     enabled: effectiveOnboardingOpen && step >= 3 && step <= 5,
   });
+  const { data: onboardingSession } = useQuery({
+    queryKey: queryKeys.auth.session,
+    queryFn: () => authApi.getSession(),
+    enabled: effectiveOnboardingOpen,
+  });
+  const sessionOnboardingVariant =
+    (onboardingSession as { onboardingVariant?: string; browserAnalytics?: { onboardingVariant?: string } } | null | undefined)?.onboardingVariant ??
+    (onboardingSession as { browserAnalytics?: { onboardingVariant?: string } } | null | undefined)?.browserAnalytics?.onboardingVariant ??
+    null;
   const cloudTrialInferenceEnabled = experimentalSettingsForLogin?.enableCloudTrialInference === true;
-  const { data: cloudTrialStatus } = useQuery({
+  const { data: cloudTrialStatusRaw } = useQuery({
     queryKey: queryKeys.cloudInference.status(createdCompanyId ?? "__none__"),
     queryFn: () => cloudInferenceApi.getStatus(createdCompanyId!),
-    enabled: effectiveOnboardingOpen && step === 4 && Boolean(createdCompanyId) && cloudTrialInferenceEnabled,
+    enabled:
+      effectiveOnboardingOpen &&
+      step >= 3 &&
+      Boolean(createdCompanyId) &&
+      (cloudTrialInferenceEnabled ||
+        Boolean(cloudInstance) ||
+        sessionOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT),
   });
+  const cloudTrialStatus = cloudTrialStatusRaw as CloudTrialInferenceStatusCompat | undefined;
+  const resolvedOnboardingVariant =
+    cloudTrialStatus?.onboardingVariant
+      ? getCloudTrialOnboardingVariant(cloudTrialStatus)
+      : sessionOnboardingVariant ?? "baseline";
+  const isFreeInferenceOnboarding =
+    resolvedOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT &&
+    (!cloudTrialStatus ||
+      cloudTrialStatus.status === "not_issued" ||
+      cloudTrialStatus.status === "active");
   const canUseCloudTrialStarter =
     cloudTrialInferenceEnabled &&
     Boolean(cloudTrialStatus) &&
@@ -995,7 +1026,8 @@ function OnboardingWizardInner({
   const trackedTrialExposureCompaniesRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    if (!effectiveOnboardingOpen || step !== 4 || !createdCompanyId) return;
+    if (!effectiveOnboardingOpen || !createdCompanyId) return;
+    if (step !== 4 && !(step === 3 && isFreeInferenceOnboarding)) return;
     if (trackedTrialExposureCompaniesRef.current.has(createdCompanyId)) return;
     trackedTrialExposureCompaniesRef.current.add(createdCompanyId);
     void cloudInferenceApi
@@ -1006,61 +1038,94 @@ function OnboardingWizardInner({
       .catch(() => {
         // Best-effort analytics must never interrupt onboarding.
       });
-  }, [effectiveOnboardingOpen, step, createdCompanyId]);
+  }, [effectiveOnboardingOpen, step, createdCompanyId, isFreeInferenceOnboarding]);
 
-  async function handleStartWithCloudTrial() {
+  async function handleStartWithCloudTrial(options?: { launchToChat?: boolean }) {
     if (!createdCompanyId || startingCloudTrial || loading) return;
     captureOnboardingTrialCtaClicked({ companyId: createdCompanyId });
     setStartingCloudTrial(true);
     setError(null);
     try {
-      const hireName = agentName.trim() || AGENT_ROLE_LABELS[agentRole];
-      const trialModel = resolveCloudTrialModel(cloudTrialStatus?.defaultModel);
-      await setupSave.current.catch(() => {});
-      const hire = await agentsApi.hire(createdCompanyId, {
-        ...(setupAgentId ? { setupAgentId } : {}),
-        name: hireName,
-        appearance: agentAppearance,
-        role: agentRole,
-        ...(restoredSetup?.companyId === createdCompanyId ? { reportsTo: restoredSetup.reportsTo } : {}),
-        adapterType: "paperclip_runner",
-        adapterConfig: {
-          provider: "opencode",
-          model: trialModel,
-        },
-        onboardingFirstAgent: true,
-        ...(restoredSetup?.companyId === createdCompanyId && restoredSetup.defaultEnvironmentId
-          ? { defaultEnvironmentId: resolvedLoginEnvironmentId }
-          : {}),
-        runtimeConfig: {
-          ...buildNewAgentRuntimeConfig({ heartbeatEnabled: false }),
-          cloudTrialInference: true,
-        },
-      });
-      if (hire.approval) {
-        await approvalsApi.approve(
-          hire.approval.id,
-          "Approved during onboarding starter-credit setup.",
-        );
-        queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(createdCompanyId) });
+      let agentId = createdAgentId;
+      if (!agentId) {
+        const hireName = agentName.trim() || AGENT_ROLE_LABELS[agentRole];
+        const trialModel = resolveCloudTrialModel(cloudTrialStatus?.defaultModel);
+        await setupSave.current.catch(() => {});
+        const hire = await agentsApi.hire(createdCompanyId, {
+          ...(setupAgentId ? { setupAgentId } : {}),
+          name: hireName,
+          appearance: agentAppearance,
+          role: agentRole,
+          ...(restoredSetup?.companyId === createdCompanyId ? { reportsTo: restoredSetup.reportsTo } : {}),
+          adapterType: "paperclip_runner",
+          adapterConfig: {
+            provider: "opencode",
+            model: trialModel,
+          },
+          onboardingFirstAgent: true,
+          ...(restoredSetup?.companyId === createdCompanyId && restoredSetup.defaultEnvironmentId
+            ? { defaultEnvironmentId: resolvedLoginEnvironmentId }
+            : {}),
+          runtimeConfig: {
+            ...buildNewAgentRuntimeConfig({ heartbeatEnabled: false }),
+            cloudTrialInference: true,
+          },
+        });
+        if (hire.approval) {
+          await approvalsApi.approve(
+            hire.approval.id,
+            "Approved during onboarding starter-credit setup.",
+          );
+          queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(createdCompanyId) });
+        }
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(createdCompanyId) });
+        queryClient.invalidateQueries({ queryKey: queryKeys.cloudInference.status(createdCompanyId) });
+        agentId = hire.agent.id;
+        setCreatedAgentId(agentId);
       }
-      queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(createdCompanyId) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.cloudInference.status(createdCompanyId) });
-      setCreatedAgentId(hire.agent.id);
       setConnectAnalyticsOverride({
         outcome: "cloud_trial",
         adapterType: "paperclip_runner",
         provider: "opencode",
       });
-      setStep(5);
+      if (options?.launchToChat) {
+        await prepareChat(createdCompanyId, agentId).issue;
+        captureOnboardingStepCompleted("launch", "succeeded", {
+          companyId: createdCompanyId,
+          adapterType: "paperclip_runner",
+          provider: "opencode",
+        });
+        if (!stillTheSameCompany(createdCompanyId)) return;
+        onboardingAnalytics.finished();
+        const prefix = createdCompanyPrefix;
+        setSelectedCompanyId(createdCompanyId, { source: "route_sync" });
+        reset();
+        closeOnboarding();
+        navigate(`${prefix ? `/${prefix}` : ""}/chats/${agentId}`, {
+          state: { onboardingWelcome: true },
+        });
+      } else {
+        setStep(5);
+      }
     } catch (err) {
-      captureOnboardingStepFailed({
-        step: "connect_model",
-        reason: "cloud_trial_failed",
-        companyId: createdCompanyId,
-        provider: "opencode",
-        adapterType: "paperclip_runner",
-      });
+      if (options?.launchToChat) {
+        captureOnboardingStepCompleted("launch", "failed", { companyId: createdCompanyId });
+        captureOnboardingStepFailed({
+          step: "launch",
+          reason: "launch_failed",
+          companyId: createdCompanyId,
+          provider: "opencode",
+          adapterType: "paperclip_runner",
+        });
+      } else {
+        captureOnboardingStepFailed({
+          step: "connect_model",
+          reason: "cloud_trial_failed",
+          companyId: createdCompanyId,
+          provider: "opencode",
+          adapterType: "paperclip_runner",
+        });
+      }
       setError(err instanceof Error ? err.message : "Could not start right away");
     } finally {
       setStartingCloudTrial(false);
@@ -3094,7 +3159,11 @@ function OnboardingWizardInner({
         void handleCreateCompany();
       } else if (step === 3 && agentName.trim()) {
         captureOnboardingStepSubmitted({ step: "create_agent", via: "enter", companyId: createdCompanyId });
-        setStep(4);
+        if (isFreeInferenceOnboarding) {
+          void handleStartWithCloudTrial({ launchToChat: true });
+        } else {
+          setStep(4);
+        }
       }
       // `connectStepReady`, the same predicate the step's button uses. Spelling
       // the condition out here again is what let this path hire against a
@@ -3242,24 +3311,32 @@ function OnboardingWizardInner({
                   count would visibly skip from 1 to 3. */}
               {!showsAgentArcStepper && (
                 <Stepper
-                  step={onboardingStepPositionFor(step)}
-                  total={ONBOARDING_WIZARD_STEPS.length}
-                  labels={ONBOARDING_STEP_LABELS}
-                  canJumpToStep={(target) =>
-                    canJumpToOnboardingStep({
-                      targetStep: ONBOARDING_WIZARD_STEPS[target - 1]!,
+                  step={isFreeInferenceOnboarding ? (step === 1 ? 1 : 2) : onboardingStepPositionFor(step)}
+                  total={isFreeInferenceOnboarding ? 2 : ONBOARDING_WIZARD_STEPS.length}
+                  labels={
+                    isFreeInferenceOnboarding
+                      ? (["Name your organization", "Create your first agent"] as const)
+                      : ONBOARDING_STEP_LABELS
+                  }
+                  canJumpToStep={(target) => {
+                    const targetSteps = isFreeInferenceOnboarding ? [1, 3] : ONBOARDING_WIZARD_STEPS;
+                    return canJumpToOnboardingStep({
+                      targetStep: targetSteps[target - 1]!,
                       currentStep: step,
                       entryStep,
-                    })
-                  }
-                  onJumpToStep={(target) => navigateToStep(ONBOARDING_WIZARD_STEPS[target - 1]! as Step, "step_indicator")}
+                    });
+                  }}
+                  onJumpToStep={(target) => {
+                    const targetSteps = isFreeInferenceOnboarding ? [1, 3] : ONBOARDING_WIZARD_STEPS;
+                    navigateToStep(targetSteps[target - 1]! as Step, "step_indicator");
+                  }}
                 />
               )}
 
               {/* The agent arc's progress strip. Numbered 1–3 over the wizard's
                   steps 3–5, because company creation already happened in Cloud
                   and the mission step is skipped when it did. */}
-              {showsAgentArcStepper && (
+              {showsAgentArcStepper && !isFreeInferenceOnboarding && (
                 <Stepper
                   step={agentArcStepFor(step)!}
                   canJumpToStep={(target) =>
@@ -3436,7 +3513,11 @@ function OnboardingWizardInner({
                       onKeyDown={(e) => {
                         if (e.key === "Enter" && !e.nativeEvent.isComposing && agentName.trim()) {
                           e.preventDefault();
-                          setStep(4);
+                          if (isFreeInferenceOnboarding) {
+                            void handleStartWithCloudTrial({ launchToChat: true });
+                          } else {
+                            setStep(4);
+                          }
                         }
                       }}
                       autoFocus
@@ -3467,7 +3548,7 @@ function OnboardingWizardInner({
                         </div>
                         <Button
                           size="sm"
-                          onClick={handleStartWithCloudTrial}
+                          onClick={() => void handleStartWithCloudTrial()}
                           disabled={startingCloudTrial || loading}
                           className="shrink-0"
                         >
@@ -4090,15 +4171,19 @@ function OnboardingWizardInner({
                         ? "Get started"
                         : step === 4
                           ? connectCta.label
-                          : "Next"
+                          : isFreeInferenceOnboarding
+                            ? "Start chatting"
+                            : "Next"
                   }
                   primaryIcon={step === 4 ? connectCta.icon : undefined}
                   loadingLabel={
                     step === 1
                       ? "Creating..."
-                      : step === 4
-                        ? "Connecting"
-                        : "Launching..."
+                      : step === 3 && isFreeInferenceOnboarding
+                        ? "Starting..."
+                        : step === 4
+                          ? "Connecting"
+                          : "Launching..."
                   }
                   // The browser-code login is finished on this screen, so the
                   // button is genuinely busy for its duration and shows it. The
@@ -4107,12 +4192,12 @@ function OnboardingWizardInner({
                   // against work happening in another tab.
                   // Step 4 says what it is doing through `connectCta` instead:
                   // it has four faces and only two of them are the step working.
-                  loading={step === 3 || step === 4 ? false : loading}
+                  loading={step === 4 ? false : step === 3 ? (isFreeInferenceOnboarding && startingCloudTrial) : loading}
                   primaryDisabled={
                     step === 1
                       ? !companyName.trim() || loading
                       : step === 3
-                        ? !agentName.trim()
+                        ? !agentName.trim() || (isFreeInferenceOnboarding && (startingCloudTrial || loading))
                         : step === 4
                           ? connectCta.disabled || loading
                           : loading || launchStateIncomplete
@@ -4123,7 +4208,11 @@ function OnboardingWizardInner({
                       void handleCreateCompany();
                     } else if (step === 3) {
                       captureOnboardingStepSubmitted({ step: "create_agent", via: "button", companyId: createdCompanyId });
-                      setStep(4);
+                      if (isFreeInferenceOnboarding) {
+                        void handleStartWithCloudTrial({ launchToChat: true });
+                      } else {
+                        setStep(4);
+                      }
                     }
                     // One button, two jobs — start the sign-in, or hire — and
                     // Cmd+Enter has to do the same thing. See

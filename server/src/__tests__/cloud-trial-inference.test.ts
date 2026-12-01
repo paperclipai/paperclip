@@ -11,8 +11,10 @@ import {
 } from "@paperclipai/shared";
 import {
   CloudTrialExhaustedError,
+  CloudTrialWorkRequiresModelError,
   createCloudTrialInferenceController,
 } from "../services/cloud-trial-inference.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { cloudInferenceInternalProxyRoutes } from "../routes/cloud-inference.js";
 import { resolveBrowserAnalyticsConfig } from "../services/cloud-posthog-browser.js";
 import {
@@ -388,8 +390,322 @@ describe("cloud-trial-inference", () => {
         PAPERCLIP_MANAGED_CONFIG: JSON.stringify({ features: { enableCloudTrialInference: false } }),
       },
       {},
-      { cloudTrialInferenceEnabled: true },
+      { cloudTrialInferenceEnabled: true, onboardingVariant: "free_inference_1" },
     );
     expect(browserCfg?.cloudTrialInferenceEnabled).toBe(true);
+    expect(browserCfg?.onboardingVariant).toBe("free_inference_1");
+  });
+
+  it("resolves multi-variant onboarding config from Cloud control plane with Ed25519 signing and safe fallbacks", async () => {
+    const keypair = generateTestEd25519Pair();
+    let configCalls = 0;
+    const mockCloud = express();
+    mockCloud.get("/v1/tenant/onboarding-config", (req, res) => {
+      configCalls += 1;
+      const stackId = String(req.headers["x-paperclip-cloud-stack-id"] ?? "");
+      const ts = String(req.headers["x-paperclip-cloud-stack-timestamp"] ?? "");
+      const sig = String(req.headers["x-paperclip-cloud-stack-signature"] ?? "");
+      const payload = Buffer.from(`GET\n/v1/tenant/onboarding-config\n${stackId}\n${ts}`, "utf8");
+      expect(verify(null, payload, keypair.publicKey, Buffer.from(sig, "base64url"))).toBe(true);
+      res.status(200).json({
+        experimentKey: "onboarding-flow",
+        onboardingVariant: "free_inference_1",
+        trialInferenceEnabled: true,
+      });
+    });
+    const cloud = await listenExpress(mockCloud);
+    closers.push(cloud.close);
+
+    const controller = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_CLOUD_STACK_ID: "stack-variant-1",
+        PAPERCLIP_CLOUD_API_ORIGIN: cloud.baseUrl,
+        PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-unused-for-ed25519",
+        PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: keypair.privateKeyBase64Url,
+      },
+    });
+    const db = fakeDbWithFlag(false);
+    const resolved = await controller.resolveOnboardingConfig(db);
+    expect(resolved).toEqual({
+      onboardingVariant: "free_inference_1",
+      trialInferenceEnabled: true,
+    });
+    expect(configCalls).toBe(1);
+
+    // Self-hosted / unflagged defaults strictly to baseline with trial disabled.
+    const selfHostedController = createCloudTrialInferenceController({ env: {} });
+    expect(await selfHostedController.resolveOnboardingConfig(db)).toEqual({
+      onboardingVariant: "baseline",
+      trialInferenceEnabled: false,
+    });
+
+    // Env fallback works for local dev / staging testing without Cloud control plane.
+    const envFallbackController = createCloudTrialInferenceController({
+      env: { PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1" },
+    });
+    expect(await envFallbackController.resolveOnboardingConfig(db)).toEqual({
+      onboardingVariant: "free_inference_1",
+      trialInferenceEnabled: true,
+    });
+  });
+
+  it("holds subtasks on trial-only inference, flips work_requires_model gate, broadcasts live event, and refuses LLM runs until connected", async () => {
+    const companyId = "00000000-0000-0000-0000-000000000010";
+    const agentId = "00000000-0000-0000-0000-000000000020";
+    const issueId = "00000000-0000-0000-0000-000000000030";
+
+    // Mock DB with one trial-bound agent and zero active AI connections.
+    let hasAiConnection = false;
+    const settingsRow = {
+      id: "00000000-0000-0000-0000-000000000001",
+      singletonKey: "default",
+      general: {},
+      experimental: { enableCloudTrialInference: true },
+      defaultEnvironmentId: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const trialAgentRow = {
+      id: agentId,
+      companyId,
+      name: "Luna",
+      role: "ceo",
+      title: "Chief of Staff",
+      runtimeConfig: { cloudTrialInference: true },
+      createdByUserId: "user-1",
+      lifecycleState: "active",
+      pauseReason: null,
+    };
+
+    const heldActivityIds: string[] = [];
+    const fakeDb = {
+      insert: () => ({
+        values: async (val: { entityId?: string }) => {
+          if (val.entityId) heldActivityIds.push(val.entityId);
+        },
+      }),
+      select: (selection?: Record<string, unknown>) => ({
+        from: () => {
+          const buildWhere = () => {
+            const rows =
+              selection && "runtimeConfig" in selection
+                ? [trialAgentRow]
+                : selection && "identifier" in selection && "assigneeAgentId" in selection
+                  ? heldActivityIds.map((id) => ({
+                      id,
+                      identifier: "PAP-1",
+                      title: "Build landing page",
+                      assigneeAgentId: agentId,
+                      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+                    }))
+                  : selection && "errorCode" in selection
+                    ? []
+                    : selection && "id" in selection && Object.keys(selection).length === 1
+                      ? (hasAiConnection ? [{ id: "conn-1" }] : [])
+                      : [settingsRow];
+            const result = Promise.resolve(rows) as Promise<unknown[]> & {
+              limit: () => Promise<unknown[]>;
+              orderBy: () => Promise<unknown[]> & { limit: () => Promise<unknown[]> };
+            };
+            result.limit = async () => rows;
+            result.orderBy = () => {
+              const ordered = Promise.resolve(rows) as Promise<unknown[]> & {
+                limit: () => Promise<unknown[]>;
+              };
+              ordered.limit = async () => rows;
+              return ordered;
+            };
+            return result;
+          };
+          return {
+            innerJoin: () => ({ where: buildWhere }),
+            where: buildWhere,
+            limit: async () => [settingsRow],
+          };
+        },
+      }),
+    } as never;
+
+    const controller = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-local-test-key",
+      },
+    });
+
+    const liveEvents: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(companyId, (event) => {
+      liveEvents.push({ type: event.type, payload: event.payload });
+    });
+    closers.push(async () => {
+      unsubscribe();
+    });
+
+    // Initially active and unblocked.
+    const before = await controller.getCompanyStatus(fakeDb, companyId);
+    expect(before.onboardingVariant).toBe("free_inference_1");
+    expect(before.gateReason).toBeNull();
+    expect(before.llmBlocked).toBe(false);
+    expect(before.heldIssueIds).toEqual([]);
+
+    // Trigger B: creating a subtask/work item holds execution and flips gate.
+    const holdResult = await controller.holdIssueForWorkGate(fakeDb, companyId, {
+      id: issueId,
+      identifier: "PAP-1",
+      title: "Build landing page",
+      assigneeAgentId: agentId,
+    });
+    expect(holdResult.held).toBe(true);
+    expect(holdResult.heldIssueIds).toEqual([issueId]);
+    expect(liveEvents).toContainEqual(
+      expect.objectContaining({
+        type: "cloud_trial.status.updated",
+        payload: expect.objectContaining({
+          gateReason: "work_requires_model",
+          llmBlocked: true,
+          heldIssueCount: 1,
+        }),
+      }),
+    );
+    // Live event payload must remain content-free (no private issue titles/ids).
+    expect(liveEvents[0]?.payload).not.toHaveProperty("heldIssues");
+    expect(liveEvents[0]?.payload).not.toHaveProperty("issueId");
+
+    const gated = await controller.getCompanyStatus(fakeDb, companyId);
+    expect(gated.gateReason).toBe("work_requires_model");
+    expect(gated.llmBlocked).toBe(true);
+    expect(gated.heldIssueIds).toEqual([issueId]);
+    expect(gated.heldIssues).toHaveLength(1);
+
+    // Dismissible modal, LLM-blocked until connected:
+    // Both prepareCloudTrialRuntime and assertTrialLlmNotBlocked MUST refuse with HTTP 402.
+    await expect(
+      controller.prepareCloudTrialRuntime(fakeDb, {
+        companyId,
+        agentId,
+        runId: "run-blocked-1",
+      }),
+    ).rejects.toBeInstanceOf(CloudTrialWorkRequiresModelError);
+
+    await expect(
+      controller.assertTrialLlmNotBlocked(fakeDb, companyId, agentId),
+    ).rejects.toMatchObject({
+      status: 402,
+      details: expect.objectContaining({
+        code: "cloud_trial_work_requires_model",
+        gateReason: "work_requires_model",
+        heldIssueIds: [issueId],
+      }),
+    });
+
+    // Once a real AI connection exists, new issues are NOT held by the trial work gate.
+    hasAiConnection = true;
+    const afterConnectHold = await controller.holdIssueForWorkGate(fakeDb, companyId, {
+      id: "00000000-0000-0000-0000-000000000031",
+      identifier: "PAP-2",
+      title: "Follow-up task",
+      assigneeAgentId: agentId,
+    });
+    expect(afterConnectHold.held).toBe(false);
+  });
+
+  it("hydrates held subtasks from DB after a process restart/sleep-wake so work gate and LLM blocking survive", async () => {
+    const companyId = "00000000-0000-0000-0000-000000000011";
+    const agentId = "00000000-0000-0000-0000-000000000021";
+    const heldIssueId = "00000000-0000-0000-0000-000000000032";
+
+    const settingsRow = {
+      id: "00000000-0000-0000-0000-000000000001",
+      singletonKey: "default",
+      general: {},
+      experimental: { enableCloudTrialInference: true },
+      defaultEnvironmentId: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const trialAgentRow = {
+      id: agentId,
+      companyId,
+      name: "Luna",
+      role: "ceo",
+      title: "Chief of Staff",
+      runtimeConfig: { cloudTrialInference: true },
+      createdByUserId: "user-1",
+      lifecycleState: "active",
+      pauseReason: null,
+    };
+    const dbHeldIssueRow = {
+      id: heldIssueId,
+      identifier: "PAP-9",
+      title: "Draft launch blog post",
+      assigneeAgentId: agentId,
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+    };
+
+    const fakeDb = {
+      select: (selection?: Record<string, unknown>) => ({
+        from: () => {
+          const buildWhere = () => {
+            const rows =
+              selection && "runtimeConfig" in selection
+                ? [trialAgentRow]
+                : selection && "identifier" in selection && "assigneeAgentId" in selection
+                  ? [dbHeldIssueRow]
+                  : selection && "errorCode" in selection
+                    ? []
+                    : selection && "id" in selection && Object.keys(selection).length === 1
+                      ? []
+                      : [settingsRow];
+            const result = Promise.resolve(rows) as Promise<unknown[]> & {
+              limit: () => Promise<unknown[]>;
+              orderBy: () => Promise<unknown[]> & { limit: () => Promise<unknown[]> };
+            };
+            result.limit = async () => rows;
+            result.orderBy = () => {
+              const ordered = Promise.resolve(rows) as Promise<unknown[]> & {
+                limit: () => Promise<unknown[]>;
+              };
+              ordered.limit = async () => rows;
+              return ordered;
+            };
+            return result;
+          };
+          return {
+            innerJoin: () => ({ where: buildWhere }),
+            where: buildWhere,
+            limit: async () => [settingsRow],
+          };
+        },
+      }),
+    } as never;
+
+    // Fresh controller simulating a cold process wake after Cloud stack sleep (empty in-memory map).
+    const freshController = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-local-test-key",
+      },
+    });
+
+    const status = await freshController.getCompanyStatus(fakeDb, companyId);
+    expect(status.gateReason).toBe("work_requires_model");
+    expect(status.llmBlocked).toBe(true);
+    expect(status.heldIssueIds).toEqual([heldIssueId]);
+    expect(status.heldIssues[0]?.title).toBe("Draft launch blog post");
+
+    // A brand-new controller (even before getCompanyStatus is called) also blocks prepareCloudTrialRuntime.
+    const coldController = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-local-test-key",
+      },
+    });
+    await expect(
+      coldController.prepareCloudTrialRuntime(fakeDb, {
+        companyId,
+        agentId,
+        runId: "run-after-wake",
+      }),
+    ).rejects.toBeInstanceOf(CloudTrialWorkRequiresModelError);
   });
 });
