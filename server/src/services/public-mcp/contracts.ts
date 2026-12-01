@@ -41,4 +41,3 @@ export type Capability = {
   profile?: true;
   run: (p: McpPrincipal, args: Record<string, unknown>, api: ApiDispatch, origin: string, transfers?: PublicMcpTransfers) => Promise<Record<string, unknown>>;
 };
-
