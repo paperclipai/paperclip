@@ -67,6 +67,36 @@ describe("Texts webhook parsing", () => {
     expect(smsDedupKey(noStamp1)).toBe(smsDedupKey(noStamp2));
   });
 
+  it("reads a Message487 notification: the conversation as sender, the app, and its event id", () => {
+    const body = {
+      schema_version: 1,
+      event_id: "evt-123",
+      device_id: "dev",
+      message_type: "notification",
+      occurred_at: "2025-12-01T12:00:00Z",
+      source: "com.google.android.apps.messaging",
+      source_name: "Messages",
+      title: "Escrow Officer",
+      text: "Docs are ready to sign",
+      images: [{ mime_type: "image/png", data_base64: "AAAA" }],
+    };
+    const parsed = parseForwardedText(body, NOW)!;
+    expect(parsed).toMatchObject({
+      sender: "Escrow Officer",
+      text: "Docs are ready to sign",
+      app: "Messages",
+      eventId: "evt-123",
+      receivedAt: new Date("2025-12-01T12:00:00Z"),
+      stampFromPhone: true,
+    });
+    // A retry carries the same event id, so it dedups even if the text changed in between.
+    expect(smsDedupKey(parsed)).toBe(smsDedupKey(parseForwardedText({ ...body, text: "Docs are ready" }, NOW)!));
+    expect(smsDedupKey(parsed)).not.toBe(smsDedupKey(parseForwardedText({ ...body, event_id: "evt-124" }, NOW)!));
+    // An SMS from the same app keeps its number as the sender.
+    expect(parseForwardedText({ message_type: "sms", source: "android", sender: "+15551234567", text: "hi" }, NOW))
+      .toMatchObject({ sender: "+15551234567" });
+  });
+
   it("checks tokens against the stored hash", () => {
     const token = generateSmsToken();
     expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
@@ -235,7 +265,7 @@ describeEmbeddedPostgres("Texts webhook", () => {
     expect(first.status).toBe(201);
     const again = await request(app).post(`/api/external-inbox/webhooks/sms/${token}`).send({ sender: body.from, message: body.text, timestamp: body.sentStamp });
     expect(again.status).toBe(200);
-    expect(again.body).toEqual({ ok: true, duplicate: true });
+    expect(again.body).toEqual({ ok: true, duplicate: true, status: "accepted" });
 
     const rows = await db.select().from(externalInboxItems);
     expect(rows).toHaveLength(1);
@@ -322,10 +352,33 @@ describeEmbeddedPostgres("Texts webhook", () => {
     expect(row!.webhookSecretHash).toBeNull();
   });
 
-  it("rejects bodies over 16 KB and rate-limits a token", async () => {
+  it("acknowledges a forwarder test without storing it, and accepts a message with small images", async () => {
     const { token } = await enable();
     const app = buildApp([]);
-    const big = await request(app).post(`/api/external-inbox/webhooks/sms/${token}`).send({ from: "x", text: "a".repeat(17_000) });
+    const ping = await request(app).post(`/api/external-inbox/webhooks/sms/${token}`)
+      .set("Authorization", `Bearer ${token}`)
+      .send({ schema_version: 1, event_id: "evt-test", message_type: "test", text: "Test" });
+    expect(ping.status).toBe(200);
+    expect(ping.body).toEqual({ ok: true, test: true, status: "accepted", event_id: "evt-test" });
+    expect(await db.select().from(externalInboxItems)).toHaveLength(0);
+
+    const withImages = {
+      event_id: "evt-img", message_type: "notification", source_name: "WhatsApp", title: "Dana",
+      text: "Photo of the counter", occurred_at: "2025-12-01T12:00:00Z",
+      images: [{ mime_type: "image/jpeg", data_base64: "A".repeat(400_000) }],
+    };
+    const posted = await request(app).post(`/api/external-inbox/webhooks/sms/${token}`).send(withImages);
+    expect(posted.status).toBe(201);
+    expect(posted.body).toEqual({ ok: true, duplicate: false, status: "accepted", event_id: "evt-img" });
+    const [row] = await db.select().from(externalInboxItems);
+    expect(row).toMatchObject({ sender: "Dana", snippet: "Photo of the counter", payload: { app: "WhatsApp" } });
+    expect(JSON.stringify(row!.payload)).not.toContain("AAAA");
+  });
+
+  it("rejects bodies over 1 MB and rate-limits a token", async () => {
+    const { token } = await enable();
+    const app = buildApp([]);
+    const big = await request(app).post(`/api/external-inbox/webhooks/sms/${token}`).send({ from: "x", text: "a".repeat(1_100_000) });
     expect(big.status).toBe(413);
     const statuses: number[] = [];
     for (let i = 0; i < 6; i++) {
@@ -333,6 +386,76 @@ describeEmbeddedPostgres("Texts webhook", () => {
     }
     expect(statuses.slice(0, 5).every(status => status === 201)).toBe(true);
     expect(statuses[5]).toBe(429);
+  });
+
+  /** Routes behind a fixed actor, to read the texts as an agent. */
+  function buildAppAs(actor: Record<string, unknown>) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as unknown as { actor: unknown }).actor = actor;
+      next();
+    });
+    app.use("/api", externalInboxSmsRoutes(db));
+    app.use(errorHandler);
+    return app;
+  }
+
+  it("lets the company's agents read texts, newest first and filtered, and nothing else", async () => {
+    const { companyId, token } = await enable();
+    const webhook = buildApp([]);
+    const send = (body: Record<string, unknown>) => request(webhook).post(`/api/external-inbox/webhooks/sms/${token}`).send(body);
+    await send({ event_id: "e1", title: "Dana", source_name: "Messages", text: "Lockbox code changed", occurred_at: "2025-12-01T10:00:00Z" });
+    await send({ event_id: "e2", title: "Sam", source_name: "WhatsApp", text: "Inspection moved to Friday", occurred_at: "2025-12-01T11:00:00Z" });
+    await send({ from: "+15551234567", text: "Your code is 123456", timestamp: "2025-12-01T12:00:00Z" });
+
+    const agent = buildAppAs({ type: "agent", agentId: randomUUID(), companyId, source: "agent_key" });
+    const all = await request(agent).get(`/api/companies/${companyId}/texts`);
+    expect(all.status).toBe(200);
+    expect(all.body.readOnly).toBe(true);
+    expect(all.body.texts.map((t: { from: string }) => t.from)).toEqual(["+15551234567", "Sam", "Dana"]);
+    expect(all.body.texts[1]).toMatchObject({ phone: "Pixel", from: "Sam", app: "WhatsApp", text: "Inspection moved to Friday", receivedAt: "2025-12-01T11:00:00.000Z" });
+
+    const byWord = await request(agent).get(`/api/companies/${companyId}/texts`).query({ q: "lockbox" });
+    expect(byWord.body.texts.map((t: { from: string }) => t.from)).toEqual(["Dana"]);
+    const bySender = await request(agent).get(`/api/companies/${companyId}/texts`).query({ from: "sa", limit: 1 });
+    expect(bySender.body.texts.map((t: { from: string }) => t.from)).toEqual(["Sam"]);
+    const since = await request(agent).get(`/api/companies/${companyId}/texts`).query({ since: "2025-12-01T10:30:00Z", before: "2025-12-01T11:30:00Z" });
+    expect(since.body.texts.map((t: { from: string }) => t.from)).toEqual(["Sam"]);
+    expect((await request(agent).get(`/api/companies/${companyId}/texts`).query({ limit: 999 })).status).toBe(400);
+    // A wildcard in the search is matched literally.
+    expect((await request(agent).get(`/api/companies/${companyId}/texts`).query({ q: "%" })).body.texts).toEqual([]);
+
+    // /texts is phone-activity limited to messages: a missed call shows in one, not the other.
+    await send({ type: "call_missed", from: "+15559990000", timestamp: "2025-12-01T13:00:00Z" });
+    expect((await request(agent).get(`/api/companies/${companyId}/texts`)).body.texts).toHaveLength(3);
+    const activity = await request(agent).get(`/api/companies/${companyId}/phone-activity`).query({ q: "inspection" });
+    expect(activity.status).toBe(200);
+    expect(activity.body.items).toEqual([expect.objectContaining({ type: "sms_in", number: "Sam", app: "WhatsApp", inInbox: true })]);
+    const calls = await request(agent).get(`/api/companies/${companyId}/phone-activity`).query({ type: "call_missed,call_in" });
+    expect(calls.body.items.map((i: { number: string }) => i.number)).toEqual(["+15559990000"]);
+    expect((await request(agent).get(`/api/companies/${companyId}/phone-activity`).query({ type: "fax" })).status).toBe(400);
+
+    const otherCompanyAgent = buildAppAs({ type: "agent", agentId: randomUUID(), companyId: randomUUID(), source: "agent_key" });
+    expect((await request(otherCompanyAgent).get(`/api/companies/${companyId}/texts`)).status).toBe(403);
+    // Agents cannot turn Texts on, mint a URL or see the sources.
+    expect((await request(agent).put(`/api/companies/${companyId}/external-inbox/sms`).send({ account: "Pixel", enabled: true })).status).toBe(403);
+    expect((await request(agent).get(`/api/companies/${companyId}/external-inbox/sms`)).status).toBe(403);
+  });
+
+  it("has no route that could send, reply or forward", () => {
+    const router = externalInboxSmsRoutes(db) as unknown as { stack: Array<{ route?: { path: string; methods: Record<string, boolean> } }> };
+    const routes = router.stack.filter(layer => layer.route).map(layer => ({
+      path: layer.route!.path,
+      methods: Object.keys(layer.route!.methods).sort(),
+    }));
+    expect(routes).toEqual([
+      { path: "/companies/:companyId/external-inbox/sms", methods: ["get"] },
+      { path: "/companies/:companyId/external-inbox/sms", methods: ["put"] },
+      { path: "/companies/:companyId/phone-activity", methods: ["get"] },
+      { path: "/companies/:companyId/texts", methods: ["get"] },
+      { path: "/external-inbox/webhooks/sms/:token", methods: ["post"] },
+    ]);
   });
 
   it("never logs the token or the message body", async () => {

@@ -4,7 +4,9 @@ import { companies } from "./companies.js";
 /**
  * Items pulled into the inbox from outside Paperclip: Gmail threads, Linear
  * issues, calendar invites and so on. Each row belongs to one board user, the
- * owner of the connected account; agents never see or act on these rows.
+ * owner of the connected account; agents never act on these rows. The one
+ * thing agents may do is read the company's Texts ("sms") rows, through the
+ * read-only GET /companies/:companyId/phone-activity (and its alias /texts).
  */
 export const externalInboxItems = pgTable(
   "external_inbox_items",
