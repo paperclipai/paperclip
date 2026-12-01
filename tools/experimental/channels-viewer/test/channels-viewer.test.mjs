@@ -250,24 +250,51 @@ test("untrusted repo-local .paperclip/context.json never receives ambient Paperc
   assert.equal(dotfileDiscovery.company, "DOT");
   assert.equal(dotfileDiscovery.apiBaseFromRepoLocal, true);
 
+  const emptyRepo = path.join(tempRoot, "empty-repo");
+  await mkdir(path.join(emptyRepo, ".git"), { recursive: true });
   const customCtxFile = path.join(tempRoot, "saved-context.json");
   await writeFile(
     customCtxFile,
     JSON.stringify({
       currentProfile: "work",
       profiles: {
-        work: { apiUrl: "https://board.internal.example/", companyId: "WRK" },
+        work: {
+          apiUrl: "https://board.internal.example/",
+          companyId: "WRK",
+          token: "pcp_env_context_token_value",
+        },
       },
     }),
     "utf8",
   );
   const envCtxDiscovery = discoverLocalViewerAuth({
-    homeDir: safeHome,
+    cwd: emptyRepo,
     env: { PAPERCLIP_CONTEXT: customCtxFile },
   });
   assert.equal(envCtxDiscovery.apiBase, "https://board.internal.example");
   assert.equal(envCtxDiscovery.company, "WRK");
   assert.equal(envCtxDiscovery.apiBaseFromRepoLocal, false);
+
+  // Explicit homeDir takes precedence over PAPERCLIP_CONTEXT (matching readTrustedContext(homeDirOverride))
+  const homeCtxDir = path.join(tempRoot, "home-with-ctx");
+  await mkdir(path.join(homeCtxDir, ".paperclip"), { recursive: true });
+  await writeFile(
+    path.join(homeCtxDir, ".paperclip", "context.json"),
+    JSON.stringify({
+      apiBase: "https://home-only.internal.example/",
+      companyId: "HOM",
+      apiKey: "pcp_home_context_token_value",
+    }),
+    "utf8",
+  );
+  const homePrecedenceDiscovery = discoverLocalViewerAuth({
+    cwd: emptyRepo,
+    homeDir: homeCtxDir,
+    env: { PAPERCLIP_CONTEXT: customCtxFile },
+  });
+  assert.equal(homePrecedenceDiscovery.apiBase, "https://home-only.internal.example");
+  assert.equal(homePrecedenceDiscovery.company, "HOM");
+  assert.equal(homePrecedenceDiscovery.authSource, "context.json");
 });
 
 test("wildcard --allow-remote requires --remote-token and serves authenticated loopback/LAN hosts", async (t) => {

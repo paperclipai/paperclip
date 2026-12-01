@@ -27,6 +27,7 @@ const state = {
   channels: [],
   feedItems: [],
   selectedThreadId: null,
+  threadSelectionEpoch: 0,
   threadClosedByUser: false,
   threadDetail: null,
   threadPropsOpen: false,
@@ -215,9 +216,12 @@ function switchToChannel(channelPath) {
 
 async function openThread(ref, uuidFallback) {
   const epoch = state.sessionEpoch;
+  const selectionEpoch = ++state.threadSelectionEpoch;
   try {
     const detail = await apiFetch(`/viewer-api/threads/${encodeURIComponent(ref)}`);
-    if (epoch !== state.sessionEpoch) return;
+    if (epoch !== state.sessionEpoch || selectionEpoch !== state.threadSelectionEpoch) {
+      return false;
+    }
     state.threadDetail = detail;
     state.selectedThreadId = detail.issue?.id || uuidFallback || ref;
     state.threadClosedByUser = false;
@@ -226,8 +230,12 @@ async function openThread(ref, uuidFallback) {
     renderSidebarChannels(state, el, uiActions);
     renderThreadPane(state, el, uiActions);
     updateComposerButtonStates();
+    return true;
   } catch (err) {
-    if (epoch === state.sessionEpoch) showBanner(err.message);
+    if (epoch === state.sessionEpoch && selectionEpoch === state.threadSelectionEpoch) {
+      showBanner(err.message);
+    }
+    return false;
   }
 }
 
@@ -392,11 +400,13 @@ function resetCompanyScopedState() {
   updateComposerButtonStates();
 }
 
-function clearSelectedThreadState() {
+function clearSelectedThreadState({ preserveDraft = false } = {}) {
   state.selectedThreadId = null;
   state.threadDetail = null;
-  el.replyBody.value = "";
-  el.replyLabels.value = "";
+  if (!preserveDraft) {
+    el.replyBody.value = "";
+    el.replyLabels.value = "";
+  }
   renderFeedItems(state, el, uiActions);
   renderThreadPane(state, el, uiActions);
   updateComposerButtonStates();
@@ -404,34 +414,60 @@ function clearSelectedThreadState() {
 
 async function applySessionUpdate(patch) {
   const prevCompanyId = state.session?.whoami?.companyId ?? state.session?.companyOverride ?? null;
+  const prevCompanyOverride = state.session?.companyOverride ?? null;
   const prevProfile = state.session?.activeProfile ?? null;
-  const reopenThreadRef = !Object.hasOwn(patch, "company")
+  const requestedProfile = Object.hasOwn(patch, "profile")
+    ? patch.profile
+      ? String(patch.profile).trim() || null
+      : null
+    : prevProfile;
+  const requestedCompany = Object.hasOwn(patch, "company")
+    ? patch.company
+      ? String(patch.company).trim() || null
+      : null
+    : prevCompanyOverride;
+  const willChangeCompany =
+    Object.hasOwn(patch, "company") &&
+    requestedCompany !== prevCompanyOverride &&
+    requestedCompany !== prevCompanyId;
+  const willChangeProfile = Object.hasOwn(patch, "profile") && requestedProfile !== prevProfile;
+
+  const reopenThreadRef = !willChangeCompany
     ? state.threadDetail?.issue?.identifier || state.selectedThreadId
     : null;
+  const wasClosedAtStart = state.threadClosedByUser;
   state.sessionEpoch += 1;
   const epoch = state.sessionEpoch;
   if (state.refreshTimer) {
     window.clearTimeout(state.refreshTimer);
     state.refreshTimer = null;
   }
-  if (Object.hasOwn(patch, "company")) {
+  if (willChangeCompany) {
+    state.threadSelectionEpoch += 1;
     resetCompanyScopedState();
-  } else if (Object.hasOwn(patch, "profile")) {
-    clearSelectedThreadState();
+  } else if (willChangeProfile) {
+    clearSelectedThreadState({ preserveDraft: true });
   }
+  const selectionEpochAtStart = state.threadSelectionEpoch;
   try {
     const updated = await apiFetch("/viewer-api/session", { method: "POST", body: patch });
     if (epoch !== state.sessionEpoch) return;
     const nextCompanyId = updated?.whoami?.companyId ?? updated?.companyOverride ?? null;
     const nextProfile = updated?.activeProfile ?? null;
-    const companyChanged = Object.hasOwn(patch, "company") || prevCompanyId !== nextCompanyId;
-    const profileChanged = Object.hasOwn(patch, "profile") || prevProfile !== nextProfile;
+    const companyChanged = willChangeCompany || prevCompanyId !== nextCompanyId;
+    const profileChanged = willChangeProfile || prevProfile !== nextProfile;
+    const userChangedThread = () =>
+      state.threadSelectionEpoch !== selectionEpochAtStart ||
+      (state.threadClosedByUser && !wasClosedAtStart) ||
+      state.selectedThreadId !== null;
+
     state.session = updated;
     state.csrfToken = updated.csrfToken;
     if (companyChanged) {
+      state.threadSelectionEpoch += 1;
       resetCompanyScopedState();
-    } else if (profileChanged) {
-      clearSelectedThreadState();
+    } else if (profileChanged && !userChangedThread()) {
+      clearSelectedThreadState({ preserveDraft: true });
     }
     if (updated.activeProfile) {
       state.recentProfiles = Array.from(
@@ -445,8 +481,18 @@ async function applySessionUpdate(patch) {
     if (epoch !== state.sessionEpoch) return;
     if (!companyChanged && reopenThreadRef) {
       if (profileChanged) {
-        await openThread(reopenThreadRef);
-      } else if (state.threadDetail) {
+        if (!userChangedThread()) {
+          const reopened = await openThread(reopenThreadRef);
+          if (!reopened && epoch === state.sessionEpoch && !state.selectedThreadId) {
+            el.replyBody.value = "";
+            el.replyLabels.value = "";
+            updateComposerButtonStates();
+          }
+        }
+      } else if (
+        state.threadDetail &&
+        state.threadSelectionEpoch === selectionEpochAtStart
+      ) {
         await reloadSelectedThread();
       }
     }
@@ -455,7 +501,18 @@ async function applySessionUpdate(patch) {
     }
     connectEventStream();
   } catch (err) {
-    if (epoch === state.sessionEpoch) showBanner(err.message);
+    if (epoch === state.sessionEpoch) {
+      showBanner(err.message);
+      if (
+        willChangeProfile &&
+        reopenThreadRef &&
+        state.threadSelectionEpoch === selectionEpochAtStart &&
+        !state.selectedThreadId &&
+        !(state.threadClosedByUser && !wasClosedAtStart)
+      ) {
+        await openThread(reopenThreadRef);
+      }
+    }
   }
 }
 
@@ -710,6 +767,7 @@ function bindEvents() {
     renderThreadPane(state, el, uiActions);
   });
   el.threadCloseBtn.addEventListener("click", () => {
+    state.threadSelectionEpoch += 1;
     state.selectedThreadId = null;
     state.threadDetail = null;
     state.threadClosedByUser = true;

@@ -133,7 +133,17 @@ function findRepoProfileRoot(startDir) {
   return null;
 }
 
+// Mirrors packages/shared/src/sdk/env.ts readTrustedContext(homeDirOverride):
+// an explicit homeDirOverride takes precedence over PAPERCLIP_CONTEXT so the viewer and SDK
+// never disagree on which context file supplies apiBase vs ambient credentials.
 function readTrustedContextSummary({ homeDir, cwd, env }) {
+  if (homeDir !== undefined) {
+    if (!homeDir) return null;
+    return extractContextSummary(
+      readJsonSafe(path.join(homeDir, ".paperclip", "context.json")),
+      { allowCredentials: true, env },
+    );
+  }
   const envContextPath = env?.PAPERCLIP_CONTEXT?.trim();
   if (envContextPath) {
     const resolvedPath = path.isAbsolute(envContextPath)
@@ -145,7 +155,7 @@ function readTrustedContextSummary({ homeDir, cwd, env }) {
     });
     if (fromEnvPath) return fromEnvPath;
   }
-  const targetHome = homeDir !== undefined ? homeDir : os.homedir();
+  const targetHome = os.homedir();
   if (!targetHome) return null;
   return extractContextSummary(readJsonSafe(path.join(targetHome, ".paperclip", "context.json")), {
     allowCredentials: true,
