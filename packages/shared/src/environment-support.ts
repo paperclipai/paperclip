@@ -1,5 +1,6 @@
+import { adapterLoginCommandKey } from "./adapter-login.js";
 import type { AgentAdapterType, EnvironmentDriver } from "./constants.js";
-import type { SandboxEnvironmentProvider } from "./types/environment.js";
+import type { Environment, SandboxEnvironmentProvider } from "./types/environment.js";
 import type {
   JsonSchema,
   PluginEnvironmentTemplateConfigBinding,
@@ -58,7 +59,15 @@ export interface EnvironmentProviderCapability {
   configSchema?: JsonSchema;
 }
 
+export interface PluginLoginTarget {
+  environmentId: string;
+  driverKey: string;
+  loginAdapters: string[];
+}
+
 export interface EnvironmentCapabilities {
+  /** Company-visible login environments in manifest preference order, keyed by plugin. */
+  pluginLoginTargets?: Record<string, PluginLoginTarget[]>;
   /** Namespaced plugin driver keys that can host a login on a saved agent. */
   loginPtyDrivers?: Record<string, { supportsLoginPty: boolean; supportsAgentlessLogin?: boolean; loginAdapters: string[] }>;
   adapters: AdapterEnvironmentSupport[];
@@ -203,18 +212,35 @@ export function getEnvironmentCapabilities(
   };
 }
 
-export function environmentLoginRequiresAgent(environment: { driver: string; config?: Record<string, unknown> | null } | null | undefined, capabilities?: EnvironmentCapabilities | null): boolean {
+/** Resolve only the login transport. Keep the selected environment on ties within one driver. */
+export function preferredLoginEnvironmentId(
+  environment: { id: string; driver: string; config: Record<string, unknown> } & Pick<Environment, "pluginDriver"> | null | undefined,
+  adapter: string, preferences?: EnvironmentCapabilities["pluginLoginTargets"],
+): string | null {
+  if (!environment) return null;
+  if (environment.driver !== "plugin" || !adapterLoginCommandKey(adapter)) return environment.id;
+  const key = (environment.pluginDriver ?? environment.config)?.pluginKey;
+  const targets = typeof key === "string" ? preferences?.[key] : undefined;
+  if (!Array.isArray(targets)) return environment.id;
+  const first = targets.find(target => target.loginAdapters.includes(adapter));
+  if (!first) return null;
+  return targets.some(target => target.driverKey === first.driverKey && target.environmentId === environment.id)
+    ? environment.id : first.environmentId;
+}
+
+export function environmentLoginRequiresAgent(environment: { driver: string; config?: Record<string, unknown> | null; pluginDriver?: Environment["pluginDriver"] } | null | undefined, capabilities?: EnvironmentCapabilities | null): boolean {
   if (environment?.driver !== "plugin") return false;
-  const config = environment.config;
+  const config = environment.pluginDriver ?? environment.config;
   return capabilities?.loginPtyDrivers?.[`${config?.pluginKey}:${config?.driverKey}`]?.supportsAgentlessLogin !== true;
 }
 
 /** Shared presentation rule for both temporary sandboxes and existing computers. */
-export function environmentSupportsLoginPty(environment: { driver: string; config: Record<string, unknown> } | null | undefined, capabilities: EnvironmentCapabilities | null | undefined, adapterType?: string): boolean {
+export function environmentSupportsLoginPty(environment: { driver: string; config: Record<string, unknown>; pluginDriver?: Environment["pluginDriver"] } | null | undefined, capabilities: EnvironmentCapabilities | null | undefined, adapterType?: string): boolean {
   if (!environment || !capabilities) return false;
   if (environment.driver === "sandbox") return typeof environment.config.provider === "string" && capabilities.sandboxProviders[environment.config.provider]?.supportsLoginPty === true;
   if (environment.driver === "plugin") {
-    const driver = capabilities.loginPtyDrivers?.[`${environment.config.pluginKey}:${environment.config.driverKey}`];
+    const config = environment.pluginDriver ?? environment.config;
+    const driver = capabilities.loginPtyDrivers?.[`${config.pluginKey}:${config.driverKey}`];
     return driver?.supportsLoginPty === true
       && (adapterType === undefined ? driver.loginAdapters.length > 0 : driver.loginAdapters.includes(adapterType));
   }

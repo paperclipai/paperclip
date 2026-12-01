@@ -2857,6 +2857,8 @@ export {
   getEnvironmentCapabilities,
   environmentSupportsLoginPty,
   environmentLoginRequiresAgent,
+  preferredLoginEnvironmentId,
+  type PluginLoginTarget,
   getAdapterEnvironmentSupport,
   isEnvironmentDriverSupportedForAdapter,
   isSandboxProviderSupportedForAdapter,

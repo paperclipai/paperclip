@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   adapterSupportsRemoteManagedEnvironments,
+  preferredLoginEnvironmentId,
   environmentLoginRequiresAgent,
   environmentSupportsLoginPty,
   getEnvironmentCapabilities,
@@ -131,4 +132,14 @@ it("offers the declared adapters for a plugin login that needs no agent", () => 
   expect(environmentLoginRequiresAgent(environment)).toBe(true);
   expect(environmentSupportsLoginPty(environment, capabilities, "codex_local")).toBe(true);
   expect(environmentSupportsLoginPty(environment, capabilities, "claude_local")).toBe(false);
+});
+
+it("chooses a login environment by plugin, adapter and driver order, preserving a same-driver choice", () => {
+  const env = { id: "b", driver: "plugin", config: {}, pluginDriver: { pluginKey: "example", driverKey: "temporary" } };
+  const target = (environmentId: string, driverKey: string) => ({ environmentId, driverKey, loginAdapters: ["codex_local"] });
+  const targets = { example: [target("a", "temporary"), target("b", "temporary"), target("c", "computer")] };
+  expect(preferredLoginEnvironmentId(env, "codex_local", targets)).toBe("b");
+  expect(preferredLoginEnvironmentId({ ...env, id: "c" }, "codex_local", targets)).toBe("a");
+  expect(preferredLoginEnvironmentId(env, "claude_local", targets)).toBeNull();
+  expect(preferredLoginEnvironmentId(env, "codex_local", {})).toBe("b");
 });
