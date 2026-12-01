@@ -14,6 +14,10 @@ import {
 } from "./onboarding/onboarding-motion";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { describeError } from "@/api/errors";
+import {
+  normalizeSubmittedBrowserCode,
+  validateSubmittedBrowserCode,
+} from "@/lib/onboarding-login-helpers";
 import { cn } from "@/lib/utils";
 
 /**
@@ -774,12 +778,21 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
   const optionalHostedGoogleRedirect = adapterType === "antigravity_runtime" && hostedRedirect === "optional";
   async function submitBrowserCode(value = browserCode) {
     if (!value.trim() || !login?.submitCode || codeSubmissionRef.current) return;
+    let payload = value.trim();
+    if (adapterType === "claude_local") {
+      const validationError = validateSubmittedBrowserCode(value);
+      if (validationError) {
+        setSubmitError(validationError);
+        return;
+      }
+      payload = normalizeSubmittedBrowserCode(value);
+    }
     const submission = Symbol();
     codeSubmissionRef.current = submission;
     setSubmitting(true);
     setSubmitError(null);
     try {
-      await login.submitCode(value.trim());
+      await login.submitCode(payload);
       if (codeSubmissionRef.current !== submission) return;
       setBrowserCode("");
       setCodeSubmitted(true);
@@ -837,16 +850,21 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
       authorizationUrl={safeAuthorizationUrl}
       authorizationOpened={authorizationOpened}
       onOpenAuthorization={onOpenAuthorization && (() => onOpenAuthorization(safeAuthorizationUrl))}
+      onRefresh={login?.retry}
       mode={hostedGoogleRedirect && !optionalHostedGoogleRedirect ? "hosted_redirect" : adapterType === "antigravity_runtime" ? "browser_redirect" : adapterType === "claude_local" ? "submitted_code" : "displayed_code"}
     >
       {adapterType === "claude_local" ? <div className="flex flex-col gap-2">
         <OnboardingCardField
           value={browserCode}
-          onChange={setBrowserCode}
+          onChange={(next) => {
+            setSubmitError(null);
+            setBrowserCode(next);
+          }}
           onPaste={pasteBrowserCode}
           onSubmit={() => void submitBrowserCode()}
           disabled={submitting}
         />
+        {submitError && <p role="alert" className="px-2 text-xs text-destructive">{submitError}</p>}
         {!onboardingSignIn && <Button type="button" disabled={!browserCode.trim() || submitting} onClick={() => void submitBrowserCode()}>Submit code</Button>}
       </div> : hostedGoogleRedirect ? <div className="flex flex-col gap-2">
         <p className="px-2 text-xs text-muted-foreground">
