@@ -23,11 +23,13 @@ import type {
 import {
   PRP_BLOCK_TOOL_NAME,
   PRP_COMPLETION_TOOL_NAME,
+  prpSemanticResultConflictMessage,
 } from "../../contracts/completion-result.js";
 import {
   HarnessCapabilityUnavailableError,
   HarnessRuntimeRequestResolutionError,
   HarnessStaleTurnError,
+  PROVIDER_ATTACH_REFUSED,
   harnessRuntimeInputExpiredOutcome,
   harnessRuntimeRequestOutcome,
   parseHarnessRuntimeRequestResolution,
@@ -66,7 +68,7 @@ import {
 import {
   DEFAULT_CODEX_ACPX_RUNTIME_SHUTDOWN_BOUND_MS,
   AcpxProviderProcessLostError,
-  openCodexAcpxRuntime,
+  openQualifiedAcpxRuntime,
 } from "./acpx-runtime-adapter.js";
 import { normalizeAcpxPermission } from "./acp-permission-adapter.js";
 import {
@@ -155,6 +157,7 @@ export interface CodexAcpxDriverOptions {
   /** Defaults to Codex for backward compatibility. */
   agent?: QualifiedAcpxAgent;
   runtimeDirectory: string;
+  harnessStateDirectory?: string;
   model: string;
   permissionMode?: NativeAcpxPermissionMode;
   mode?: string;
@@ -166,7 +169,7 @@ export interface CodexAcpxDriverOptions {
   runtimeContext?: OpenAcpxRuntimeHostOptions["runtimeContext"];
   systemInstructions?: string;
   environment?: NodeJS.ProcessEnv;
-  managedCodexCredentialSourcePath?: string;
+  managedCredentialSourcePath?: string;
   dynamicTools?: readonly Readonly<Record<string, unknown>>[];
   dynamicToolHandler?: (call: CodexAcpxDynamicToolCall) => Promise<unknown>;
   /** Server-owned task completion validation, shared with Codex tool calls. */
@@ -275,7 +278,7 @@ function openProductionAcpxHost(
   options: OpenAcpxRuntimeHostOptions,
 ): Promise<AcpxRuntimeHost> {
   return AcpxRuntimeHost.open(options, {
-    openRuntime: openCodexAcpxRuntime,
+    openRuntime: openQualifiedAcpxRuntime,
     reportRetainedCleanupFailure: reportRetainedAcpxCleanupFailure,
   });
 }
@@ -384,6 +387,15 @@ export class CodexAcpxDriver implements HarnessDriver {
         this.#retryQuarantinedHostCleanups(),
       );
       validateRecoverySnapshot(snapshot);
+      // The session's records and agent home live where it was opened. Another
+      // directory would look like a missing session while it survives there.
+      if (snapshot.harnessStateDirectory !== this.#options.harnessStateDirectory) {
+        return {
+          recovered: false,
+          reason: "persisted ACPX session keeps its state in a different harness state directory",
+          failureClass: PROVIDER_ATTACH_REFUSED,
+        };
+      }
       const terminalTurnIds = new Set(
         (snapshot.terminalTurns ?? []).map(({ turnId }) => turnId),
       );
@@ -470,6 +482,9 @@ export class CodexAcpxDriver implements HarnessDriver {
     const host = await this.#openHostForAdmission(
       {
         runtimeDirectory: this.#options.runtimeDirectory,
+        ...(this.#options.harnessStateDirectory === undefined
+          ? {}
+          : { harnessStateDirectory: this.#options.harnessStateDirectory }),
         normalizedSessionId: input.normalizedSessionId,
         workingDirectory: input.workingDirectory,
         agent: this.#options.agent ?? "codex",
@@ -484,8 +499,8 @@ export class CodexAcpxDriver implements HarnessDriver {
         runtimeContext: this.#options.runtimeContext,
         systemInstructions: this.#options.systemInstructions,
         environment: this.#options.environment,
-        managedCodexCredentialSourcePath:
-          this.#options.managedCodexCredentialSourcePath,
+        managedCredentialSourcePath:
+          this.#options.managedCredentialSourcePath,
         ...(assertWorkspaceHeld === undefined ? {} : { assertWorkspaceHeld }),
         ...(snapshot?.providerIdentity?.kind === "acpx"
           ? { expectedIdentity: snapshot.providerIdentity }
@@ -511,6 +526,9 @@ export class CodexAcpxDriver implements HarnessDriver {
         host,
         agent: this.#options.agent ?? "codex",
         input,
+        ...(this.#options.harnessStateDirectory === undefined
+          ? {}
+          : { harnessStateDirectory: this.#options.harnessStateDirectory }),
         dynamicToolHandler: this.#options.dynamicToolHandler,
         completionFeedback: this.#options.completionFeedback,
         now: this.#options.now ?? (() => new Date()),
@@ -755,6 +773,7 @@ class CodexAcpxSession implements HarnessSession {
   readonly #host: CodexAcpxHost;
   readonly #agent: QualifiedAcpxAgent;
   readonly #input: OpenHarnessSessionInput;
+  readonly #harnessStateDirectory: string | undefined;
   readonly #dynamicToolHandler?: CodexAcpxDriverOptions["dynamicToolHandler"];
   readonly #completionFeedback?: CodexAcpxDriverOptions["completionFeedback"];
   readonly #now: () => Date;
@@ -820,6 +839,7 @@ class CodexAcpxSession implements HarnessSession {
     host: CodexAcpxHost;
     agent: QualifiedAcpxAgent;
     input: OpenHarnessSessionInput;
+    harnessStateDirectory?: string;
     dynamicToolHandler?: CodexAcpxDriverOptions["dynamicToolHandler"];
     completionFeedback?: CodexAcpxDriverOptions["completionFeedback"];
     now: () => Date;
@@ -837,6 +857,7 @@ class CodexAcpxSession implements HarnessSession {
     this.#host = input.host;
     this.#agent = input.agent;
     this.#input = structuredClone(input.input);
+    this.#harnessStateDirectory = input.harnessStateDirectory;
     this.#dynamicToolHandler = input.dynamicToolHandler;
     this.#completionFeedback = input.completionFeedback;
     this.#now = input.now;
@@ -1199,7 +1220,7 @@ class CodexAcpxSession implements HarnessSession {
         this.#semanticFingerprint !== null &&
         this.#semanticFingerprint !== fingerprint
       ) {
-        throw new Error("A different semantic result is already committed");
+        throw new Error(prpSemanticResultConflictMessage(this.#semanticResult));
       }
       const claimsLaterTurn =
         this.#semanticFingerprint === fingerprint &&
@@ -1326,6 +1347,9 @@ class CodexAcpxSession implements HarnessSession {
       providerRecoveryPolicy: this.#providerRecoveryPolicy,
       runId: this.#input.runId,
       normalizedSessionId: this.#input.normalizedSessionId,
+      ...(this.#harnessStateDirectory === undefined
+        ? {}
+        : { harnessStateDirectory: this.#harnessStateDirectory }),
       activeTurnId: this.#activeTurnId,
       lastSourceSequence: this.#sourceSequence,
       providerIdentity: {
@@ -1520,8 +1544,11 @@ class CodexAcpxSession implements HarnessSession {
       const trackSubagents = this.#agent === "claude"
         ? createClaudeSubagentLineageTracker<AcpRuntimeEvent>(activity.toolExecutionId ?? ((id) => id))
         : (event: AcpRuntimeEvent) => event;
-      for await (const event of turn.events) {
-        toolEvidence?.tool(event);
+      const projectToolEvent = activity.createToolEventProjection?.() ?? ((event: AcpRuntimeEvent) => event);
+      for await (const raw of turn.events) {
+        toolEvidence?.tool(raw);
+        const event = projectToolEvent(raw);
+        if (!event) continue;
         const projected = activity.toolExecutionId && event.type === "tool_call" && typeof event.toolCallId === "string"
           ? { ...event, toolCallId: activity.toolExecutionId(event.toolCallId) } : event;
         this.#mapRuntimeEvent(normalizeMessage(trackSubagents(normalizeToolEvent(projected))), turnId, ++index);

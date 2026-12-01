@@ -37,6 +37,7 @@ export interface AdapterInfo {
   /** Exact operator-authorized candidates for the requested company and target. */
   candidateHarnesses?: Array<{ agent: "antigravity"; model: string }>;
   supportedRunners?: import("@paperclipai/shared").AgentRunner[];
+  supportedAdapters?: string[];
   defaultRunner?: import("@paperclipai/shared").AgentRunner;
   type: string;
   label: string;
