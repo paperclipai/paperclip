@@ -373,8 +373,9 @@ describe("ACPX sidecar provider-started Claude turns", () => {
       expect(payload(terminal)).toEqual({ status: "completed", stopReason: "end_turn" });
       await expect.poll(() => observed().offered, { timeout: 5_000 }).toBe(true);
       expect(observed().listenerRegistered).toBeUndefined();
-      expect(readdirSync(root).filter(name => name.startsWith("observed.") && name.endsWith(".tmp"))).toEqual([]);
       expect(sidecar.pending(frame => frame.eventType === "runtime.turn_started")).toBe(0);
+      await sidecar.close();
+      expect(readdirSync(root).filter(name => name.startsWith("observed.") && name.endsWith(".tmp"))).toEqual([]);
     } finally { await cleanup(); }
   }, 20_000);
 });
