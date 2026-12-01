@@ -187,12 +187,10 @@ export function trackCloudTrialExposure(input: {
       : input.onboardingVariantOverride
         ? isFreeInferenceOnboardingVariant(onboardingVariant)
         : transport.cloudTrialInferenceEnabled;
-  if (typeof input.enabledOverride === "boolean" || input.onboardingVariantOverride) {
-    setResolvedCloudTrialInferenceEnabled(enabled);
-    setResolvedOnboardingVariant(onboardingVariant);
-    transport.setCloudTrialInferenceEnabled(enabled);
-    transport.setOnboardingVariant(onboardingVariant);
-  }
+  setResolvedCloudTrialInferenceEnabled(enabled);
+  setResolvedOnboardingVariant(onboardingVariant);
+  transport.setCloudTrialInferenceEnabled(enabled);
+  transport.setOnboardingVariant(onboardingVariant);
   const cohort = cloudTrialInferenceCohort(enabled);
   void transport
     .captureCloudEvent({

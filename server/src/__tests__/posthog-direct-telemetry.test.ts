@@ -644,8 +644,10 @@ describe("server telemetry sender selection", () => {
     );
     await shutdownTelemetry();
 
-    const treatmentGroupIdentify = posthog.captured.find((message) => message.event === "$groupidentify");
-    expect(treatmentGroupIdentify?.properties).toMatchObject({
+    const groupIdentifies = posthog.captured.filter((message) => message.event === "$groupidentify");
+    // Once onboarding variant resolves (via Cloud config or exposure), $group_set_once is stamped.
+    const resolvedGroupIdentify = groupIdentifies.find((message) => message.properties?.$group_set_once);
+    expect(resolvedGroupIdentify?.properties).toMatchObject({
       $group_type: "workspace",
       $group_key: "stack-123",
       $group_set: {
