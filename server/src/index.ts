@@ -70,6 +70,7 @@ import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
 import { startAgentRoomEngine } from "./services/agent-rooms.js";
+import { startChannelThreadEngine } from "./services/channel-thread-engine.js";
 import { caseHandoffDeliveryService } from "./services/case-handoff-delivery.js";
 import { registerScheduledWork } from "./services/scheduled-work.js";
 import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
@@ -1583,6 +1584,11 @@ async function startServerWithDatabaseTeardown(
     isPaused: () => isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped,
   });
   server.on("close", stopExternalInboxSync);
+  // Channel threads wake only the agents people @mention, on the same comment and run events.
+  const stopChannelThreadEngine = startChannelThreadEngine(db as any, accountingHeartbeat, {
+    isPaused: () => isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped,
+  });
+  server.on("close", stopChannelThreadEngine);
   const cleanupInspectionRuntime = environmentRuntimeService(db as any, { pluginWorkerManager });
   const environmentCustomImages = environmentCustomImageService(db as any, { pluginWorkerManager });
   const historicalCleanup = historicalCleanupVerificationService(db as any, {
@@ -2296,6 +2302,7 @@ async function startServerWithDatabaseTeardown(
     await preDrain.run("skill_source_sync_stop", () => skillSourceSync.stop());
     unsubscribeChatCompletions();
     stopAgentRoomEngine();
+    stopChannelThreadEngine();
     unsubscribeNativeResponsePresentation?.();
     unsubscribeNativeWorkspaceFinalization?.();
     unsubscribeRetainedNativeSessionCleanup?.();

@@ -108,6 +108,7 @@ const DecisionQueuePage = lazy(() => import("./pages/DecisionQueuePage").then((m
 const BoardChat = lazy(() => import("./pages/BoardChat").then((module) => ({ default: module.BoardChat })));
 const Standup = lazy(() => import("./pages/Standup").then((module) => ({ default: module.Standup })));
 const AgentRooms = lazy(() => import("./pages/AgentRooms").then((module) => ({ default: module.AgentRooms })));
+const Channels = lazy(() => import("./pages/Channels").then((module) => ({ default: module.Channels })));
 const CompanySettings = lazy(() => import("./pages/CompanySettings").then((module) => ({ default: module.CompanySettings })));
 const CompanyConnections = lazy(() => import("./pages/CompanyConnections").then((module) => ({ default: module.CompanyConnections })));
 const CompanyInstructions = lazy(() => import("./pages/CompanyInstructions").then((module) => ({ default: module.CompanyInstructions })));
@@ -439,6 +440,9 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="standup" element={<Standup />} />
       <Route path="rooms" element={<AgentRooms />} />
       <Route path="rooms/:roomId" element={<AgentRooms />} />
+      <Route path="channels" element={<Channels />} />
+      <Route path="channels/:section" element={<Channels />} />
+      <Route path="channels/:section/:id" element={<Channels />} />
       <Route path="decisions/queues/:key" element={<DecisionQueuePage />} />
       {/* Combined Inbox + Task List: Inbox is a view inside Tasks. Every /inbox/* URL still
           resolves — it redirects into the matching view — and with the flag off
@@ -870,6 +874,9 @@ export function App() {
           <Route path="standup" element={<UnprefixedBoardRedirect />} />
           <Route path="rooms" element={<UnprefixedBoardRedirect />} />
           <Route path="rooms/:roomId" element={<UnprefixedBoardRedirect />} />
+          <Route path="channels" element={<UnprefixedBoardRedirect />} />
+          <Route path="channels/:section" element={<UnprefixedBoardRedirect />} />
+          <Route path="channels/:section/:id" element={<UnprefixedBoardRedirect />} />
           <Route path="u/:userSlug" element={<UnprefixedBoardRedirect />} />
           <Route path="skills/studio" element={<UnprefixedBoardRedirect />} />
           <Route path="skills/studio/new" element={<UnprefixedBoardRedirect />} />
