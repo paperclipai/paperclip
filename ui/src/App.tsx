@@ -115,6 +115,9 @@ const CompanySettings = lazy(() => import("./pages/CompanySettings").then((modul
 const AiAccountsSettings = lazy(() => import("./pages/AiAccountsSettings").then((module) => ({ default: module.AiAccountsSettings })));
 const AiProviderSettings = lazy(() => import("./pages/AiAccountsSettings").then((module) => ({ default: module.AiProviderSettings })));
 const CompanyConnections = lazy(() => import("./pages/CompanyConnections").then((module) => ({ default: module.CompanyConnections })));
+const SettingsUsage = lazy(() => import("./pages/SettingsUsage").then((module) => ({ default: module.SettingsUsage })));
+const SettingsAppearance = lazy(() => import("./pages/SettingsAppearance").then((module) => ({ default: module.SettingsAppearance })));
+const SettingsShortcuts = lazy(() => import("./pages/SettingsShortcuts").then((module) => ({ default: module.SettingsShortcuts })));
 const CompanyInstructions = lazy(() => import("./pages/CompanyInstructions").then((module) => ({ default: module.CompanyInstructions })));
 const CompanyEnvironments = lazy(() => import("./pages/CompanyEnvironments").then((module) => ({ default: module.CompanyEnvironments })));
 const CompanySettingsPluginPage = lazy(() => import("./pages/CompanySettingsPluginPage").then((module) => ({ default: module.CompanySettingsPluginPage })));
@@ -191,6 +194,9 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="company/settings/connections" element={<CompanyConnections />} />
       <Route path="company/settings/notifications" element={<NotificationSettings />} />
       <Route path="company/settings/instructions" element={<CompanyInstructions />} />
+      <Route path="company/settings/usage" element={<SettingsUsage />} />
+      <Route path="company/settings/appearance" element={<SettingsAppearance />} />
+      <Route path="company/settings/shortcuts" element={<SettingsShortcuts />} />
       <Route path="company/settings/environments" element={<Navigate to="/company/settings/instance/environments" replace />} />
       <Route path="company/settings/cloud-upstream" element={<Navigate to="/company/export" replace />} />
       <Route element={<HiddenSettingsPageGate pageKey="company.members" />}>

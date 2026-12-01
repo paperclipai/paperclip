@@ -28,6 +28,10 @@ const builtInPrefixItems: readonly CompanySettingsNavItem[] = [
   { value: "instance-profile", label: "Profile", href: `${INSTANCE_SETTINGS_PATH_PREFIX}/profile`, hiddenKey: "instance.profile" },
   { value: "members", label: "Members", href: "/company/settings/members", hiddenKey: "company.members" },
   { value: "instructions", label: "Instructions", href: "/company/settings/instructions" },
+  { value: "usage", label: "Usage", href: "/company/settings/usage" },
+  { value: "notifications", label: "Notifications", href: "/company/settings/notifications" },
+  { value: "appearance", label: "Appearance", href: "/company/settings/appearance" },
+  { value: "shortcuts", label: "Shortcuts", href: "/company/settings/shortcuts" },
 ];
 
 const builtInSuffixItems: readonly CompanySettingsNavItem[] = [
@@ -38,7 +42,7 @@ const builtInSuffixItems: readonly CompanySettingsNavItem[] = [
   { value: "instance-access", label: "Access", href: `${INSTANCE_SETTINGS_PATH_PREFIX}/access`, hiddenKey: "instance.access" },
   { value: "export", label: "Export", href: "/company/export", hiddenKey: "company.export" },
   { value: "import", label: "Import", href: "/company/import", hiddenKey: "company.import", hideOnCloud: true },
-  { value: "instance-experimental", label: "Experimental", href: `${INSTANCE_SETTINGS_PATH_PREFIX}/experimental`, hiddenKey: "instance.experimental" },
+  { value: "instance-experimental", label: "Feature flags", href: `${INSTANCE_SETTINGS_PATH_PREFIX}/experimental`, hiddenKey: "instance.experimental" },
   { value: "instance-plugins", label: "System plugins", href: `${INSTANCE_SETTINGS_PATH_PREFIX}/plugins`, hiddenKey: "instance.plugins" },
   { value: "instance-adapters", label: "Adapters", href: `${INSTANCE_SETTINGS_PATH_PREFIX}/adapters`, hiddenKey: "instance.adapters" },
 ];
@@ -54,6 +58,10 @@ export type CompanySettingsTab =
   | "ai-accounts"
   | "connections"
   | "instructions"
+  | "usage"
+  | "notifications"
+  | "appearance"
+  | "shortcuts"
   | "instance-access"
   | "instance-experimental"
   | "instance-plugins"
@@ -84,6 +92,10 @@ export function getCompanySettingsTab(
 
   if (matchesSettingsPath(normalizedPath, "/company/settings/instructions")) {
     return "instructions";
+  }
+
+  for (const page of ["usage", "notifications", "appearance", "shortcuts"] as const) {
+    if (matchesSettingsPath(normalizedPath, `/company/settings/${page}`)) return page;
   }
 
   if (matchesSettingsPath(normalizedPath, `${INSTANCE_SETTINGS_PATH_PREFIX}/profile`)) {

@@ -1,7 +1,6 @@
 import { useCompany } from "@/context/CompanyContext";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 
 export function ClassicWorkspaceSetting() {
@@ -9,11 +8,11 @@ export function ClassicWorkspaceSetting() {
   const workspace = useCoordinatorWorkspaceEnabled();
   const error = workspace.error instanceof Error ? workspace.error.message : null;
   return (
-    <Card className="block bg-transparent p-5">
-      <div className="flex items-start justify-between gap-4">
-        <div className="space-y-1.5">
-          <h3 id="classic-workspace-title" className="text-sm font-medium">Classic workspace</h3>
-          <p id="classic-workspace-description" className="text-sm text-muted-foreground">
+    <div data-slot="settings-row" className="border-b border-border px-5 py-4 last:border-b-0">
+      <div className="flex items-center justify-between gap-6">
+        <div className="min-w-0 flex-1 space-y-1">
+          <h3 id="classic-workspace-title" className="text-sm font-normal text-foreground">Classic workspace</h3>
+          <p id="classic-workspace-description" className="text-(length:--text-compact) leading-normal text-muted-foreground">
             Use the previous workspace instead of the standard Coordinator workspace. This changes your interface across companies on this instance.
           </p>
           <p className="text-xs text-muted-foreground">
@@ -42,6 +41,6 @@ export function ClassicWorkspaceSetting() {
           <Button variant="ghost" size="sm" onClick={() => { void workspace.retry(); }}>Retry</Button>
         </div>
       )}
-    </Card>
+    </div>
   );
 }

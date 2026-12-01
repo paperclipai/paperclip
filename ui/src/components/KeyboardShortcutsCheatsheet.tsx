@@ -1,7 +1,7 @@
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { NAV_SHORTCUTS, modKeyLabel } from "@/lib/nav-shortcuts";
 
-interface ShortcutEntry {
+export interface ShortcutEntry {
   keys: string[];
   label: string;
   /** Render keys as a simultaneous chord (joined with "+") rather than a
@@ -9,12 +9,12 @@ interface ShortcutEntry {
   combo?: boolean;
 }
 
-interface ShortcutSection {
+export interface ShortcutSection {
   title: string;
   shortcuts: ShortcutEntry[];
 }
 
-function buildSections(): ShortcutSection[] {
+export function buildSections(): ShortcutSection[] {
   return [
     {
       title: "Global",
@@ -84,7 +84,7 @@ function buildSections(): ShortcutSection[] {
   ];
 }
 
-function KeyCap({ children }: { children: string }) {
+export function KeyCap({ children }: { children: string }) {
   return (
     <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded-sm border border-input px-1 font-mono text-(length:--text-micro) font-medium text-muted-foreground">
       {children.length === 1 ? children.toUpperCase() : children}
