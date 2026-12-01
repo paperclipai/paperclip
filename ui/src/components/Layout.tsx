@@ -37,6 +37,7 @@ import { SidebarShell } from "./SidebarShell";
 import { SecondarySidebar } from "./SecondarySidebar";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { SidebarAccountMenu } from "./SidebarAccountMenu";
+import { FeedbackDialogHost } from "./FeedbackDialog";
 import { useDialogActions } from "../context/DialogContext";
 import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
@@ -133,6 +134,9 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   }, [coordinatorWorkspaceEnabled, location.pathname, setPanelVisible]);
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
   const isAgentChatRoute = agentChatEnabled && companyPathSegments[0]?.toLowerCase() === "chats";
+  // Standup lives at the top of the chat list, so its page keeps that list beside it.
+  const isStandupRoute = agentChatEnabled && companyPathSegments[0]?.toLowerCase() === "standup";
+  const showsChatList = isAgentChatRoute || isStandupRoute;
   const desktopAgentChat = !isMobile && isAgentChatRoute;
   const measureChatSpace = desktopAgentChat && panelVisible && panelContent != null && panelShowsArtifact;
   const chatAreaRef = useRef<HTMLDivElement>(null);
@@ -233,7 +237,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       />
     )
   ) : null;
-  const secondarySidebar = isAgentChatRoute ? <AgentConversationsSidebar /> : shellRoute.builtInContextualSurface === "agent" && agentId ? (
+  const secondarySidebar = showsChatList ? <AgentConversationsSidebar /> : shellRoute.builtInContextualSurface === "agent" && agentId ? (
     <AgentContextualSidebar agentRef={agentId} />
   ) : sharedSecondarySidebar;
   const hasSecondarySidebar = secondarySidebar != null;
@@ -241,7 +245,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     <div className="border-b border-border px-4 pb-3">
       <CompanySettingsNav />
     </div>
-  ) : isAgentChatRoute ? (
+  ) : showsChatList ? (
     <AgentConversationsSidebar mobileSwitcher />
   ) : shellRoute.builtInContextualSurface === "agent" && agentId ? (
     <AgentContextualMobileNav agentRef={agentId} />
@@ -251,7 +255,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     && appsRouteHasMobileNav(location.pathname, appsDeveloperTabs.length > 0) ? (
     <AppsMobileNav />
   ) : null;
-  const mobileDrawerContextualLabel = isAgentChatRoute
+  const mobileDrawerContextualLabel = showsChatList
     ? "Chats"
     : shellRoute.builtInContextualSurface === "agent"
       ? "Agent"
@@ -266,7 +270,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     hasSecondarySidebar && mobileContextualNav == null ? "contextual" : "workspace";
   const [mobileDrawerPane, setMobileDrawerPane] = useState<"workspace" | "contextual">(defaultMobileDrawerPane);
   const keepsPrimarySidebar = streamlinedUiEnabled && hasSecondarySidebar && (
-    isAgentChatRoute
+    showsChatList
     || shellRoute.builtInContextualSurface === "agent"
     || isAppsRoute
     || isToolsRoute
@@ -576,7 +580,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           </SidebarShell>
         ) : null}
 
-        {!isMobile && !isAgentChatRoute && ((showsAdjacentSecondarySidebar && !keepsPrimarySidebar) || (designSandbox && replacesPrimarySidebar)) ? (
+        {!isMobile && !showsChatList && ((showsAdjacentSecondarySidebar && !keepsPrimarySidebar) || (designSandbox && replacesPrimarySidebar)) ? (
           <SecondarySidebar className="w-60 shrink-0">
             {secondarySidebar}
           </SecondarySidebar>
@@ -599,7 +603,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
             isMobile ? "block" : "flex flex-1 min-h-0",
             !isMobile && useStreamlinedTaskDetailShell && "streamlined-task-detail-surface",
           )}>
-            {!isMobile && keepsPrimarySidebar && !isAgentChatRoute ? (
+            {!isMobile && keepsPrimarySidebar && !showsChatList ? (
               <SecondarySidebar className="w-60 shrink-0 bg-background">
                 {secondarySidebar}
               </SecondarySidebar>
@@ -747,6 +751,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       ) : null}
       <CommandPalette />
       <BoardDialogs />
+      <FeedbackDialogHost />
       <CloudTrialGate />
       <KeyboardShortcutsCheatsheet open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
       <ToastViewport />

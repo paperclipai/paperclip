@@ -1,5 +1,6 @@
 import { SkillsNavigationTabs } from "@/components/skill-studio/SkillsNavigationTabs";
 import { SkillsToolbar, type DiscoverySort } from "@/components/skill-studio/SkillsToolbar";
+import { Check as InstalledCheckIcon } from "lucide-react";
 import { SkillBinaryFile } from "../components/SkillBinaryFile";
 import { skillFileLinkHref } from "@/lib/skill-file-links";
 import { SkillSourceProvenance } from "../components/SkillSourceProvenance";
@@ -807,32 +808,99 @@ function SkillCategoryChip({ label }: { label: string }) {
   );
 }
 
-function SkillCard({
-  card,
-  folders,
-  selected = false,
-  selectMode = false,
-  showFolderBadge = false,
-  onOpen,
-  onSelectChange,
-  onMove,
-  onCreateFolderAndMove,
-  onOpenMove,
-}: {
+/**
+ * A SKILL.md template that was imported as-is (name like
+ * "<phase-or-classification-skill-name>"). It isn't a real skill, so Discover
+ * leaves it out; Installed still lists it so it can be cleaned up.
+ */
+export function isPlaceholderSkill(card: Pick<DiscoveryCard, "name" | "slug">): boolean {
+  const pattern = /^<[^<>]+>$/;
+  return pattern.test(card.name.trim()) || pattern.test(card.slug.trim());
+}
+
+function compactCount(value: number): string {
+  if (value < 1000) return String(value);
+  const thousands = value / 1000;
+  return `${thousands >= 10 ? Math.round(thousands) : thousands.toFixed(1).replace(/\.0$/, "")}k`;
+}
+
+export type RecommendedSkill = { card: DiscoveryCard; reason: string };
+
+/**
+ * "Recommended for you": skills no agent uses yet whose categories match the
+ * skills your agents already lean on, weighted by how many agents use them.
+ */
+export function recommendedSkills(cards: DiscoveryCard[], limit = 4): RecommendedSkill[] {
+  const weights = new Map<string, number>();
+  for (const card of cards) {
+    if (card.agentCount <= 0) continue;
+    for (const category of card.categories) {
+      weights.set(category, (weights.get(category) ?? 0) + card.agentCount);
+    }
+  }
+  if (weights.size === 0) return [];
+  return cards
+    .filter((card) => card.agentCount === 0 && !card.required && !isPlaceholderSkill(card))
+    .map((card) => {
+      let score = 0;
+      let best: string | null = null;
+      let bestWeight = 0;
+      for (const category of card.categories) {
+        const weight = weights.get(category) ?? 0;
+        score += weight;
+        if (weight > bestWeight) {
+          best = category;
+          bestWeight = weight;
+        }
+      }
+      return { card, score, best };
+    })
+    .filter((entry): entry is { card: DiscoveryCard; score: number; best: string } => entry.score > 0 && entry.best !== null)
+    .sort((a, b) => b.score - a.score || b.card.starCount - a.card.starCount || a.card.name.localeCompare(b.card.name))
+    .slice(0, limit)
+    .map(({ card, best }) => ({ card, reason: `Matches the ${best} skills your agents use` }));
+}
+
+/** "Popular": most-starred, then most-used skills. Empty when nothing has stars or agents yet. */
+export function popularSkills(cards: DiscoveryCard[], exclude: ReadonlySet<string>, limit = 6): DiscoveryCard[] {
+  return cards
+    .filter((card) => !exclude.has(card.key) && !isPlaceholderSkill(card) && (card.starCount > 0 || card.agentCount > 0))
+    .sort((a, b) => b.starCount - a.starCount || b.agentCount - a.agentCount || a.name.localeCompare(b.name))
+    .slice(0, limit);
+}
+
+type SkillRowProps = {
   card: DiscoveryCard;
   folders?: FolderListItem[];
   selected?: boolean;
   selectMode?: boolean;
-  /** Show the card's folder so search results reveal where an item lives (user story 5). */
   showFolderBadge?: boolean;
+  /** Replaces the description line, e.g. why a skill is recommended. */
+  reason?: string;
   onOpen: (card: DiscoveryCard) => void;
   onSelectChange?: (card: DiscoveryCard, selected: boolean) => void;
   onMove?: (card: DiscoveryCard, folderId: string | null) => void;
   onCreateFolderAndMove?: (card: DiscoveryCard) => void;
   onOpenMove?: (card: DiscoveryCard) => void;
-}) {
-  const source = sourceMeta(card.sourceBadge ?? "catalog", card.sourceLabel ?? null);
-  const SourceIcon = source.icon;
+};
+
+/**
+ * Compact two-line skill row (Capy Explore style): icon with an added check,
+ * name, one-line description, and stars or agent count over the author.
+ */
+function SkillRow({
+  card,
+  folders,
+  selected = false,
+  selectMode = false,
+  showFolderBadge = false,
+  reason,
+  onOpen,
+  onSelectChange,
+  onMove,
+  onCreateFolderAndMove,
+  onOpenMove,
+}: SkillRowProps) {
   const badgeFolder = showFolderBadge && card.installed
     ? (card.folderId ? folders?.find((folder) => folder.id === card.folderId) ?? null : null)
     : undefined;
@@ -840,6 +908,18 @@ function SkillCard({
   const canMove = card.installed
     && !card.required
     && !(cardFolder && isBundledFolder(cardFolder));
+  const summary = reason ?? resolveSkillSummaryText({
+    tagline: card.tagline,
+    description: card.description,
+    key: card.key,
+    name: card.name,
+  }) ?? "";
+  const metric = card.starCount > 0
+    ? <SkillStat icon={Star} value={compactCount(card.starCount)} />
+    : card.agentCount > 0
+      ? `${card.agentCount} ${card.agentCount === 1 ? "agent" : "agents"}`
+      : null;
+  const byline = badgeFolder !== undefined ? (badgeFolder ? badgeFolder.name : "Unfiled") : card.author;
   return (
     <div
       onClick={() => onOpen(card)}
@@ -852,137 +932,87 @@ function SkillCard({
       }}
       role="button"
       tabIndex={0}
-      className={cn(
-        // Quiet interactive-card affordance (DECISION-SHEET: one recipe for
-        // clickable cards): pointer cursor, border darkens, slight lift.
-        "group flex h-full min-h-(--sz-11_5rem) flex-col rounded-lg border border-border bg-card p-4 text-left cursor-pointer transition-colors hover:border-foreground/20 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-        card.required && "bg-muted/30",
-      )}
+      aria-label={`${card.name}${card.installed ? ", added" : ""}`}
+      className="group -mx-2 flex min-w-0 cursor-pointer items-center gap-3 rounded-lg px-2 py-2 text-left transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
     >
-      <div className="flex items-start gap-3">
-        {selectMode && canMove ? (
-          <input
-            type="checkbox"
-            className="mt-1 h-4 w-4 rounded border-border"
-            checked={selected}
-            aria-label={`Select ${card.name}`}
-            onClick={(event) => event.stopPropagation()}
-            onChange={(event) => onSelectChange?.(card, event.target.checked)}
-          />
-        ) : null}
-        <SkillCardIcon card={card} />
-        <div className="min-w-0 flex-1">
-          <div className="truncate font-mono text-sm font-medium text-foreground">{card.name}</div>
-          <div className="truncate text-xs text-muted-foreground">
-            by {card.author}{card.version ? ` · ${card.version}` : ""}
-          </div>
-          {badgeFolder !== undefined ? (
-            <div className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-              <FolderSwatch color={badgeFolder?.color} className="h-2 w-2" />
-              <span className="truncate">{badgeFolder ? badgeFolder.name : "Unfiled"}</span>
-            </div>
-          ) : null}
-        </div>
-        {canMove && folders && onMove && onCreateFolderAndMove ? (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className="-mr-1 -mt-1 opacity-70 group-hover:opacity-100"
-                aria-label={`More actions for ${card.name}`}
-                onClick={(event) => event.stopPropagation()}
-              >
-                <MoreHorizontal className="h-4 w-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
-              {onOpenMove ? (
-                <>
-                  <DropdownMenuItem onSelect={() => onOpenMove(card)}>
-                    <FolderInput className="h-3.5 w-3.5" />
-                    Move to folder…
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                </>
-              ) : null}
-              <MoveToMenu
-                folders={folders}
-                currentFolderId={card.folderId}
-                onMove={(folderId) => onMove(card, folderId)}
-                onCreateAndMove={() => onCreateFolderAndMove(card)}
-              />
-            </DropdownMenuContent>
-          </DropdownMenu>
-        ) : null}
-      </div>
-
-      {card.forkedFrom ? (
-        <div className="mt-2 inline-flex items-center gap-1 text-(length:--text-micro) text-muted-foreground">
-          <GitFork className="h-3 w-3" aria-hidden="true" />
-          Forked
-        </div>
+      {selectMode && canMove ? (
+        <input
+          type="checkbox"
+          className="h-4 w-4 shrink-0 rounded border-border"
+          checked={selected}
+          aria-label={`Select ${card.name}`}
+          onClick={(event) => event.stopPropagation()}
+          onChange={(event) => onSelectChange?.(card, event.target.checked)}
+        />
       ) : null}
-
-      {/* Always reserve two lines so cards line up even without a description. */}
-      <p className="mt-2 line-clamp-2 min-h-8 text-xs text-muted-foreground">
-        {resolveSkillSummaryText({
-          tagline: card.tagline,
-          description: card.description,
-          key: card.key,
-          name: card.name,
-        }) ?? ""}
-      </p>
-
-      <div className="mt-auto pt-3">
-        {/* Installation and agent enablement are separate states. */}
-        <div className="flex items-center gap-2 text-(length:--text-micro) text-muted-foreground">
-          <span>
-            {card.installed
-              ? card.agentCount > 0
-                ? `Enabled for ${card.agentCount} ${card.agentCount === 1 ? "agent" : "agents"}`
-                : "Not enabled for any agents"
-              : "Available to install"}
+      <span className="relative shrink-0">
+        <SkillCardIcon card={card} size={40} />
+        {card.installed ? (
+          <span
+            className="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full bg-foreground text-background ring-2 ring-background"
+            title={card.agentCount > 0 ? `Added · used by ${card.agentCount} ${card.agentCount === 1 ? "agent" : "agents"}` : "Added"}
+          >
+            <InstalledCheckIcon className="h-2.5 w-2.5" strokeWidth={3} aria-hidden="true" />
           </span>
-          {card.starCount > 0 ? (
-            <>
-              <span aria-hidden="true">·</span>
-              <SkillStat icon={Star} value={String(card.starCount)} />
-            </>
-          ) : null}
-          {card.forkCount > 0 ? (
-            <>
-              <span aria-hidden="true">·</span>
-              <SkillStat icon={GitFork} value={String(card.forkCount)} />
-            </>
-          ) : null}
+        ) : null}
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="truncate text-sm font-medium text-foreground">{card.name}</span>
+          {card.required ? <Lock className="h-3 w-3 shrink-0 text-muted-foreground" aria-label="Bundled" /> : null}
+          {card.forkedFrom ? <GitFork className="h-3 w-3 shrink-0 text-muted-foreground" aria-label="Forked" /> : null}
         </div>
-        <div className="mt-2 flex flex-wrap items-center gap-1">
-          {card.installed ? (
-            <Badge variant="secondary" className="text-(length:--text-nano)">
-              Installed
-            </Badge>
-          ) : null}
-          <Badge variant="outline" className="max-w-full text-(length:--text-nano) text-muted-foreground">
-            <SourceIcon className="h-3 w-3" aria-hidden="true" />
-            <span className="truncate">{source.label}</span>
-          </Badge>
-          {card.categories.slice(0, 2).map((category) => (
-            <SkillCategoryChip key={category} label={category} />
-          ))}
-          {card.required ? (
-            <Badge variant="outline" className="ml-auto border-border bg-muted/60 text-(length:--text-nano) text-muted-foreground">
-              <Lock className="h-3 w-3" aria-hidden="true" />
-              Bundled
-            </Badge>
-          ) : card.sourceKind === "optional" ? (
-            <Badge variant="outline" className="ml-auto text-(length:--text-nano) text-muted-foreground">
-              Optional
-            </Badge>
-          ) : null}
-        </div>
+        <div className="truncate text-xs text-muted-foreground">{summary}</div>
       </div>
+      <div className="hidden max-w-36 shrink-0 flex-col items-end text-right text-xs text-muted-foreground sm:flex">
+        {metric ? <span className="text-foreground/80">{metric}</span> : null}
+        <span className="max-w-full truncate">{byline}</span>
+      </div>
+      {canMove && folders && onMove && onCreateFolderAndMove ? (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              className="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
+              aria-label={`More actions for ${card.name}`}
+              onClick={(event) => event.stopPropagation()}
+            >
+              <MoreHorizontal className="h-4 w-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
+            {onOpenMove ? (
+              <>
+                <DropdownMenuItem onSelect={() => onOpenMove(card)}>
+                  <FolderInput className="h-3.5 w-3.5" />
+                  Move to folder…
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+              </>
+            ) : null}
+            <MoveToMenu
+              folders={folders}
+              currentFolderId={card.folderId}
+              onMove={(folderId) => onMove(card, folderId)}
+              onCreateAndMove={() => onCreateFolderAndMove(card)}
+            />
+          </DropdownMenuContent>
+        </DropdownMenu>
+      ) : null}
     </div>
+  );
+}
+
+function SkillRowSection({ title, count, children }: { title: string; count?: number; children: React.ReactNode }) {
+  return (
+    <section className="mb-8 last:mb-0">
+      <h2 className="mb-2 flex items-baseline gap-2 text-sm font-medium text-foreground">
+        {title}
+        {count != null ? <span className="text-xs font-normal text-muted-foreground">{count}</span> : null}
+      </h2>
+      <div className="grid gap-x-8 gap-y-0.5 md:grid-cols-2">{children}</div>
+    </section>
   );
 }
 
@@ -1144,7 +1174,7 @@ export function DiscoveryGrid({
     ? "Skills you can open, edit and test in Studio."
     : installedView
     ? "Skills available to this organization."
-    : "Browse skills from every available source.";
+    : "Instructions your agents follow, from every source you've connected.";
   const searchLabel = authoredView ? "Search my skills" : installedView ? "Search installed skills" : "Search discoverable skills";
   // Source filter (github / skills.sh / local / …) lives in the grid so it
   // narrows whatever the parent already filtered by tab/category/search (PAP-10907 E).
@@ -1177,6 +1207,37 @@ export function DiscoveryGrid({
     [cards, sourceBadgeFilter],
   );
   const sourceFilterActive = sourceBadgeFilter !== "all";
+  // Discover drops imported SKILL.md templates; Installed keeps them so they can be removed.
+  const listedCards = useMemo(
+    () => installedView ? sourceFilteredCards : sourceFilteredCards.filter((card) => !isPlaceholderSkill(card)),
+    [installedView, sourceFilteredCards],
+  );
+  // Browsing Discover with no query reads like a store: recommended, popular, then everything.
+  const showSections = !installedView && !authoredView && !search.trim() && !activeCategory && !sourceFilterActive && !selectMode;
+  const recommended = useMemo(
+    () => showSections ? recommendedSkills(listedCards) : [],
+    [listedCards, showSections],
+  );
+  const popular = useMemo(
+    () => showSections ? popularSkills(listedCards, new Set(recommended.map(({ card }) => card.key))) : [],
+    [listedCards, recommended, showSections],
+  );
+  const renderRow = (card: DiscoveryCard, reason?: string) => (
+    <SkillRow
+      key={card.key}
+      card={card}
+      reason={reason}
+      folders={folderResult?.folders}
+      selected={selectedSkillIds.includes(card.skillId ?? "")}
+      selectMode={selectMode}
+      showFolderBadge={Boolean(folderResult && search.trim())}
+      onOpen={onOpenCard}
+      onSelectChange={onSelectCard}
+      onMove={onMoveCard}
+      onCreateFolderAndMove={onCreateFolderAndMoveCard}
+      onOpenMove={onOpenMoveCard}
+    />
+  );
   const folderActionsReady = Boolean(
     onCreateFolderIn && onRenameFolder && onEditFolder && onMoveFolder && onDeleteFolder,
   );
@@ -1372,29 +1433,32 @@ export function DiscoveryGrid({
               ) : null}
             </div>
           ) : (
-            <>
-              <p className="mb-3 text-xs text-muted-foreground">
-                {sourceFilteredCards.length} {sourceFilteredCards.length === 1 ? "skill" : "skills"}
-                {activeCategory ? <span className="capitalize"> · {activeCategory}</span> : null}
-              </p>
-              <div className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(19rem,1fr))]">
-                {sourceFilteredCards.map((card) => (
-                  <SkillCard
-                    key={card.key}
-                    card={card}
-                    folders={folderResult?.folders}
-                    selected={selectedSkillIds.includes(card.skillId ?? "")}
-                    selectMode={selectMode}
-                    showFolderBadge={Boolean(folderResult && search.trim())}
-                    onOpen={onOpenCard}
-                    onSelectChange={onSelectCard}
-                    onMove={onMoveCard}
-                    onCreateFolderAndMove={onCreateFolderAndMoveCard}
-                    onOpenMove={onOpenMoveCard}
-                  />
-                ))}
-              </div>
-            </>
+            <div className="mx-auto w-full max-w-5xl">
+              {showSections ? (
+                <>
+                  {recommended.length > 0 ? (
+                    <SkillRowSection title="Recommended for you">
+                      {recommended.map(({ card, reason }) => renderRow(card, reason))}
+                    </SkillRowSection>
+                  ) : null}
+                  {popular.length > 0 ? (
+                    <SkillRowSection title="Popular">
+                      {popular.map((card) => renderRow(card))}
+                    </SkillRowSection>
+                  ) : null}
+                  <SkillRowSection title="All skills" count={listedCards.length}>
+                    {listedCards.map((card) => renderRow(card))}
+                  </SkillRowSection>
+                </>
+              ) : (
+                <SkillRowSection
+                  title={search.trim() || activeCategory || sourceFilterActive ? "Results" : installedView ? "Installed" : "All skills"}
+                  count={listedCards.length}
+                >
+                  {listedCards.map((card) => renderRow(card))}
+                </SkillRowSection>
+              )}
+            </div>
           )}
         </div>
       </div>

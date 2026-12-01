@@ -131,6 +131,8 @@ import {
 } from "@/components/task-chat/TaskChatThreadView";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
 import { TaskChatComposerDock } from "@/components/task-chat/TaskChatComposerDock";
+import { TaskChatSuggestedReplies } from "@/components/task-chat/TaskChatSuggestedReplies";
+import { parseSuggestedReplies } from "@/lib/suggested-replies";
 import {
   RunnerGoalWidget,
   useRunnerGoalControl,
@@ -2955,6 +2957,29 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     (body: string, clientRequestId: string) => handleThreadAdd(body, undefined, undefined, undefined, clientRequestId),
     [handleThreadAdd],
   );
+  // Prompts the agent offered at the end of its latest reply (a trailing
+  // ```suggestions block). They show above the composer until the person
+  // sends anything; picking one sends it through the ordinary message path.
+  const latestAgentSuggestions = useMemo(() => {
+    for (let index = comments.length - 1; index >= 0; index -= 1) {
+      const comment = comments[index];
+      if (comment.deletedAt) continue;
+      if (comment.authorType === "user" || comment.authorType === "system") return null;
+      if (comment.presentation?.kind === "system_notice") return null;
+      if (!(comment.authorAgentId ?? comment.derivedAuthorAgentId)) return null;
+      const { suggestions } = parseSuggestedReplies(comment.body);
+      return suggestions.length > 0 ? { commentId: comment.id, suggestions } : null;
+    }
+    return null;
+  }, [comments]);
+  const [pickedSuggestionCommentId, setPickedSuggestionCommentId] = useState<string | null>(null);
+  const pickSuggestedReply = useCallback((suggestion: string) => {
+    if (!latestAgentSuggestions) return;
+    setPickedSuggestionCommentId(latestAgentSuggestions.commentId);
+    void handleThreadAdd(suggestion, undefined, undefined, undefined, crypto.randomUUID()).catch(() => {
+      setPickedSuggestionCommentId(null);
+    });
+  }, [handleThreadAdd, latestAgentSuggestions]);
   const optimisticRunnerStartup =
     hasAgentAssignee &&
     !startupBlocked &&
@@ -3637,6 +3662,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       />
                     ) : null}
                     <RunnerGoalWidget control={runnerGoal} />
+                    {latestAgentSuggestions
+                      && latestAgentSuggestions.commentId !== pickedSuggestionCommentId
+                      && !liveRun && !runnerSubmissionPending && !composerPause && !composerTakeover
+                      && !runtimeComposerDisabledReason && !queuedMessageQueue?.entries.length ? (
+                      <TaskChatSuggestedReplies
+                        suggestions={latestAgentSuggestions.suggestions}
+                        onPick={pickSuggestedReply}
+                      />
+                    ) : null}
                     <div
                       className="relative isolate flex flex-col"
                       data-testid="task-chat-composer-stack"

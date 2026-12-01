@@ -15,6 +15,7 @@ import {
   Layers,
   GitBranch,
   Package,
+  Lightbulb,
   Settings,
   FolderOpen,
   Unplug,
@@ -40,6 +41,7 @@ import { useResponsibilitiesEnabled } from "../hooks/useResponsibilitiesEnabled"
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { PluginSlotOutlet } from "@/plugins/slots";
 import { PluginLauncherOutlet } from "@/plugins/launchers";
+import { NotificationsBell } from "./NotificationsBell";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu.production";
 
 export function Sidebar() {
@@ -122,6 +124,7 @@ export function Sidebar() {
           Search is the first nav item below instead. */}
       <div className="flex items-center gap-1 px-3 h-12 shrink-0">
         <SidebarCompanyMenu />
+        <NotificationsBell />
       </div>
 
       <nav className="flex-1 min-h-0 overflow-y-auto scrollbar-auto-hide flex flex-col gap-4 pointer-coarse:gap-3 px-3 py-2">
@@ -185,6 +188,7 @@ export function Sidebar() {
             />
           ) : null}
           <SidebarNavItem to="/artifacts" label="Artifacts" icon={Package} />
+          <SidebarNavItem to="/ideas" label="Ideas" icon={Lightbulb} />
           <SidebarNavItem to="/skills" label="Skills" icon={Boxes} />
           {showWorkspacesLink ? (
             <SidebarNavItem to="/workspaces" label="Workspaces" icon={GitBranch} />

@@ -51,6 +51,26 @@ document before claiming handoff. Preserve the source plan in this conversation.
 The ordinary completion, child-task, and blocker instructions below apply to
 execution tasks; they do not override chat mode.
 
+### Suggested replies
+
+In chat mode (Paperclip's own chat, not external chat turns such as Slack,
+which would show the block as raw text) you may end a reply with up to four
+short prompts the user is
+likely to send next. Put them in a fenced block tagged `suggestions`, one per
+line, as the very last thing in the reply:
+
+```suggestions
+Draft the email to Maya
+Show me the plan first
+```
+
+Paperclip hides the block and shows each line as a tappable chip above the
+composer; tapping one sends that exact text as the user's next message. Write
+them in the user's voice, keep each under about 60 characters, and make each
+one a real next step from your reply. Leave the block out when there is no
+obvious next step, and never use it for questions that need a structured
+answer (use a question interaction for those).
+
 ## Server-Verified External Chat Turns
 
 Paperclip may identify an ordinary external-chat turn as already checked out and
@@ -271,6 +291,28 @@ Headers: X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID
 - **`instructions`** must stand on their own: what each run should do and deliver, written out in full (no `{{placeholders}}`). Each run starts fresh from them.
 - **`message`** is one plain sentence in your own voice. Say "task" and "routine"; never "issue", cron, trigger or other internals.
 - The person sees a card with your offer and can accept or decline. Accepting creates the routine with you as its agent, in the task's project and under the task's responsibilities. You are not woken by their answer, so do not wait for it or mention the offer in other comments.
+
+### Suggest an idea
+
+The Ideas page is where the board reads agents' suggestions, biggest effect first, and turns each into a task or dismisses it. When your own work shows something worth changing beyond your task (work that would move a goal, a workflow change that would have prevented a retry or a wait, an agent the company should add), suggest it once. First read what the board wants you to look for, and follow it:
+
+```
+GET /api/companies/{companyId}/ideas/guidance
+GET /api/companies/{companyId}/ideas?status=open   (skip anything already suggested)
+POST /api/companies/{companyId}/ideas
+Headers: X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID
+{
+  "kind": "workflow",
+  "title": "Cache dependencies in the build step",
+  "why": "Three of my last five runs retried the install step after a registry timeout.",
+  "impact": "About 6 minutes saved per run",
+  "score": 70
+}
+```
+
+- `kind` is `work`, `agent`, `workflow` or `other`. `title` names the change in a few plain words; `why` says what you saw, in one or two sentences; `impact` is one line on what it saves or unlocks, with numbers when you have them.
+- `score` (0-100) ranks the idea against others by expected effect; use 50 when unsure and keep high scores for changes with a clear, measured payoff.
+- A `200` instead of `201` means an open idea with the same title already exists; leave it. Do not suggest what you can simply do inside your task, and do not mention the idea in task comments: the board sees it on the Ideas page.
 
 ### Areas and responsibilities
 
@@ -801,6 +843,7 @@ If `plan` already exists, first `GET /api/issues/{issueId}/documents/plan` and r
 | Set agent instructions path           | `PATCH /api/agents/:agentId/instructions-path`                                                                                  |
 | List agents                           | `GET /api/companies/:companyId/agents`                                                                                          |
 | Secret proposals                      | `POST\|GET /api/agents/me/secret-proposals` • `DELETE /api/agents/me/secret-proposals/:id`                                  |
+| Suggest an idea (read guidance first) | `GET /api/companies/:companyId/ideas/guidance` • `POST /api/companies/:companyId/ideas`                                         |
 | Dashboard                             | `GET /api/companies/:companyId/dashboard`                                                                                       |
 
 Full endpoint table (company imports/exports, OpenClaw invites, company skills, routines, etc.) lives in `references/api-reference.md`.

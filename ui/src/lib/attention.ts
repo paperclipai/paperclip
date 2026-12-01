@@ -66,6 +66,7 @@ const SOURCE_META: Record<AttentionSourceKind, SourceMeta> = {
   failed_run: { label: "Failed run" },
   budget_alert: { label: "Budget" },
   agent_error_alert: { label: "Agent error" },
+  external_item: { label: "Inbox" },
 };
 
 export function sourceMeta(kind: AttentionSourceKind): SourceMeta {
@@ -248,6 +249,8 @@ export function attentionDetailLine(item: AttentionItem): string | null {
     case "budget":
       // Budget amounts are cents, like the Spend line of the budget card.
       return `${Math.round(detail.observedPercent)}% of budget used (${formatCents(detail.amountObserved)} / ${formatCents(detail.amountLimit)})`;
+    case "external":
+      return [detail.from, quote(detail.snippet)].filter(Boolean).join(" — ") || null;
     case "generic":
       return quote(detail.summaryExcerpt);
     default:

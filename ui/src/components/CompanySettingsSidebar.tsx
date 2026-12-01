@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import {
   ArrowLeft,
+  Bell,
   Cpu,
   Download,
   FlaskConical,
@@ -111,6 +112,7 @@ export function CompanySettingsSidebar() {
               end
             />
           )}
+          <SidebarNavItem to="/company/settings/notifications" label="Notifications" icon={Bell} end />
           {showPage("company.members") && (
             <SidebarNavItem
               to="/company/settings/members"

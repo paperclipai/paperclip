@@ -4,13 +4,24 @@ export type LocalAiLoginPolicyOptions = {
   deploymentMode?: DeploymentMode;
   deploymentExposure?: DeploymentExposure;
   trustedLocalStdioRuntimeHost?: string | null;
+  /**
+   * Opt-in for single-operator public hosts: allow server-host subscription
+   * sign-in without also trusting local stdio MCP runtimes. Defaults to
+   * PAPERCLIP_LOCAL_AI_LOGIN_TRUSTED_HOST=true.
+   */
+  localAiLoginTrustedHost?: boolean;
 };
 
-/** Same server-host boundary as local stdio runtimes. */
+function localAiLoginTrustedByEnv() {
+  return process.env.PAPERCLIP_LOCAL_AI_LOGIN_TRUSTED_HOST?.trim().toLowerCase() === "true";
+}
+
+/** Same server-host boundary as local stdio runtimes, plus a narrower sign-in-only opt-in. */
 export function supportsLocalAiLogin(options: LocalAiLoginPolicyOptions) {
-  return options.deploymentMode !== "authenticated" || options.deploymentExposure !== "public" || Boolean(
-    options.trustedLocalStdioRuntimeHost ?? process.env.PAPERCLIP_TRUSTED_MCP_RUNTIME_HOST ?? process.env.PAPERCLIP_TOOL_RUNTIME_TRUSTED_HOST,
-  );
+  return options.deploymentMode !== "authenticated" || options.deploymentExposure !== "public" ||
+    (options.localAiLoginTrustedHost ?? localAiLoginTrustedByEnv()) || Boolean(
+      options.trustedLocalStdioRuntimeHost ?? process.env.PAPERCLIP_TRUSTED_MCP_RUNTIME_HOST ?? process.env.PAPERCLIP_TOOL_RUNTIME_TRUSTED_HOST,
+    );
 }
 
 /**

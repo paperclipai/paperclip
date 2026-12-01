@@ -575,6 +575,10 @@ export const queryKeys = {
     projectSummary: (projectId: string) =>
       ["external-objects", "project-summary", projectId] as const,
   },
+  ideas: {
+    list: (companyId: string) => ["ideas", companyId] as const,
+    guidance: (companyId: string) => ["ideas", "guidance", companyId] as const,
+  },
   goals: {
     list: (companyId: string) => ["goals", companyId] as const,
     detail: (id: string) => ["goals", "detail", id] as const,
@@ -730,6 +734,7 @@ export const queryKeys = {
   },
   dashboard: (companyId: string) => ["dashboard", companyId] as const,
   attention: (companyId: string) => ["attention", companyId] as const,
+  externalInboxSources: (companyId: string) => ["external-inbox", companyId, "sources"] as const,
   decisions: {
     list: (companyId: string, status?: string) =>
       ["decisions", companyId, status ?? "__all-statuses__"] as const,

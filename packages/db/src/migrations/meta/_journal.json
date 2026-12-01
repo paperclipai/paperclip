@@ -3585,6 +3585,27 @@
       "when": 1796105013196,
       "tag": "0513_simple_the_watchers",
       "breakpoints": true
+    },
+    {
+      "idx": 514,
+      "version": "7",
+      "when": 1796108809397,
+      "tag": "0514_steep_sumo",
+      "breakpoints": true
+    },
+    {
+      "idx": 515,
+      "version": "7",
+      "when": 1796114131185,
+      "tag": "0515_flat_lord_tyger",
+      "breakpoints": true
+    },
+    {
+      "idx": 516,
+      "version": "7",
+      "when": 1796114362120,
+      "tag": "0516_cheerful_rocket_racer",
+      "breakpoints": true
     }
   ]
 }

@@ -125,6 +125,7 @@ export { issueExecutionDecisions } from "./issue_execution_decisions.js";
 export { issueInboxArchives } from "./issue_inbox_archives.js";
 export { userInboxAgentPolicies } from "./user_inbox_agent_policies.js";
 export { inboxDismissals } from "./inbox_dismissals.js";
+export { ideas, ideaGuidance } from "./ideas.js";
 export { feedbackVotes } from "./feedback_votes.js";
 export { decisionTrainingExamples } from "./decision_training_examples.js";
 export {
@@ -313,3 +314,5 @@ export {
   type AgentSetupProgressItemRecord,
 } from "./agent_setup_progress.js";
 export { agentRooms, agentRoomMembers } from "./agent_rooms.js";
+export { standupUpdates } from "./standup_updates.js";
+export { externalInboxItems, externalInboxSources } from "./external_inbox_items.js";
