@@ -26,6 +26,7 @@ import { trackCloudPostHogEvent } from "../telemetry.js";
 import { readJsonRecord, type CloudTrialKeyStore } from "./cloud-trial-key-store.js";
 import {
   canActorConfigureTrialAgent,
+  filterReadableHeldIssues,
   findHeldTrialIssuesFromDb,
   findLatestExhaustedTrialRun,
 } from "./cloud-trial-status.js";
@@ -257,11 +258,12 @@ export async function migrateCloudTrialAgents(
     });
   }
 
-  // Clear any held issues queued while on trial-only inference (combining
-  // in-memory state with DB hydration so restarts before model connection
-  // still auto-resume held subtasks) and resume both held subtasks and
-  // any run blocked by trial exhaustion.
-  const inMemoryHeldIssues = keyStore.clearHeldIssues(companyId);
+  // Clear held issues for migrated agents (combining in-memory state with DB
+  // hydration so restarts before model connection still auto-resume held
+  // subtasks), scoped strictly to migrated agents and issues readable by the
+  // migrating actor.
+  const migratedAgentIdSet = new Set(migratedAgentIds);
+  const inMemoryHeldIssues = keyStore.getHeldIssues(companyId);
   const dbHeldIssues =
     migratedAgentIds.length > 0
       ? await findHeldTrialIssuesFromDb(db, companyId).catch(() => [])
@@ -270,14 +272,35 @@ export async function migrateCloudTrialAgents(
   for (const held of inMemoryHeldIssues) {
     if (!heldIssueMap.has(held.id)) heldIssueMap.set(held.id, held);
   }
-  const heldIssues = Array.from(heldIssueMap.values());
+  const allHeldIssues = Array.from(heldIssueMap.values());
+  const migratedAgentHeldIssues = allHeldIssues.filter(
+    (held) => held.assigneeAgentId !== null && migratedAgentIdSet.has(held.assigneeAgentId),
+  );
+  const remainingTrialAgents = companyAgents.filter(
+    (agent) =>
+      isAgentUsingCloudTrialInference(agent.runtimeConfig) && !migratedAgentIdSet.has(agent.id),
+  );
+  if (remainingTrialAgents.length === 0) {
+    keyStore.clearHeldIssues(companyId);
+  } else {
+    for (const held of migratedAgentHeldIssues) {
+      keyStore.removeHeldIssue(companyId, held.id);
+    }
+  }
+
   const resumedRunIds: string[] = [];
   const resumedIssueIds: string[] = [];
   let resumedIssueId: string | null = null;
   if (input.resumeBlockedWork && migratedAgentIds.length > 0) {
-    const fallbackAgentId = migratedAgentIds[0]!;
-    for (const held of heldIssues) {
-      const targetAgentId = held.assigneeAgentId ?? fallbackAgentId;
+    const resumableHeldIssues = await filterReadableHeldIssues(
+      db,
+      companyId,
+      migratedAgentHeldIssues,
+      actorCtx.actor,
+    );
+    for (const held of resumableHeldIssues) {
+      const targetAgentId = held.assigneeAgentId;
+      if (!targetAgentId || !migratedAgentIdSet.has(targetAgentId)) continue;
       try {
         const woke = await heartbeatService(db).wakeup(targetAgentId, {
           source: "assignment",
@@ -308,32 +331,56 @@ export async function migrateCloudTrialAgents(
 
     const blocked = await findLatestExhaustedTrialRun(db, companyId, migratedAgentIds);
     if (blocked && (!blocked.issueId || !resumedIssueIds.includes(blocked.issueId))) {
-      try {
-        const woke = await heartbeatService(db).wakeup(blocked.agentId, {
-          source: "on_demand",
-          triggerDetail: "manual",
-          reason: "cloud_trial_migrated_resume",
-          requestedByActorType: "user",
-          requestedByActorId: actorCtx.userId,
-          payload: blocked.issueId ? { issueId: blocked.issueId } : undefined,
-          contextSnapshot: {
-            ...(blocked.issueId ? { issueId: blocked.issueId, taskId: blocked.issueId } : {}),
-            wakeReason: "cloud_trial_migrated_resume",
-            source: "cloud_trial_migration",
-          },
-        });
-        if (woke?.id) {
-          resumedRunIds.push(woke.id);
-          if (blocked.issueId) {
-            resumedIssueIds.push(blocked.issueId);
-            resumedIssueId ??= blocked.issueId;
-          }
-        }
-      } catch (err) {
-        logger.warn(
-          { err, companyId, agentId: blocked.agentId, issueId: blocked.issueId },
-          "Migrated trial agents succeeded, but auto-resuming the blocked run failed",
+      let readableBlockedIssueId = blocked.issueId;
+      if (readableBlockedIssueId && actorCtx.actor) {
+        const readable = await filterReadableHeldIssues(
+          db,
+          companyId,
+          [
+            {
+              id: readableBlockedIssueId,
+              identifier: null,
+              title: "",
+              assigneeAgentId: blocked.agentId,
+              heldAt: blocked.failedAt,
+            },
+          ],
+          actorCtx.actor,
         );
+        if (readable.length === 0) {
+          readableBlockedIssueId = null;
+        }
+      }
+      if (!blocked.issueId || readableBlockedIssueId) {
+        try {
+          const woke = await heartbeatService(db).wakeup(blocked.agentId, {
+            source: "on_demand",
+            triggerDetail: "manual",
+            reason: "cloud_trial_migrated_resume",
+            requestedByActorType: "user",
+            requestedByActorId: actorCtx.userId,
+            payload: readableBlockedIssueId ? { issueId: readableBlockedIssueId } : undefined,
+            contextSnapshot: {
+              ...(readableBlockedIssueId
+                ? { issueId: readableBlockedIssueId, taskId: readableBlockedIssueId }
+                : {}),
+              wakeReason: "cloud_trial_migrated_resume",
+              source: "cloud_trial_migration",
+            },
+          });
+          if (woke?.id) {
+            resumedRunIds.push(woke.id);
+            if (readableBlockedIssueId) {
+              resumedIssueIds.push(readableBlockedIssueId);
+              resumedIssueId ??= readableBlockedIssueId;
+            }
+          }
+        } catch (err) {
+          logger.warn(
+            { err, companyId, agentId: blocked.agentId, issueId: readableBlockedIssueId },
+            "Migrated trial agents succeeded, but auto-resuming the blocked run failed",
+          );
+        }
       }
     }
   }

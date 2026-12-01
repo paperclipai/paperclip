@@ -533,7 +533,7 @@ export async function resolveHeldTrialIssues(
  * so private task titles and identifiers never leak to other company members,
  * while preserving the company-wide `gateReason` and `llmBlocked` state.
  */
-async function filterReadableHeldIssues(
+export async function filterReadableHeldIssues(
   db: Db,
   companyId: string,
   heldIssues: CloudTrialHeldIssueSummary[],
