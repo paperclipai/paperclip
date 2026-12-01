@@ -2985,6 +2985,8 @@ async function startRuntime(input: {
       && (memoryKillPaths !== undefined || globalThis.process.platform === "linux")
       ? startOpenCodeMemoryKillProbe(child.pid, memoryKillPaths)
       : null;
+    // The probe samples memory while OpenCode runs and keeps the last sample.
+    if (memoryKillProbe) child.once("exit", () => memoryKillProbe.stop());
     const baseUrl = `http://127.0.0.1:${port}`;
     const health = await waitForHealth(
       baseUrl,
