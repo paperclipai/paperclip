@@ -523,6 +523,9 @@ Terminated agents and agents you have left are omitted unless you have history w
 filters by name, title, or role; **+** starts or reopens a conversation.
 Selecting an agent opens their persistent conversation; it does not reset history
 or create a task until the existing first-write flow requires one.
+The Tasks panel combines tasks handed off from that conversation with tasks
+currently assigned to the agent, including tasks added through New task on the
+agent profile. Each task appears once.
 
 When an artifact in the side panel leaves too little room for the conversation,
 the chat list collapses and **Browse chats** opens the chat picker from the
