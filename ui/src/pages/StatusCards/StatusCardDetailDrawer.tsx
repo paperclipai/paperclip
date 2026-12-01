@@ -341,7 +341,7 @@ export function StatusCardDetailDrawer({
                     {setupRunning ? (
                       <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
                     ) : (
-                      <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-(--rf-held)" />
                     )}
                     {setupRunning
                       ? "Setting up — the first summary is generated automatically once this finishes."
@@ -365,7 +365,7 @@ export function StatusCardDetailDrawer({
 
               {displayedChanges.length > 0 ? (
                 <section className="space-y-2">
-                  <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+  <h3 className="text-xs font-semibold text-muted-foreground">
                     {selectedRevision ? "Integrated in this revision" : "Integrated in this update"} (
                     {displayedChanges.length} {displayedChanges.length === 1 ? "change" : "changes"})
                   </h3>

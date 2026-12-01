@@ -92,7 +92,7 @@ const EXECUTION_WORKSPACE_BASE_TAB_ITEMS: OrderedExecutionWorkspaceTabItem[] = [
   { value: "services", label: "Services", order: 20 },
   { value: "configuration", label: "Configuration", order: 30 },
   { value: "runtime_logs", label: "Runtime logs", order: 40 },
-  { value: "routines", label: "Routines", order: 60 },
+  { value: "routines", label: "Loops", order: 60 },
 ];
 
 function isExecutionWorkspacePluginTab(value: string | null): value is ExecutionWorkspacePluginTab {
@@ -445,7 +445,7 @@ export function RuntimeProvisionStatusValue({
   if (status.kind === "deferred") {
     return (
       <div className="flex flex-col gap-1">
-        <StatusPill className="border-amber-500/40 text-amber-600 dark:text-amber-400">Deferred</StatusPill>
+        <StatusPill className="border-(--rf-held)/40 text-(--rf-held)">Deferred</StatusPill>
         <span className="text-xs text-muted-foreground">
           Runs once before the first runtime-service start.
         </span>
@@ -462,7 +462,7 @@ export function RuntimeProvisionStatusValue({
   }
   if (status.kind === "provisioned") {
     return (
-      <StatusPill className="border-emerald-500/40 text-emerald-600 dark:text-emerald-400">
+      <StatusPill className="border-(--rf-done)/40 text-(--rf-done)">
         Provisioned{status.at ? ` · ${formatDateTime(status.at)}` : ""}
       </StatusPill>
     );
@@ -691,7 +691,7 @@ function ExecutionWorkspaceRoutinesList({
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.list(workspace.companyId) }),
       ]);
       pushToast({
-        title: "Routine started",
+        title: "Loop started",
         body: "Paperclip created a run using this execution workspace.",
         tone: "success",
       });
@@ -701,7 +701,7 @@ function ExecutionWorkspaceRoutinesList({
     },
     onError: (mutationError) => {
       pushToast({
-        title: "Routine run failed",
+        title: "Loop run failed",
         body: describeError(mutationError).body,
         tone: "error",
       });
@@ -712,19 +712,19 @@ function ExecutionWorkspaceRoutinesList({
     <>
       <Card className="rounded-none">
         <CardHeader>
-          <CardTitle>Workspace routines</CardTitle>
+          <CardTitle>Workspace loops</CardTitle>
           <CardDescription>
-            Routines that use workspace-specific variables can be run against this execution workspace.
+            Loops that use workspace-specific variables can be run against this execution workspace.
           </CardDescription>
         </CardHeader>
         <CardContent>
           {routinesView.kind === "loading" || routinesView.kind === "reconnecting" ? (
-            <p className="text-sm text-muted-foreground">Loading routines...</p>
+            <p className="text-sm text-muted-foreground">Loading loops...</p>
           ) : routinesView.kind === "error" ? (
             <QueryErrorState
               size="inline"
               error={routinesView.error}
-              action="load workspace routines"
+              action="load workspace loops"
               onRetry={routinesView.retry}
               retrying={routinesView.isFetching}
             />
@@ -732,7 +732,7 @@ function ExecutionWorkspaceRoutinesList({
             <div className="flex flex-col items-center gap-2 py-10 text-center">
               <Repeat className="h-5 w-5 text-muted-foreground" />
               <p className="text-sm text-muted-foreground">
-                No routines use workspace-specific variables yet.
+                No loops use workspace-specific variables yet.
               </p>
             </div>
           ) : (
@@ -1071,7 +1071,7 @@ export function ExecutionWorkspaceDetail() {
       <div className="space-y-4 overflow-hidden sm:space-y-6">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
           <div className="min-w-0 space-y-2">
-            <div className="text-xs font-medium uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <div className="text-xs font-medium text-muted-foreground">
               Execution workspace
             </div>
             <h1 className="truncate text-xl font-semibold sm:text-2xl">{workspace.name}</h1>
@@ -1151,7 +1151,7 @@ export function ExecutionWorkspaceDetail() {
 
               <div className="space-y-6">
                 <div className="space-y-4">
-                  <div className="text-xs font-medium uppercase tracking-widest text-muted-foreground">General</div>
+  <div className="text-xs font-medium text-muted-foreground">General</div>
                   <Field label="Workspace name">
                     <Input
                       value={form.name}
@@ -1164,7 +1164,7 @@ export function ExecutionWorkspaceDetail() {
                 <Separator />
 
                 <div className="space-y-4">
-                  <div className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Source control</div>
+  <div className="text-xs font-medium text-muted-foreground">Source control</div>
                   <div className="grid gap-4 sm:grid-cols-2">
                     <Field label="Branch name" hint="Useful for isolated worktrees">
                       <Input
@@ -1206,7 +1206,7 @@ export function ExecutionWorkspaceDetail() {
                 {!hideHostPaths && (
                   <>
                     <div className="space-y-4">
-                      <div className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Paths</div>
+  <div className="text-xs font-medium text-muted-foreground">Paths</div>
                       <Field label="Working directory">
                         <Input
                           className="font-mono"
@@ -1240,7 +1240,7 @@ export function ExecutionWorkspaceDetail() {
                 {!hideHostPaths && (
                   <>
                     <div className="space-y-4">
-                      <div className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Lifecycle commands</div>
+  <div className="text-xs font-medium text-muted-foreground">Lifecycle commands</div>
                       <Field label="Provision command" hint="Runs when Paperclip prepares this execution workspace">
                         <Textarea
                           className="min-h-20 font-mono"
@@ -1286,7 +1286,7 @@ export function ExecutionWorkspaceDetail() {
                 )}
 
                 <div className="space-y-4">
-                  <div className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Runtime config</div>
+  <div className="text-xs font-medium text-muted-foreground">Runtime config</div>
                   <div className="rounded-md border border-dashed border-border/70 bg-background px-4 py-3">
                     <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
                       <div className="space-y-1">

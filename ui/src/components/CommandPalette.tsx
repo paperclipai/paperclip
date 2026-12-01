@@ -4,6 +4,7 @@ import type { Agent } from "@paperclipai/shared";
 import {
   ArrowRight,
   Bot,
+  ChartNoAxesColumn,
   CircleCheck,
   Compass,
   Cpu,
@@ -25,6 +26,8 @@ import {
   Moon,
   MonitorCog,
   Package,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pause,
   Play,
   Plus,
@@ -51,11 +54,13 @@ import { AgentAvatar } from "@/components/AgentAvatar";
 import { StatusIcon } from "@/components/StatusIcon";
 import { recentTaskPathRef } from "@/components/RecentTaskNavItem";
 import { openFeedbackDialog } from "@/components/FeedbackDialog";
+import { Kbd } from "@/components/Kbd";
 import { useCombinedInboxTasksEnabled } from "@/hooks/useCombinedInboxTasksEnabled";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useRecentTasks } from "@/hooks/useRecentTasks";
+import { useSidebarRail } from "@/hooks/useSidebarRail";
 import { useLocation, useNavigate } from "@/lib/router";
 import { INSTANCE_SETTINGS_PATH_PREFIX } from "@/lib/instance-settings";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
@@ -87,6 +92,13 @@ import {
   parseSearchQuery,
   type SearchQueryParserContext,
 } from "../lib/search-query-parser";
+import {
+  NEW_TASK_KEYS,
+  SIDEBAR_TOGGLE_KEYS,
+  modKeyLabel,
+  navShortcutKeys,
+  resolveNavShortcutPath,
+} from "../lib/nav-shortcuts";
 
 export function buildFullSearchPath(query: string, context: SearchQueryParserContext = {}) {
   return buildSearchPathFromQuery(query, context);
@@ -151,7 +163,8 @@ interface PaletteEntry {
   keywords?: string[];
   icon?: LucideIcon;
   leading?: ReactNode;
-  shortcut?: string;
+  /** Hotkey shown as keycaps, e.g. ["G", "I"]. */
+  keys?: readonly string[];
   /** Small label on the right of the row, such as "Paused". */
   badge?: string;
   kind: string;
@@ -224,7 +237,7 @@ function Keycap({ children, className }: { children: ReactNode; className?: stri
   return (
     <kbd
       className={cn(
-        "inline-flex h-5 min-w-5 items-center justify-center rounded border border-border bg-muted/60 px-1 font-sans text-[11px] leading-none text-muted-foreground",
+        "inline-flex h-5 min-w-5 items-center justify-center rounded-sm border border-border px-1 font-mono text-(length:--text-micro) font-medium leading-none text-(--rf-ink-3)",
         className,
       )}
     >
@@ -245,6 +258,7 @@ export function CommandPalette() {
   const { selectedCompanyId, selectedCompany } = useCompany();
   const { openNewIssue, openNewAgent, openNewProject } = useDialogActions();
   const { isMobile, setSidebarOpen } = useSidebar();
+  const { collapsed: sidebarCollapsed, toggleCollapsed: toggleSidebarCollapsed } = useSidebarRail();
   const { theme, toggleTheme } = useTheme();
   const { hidden: hiddenSettings } = useHiddenSettings();
   const isCloud = Boolean(useCloudInstance());
@@ -415,7 +429,7 @@ export function CommandPalette() {
       title: "New task",
       keywords: ["create task", "add issue", "new issue", "todo", "ticket"],
       icon: SquarePen,
-      shortcut: "C",
+      keys: NEW_TASK_KEYS,
       kind: "Action",
       description: "Opens the new task form.",
       run: () => {
@@ -430,7 +444,7 @@ export function CommandPalette() {
         title: "Open a file in this task",
         keywords: ["file viewer", "code", "attachment"],
         icon: FileCode2,
-        shortcut: "G F",
+        keys: ["G", "F"],
         kind: "Action",
         description: "Opens the file viewer for the task on screen.",
         run: () => {
@@ -484,7 +498,7 @@ export function CommandPalette() {
       title: "Send feedback",
       keywords: ["feedback", "bug", "report", "linear", "issue"],
       icon: MessageSquareText,
-      shortcut: "⌘⇧F",
+      keys: [modKeyLabel(), "⇧", "F"],
       kind: "Action",
       description: "Opens the feedback box. It files a Linear issue with this page's link.",
       run: () => {
@@ -492,28 +506,47 @@ export function CommandPalette() {
         openFeedbackDialog();
       },
     });
+    if (!isMobile) {
+      entries.push({
+        id: "action:toggle-sidebar",
+        group: "actions",
+        title: sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar",
+        keywords: ["sidebar", "rail", "navigation", "collapse", "expand"],
+        icon: sidebarCollapsed ? PanelLeftOpen : PanelLeftClose,
+        keys: SIDEBAR_TOGGLE_KEYS,
+        kind: "Action",
+        description: "Shrinks the sidebar to an icon rail, or opens it again.",
+        searchOnly: true,
+        run: () => {
+          close();
+          toggleSidebarCollapsed();
+        },
+      });
+    }
 
     // Pages
     if (responsibilitiesEnabled) {
-      page("dashboard", "Dashboard", "/responsibilities", Compass, { keywords: ["home", "overview", "responsibilities"] });
+      page("dashboard", "Dashboard", "/responsibilities", Compass, { keywords: ["home", "responsibilities"], keys: navShortcutKeys("home") });
     } else {
-      page("dashboard", "Dashboard", "/dashboard", LayoutDashboard, { keywords: ["home", "overview"] });
+      page("dashboard", "Dashboard", resolveNavShortcutPath("home"), LayoutDashboard, { keywords: ["home"], keys: navShortcutKeys("home") });
     }
     page("inbox", "Inbox", "/decisions", Inbox, {
       keywords: ["decisions", "approvals", "needs me", "attention", "notifications"],
       description: "What's waiting on you: decisions, approvals and questions from agents.",
+      keys: navShortcutKeys("inbox"),
     });
     if (combinedInboxTasksEnabled) {
       page("my-work", "My work", "/issues?view=mine", Inbox, { keywords: ["assigned to me", "mine"] });
     }
-    page("chat", "Chat", "/chats", MessageCircle, { keywords: ["messages", "conversations", "dm", "talk"] });
+    page("chat", "Chat", "/chats", MessageCircle, { keywords: ["messages", "conversations", "dm", "talk"], keys: navShortcutKeys("chats") });
     page("rooms", "Rooms", "/rooms", UsersRound, { keywords: ["group chat", "multi-agent", "channels"], searchOnly: true });
-    page("tasks", "Tasks", "/issues", CircleCheck, { keywords: ["issues", "tickets", "todo", "board"] });
-    page("projects", "Projects", "/projects", Hexagon);
+    page("tasks", "Tasks", "/issues", CircleCheck, { keywords: ["issues", "tickets", "todo", "board"], keys: navShortcutKeys("tasks") });
+    page("projects", "Projects", "/projects", Hexagon, { keywords: ["bets", "cycles"], keys: navShortcutKeys("projects") });
+    page("overview", "Overview", resolveNavShortcutPath("overview"), ChartNoAxesColumn, { keywords: ["summary", "status", "health"], keys: navShortcutKeys("overview") });
     page("goals", "Goals", "/goals", Target, { keywords: ["objectives", "okrs"], searchOnly: true });
-    page("agents", "Agents", "/agents/all", Bot, { keywords: ["team", "org chart", "employees", "bots"] });
-    page("routines", "Routines", "/routines", Repeat, { keywords: ["schedules", "recurring", "cron"], searchOnly: true });
-    page("artifacts", "Artifacts", "/artifacts", Package, { keywords: ["files", "documents", "outputs", "deliverables"], searchOnly: true });
+    page("agents", "Agents", "/agents/all", Bot, { keywords: ["team", "org chart", "employees", "bots"], keys: navShortcutKeys("agents") });
+    page("routines", "Loops", "/routines", Repeat, { keywords: ["routines", "schedules", "recurring", "cron"], keys: navShortcutKeys("loops") });
+    page("artifacts", "Files", "/artifacts", Package, { keywords: ["artifacts", "documents", "outputs", "deliverables"], keys: navShortcutKeys("files") });
     page("skills", "Skills", "/skills", Library, { keywords: ["abilities", "playbooks"], searchOnly: true });
     page("plugins", "Plugins", "/apps", Puzzle, { keywords: ["apps", "integrations", "connections", "tools"], searchOnly: true });
     page("approvals", "Approvals", "/approvals/pending", Stamp, { keywords: ["pending", "review", "sign off"], searchOnly: true });
@@ -527,6 +560,7 @@ export function CommandPalette() {
     setting("general", "Settings", "/company/settings", SlidersHorizontal, ["general", "config", "options", "company"], "Company-wide settings.", {
       context: "General",
       searchOnly: false,
+      keys: navShortcutKeys("settings"),
       keywords: ["preferences", "general", "config", "configuration", "options", "company settings"],
     });
     if (showSetting("instance.profile")) {
@@ -669,6 +703,9 @@ export function CommandPalette() {
     go,
     hiddenSettings,
     isCloud,
+    isMobile,
+    sidebarCollapsed,
+    toggleSidebarCollapsed,
     onIssueDetail,
     openNewAgent,
     openNewIssue,
@@ -720,7 +757,7 @@ export function CommandPalette() {
       return [
         { key: "recent", rows: recentRows },
         { key: "actions", rows: pick("actions", 5) },
-        { key: "goto", rows: pick("goto", 8) },
+        { key: "goto", rows: pick("goto", 10) },
         { key: "agents", rows: pick("agents", 8) },
       ] satisfies RankedGroup[];
     }
@@ -790,7 +827,7 @@ export function CommandPalette() {
           icon: Search,
           kind: "Search",
           description: "Looks inside task titles, descriptions, comments and documents.",
-          shortcut: "⌘ ↵",
+          keys: [modKeyLabel(), "↵"],
           run: goFullSearch,
         })
       : null);
@@ -814,7 +851,7 @@ export function CommandPalette() {
     >
       <DialogContent
         showCloseButton={false}
-        className="gap-0 overflow-hidden p-0 sm:max-w-[760px] md:top-[14vh] md:translate-y-0"
+        className="gap-0 overflow-hidden rounded-xl border-border bg-(--rf-raised) p-0 shadow-(--rf-overlay-shadow) sm:max-w-3xl md:top-1/6 md:translate-y-0"
         data-testid="command-palette"
       >
         <DialogTitle className="sr-only">Command palette</DialogTitle>
@@ -826,14 +863,14 @@ export function CommandPalette() {
           loop
           value={selected}
           onValueChange={setSelected}
-          className="bg-transparent text-foreground **:data-[slot=command-input-wrapper]:h-12 **:data-[slot=command-input-wrapper]:px-4 [&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:pt-2 [&_[cmdk-group-heading]]:pb-1 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-muted-foreground [&_[cmdk-group]]:px-2"
+          className="bg-transparent text-foreground **:data-[slot=command-input-wrapper]:h-12 **:data-[slot=command-input-wrapper]:px-4 [&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:pt-2 [&_[cmdk-group-heading]]:pb-1 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-(--rf-ink-3) [&_[cmdk-group]]:px-2"
         >
           <div className="relative">
             <CommandInput
               placeholder="Search or jump to…"
               value={query}
               onValueChange={setQuery}
-              className="h-12 pr-14 text-[15px]"
+              className="h-12 pr-14 text-base"
               onKeyDown={(event) => {
                 if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && searching) {
                   event.preventDefault();
@@ -844,7 +881,7 @@ export function CommandPalette() {
             <Keycap className="pointer-events-none absolute top-1/2 right-4 hidden -translate-y-1/2 sm:inline-flex">esc</Keycap>
           </div>
           <div className="flex min-h-0">
-            <CommandList className="max-h-[min(440px,60vh)] min-w-0 flex-1 scroll-py-2 py-1">
+            <CommandList className="max-h-(--sz-420px) min-w-0 flex-1 scroll-py-2 overscroll-contain py-1">
               {nothingMatched ? (
                 <div className="px-4 pt-6 pb-2 text-sm text-muted-foreground">
                   Nothing here is called &ldquo;{searchQuery}&rdquo;. Search everything to look inside tasks, comments and documents.
@@ -871,7 +908,7 @@ export function CommandPalette() {
                     <CommandItem
                       value={SEARCH_ALL_VALUE}
                       onSelect={goFullSearch}
-                      className="h-10 gap-3 rounded-lg px-2.5"
+                      className="h-9 gap-3 rounded-lg px-2.5 data-[selected=true]:bg-(--rf-hover) data-[selected=true]:text-foreground"
                       data-testid="command-search-all"
                     >
                       <span className="flex size-6 items-center justify-center">
@@ -915,7 +952,7 @@ function PaletteRow({ row, selected, onSelect }: { row: RankedEntry; selected: b
     <CommandItem
       value={entry.id}
       onSelect={onSelect}
-      className="h-10 gap-3 rounded-lg px-2.5 transition-colors duration-150"
+      className="h-9 gap-3 rounded-lg px-2.5 text-sm transition-colors duration-150 data-[selected=true]:bg-(--rf-hover) data-[selected=true]:text-foreground"
       data-testid={`command-row-${entry.group}`}
     >
       <span className="flex size-6 shrink-0 items-center justify-center text-muted-foreground">
@@ -945,11 +982,11 @@ function PaletteRow({ row, selected, onSelect }: { row: RankedEntry; selected: b
         ) : null}
       </span>
       {entry.badge ? (
-        <span className="shrink-0 rounded-full border border-amber-500/30 px-2 py-0.5 text-[11px] text-amber-600 dark:text-amber-400">
+        <span className="shrink-0 rounded-full border border-(--rf-held)/40 bg-(--rf-held-bg) px-2 py-0.5 text-xs text-(--rf-held)">
           {entry.badge}
         </span>
       ) : null}
-      {entry.shortcut && !selected ? <Keycap className="shrink-0">{entry.shortcut}</Keycap> : null}
+      {entry.keys && entry.keys.length > 0 && !selected ? <Kbd keys={entry.keys} className="ml-0" /> : null}
       {selected ? <Keycap className="hidden shrink-0 sm:inline-flex">↵</Keycap> : null}
     </CommandItem>
   );
@@ -967,7 +1004,7 @@ function PalettePreview({ row }: { row: RankedEntry | null }) {
       aria-live="polite"
       data-testid="command-preview"
     >
-      <div className="flex size-10 items-center justify-center rounded-lg border border-border bg-muted/40 text-muted-foreground">
+      <div className="flex size-10 items-center justify-center rounded-lg border border-border bg-(--rf-hover) text-muted-foreground">
         {entry.leading ?? (Icon ? <Icon className="size-5" /> : <ArrowRight className="size-5" />)}
       </div>
       <div className="min-w-0 space-y-1">
@@ -984,7 +1021,7 @@ function PalettePreview({ row }: { row: RankedEntry | null }) {
             <div key={fact.label} className="flex gap-2">
               <dt className="w-16 shrink-0 text-muted-foreground">{fact.label}</dt>
               <dd
-                className={cn("min-w-0 truncate text-foreground/80", fact.label === "Opens" && "font-mono text-[11px]")}
+                className={cn("min-w-0 truncate text-foreground/80", fact.label === "Opens" && "font-mono text-(length:--text-micro)")}
                 title={fact.value}
               >
                 {fact.value}
@@ -993,9 +1030,9 @@ function PalettePreview({ row }: { row: RankedEntry | null }) {
           ))}
         </dl>
       ) : null}
-      {entry.shortcut ? (
+      {entry.keys && entry.keys.length > 0 ? (
         <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          Shortcut <Keycap>{entry.shortcut}</Keycap>
+          Shortcut <Kbd keys={entry.keys} className="ml-0" />
         </div>
       ) : null}
     </aside>

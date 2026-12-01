@@ -55,7 +55,7 @@ function RoutineAgentAvatars({
     <span
       className="pointer-events-none flex shrink-0 items-center gap-1"
       role="img"
-      aria-label={`Routine agents: ${names.join(", ")}`}
+      aria-label={`Loop agents: ${names.join(", ")}`}
       title={names.join(", ")}
       data-routine-agents={agentIds.join(",")}
     >
@@ -87,7 +87,7 @@ function OutlineV2Row({
     >
       <Link
         to={outlineV2Href(responsibility.id)}
-        title={routineAgentNames.length > 0 ? `Routine agents: ${routineAgentNames.join(", ")}` : undefined}
+        title={routineAgentNames.length > 0 ? `Loop agents: ${routineAgentNames.join(", ")}` : undefined}
         className="min-w-0 flex-1 break-words after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
       >
         {outlineV2Line(responsibility)}
@@ -263,8 +263,8 @@ export function DashboardOutlineV2({
         <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground" role="status" data-outline-v2-no-match="">
           <span>
             {routineFilter === "has_routines"
-              ? "None of your responsibilities have routines yet."
-              : "Every responsibility has at least one routine."}
+              ? "None of your responsibilities have loops yet."
+              : "Every responsibility has at least one loop."}
           </span>
           {onClearFilter ? (
             <Button type="button" size="xs" variant="ghost" onClick={onClearFilter}>Clear filter</Button>

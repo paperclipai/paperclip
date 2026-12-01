@@ -330,9 +330,9 @@ function formatRelative(value: Date | string | null | undefined): string {
 function statusTextTone(status: SecretStatus) {
   switch (status) {
     case "active":
-      return "text-emerald-700 dark:text-emerald-300";
+      return "text-(--rf-done)";
     case "disabled":
-      return "text-amber-700 dark:text-amber-300";
+      return "text-(--rf-held)";
     case "archived":
       return "text-muted-foreground";
     case "deleted":
@@ -390,9 +390,9 @@ function statusLabel(status: SecretStatus) {
 function statusDotTone(status: SecretStatus) {
   switch (status) {
     case "active":
-      return "bg-emerald-500";
+      return "bg-(--rf-done)";
     case "disabled":
-      return "bg-amber-500";
+      return "bg-(--rf-held)";
     case "archived":
       return "bg-muted-foreground";
     case "deleted":
@@ -2259,7 +2259,7 @@ export function Secrets() {
                         {pendingProposalCount > 0 ? (
                           <Badge
                             variant="outline"
-                            className="h-4 min-w-4 justify-center rounded-full border-amber-500/40 bg-amber-500/10 px-1 text-(length:--text-nano) font-medium text-amber-700 dark:text-amber-300"
+                            className="h-4 min-w-4 justify-center rounded-full border-(--rf-held)/40 bg-(--rf-held-bg) px-1 text-(length:--text-nano) font-medium text-(--rf-held)"
                           >
                             {pendingProposalCount}
                           </Badge>
@@ -3696,11 +3696,11 @@ function SecretsFiltersPopover({
 function providerConfigStatusTone(status: SecretProviderConfigStatus) {
   switch (status) {
     case "ready":
-      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+      return "border-(--rf-done)/30 bg-(--rf-done-bg) text-(--rf-done)";
     case "warning":
-      return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300";
+      return "border-(--rf-held)/30 bg-(--rf-held-bg) text-(--rf-held)";
     case "coming_soon":
-      return "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300";
+      return "border-(--rf-live)/30 bg-(--rf-live-bg) text-(--rf-live)";
     case "disabled":
       return "border-muted bg-muted text-muted-foreground";
     default:
@@ -3735,7 +3735,7 @@ function ProviderVaultInlineWarning({ config }: { config: CompanySecretProviderC
   }
   const warning = config.status === "warning" || config.healthStatus === "warning";
   return (
-    <p className={cn("mt-1 flex items-center gap-1 text-(length:--text-micro)", warning ? "text-amber-600 dark:text-amber-400" : "text-destructive")}>
+    <p className={cn("mt-1 flex items-center gap-1 text-(length:--text-micro)", warning ? "text-(--rf-held)" : "text-destructive")}>
       {warning ? <AlertTriangle className="h-3 w-3" /> : <AlertCircle className="h-3 w-3" />}
       {message}
     </p>
@@ -4148,7 +4148,7 @@ function AwsProviderVaultDiscoveryPanel({
       ) : null}
 
       {warnings.length > 0 ? (
-        <div className="space-y-1 rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-700 dark:text-amber-300">
+        <div className="space-y-1 rounded-md border border-(--rf-held)/30 bg-(--rf-held-bg) p-3 text-xs text-(--rf-held)">
           {warnings.map((warning) => (
             <div key={warning} className="flex gap-2">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -4415,7 +4415,7 @@ function AwsProviderVaultDiscoveryCandidateRow({
         </Button>
       </div>
       {candidate.warnings.length > 0 ? (
-        <div className="mt-2 space-y-1 text-xs text-amber-700 dark:text-amber-300">
+        <div className="mt-2 space-y-1 text-xs text-(--rf-held)">
           {candidate.warnings.map((warning) => (
             <div key={warning} className="flex gap-2">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />

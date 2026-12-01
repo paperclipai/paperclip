@@ -48,7 +48,7 @@ export function ArtifactGroupCard({ group, to }: ArtifactGroupCardProps) {
         data-group-id={group.id}
         data-count={group.count}
         data-stacked={stacked ? "true" : "false"}
-        className="group relative flex flex-col overflow-hidden rounded-lg border border-border bg-card cursor-pointer transition-colors hover:border-foreground/20 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="group relative flex flex-col overflow-hidden rounded-lg border border-border bg-card cursor-pointer transition-colors hover:border-foreground/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         <div className="relative">
           {preview ? (
@@ -58,7 +58,7 @@ export function ArtifactGroupCard({ group, to }: ArtifactGroupCardProps) {
               <Layers className="h-7 w-7" aria-hidden="true" />
             </div>
           )}
-          <Badge variant="ghost" className="absolute right-2 top-2 bg-background/85 text-(length:--text-micro) text-foreground/90 shadow-sm backdrop-blur">
+          <Badge variant="ghost" className="absolute right-2 top-2 bg-background/85 text-(length:--text-micro) text-foreground/90 backdrop-blur">
             <Layers className="h-3 w-3" aria-hidden="true" />
             {group.count}
           </Badge>

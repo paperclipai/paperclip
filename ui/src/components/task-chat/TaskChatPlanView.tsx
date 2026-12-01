@@ -43,7 +43,7 @@ export function TaskChatPlanView({ plan }: { plan: TaskChatPlan }) {
               <span className={cn("min-w-0 flex-1", entry.status === "completed" && "text-muted-foreground line-through")}>
                 {entry.content}
               </span>
-              <span className={cn("shrink-0 text-(length:--text-nano) uppercase tracking-wide", PRIORITY_TONE[entry.priority])}>
+  <span className={cn("shrink-0 text-(length:--text-nano)", PRIORITY_TONE[entry.priority])}>
                 {entry.priority}
               </span>
             </li>

@@ -64,14 +64,14 @@ export function RoutineSuggestionCard({ interaction }: { interaction: SuggestRou
         <Repeat aria-hidden className="h-4 w-4 shrink-0" />
         {result?.routineId ? (
           <span className="min-w-0">
-            Routine set up:{" "}
+            Loop set up:{" "}
             <Link to={`/routines/${result.routineId}`} className="font-medium text-foreground underline-offset-4 hover:underline">
               {result.routineTitle ?? payload.title}
             </Link>
             {" "}· {result.cadenceLabel ?? payload.cadenceLabel}
           </span>
         ) : (
-          <span>Setting up the routine…</span>
+          <span>Setting up the loop…</span>
         )}
       </div>
     );
@@ -106,7 +106,7 @@ export function RoutineSuggestionCard({ interaction }: { interaction: SuggestRou
             </Button>
             <Button type="button" size="sm" disabled={busy} onClick={() => accept.mutate()}>
               {accept.isPending ? <Loader2 aria-hidden className="h-4 w-4 animate-spin" /> : <Repeat aria-hidden className="h-4 w-4" />}
-              Make it a routine
+              Make it a loop
             </Button>
           </div>
         </div>

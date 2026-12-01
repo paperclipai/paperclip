@@ -47,7 +47,7 @@ export function ReportsToPicker({
           type="button"
           className={cn(
             "inline-flex max-w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-md border border-border px-2 py-1 text-xs hover:bg-accent/50 transition-colors",
-            terminatedManager && "border-amber-600/45 bg-amber-500/5",
+            terminatedManager && "border-(--rf-held)/45 bg-(--rf-held-bg)",
             disabled && "opacity-60 cursor-not-allowed",
           )}
           disabled={disabled}
@@ -63,7 +63,7 @@ export function ReportsToPicker({
               <span
                 className={cn(
                   "min-w-0 truncate",
-                  terminatedManager && "text-amber-900 dark:text-amber-200",
+                  terminatedManager && "text-(--rf-held)",
                 )}
               >
                 {`Reports to ${current.name}${terminatedManager ? " (terminated)" : ""}`}

@@ -9,6 +9,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -359,7 +360,7 @@ const MENTION_CATEGORIES: TriggerCategory[] = [
 
 const SLASH_CATEGORIES: TriggerCategory[] = [
   { key: "skills", name: "Skills", unit: ["skill", "skills"], itemKind: "skill", aliases: ["skills", "skill"] },
-  { key: "routines", name: "Routines", unit: ["routine", "routines"], itemKind: "routine", aliases: ["routines", "routine"] },
+  { key: "routines", name: "Loops", unit: ["loop", "loops"], itemKind: "routine", aliases: ["loops", "loop", "routines", "routine"] },
 ];
 
 const SLASH_CATEGORY_PREFIX = new RegExp(
@@ -514,7 +515,7 @@ function menuOptionGroupLabel(option: MenuOption): string {
   switch (optionItemKind(option)) {
     case "action": return "Commands";
     case "skill": return "Skills";
-    case "routine": return "Routines";
+    case "routine": return "Loops";
     case "user": return "People";
     case "project": return "Projects";
     case "issue": return "Tasks";
@@ -740,7 +741,8 @@ export function computeMentionMenuPosition(
   // If it would overflow below, flip above so the menu's bottom hugs the line.
   const desiredTop = viewport.offsetTop + anchor.viewportTop;
   let top: number;
-  if (desiredTop > maxTop) {
+  // Flip with the same breathing room the top edge gets, not flush to the bottom.
+  if (desiredTop > maxTop - MENTION_MENU_PADDING) {
     const flipped = viewport.offsetTop + anchor.viewportBottom - menuSize.height;
     top = Math.max(minTop, Math.min(flipped, maxTop));
   } else {
@@ -1053,6 +1055,10 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   const mentionStateRef = useRef<MentionState | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const autocompleteOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  // Rendered menu height. The row estimate runs short for two-line rows, so
+  // placement uses the measured height to flip above the caret near the bottom.
+  const mentionMenuRef = useRef<HTMLDivElement | null>(null);
+  const [measuredMentionMenuHeight, setMeasuredMentionMenuHeight] = useState(0);
   const skillEnterArmedRef = useRef(false);
   const autocompleteSelectionHandledRef = useRef(false);
   const mentionActive = mentionState !== null && (
@@ -1641,9 +1647,18 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     setRichEditorError({ code: "MDE-PARSE", message: richEditorErrorMessage(error) });
   }, []);
 
-  const mentionMenuPosition: { top: number; left: number; maxWidth: number } | null = mentionState && triggerMenu
-    ? computeMentionMenuPosition(mentionState, getMentionMenuViewport(), getMentionMenuSize(triggerMenu))
+  const mentionMenuSize = triggerMenu ? getMentionMenuSize(triggerMenu) : null;
+  const mentionMenuPosition: { top: number; left: number; maxWidth: number } | null = mentionState && mentionMenuSize
+    ? computeMentionMenuPosition(mentionState, getMentionMenuViewport(), {
+        width: mentionMenuSize.width,
+        height: Math.max(mentionMenuSize.height, measuredMentionMenuHeight),
+      })
     : null;
+
+  useLayoutEffect(() => {
+    const height = mentionMenuRef.current?.offsetHeight ?? 0;
+    if (height !== measuredMentionMenuHeight) setMeasuredMentionMenuHeight(height);
+  });
 
   if (richEditorError) {
     return (
@@ -1940,12 +1955,13 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       {menuVisible && triggerMenu && mentionMenuPosition &&
         createPortal(
           <div
+            ref={mentionMenuRef}
             data-paperclip-floating-ui=""
             data-testid="mention-autocomplete-menu"
             data-menu-mode={triggerMenu.mode}
             role="listbox"
             aria-label={mentionState?.trigger === "skill" ? "Commands" : "Context"}
-            className="pointer-events-auto fixed z-(--z-9999) max-w-(--sz-calc-15) max-h-(--sz-320px) overflow-y-auto overscroll-contain rounded-lg border border-border bg-popover p-1 shadow-lg"
+            className="pointer-events-auto fixed z-(--z-9999) max-w-(--sz-calc-15) max-h-(--sz-320px) overflow-y-auto overscroll-contain rounded-lg border border-border bg-popover p-1 shadow-(--rf-overlay-shadow)"
             style={{
               width: Math.min(TRIGGER_MENU_WIDTH, mentionMenuPosition.maxWidth),
               top: mentionMenuPosition.top,
@@ -1967,7 +1983,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
           >
             {triggerMenu.mode === "scoped" && triggerMenu.category && (
               <>
-                <div className="px-2.5 pb-1 pt-1.5 text-(length:--text-nano) uppercase tracking-wide text-muted-foreground">
+                <div className="px-2.5 pb-1 pt-1.5 text-(length:--text-nano) text-muted-foreground">
                   {triggerMenu.category.name}
                 </div>
                 <button
@@ -2020,7 +2036,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
               return (
                 <div key={option.id} role="presentation">
                   {showGroupHeader && (
-                    <div className="px-2.5 pb-1 pt-1.5 text-(length:--text-nano) uppercase tracking-wide text-muted-foreground">
+                    <div className="px-2.5 pb-1 pt-1.5 text-(length:--text-nano) text-muted-foreground">
                       {groupLabel}
                     </div>
                   )}
@@ -2115,7 +2131,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
                         {slashCommandLabel(option)}
                       </span>
                     ) : (
-                      <span className="ml-auto shrink-0 text-(length:--text-nano) uppercase tracking-wide text-muted-foreground">
+                      <span className="ml-auto shrink-0 text-(length:--text-nano) text-muted-foreground">
                         {option.kind === "issue"
                           ? "Task"
                           : option.kind === "project"
@@ -2123,7 +2139,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
                             : option.kind === "user"
                               ? "User"
                               : option.kind === "routine"
-                                ? "Routine"
+                                ? "Loop"
                                 : "Agent"}
                       </span>
                     )}

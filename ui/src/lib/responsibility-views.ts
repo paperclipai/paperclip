@@ -330,7 +330,7 @@ export type WorkItemKind = "project" | "task" | "routine";
 export const WORK_ITEM_KIND_LABEL: Record<WorkItemKind, string> = {
   project: "Project",
   task: "Task",
-  routine: "Routine",
+  routine: "Loop",
 };
 
 interface WorkItemBase {

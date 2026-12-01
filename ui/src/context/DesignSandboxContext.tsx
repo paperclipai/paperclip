@@ -28,7 +28,7 @@ export function DesignSandboxProvider({ children }: { children: ReactNode }) {
   return <DesignSandboxContext.Provider value={enabled}>
     <FlyoutAppearanceProvider appearance={enabled ? "refreshed" : "default"}>
       <AvatarInitialProvider singleInitial={enabled}>{children}</AvatarInitialProvider>
-      {available ? <div className="fixed bottom-3 right-3 z-(--z-200) rounded-md border border-border bg-background p-1 shadow-md">
+      {available ? <div className="fixed bottom-3 right-3 z-(--z-200) rounded-md border border-border bg-background p-1">
         <Button size="sm" variant={enabled ? "secondary" : "outline"} aria-pressed={enabled} onClick={() => {
           const next = !selected;
           setSelected(next);

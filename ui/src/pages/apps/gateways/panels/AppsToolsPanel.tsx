@@ -31,7 +31,7 @@ export function AppsToolsPanel({
         <div className="overflow-x-auto rounded-lg border border-border">
           <table className="w-full min-w-(--sz-32rem) text-sm">
             <thead>
-              <tr className="border-b border-border bg-muted/40 text-left text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
+  <tr className="border-b border-border bg-muted/40 text-left text-(length:--text-micro) font-semibold text-muted-foreground">
                 <th className="px-4 py-2.5">App</th>
                 <th className="px-4 py-2.5">Tools</th>
                 <th className="px-4 py-2.5">Status</th>
@@ -62,7 +62,7 @@ export function AppsToolsPanel({
                           "inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium",
                           app.needsAttention
                             ? "border-foreground bg-foreground text-background"
-                            : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+                            : "border-(--rf-done)/40 bg-(--rf-done-bg) text-(--rf-done)",
                         )}
                       >
                         {app.needsAttention ? "Needs attention" : "Healthy"}

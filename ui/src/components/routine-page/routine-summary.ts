@@ -28,9 +28,9 @@ export function routinePausedNotice({
   hasSchedule: boolean;
 }): string | null {
   if (state !== "paused" && state !== "draft") return null;
-  if (hasWebhooks && hasSchedule) return "Scheduled runs are skipped and webhook events are ignored until this routine is on.";
-  if (hasWebhooks) return "Webhook events are ignored until this routine is on. The sending app gets an error.";
-  if (hasSchedule) return "Scheduled runs are skipped until this routine is on.";
+  if (hasWebhooks && hasSchedule) return "Scheduled runs are skipped and webhook events are ignored until this loop is on.";
+  if (hasWebhooks) return "Webhook events are ignored until this loop is on. The sending app gets an error.";
+  if (hasSchedule) return "Scheduled runs are skipped until this loop is on.";
   return null;
 }
 
@@ -134,17 +134,17 @@ export function webhookStatusKey(
 }
 
 export const WEBHOOK_STATUS_COPY: Record<WebhookStatusKey, { title: string; detail: string }> = {
-  setup: { title: "Waiting for a test event", detail: "Send one from your app. Test events never start the routine." },
+  setup: { title: "Waiting for a test event", detail: "Send one from your app. Test events never start the loop." },
   setup_testing: {
     title: "Waiting for a test event",
-    detail: "Send one from your app. It won’t start the routine. Real events are ignored until you finish testing.",
+    detail: "Send one from your app. It won’t start the loop. Real events are ignored until you finish testing.",
   },
   testing: {
     title: "Testing",
-    detail: "Send an event from your app. It won’t start the routine. Real events are ignored until you finish testing.",
+    detail: "Send an event from your app. It won’t start the loop. Real events are ignored until you finish testing.",
   },
-  waiting: { title: "Ready", detail: "The next event starts this routine." },
-  receiving: { title: "Receiving events", detail: "Each event starts this routine." },
+  waiting: { title: "Ready", detail: "The next event starts this loop." },
+  receiving: { title: "Receiving events", detail: "Each event starts this loop." },
   rejected: {
     title: "The last event was rejected",
     detail: "The key didn’t match. Replace the key, then paste the new one into your app.",
@@ -155,8 +155,8 @@ export const WEBHOOK_STATUS_COPY: Record<WebhookStatusKey, { title: string; deta
   },
   test_received: { title: "Test event received", detail: "The connection works. No task was created." },
   ignored_while_paused: {
-    title: "Ignoring events while the routine is paused",
-    detail: "Turn the routine on to start it from this webhook. Until then the sending app gets an error.",
+    title: "Ignoring events while the loop is paused",
+    detail: "Turn the loop on to start it from this webhook. Until then the sending app gets an error.",
   },
   paused: { title: "Paused", detail: "Events are ignored until you resume this webhook." },
 };

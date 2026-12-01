@@ -1821,7 +1821,7 @@ function ConnectionStatusIcon({ state }: { state: ConnectionState }) {
   if (state.kind === "connected") {
     return (
       <span
-        className="mt-0.5 text-emerald-600 dark:text-emerald-400"
+        className="mt-0.5 text-(--rf-done)"
         title={state.label}
       >
         <Check className="h-4 w-4" aria-hidden="true" />
@@ -1840,7 +1840,7 @@ function ConnectionStatusIcon({ state }: { state: ConnectionState }) {
   if (state.kind === "draft") {
     return (
       <span
-        className="mt-0.5 text-amber-600 dark:text-amber-400"
+        className="mt-0.5 text-(--rf-held)"
         title={state.label}
       >
         <Clock3 className="h-4 w-4" aria-hidden="true" />

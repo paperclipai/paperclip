@@ -17,10 +17,10 @@ import { cn } from "@/lib/utils";
 import { Card } from "@/components/ui/card";
 
 function statusIcon(status: string) {
-  if (status === "approved") return <CheckCircle2 className="h-3.5 w-3.5 text-green-600 dark:text-green-400" />;
-  if (status === "rejected") return <XCircle className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />;
-  if (status === "revision_requested") return <Clock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />;
-  if (status === "pending") return <Clock className="h-3.5 w-3.5 text-yellow-600 dark:text-yellow-400" />;
+  if (status === "approved") return <CheckCircle2 className="h-3.5 w-3.5 text-(--rf-done)" />;
+  if (status === "rejected") return <XCircle className="h-3.5 w-3.5 text-(--rf-failed)" />;
+  if (status === "revision_requested") return <Clock className="h-3.5 w-3.5 text-(--rf-held)" />;
+  if (status === "pending") return <Clock className="h-3.5 w-3.5 text-(--rf-held)" />;
   return null;
 }
 
@@ -65,7 +65,7 @@ export function ApprovalCard({
               <div className="flex flex-wrap items-center gap-2">
                 <Badge
                   variant="outline"
-                  className="border-border/70 bg-background/70 px-2 py-0.5 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-label) text-muted-foreground"
+  className="border-border/70 bg-background/70 px-2 py-0.5 text-(length:--text-micro) font-medium text-muted-foreground"
                 >
                   {kindLabel}
                 </Badge>
@@ -116,7 +116,7 @@ export function ApprovalCard({
               <>
                 <Button
                   size="sm"
-                  className="bg-green-700 hover:bg-green-600 text-white"
+                  className="bg-(--rf-done) hover:bg-(--rf-done) text-white"
                   onClick={onApprove}
                   disabled={isPending}
                 >

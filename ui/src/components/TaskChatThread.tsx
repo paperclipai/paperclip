@@ -460,7 +460,7 @@ function durableInputLabel(
   if (interaction.kind === "connection_intent")
     return interaction.title ?? "Connect service";
   if (interaction.kind === "suggest_routine")
-    return interaction.title ?? "Routine offer";
+    return interaction.title ?? "Loop offer";
   if (interaction.kind === "propose_responsibility_bar")
     return interaction.title ?? "Proposed bar";
   if (interaction.kind === "propose_automation")

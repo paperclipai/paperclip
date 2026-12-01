@@ -10,7 +10,7 @@ import {
   DollarSign,
   History,
   Search,
-  SquarePen,
+  Plus,
   Network,
   Boxes,
   Repeat,
@@ -26,7 +26,10 @@ import {
   GanttChartSquare,
   LayoutGrid,
   Users,
-  Compass, UsersRound } from "lucide-react";
+  Compass,
+  ChartNoAxesColumn,
+  UsersRound,
+} from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { SidebarSection } from "./SidebarSection";
@@ -53,9 +56,18 @@ import { PluginLauncherOutlet } from "@/plugins/launchers";
 import { NotificationsBell } from "./NotificationsBell";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { primarySidebarStyles } from "./primary-sidebar-styles";
+import { SidebarCollapseToggle, SidebarRail, openCommandMenu } from "./SidebarRail";
+import { Kbd } from "./Kbd";
+import { useSidebarRail } from "@/hooks/useSidebarRail";
+import { useSidebar } from "../context/SidebarContext";
+import { NEW_TASK_KEYS, commandMenuKeys, navShortcutKeys } from "@/lib/nav-shortcuts";
 
 export function Sidebar({ children }: { children?: ReactNode }) {
   const { enabled } = useCoordinatorWorkspaceEnabled();
+  const { collapsed } = useSidebarRail();
+  const { isMobile } = useSidebar();
+  // Collapsed on desktop: the icon rail stands in for either sidebar.
+  if (collapsed && !isMobile) return <SidebarRail />;
   return enabled ? <CoordinatorSidebar>{children}</CoordinatorSidebar> : <ClassicSidebar>{children}</ClassicSidebar>;
 }
 
@@ -126,7 +138,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   // Work. Hidden until the flag is known (no-flash, same as above).
   const { enabled: responsibilitiesHome } = useResponsibilitiesEnabled();
 
-  const chatItem = <SidebarNavItem to="/chats" label="Chat" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" />;
+  const chatItem = <SidebarNavItem to="/chats" label="Chat" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" shortcut={navShortcutKeys("chats")} />;
   // Combined Inbox + Task List: Inbox is a view inside Tasks, so the
   // unread/failed-run badge rides on Tasks.
   const tasksItem = combinedInboxTasks ? (
@@ -138,9 +150,10 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
       badgeLabel="unread"
       badgeTone={inboxBadge.failedRuns > 0 ? "danger" : "default"}
       alert={inboxBadge.failedRuns > 0}
+      shortcut={navShortcutKeys("tasks")}
     />
   ) : (
-    <SidebarNavItem to="/issues" label="Tasks" icon={CircleCheck} />
+    <SidebarNavItem to="/issues" label="Tasks" icon={CircleCheck} shortcut={navShortcutKeys("tasks")} />
   );
   const inboxItem = !combinedInboxTasks ? (
     <SidebarNavItem
@@ -151,10 +164,12 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
       badgeLabel="unread"
       badgeTone={inboxBadge.failedRuns > 0 ? "danger" : "default"}
       alert={inboxBadge.failedRuns > 0}
+      shortcut={navShortcutKeys("inbox")}
     />
   ) : null;
   // The classic dashboard. With Responsibilities as home that page takes the "Dashboard" name and this row is not shown.
-  const dashboardItem = <SidebarNavItem to="/dashboard" label="Dashboard" icon={LayoutDashboard} liveCount={liveRunCount} />;
+  const dashboardItem = <SidebarNavItem to="/dashboard" label="Dashboard" icon={LayoutDashboard} liveCount={liveRunCount} shortcut={navShortcutKeys("home")} />;
+  const overviewItem = <SidebarNavItem to="/overview" label="Overview" icon={ChartNoAxesColumn} shortcut={navShortcutKeys("overview")} />;
 
   const pluginContext = {
     companyId: selectedCompanyId,
@@ -178,23 +193,39 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
       <div className="flex h-(--sz-60px) shrink-0 items-center gap-1 px-3">
         <SidebarCompanyMenu />
         <NotificationsBell />
+        <SidebarCollapseToggle />
       </div>
 
       <nav className={primarySidebarStyles.nav}>
         <div className={primarySidebarStyles.group}>
-          {/* New Task button aligned with nav items */}
+          {/* New task and Search share the nav row rhythm; each shows its hotkey. */}
           <button
+            type="button"
             onClick={() => openNewIssue()}
+            aria-keyshortcuts="N"
             data-slot="icon-button"
-            className="flex items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:py-1 text-(length:--text-compact) font-medium text-foreground/80 transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+            className="flex min-h-8 items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:min-h-10 text-(length:--text-compact) font-medium text-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
           >
-            <SquarePen className="h-4 w-4 shrink-0" />
-            <span className="truncate">New Task</span>
+            {/* Same disc as NewTaskPlusButton in the collapsed rail. */}
+            <span className="flex size-4 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground" aria-hidden>
+              <Plus className="size-3" />
+            </span>
+            <span className="min-w-0 flex-1 truncate text-left">New task</span>
+            <Kbd keys={NEW_TASK_KEYS} className="ml-0 pointer-coarse:hidden" />
           </button>
-          <SidebarNavItem to="/search" label="Search" icon={Search} />
+          <button
+            type="button"
+            onClick={openCommandMenu}
+            className="flex min-h-8 items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:min-h-10 text-(length:--text-compact) font-medium text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+          >
+            <Search className="h-4 w-4 shrink-0" />
+            <span className="min-w-0 flex-1 truncate text-left">Search</span>
+            <Kbd keys={commandMenuKeys()} className="ml-0 pointer-coarse:hidden" />
+          </button>
           {responsibilitiesHome ? (
             <>
-              <SidebarNavItem to="/responsibilities" label="Dashboard" icon={Compass} />
+              <SidebarNavItem to="/responsibilities" label="Dashboard" icon={Compass} shortcut={navShortcutKeys("home")} />
+              {overviewItem}
               {agentChatEnabled ? chatItem : null}
               {tasksItem}
               {inboxItem}
@@ -202,6 +233,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
           ) : (
             <>
               {dashboardItem}
+              {overviewItem}
               {inboxItem}
               {agentChatEnabled && !chatRail ? chatItem : null}
             </>
@@ -236,12 +268,12 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
           )}
           {streamlinedUiEnabled ? (
             <>
-              <SidebarNavItem to="/projects" label="Projects" icon={FolderOpen} />
+              <SidebarNavItem to="/projects" label="Projects" icon={FolderOpen} shortcut={navShortcutKeys("projects")} />
               <SidebarStarredProjects />
             </>
           ) : null}
-          <SidebarNavItem to="/routines" label="Routines" icon={Repeat} />
-          <SidebarNavItem to="/artifacts" label="Artifacts" icon={Package} />
+          <SidebarNavItem to="/routines" label="Loops" icon={Repeat} shortcut={navShortcutKeys("loops")} />
+          <SidebarNavItem to="/artifacts" label="Files" icon={Package} shortcut={navShortcutKeys("files")} />
           <SidebarNavItem to="/ideas" label="Ideas" icon={Lightbulb} />
           {showCases ? (
             <SidebarNavItem to="/cases" label="Cases" icon={Layers} textBadge="beta" />
@@ -278,7 +310,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
             label="Org"
             collapsible={{ open: organizationOpen, onOpenChange: setOrganizationOpen }}
           >
-            <SidebarNavItem to="/agents" label="Agents" icon={Users} />
+            <SidebarNavItem to="/agents" label="Agents" icon={Users} shortcut={navShortcutKeys("agents")} />
             <SidebarNavItem to="/skills" label="Skills" icon={Boxes} />
             <SidebarNavItem to="/apps" label="Plugins" icon={Unplug} />
             <SidebarNavItem to="/activity" label="Audit" icon={History} />
@@ -303,7 +335,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
               <SidebarNavItem to="/costs" label="Costs" icon={DollarSign} />
               <SidebarNavItem to="/activity" label="Activity" icon={History} />
               <SidebarNavItem to="/activity/commentary" label="Commentary" icon={History} />
-              <SidebarNavItem to="/company/settings" label="Settings" icon={Settings} />
+              <SidebarNavItem to="/company/settings" label="Settings" icon={Settings} shortcut={navShortcutKeys("settings")} />
             </SidebarSection>
           </>
         )}

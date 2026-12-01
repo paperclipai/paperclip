@@ -74,48 +74,48 @@ export const kanbanColumnTones: Partial<Record<IssueDisplayStatus, typeof defaul
     card: "",
   },
   todo: {
-    rail: "border-amber-500/25 bg-amber-50/60 dark:bg-amber-950/20",
-    railOver: "bg-amber-100/70 ring-1 ring-amber-500/25 dark:bg-amber-950/35",
-    header: "text-amber-700 dark:text-amber-300",
-    count: "text-amber-700/65 dark:text-amber-300/65",
-    body: "bg-amber-50/45 ring-1 ring-inset ring-amber-500/15 dark:bg-amber-950/15",
-    bodyOver: "bg-amber-100/70 ring-1 ring-inset ring-amber-500/25 dark:bg-amber-950/30",
+    rail: "border-(--rf-held)/25 bg-(--rf-held-bg)",
+    railOver: "bg-(--rf-held-bg) ring-1 ring-(--rf-held)/25",
+    header: "text-(--rf-held)",
+    count: "text-(--rf-held)",
+    body: "bg-(--rf-held-bg) ring-1 ring-inset ring-(--rf-held)/15",
+    bodyOver: "bg-(--rf-held-bg) ring-1 ring-inset ring-(--rf-held)/25",
     card: "",
   },
   in_progress: {
-    rail: "border-blue-500/25 bg-blue-50/60 dark:bg-blue-950/20",
-    railOver: "bg-blue-100/70 ring-1 ring-blue-500/25 dark:bg-blue-950/35",
-    header: "text-blue-700 dark:text-blue-300",
-    count: "text-blue-700/65 dark:text-blue-300/65",
-    body: "bg-blue-50/45 ring-1 ring-inset ring-blue-500/15 dark:bg-blue-950/15",
-    bodyOver: "bg-blue-100/70 ring-1 ring-inset ring-blue-500/25 dark:bg-blue-950/30",
+    rail: "border-(--rf-live)/25 bg-(--rf-live-bg)",
+    railOver: "bg-(--rf-live-bg) ring-1 ring-(--rf-live)/25",
+    header: "text-(--rf-live)",
+    count: "text-(--rf-live)",
+    body: "bg-(--rf-live-bg) ring-1 ring-inset ring-(--rf-live)/15",
+    bodyOver: "bg-(--rf-live-bg) ring-1 ring-inset ring-(--rf-live)/25",
     card: "",
   },
   blocked: {
-    rail: "border-red-500/25 bg-red-50/60 dark:bg-red-950/20",
-    railOver: "bg-red-100/70 ring-1 ring-red-500/25 dark:bg-red-950/35",
-    header: "text-red-700 dark:text-red-300",
-    count: "text-red-700/65 dark:text-red-300/65",
-    body: "bg-red-50/45 ring-1 ring-inset ring-red-500/15 dark:bg-red-950/15",
-    bodyOver: "bg-red-100/70 ring-1 ring-inset ring-red-500/25 dark:bg-red-950/30",
+    rail: "border-(--rf-failed)/25 bg-(--rf-failed-bg)",
+    railOver: "bg-(--rf-failed-bg) ring-1 ring-(--rf-failed)/25",
+    header: "text-(--rf-failed)",
+    count: "text-(--rf-failed)",
+    body: "bg-(--rf-failed-bg) ring-1 ring-inset ring-(--rf-failed)/15",
+    bodyOver: "bg-(--rf-failed-bg) ring-1 ring-inset ring-(--rf-failed)/25",
     card: "",
   },
   in_review: {
-    rail: "border-violet-500/25 bg-violet-50/60 dark:bg-violet-950/20",
-    railOver: "bg-violet-100/70 ring-1 ring-violet-500/25 dark:bg-violet-950/35",
-    header: "text-violet-700 dark:text-violet-300",
-    count: "text-violet-700/65 dark:text-violet-300/65",
-    body: "bg-violet-50/45 ring-1 ring-inset ring-violet-500/15 dark:bg-violet-950/15",
-    bodyOver: "bg-violet-100/70 ring-1 ring-inset ring-violet-500/25 dark:bg-violet-950/30",
+    rail: "border-(--rf-hairline-strong) bg-(--rf-raised)",
+    railOver: "bg-(--rf-raised) ring-1 ring-(--rf-hairline-strong)",
+    header: "text-(--rf-ink-2)",
+    count: "text-(--rf-ink-2)",
+    body: "bg-(--rf-raised) ring-1 ring-inset ring-(--rf-hairline-strong)",
+    bodyOver: "bg-(--rf-raised) ring-1 ring-inset ring-(--rf-hairline-strong)",
     card: "",
   },
   done: {
-    rail: "border-green-500/25 bg-green-50/60 dark:bg-green-950/20",
-    railOver: "bg-green-100/70 ring-1 ring-green-500/25 dark:bg-green-950/35",
-    header: "text-green-700 dark:text-green-300",
-    count: "text-green-700/65 dark:text-green-300/65",
-    body: "bg-green-50/45 ring-1 ring-inset ring-green-500/15 dark:bg-green-950/15",
-    bodyOver: "bg-green-100/70 ring-1 ring-inset ring-green-500/25 dark:bg-green-950/30",
+    rail: "border-(--rf-done)/25 bg-(--rf-done-bg)",
+    railOver: "bg-(--rf-done-bg) ring-1 ring-(--rf-done)/25",
+    header: "text-(--rf-done)",
+    count: "text-(--rf-done)",
+    body: "bg-(--rf-done-bg) ring-1 ring-inset ring-(--rf-done)/15",
+    bodyOver: "bg-(--rf-done-bg) ring-1 ring-inset ring-(--rf-done)/25",
     card: "",
   },
   cancelled: {
@@ -208,7 +208,7 @@ function KanbanColumn({
         title={`${statusLabel(status)}: ${issues.length}`}
       >
         <StatusIcon status={status} />
-        <span className={cn("mt-2 [writing-mode:vertical-rl] rotate-180 text-(length:--text-nano) font-semibold uppercase tracking-wide", tone.header)}>
+  <span className={cn("mt-2 [writing-mode:vertical-rl] rotate-180 text-(length:--text-nano) font-semibold", tone.header)}>
           {statusLabel(status)}
         </span>
         <Badge variant="ghost" className={cn("mt-auto bg-background px-1.5 text-(length:--text-nano) tabular-nums", tone.header)}>
@@ -222,7 +222,7 @@ function KanbanColumn({
     <div className="flex flex-col shrink-0 min-w-(--sz-260px) w-(--sz-260px)">
       <div className="flex items-center gap-2 px-3 py-2 mb-1">
         <StatusIcon status={status} />
-        <span className={cn("text-xs font-semibold uppercase tracking-wide", tone.header)}>
+  <span className={cn("text-xs font-semibold", tone.header)}>
           {statusLabel(status)}
         </span>
         <span className={cn("ml-auto text-xs tabular-nums", tone.count)}>
@@ -320,7 +320,7 @@ function KanbanCard({
       className={cn(
         "block cursor-grab active:cursor-grabbing transition-shadow",
         isDragging && !isOverlay ? "opacity-30" : "",
-        isOverlay ? "shadow-lg ring-1 ring-primary/20" : "hover:shadow-sm",
+        isOverlay ? "shadow-lg ring-1 ring-primary/20" : "",
         compact ? "p-2" : "p-2.5",
         className,
       )}
@@ -340,7 +340,7 @@ function KanbanCard({
           </span>
           {isSuccessfulRunHandoffRequired(issue) ? (
             <Badge variant="outline"
-              className="border-amber-400/45 bg-amber-50/60 px-1.5 text-(length:--text-nano) text-amber-700 dark:border-amber-300/35 dark:bg-amber-400/10 dark:text-amber-300"
+              className="border-(--rf-held)/45 bg-(--rf-held-bg) px-1.5 text-(length:--text-nano) text-(--rf-held) dark:border-(--rf-held)/35 dark:bg-(--rf-held-bg)"
               title="This task needs a next step"
               aria-label="Needs next step"
             >
@@ -349,10 +349,10 @@ function KanbanCard({
             </Badge>
           ) : null}
           {isLive && (
-            <span className="inline-flex shrink-0 items-center gap-1 text-(length:--text-nano) font-medium text-blue-600 dark:text-blue-400">
+            <span className="inline-flex shrink-0 items-center gap-1 text-(length:--text-nano) font-medium text-(--rf-live)">
               <span className="relative flex h-2 w-2">
-                <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-500" />
+                <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-(--rf-live) opacity-75" />
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-(--rf-live)" />
               </span>
               {compact ? "Live" : null}
             </span>

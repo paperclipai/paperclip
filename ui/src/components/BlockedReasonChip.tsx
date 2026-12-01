@@ -20,17 +20,17 @@ type IconComponent = ComponentType<{ className?: string; "aria-hidden"?: boolean
 
 const VARIANT_STYLES: Record<BlockedReasonVariant, string> = {
   needs_decision:
-    "border-violet-300/70 bg-violet-50 text-violet-800 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300",
+    "border-(--rf-hairline-strong) bg-(--rf-raised) text-(--rf-ink-2)",
   recovery_required:
-    "border-cyan-300/70 bg-cyan-50 text-cyan-800 dark:border-cyan-500/30 dark:bg-cyan-500/10 dark:text-cyan-300",
+    "border-(--rf-live)/70 bg-(--rf-live-bg) text-(--rf-live) dark:border-(--rf-live)/30",
   stalled:
-    "border-amber-400/70 bg-amber-100 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-200",
+    "border-(--rf-held)/70 bg-(--rf-held-bg) text-(--rf-held) dark:border-(--rf-held)/40 dark:bg-(--rf-held-bg)",
   needs_attention:
-    "border-amber-300/70 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300",
+    "border-(--rf-held)/70 bg-(--rf-held-bg) text-(--rf-held) dark:border-(--rf-held)/40",
   external_wait:
     "border-slate-300 bg-slate-50 text-slate-700 dark:border-slate-500/30 dark:bg-slate-500/15 dark:text-slate-300",
   owner_paused:
-    "border-red-300/70 bg-red-50 text-red-800 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300",
+    "border-(--rf-failed)/70 bg-(--rf-failed-bg) text-(--rf-failed) dark:border-(--rf-failed)/30",
 };
 
 const VARIANT_ICONS: Record<BlockedReasonVariant, IconComponent> = {
@@ -43,8 +43,8 @@ const VARIANT_ICONS: Record<BlockedReasonVariant, IconComponent> = {
 };
 
 const SEVERITY_DOT: Partial<Record<IssueBlockedInboxSeverity, string>> = {
-  critical: "bg-red-500",
-  high: "bg-orange-500",
+  critical: "bg-(--rf-failed)",
+  high: "bg-(--rf-held)",
 };
 
 export function BlockedReasonChip({

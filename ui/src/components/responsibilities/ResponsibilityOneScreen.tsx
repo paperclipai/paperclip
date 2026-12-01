@@ -29,11 +29,11 @@ import {
 import type { ResponsibilityViewProps } from "./view-props";
 
 const CAP: Record<WorkItemKind, number> = { project: 3, task: 4, routine: 3 };
-const TITLE: Record<WorkItemKind, string> = { project: "Projects", task: "Tasks", routine: "Routines" };
+const TITLE: Record<WorkItemKind, string> = { project: "Projects", task: "Tasks", routine: "Loops" };
 const EMPTY: Record<WorkItemKind, string> = {
   project: "No open projects.",
   task: "No open tasks.",
-  routine: "No routines.",
+  routine: "No loops.",
 };
 
 /** Words for screen readers before the reason; the icon and the reason say it on screen. */
@@ -278,7 +278,7 @@ export function ResponsibilityOneScreen({
         <Card id="responsibility-bar-summary" elevation="low" className="h-fit gap-5 px-5 py-5 lg:col-span-2" aria-labelledby="one-screen-bar-heading">
           <div className="flex flex-col gap-1">
             <div className="flex items-center justify-between gap-2">
-              <h2 id="one-screen-bar-heading" className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">The bar</h2>
+  <h2 id="one-screen-bar-heading" className="text-xs font-semibold text-muted-foreground">The bar</h2>
               {canEditBar ? (
                 <Button size="xs" variant="ghost" onClick={onEditBar}>
                   <Pencil aria-hidden="true" />
@@ -313,7 +313,7 @@ export function ResponsibilityOneScreen({
           </div>
           {narrative.summary?.text.trim() ? (
             <section aria-labelledby="one-screen-affecting-heading" className="flex flex-col gap-1.5 border-t border-border pt-4" data-affecting-summary="">
-              <h3 id="one-screen-affecting-heading" className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+  <h3 id="one-screen-affecting-heading" className="text-xs font-semibold text-muted-foreground">
                 What is affecting the number
               </h3>
               <NarrativeParagraph summary={narrative.summary} stillWaiting={narrative.stillWaiting} />

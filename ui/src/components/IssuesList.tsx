@@ -160,12 +160,12 @@ const issueStatusLabels: Record<IssueDisplayStatus, string> = {
 };
 const progressSegmentClasses: Record<IssueDisplayStatus, string> = {
   backlog: "bg-muted-foreground/40",
-  todo: "bg-blue-500",
-  in_progress: "bg-yellow-500",
+  todo: "bg-(--rf-live)",
+  in_progress: "bg-(--rf-held)",
   monitoring: "bg-(--status-task-monitoring)",
-  in_review: "bg-violet-500",
-  done: "bg-green-500",
-  blocked: "bg-red-500",
+  in_review: "bg-(--rf-ink-3)",
+  done: "bg-(--rf-done)",
+  blocked: "bg-(--rf-failed)",
   cancelled: "bg-neutral-400",
 };
 
@@ -343,7 +343,7 @@ function IssueDateSeparator({ label }: { label: string }) {
     >
       <span className="h-px min-w-0 flex-1 bg-border/80" aria-hidden="true" data-date-group-rule="" />
       <span
-        className="shrink-0 text-(length:--text-nano) font-medium uppercase tracking-wider text-muted-foreground/70"
+  className="shrink-0 text-(length:--text-nano) font-medium text-muted-foreground/70"
         data-date-group-label=""
       >
         {label}
@@ -2312,7 +2312,7 @@ function StreamlinedIssuesList({
                         target.scrollIntoView({ behavior: "smooth", block: "nearest" });
                         target.focus?.();
                       }}
-                      className="inline-flex items-center rounded-full border border-amber-400/45 bg-amber-50/60 px-1.5 py-0.5 text-(length:--text-nano) font-medium text-amber-700 hover:bg-amber-100/80 dark:border-amber-300/35 dark:bg-amber-400/10 dark:text-amber-300"
+                      className="inline-flex items-center rounded-full border border-(--rf-held)/45 bg-(--rf-held-bg) px-1.5 py-0.5 text-(length:--text-nano) font-medium text-(--rf-held) hover:bg-(--rf-held-bg) dark:border-(--rf-held)/35 dark:bg-(--rf-held-bg)"
                       title={firstVisibleBlockerTitle}
                       aria-label={firstVisibleBlockerTitle}
                     >
@@ -2369,14 +2369,14 @@ function StreamlinedIssuesList({
                                   Paused
                                 </Badge>
                               ) : (
-                                <Badge variant="outline" className="ml-1.5 border-amber-500/40 bg-amber-500/10 px-1.5 text-(length:--text-nano) text-amber-700 dark:text-amber-300">
+                                <Badge variant="outline" className="ml-1.5 border-(--rf-held)/40 bg-(--rf-held-bg) px-1.5 text-(length:--text-nano) text-(--rf-held)">
                                   {issueBadge}
                                 </Badge>
                               )
                             ) : null}
                             {isSuccessfulRunHandoffRequired(issue) ? (
                               <Badge variant="outline"
-                                className="ml-1.5 border-amber-400/45 bg-amber-50/60 px-1.5 text-(length:--text-nano) text-amber-700 dark:border-amber-300/35 dark:bg-amber-400/10 dark:text-amber-300"
+                                className="ml-1.5 border-(--rf-held)/45 bg-(--rf-held-bg) px-1.5 text-(length:--text-nano) text-(--rf-held) dark:border-(--rf-held)/35 dark:bg-(--rf-held-bg)"
                                 aria-label="Needs next step"
                                 title="This task needs a next step"
                               >

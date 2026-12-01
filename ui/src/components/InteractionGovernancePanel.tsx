@@ -23,7 +23,7 @@ const INTERACTION_KIND_LABELS: Record<IssueThreadInteractionKind, string> = {
   request_checkbox_confirmation: "Checkbox confirmations",
   request_item_verdicts: "Item verdicts",
   connection_intent: "Connection requests",
-  suggest_routine: "Routine offers",
+  suggest_routine: "Loop offers",
   propose_responsibility_bar: "Proposed bars",
   propose_automation: "Proposed automations",
   propose_dashboard_changes: "Proposed dashboard changes",

@@ -246,7 +246,7 @@ function CandidateStatusBadge({
       return (
         <Badge
           variant="outline"
-          className="gap-1 px-1.5 py-0 font-normal text-amber-600 border-amber-500/40 dark:text-amber-400"
+          className="gap-1 px-1.5 py-0 font-normal text-(--rf-held) border-(--rf-held)/40"
         >
           <AlertTriangle className="h-3 w-3" /> Conflict
         </Badge>
@@ -265,7 +265,7 @@ function CandidateStatusBadge({
       return (
         <Badge
           variant="outline"
-          className="gap-1 px-1.5 py-0 font-normal text-emerald-600 border-emerald-500/40 dark:text-emerald-400"
+          className="gap-1 px-1.5 py-0 font-normal text-(--rf-done) border-(--rf-done)/40"
         >
           <CheckCircle2 className="h-3 w-3" /> New
         </Badge>
@@ -1066,7 +1066,7 @@ function SelectStep({
           groups.map((group, groupIndex) => (
             <section key={group.key}>
               {groupIndex > 0 && !group.isPrimary && groups[groupIndex - 1]?.isPrimary && (
-                <header className="border-y border-border/60 bg-muted/30 px-5 py-2 text-xs uppercase tracking-wide text-muted-foreground">
+  <header className="border-y border-border/60 bg-muted/30 px-5 py-2 text-xs text-muted-foreground">
                   Other Workspaces
                 </header>
               )}
@@ -1125,7 +1125,7 @@ function SelectStep({
                                 className={cn(
                                   "mt-0.5 text-(length:--text-micro)",
                                   candidate.status === "conflict"
-                                    ? "text-amber-600 dark:text-amber-400"
+                                    ? "text-(--rf-held)"
                                     : "text-muted-foreground",
                                 )}
                               >
@@ -1192,8 +1192,8 @@ function ResultStep({ result }: ResultStepProps) {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="border-b border-border/60 px-5 py-4" data-testid="result-summary">
-        <div className="flex items-start gap-3 rounded-md border border-emerald-500/30 bg-emerald-500/5 p-3">
-          <Link2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+        <div className="flex items-start gap-3 rounded-md border border-(--rf-done)/30 bg-(--rf-done-bg) p-3">
+          <Link2 className="mt-0.5 h-4 w-4 shrink-0 text-(--rf-done)" />
           <div className="text-xs leading-relaxed text-muted-foreground">
             <span className="font-medium text-foreground">No files were copied.</span> These skills
             reference the files in the project workspace — editing them in Skill Studio saves
@@ -1201,7 +1201,7 @@ function ResultStep({ result }: ResultStepProps) {
           </div>
         </div>
         <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-          <span className="text-emerald-600 dark:text-emerald-400">
+          <span className="text-(--rf-done)">
             ✓ {result.imported.length} imported
           </span>
           {result.updated.length > 0 && <span>↻ {result.updated.length} updated</span>}
@@ -1211,7 +1211,7 @@ function ResultStep({ result }: ResultStepProps) {
       <div className="min-h-0 flex-1 overflow-y-auto">
         {importedSkills.length > 0 && (
           <section>
-            <header className="bg-muted/30 px-5 py-1.5 text-xs uppercase tracking-wide text-muted-foreground">
+  <header className="bg-muted/30 px-5 py-1.5 text-xs text-muted-foreground">
               Imported · {importedSkills.length}
             </header>
             <ul className="divide-y divide-border/60" data-testid="result-imported">
@@ -1241,7 +1241,7 @@ function ResultStep({ result }: ResultStepProps) {
         )}
         {result.skipped.length > 0 && (
           <section>
-            <header className="bg-muted/30 px-5 py-1.5 text-xs uppercase tracking-wide text-muted-foreground">
+  <header className="bg-muted/30 px-5 py-1.5 text-xs text-muted-foreground">
               Skipped · {result.skipped.length}
             </header>
             <ul className="divide-y divide-border/60" data-testid="result-skipped">
@@ -1264,13 +1264,13 @@ function ResultStep({ result }: ResultStepProps) {
         )}
         {result.warnings.length > 0 && (
           <section>
-            <header className="bg-muted/30 px-5 py-1.5 text-xs uppercase tracking-wide text-muted-foreground">
+  <header className="bg-muted/30 px-5 py-1.5 text-xs text-muted-foreground">
               Warnings · {result.warnings.length}
             </header>
             <ul className="divide-y divide-border/60" data-testid="result-warnings">
               {result.warnings.map((warning, index) => (
                 <li key={index} className="flex items-start gap-2 px-5 py-2.5 text-xs">
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-(--rf-held)" />
                   <span className="text-muted-foreground">{warning}</span>
                 </li>
               ))}

@@ -100,8 +100,8 @@ function StatusIndicator({ entry, className }: { entry: WorkspaceServiceControlE
         "size-2 shrink-0 rounded-full",
         entry.state === "running"
           ? unhealthy
-            ? "bg-amber-500 ring-2 ring-amber-500/30"
-            : "bg-emerald-500"
+            ? "bg-(--rf-held) ring-2 ring-(--rf-held)/30"
+            : "bg-(--rf-done)"
           : "border border-muted-foreground/60 bg-transparent",
         className,
       )}
@@ -463,7 +463,7 @@ function MultiServiceBar({
               </button>
             </PopoverTrigger>
             <PopoverContent align="end" className="w-96 max-w-(--sz-calc-4) p-0" onOpenAutoFocus={(event) => event.preventDefault()}>
-              <div className="px-4 pb-1 pt-3 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+  <div className="px-4 pb-1 pt-3 text-xs font-medium text-muted-foreground">
                 Services · {services.length}
               </div>
               <div className="divide-y divide-border px-4">

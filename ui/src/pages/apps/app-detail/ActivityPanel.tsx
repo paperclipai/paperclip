@@ -268,16 +268,16 @@ function lower(who: string): string {
 
 function dotColor(event: ToolCallEvent): string {
   if (event.eventType === "call_failed" || event.outcome === "failure" || event.outcome === "timeout") {
-    return "bg-red-400";
+    return "bg-(--rf-failed)";
   }
-  if (event.eventType === "call_denied" || event.outcome === "denied") return "bg-amber-400";
-  if (event.eventType === "approval_requested") return "bg-amber-400";
-  return "bg-emerald-400";
+  if (event.eventType === "call_denied" || event.outcome === "denied") return "bg-(--rf-held)";
+  if (event.eventType === "approval_requested") return "bg-(--rf-held)";
+  return "bg-(--rf-done)";
 }
 
 function lifecycleDotColor(event: ToolConnectionLifecycleEvent): string {
-  if (event.type === "disconnected") return "bg-red-400";
-  if (event.type === "app_paused" || event.type === "actions_quarantined") return "bg-amber-400";
-  if (event.type === "google_access_not_ended" && event.details?.result !== "other_connections_remain") return "bg-amber-400";
-  return "bg-emerald-400";
+  if (event.type === "disconnected") return "bg-(--rf-failed)";
+  if (event.type === "app_paused" || event.type === "actions_quarantined") return "bg-(--rf-held)";
+  if (event.type === "google_access_not_ended" && event.details?.result !== "other_connections_remain") return "bg-(--rf-held)";
+  return "bg-(--rf-done)";
 }

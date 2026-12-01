@@ -296,9 +296,9 @@ export function buildIssueThreadInteractionSummary(
   }
 
   if (interaction.kind === "suggest_routine") {
-    if (interaction.status === "accepted") return `Routine set up: ${interaction.payload.title}`;
-    if (interaction.status === "rejected") return "Routine offer declined";
-    if (interaction.status !== "pending") return "Routine offer closed";
+    if (interaction.status === "accepted") return `Loop set up: ${interaction.payload.title}`;
+    if (interaction.status === "rejected") return "Loop offer declined";
+    if (interaction.status !== "pending") return "Loop offer closed";
     return `Repeat ${interaction.payload.title}?`;
   }
 

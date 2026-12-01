@@ -96,9 +96,9 @@ export function LiveRunWidget({ issueId, companyId }: LiveRunWidgetProps) {
   if (runs.length === 0) return null;
 
   return (
-    <div className="overflow-hidden rounded-xl border border-blue-500/25 bg-background/80 shadow-(--shadow-extract-11)">
+    <div className="overflow-hidden rounded-xl border border-(--rf-live)/25 bg-background/80 shadow-(--shadow-extract-11)">
       <div className="border-b border-border/60 bg-blue-500/[0.04] px-4 py-3">
-        <div className="text-xs font-semibold uppercase tracking-(--tracking-caps) text-blue-700 dark:text-blue-300">
+  <div className="text-xs font-semibold text-(--rf-live)">
           Live Runs
         </div>
         <div className="mt-1 text-xs text-muted-foreground">
@@ -120,7 +120,7 @@ export function LiveRunWidget({ issueId, companyId }: LiveRunWidgetProps) {
                   <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                     <Link
                       to={`/agents/${run.agentId}/runs/${run.id}`}
-                      className="inline-flex items-center rounded-full border border-border/70 bg-background/70 px-2 py-1 font-mono hover:border-blue-500/30 hover:text-foreground"
+                      className="inline-flex items-center rounded-full border border-border/70 bg-background/70 px-2 py-1 font-mono hover:border-(--rf-live)/30 hover:text-foreground"
                     >
                       {run.id.slice(0, 8)}
                     </Link>
@@ -134,7 +134,7 @@ export function LiveRunWidget({ issueId, companyId }: LiveRunWidgetProps) {
                     <button
                       onClick={() => handleCancelRun(run.id)}
                       disabled={cancellingRunIds.has(run.id)}
-                      className="inline-flex items-center gap-1 rounded-full border border-red-500/20 bg-red-500/[0.06] px-2.5 py-1 text-(length:--text-micro) font-medium text-red-700 transition-colors hover:bg-red-500/[0.12] dark:text-red-300 disabled:opacity-50"
+                      className="inline-flex items-center gap-1 rounded-full border border-(--rf-failed)/20 bg-red-500/[0.06] px-2.5 py-1 text-(length:--text-micro) font-medium text-(--rf-failed) transition-colors hover:bg-red-500/[0.12] disabled:opacity-50"
                     >
                       <Square className="h-2.5 w-2.5" fill="currentColor" />
                       {cancellingRunIds.has(run.id) ? "Stopping…" : "Stop"}
@@ -142,7 +142,7 @@ export function LiveRunWidget({ issueId, companyId }: LiveRunWidgetProps) {
                   )}
                   <Link
                     to={`/agents/${run.agentId}/runs/${run.id}`}
-                    className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-background/70 px-2.5 py-1 text-(length:--text-micro) font-medium text-blue-700 transition-colors hover:border-blue-500/30 hover:text-blue-600 dark:text-blue-300"
+                    className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-background/70 px-2.5 py-1 text-(length:--text-micro) font-medium text-(--rf-live) transition-colors hover:border-(--rf-live)/30 hover:text-(--rf-live)"
                   >
                     Open run
                     <ExternalLink className="h-3 w-3" />

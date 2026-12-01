@@ -51,7 +51,7 @@ export function MissingUserSecretsBanner({
   return (
     <div
       className={
-        "rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-xs text-amber-800 dark:text-amber-200" +
+        "rounded-md border border-(--rf-held)/40 bg-(--rf-held-bg) p-3 text-xs text-(--rf-held)" +
         (className ? ` ${className}` : "")
       }
     >
@@ -59,7 +59,7 @@ export function MissingUserSecretsBanner({
         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
         <div className="min-w-0 flex-1">
           <p className="font-medium">{title}</p>
-          <p className="mt-0.5 text-amber-700/90 dark:text-amber-300/90">
+          <p className="mt-0.5 text-(--rf-held)">
             {missing.length} user secret{missing.length === 1 ? "" : "s"} you are responsible for
             {missing.length === 1 ? " has" : " have"} no value yet. Runs that require
             {missing.length === 1 ? " it" : " them"} will fail until you set your value.
@@ -68,7 +68,7 @@ export function MissingUserSecretsBanner({
             {missing.map((entry) => (
               <li
                 key={entry.definition.id}
-                className="flex items-center justify-between gap-2 rounded border border-amber-500/30 bg-background/40 px-2 py-1"
+                className="flex items-center justify-between gap-2 rounded border border-(--rf-held)/30 bg-background/40 px-2 py-1"
               >
                 <span className="min-w-0 truncate">
                   <span className="font-medium text-foreground">{entry.definition.name}</span>{" "}

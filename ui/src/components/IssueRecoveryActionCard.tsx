@@ -181,22 +181,22 @@ const STATE_TONE: Record<RecoveryCardCardState, {
   needed: {
     label: "RECOVERY NEEDED",
     containerClass:
-      "border-amber-300/70 bg-amber-50/85 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100",
-    iconWrapClass: "bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200",
-    iconClass: "text-amber-700 dark:text-amber-300",
-    labelClass: "text-amber-900 dark:text-amber-200",
+      "border-(--rf-held)/70 bg-(--rf-held-bg) text-(--rf-held) dark:border-(--rf-held)/40 dark:bg-(--rf-held-bg)",
+    iconWrapClass: "bg-(--rf-held-bg) text-(--rf-held) dark:bg-(--rf-held-bg)",
+    iconClass: "text-(--rf-held)",
+    labelClass: "text-(--rf-held)",
     Icon: TriangleAlert,
-    divider: "border-amber-300/60 dark:border-amber-500/30",
+    divider: "border-(--rf-held)/60 dark:border-(--rf-held)/30",
   },
   in_progress: {
     label: "RECOVERY IN PROGRESS",
     containerClass:
-      "border-sky-300/70 bg-sky-50/80 text-sky-950 dark:border-sky-500/40 dark:bg-sky-500/10 dark:text-sky-100",
-    iconWrapClass: "bg-sky-100 text-sky-800 dark:bg-sky-500/20 dark:text-sky-200",
-    iconClass: "text-sky-700 dark:text-sky-300",
-    labelClass: "text-sky-900 dark:text-sky-200",
+      "border-(--rf-live)/70 bg-(--rf-live-bg) text-(--rf-live) dark:border-(--rf-live)/40 dark:bg-(--rf-live-bg)",
+    iconWrapClass: "bg-(--rf-live-bg) text-(--rf-live) dark:bg-(--rf-live-bg)",
+    iconClass: "text-(--rf-live)",
+    labelClass: "text-(--rf-live)",
     Icon: RefreshCw,
-    divider: "border-sky-300/60 dark:border-sky-500/30",
+    divider: "border-(--rf-live)/60 dark:border-(--rf-live)/30",
   },
   observe_only: {
     label: "OBSERVING ACTIVE RUN",
@@ -211,22 +211,22 @@ const STATE_TONE: Record<RecoveryCardCardState, {
   escalated: {
     label: "RECOVERY ESCALATED",
     containerClass:
-      "border-red-400/60 bg-red-50/85 text-red-950 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-100",
-    iconWrapClass: "bg-red-100 text-red-800 dark:bg-red-500/20 dark:text-red-200",
-    iconClass: "text-red-700 dark:text-red-300",
-    labelClass: "text-red-900 dark:text-red-200",
+      "border-(--rf-failed)/60 bg-(--rf-failed-bg) text-(--rf-failed) dark:border-(--rf-failed)/40 dark:bg-(--rf-failed-bg)",
+    iconWrapClass: "bg-(--rf-failed-bg) text-(--rf-failed) dark:bg-(--rf-failed-bg)",
+    iconClass: "text-(--rf-failed)",
+    labelClass: "text-(--rf-failed)",
     Icon: OctagonAlert,
-    divider: "border-red-400/50 dark:border-red-500/30",
+    divider: "border-(--rf-failed)/50 dark:border-(--rf-failed)/30",
   },
   resolved: {
     label: "RECOVERY RESOLVED",
     containerClass:
-      "border-emerald-300/70 bg-emerald-50/80 text-emerald-950 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-100",
-    iconWrapClass: "bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-200",
-    iconClass: "text-emerald-700 dark:text-emerald-300",
-    labelClass: "text-emerald-900 dark:text-emerald-200",
+      "border-(--rf-done)/70 bg-(--rf-done-bg) text-(--rf-done) dark:border-(--rf-done)/40 dark:bg-(--rf-done-bg)",
+    iconWrapClass: "bg-(--rf-done-bg) text-(--rf-done) dark:bg-(--rf-done-bg)",
+    iconClass: "text-(--rf-done)",
+    labelClass: "text-(--rf-done)",
     Icon: Sparkles,
-    divider: "border-emerald-300/60 dark:border-emerald-500/30",
+    divider: "border-(--rf-done)/60 dark:border-(--rf-done)/30",
   },
 };
 
@@ -406,11 +406,11 @@ const ANCESTRY_BADGE: Record<
 > = {
   ancestor: {
     label: "Forward-only",
-    className: "border-emerald-400/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+    className: "border-(--rf-done)/50 bg-(--rf-done-bg) text-(--rf-done)",
   },
   diverged: {
     label: "Diverged",
-    className: "border-red-400/50 bg-red-500/10 text-red-700 dark:text-red-300",
+    className: "border-(--rf-failed)/50 bg-(--rf-failed-bg) text-(--rf-failed)",
   },
   unknown: {
     label: "Ancestry unknown",
@@ -430,7 +430,7 @@ function BranchFacet({
   const shortSha = formatShortSha(sha);
   return (
     <div className="min-w-0 rounded-md border border-border/70 bg-background/60 px-2.5 py-2">
-      <div className="text-(length:--text-nano) font-medium uppercase tracking-(--tracking-label) text-muted-foreground">
+  <div className="text-(length:--text-nano) font-medium text-muted-foreground">
         {label}
       </div>
       <div className="mt-1 flex items-center gap-1.5">
@@ -465,13 +465,13 @@ function DivergenceDiagnosis({
       )}
     >
       <div className="flex flex-wrap items-center gap-2">
-        <span className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <span className="text-(length:--text-micro) font-semibold text-muted-foreground">
           Divergence diagnosis
         </span>
         <Badge variant="outline"
           data-testid="recovery-ancestry-verdict"
           className={cn(
-            "text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-label)",
+  "text-(length:--text-nano) font-semibold",
             badge.className,
           )}
         >
@@ -496,7 +496,7 @@ function DivergenceDiagnosis({
       {divergence.contention ? (
         <p
           data-testid="recovery-contention-notice"
-          className="flex items-start gap-1.5 rounded-md border border-amber-400/40 bg-amber-500/5 px-2.5 py-1.5 text-xs leading-5 text-amber-900 dark:text-amber-200"
+          className="flex items-start gap-1.5 rounded-md border border-(--rf-held)/40 bg-(--rf-held-bg) px-2.5 py-1.5 text-xs leading-5 text-(--rf-held)"
         >
           <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
           <span>
@@ -549,7 +549,7 @@ function BreakGlassOverride({
           variant="outline"
           disabled={pending}
           data-testid="recovery-action-breakglass-trigger"
-          className="border-red-400/60 text-red-700 hover:bg-red-500/10 dark:border-red-500/40 dark:text-red-300"
+          className="border-(--rf-failed)/60 text-(--rf-failed) hover:bg-(--rf-failed-bg) dark:border-(--rf-failed)/40"
         >
           <OctagonAlert className="h-3.5 w-3.5" aria-hidden />
           I&apos;ve verified this — reconcile anyway
@@ -564,7 +564,7 @@ function BreakGlassOverride({
         <div className="space-y-1">
           <div
             id="recovery-breakglass-title"
-            className="flex items-center gap-1.5 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-red-700 dark:text-red-300"
+  className="flex items-center gap-1.5 text-(length:--text-micro) font-semibold text-(--rf-failed)"
           >
             <OctagonAlert className="h-3.5 w-3.5" aria-hidden />
             Break-glass reconciliation
@@ -578,7 +578,7 @@ function BreakGlassOverride({
         </div>
         <dl
           data-testid="recovery-breakglass-restated-divergence"
-          className="space-y-1.5 rounded-md border border-red-400/40 bg-red-500/5 px-2.5 py-2 text-(length:--text-micro)"
+          className="space-y-1.5 rounded-md border border-(--rf-failed)/40 bg-(--rf-failed-bg) px-2.5 py-2 text-(length:--text-micro)"
         >
           <div className="flex items-center justify-between gap-2">
             <dt className="shrink-0 text-muted-foreground">Recorded · expected</dt>
@@ -601,7 +601,7 @@ function BreakGlassOverride({
         </dl>
         <div className="space-y-1">
           <Label htmlFor="recovery-breakglass-reason" className="text-(length:--text-micro) text-muted-foreground">
-            Reason <span className="text-red-600 dark:text-red-400">(required — recorded in the audit log)</span>
+            Reason <span className="text-(--rf-failed)">(required — recorded in the audit log)</span>
           </Label>
           <Textarea
             id="recovery-breakglass-reason"
@@ -665,7 +665,7 @@ function RepairWorkspace({
       variant="outline"
       disabled={pending || disabled}
       data-testid="recovery-action-repair-trigger"
-      className="border-sky-400/50 text-sky-700 hover:bg-sky-500/10 dark:border-sky-500/40 dark:text-sky-300"
+      className="border-(--rf-live)/50 text-(--rf-live) hover:bg-(--rf-live-bg) dark:border-(--rf-live)/40"
     >
       {pending ? (
         <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
@@ -701,7 +701,7 @@ function RepairWorkspace({
         <div className="space-y-1">
           <div
             id="recovery-repair-title"
-            className="flex items-center gap-1.5 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-sky-700 dark:text-sky-300"
+  className="flex items-center gap-1.5 text-(length:--text-micro) font-semibold text-(--rf-live)"
           >
             <Wrench className="h-3.5 w-3.5" aria-hidden />
             Repair workspace
@@ -714,7 +714,7 @@ function RepairWorkspace({
         </div>
         <dl
           data-testid="recovery-repair-restated"
-          className="space-y-1.5 rounded-md border border-sky-400/30 bg-sky-500/5 px-2.5 py-2 text-(length:--text-micro)"
+          className="space-y-1.5 rounded-md border border-(--rf-live)/30 bg-(--rf-live-bg) px-2.5 py-2 text-(length:--text-micro)"
         >
           <div className="flex items-center justify-between gap-2">
             <dt className="shrink-0 text-muted-foreground">Dirty changes</dt>
@@ -821,7 +821,7 @@ function MetadataRow({
 }) {
   return (
     <div className="grid grid-cols-(--gtc-8) gap-x-3 gap-y-0 px-3 py-1.5 text-xs sm:px-4">
-      <dt className="truncate text-(length:--text-micro) font-medium uppercase tracking-(--tracking-label) text-muted-foreground">
+  <dt className="truncate text-(length:--text-micro) font-medium text-muted-foreground">
         {label}
       </dt>
       <dd className="min-w-0 break-words text-foreground/90">{children}</dd>
@@ -1154,7 +1154,7 @@ export function IssueRecoveryActionCard({
           <ToneIcon className={cn("h-4 w-4", tone.iconClass)} />
         </span>
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow)">
+  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-(length:--text-micro) font-semibold">
             <span className={tone.labelClass}>{tone.label}</span>
             <span className="text-muted-foreground/60" aria-hidden>·</span>
             <code className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-(length:--text-micro) tracking-normal text-muted-foreground">
@@ -1367,7 +1367,7 @@ export function IssueRecoveryActionCard({
                 sideOffset={6}
                 className="w-72 p-1.5"
               >
-                <div className="px-2 py-1 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <div className="px-2 py-1 text-(length:--text-micro) font-semibold text-muted-foreground">
                   Resolve recovery
                 </div>
                 <div className="flex flex-col">
@@ -1436,7 +1436,7 @@ export function IssueRecoveryActionCard({
                   {reissueRecommended ? (
                     <span
                       data-testid="recovery-reissue-recommended"
-                      className="ml-1 rounded-sm bg-background/25 px-1.5 py-0.5 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-label)"
+  className="ml-1 rounded-sm bg-background/25 px-1.5 py-0.5 text-(length:--text-nano) font-semibold"
                     >
                       Recommended
                     </span>
@@ -1445,7 +1445,7 @@ export function IssueRecoveryActionCard({
               </PopoverTrigger>
               <PopoverContent align="start" sideOffset={6} className="w-80 space-y-3 p-3">
                 <div className="space-y-1">
-                  <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <div className="text-(length:--text-micro) font-semibold text-muted-foreground">
                     Re-issue on isolated workspace
                   </div>
                   <p className="text-xs leading-5 text-muted-foreground">

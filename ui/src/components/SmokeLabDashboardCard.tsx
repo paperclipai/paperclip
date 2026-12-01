@@ -9,8 +9,8 @@ import { cn } from "@/lib/utils";
 import { failingPaths, runHealth, type SmokeHealth } from "@/pages/tools/smoke-lab-matrix";
 
 const HEALTH_DOT: Record<SmokeHealth, string> = {
-  green: "bg-emerald-500",
-  amber: "bg-amber-500",
+  green: "bg-(--rf-done)",
+  amber: "bg-(--rf-held)",
   red: "bg-destructive",
   unknown: "bg-muted-foreground/40",
 };
@@ -62,7 +62,7 @@ export function SmokeLabDashboardCard({ companyId }: { companyId: string }) {
   return (
     <Link
       to={advancedTabHref("smoke-lab")}
-      className="group flex items-center justify-between gap-3 rounded-lg border border-border bg-card p-4 shadow-sm transition-colors hover:bg-accent/40"
+      className="group flex items-center justify-between gap-3 rounded-lg border border-border bg-card p-4 transition-colors hover:bg-accent/40"
       data-testid="smoke-lab-dashboard-card"
     >
       <div className="flex min-w-0 items-start gap-3">

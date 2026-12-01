@@ -76,9 +76,9 @@ export function StarToggle({
         title={error ? "Couldn't save — retry" : undefined}
         className={cn(
           error
-            ? "text-red-500 hover:text-red-500"
+            ? "text-(--rf-failed) hover:text-(--rf-failed)"
             : starred
-              ? "text-amber-600 dark:text-amber-500"
+              ? "text-(--rf-held)"
               : undefined,
           className,
         )}
@@ -87,8 +87,8 @@ export function StarToggle({
           className={cn(
             "h-4 w-4",
             pending && "motion-safe:animate-spin",
-            !pending && starred && !error && "fill-amber-500 text-amber-500",
-            !pending && error && "text-red-500",
+            !pending && starred && !error && "fill-(--rf-held) text-(--rf-held)",
+            !pending && error && "text-(--rf-failed)",
           )}
         />
       </Button>
@@ -120,8 +120,8 @@ export function StarToggle({
         className={cn(
           "h-3.5 w-3.5",
           pending && "motion-safe:animate-spin",
-          !pending && error && "text-red-500",
-          !pending && !error && starred && "fill-amber-500 text-amber-500",
+          !pending && error && "text-(--rf-failed)",
+          !pending && !error && starred && "fill-(--rf-held) text-(--rf-held)",
           !pending && !error && !starred && "text-muted-foreground",
         )}
       />

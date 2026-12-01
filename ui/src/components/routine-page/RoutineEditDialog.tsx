@@ -190,9 +190,9 @@ export function RoutineEditDialog({
     <Dialog open={open} onOpenChange={(next) => (next ? onOpenChange(true) : requestClose())}>
       <DialogContent className="flex max-h-(--sz-calc-18) flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">
         <DialogHeader className="px-6 pb-4 pt-6">
-          <DialogTitle>{mode === "create" ? "New routine" : "Edit routine"}</DialogTitle>
+          <DialogTitle>{mode === "create" ? "New loop" : "Edit loop"}</DialogTitle>
           <DialogDescription className="sr-only">
-            {mode === "create" ? "Describe the work, then choose who does it and when." : "Change what this routine does, who does it, and when."}
+            {mode === "create" ? "Describe the work, then choose who does it and when." : "Change what this loop does, who does it, and when."}
           </DialogDescription>
         </DialogHeader>
 
@@ -230,7 +230,7 @@ export function RoutineEditDialog({
               ariaLabel="Instructions"
               value={draft.description}
               onChange={(description) => patch({ description })}
-              placeholder="What should the agent do each time? Type / for skills and routines, @ to mention, {{name}} to ask for a value."
+              placeholder="What should the agent do each time? Type / for skills and loops, @ to mention, {{name}} to ask for a value."
               contentClassName="text-sm leading-6"
               mentions={mentions}
               submitKey="mod-enter"
@@ -525,7 +525,7 @@ export function RoutineEditDialog({
           ) : saveConflict ? (
             <>
               <p className="min-w-0 flex-1 text-sm" role="alert">
-                This routine changed while you were editing. Reload to see the latest version.
+                This loop changed while you were editing. Reload to see the latest version.
               </p>
               <Button variant="outline" onClick={onReloadLatest}>Reload latest</Button>
             </>
@@ -535,7 +535,7 @@ export function RoutineEditDialog({
               <div className="flex min-w-0 items-center gap-3">
                 {error ? <p className="min-w-0 text-sm text-destructive" role="alert">{error}</p> : null}
                 <Button type="submit" form={`${titleId}-form`} disabled={!canSave}>
-                  {saving ? "Saving…" : mode === "create" ? "Create routine" : "Save changes"}
+                  {saving ? "Saving…" : mode === "create" ? "Create loop" : "Save changes"}
                 </Button>
               </div>
             </>

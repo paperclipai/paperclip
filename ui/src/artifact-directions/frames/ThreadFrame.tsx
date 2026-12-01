@@ -26,7 +26,7 @@ function TaskTopBar({ panelOpen }: { panelOpen: boolean }) {
         <Breadcrumb className="min-w-0 overflow-hidden">
           <BreadcrumbList className="flex-nowrap">
             <BreadcrumbItem className="shrink-0">
-              <span className="min-w-0 truncate font-semibold uppercase tracking-wider text-muted-foreground">Tasks</span>
+  <span className="min-w-0 truncate font-semibold text-muted-foreground">Tasks</span>
             </BreadcrumbItem>
             <BreadcrumbSeparator />
             <BreadcrumbItem className="min-w-0">

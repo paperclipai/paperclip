@@ -51,6 +51,7 @@ import {
 } from "../hooks/useResourceMemberships";
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { ProjectBetOverview } from "../components/project-bets/ProjectBetOverview";
 
 /* ── Top-level tab types ── */
 
@@ -750,10 +751,99 @@ export function ProjectDetail() {
     }
   };
 
+  const projectSlotContext = {
+    companyId: resolvedCompanyId ?? null,
+    companyPrefix: companyPrefix ?? null,
+    projectId: project.id,
+    projectRef: canonicalProjectRef,
+    entityId: project.id,
+    entityType: "project" as const,
+  };
+  const projectBudgetCents = projectBudgetSummary.isActive ? projectBudgetSummary.amount : null;
+
+  const titleRow = (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-start gap-3">
+        <div className="flex h-9 items-center">
+          <ProjectTilePicker
+            color={project.color ?? null}
+            icon={project.icon ?? null}
+            onSelectIcon={(icon) => updateProject.mutate({ icon })}
+            onSelectColor={(color) => updateProject.mutate({ color })}
+          />
+        </div>
+        <div className="min-w-0 flex-1">
+          <InlineEditor
+            value={project.name}
+            onSave={(name) => updateProject.mutate({ name })}
+            as="h2"
+            className="text-3xl font-semibold tracking-tight"
+          />
+        </div>
+        {classicWorkspace && (
+          <div className="flex items-center gap-2">
+            <StarToggle
+              size="button"
+              starred={projectStarred}
+              pending={projectStarPending}
+              resourceName={project.name}
+              onToggle={(next) => membershipMutation.mutate({
+                resourceType: "project",
+                resourceId: project.id,
+                resourceName: project.name,
+                starred: next,
+              })}
+            />
+          </div>
+        )}
+      </div>
+      {project.pauseReason === "budget" || project.managedByPlugin ? (
+        <div className="flex flex-wrap items-center gap-2">
+          {project.pauseReason === "budget" ? (
+            <span className="inline-flex items-center gap-2 rounded-full bg-(--rf-failed-bg) px-2 py-0.5 text-xs font-medium text-(--rf-failed)">
+              Paused by budget hard stop
+            </span>
+          ) : null}
+          {project.managedByPlugin ? (
+            <span className="inline-flex items-center gap-2 rounded-full bg-(--rf-raised) px-2 py-0.5 text-xs font-medium text-muted-foreground">
+              <span className="size-2 rounded-full" style={{ backgroundColor: project.color ?? "var(--project-seed)" }} />
+              Managed by {project.managedByPlugin.pluginDisplayName}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+      <PluginSlotOutlet
+        slotTypes={["toolbarButton", "contextMenuItem"]}
+        entityType="project"
+        context={projectSlotContext}
+        className="flex flex-wrap gap-2 empty:hidden"
+        itemClassName="inline-flex"
+        missingBehavior="placeholder"
+      />
+      <PluginLauncherOutlet
+        placementZones={["toolbarButton"]}
+        entityType="project"
+        context={projectSlotContext}
+        className="flex flex-wrap gap-2 empty:hidden"
+        itemClassName="inline-flex"
+      />
+    </div>
+  );
+
+  const summarySlot = (
+    <SummarySlotCard
+      companyId={resolvedCompanyId}
+      scopeKind="project"
+      scopeId={project.id}
+      title="Project summary"
+      description="Summarizer keeps the latest project status, next step, and operator-needed items here."
+    />
+  );
+
   return (
-    <div className="space-y-6">
+    <div className="mx-auto flex w-full max-w-6xl flex-col gap-8">
       {showLeftProjectNotice ? (
-        <div className="flex flex-wrap items-center gap-3 border border-yellow-300/35 bg-yellow-300/10 px-3 py-2 text-sm text-yellow-900 dark:text-yellow-100">
+        <div className="flex flex-wrap items-center gap-3 rounded-xl border border-(--rf-held)/35 bg-(--rf-held-bg) px-3 py-2 text-sm text-(--rf-held)">
           <p className="min-w-0 flex-1">
             You left this project. It no longer appears in your sidebar.
           </p>
@@ -778,7 +868,7 @@ export function ProjectDetail() {
           />
           <button
             type="button"
-            className="h-6 w-6 shrink-0 text-yellow-900/70 hover:text-yellow-900 dark:text-yellow-100/70 dark:hover:text-yellow-100"
+            className="h-6 w-6 shrink-0 text-(--rf-held) hover:text-(--rf-held) dark:hover:text-(--rf-held)"
             aria-label="Dismiss project membership notice"
             onClick={() => setDismissedLeftProjectIds((current) => new Set(current).add(project.id))}
           >
@@ -786,186 +876,119 @@ export function ProjectDetail() {
           </button>
         </div>
       ) : null}
-      <div className="flex items-start gap-3">
-        <div className="h-7 flex items-center">
-          <ProjectTilePicker
-            color={project.color ?? null}
-            icon={project.icon ?? null}
-            onSelectIcon={(icon) => updateProject.mutate({ icon })}
-            onSelectColor={(color) => updateProject.mutate({ color })}
+
+      {resolvedCompanyId ? (
+        <ProjectBetOverview
+          project={project}
+          companyId={resolvedCompanyId}
+          title={titleRow}
+          slots={summarySlot}
+          budgetCents={projectBudgetCents}
+          onOpenTasks={() => handleTabChange("list")}
+          onOpenConfiguration={() => handleTabChange("configuration")}
+          onOpenBudget={() => handleTabChange("budget")}
+        />
+      ) : (
+        <>
+          {titleRow}
+          {summarySlot}
+        </>
+      )}
+
+      <div className="flex flex-col gap-5 border-t border-border pt-6">
+        <Tabs value={activeTab ?? "list"} onValueChange={(value) => handleTabChange(value as ProjectTab)}>
+          <PageTabBar
+            items={[
+              { value: "list", label: "Tasks" },
+
+              ...(project.managedByPlugin ? [{ value: "plugin-operations", label: "Plugin operations" }] : []),
+              ...(showWorkspacesTab ? [{ value: "workspaces", label: "Workspaces" }] : []),
+              { value: "configuration", label: "Configuration" },
+              { value: "budget", label: "Budget" },
+              ...pluginTabItems.map((item) => ({
+                value: item.value,
+                label: item.label,
+              })),
+            ]}
+            align="start"
+            value={activeTab ?? "list"}
+            onValueChange={(value) => handleTabChange(value as ProjectTab)}
           />
-        </div>
-        <div className="min-w-0 space-y-2">
-          <InlineEditor
-            value={project.name}
-            onSave={(name) => updateProject.mutate({ name })}
-            as="h2"
-            className="text-xl font-bold"
+        </Tabs>
+
+        {activeTab === "list" && project?.id && resolvedCompanyId && (
+          <ProjectIssuesList projectId={project.id} companyId={resolvedCompanyId} />
+        )}
+
+        {activeTab === "plugin-operations" && project?.id && resolvedCompanyId && project.managedByPlugin && (
+          <ProjectPluginOperationsList
+            projectId={project.id}
+            companyId={resolvedCompanyId}
+            pluginKey={project.managedByPlugin.pluginKey}
           />
-          {project.pauseReason === "budget" ? (
-            <div className="inline-flex items-center gap-2 rounded-full border border-red-500/30 bg-red-500/10 px-3 py-1 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-caps) text-red-800 dark:text-red-200">
-              <span className="h-2 w-2 rounded-full bg-red-400" />
-              Paused by budget hard stop
-            </div>
-          ) : null}
-          {project.managedByPlugin ? (
-            <div className="inline-flex items-center gap-2 rounded-full border border-border bg-muted px-3 py-1 text-(length:--text-micro) font-medium text-muted-foreground">
-              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: project.color ?? "var(--project-seed)" }} />
-              Managed by {project.managedByPlugin.pluginDisplayName}
-            </div>
-          ) : null}
-        </div>
-        {classicWorkspace && (
-          <div className="ml-auto flex items-center gap-2">
-            <StarToggle
-              size="button"
-              starred={projectStarred}
-              pending={projectStarPending}
-              resourceName={project.name}
-              onToggle={(next) => membershipMutation.mutate({
-                resourceType: "project",
-                resourceId: project.id,
-                resourceName: project.name,
-                starred: next,
-              })}
+        )}
+
+        {activeTab === "workspaces" ? (
+          workspaceTabDecisionLoaded ? (
+            workspaceTabFailure ? (
+              <QueryErrorState
+                error={workspaceTabFailure.error}
+                action="load workspaces"
+                onRetry={workspaceTabFailure.retry}
+                retrying={workspaceTabFailure.isFetching}
+              />
+            ) : (
+              <ProjectWorkspacesContent
+                companyId={resolvedCompanyId!}
+                projectId={project.id}
+                projectRef={canonicalProjectRef}
+                summaries={workspaceSummaries}
+              />
+            )
+          ) : (
+            <p className="text-sm text-muted-foreground">Loading workspaces...</p>
+          )
+        ) : null}
+
+        {activeTab === "configuration" && (
+          <div className="max-w-4xl">
+            <ProjectProperties
+              project={project}
+              onUpdate={(data) => updateProject.mutate(data)}
+              onFieldUpdate={updateProjectField}
+              getFieldSaveState={(field) => fieldSaveStates[field] ?? "idle"}
+              onArchive={(archived) => archiveProject.mutate(archived)}
+              archivePending={archiveProject.isPending}
             />
           </div>
         )}
+
+        {activeTab === "budget" && resolvedCompanyId ? (
+          <div className="max-w-3xl">
+            <BudgetPolicyCard
+              summary={projectBudgetSummary}
+              variant="plain"
+              isSaving={budgetMutation.isPending}
+              onSave={(amount) => budgetMutation.mutate(amount)}
+            />
+          </div>
+        ) : null}
+
+        {activePluginTab && (
+          <PluginSlotMount
+            slot={activePluginTab.slot}
+            context={{
+              companyId: resolvedCompanyId,
+              companyPrefix: companyPrefix ?? null,
+              projectId: project.id,
+              projectRef: canonicalProjectRef,
+              entityId: project.id,
+              entityType: "project",
+            }}
+            missingBehavior="placeholder"
+          />
+        )}
       </div>
-
-      <SummarySlotCard
-        companyId={resolvedCompanyId}
-        scopeKind="project"
-        scopeId={project.id}
-        title="Project summary"
-        description="Summarizer keeps the latest project status, next step, and operator-needed items here."
-      />
-
-      <PluginSlotOutlet
-        slotTypes={["toolbarButton", "contextMenuItem"]}
-        entityType="project"
-        context={{
-          companyId: resolvedCompanyId ?? null,
-          companyPrefix: companyPrefix ?? null,
-          projectId: project.id,
-          projectRef: canonicalProjectRef,
-          entityId: project.id,
-          entityType: "project",
-        }}
-        className="flex flex-wrap gap-2"
-        itemClassName="inline-flex"
-        missingBehavior="placeholder"
-      />
-
-      <PluginLauncherOutlet
-        placementZones={["toolbarButton"]}
-        entityType="project"
-        context={{
-          companyId: resolvedCompanyId ?? null,
-          companyPrefix: companyPrefix ?? null,
-          projectId: project.id,
-          projectRef: canonicalProjectRef,
-          entityId: project.id,
-          entityType: "project",
-        }}
-        className="flex flex-wrap gap-2"
-        itemClassName="inline-flex"
-      />
-
-      <Tabs value={activeTab ?? "list"} onValueChange={(value) => handleTabChange(value as ProjectTab)}>
-        <PageTabBar
-          items={[
-            { value: "list", label: "Tasks" },
-
-            ...(project.managedByPlugin ? [{ value: "plugin-operations", label: "Plugin operations" }] : []),
-            ...(showWorkspacesTab ? [{ value: "workspaces", label: "Workspaces" }] : []),
-            { value: "configuration", label: "Configuration" },
-            { value: "budget", label: "Budget" },
-            ...pluginTabItems.map((item) => ({
-              value: item.value,
-              label: item.label,
-            })),
-          ]}
-          align="start"
-          value={activeTab ?? "list"}
-          onValueChange={(value) => handleTabChange(value as ProjectTab)}
-        />
-      </Tabs>
-
-
-
-      {activeTab === "list" && project?.id && resolvedCompanyId && (
-        <ProjectIssuesList projectId={project.id} companyId={resolvedCompanyId} />
-      )}
-
-      {activeTab === "plugin-operations" && project?.id && resolvedCompanyId && project.managedByPlugin && (
-        <ProjectPluginOperationsList
-          projectId={project.id}
-          companyId={resolvedCompanyId}
-          pluginKey={project.managedByPlugin.pluginKey}
-        />
-      )}
-
-      {activeTab === "workspaces" ? (
-        workspaceTabDecisionLoaded ? (
-          workspaceTabFailure ? (
-            <QueryErrorState
-              error={workspaceTabFailure.error}
-              action="load workspaces"
-              onRetry={workspaceTabFailure.retry}
-              retrying={workspaceTabFailure.isFetching}
-            />
-          ) : (
-            <ProjectWorkspacesContent
-              companyId={resolvedCompanyId!}
-              projectId={project.id}
-              projectRef={canonicalProjectRef}
-              summaries={workspaceSummaries}
-            />
-          )
-        ) : (
-          <p className="text-sm text-muted-foreground">Loading workspaces...</p>
-        )
-      ) : null}
-
-      {activeTab === "configuration" && (
-        <div className="max-w-4xl">
-          <ProjectProperties
-            project={project}
-            onUpdate={(data) => updateProject.mutate(data)}
-            onFieldUpdate={updateProjectField}
-            getFieldSaveState={(field) => fieldSaveStates[field] ?? "idle"}
-            onArchive={(archived) => archiveProject.mutate(archived)}
-            archivePending={archiveProject.isPending}
-          />
-        </div>
-      )}
-
-      {activeTab === "budget" && resolvedCompanyId ? (
-        <div className="max-w-3xl">
-          <BudgetPolicyCard
-            summary={projectBudgetSummary}
-            variant="plain"
-            isSaving={budgetMutation.isPending}
-            onSave={(amount) => budgetMutation.mutate(amount)}
-          />
-        </div>
-      ) : null}
-
-      {activePluginTab && (
-        <PluginSlotMount
-          slot={activePluginTab.slot}
-          context={{
-            companyId: resolvedCompanyId,
-            companyPrefix: companyPrefix ?? null,
-            projectId: project.id,
-            projectRef: canonicalProjectRef,
-            entityId: project.id,
-            entityType: "project",
-          }}
-          missingBehavior="placeholder"
-        />
-      )}
     </div>
   );
 }

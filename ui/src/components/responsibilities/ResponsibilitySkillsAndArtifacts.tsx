@@ -100,7 +100,7 @@ export function ResponsibilitySkills({
       ) : (
         <p className="text-sm text-muted-foreground">
           No skills yet. Add one this needs, or they appear here from the agents doing the work: the ones
-          assigned its tasks and routines, and the leads of its projects.
+          assigned its tasks and loops, and the leads of its projects.
         </p>
       )}
     </section>

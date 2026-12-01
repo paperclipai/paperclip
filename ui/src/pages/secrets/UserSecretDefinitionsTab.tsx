@@ -155,7 +155,7 @@ export function UserSecretDefinitionsTab({ companyId }: { companyId: string }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
-      <div className="flex items-start gap-2 rounded-md border border-violet-500/30 bg-violet-500/5 px-4 py-3 text-xs text-violet-800 dark:text-violet-200">
+      <div className="flex items-start gap-2 rounded-md border border-(--rf-hairline-strong) bg-(--rf-raised) px-4 py-3 text-xs text-(--rf-ink-2)">
         <UserRound className="h-4 w-4 mt-0.5 shrink-0" />
         <p>
           Define credentials that <span className="font-medium">each member supplies for
@@ -382,7 +382,7 @@ function CoverageBadge({
       <Users className="h-3 w-3" />
       Coverage: {coverageSummaryLabel(summary)}
       {summary && missing > 0 ? (
-        <span className="text-amber-600 dark:text-amber-400">· {missing} not set</span>
+        <span className="text-(--rf-held)">· {missing} not set</span>
       ) : null}
     </p>
   );

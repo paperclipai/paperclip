@@ -217,14 +217,14 @@ export function ReconnectCard({
   const methodUnavailable = connectionMethodUnavailable(connection, galleryEntry);
 
   return (
-    <div className="flex flex-col gap-4 rounded-lg border border-amber-500/50 bg-amber-500/10 px-4 py-3">
+    <div className="flex flex-col gap-4 rounded-lg border border-(--rf-held)/50 bg-(--rf-held-bg) px-4 py-3">
       {authorization.fallback}
       {workspaceGate.dialog}
       <div className="min-w-0">
-        <h2 className="text-sm font-semibold text-amber-900 dark:text-amber-100">
+        <h2 className="text-sm font-semibold text-(--rf-held)">
           {methodUnavailable ? "Connection no longer supported" : oauth ? "Reconnect required" : "This app needs reconnecting"}
         </h2>
-        <p className="mt-0.5 text-sm text-amber-800 dark:text-amber-200">
+        <p className="mt-0.5 text-sm text-(--rf-held)">
           {methodUnavailable
             ? "Add a supported connection from Connectors, then remove this connection."
             : connection.healthMessage?.trim() || (oauth
@@ -234,7 +234,7 @@ export function ReconnectCard({
       </div>
       <div className="shrink-0">
         {!canReconnect ? (
-          <p className="text-sm text-amber-800 dark:text-amber-200">
+          <p className="text-sm text-(--rf-held)">
             {reconnectUnavailableMessage ?? "You don't have permission to reconnect this identity."}
           </p>
         ) : methodUnavailable ? (

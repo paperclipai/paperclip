@@ -40,9 +40,9 @@ function defaultExpiry(): string {
 }
 
 const STATUS_CLASS: Record<TokenStatus, string> = {
-  pending: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
-  active: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-  expiring: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  pending: "border-(--rf-held)/40 bg-(--rf-held-bg) text-(--rf-held)",
+  active: "border-(--rf-done)/40 bg-(--rf-done-bg) text-(--rf-done)",
+  expiring: "border-(--rf-held)/40 bg-(--rf-held-bg) text-(--rf-held)",
   expired: "border-border bg-muted text-muted-foreground",
   revoked: "border-foreground bg-foreground text-background",
 };
@@ -63,7 +63,7 @@ function StatusBadge({ status }: { status: TokenStatus }) {
 function TokenField({ label, value }: { label: string; value: ReactNode }) {
   return (
     <div className="min-w-0">
-      <dt className="text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">{label}</dt>
+  <dt className="text-(length:--text-micro) font-semibold text-muted-foreground">{label}</dt>
       <dd className="mt-0.5 truncate text-foreground">{value}</dd>
     </div>
   );
@@ -345,7 +345,7 @@ export function TokensPanel({
               <div className="hidden overflow-x-auto rounded-lg border border-border sm:block">
                 <table className="w-full min-w-(--sz-44rem) text-sm">
                   <thead>
-                    <tr className="border-b border-border bg-muted/40 text-left text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
+  <tr className="border-b border-border bg-muted/40 text-left text-(length:--text-micro) font-semibold text-muted-foreground">
                       <th className="px-4 py-2.5">Token</th>
                       <th className="px-4 py-2.5">Owner</th>
                       <th className="px-4 py-2.5">Created</th>

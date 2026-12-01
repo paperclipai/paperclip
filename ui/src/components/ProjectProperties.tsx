@@ -92,7 +92,7 @@ function SaveIndicator({ state }: { state: ProjectFieldSaveState }) {
   }
   if (state === "saved") {
     return (
-      <span className="inline-flex items-center gap-1 text-(length:--text-micro) text-green-600 dark:text-green-400">
+      <span className="inline-flex items-center gap-1 text-(length:--text-micro) text-(--rf-done)">
         <Check className="h-3 w-3" />
         Saved
       </span>
@@ -613,7 +613,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
               ) : null
             ) : (
               <div className="space-y-1">
-                <div className="text-(length:--text-micro) uppercase tracking-wide text-muted-foreground">Local folder</div>
+  <div className="text-(length:--text-micro) text-muted-foreground">Local folder</div>
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0 space-y-1">
                     <div className="min-w-0 break-all font-mono text-xs text-muted-foreground">
@@ -669,11 +669,11 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
                         <span className="text-(length:--text-micro) font-medium">{service.serviceName}</span>
                         <Badge variant="ghost"
                           className={cn(
-                            "px-1.5 text-(length:--text-nano) uppercase tracking-wide",
+  "px-1.5 text-(length:--text-nano)",
                             service.status === "running"
-                              ? "bg-green-500/15 text-green-700 dark:text-green-300"
+                              ? "bg-(--rf-done-bg) text-(--rf-done)"
                               : service.status === "failed"
-                                ? "bg-red-500/15 text-red-700 dark:text-red-300"
+                                ? "bg-(--rf-failed-bg) text-(--rf-failed)"
                                 : "bg-muted text-muted-foreground",
                           )}
                         >
@@ -1089,7 +1089,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
         <>
           <Separator className="my-4" />
           <div className="space-y-4 py-4">
-            <div className="text-xs font-medium text-destructive uppercase tracking-wide">
+  <div className="text-xs font-medium text-destructive">
               Danger Zone
             </div>
             <ArchiveDangerZone

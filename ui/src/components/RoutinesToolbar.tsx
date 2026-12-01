@@ -31,13 +31,13 @@ export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, grou
 }) {
   const [optionQueries, setOptionQueries] = useState<Record<string, string>>({});
   const activeFilters = routineFilterKeys.reduce((count, key) => count + filters[key].length, 0);
-  return <FlyoutAppearanceProvider appearance="refreshed"><div data-canonical-toolbar="routines" role="toolbar" aria-label="Routines controls" className="design-page-toolbar">
-    <Button variant="outline" className="design-toolbar-button" data-toolbar-primary onClick={onCreateRoutine}><Plus aria-hidden />New routine</Button>
+  return <FlyoutAppearanceProvider appearance="refreshed"><div data-canonical-toolbar="routines" role="toolbar" aria-label="Loop controls" className="design-page-toolbar">
+    <Button variant="outline" className="design-toolbar-button" data-toolbar-primary onClick={onCreateRoutine}><Plus aria-hidden />New loop</Button>
     <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
       {showListControls ? <>
-      <ToolbarSearch query={query} onQueryChange={onQueryChange} label="Search routines" placeholder="Search routines…" />
+      <ToolbarSearch query={query} onQueryChange={onQueryChange} label="Search loops" placeholder="Search loops…" />
       <Popover>
-        <PopoverTrigger asChild><Button variant="outline" className="design-toolbar-button design-toolbar-icon" title="Sort" aria-label="Sort routines"><ArrowUpDown aria-hidden /></Button></PopoverTrigger>
+        <PopoverTrigger asChild><Button variant="outline" className="design-toolbar-button design-toolbar-icon" title="Sort" aria-label="Sort loops"><ArrowUpDown aria-hidden /></Button></PopoverTrigger>
         <PopoverContent align="end" className="w-44 p-0">
           <FlyoutHeader>Sort</FlyoutHeader>
           <div className="p-2 space-y-0.5">
@@ -51,7 +51,7 @@ export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, grou
         </PopoverContent>
       </Popover>
       <Popover>
-        <PopoverTrigger asChild><Button variant="outline" className="design-toolbar-button design-toolbar-icon" title="Filter" aria-label={activeFilters ? `Filter routines (${activeFilters})` : "Filter routines"} data-active={activeFilters > 0}><Filter aria-hidden /></Button></PopoverTrigger>
+        <PopoverTrigger asChild><Button variant="outline" className="design-toolbar-button design-toolbar-icon" title="Filter" aria-label={activeFilters ? `Filter loops (${activeFilters})` : "Filter loops"} data-active={activeFilters > 0}><Filter aria-hidden /></Button></PopoverTrigger>
         <PopoverContent align="end" className="task-filters-popover">
           <FlyoutHeader className="task-filters-header"><span>Filters{activeFilters ? ` (${activeFilters})` : ""}</span>{activeFilters ? <Button variant="ghost" onClick={() => onFiltersChange?.(Object.fromEntries(routineFilterKeys.map(key => [key, []])))}>Clear</Button> : null}</FlyoutHeader>
           <div className="task-filters-grid">
@@ -68,14 +68,14 @@ export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, grou
         </PopoverContent>
       </Popover>
       <Popover>
-        <PopoverTrigger asChild><Button variant="outline" className="design-toolbar-button design-toolbar-icon" title="Group" aria-label="Group routines"><Layers aria-hidden /></Button></PopoverTrigger>
+        <PopoverTrigger asChild><Button variant="outline" className="design-toolbar-button design-toolbar-icon" title="Group" aria-label="Group loops"><Layers aria-hidden /></Button></PopoverTrigger>
         <PopoverContent align="end" className="w-44 p-0"><FlyoutHeader>Group</FlyoutHeader><div className="p-2 space-y-0.5">
           {([["folder", "Folder"], ["project", "Project"], ["assignee", "Agent"], ["none", "None"]] as const).map(([value, label]) => <button type="button" key={value} className={`flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-sm ${groupBy === value ? "bg-accent/50 text-foreground" : "text-muted-foreground hover:bg-accent/50"}`} onClick={() => onGroupChange(value)}><span>{label}</span>{groupBy === value ? <Check className="h-3.5 w-3.5" aria-hidden /> : null}</button>)}
           {onNewFolder ? <Button variant="ghost" size="sm" onClick={onNewFolder}><Plus className="h-3.5 w-3.5" />New folder</Button> : null}
         </div></PopoverContent>
       </Popover>
       <DropdownMenu>
-        <DropdownMenuTrigger asChild><Button variant="outline" className="design-toolbar-button design-toolbar-icon" title="Columns" aria-label="Routine columns"><Columns3 aria-hidden /></Button></DropdownMenuTrigger>
+        <DropdownMenuTrigger asChild><Button variant="outline" className="design-toolbar-button design-toolbar-icon" title="Columns" aria-label="Loop columns"><Columns3 aria-hidden /></Button></DropdownMenuTrigger>
         <DropdownMenuContent align="end"><DropdownMenuLabel>Columns</DropdownMenuLabel>
           {routineColumns.map(column => <DropdownMenuCheckboxItem key={column.id} checked={columns.includes(column.id)} onSelect={event => event.preventDefault()} onCheckedChange={checked => onColumnsChange?.(checked ? routineColumns.filter(item => item.id === column.id || columns.includes(item.id)).map(item => item.id) : columns.filter(id => id !== column.id))}>{column.label}</DropdownMenuCheckboxItem>)}
           <DropdownMenuSeparator /><DropdownMenuItem onSelect={() => onColumnsChange?.([...defaultRoutineView.columns])}>Reset columns</DropdownMenuItem>

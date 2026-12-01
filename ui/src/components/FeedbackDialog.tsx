@@ -205,13 +205,13 @@ export function FeedbackDialogContent({ onClose }: { onClose: () => void }) {
         onDragLeave={(e) => { if (e.currentTarget === e.target) setDragging(false); }}
         onDrop={onDrop}
         className={cn(
-          "fixed left-1/2 top-1/2 z-50 flex w-[calc(100vw-2rem)] max-w-[680px] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl outline-none",
-          "data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-[0.98]",
+          "fixed left-1/2 top-1/2 z-50 flex w-(--sz-calc-25) max-w-2xl -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-(--rf-overlay-shadow) outline-none",
+          "data-[state=open]:animate-in data-[state=open]:fade-in-0",
           dragging && "ring-2 ring-ring",
         )}
       >
         <div className="flex items-center justify-between px-4 pt-3.5 pb-2">
-          <DialogPrimitive.Title className="text-[14px] font-semibold text-foreground">Send feedback</DialogPrimitive.Title>
+          <DialogPrimitive.Title className="text-sm font-semibold text-foreground">Send feedback</DialogPrimitive.Title>
           <DialogPrimitive.Close
             aria-label="Close"
             className="flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -234,7 +234,7 @@ export function FeedbackDialogContent({ onClose }: { onClose: () => void }) {
                 <Icon className="size-3.5" />
               </button>
             ))}
-            <div className="ml-auto flex items-center rounded-md bg-muted p-0.5 text-[12px] font-medium" role="tablist">
+            <div className="ml-auto flex items-center rounded-md bg-muted p-0.5 text-xs font-medium" role="tablist">
               {([false, true] as const).map((isPreview) => (
                 <button
                   key={String(isPreview)}
@@ -253,7 +253,7 @@ export function FeedbackDialogContent({ onClose }: { onClose: () => void }) {
             </div>
           </div>
           {preview ? (
-            <div className="h-44 overflow-y-auto px-3 py-2.5 text-[13px] leading-relaxed text-foreground">
+            <div className="h-44 overflow-y-auto px-3 py-2.5 text-sm leading-relaxed text-foreground">
               {text.trim() ? <MarkdownBody softBreaks>{text}</MarkdownBody> : <p className="text-muted-foreground">Nothing to preview</p>}
             </div>
           ) : (
@@ -264,7 +264,7 @@ export function FeedbackDialogContent({ onClose }: { onClose: () => void }) {
               onChange={(e) => { setText(e.target.value); if (error) setError(null); }}
               onPaste={onPaste}
               placeholder="What happened, and what did you expect? Markdown works, and you can paste a screenshot."
-              className="block h-44 w-full resize-none bg-transparent px-3 py-2.5 text-[13px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground"
+              className="block h-44 w-full resize-none bg-transparent px-3 py-2.5 text-sm leading-relaxed text-foreground outline-none placeholder:text-muted-foreground"
             />
           )}
         </div>
@@ -272,7 +272,7 @@ export function FeedbackDialogContent({ onClose }: { onClose: () => void }) {
         {files.length ? (
           <div className="mx-4 mt-2 flex flex-wrap gap-1.5">
             {files.map((f) => (
-              <div key={f.id} className="flex max-w-[220px] items-center gap-1.5 rounded-md border border-border bg-background py-1 pl-1 pr-1.5 text-[12px]">
+              <div key={f.id} className="flex max-w-(--sz-220px) items-center gap-1.5 rounded-md border border-border bg-background py-1 pl-1 pr-1.5 text-xs">
                 {f.previewUrl ? (
                   <img src={f.previewUrl} alt="" className="size-6 shrink-0 rounded object-cover" />
                 ) : (
@@ -304,22 +304,22 @@ export function FeedbackDialogContent({ onClose }: { onClose: () => void }) {
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="flex h-8 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <Paperclip className="size-3.5" />
             Attach
           </button>
-          <span className="hidden text-[12px] text-muted-foreground sm:inline">or paste or drop images</span>
+          <span className="hidden text-xs text-muted-foreground sm:inline">or paste or drop images</span>
           <div className="ml-auto flex items-center gap-3">
-            {error ? <span className="text-[12px] text-destructive" role="alert">{error}</span> : null}
+            {error ? <span className="text-xs text-destructive" role="alert">{error}</span> : null}
             <button
               type="button"
               onClick={() => void send()}
               disabled={sending}
-              className="flex h-8 items-center gap-2 rounded-md bg-primary px-3 text-[12px] font-medium text-primary-foreground transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+              className="flex h-8 items-center gap-2 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             >
               {sending ? "Sending…" : "Send"}
-              <kbd className="font-sans text-[11px] opacity-70">⌘↵</kbd>
+              <kbd className="font-sans text-xs opacity-70">⌘↵</kbd>
             </button>
           </div>
         </div>

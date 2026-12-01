@@ -60,7 +60,7 @@ export function ExternalObjectStatusIcon({
   const livenessTone = externalObjectStatusIcon[liveness];
   const tone = livenessTone
     ?? (statusIconKey === "git-merge"
-      ? "text-violet-600 border-violet-600 dark:text-violet-400 dark:border-violet-400"
+      ? "text-(--rf-ink-2) border-(--rf-hairline-strong)"
       : externalObjectStatusIcon[category] ?? externalObjectStatusIconDefault);
   const livenessSuffix = liveness === "fresh" || liveness === "unknown"
     ? ""

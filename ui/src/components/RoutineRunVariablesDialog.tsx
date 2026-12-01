@@ -349,9 +349,9 @@ export function RoutineRunVariablesDialog({
           {routineName && (
             <p className="text-muted-foreground text-sm">{routineName}</p>
           )}
-          <DialogTitle>Run routine</DialogTitle>
+          <DialogTitle>Run loop</DialogTitle>
           <DialogDescription>
-            Choose the agent and optional project for this one run. Routine defaults are prefilled and won&apos;t be changed.
+            Choose the agent and optional project for this one run. Loop defaults are prefilled and won&apos;t be changed.
           </DialogDescription>
         </DialogHeader>
 
@@ -540,13 +540,13 @@ export function RoutineRunVariablesDialog({
           className="shrink-0 border-t border-border/60 bg-background px-6 pb-(--sz-calc-19) pt-4"
         >
           {!selection.assigneeAgentId ? (
-            <p className="mr-auto text-xs text-amber-600">Default agent required for this run.</p>
+            <p className="mr-auto text-xs text-(--rf-held)">Default agent required for this run.</p>
           ) : missingRequired.length > 0 ? (
-            <p className="mr-auto text-xs text-amber-600">
+            <p className="mr-auto text-xs text-(--rf-held)">
               Missing: {missingRequired.join(", ")}
             </p>
           ) : workspaceSelectionEnabled && !workspaceConfigValid ? (
-            <p className="mr-auto text-xs text-amber-600">
+            <p className="mr-auto text-xs text-(--rf-held)">
               Choose an existing workspace before running.
             </p>
           ) : (
@@ -588,7 +588,7 @@ export function RoutineRunVariablesDialog({
             }}
             disabled={isPending || !canSubmit}
           >
-            {isPending ? "Running..." : "Run routine"}
+            {isPending ? "Running..." : "Run loop"}
           </Button>
         </DialogFooter>
       </DialogContent>

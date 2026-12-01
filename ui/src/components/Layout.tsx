@@ -43,6 +43,9 @@ import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
+import { SidebarRailProvider, useSidebarRailState, type SidebarRailValue } from "../hooks/useSidebarRail";
+import { useResponsibilitiesEnabled } from "../hooks/useResponsibilitiesEnabled";
+import { resolveNavShortcutPath, type NavShortcutId } from "../lib/nav-shortcuts";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { useCompanyPageMemory } from "../hooks/useCompanyPageMemory";
 import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
@@ -97,6 +100,15 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     toggleSidebar,
     isMobile,
   } = useSidebar();
+  // Desktop collapse to the icon rail. The design sandbox keeps its own
+  // sidebar and mobile keeps the drawer, so both always read as expanded.
+  const sidebarRailState = useSidebarRailState();
+  const railCollapsed = sidebarRailState.collapsed && !isMobile && !designSandbox;
+  const sidebarRail = useMemo<SidebarRailValue>(
+    () => ({ ...sidebarRailState, collapsed: railCollapsed }),
+    [sidebarRailState, railCollapsed],
+  );
+  const { enabled: responsibilitiesHome } = useResponsibilitiesEnabled();
   const { openNewIssue, openOnboarding } = useDialogActions();
   const { panelContent, panelVisible, panelShowsArtifact, togglePanelVisible, setPanelVisible } = usePanel();
   // Optional: Layout also renders in harnesses without a ToastProvider.
@@ -409,13 +421,32 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
 
   useCompanyPageMemory();
 
+  // [ folds the desktop sidebar to its rail (and back); on mobile it opens
+  // and closes the drawer. A desktop sidebar hidden some other way reopens
+  // expanded.
+  const { setCollapsed: setRailCollapsed, toggleCollapsed: toggleRailCollapsed } = sidebarRailState;
+  const handleToggleSidebar = useCallback(() => {
+    if (isMobile) {
+      toggleSidebar();
+    } else if (!sidebarOpen) {
+      setSidebarOpen(true);
+      setRailCollapsed(false);
+    } else {
+      toggleRailCollapsed();
+    }
+  }, [isMobile, sidebarOpen, setSidebarOpen, toggleSidebar, setRailCollapsed, toggleRailCollapsed]);
+  const handleGoTo = useCallback((destination: NavShortcutId) => {
+    navigate(resolveNavShortcutPath(destination, { responsibilitiesHome }));
+  }, [navigate, responsibilitiesHome]);
+
   useKeyboardShortcuts({
     onNewIssue: () => openNewIssue(),
     onSearch: openSearch,
-    onToggleSidebar: toggleSidebar,
+    onToggleSidebar: handleToggleSidebar,
     onTogglePanel: togglePanel,
     onShowShortcuts: () => setShortcutsOpen(true),
     onGoToInbox: () => navigate("/inbox"),
+    onGoTo: handleGoTo,
   });
 
   // Swipe gesture to open/close sidebar on mobile
@@ -534,6 +565,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     <CoordinatorPresentation.Provider value={coordinatorWorkspaceEnabled}>
     <CoordinatorChatReferencesProvider enabled={coordinatorWorkspaceEnabled}>
     <ChatSetupSidebarProvider>
+    <SidebarRailProvider value={sidebarRail}>
       <div
       ref={mobileViewportRef}
       data-mobile={isMobile ? "true" : undefined}
@@ -559,28 +591,32 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
         {!isMobile ? (
           <SidebarShell
             open={sidebarOpen}
+            collapsed={railCollapsed}
             resizable
             storageKey={designSandbox ? "paperclip.design-proposals.sandbox.sidebar-width" : coordinatorWorkspaceEnabled ? "paperclip.coordinator.sidebar-width" : undefined}
           >
             {designSandbox ? <DesignSandboxSidebar /> : <>
               <div className="flex flex-1 min-h-0">
-                {replacesPrimarySidebar ? (
+                {/* Collapsed, the rail stays and a contextual sidebar that
+                    would replace it moves beside it instead. */}
+                {replacesPrimarySidebar && !railCollapsed ? (
                   <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
                 ) : (
                   <Sidebar>{sidebarSections}</Sidebar>
                 )}
               </div>
-              {sidebarOpen ? (
+              {sidebarOpen && !railCollapsed ? (
                 <AnnouncementWell health={health} placement="sidebar" />
               ) : null}
               <SidebarAccountMenu
                 deploymentMode={health?.deploymentMode}
+                compact={railCollapsed}
               />
             </>}
           </SidebarShell>
         ) : null}
 
-        {!isMobile && !showsChatList && ((showsAdjacentSecondarySidebar && !keepsPrimarySidebar) || (designSandbox && replacesPrimarySidebar)) ? (
+        {!isMobile && !showsChatList && ((showsAdjacentSecondarySidebar && !keepsPrimarySidebar) || ((designSandbox || railCollapsed) && replacesPrimarySidebar)) ? (
           <SecondarySidebar className="w-60 shrink-0">
             {secondarySidebar}
           </SecondarySidebar>
@@ -711,7 +747,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
                 className={cn(
                   "flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   mobileDrawerPane === "workspace"
-                    ? "bg-background text-foreground shadow-xs"
+                    ? "bg-background text-foreground"
                     : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
                 )}
               >
@@ -727,7 +763,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
                 className={cn(
                   "flex min-w-0 flex-1 items-center justify-center rounded-md px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   mobileDrawerPane === "contextual"
-                    ? "bg-background text-foreground shadow-xs"
+                    ? "bg-background text-foreground"
                     : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
                 )}
               >
@@ -758,6 +794,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       {isMobile ? <AnnouncementWell health={health} placement="floating" /> : null}
       <PluginAppShellOverlays localTrusted={health?.deploymentMode === "local_trusted"} />
       </div>
+    </SidebarRailProvider>
     </ChatSetupSidebarProvider>
     </CoordinatorChatReferencesProvider>
     </CoordinatorPresentation.Provider>

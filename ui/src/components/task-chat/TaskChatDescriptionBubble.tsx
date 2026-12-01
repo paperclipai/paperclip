@@ -121,7 +121,7 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
     >
       {!isHuman && brief.authorName ? (
         <span className="flex items-center gap-2 px-1">
-          <AgentAvatar agent={brief.agent} name={brief.authorName} size={24} />
+          <AgentAvatar agent={brief.agent} name={brief.authorName} size={20} />
           <span className="text-sm font-semibold text-foreground">{brief.authorName}</span>
         </span>
       ) : null}

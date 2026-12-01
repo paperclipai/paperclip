@@ -15,13 +15,13 @@ import { useState } from "react";
 function statusDotColor(status?: string): string {
   switch (status) {
     case "active":
-      return "bg-green-400";
+      return "bg-(--rf-done)";
     case "paused":
-      return "bg-yellow-400";
+      return "bg-(--rf-held)";
     case "archived":
       return "bg-neutral-400";
     default:
-      return "bg-green-400";
+      return "bg-(--rf-done)";
   }
 }
 

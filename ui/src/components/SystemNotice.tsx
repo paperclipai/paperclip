@@ -62,39 +62,39 @@ const TONE_TOKENS: Record<SystemNoticeTone, ToneTokens> = {
   },
   info: {
     container:
-      "border-sky-300/70 bg-sky-50/70 dark:border-sky-500/30 dark:bg-sky-500/10",
-    iconWrap: "bg-sky-100 text-sky-700 dark:bg-sky-500/20 dark:text-sky-200",
+      "border-(--rf-live)/70 bg-(--rf-live-bg) dark:border-(--rf-live)/30 dark:bg-(--rf-live-bg)",
+    iconWrap: "bg-(--rf-live-bg) text-(--rf-live) dark:bg-(--rf-live-bg)",
     icon: Info,
-    iconClass: "text-sky-700 dark:text-sky-300",
-    label: "text-sky-800 dark:text-sky-200",
-    divider: "border-sky-300/50 dark:border-sky-500/30",
+    iconClass: "text-(--rf-live)",
+    label: "text-(--rf-live)",
+    divider: "border-(--rf-live)/50 dark:border-(--rf-live)/30",
   },
   success: {
     container:
-      "border-emerald-300/70 bg-emerald-50/70 dark:border-emerald-500/30 dark:bg-emerald-500/10",
-    iconWrap: "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-200",
+      "border-(--rf-done)/70 bg-(--rf-done-bg) dark:border-(--rf-done)/30 dark:bg-(--rf-done-bg)",
+    iconWrap: "bg-(--rf-done-bg) text-(--rf-done) dark:bg-(--rf-done-bg)",
     icon: CircleCheck,
-    iconClass: "text-emerald-700 dark:text-emerald-300",
-    label: "text-emerald-800 dark:text-emerald-200",
-    divider: "border-emerald-300/50 dark:border-emerald-500/30",
+    iconClass: "text-(--rf-done)",
+    label: "text-(--rf-done)",
+    divider: "border-(--rf-done)/50 dark:border-(--rf-done)/30",
   },
   warning: {
     container:
-      "border-amber-300/70 bg-amber-50/80 dark:border-amber-500/30 dark:bg-amber-500/10",
-    iconWrap: "bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200",
+      "border-(--rf-held)/70 bg-(--rf-held-bg) dark:border-(--rf-held)/30 dark:bg-(--rf-held-bg)",
+    iconWrap: "bg-(--rf-held-bg) text-(--rf-held) dark:bg-(--rf-held-bg)",
     icon: TriangleAlert,
-    iconClass: "text-amber-700 dark:text-amber-300",
-    label: "text-amber-900 dark:text-amber-200",
-    divider: "border-amber-300/60 dark:border-amber-500/30",
+    iconClass: "text-(--rf-held)",
+    label: "text-(--rf-held)",
+    divider: "border-(--rf-held)/60 dark:border-(--rf-held)/30",
   },
   danger: {
     container:
-      "border-red-400/60 bg-red-50/80 dark:border-red-500/35 dark:bg-red-500/10",
-    iconWrap: "bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-200",
+      "border-(--rf-failed)/60 bg-(--rf-failed-bg) dark:border-(--rf-failed)/35 dark:bg-(--rf-failed-bg)",
+    iconWrap: "bg-(--rf-failed-bg) text-(--rf-failed) dark:bg-(--rf-failed-bg)",
     icon: OctagonAlert,
-    iconClass: "text-red-700 dark:text-red-300",
-    label: "text-red-900 dark:text-red-200",
-    divider: "border-red-400/50 dark:border-red-500/30",
+    iconClass: "text-(--rf-failed)",
+    label: "text-(--rf-failed)",
+    divider: "border-(--rf-failed)/50 dark:border-(--rf-failed)/30",
   },
 };
 
@@ -114,7 +114,7 @@ function formatTimestamp(ts: string) {
 function MetadataRow({ row, tone }: { row: SystemNoticeMetadataRow; tone: ToneTokens }) {
   return (
     <div className="grid grid-cols-(--gtc-8) gap-x-3 gap-y-0.5 px-3 py-1.5 text-xs">
-      <div className="truncate text-(length:--text-micro) font-medium uppercase tracking-(--tracking-label) text-muted-foreground">
+  <div className="truncate text-(length:--text-micro) font-medium text-muted-foreground">
         {row.label}
       </div>
       <div className="min-w-0 break-words text-foreground/90">
@@ -223,7 +223,7 @@ export function SystemNoticeMetadataSections({
       {sections.map((section, sectionIdx) => (
         <div key={sectionIdx} className="py-1.5 first:pt-2 last:pb-2">
           {section.title ? (
-            <div className="px-3 pb-1 pt-0.5 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="px-3 pb-1 pt-0.5 text-(length:--text-nano) font-semibold text-muted-foreground">
               {section.title}
             </div>
           ) : null}
@@ -284,7 +284,7 @@ export function SystemNotice({
           <ToneIcon className={cn("h-4 w-4", tokens.iconClass)} />
         </span>
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow)">
+  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-(length:--text-micro) font-semibold">
             <span className={tokens.label}>{resolvedLabel}</span>
             {source ? (
               <>
@@ -321,7 +321,7 @@ export function SystemNotice({
             aria-expanded={open}
             aria-controls={detailsId}
             className={cn(
-              "ml-1 inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-transparent px-2 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-eyebrow) text-muted-foreground transition-(--tp-background-color-border-color-color)",
+  "ml-1 inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-transparent px-2 text-(length:--text-micro) font-medium text-muted-foreground transition-(--tp-background-color-border-color-color)",
               "hover:border-border/70 hover:bg-background/70 hover:text-foreground",
               "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
             )}

@@ -126,7 +126,7 @@ export function ConnectionStatusMessage({
         role="status"
         aria-live="polite"
         data-connection-status={view}
-        className="rounded-full border border-border bg-muted px-4 py-1.5 text-center text-sm text-muted-foreground shadow-sm"
+        className="rounded-full border border-border bg-muted px-4 py-1.5 text-center text-sm text-muted-foreground"
       >
         {message}
         {pending ? <> {pending}</> : null}

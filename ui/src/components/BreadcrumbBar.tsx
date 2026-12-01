@@ -201,7 +201,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
                           className={cn(
                             "flex min-w-0 items-baseline gap-1.5",
                             isTask && "flex-1",
-                            i === 0 && !isTask && "font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground",
+                            i === 0 && !isTask && "font-medium text-muted-foreground hover:text-foreground",
                           )}
                         >
                           {crumb.leading && (
@@ -216,7 +216,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
                           title={crumb.label} aria-label={accessibleLabel}
                           className={cn(
                             "min-w-0 truncate",
-                            i === 0 && !isTask && "font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground",
+                            i === 0 && !isTask && "font-medium text-muted-foreground hover:text-foreground",
                           )}
                         >
                           {label}
@@ -242,9 +242,9 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
         {menuButton}
         <div className="min-w-0 overflow-hidden flex-1">
           {breadcrumbs[0].control ? (
-            <h1 className="min-w-0 text-sm font-semibold uppercase tracking-wider">{breadcrumbs[0].control}</h1>
+            <h1 className="min-w-0 text-sm font-semibold">{breadcrumbs[0].control}</h1>
           ) : breadcrumbs[0].leading || breadcrumbs[0].identifier ? (
-            <h1 className="flex items-baseline gap-1.5 text-sm font-semibold uppercase tracking-wider">
+            <h1 className="flex items-baseline gap-1.5 text-sm font-semibold">
               {breadcrumbs[0].leading && (
                 <span className="flex shrink-0 items-center self-center">{breadcrumbs[0].leading}</span>
               )}
@@ -252,7 +252,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
               <span className="truncate" title={breadcrumbs[0].label}>{isTaskTrail ? taskTitleLabel(breadcrumbs[0].label) : breadcrumbs[0].label}</span>
             </h1>
           ) : (
-            <h1 className="text-sm font-semibold uppercase tracking-wider truncate">
+            <h1 className="text-sm font-semibold truncate">
               {breadcrumbs[0].label}
             </h1>
           )}

@@ -80,8 +80,8 @@ function AdapterRow({
             <Badge variant="outline">{adapter.source === "external" ? "External" : "Built-in"}</Badge>
             {adapter.source === "external" && (
               adapter.isLocalPath
-                ? <span title="Installed from local path"><FolderOpen className="h-4 w-4 text-amber-500" /></span>
-                : <span title="Installed from npm"><Package className="h-4 w-4 text-red-500" /></span>
+                ? <span title="Installed from local path"><FolderOpen className="h-4 w-4 text-(--rf-held)" /></span>
+                : <span title="Installed from npm"><Package className="h-4 w-4 text-(--rf-failed)" /></span>
             )}
             {adapter.version && (
               <Badge variant="secondary" className="font-mono text-(length:--text-nano)">
@@ -89,17 +89,17 @@ function AdapterRow({
               </Badge>
             )}
             {adapter.overriddenBuiltin && (
-              <Badge variant="secondary" className="text-blue-600 border-blue-400">
+              <Badge variant="secondary" className="text-(--rf-live) border-(--rf-live)/40">
                 Overrides built-in
               </Badge>
             )}
             {overriddenBy && (
-              <Badge variant="secondary" className="text-blue-600 border-blue-400">
+              <Badge variant="secondary" className="text-(--rf-live) border-(--rf-live)/40">
                 Overridden by {overriddenBy}
               </Badge>
             )}
             {adapter.disabled && (
-              <Badge variant="secondary" className="text-amber-600 border-amber-400">
+              <Badge variant="secondary" className="text-(--rf-held) border-(--rf-held)/40">
                 {disabledBadgeLabel ?? "Hidden from menus"}
               </Badge>
             )}
@@ -147,7 +147,7 @@ function AdapterRow({
             disabled={isToggling}
             onClick={() => onToggle(adapter.type, !adapter.disabled)}
           >
-            <Power className={cn("h-4 w-4", !adapter.disabled ? "text-green-600" : "text-muted-foreground")} />
+            <Power className={cn("h-4 w-4", !adapter.disabled ? "text-(--rf-done)" : "text-muted-foreground")} />
           </Button>
           {canRemove && (
             <Button
@@ -402,7 +402,7 @@ export function AdapterManager() {
         <div className="flex items-center gap-2">
           <Cpu className="h-6 w-6 text-muted-foreground" />
           <h1 className="text-xl font-semibold">Adapters</h1>
-          <Badge variant="outline" className="text-amber-600 border-amber-400">
+          <Badge variant="outline" className="text-(--rf-held) border-(--rf-held)/40">
             Alpha
           </Badge>
         </div>
@@ -514,9 +514,9 @@ export function AdapterManager() {
       </div>
 
       {/* Alpha notice */}
-      <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3">
+      <div className="rounded-lg border border-(--rf-held)/30 bg-(--rf-held-bg) px-4 py-3">
         <div className="flex items-start gap-3">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-(--rf-held)" />
           <div className="space-y-1 text-sm">
             <p className="font-medium text-foreground">External adapters are alpha.</p>
             <p className="text-muted-foreground">

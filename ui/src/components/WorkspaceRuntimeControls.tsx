@@ -488,7 +488,7 @@ function CommandSection({
                     <Badge variant="outline" className={cn(
                       "px-2.5 py-1 text-(length:--text-micro)",
                       item.healthStatus === "healthy"
-                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        ? "border-(--rf-done)/30 bg-(--rf-done-bg) text-(--rf-done)"
                         : item.healthStatus === "unhealthy"
                           ? "border-destructive/30 bg-destructive/10 text-destructive"
                           : "border-border text-muted-foreground",
@@ -526,13 +526,13 @@ export function WorkspaceRuntimeControls({
     <div className={cn("space-y-4", className)}>
       <div className={cn("border border-border/70 bg-background p-3", square ? "rounded-none" : "rounded-xl")}>
         <div className="space-y-1">
-          <div className="text-xs font-medium uppercase tracking-(--tracking-eyebrow) text-muted-foreground">Workspace commands</div>
+  <div className="text-xs font-medium text-muted-foreground">Workspace commands</div>
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant="outline"
               className={cn(
                 "gap-1.5 px-2.5 py-1",
                 runningCount > 0
-                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                  ? "border-(--rf-done)/30 bg-(--rf-done-bg) text-(--rf-done)"
                   : "border-border bg-background text-muted-foreground",
               )}
             >

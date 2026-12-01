@@ -199,7 +199,7 @@ export function RunnerGoalWidget({ control }: { control: RunnerGoalControl }) {
 
   return (
     <section
-      className="rounded-xl border border-border/80 bg-card/95 px-3 py-2 shadow-sm"
+      className="rounded-xl border border-border/80 bg-card/95 px-3 py-2"
       aria-label="Agent session goal"
       data-testid="runner-goal-widget"
     >

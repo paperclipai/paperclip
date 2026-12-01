@@ -7,6 +7,8 @@ import { useSidebar } from "../context/SidebarContext";
 import type { LucideIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { TruncatedText } from "./TruncatedText";
+import { Kbd } from "./Kbd";
+import { HotkeyTooltip } from "./HotkeyTooltip";
 
 interface SidebarNavItemProps {
   to: string;
@@ -39,6 +41,13 @@ interface SidebarNavItemProps {
   liveAccessory?: ReactNode;
   /** Extra link handlers, such as a task's open-intent prefetch. */
   linkHandlers?: Partial<IssueNavigationPrefetchHandlers>;
+  /** Keyboard shortcut shown on the row, e.g. ["G", "I"]. */
+  shortcut?: readonly string[];
+  /**
+   * Icon-only rail button (collapsed sidebar). The label and shortcut move
+   * into a tooltip; counts collapse to a dot.
+   */
+  compact?: boolean;
 }
 
 export function SidebarNavItem({
@@ -60,11 +69,61 @@ export function SidebarNavItem({
   trailing,
   liveAccessory,
   linkHandlers,
+  shortcut,
+  compact = false,
 }: SidebarNavItemProps) {
   const { isMobile, setSidebarOpen } = useSidebar();
   const hasBadge = badge != null && badge > 0;
   const hasLive = liveCount != null && liveCount > 0;
   const showIconSlot = Boolean(iconNode || Icon || alert);
+  const iconElement = iconNode ?? (Icon ? <Icon className="h-4 w-4" /> : null);
+
+  if (compact) {
+    // One status dot at most, in the colour of its meaning: red failed,
+    // blue live, amber waits on you, otherwise the neutral ink.
+    const dotClass = alert || (hasBadge && badgeTone === "danger")
+      ? "bg-(--rf-failed)"
+      : hasLive
+        ? "bg-(--rf-live)"
+        : hasBadge
+          ? badgeTone === "warning" ? "bg-(--rf-held)" : "bg-foreground"
+          : null;
+    const srStatus = [
+      hasBadge ? (badgeLabel ? `${badge} ${badgeLabel}` : String(badge)) : null,
+      hasLive ? `${liveCount} live` : null,
+    ].filter(Boolean).join(", ");
+    return (
+      <HotkeyTooltip label={label} keys={shortcut}>
+        <NavLink
+          to={to}
+          state={SIDEBAR_SCROLL_RESET_STATE}
+          end={end}
+          {...linkHandlers}
+          aria-label={srStatus ? `${label}, ${srStatus}` : label}
+          className={({ isActive }) =>
+            cn(
+              "relative flex size-10 shrink-0 items-center justify-center rounded-lg transition-colors",
+              (active ?? isActive)
+                ? "bg-sidebar-accent text-sidebar-accent-foreground"
+                : "text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+              className,
+            )
+          }
+        >
+          <span data-slot="sidebar-nav-icon" className="flex size-4 items-center justify-center" aria-hidden="true">
+            {iconElement}
+          </span>
+          {dotClass ? (
+            <span
+              data-slot="sidebar-rail-dot"
+              className={cn("absolute right-2 top-2 size-1.5 rounded-full", dotClass)}
+              aria-hidden="true"
+            />
+          ) : null}
+        </NavLink>
+      </HotkeyTooltip>
+    );
+  }
 
   return (
     <NavLink
@@ -75,25 +134,25 @@ export function SidebarNavItem({
       onClick={() => { if (isMobile) setSidebarOpen(false); }}
       className={({ isActive }) =>
         cn(
-          // One rhythm and one inset pill highlight: mx-2 floats the row off
-          // the sidebar edges, rounded-lg matches the card anchor, px-2 gives
-          // the icon breathing room inside the pill. Rows with hover menus
+          // Dense rows: one 32px rhythm and one inset pill highlight. mx-2
+          // floats the row off the sidebar edges and px-2 lines the icon up
+          // with the organization avatar above. Rows with hover menus
           // (agents/projects) reserve extra right padding via className.
-          "flex items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:py-1 text-left text-(length:--text-compact) font-medium transition-colors",
+          "flex min-h-8 items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 text-left text-(length:--text-compact) font-medium transition-colors pointer-coarse:min-h-10",
           (active ?? isActive)
             ? "bg-sidebar-accent text-sidebar-accent-foreground"
-            : "text-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+            : "text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
           className,
         )
       }
     >
       {showIconSlot ? (
         <span data-slot="sidebar-nav-icon" className="relative flex size-4 shrink-0 items-center justify-center">
-          {iconNode ?? (Icon ? <Icon className="h-4 w-4" /> : null)}
+          {iconElement}
           {alert && (
             <span
               data-slot="sidebar-icon-alert-badge"
-              className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-red-500 shadow-(--shadow-sidebar-icon-badge)"
+              className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-(--rf-failed)"
               aria-hidden="true"
             />
           )}
@@ -106,8 +165,8 @@ export function SidebarNavItem({
           className={cn(
             "ml-auto px-1.5 text-(length:--text-nano) leading-none",
             textBadgeTone === "amber"
-              ? "bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400"
-              : "bg-muted text-muted-foreground",
+              ? "bg-transparent text-(--rf-held)"
+              : "bg-transparent text-muted-foreground",
           )}
         >
           {textBadge}
@@ -118,11 +177,8 @@ export function SidebarNavItem({
           {liveAccessory}
           {hasLive && (
             <>
-              <span className="relative flex h-2 w-2">
-                <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-blue-600 dark:bg-blue-400 opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-600 dark:bg-blue-400" />
-              </span>
-              <span className="text-(length:--text-micro) font-medium text-blue-600 dark:text-blue-400">{liveCount} live</span>
+              <span className="inline-flex h-1.5 w-1.5 rounded-full bg-(--rf-live)" aria-hidden="true" />
+              <span className="text-(length:--text-micro) font-medium tabular-nums text-(--rf-live)">{liveCount} live</span>
             </>
           )}
         </span>
@@ -131,17 +187,20 @@ export function SidebarNavItem({
         <Badge variant="ghost"
           aria-label={badgeLabel ? `${badge} ${badgeLabel}` : undefined}
           className={cn(
-            "ml-auto px-1.5 leading-none",
+            "ml-auto bg-transparent px-1.5 font-mono tabular-nums leading-none",
             badgeTone === "danger"
-              ? "bg-red-600/90 text-red-50"
+              ? "text-(--rf-failed)"
               : badgeTone === "warning"
-                ? "bg-amber-500/90 text-amber-50"
-                : "bg-primary text-primary-foreground",
+                ? "text-(--rf-held)"
+                : "text-muted-foreground",
           )}
         >
           {badge}
         </Badge>
       )}
+      {shortcut && shortcut.length > 0 ? (
+        <Kbd keys={shortcut} className="ml-0 pointer-coarse:hidden" />
+      ) : null}
     </NavLink>
   );
 }

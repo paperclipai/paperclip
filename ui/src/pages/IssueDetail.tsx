@@ -804,7 +804,7 @@ function AttributionAvatar({
             </Avatar>
           )}
           <div className="min-w-0">
-            <div className="text-(length:--text-nano) font-medium uppercase leading-none text-background/70">
+  <div className="text-(length:--text-nano) font-medium leading-none text-background/70">
               {label}
             </div>
             <div className="max-w-48 truncate text-xs font-medium leading-4 text-background">
@@ -887,7 +887,7 @@ function IssueAttributionByline({
   return (
     <TooltipProvider>
       <AvatarGroup
-        className="-space-x-1.5"
+        className="space-x-0 gap-1.5"
         aria-label="Task people"
         data-testid="issue-attribution-avatar-stack"
       >
@@ -1055,11 +1055,11 @@ export function IssueDetailLoadingState({
               headerSeed.originId ? (
                 <Badge
                   variant="outline"
-                  className="border-violet-500/30 bg-violet-500/10 text-(length:--text-nano) text-violet-600 dark:text-violet-400"
-                  title={`Routine execution from routine ${headerSeed.originId}`}
+                  className="border-(--rf-hairline-strong) bg-(--rf-raised) text-(length:--text-nano) text-(--rf-ink-2)"
+                  title={`Loop run from loop ${headerSeed.originId}`}
                 >
                   <Repeat className="h-3 w-3" />
-                  Routine
+                  Loop
                 </Badge>
               ) : null}
               {/* Seeded header — same anatomy as the resolved one below, so the
@@ -7906,8 +7906,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             className={cn("gap-1.5 text-(length:--text-nano)", liveBlueBadge)}
           >
             <span className="relative flex h-1.5 w-1.5">
-              <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
-              <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-blue-500" />
+              <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-(--rf-live) opacity-75" />
+              <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-(--rf-live)" />
             </span>
             Live
           </Badge>
@@ -7916,18 +7916,18 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         {issue.originKind === "routine_execution" && issue.originId && (
           <Link
             to={`/routines/${issue.originId}`}
-            className="inline-flex items-center gap-1 rounded-full bg-violet-500/10 border border-violet-500/30 px-2 py-0.5 text-(length:--text-nano) font-medium text-violet-600 dark:text-violet-400 shrink-0 hover:bg-violet-500/20 transition-colors"
-            title={`Routine execution from routine ${issue.originId}`}
+            className="inline-flex items-center gap-1 rounded-full bg-(--rf-raised) border border-(--rf-hairline-strong) px-2 py-0.5 text-(length:--text-nano) font-medium text-(--rf-ink-2) shrink-0 hover:bg-(--rf-raised) transition-colors"
+            title={`Loop run from loop ${issue.originId}`}
           >
             <Repeat className="h-3 w-3" />
-            Routine
+            Loop
           </Link>
         )}
 
         {issue.originKind === "task_watchdog" ? (
           <Badge
             variant="outline"
-            className="border-sky-500/40 bg-sky-500/10 text-(length:--text-nano) text-sky-700 dark:text-sky-300"
+            className="border-(--rf-live)/40 bg-(--rf-live-bg) text-(length:--text-nano) text-(--rf-live)"
             title="This task is a generated watchdog task. It verifies whether stopped work in the watched task tree is legitimate."
           >
             <ScanEye className="h-3 w-3" />
@@ -7964,7 +7964,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           <Badge
             variant="outline"
             data-testid="issue-detail-parked-blocker"
-            className="border-amber-500/60 bg-amber-500/15 text-(length:--text-nano) text-amber-700 dark:text-amber-300"
+            className="border-(--rf-held)/60 bg-(--rf-held-bg) text-(length:--text-nano) text-(--rf-held)"
             title="Blocked by parked work — at least one assigned blocker is in backlog and will not wake its assignee."
           >
             <Flag className="h-3 w-3" />
@@ -8041,7 +8041,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               title="Copy task as markdown"
             >
               {copied ? (
-                <Check className="h-4 w-4 text-green-500" />
+                <Check className="h-4 w-4 text-(--rf-done)" />
               ) : (
                 <Copy className="h-4 w-4" />
               )}
@@ -8092,7 +8092,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               title="Copy task as markdown"
             >
               {copied ? (
-                <Check className="h-4 w-4 text-green-500" />
+                <Check className="h-4 w-4 text-(--rf-done)" />
               ) : (
                 <Copy className="h-4 w-4" />
               )}

@@ -1,5 +1,7 @@
 @import "./motion-tokens.css";
 @import "tailwindcss";
+/* Rational Functionalism floor: overrides the semantic tokens below. */
+@import "./rational.css";
 @plugin "@tailwindcss/typography";
 
 /* offline-recovery:start */
@@ -4842,7 +4844,7 @@ html:has(.design-proposal-theme) [data-slot="card-title"] { color: var(--foregro
 .design-page-aside-tabs { display: flex; flex: 1; align-self: stretch; min-width: 0; }
 .design-page-aside-controls { display: flex; flex-shrink: 0; align-items: center; gap: var(--spacing); }
 .design-page-header { display: flex; align-items: center; height: var(--design-page-header-height); flex-shrink: 0; padding-inline: var(--design-page-inset); border-bottom: var(--task-row-rule-width) solid var(--border); }
-.design-page-header :is(h1, h2) { font-size: var(--design-page-type-size); line-height: var(--design-page-type-leading); font-weight: var(--font-weight-semibold); text-transform: uppercase; letter-spacing: var(--design-page-heading-tracking); }
+.design-page-header :is(h1, h2) { font-size: var(--design-page-type-size); line-height: var(--design-page-type-leading); font-weight: var(--font-weight-semibold); }
 .design-page-content { display: flex; flex: 1; flex-direction: column; gap: var(--design-page-section-gap); min-height: 0; overflow-y: auto; padding: var(--design-page-inset); outline: none; }
 .design-page-aside .design-page-content { overscroll-behavior-y: contain; }
 .design-page-aside .design-page-content:focus-visible { outline: var(--design-page-focus-width) solid var(--ring); outline-offset: calc(-1 * var(--design-page-focus-width)); }
@@ -4864,12 +4866,10 @@ html:has(.design-proposal-theme) :is([data-slot="sidebar-group-label"], [data-sl
 .coordinator-sidebar [data-slot="sidebar-group-label"],
 html:has(.design-proposal-theme) .design-navigation-group-label {
   font-family: var(--font-sans);
-  font-size: var(--text-nano);
-  font-weight: var(--font-weight-normal);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
   line-height: var(--design-sidebar-label-leading);
-  letter-spacing: var(--design-sidebar-heading-tracking);
-  text-transform: uppercase;
-  color: color-mix(in oklab, var(--muted-foreground) 60%, transparent);
+  color: var(--muted-foreground);
 }
 .design-sidebar .design-sidebar-item { min-height: var(--design-sidebar-item-height); margin-inline: var(--design-sidebar-item-inset); padding-inline: var(--design-sidebar-item-inset); color: var(--design-sidebar-item-foreground); font-size: var(--design-sidebar-label-size); line-height: var(--design-sidebar-label-leading); }
 .design-sidebar-project-toggle { width: calc(100% - var(--design-sidebar-item-inset) * 2); }

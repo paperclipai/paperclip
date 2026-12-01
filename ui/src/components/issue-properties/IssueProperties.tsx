@@ -1396,7 +1396,7 @@ export function IssueProperties({
       {monitorNextCheckAt ? (
         <TooltipContent
           side="left"
-          className="w-80 border border-border bg-popover p-0 text-popover-foreground shadow-md"
+          className="w-80 border border-border bg-popover p-0 text-popover-foreground"
           onPointerDown={(event) => event.stopPropagation()}
         >
           <div className="flex items-center justify-between border-b border-border px-4 py-3">
@@ -1850,7 +1850,7 @@ export function IssueProperties({
   );
   const showNoAssigneeOption = matchesAssigneeSearch("No assignee", "");
   const sectionHeader = (text: string) => (
-    <div className="px-2 pb-0.5 pt-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+  <div className="px-2 pb-0.5 pt-1.5 text-xs font-semibold text-muted-foreground">
       {text}
     </div>
   );

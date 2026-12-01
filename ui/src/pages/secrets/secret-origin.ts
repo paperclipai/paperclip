@@ -23,7 +23,7 @@ export const SECRET_ORIGIN_GROUPS: SecretOriginGroup[] = [
   { id: "models", label: "Model sign-ins", detail: "Accounts and keys for the models your agents run on", icon: Bot },
   { id: "connections", label: "Connections", detail: "Tokens for the apps you connected", icon: Plug },
   { id: "chat", label: "Chat channels", detail: "Credentials for chat apps your agents answer in", icon: MessageSquare },
-  { id: "routines", label: "Routine webhooks", detail: "Signing secrets for routine triggers", icon: Repeat },
+  { id: "routines", label: "Loop webhooks", detail: "Signing secrets for loop triggers", icon: Repeat },
   { id: "observability", label: "Agent observability", detail: "Headers for your trace exporter", icon: Activity },
 ];
 
@@ -66,7 +66,7 @@ export function managedSecretLabel(input: { key: string; name: string }, origin:
     const [, platform, , field] = name.split(".");
     if (platform && field) return `${platformName(platform)} ${words(field)}`;
   }
-  if (origin === "routines") return "Routine webhook secret";
+  if (origin === "routines") return "Loop webhook secret";
   if (origin === "observability") return "Trace exporter headers";
   if (origin === "models" && MODEL_KEY.test(name)) return "Model provider key";
   if (origin === "connections") return name.replace(/\s+[0-9a-f]{8}$/i, "");

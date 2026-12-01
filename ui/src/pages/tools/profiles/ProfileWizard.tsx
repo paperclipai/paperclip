@@ -648,7 +648,7 @@ export function StepAssign({
           </CollapsibleTrigger>
           <CollapsibleContent className="space-y-4 border-t border-border px-4 py-3">
             <p className="text-xs text-muted-foreground">
-              Assign this profile to a whole project or a scheduled routine instead of (or as well as)
+              Assign this profile to a whole project or a scheduled loop instead of (or as well as)
               individual agents.
             </p>
             <TargetChecklist
@@ -658,7 +658,7 @@ export function StepAssign({
               onToggle={onToggleProject}
             />
             <TargetChecklist
-              label="Routines"
+              label="Loops"
               options={routines}
               selected={selectedRoutineIds ?? new Set()}
               onToggle={onToggleRoutine}

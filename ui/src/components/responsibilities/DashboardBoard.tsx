@@ -58,7 +58,7 @@ const BoardCard = memo(function BoardCard({ responsibility }: { responsibility: 
     <li className="min-w-0" data-responsibility-id={responsibility.id} data-health={health}>
       <Link
         to={responsibilityPath(responsibility.id)}
-        className="status-chip flex h-(--responsibility-board-card-h) flex-col overflow-hidden rounded-lg border px-3 py-3 transition-shadow hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="status-chip flex h-(--responsibility-board-card-h) flex-col overflow-hidden rounded-lg border px-3 py-3 transition-shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         style={healthStatusStyle(health)}
       >
         <span className="sr-only">{RESPONSIBILITY_HEALTH_LABEL[health]}: </span>

@@ -253,7 +253,7 @@ export function SkillFolderRail({
         className="flex min-w-0 flex-1 flex-col overflow-y-auto border-r border-border pr-3"
       >
       <div className="mb-2 flex items-center justify-between gap-2 pt-0.5">
-        <div className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) font-medium text-muted-foreground">
           Folders
         </div>
         <Button variant="ghost" size="icon-sm" title="New folder" onClick={() => onCreateFolder(null)}>
@@ -396,7 +396,7 @@ export function SkillFolderRail({
             />
           ) : null}
 
-          <div className="px-2 pb-1 pt-3 text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">
+  <div className="px-2 pb-1 pt-3 text-(length:--text-micro) font-medium text-muted-foreground">
             System
           </div>
           <VirtualRow
@@ -412,7 +412,7 @@ export function SkillFolderRail({
       {/* Tags facet — folders locate, tags describe. Filters within the subtree. */}
       {tags.length > 0 ? (
         <div className="mt-4 border-t border-border pt-3">
-          <div className="mb-1.5 flex items-center gap-1.5 px-2 text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">
+  <div className="mb-1.5 flex items-center gap-1.5 px-2 text-(length:--text-micro) font-medium text-muted-foreground">
             <Hash className="h-3 w-3" />
             Tags
           </div>
@@ -472,7 +472,7 @@ export function SkillFolderRail({
 function RailHeading({ label, onCreate }: { label: string; onCreate: () => void }) {
   return (
     <div className="group/heading flex items-center justify-between px-2 pb-0.5 pt-3">
-      <span className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">
+  <span className="text-(length:--text-micro) font-medium text-muted-foreground">
         {label}
       </span>
       <button
@@ -778,7 +778,7 @@ export function FolderTiles({
 
   return (
     <div className="mb-4">
-      <div className="mb-2 text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">
+  <div className="mb-2 text-(length:--text-micro) font-medium text-muted-foreground">
         Folders
       </div>
       <div className="grid gap-2 [grid-template-columns:repeat(auto-fill,minmax(11rem,1fr))]">

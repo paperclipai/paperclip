@@ -1,4 +1,5 @@
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { NAV_SHORTCUTS, modKeyLabel } from "@/lib/nav-shortcuts";
 
 interface ShortcutEntry {
   keys: string[];
@@ -13,84 +14,96 @@ interface ShortcutSection {
   shortcuts: ShortcutEntry[];
 }
 
-const sections: ShortcutSection[] = [
-  {
-    title: "Inbox",
-    shortcuts: [
-      { keys: ["j"], label: "Move down" },
-      { keys: ["↓"], label: "Move down" },
-      { keys: ["k"], label: "Move up" },
-      { keys: ["↑"], label: "Move up" },
-      { keys: ["←"], label: "Collapse selected group" },
-      { keys: ["→"], label: "Expand selected group" },
-      { keys: ["Enter"], label: "Open selected item" },
-      { keys: ["a"], label: "Archive item" },
-      { keys: ["y"], label: "Archive item" },
-      { keys: ["r"], label: "Mark as read" },
-      { keys: ["U"], label: "Mark as unread" },
-    ],
-  },
-  {
-    title: "Task detail",
-    shortcuts: [
-      { keys: ["y"], label: "Quick-archive back to inbox" },
-      { keys: ["g", "i"], label: "Go to inbox" },
-      { keys: ["g", "c"], label: "Focus comment composer" },
-    ],
-  },
-  {
-    title: "Decisions",
-    shortcuts: [
-      { keys: ["j"], label: "Move down" },
-      { keys: ["↓"], label: "Move down" },
-      { keys: ["k"], label: "Move up" },
-      { keys: ["↑"], label: "Move up" },
-      { keys: ["Enter"], label: "Open or close selected decision" },
-      { keys: ["x"], label: "Dismiss selected decision" },
-    ],
-  },
-  {
-    title: "Global",
-    shortcuts: [
-      { keys: ["/"], label: "Search current page or quick search" },
-      { keys: ["c"], label: "New task" },
-      { keys: ["["], label: "Toggle sidebar" },
-      { keys: ["]"], label: "Toggle panel" },
-      { keys: ["?"], label: "Show keyboard shortcuts" },
-      { keys: ["⌘", "⇧", "F"], label: "Send feedback" },
-    ],
-  },
-];
+function buildSections(): ShortcutSection[] {
+  return [
+    {
+      title: "Global",
+      shortcuts: [
+        { keys: [modKeyLabel(), "K"], label: "Command menu", combo: true },
+        { keys: ["/"], label: "Search current page or quick search" },
+        { keys: ["n"], label: "New task" },
+        { keys: ["c"], label: "New task" },
+        { keys: ["["], label: "Collapse or expand sidebar" },
+        { keys: ["]"], label: "Toggle panel" },
+        { keys: ["?"], label: "Show keyboard shortcuts" },
+        { keys: [modKeyLabel(), "⇧", "F"], label: "Send feedback", combo: true },
+      ],
+    },
+    {
+      title: "Go to",
+      shortcuts: NAV_SHORTCUTS.map((shortcut) => ({
+        keys: ["g", shortcut.key],
+        label: shortcut.label,
+      })),
+    },
+    {
+      title: "Inbox",
+      shortcuts: [
+        { keys: ["j"], label: "Move down" },
+        { keys: ["↓"], label: "Move down" },
+        { keys: ["k"], label: "Move up" },
+        { keys: ["↑"], label: "Move up" },
+        { keys: ["←"], label: "Collapse selected group" },
+        { keys: ["→"], label: "Expand selected group" },
+        { keys: ["Enter"], label: "Open selected item" },
+        { keys: ["a"], label: "Archive item" },
+        { keys: ["y"], label: "Archive item" },
+        { keys: ["r"], label: "Mark as read" },
+        { keys: ["U"], label: "Mark as unread" },
+      ],
+    },
+    {
+      title: "Task detail",
+      shortcuts: [
+        { keys: ["y"], label: "Quick-archive back to inbox" },
+        { keys: ["g", "i"], label: "Go to inbox" },
+        { keys: ["g", "c"], label: "Focus comment composer" },
+      ],
+    },
+    {
+      title: "Decisions",
+      shortcuts: [
+        { keys: ["j"], label: "Move down" },
+        { keys: ["↓"], label: "Move down" },
+        { keys: ["k"], label: "Move up" },
+        { keys: ["↑"], label: "Move up" },
+        { keys: ["Enter"], label: "Open or close selected decision" },
+        { keys: ["x"], label: "Dismiss selected decision" },
+      ],
+    },
+  ];
+}
 
 function KeyCap({ children }: { children: string }) {
   return (
-    <kbd className="inline-flex h-6 min-w-6 items-center justify-center rounded border border-border bg-muted px-1.5 font-mono text-xs font-medium text-foreground shadow-(--shadow-extract-10)">
-      {children}
+    <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded-sm border border-input px-1 font-mono text-(length:--text-micro) font-medium text-muted-foreground">
+      {children.length === 1 ? children.toUpperCase() : children}
     </kbd>
   );
 }
 
 export function KeyboardShortcutsCheatsheetContent() {
+  const sections = buildSections();
   return (
     <>
       <div className="divide-y divide-border border-t border-border">
         {sections.map((section) => (
           <div key={section.title} className="px-5 py-3">
-            <h3 className="mb-2 text-(length:--text-micro) font-semibold uppercase tracking-wider text-muted-foreground">
+            <h3 className="mb-2 text-(length:--text-micro) font-semibold text-muted-foreground">
               {section.title}
             </h3>
-            <div className="space-y-1.5">
+            <div className="space-y-1">
               {section.shortcuts.map((shortcut) => (
                 <div
                   key={shortcut.label + shortcut.keys.join()}
-                  className="flex items-center justify-between gap-4"
+                  className="flex min-h-6 items-center justify-between gap-4"
                 >
-                  <span className="text-sm text-foreground/90">{shortcut.label}</span>
+                  <span className="text-sm text-foreground">{shortcut.label}</span>
                   <div className="flex items-center gap-1">
                     {shortcut.keys.map((key, i) => (
-                      <span key={key} className="flex items-center gap-1">
+                      <span key={`${key}-${i}`} className="flex items-center gap-1">
                         {i > 0 && (
-                          <span className="text-xs text-muted-foreground">
+                          <span className="text-xs text-(--rf-ink-3)">
                             {shortcut.combo ? "+" : "then"}
                           </span>
                         )}
@@ -106,7 +119,7 @@ export function KeyboardShortcutsCheatsheetContent() {
       </div>
       <div className="border-t border-border px-5 py-3">
         <p className="text-xs text-muted-foreground">
-          Press <KeyCap>Esc</KeyCap> to close &middot; Shortcuts are disabled in text fields
+          Press <KeyCap>Esc</KeyCap> to close &middot; Shortcuts are off while you type in a field
         </p>
       </div>
     </>
@@ -122,7 +135,10 @@ export function KeyboardShortcutsCheatsheet({
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md gap-0 p-0 overflow-hidden" showCloseButton={false}>
+      <DialogContent
+        className="sm:max-w-md max-h-5/6 gap-0 overflow-hidden overflow-y-auto rounded-xl bg-(--rf-raised) p-0 shadow-(--rf-overlay-shadow)"
+        showCloseButton={false}
+      >
         <DialogHeader className="px-5 pt-5 pb-3">
           <DialogTitle className="text-base">Keyboard shortcuts</DialogTitle>
         </DialogHeader>

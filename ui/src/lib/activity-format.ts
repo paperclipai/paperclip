@@ -230,7 +230,7 @@ const ENTITY_LABELS: Record<string, string> = {
   agent: "an agent",
   goal: "a goal",
   project: "a project",
-  routine: "a routine",
+  routine: "a loop",
   heartbeat_run: "a run",
   approval: "an approval",
   tool_connection: "the connection",

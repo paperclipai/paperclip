@@ -135,7 +135,7 @@ export function IssueOutputSection({ workProducts, resolveCreatorName, onMediaCl
 
       {rest.length > 0 ? (
         <div className="space-y-2">
-          <p className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">Also produced</p>
+  <p className="text-(length:--text-micro) font-medium text-muted-foreground">Also produced</p>
           {mediaRest.length > 0 ? (
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               {mediaRest.map((item) => (

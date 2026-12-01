@@ -12,7 +12,7 @@ import { labSearch, type LabTheme, type LabView } from "../lab-state";
 const FRAME_WIDTH = 1440;
 const FRAME_MIN_HEIGHT = 900;
 
-const LABEL = "font-mono text-(length:--text-nano) uppercase tracking-(--tracking-label) text-muted-foreground";
+const LABEL = "font-mono text-(length:--text-nano) text-muted-foreground";
 
 interface TileProps {
   direction: DirectionId;

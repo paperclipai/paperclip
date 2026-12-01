@@ -404,7 +404,7 @@ export function ProposedResponsibilitiesReview({
       <div className="flex flex-col gap-4">
         {groups.map((group) => (
           <div key={group.area?.id ?? "__no_area__"} className="flex flex-col gap-2" data-area-group={group.area?.id ?? "none"}>
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+  <h3 className="text-xs font-semibold text-muted-foreground">
               {group.area ? group.area.title : "No area"}
             </h3>
             <Card elevation="low" className="gap-0 py-1">

@@ -259,7 +259,7 @@ export function IssueChatFeedbackButtons({
         className={cn(
           "inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors",
           visibleVote === "up"
-            ? "text-green-600 dark:text-green-400"
+            ? "text-(--rf-done)"
             : "text-muted-foreground hover:bg-accent hover:text-foreground",
         )}
         title="Helpful"
@@ -276,7 +276,7 @@ export function IssueChatFeedbackButtons({
             className={cn(
               "inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors",
               visibleVote === "down"
-                ? "text-amber-600 dark:text-amber-400"
+                ? "text-(--rf-held)"
                 : "text-muted-foreground hover:bg-accent hover:text-foreground",
             )}
             title="Needs work"

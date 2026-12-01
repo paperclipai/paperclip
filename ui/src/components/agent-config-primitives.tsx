@@ -118,7 +118,7 @@ export function ToggleField({
         <span className="text-xs text-muted-foreground">{label}</span>
         {hint && <HintIcon text={hint} />}
       </div>
-      {/* Gallery feedback r3: was a hand-rolled h-5 w-9 pill with a bg-green-600
+      {/* Gallery feedback r3: was a hand-rolled h-5 w-9 pill with a bg-(--rf-done)
           track — the app's second switch implementation. Converged on the one
           canonical ToggleSwitch (status-green on-state), DESIGN.md principle 1. */}
       <ToggleSwitch

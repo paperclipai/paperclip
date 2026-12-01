@@ -62,7 +62,7 @@ export function RoutineDetail() {
   const { routineId, section } = useParams<{ routineId: string; section?: string }>();
   const [searchParams] = useSearchParams();
   const { selectedCompanyId } = useCompany();
-  if (!selectedCompanyId) return <EmptyState icon={Repeat} message="Select an organization to view routines." />;
+  if (!selectedCompanyId) return <EmptyState icon={Repeat} message="Select an organization to view loops." />;
   if (!routineId) return <Navigate to="/routines" replace />;
   const address = resolveRoutineAddress({ routineId, section, legacyTab: searchParams.get("tab") });
   if (address.redirectTo) return <Navigate to={address.redirectTo} replace />;
@@ -197,12 +197,12 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     mutationFn: (status: "active" | "paused" | "archived") => routinesApi.update(routineId, { status }),
     onSuccess: async (_saved, status) => {
       pushToast({
-        title: status === "active" ? "Routine is on" : status === "paused" ? "Routine paused" : "Routine archived",
+        title: status === "active" ? "Loop is on" : status === "paused" ? "Loop paused" : "Loop archived",
         tone: "success",
       });
       await refreshRoutine();
     },
-    onError: (error) => toastError("Couldn’t change the routine", error, "change the routine"),
+    onError: (error) => toastError("Couldn’t change the loop", error, "change the loop"),
   });
 
   const runRoutine = useMutation({
@@ -216,7 +216,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
         ...(data?.executionWorkspaceSettings !== undefined ? { executionWorkspaceSettings: data.executionWorkspaceSettings } : {}),
       }),
     onSuccess: async () => {
-      pushToast({ title: "Routine run started", tone: "success" });
+      pushToast({ title: "Loop run started", tone: "success" });
       setRunOpen(false);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: routineHistoryQueryKey(companyId, routineId) }),
@@ -224,7 +224,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
         refreshRoutine(),
       ]);
     },
-    onError: (error) => toastError("Routine run failed", error, "start the routine run"),
+    onError: (error) => toastError("Loop run failed", error, "start the loop run"),
   });
 
   /** Saves, pauses, resumes, removes (with Undo on the page) or restores one trigger from the page. */
@@ -244,7 +244,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const saveEdits = useMutation({
     mutationFn: async (draft: RoutineFormDraft) => {
       const latest = routineRef.current;
-      if (!latest) throw new Error("This routine is still loading. Try again in a moment.");
+      if (!latest) throw new Error("This loop is still loading. Try again in a moment.");
       const saved = routineToDraft(latest, editResponsibilityRef.current);
       const responsibleUserChanged = Boolean(draft.responsibleUserId)
         && draft.responsibleUserId !== saved.responsibleUserId
@@ -293,7 +293,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     onSuccess: async (warnings) => {
       setEditOpen(false);
       setRemovedWebhooks([]);
-      pushToast(warnings ? { title: "Routine saved", body: warnings, tone: "warn" } : { title: "Routine saved", tone: "success" });
+      pushToast(warnings ? { title: "Loop saved", body: warnings, tone: "warn" } : { title: "Loop saved", tone: "success" });
       await refreshRoutine();
     },
     onError: (error) => {
@@ -301,7 +301,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
         setSaveConflict(true);
         return;
       }
-      setSaveError(error instanceof PartialRoutineSaveError ? error.message : describeError(error, { action: "save the routine" }).body);
+      setSaveError(error instanceof PartialRoutineSaveError ? error.message : describeError(error, { action: "save the loop" }).body);
       void refreshRoutine().catch(() => undefined);
     },
   });
@@ -323,7 +323,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     try {
       responsibilityId = await loadDirectResponsibility();
     } catch (error) {
-      toastError("Couldn’t open the editor", error, "load this routine’s responsibility");
+      toastError("Couldn’t open the editor", error, "load this loop’s responsibility");
       return;
     }
     editResponsibilityRef.current = responsibilityId;
@@ -347,7 +347,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
       setSaveConflict(false);
       setSaveError(null);
     } catch (error) {
-      setSaveError(describeError(error, { action: "reload the routine" }).body);
+      setSaveError(describeError(error, { action: "reload the loop" }).body);
     }
   }, [loadDirectResponsibility, refreshRoutine]);
 
@@ -399,9 +399,9 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     if (!routineTitle) return;
     setBreadcrumbs(
       view === "routine"
-        ? [{ label: "Routines", href: "/routines" }, { label: routineTitle }]
+        ? [{ label: "Loops", href: "/routines" }, { label: routineTitle }]
         : [
-            { label: "Routines", href: "/routines" },
+            { label: "Loops", href: "/routines" },
             { label: routineTitle, href: routinePath(routineId) },
             { label: view === "history" ? "Version history" : "Audit log" },
           ],
@@ -482,13 +482,13 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
       <QueryErrorState
         size="page"
         error={routineView.error}
-        action="load this routine"
+        action="load this loop"
         onRetry={routineView.retry}
         retrying={routineView.isFetching}
       />
     );
   }
-  if (!routine) return <EmptyState icon={AlertCircle} message="We couldn't load this routine." />;
+  if (!routine) return <EmptyState icon={AlertCircle} message="We couldn't load this loop." />;
 
   const agent = options.allAgents.find((candidate) => candidate.id === routine.assigneeAgentId)
     ?? (routine.assignee ? { id: routine.assignee.id, name: routine.assignee.name, urlKey: routine.assignee.urlKey } : null);
@@ -503,11 +503,11 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const loadErrors = [
     // The routine stays on screen through a failed refresh; say so instead of showing stale data silently.
     ...(routineView.kind === "error"
-      ? [{ action: "refresh this routine", error: routineView.error, retry: routineView.retry, retrying: routineView.isFetching }]
+      ? [{ action: "refresh this loop", error: routineView.error, retry: routineView.retry, retrying: routineView.isFetching }]
       : []),
     ...options.loadErrors,
     ...(linksView.kind === "error"
-      ? [{ action: "load this routine’s responsibilities", error: linksView.error, retry: linksView.retry, retrying: linksView.isFetching }]
+      ? [{ action: "load this loop’s responsibilities", error: linksView.error, retry: linksView.retry, retrying: linksView.isFetching }]
       : []),
   ];
   const webhooks = routine.triggers.filter((trigger) => trigger.kind === "webhook");
@@ -532,7 +532,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
             <QueryErrorState
               size="inline"
               error={historyView.error}
-              action="load this routine’s tasks"
+              action="load this loop’s tasks"
               onRetry={historyView.retry}
               retrying={historyView.isFetching}
             />

@@ -422,11 +422,11 @@ export function agentsWorkingUnder(detail: {
     .map(({ item }) => item);
 }
 
-/** "2 tasks, 1 routine" */
+/** "2 tasks, 1 loop" */
 export function describeAgentWork(work: Pick<AgentAtWork, "tasks" | "routines" | "projects">): string {
   const parts: string[] = [];
   if (work.tasks) parts.push(`${work.tasks} ${work.tasks === 1 ? "task" : "tasks"}`);
-  if (work.routines) parts.push(`${work.routines} ${work.routines === 1 ? "routine" : "routines"}`);
+  if (work.routines) parts.push(`${work.routines} ${work.routines === 1 ? "loop" : "loops"}`);
   if (work.projects) parts.push(`leads ${work.projects} ${work.projects === 1 ? "project" : "projects"}`);
   return parts.join(", ");
 }

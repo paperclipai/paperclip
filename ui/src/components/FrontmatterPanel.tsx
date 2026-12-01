@@ -392,7 +392,7 @@ export function FrontmatterPanel({
           ) : null}
 
           {present && effectiveMode === "fields" && warningCount > 0 ? (
-            <Badge variant="outline" className="gap-1 text-amber-500" data-testid="frontmatter-warning-chip">
+            <Badge variant="outline" className="gap-1 text-(--rf-held)" data-testid="frontmatter-warning-chip">
               <AlertTriangle className="h-3.5 w-3.5" />
               {warningCount} {warningCount === 1 ? "issue" : "issues"}
             </Badge>
@@ -448,7 +448,7 @@ function fieldWarning(validation: ValidationIssue[], field: string): string | nu
 
 function FieldWarning({ message }: { message: string }) {
   return (
-    <p className="mt-1 flex items-center gap-1 text-xs text-amber-500">
+    <p className="mt-1 flex items-center gap-1 text-xs text-(--rf-held)">
       <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
       {message}
     </p>
@@ -510,7 +510,7 @@ function FieldsForm({
         <div>
           <Label className="text-xs text-muted-foreground">allowed-tools</Label>
           {form.allowedTools === null ? (
-            <p className="mt-1 text-xs text-amber-500">
+            <p className="mt-1 text-xs text-(--rf-held)">
               {toolsWarning ?? "Expected a list — edit in YAML."}
             </p>
           ) : (

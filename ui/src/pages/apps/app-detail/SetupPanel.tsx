@@ -263,17 +263,17 @@ export function QuarantinedActionsReview({
     <section className="space-y-3">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <div className="text-sm font-semibold text-amber-800 dark:text-amber-200">
+          <div className="text-sm font-semibold text-(--rf-held)">
             Review {count} new {count === 1 ? "action" : "actions"}
           </div>
-          <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">
+          <p className="mt-1 text-xs text-(--rf-held)">
             Turn on the actions agents may use. Anything left off stays blocked when you save.
           </p>
         </div>
         <div className="flex items-center gap-2">
           <button
             type="button"
-            className="text-xs font-medium text-amber-800 hover:text-amber-950 dark:text-amber-200 dark:hover:text-amber-50"
+            className="text-xs font-medium text-(--rf-held) hover:text-(--rf-held) dark:hover:text-(--rf-held)"
             disabled={disabled}
             onClick={() => setEnabledIds(new Set(entries.map((entry) => entry.id)))}
           >
@@ -281,7 +281,7 @@ export function QuarantinedActionsReview({
           </button>
           <button
             type="button"
-            className="text-xs font-medium text-amber-800 hover:text-amber-950 dark:text-amber-200 dark:hover:text-amber-50"
+            className="text-xs font-medium text-(--rf-held) hover:text-(--rf-held) dark:hover:text-(--rf-held)"
             disabled={disabled}
             onClick={() => setEnabledIds(new Set())}
           >
@@ -324,7 +324,7 @@ export function QuarantinedActionsReview({
         </Button>
       ) : null}
       <div className="flex items-center justify-between gap-3">
-        <span className="text-xs text-amber-700 dark:text-amber-300">
+        <span className="text-xs text-(--rf-held)">
           {selectedIds.length} of {count} will be on
         </span>
         <Button size="sm" disabled={disabled} onClick={() => onSubmit(selectedIds)}>

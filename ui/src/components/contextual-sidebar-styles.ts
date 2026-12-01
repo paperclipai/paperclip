@@ -9,7 +9,7 @@ export const contextualSidebarStyles = {
   group: "flex flex-col gap-0.5",
   section: "mt-4 border-t border-border pt-3 first:mt-0 first:border-t-0",
   sectionLabel:
-    "px-2 pb-1 text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground",
+    "px-2 pb-1 text-(length:--text-micro) font-semibold text-muted-foreground",
   sectionDescription:
     "px-4 pb-1.5 text-(length:--text-micro) leading-snug text-muted-foreground/70",
 } as const;

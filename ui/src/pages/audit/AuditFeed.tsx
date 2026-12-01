@@ -55,7 +55,7 @@ const ENTITY_TYPES: { value: string; label: string }[] = [
   { value: "case", label: "Case" },
   { value: "agent", label: "Agent" },
   { value: "heartbeat_run", label: "Run" },
-  { value: "routine", label: "Routine" },
+  { value: "routine", label: "Loop" },
   { value: "project", label: "Project" },
   { value: "goal", label: "Goal" },
   { value: "company", label: "Organization" },

@@ -19,7 +19,7 @@ function LabSection({
   children: ReactNode;
 }) {
   return (
-    <section className="rounded-2xl border border-border/70 bg-background/85 p-5 shadow-sm">
+    <section className="rounded-2xl border border-border/70 bg-background/85 p-5">
       <div className="mb-4">
         <h2 className="text-base font-semibold text-foreground">{title}</h2>
         <p className="mt-1 text-sm text-muted-foreground">{description}</p>
@@ -32,7 +32,7 @@ function LabSection({
 function BeforeAfter({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="space-y-2">
-      <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="text-(length:--text-micro) font-semibold text-muted-foreground">
         {label}
       </div>
       <Card className="block border-border/60 p-3">{children}</Card>
@@ -91,7 +91,7 @@ function RunDetailHeader({ onBehalfOf, denial }: { onBehalfOf?: string | null; d
         </span>
       </div>
       <div className="flex flex-wrap items-center gap-1.5 font-mono text-(length:--text-micro) text-muted-foreground">
-        <span className="rounded bg-muted px-1.5 py-0.5 text-(length:--text-nano) font-medium uppercase tracking-wide">
+  <span className="rounded bg-muted px-1.5 py-0.5 text-(length:--text-nano) font-medium">
           codex local
         </span>
         <span>anthropic/claude-opus-4-8</span>
@@ -111,7 +111,7 @@ export function ResponsibleUserDenialUxLab() {
     <div className="min-h-screen bg-muted/20 p-6">
       <div className="mx-auto max-w-5xl space-y-6">
         <header>
-          <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="text-(length:--text-micro) font-semibold text-muted-foreground">
             PAP-12462 · P7
           </div>
           <h1 className="mt-1 text-xl font-semibold text-foreground">
@@ -146,7 +146,7 @@ export function ResponsibleUserDenialUxLab() {
         >
           <BeforeAfter label="Before — generic failure text">
             <div className="text-xs">
-              <span className="text-red-600 dark:text-red-400">
+              <span className="text-(--rf-failed)">
                 Forbidden: action not permitted
               </span>
               <span className="ml-1 text-muted-foreground">(RESPONSIBLE_USER_UNAUTHORIZED)</span>
@@ -166,7 +166,7 @@ export function ResponsibleUserDenialUxLab() {
         >
           <BeforeAfter label="Agent-lacks-permission failure">
             <div className="text-xs">
-              <span className="text-red-600 dark:text-red-400">
+              <span className="text-(--rf-failed)">
                 Forbidden: agent is not permitted to perform this action
               </span>
               <span className="ml-1 text-muted-foreground">(deny_missing_membership)</span>
@@ -185,7 +185,7 @@ export function ResponsibleUserDenialUxLab() {
         >
           <BeforeAfter label="Before — generic failure text">
             <div className="text-xs">
-              <span className="text-red-600 dark:text-red-400">
+              <span className="text-(--rf-failed)">
                 Forbidden: responsible user unavailable
               </span>
               <span className="ml-1 text-muted-foreground">(RESPONSIBLE_USER_UNAVAILABLE)</span>

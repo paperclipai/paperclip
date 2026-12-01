@@ -136,8 +136,8 @@ const KIND_COPY = {
     icon: Plug,
   },
   suggest_routine: {
-    fallbackTitle: "Routine offer",
-    label: "Routine",
+    fallbackTitle: "Loop offer",
+    label: "Loop",
     icon: Repeat,
   },
   propose_responsibility_bar: {
@@ -1926,8 +1926,8 @@ function ItemVerdictsCard({
                 "min-w-24 justify-center capitalize",
                 verdict === "approve" &&
                   (draft?.verdict === verdict
-                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
-                    : "border-emerald-500/35 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"),
+                    ? "border-(--rf-done)/60 bg-(--rf-done-bg) text-(--rf-done) hover:bg-(--rf-done-bg)"
+                    : "border-(--rf-done)/35 text-(--rf-done) hover:bg-(--rf-done-bg)"),
                 verdict === "reject" &&
                   (draft?.verdict === verdict
                     ? "border-destructive/60 bg-destructive/15 text-destructive hover:bg-destructive/20"

@@ -35,7 +35,7 @@ import { useToastActions } from "../context/ToastContext";
 import { assigneeValueFromSelection, currentUserAssigneeOption, parseAssigneeValue } from "../lib/assignees";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { Paperclip, FileText, Flag, PauseCircle, ListTree, X, ShieldAlert, Folder, ChevronDown, Lock } from "lucide-react";
+import { Paperclip, FileText, Flag, PauseCircle, ListTree, X, ShieldAlert, Folder, Lock } from "lucide-react";
 import type { MentionOption } from "./MarkdownEditor";
 import { TaskChatComposer } from "./task-chat/TaskChatComposer";
 import { ComposerWorktreePicker } from "./task-chat/ComposerWorktreePicker";
@@ -53,6 +53,8 @@ import { getTrustPreset } from "../lib/trust-policy-ui";
 import { useStagedIssueFiles } from "../hooks/useStagedIssueFiles";
 import { readStagedIssueFiles, writeStagedIssueFiles, type StagedIssueFile } from "../lib/staged-issue-files";
 import { isImageAttachment } from "./task-chat/task-chat-attachments";
+import { NewTaskPriorityChip, NewTaskStatusChip, newTaskChipClassName } from "./NewTaskComposerChips";
+import { cn } from "@/lib/utils";
 
 const DRAFT_KEY = "paperclip:issue-draft";
 /** A create that is waiting to resend: its request body and idempotency key. */
@@ -465,7 +467,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
   const [title, setTitle] = useState("");
-  const [hasTitle, setHasTitle] = useState(false);
+  const titleInputRef = useRef<HTMLInputElement>(null);
   const [description, setDescription] = useState("");
   const titleRef = useRef("");
   const descriptionRef = useRef("");
@@ -840,7 +842,6 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   }, [draftOwner, readOwner]);
 
   const setIssueText = useCallback((nextTitle: string, nextDescription: string) => {
-    setHasTitle(Boolean(nextTitle));
     titleRef.current = nextTitle;
     descriptionRef.current = nextDescription;
     setTitle(nextTitle);
@@ -1300,6 +1301,24 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     }
   }
 
+  function focusDescription() {
+    dialogBodyRef.current?.querySelector<HTMLElement>('[contenteditable="true"]')?.focus();
+  }
+
+  /** Title row: Enter or Down moves to the description; Cmd/Ctrl+Enter creates, like the editor. */
+  function handleTitleKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey) {
+      event.preventDefault();
+      dialogBodyRef.current?.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')?.click();
+      return;
+    }
+    if ((event.key === "Enter" && !event.shiftKey) || event.key === "ArrowDown") {
+      event.preventDefault();
+      focusDescription();
+    }
+  }
+
   function stageFiles(files: File[]) {
     if (files.length === 0 || filesRestoring || visiblePending) return;
     setStagedFiles((current) => {
@@ -1501,11 +1520,13 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         showCloseButton={false}
         aria-describedby={undefined}
         style={dialogViewportStyle}
-        className="flex max-h-(--new-issue-dialog-height) flex-col gap-0 overflow-hidden rounded-(--radius-task-composer) border-0 bg-transparent p-0 shadow-none sm:max-w-2xl"
+        className="flex max-h-(--new-issue-dialog-height) flex-col gap-0 overflow-hidden rounded-xl border-0 bg-transparent p-0 shadow-(--rf-overlay-shadow) sm:max-w-2xl md:top-24 md:max-h-3/4 md:translate-y-0"
         onKeyDown={handleKeyDown}
         onOpenAutoFocus={(event) => {
           event.preventDefault();
-          dialogBodyRef.current?.querySelector<HTMLElement>('[contenteditable="true"]')?.focus();
+          // Name first, like a quick add; a disabled title (a create waiting to resend) falls back to the editor.
+          if (titleInputRef.current && !titleInputRef.current.disabled) titleInputRef.current.focus();
+          else focusDescription();
         }}
         onEscapeKeyDown={(event) => {
           if (event.defaultPrevented) return;
@@ -1582,9 +1603,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                 onRemoveImage: removeStagedFile,
                 runSettings: composerSettings,
                 onRunSettingsChange: setComposerSettings,
-                header:
-                  hasTitle || isSubIssueMode || (visiblePending && durableCreate.status !== "sending") || otherFailedCreates.length > 0 || otherPending || resendError ? (
-                    <div className="mb-3 flex flex-col gap-2 text-xs">
+                header: (
+                    <div className="mb-1 flex flex-col gap-2 text-xs">
                       {otherCreates.map(item => (
                         <div key={item.idempotencyKey}>
                           <p role="alert" className="text-sm text-destructive">{item.rejection ? `${item.rejection.title}. ${item.rejection.body}` : "This task is waiting to be saved."}</p>
@@ -1626,36 +1646,35 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                           }}>Cancel saved request</Button> : null}
                         </div>
                       ) : null}
-                      {hasTitle ? (
-                        <input
-                          aria-label="Task title"
-                          value={title}
-                          // The waiting request is what gets created; later edits would be lost.
-                          disabled={submittingRecoveredCreate || Boolean(visiblePending)}
-                          className="w-full bg-transparent text-sm text-foreground outline-none"
-                          onChange={(event) => {
-                            titleRef.current = event.target.value;
-                            setTitle(event.target.value);
-                            queueDraftSave({ title: event.target.value });
-                          }}
-                        />
-                      ) : null}
                       {isSubIssueMode ? (
-                        <div className="px-4 pb-2">
-                          <div className="max-w-full rounded-md border border-border bg-muted/30 px-2.5 py-1.5 text-xs text-muted-foreground">
-                            <div className="flex items-center gap-1.5">
-                              <ListTree className="h-3.5 w-3.5 shrink-0" />
-                              <span className="shrink-0">Sub-task of</span>
-                              <span className="font-medium text-foreground">{parentIssueLabel}</span>
-                            </div>
-                            {newIssueDefaults.parentTitle ? (
-                              <div className="pl-5 text-foreground/80 truncate">{newIssueDefaults.parentTitle}</div>
-                            ) : null}
-                          </div>
+                        <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground" data-testid="new-task-parent">
+                          <ListTree className="size-3.5 shrink-0" aria-hidden />
+                          <span className="shrink-0">Sub-task of</span>
+                          <span className="shrink-0 font-mono text-foreground">{parentIssueLabel}</span>
+                          {newIssueDefaults.parentTitle ? (
+                            <span className="min-w-0 truncate">{newIssueDefaults.parentTitle}</span>
+                          ) : null}
                         </div>
                       ) : null}
+                      {/* Optional: with no name, the task is named from its description. */}
+                      <input
+                        ref={titleInputRef}
+                        aria-label="Task title"
+                        placeholder="Task name"
+                        autoComplete="off"
+                        value={title}
+                        // The waiting request is what gets created; later edits would be lost.
+                        disabled={submittingRecoveredCreate || Boolean(visiblePending)}
+                        className="h-8 w-full min-w-0 bg-transparent px-1 text-lg font-medium text-foreground outline-none placeholder:text-(--rf-ink-3) disabled:opacity-60"
+                        onKeyDown={handleTitleKeyDown}
+                        onChange={(event) => {
+                          titleRef.current = event.target.value;
+                          setTitle(event.target.value);
+                          queueDraftSave({ title: event.target.value });
+                        }}
+                      />
                     </div>
-                  ) : undefined,
+                  ),
                 details: (
                   <>
                     {parentPrivacyUnresolved ? (
@@ -1685,7 +1704,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                                     <div className="flex items-center gap-2">
                                       <Badge
                                         variant="outline"
-                                        className="border-border font-mono text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-muted-foreground"
+  className="border-border font-mono text-(length:--text-nano) text-muted-foreground"
                                       >
                                         {file.documentKey}
                                       </Badge>
@@ -1749,30 +1768,104 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                         ) : null}
                       </div>
                     ) : null}
+                    <div
+                      role="group"
+                      aria-label="Task properties"
+                      data-testid="new-task-properties"
+                      className="mt-3 flex min-w-0 flex-wrap items-center gap-1.5"
+                    >
+                      <NewTaskStatusChip value={status} onChange={setStatus} disabled={submittingRecoveredCreate} />
+                      <NewTaskPriorityChip value={priority} onChange={setPriority} disabled={submittingRecoveredCreate} />
+                      <InlineEntitySelector
+                        value={projectId}
+                        options={projectOptions}
+                        recentOptionIds={recentProjectIds}
+                        placeholder="Project"
+                        mobileTitle="Select project"
+                        modal
+                        className={cn(newTaskChipClassName, "max-w-56 focus-visible:ring-0")}
+                        disabled={submittingRecoveredCreate}
+                        triggerDataSlot="new-issue-compact-control"
+                        contentStyle={entityPickerViewportStyle}
+                        noneLabel="No project"
+                        noneAtTop
+                        searchPlaceholder="Search projects..."
+                        emptyMessage="No projects found."
+                        onChange={handleProjectChange}
+                        renderTriggerValue={(option) =>
+                          option && currentProject ? (
+                            <>
+                              <Folder className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                              <span className="truncate text-foreground">{option.label}</span>
+                              {currentProject.visibility === "private" ? <Lock className="size-3 shrink-0 text-muted-foreground" aria-label="Private project" /> : null}
+                            </>
+                          ) : (
+                            <>
+                              <Folder className="size-3.5 shrink-0" aria-hidden />
+                              <span className="truncate">Project</span>
+                            </>
+                          )
+                        }
+                        renderOption={(option) => {
+                          if (!option.id) return <><Folder className="size-4 shrink-0 text-muted-foreground" aria-hidden /><span className="truncate">{option.label}</span></>;
+                          const project = orderedProjects.find((item) => item.id === option.id);
+                          return (
+                            <>
+                              <Folder className="size-4 shrink-0" style={{ color: project?.color ?? "var(--project-seed)" }} aria-hidden />
+                              <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                              {project?.visibility === "private" ? <Lock className="size-3.5 shrink-0 text-muted-foreground" aria-label="Private project" /> : null}
+                            </>
+                          );
+                        }}
+                      />
+                      {canChooseWorktrees ? (
+                        <ComposerWorktreePicker
+                          mode={executionWorkspaceMode}
+                          workspaceId={selectedExecutionWorkspaceId}
+                          selectedWorkspaceLabel={selectedReusableWorktree?.name}
+                          workspaces={selectableReusableWorkspaces}
+                          onChange={(mode, workspaceId) => {
+                            setExecutionWorkspaceMode(mode);
+                            setSelectedExecutionWorkspaceId(workspaceId);
+                            if (workspaceId) {
+                              const workspace = selectableReusableWorkspaces.find((entry) => entry.id === workspaceId);
+                              if (workspace) setProjectWorkspaceId(workspace.projectWorkspaceId ?? "");
+                            } else {
+                              setProjectWorkspaceId(defaultProjectWorkspaceIdForProject(currentProject));
+                            }
+                          }}
+                          loading={worktreesLoading}
+                          error={worktreesError}
+                          onRetry={() => void refetchWorktrees()}
+                          disabled={submittingRecoveredCreate}
+                          mobile={isMobile}
+                          contentStyle={entityPickerViewportStyle}
+                        />
+                      ) : null}
+                    </div>
                     {assigneeValue && status === "backlog" ? (
                       <div
                         data-testid="new-issue-assigned-backlog-note"
-                        className="mx-4 mb-2 flex items-start gap-2 rounded-md border border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100"
+                        className="mt-2 flex items-start gap-2 rounded-lg bg-(--rf-held-bg) px-3 py-2 text-xs text-(--rf-held)"
                       >
-                        <Flag className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+                        <Flag className="mt-0.5 size-3.5 shrink-0" aria-hidden />
                         <span className="leading-snug">
-                          Assigning implies executable intent - leave status as{" "}
-                          <span className="font-medium">Backlog</span> only to deliberately park this. The assignee will
-                          not be woken until status moves to <span className="font-medium">Todo</span> or{" "}
-                          <span className="font-medium">In Progress</span>.
+                          <span className="font-medium">Backlog</span> parks this task. The assignee won't start until
+                          it moves to <span className="font-medium">Todo</span> or{" "}
+                          <span className="font-medium">In progress</span>.
                         </span>
                       </div>
                     ) : null}
 
                     {selectedAssigneeAgent?.status === "paused" ? (
-                      <div data-testid="new-issue-paused-assignee-note" className="mx-4 mb-2">
+                      <div data-testid="new-issue-paused-assignee-note" className="mt-2">
                         <InlineBanner tone="warning" icon={PauseCircle} compact>
-                          <span className="font-medium">{selectedAssigneeAgent.name}</span> is paused and will not start
-                          work on this task until it is resumed
+                          <span className="font-medium">{selectedAssigneeAgent.name}</span> is paused and won't start
+                          this task until it's resumed
                           {selectedAssigneeAgent.pauseReason === "import"
-                            ? " — it arrived paused from an organization import"
+                            ? ". It arrived paused from an organization import"
                             : ""}
-                          . You can resume it from the task page after creating the task.
+                          . You can resume it from the task page after you create the task.
                         </InlineBanner>
                       </div>
                     ) : null}
@@ -1780,9 +1873,9 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                     {currentAssigneeLowTrust ? (
                       <div
                         data-testid="new-issue-low-trust-assignee-note"
-                        className="mx-4 mb-2 flex items-start gap-2 rounded-md border border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100"
+                        className="mt-2 flex items-start gap-2 rounded-lg bg-(--rf-held-bg) px-3 py-2 text-xs text-(--rf-held)"
                       >
-                        <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+                        <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
                         <span className="leading-snug">
                           Low-trust review agent. It can only act inside its assigned review boundary; task, project, or
                           run policy defines the concrete scope.
@@ -1797,78 +1890,6 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                 ),
                 submitDisabled: filesRestoring || worktreeSelectionIncomplete || parentPrivacyUnresolved || Boolean(visiblePending),
                 readOnly: filesRestoring || Boolean(visiblePending),
-                contextBar: (
-                  <>
-                    <InlineEntitySelector
-                      value={projectId}
-                      options={projectOptions}
-                      recentOptionIds={recentProjectIds}
-                      placeholder="Project"
-                      mobileTitle="Select project"
-                      modal
-                      className="h-8 min-w-0 flex-1 gap-1.5 border-0 bg-transparent px-2 text-xs shadow-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-0 sm:max-w-64 sm:flex-none"
-                      disabled={submittingRecoveredCreate}
-                      triggerDataSlot="new-issue-compact-control"
-                      contentStyle={entityPickerViewportStyle}
-                      noneLabel="No project"
-                      noneAtTop
-                      searchPlaceholder="Search projects..."
-                      emptyMessage="No projects found."
-                      onChange={handleProjectChange}
-                      renderTriggerValue={(option) =>
-                        option && currentProject ? (
-                          <>
-                            <Folder className="size-3.5 shrink-0" style={{ color: currentProject.color ?? "var(--project-seed)" }} aria-hidden />
-                            <span className="truncate">{option.label}</span>
-                            {currentProject.visibility === "private" ? <Lock className="size-3 shrink-0 text-muted-foreground" aria-label="Private project" /> : null}
-                            <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden />
-                          </>
-                        ) : (
-                          <>
-                            <Folder className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-                            <span className="truncate text-muted-foreground">Project</span>
-                            <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden />
-                          </>
-                        )
-                      }
-                      renderOption={(option) => {
-                        if (!option.id) return <><Folder className="size-4 shrink-0 text-muted-foreground" aria-hidden /><span className="truncate">{option.label}</span></>;
-                        const project = orderedProjects.find((item) => item.id === option.id);
-                        return (
-                          <>
-                            <Folder className="size-4 shrink-0" style={{ color: project?.color ?? "var(--project-seed)" }} aria-hidden />
-                            <span className="min-w-0 flex-1 truncate">{option.label}</span>
-                            {project?.visibility === "private" ? <Lock className="size-3.5 shrink-0 text-muted-foreground" aria-label="Private project" /> : null}
-                          </>
-                        );
-                      }}
-                    />
-                    {canChooseWorktrees ? (
-                      <ComposerWorktreePicker
-                        mode={executionWorkspaceMode}
-                        workspaceId={selectedExecutionWorkspaceId}
-                        selectedWorkspaceLabel={selectedReusableWorktree?.name}
-                        workspaces={selectableReusableWorkspaces}
-                        onChange={(mode, workspaceId) => {
-                          setExecutionWorkspaceMode(mode);
-                          setSelectedExecutionWorkspaceId(workspaceId);
-                          if (workspaceId) {
-                            const workspace = selectableReusableWorkspaces.find((entry) => entry.id === workspaceId);
-                            if (workspace) setProjectWorkspaceId(workspace.projectWorkspaceId ?? "");
-                          } else {
-                            setProjectWorkspaceId(defaultProjectWorkspaceIdForProject(currentProject));
-                          }
-                        }}
-                        loading={worktreesLoading}
-                        error={worktreesError}
-                        onRetry={() => void refetchWorktrees()}
-                        disabled={submittingRecoveredCreate}
-                        mobile={isMobile}
-                        contentStyle={entityPickerViewportStyle}
-                      />
-                    ) : null}
-                  </>
-                ),
               }}
             />
           </TaskChatPresentationProvider>

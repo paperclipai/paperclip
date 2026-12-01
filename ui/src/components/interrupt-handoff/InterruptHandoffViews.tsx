@@ -108,7 +108,7 @@ export function HandoffWakeRow({
       data-testid="handoff-wake-row"
       data-kind={info.kind}
     >
-      <span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Wake</span>
+  <span className="text-xs font-medium text-muted-foreground">Wake</span>
       <span className={cn(info.kind === "agent_wake" ? "text-foreground" : "text-muted-foreground")}>
         {info.wakeText}
       </span>
@@ -168,7 +168,7 @@ export function ComposerHandoffPreviewRow({
     <div
       className={cn(
         "flex flex-wrap items-center justify-end gap-1.5 text-xs",
-        preview.tone === "warn" ? "text-amber-700 dark:text-amber-300" : "text-muted-foreground",
+        preview.tone === "warn" ? "text-(--rf-held)" : "text-muted-foreground",
       )}
       data-testid="composer-handoff-preview"
       data-kind={preview.kind}
@@ -197,7 +197,7 @@ export function ComposerMentionCoach({
 }) {
   return (
     <div
-      className="flex items-center gap-2 rounded-md border border-amber-300/40 bg-amber-50/70 px-2 py-1.5 text-xs text-amber-700 dark:bg-amber-500/10 dark:text-amber-300"
+      className="flex items-center gap-2 rounded-md border border-(--rf-held)/40 bg-(--rf-held-bg) px-2 py-1.5 text-xs text-(--rf-held) dark:bg-(--rf-held-bg)"
       data-testid="composer-mention-coach"
       role="alert"
       aria-live="polite"
@@ -210,7 +210,7 @@ export function ComposerMentionCoach({
       <button
         type="button"
         onClick={onInsert}
-        className="shrink-0 rounded border border-amber-400/50 px-1.5 py-0.5 font-medium hover:bg-amber-100/60 dark:hover:bg-amber-500/20"
+        className="shrink-0 rounded border border-(--rf-held)/50 px-1.5 py-0.5 font-medium hover:bg-(--rf-held-bg) dark:hover:bg-(--rf-held-bg)"
         aria-label={`Insert mention for ${agentDisplayName} into your comment`}
       >
         Insert mention
@@ -218,7 +218,7 @@ export function ComposerMentionCoach({
       <button
         type="button"
         onClick={onDismiss}
-        className="shrink-0 rounded p-0.5 hover:bg-amber-100/60 dark:hover:bg-amber-500/20"
+        className="shrink-0 rounded p-0.5 hover:bg-(--rf-held-bg) dark:hover:bg-(--rf-held-bg)"
         aria-label="Dismiss suggestion"
       >
         <X className="h-3.5 w-3.5" aria-hidden />
@@ -242,7 +242,7 @@ export function AssigneeRunningBanner({
       aria-live="polite"
       data-testid="assignee-running-banner"
       className={cn(
-        "flex items-start gap-1.5 rounded-md border border-amber-300/40 bg-amber-50/70 px-2 py-1.5 text-xs text-amber-700 dark:bg-amber-500/10 dark:text-amber-300",
+        "flex items-start gap-1.5 rounded-md border border-(--rf-held)/40 bg-(--rf-held-bg) px-2 py-1.5 text-xs text-(--rf-held) dark:bg-(--rf-held-bg)",
         className,
       )}
     >
@@ -271,13 +271,13 @@ export function InterruptAssignConfirm({
   return (
     <div
       data-testid="interrupt-assign-confirm"
-      className="space-y-2 rounded-md border border-amber-300/40 bg-amber-50/70 p-2 text-xs text-amber-700 dark:bg-amber-500/10 dark:text-amber-300"
+      className="space-y-2 rounded-md border border-(--rf-held)/40 bg-(--rf-held-bg) p-2 text-xs text-(--rf-held) dark:bg-(--rf-held-bg)"
     >
       <div className="flex items-start gap-1.5">
         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
         <div className="min-w-0 flex-1 space-y-1">
           <p className="font-medium">{copy.confirmTitle}</p>
-          <p className="flex flex-wrap items-center gap-1 text-amber-700/90 dark:text-amber-300/90">
+          <p className="flex flex-wrap items-center gap-1 text-(--rf-held)">
             <span>Hand off to</span>
             <AssigneeChip assignee={to} resolvers={resolvers} />
           </p>
@@ -287,7 +287,7 @@ export function InterruptAssignConfirm({
         <button
           type="button"
           onClick={onCancel}
-          className="rounded border border-amber-400/50 px-2 py-0.5 font-medium hover:bg-amber-100/60 dark:hover:bg-amber-500/20"
+          className="rounded border border-(--rf-held)/50 px-2 py-0.5 font-medium hover:bg-(--rf-held-bg) dark:hover:bg-(--rf-held-bg)"
         >
           {copy.cancelAction}
         </button>
@@ -295,7 +295,7 @@ export function InterruptAssignConfirm({
           type="button"
           onClick={onConfirm}
           data-testid="interrupt-assign-confirm-action"
-          className="rounded bg-amber-600 px-2 py-0.5 font-medium text-white hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400"
+          className="rounded bg-(--rf-held) px-2 py-0.5 font-medium text-white hover:bg-(--rf-held) dark:hover:bg-(--rf-held)"
         >
           {copy.confirmAction}
         </button>
@@ -318,7 +318,7 @@ export function PauseAffectsSummaryView({
       data-testid="pause-affects-summary"
       className={cn("space-y-2 rounded-md border border-border bg-muted/30 p-3", className)}
     >
-      <div className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+  <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
         <PauseCircle className="h-3.5 w-3.5" aria-hidden />
         What this affects
       </div>

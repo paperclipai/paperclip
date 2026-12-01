@@ -53,7 +53,7 @@ function HeroStat({ label, value, hint }: { label: string; value: string; hint?:
   return (
     <div className="min-w-0">
       <div className="text-2xl font-semibold tabular-nums sm:text-3xl">{value}</div>
-      <div className="mt-1 text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">{label}</div>
+  <div className="mt-1 text-(length:--text-micro) font-medium text-muted-foreground">{label}</div>
       {hint ? <div className="mt-0.5 text-xs text-muted-foreground/70">{hint}</div> : null}
     </div>
   );
@@ -64,7 +64,7 @@ function WindowColumn({ stats }: { stats: UserProfileWindowStats }) {
   return (
     <div className="flex min-w-0 flex-col gap-4 border-l border-border pl-5 first:border-l-0 first:pl-0">
       <div className="flex items-baseline justify-between gap-3">
-        <h2 className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">{stats.label}</h2>
+  <h2 className="text-(length:--text-micro) font-medium text-muted-foreground">{stats.label}</h2>
         <span className="text-(length:--text-micro) text-muted-foreground tabular-nums">{completionRate(stats)} done</span>
       </div>
 
@@ -129,7 +129,7 @@ function UsageChart({ points }: { points: UserProfileDailyPoint[] }) {
               />
               {completedPct > 0 ? (
                 <div
-                  className="mt-1 w-full rounded-full bg-emerald-500/80"
+                  className="mt-1 w-full rounded-full bg-(--rf-done)/80"
                   style={{ height: 2, opacity: Math.min(1, 0.35 + completedPct / 100) }}
                 />
               ) : null}
@@ -144,12 +144,12 @@ function UsageChart({ points }: { points: UserProfileDailyPoint[] }) {
           </div>
         ))}
       </div>
-      <div className="mt-4 flex flex-wrap items-center gap-4 text-(length:--text-nano) uppercase tracking-wide text-muted-foreground">
+  <div className="mt-4 flex flex-wrap items-center gap-4 text-(length:--text-nano) text-muted-foreground">
         <span className="inline-flex items-center gap-1.5">
           <span className="h-2 w-2 bg-foreground/80" /> tokens / day
         </span>
         <span className="inline-flex items-center gap-1.5">
-          <span className="h-(--sz-3px) w-4 rounded-full bg-emerald-500/80" /> completions
+          <span className="h-(--sz-3px) w-4 rounded-full bg-(--rf-done)/80" /> completions
         </span>
       </div>
     </section>

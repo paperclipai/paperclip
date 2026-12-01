@@ -71,7 +71,7 @@ const TARGET_TYPES: Array<{ value: ToolProfileBindingTargetType; label: string }
   { value: "company", label: "Company" },
   { value: "agent", label: "Agent" },
   { value: "project", label: "Project" },
-  { value: "routine", label: "Routine" },
+  { value: "routine", label: "Loop" },
   { value: "issue", label: "Issue ID" },
 ];
 
@@ -555,7 +555,7 @@ function SourceBadge({ source }: { source: AllowSource }) {
     return <Badge variant="outline">default allow</Badge>;
   }
   return (
-    <Badge variant="outline" className="gap-1 border-amber-500/50 text-amber-700 dark:text-amber-400">
+    <Badge variant="outline" className="gap-1 border-(--rf-held)/50 text-(--rf-held)">
       <AlertTriangle className="h-3 w-3" />
       <span className="font-mono text-(length:--text-micro)">pattern {source.label}</span>
     </Badge>
@@ -634,7 +634,7 @@ function AllowList({ rows, catalogLoading }: { rows: AllowListRow[]; catalogLoad
       )}
       {patternCount > 0 ? (
         <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
-          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-500" />
+          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-(--rf-held)" />
           Tools marked <span className="font-medium">pattern</span> were pulled in by a wildcard, application,
           connection, or risk selector rather than named explicitly — review them when the catalog changes.
         </p>
@@ -928,7 +928,7 @@ export function ProfilesTab({ companyId }: { companyId: string }) {
     <div className="space-y-4">
       <ToolsPageHeader
         title="Access profiles"
-        description="Reusable bundles of allowed applications, connections, and tools, assignable to agents, projects, routines, or issues."
+        description="Reusable bundles of allowed applications, connections, and tools, assignable to agents, projects, loops, or issues."
         actions={
           <Button size="sm" onClick={() => setCreateOpen(true)}>
             <Plus className="mr-1 h-4 w-4" />
@@ -1205,9 +1205,9 @@ export function ProfilesTab({ companyId }: { companyId: string }) {
             ) : null}
             {targetType === "routine" ? (
               <div className="space-y-1.5">
-                <Label>Routine</Label>
+                <Label>Loop</Label>
                 <Select value={targetRoutineId} onValueChange={setTargetRoutineId}>
-                  <SelectTrigger><SelectValue placeholder="Select a routine" /></SelectTrigger>
+                  <SelectTrigger><SelectValue placeholder="Select a loop" /></SelectTrigger>
                   <SelectContent>
                     {routineOptions.map((routine) => <SelectItem key={routine.id} value={routine.id}>{routine.title}</SelectItem>)}
                   </SelectContent>

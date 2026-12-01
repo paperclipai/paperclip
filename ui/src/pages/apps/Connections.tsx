@@ -109,8 +109,8 @@ function rowNeedsAttention(row: AppRow): boolean {
 }
 
 const STATUS_CLASS: Record<AppStatus["tone"], string> = {
-  connected: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-  attention: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  connected: "border-(--rf-done)/40 bg-(--rf-done-bg) text-(--rf-done)",
+  attention: "border-(--rf-held)/40 bg-(--rf-held-bg) text-(--rf-held)",
   paused: "border-border bg-muted text-muted-foreground",
   not_connected: "border-border bg-background text-muted-foreground",
 };
@@ -371,18 +371,18 @@ export function Connections() {
             <button
               type="button"
               onClick={() => navigate("/apps/review")}
-              className="flex w-full items-center gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-left transition-colors hover:bg-amber-500/15"
+              className="flex w-full items-center gap-3 rounded-xl border border-(--rf-held)/40 bg-(--rf-held-bg) px-4 py-3 text-left transition-colors hover:bg-(--rf-held-bg)"
             >
-              <ShieldQuestion className="h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <ShieldQuestion className="h-5 w-5 shrink-0 text-(--rf-held)" />
               <div className="min-w-0 flex-1">
-                <div className="text-sm font-semibold text-amber-900 dark:text-amber-100">
+                <div className="text-sm font-semibold text-(--rf-held)">
                   {reviewCount} {reviewCount === 1 ? "action is" : "actions are"} waiting for your OK
                 </div>
-                <div className="truncate text-xs text-amber-700 dark:text-amber-300">
+                <div className="truncate text-xs text-(--rf-held)">
                   Your agents paused to check with you before making a change.
                 </div>
               </div>
-              <span className="shrink-0 text-xs font-semibold text-amber-800 dark:text-amber-200">Review →</span>
+              <span className="shrink-0 text-xs font-semibold text-(--rf-held)">Review →</span>
             </button>
           )}
 
@@ -390,25 +390,25 @@ export function Connections() {
             <button
               type="button"
               onClick={() => setFilter("attention")}
-              className="flex w-full items-center gap-3 rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-left transition-colors hover:bg-red-500/15"
+              className="flex w-full items-center gap-3 rounded-xl border border-(--rf-failed)/40 bg-(--rf-failed-bg) px-4 py-3 text-left transition-colors hover:bg-(--rf-failed-bg)"
             >
-              <ShieldAlert className="h-5 w-5 shrink-0 text-red-600 dark:text-red-400" />
+              <ShieldAlert className="h-5 w-5 shrink-0 text-(--rf-failed)" />
               <div className="min-w-0 flex-1">
-                <div className="text-sm font-semibold text-red-900 dark:text-red-100">
+                <div className="text-sm font-semibold text-(--rf-failed)">
                   {rowsNeedingAttention.length} {rowsNeedingAttention.length === 1 ? "connection needs" : "connections need"} attention
                 </div>
-                <div className="truncate text-xs text-red-700 dark:text-red-300">
+                <div className="truncate text-xs text-(--rf-failed)">
                   {floatSummary(rowsNeedingAttention)}
                 </div>
               </div>
-              <span className="shrink-0 text-xs font-semibold text-red-800 dark:text-red-200">Fix →</span>
+              <span className="shrink-0 text-xs font-semibold text-(--rf-failed)">Fix →</span>
             </button>
           )}
 
           <div className={cn("max-w-full overflow-x-auto rounded-lg border border-border", ANALYTICS_MASK_CLASS)}>
             <table className="w-full text-sm">
               <thead>
-                <tr className="border-b border-border bg-muted/40 text-left text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
+  <tr className="border-b border-border bg-muted/40 text-left text-(length:--text-micro) font-semibold text-muted-foreground">
                   <th className="px-4 py-2.5">Connection</th>
                   <th className="px-4 py-2.5">Type</th>
                   <th className="px-4 py-2.5">Connected by</th>
@@ -670,7 +670,7 @@ function FilterChip({
         disabled && "cursor-not-allowed opacity-50",
         active
           ? tone === "danger"
-            ? "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300"
+            ? "border-(--rf-failed)/40 bg-(--rf-failed-bg) text-(--rf-failed)"
             : "border-foreground/30 bg-foreground/[0.06] text-foreground"
           : "border-border bg-background text-muted-foreground hover:border-foreground/30 hover:text-foreground",
       )}

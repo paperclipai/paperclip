@@ -44,9 +44,9 @@ export function AgentRosterFilters({ filters, options, onChange, activeCount, co
     <Popover>
       <PopoverTrigger asChild>
         <Button variant={compact ? "outline" : "ghost"} size="icon" aria-label="Filter agents" title={activeCount ? `Filters: ${activeCount}` : "Filter agents"}
-          className={cn("relative shrink-0", compact && "design-toolbar-icon", activeCount > 0 && "text-blue-600 dark:text-blue-400")}>
+          className={cn("relative shrink-0", compact && "design-toolbar-icon", activeCount > 0 && "text-(--rf-live)")}>
           <Filter className="size-3.5" aria-hidden />
-          {activeCount > 0 && <span aria-hidden className="absolute -right-1 -top-1 flex size-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white">{activeCount}</span>}
+          {activeCount > 0 && <span aria-hidden className="absolute -right-1 -top-1 flex size-3.5 items-center justify-center rounded-full bg-(--rf-live) text-(length:--text-nano) font-bold text-white">{activeCount}</span>}
         </Button>
       </PopoverTrigger>
       <PopoverContent aria-label="Agent filter choices" align="start" className="max-h-96 w-72 space-y-3 overflow-y-auto p-3">

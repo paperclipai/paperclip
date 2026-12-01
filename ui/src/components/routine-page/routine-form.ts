@@ -108,7 +108,7 @@ export async function syncRoutineResponsibility(routineId: string, from: string,
 export type RoutineSavePart = "details" | "schedule" | "responsibility";
 
 const SAVE_PART_LABELS: Record<RoutineSavePart, string> = {
-  details: "the routine’s details",
+  details: "the loop’s details",
   schedule: "the schedule",
   responsibility: "the responsibility",
 };

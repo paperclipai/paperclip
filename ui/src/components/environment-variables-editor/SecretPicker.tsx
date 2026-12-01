@@ -259,7 +259,7 @@ export function SecretPicker({
       triggerClassName={cn(
         "h-(--sz-34px) min-h-(--sz-34px) font-mono text-sm",
         boundMissing && "border-destructive text-destructive",
-        boundSecret && boundSecret.status !== "active" && "border-amber-500/60",
+        boundSecret && boundSecret.status !== "active" && "border-(--rf-held)/60",
         triggerClassName,
       )}
       renderValue={(option) => {
@@ -277,9 +277,9 @@ export function SecretPicker({
         const nonActive = option.status && option.status !== "active";
         return (
           <span className="flex w-full min-w-0 items-center gap-1.5" title={option.title}>
-            <KeyRound className={cn("size-3.5 shrink-0", nonActive ? "text-amber-600" : "text-muted-foreground")} />
+            <KeyRound className={cn("size-3.5 shrink-0", nonActive ? "text-(--rf-held)" : "text-muted-foreground")} />
             <span className="min-w-0 flex-1 truncate">{option.label}</span>
-            {nonActive ? <span className="text-amber-600">({option.status})</span> : null}
+            {nonActive ? <span className="text-(--rf-held)">({option.status})</span> : null}
           </span>
         );
       }}

@@ -35,7 +35,7 @@ describe("managedSecretLabel", () => {
   it("replaces record IDs with what the secret is for", () => {
     expect(label("chat_slack_x", "chat.slack.5c860bfd.botToken.565d9081")).toBe("Slack bot token");
     expect(label("chat_github_x", "chat.github.bc7e8222.webhookSecret.c1155293")).toBe("GitHub webhook secret");
-    expect(label("routine-604ffeed-2bba-4ade-b87d-3db79f481370-99f65874bf29", "routine-604ffeed-2bba-4ade-b87d-3db79f481370-99f65874bf29")).toBe("Routine webhook secret");
+    expect(label("routine-604ffeed-2bba-4ade-b87d-3db79f481370-99f65874bf29", "routine-604ffeed-2bba-4ade-b87d-3db79f481370-99f65874bf29")).toBe("Loop webhook secret");
     expect(label("ai-01d0de1a-ac24-461a-b229-989d2937a4e1", "ai-01d0de1a-ac24-461a-b229-989d2937a4e1")).toBe("Model provider key");
     expect(label("agent_observability_headers_x", "agent-observability.8b0f048a-74cd-49c3-a77d-b004b22921b3")).toBe("Trace exporter headers");
   });

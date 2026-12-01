@@ -1,25 +1,33 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useInfiniteQuery } from "@tanstack/react-query";
-import { ArrowLeft, Layers, Package } from "lucide-react";
-import type { To } from "react-router-dom";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { ArrowLeft, Package } from "lucide-react";
 import {
   artifactsApi,
   type ArtifactGroupBy,
   type ArtifactKindFilter,
+  type CompanyArtifact,
 } from "../api/artifacts";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
-import { ArtifactEmptyGraphic } from "@/components/artifacts/v1/ArtifactEmptyGraphic";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
-import { ArtifactCard } from "../components/artifacts/ArtifactCard";
-import { ArtifactGroupCard } from "../components/artifacts/ArtifactGroupCard";
-import { useSearchParams, Link } from "@/lib/router";
-import { ArtifactsToolbar, ARTIFACT_KIND_FILTERS } from "@/components/artifacts/ArtifactsToolbar";
-import { ArtifactSingleTile, ArtifactStackTile, ArtifactTileGrid, ArtifactsV1Filters, artifactsV1View, subjectFromCompanyArtifact, type ArtifactsV1View } from "@/components/artifacts/v1";
-import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
+import { useNavigate, useSearchParams, Link } from "@/lib/router";
+import { ARTIFACT_KIND_FILTERS } from "@/components/artifacts/ArtifactsToolbar";
+import {
+  FileRow,
+  FileStackRow,
+  FilesColumnHeader,
+  FilesDayGroup,
+  FilesEmpty,
+  FilesFilterBar,
+  FilesHeader,
+  FilesProjects,
+  groupFilesByDay,
+} from "@/components/files/FilesList";
+import { FileViewer, FileViewerMissing } from "@/components/files/FileViewer";
 export { ARTIFACT_KIND_FILTERS, ARTIFACT_GROUP_OPTIONS, artifactGroupByLabel } from "@/components/artifacts/ArtifactsToolbar";
 
 const ARTIFACTS_PAGE_SIZE = 30;
@@ -27,9 +35,10 @@ const SEARCH_DEBOUNCE_MS = 250;
 
 const KIND_VALUES = new Set(ARTIFACT_KIND_FILTERS.map((filter) => filter.value));
 
+/** Files opens on Recent, the flat list grouped by day. `groupBy=task` shows the files task by task. */
 function parseGroupBy(value: string | null): ArtifactGroupBy {
-  if (value === "none" || value === "task" || value === "parent_task") return value;
-  return "task";
+  if (value === "task" || value === "parent_task") return value;
+  return "none";
 }
 
 function parseKind(value: string | null): ArtifactKindFilter {
@@ -38,29 +47,31 @@ function parseKind(value: string | null): ArtifactKindFilter {
     : "all";
 }
 
+/**
+ * Files (the Artifacts route): what agents sent, as a dense list. A file opens in place in the viewer, with its
+ * comments beside it; `?file=<id>` keeps it open across reloads and shared links.
+ */
 export function Artifacts() {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { enabled: v1 } = useArtifactsV1Enabled();
   const kind = parseKind(searchParams.get("kind"));
   const query = searchParams.get("q") ?? "";
-  const urlGroupBy = parseGroupBy(searchParams.get("groupBy"));
-  // Artifacts V1 has one row of views: a kind is always a flat view, so a kind in the URL
-  // overrides a grouping there — the view row then says what the page shows.
-  const groupBy: ArtifactGroupBy = v1 && kind !== "all" ? "none" : urlGroupBy;
+  const groupBy = parseGroupBy(searchParams.get("groupBy"));
   const groupIssueId = searchParams.get("groupIssueId") ?? undefined;
+  const projectId = searchParams.get("project") ?? undefined;
+  const openFileId = searchParams.get("file");
 
   const [draftQuery, setDraftQuery] = useState(query);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const openedHereRef = useRef(false);
 
   const grouping = groupBy !== "none";
   const viewingStackList = grouping && !groupIssueId;
   const viewingSelectedStack = grouping && !!groupIssueId;
 
-  // Keep the search box in sync when the committed query changes from outside
-  // (e.g. back/forward navigation or a shared URL), without clobbering in-flight
-  // typing (which leaves `query` unchanged until the debounce commits).
   useEffect(() => {
     setDraftQuery((prev) => (prev.trim() === query ? prev : query));
   }, [query]);
@@ -83,13 +94,27 @@ export function Artifacts() {
     return () => window.clearTimeout(handle);
   }, [draftQuery, query, setSearchParams]);
 
+  // "/" jumps to search while the list is showing.
+  useEffect(() => {
+    if (openFileId) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
+      event.preventDefault();
+      searchRef.current?.focus();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [openFileId]);
+
   const updateParams = useCallback(
-    (mutate: (next: URLSearchParams) => void) => {
+    (mutate: (next: URLSearchParams) => void, options?: { replace?: boolean }) => {
       setSearchParams((prev) => {
         const next = new URLSearchParams(prev);
         mutate(next);
         return next;
-      });
+      }, options);
     },
     [setSearchParams],
   );
@@ -104,45 +129,49 @@ export function Artifacts() {
     [updateParams],
   );
 
-  // Artifacts V1: one row of views. Tasks is the task grouping; every other
-  // view is the flat list, filtered by kind. Either way the open stack closes.
-  const selectV1View = useCallback(
-    (view: ArtifactsV1View) => {
+  const selectGroupBy = useCallback(
+    (value: ArtifactGroupBy) => {
       updateParams((next) => {
         next.delete("groupIssueId");
-        if (view === "tasks") {
-          next.delete("groupBy");
-          next.delete("kind");
-          return;
-        }
-        next.set("groupBy", "none");
-        if (view === "all") next.delete("kind");
-        else next.set("kind", view);
+        if (value === "none") next.delete("groupBy");
+        else next.set("groupBy", value);
       });
     },
     [updateParams],
   );
 
-  const selectGroupBy = useCallback(
-    (value: ArtifactGroupBy) => {
+  const selectProject = useCallback(
+    (value: string | null) => {
       updateParams((next) => {
-        // Switching the grouping mode always returns to the stack list.
         next.delete("groupIssueId");
-        if (value === "task") next.delete("groupBy");
-        else next.set("groupBy", value);
-        // Artifacts V1: a grouping is the Tasks view, which carries no kind filter.
-        if (v1 && value !== "none") next.delete("kind");
+        if (value) next.set("project", value);
+        else next.delete("project");
       });
     },
-    [updateParams, v1],
+    [updateParams],
   );
 
-  // Build a relative `To` that preserves the active filters/search while
-  // changing only the grouping selection. A bare query string keeps the current
-  // pathname (the company-prefixed /artifacts route) and stays linkable.
-  const buildTo = useCallback(
-    (mutate: (next: URLSearchParams) => void): To => {
+  const openFile = useCallback(
+    (file: CompanyArtifact) => {
+      openedHereRef.current = true;
+      updateParams((next) => next.set("file", file.id));
+    },
+    [updateParams],
+  );
+
+  const closeFile = useCallback(() => {
+    if (openedHereRef.current) {
+      openedHereRef.current = false;
+      navigate(-1);
+      return;
+    }
+    updateParams((next) => next.delete("file"), { replace: true });
+  }, [navigate, updateParams]);
+
+  const linkWith = useCallback(
+    (mutate: (next: URLSearchParams) => void): string => {
       const next = new URLSearchParams(searchParams);
+      next.delete("file");
       mutate(next);
       const serialized = next.toString();
       return serialized ? `?${serialized}` : "?";
@@ -150,30 +179,12 @@ export function Artifacts() {
     [searchParams],
   );
 
-  const stackTo = useCallback(
-    (issueId: string): To =>
-      buildTo((next) => {
-        if (groupBy === "task") next.delete("groupBy");
-        else if (groupBy !== "none") next.set("groupBy", groupBy);
-        next.set("groupIssueId", issueId);
-      }),
-    [buildTo, groupBy],
-  );
-
-  const backToStacksTo = useMemo<To>(
-    () =>
-      buildTo((next) => {
-        if (groupBy === "task") next.delete("groupBy");
-        next.delete("groupIssueId");
-      }),
-    [buildTo, groupBy],
-  );
-
   const artifactsQuery = useInfiniteQuery({
-    queryKey: queryKeys.artifacts.list(selectedCompanyId!, kind, query, groupBy, groupIssueId),
+    queryKey: [...queryKeys.artifacts.list(selectedCompanyId!, kind, query, groupBy, groupIssueId), projectId ?? null],
     queryFn: ({ pageParam }) =>
       artifactsApi.list(selectedCompanyId!, {
         kind,
+        projectId,
         q: query || undefined,
         groupBy,
         groupIssueId,
@@ -184,166 +195,163 @@ export function Artifacts() {
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
   });
-  const {
-    data,
-    isFetching,
-    isFetchingNextPage,
-    hasNextPage,
-    fetchNextPage,
-  } = artifactsQuery;
+  const { data, isFetching, isFetchingNextPage, hasNextPage, fetchNextPage } = artifactsQuery;
   const artifactsView = useQueryView(artifactsQuery);
+  const { data: projects } = useQuery({
+    ...companyProjectsQuery(selectedCompanyId!),
+    enabled: !!selectedCompanyId,
+  });
 
   useEffect(() => {
     const target = loadMoreRef.current;
     if (!target || !hasNextPage || isFetchingNextPage) return;
     const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) {
-        void fetchNextPage();
-      }
+      if (entries.some((entry) => entry.isIntersecting)) void fetchNextPage();
     }, { rootMargin: "320px 0px" });
     observer.observe(target);
     return () => observer.disconnect();
   }, [fetchNextPage, hasNextPage, isFetchingNextPage]);
 
   const artifacts = useMemo(() => data?.pages.flatMap((page) => page.artifacts) ?? [], [data]);
-  const groups = useMemo(
-    () => data?.pages.flatMap((page) => page.groups ?? []) ?? [],
-    [data],
-  );
-  const selectedGroup = useMemo(
-    () => data?.pages.map((page) => page.selectedGroup).find(Boolean) ?? null,
-    [data],
-  );
+  const groups = useMemo(() => data?.pages.flatMap((page) => page.groups ?? []) ?? [], [data]);
+  const selectedGroup = useMemo(() => data?.pages.map((page) => page.selectedGroup).find(Boolean) ?? null, [data]);
+  const dayGroups = useMemo(() => groupFilesByDay(artifacts), [artifacts]);
+  const selectedProject = projectId ? (projects ?? []).find((project) => project.id === projectId) ?? null : null;
+  const openFileData = useMemo(() => {
+    if (!openFileId) return null;
+    return artifacts.find((file) => file.id === openFileId)
+      ?? groups.flatMap((group) => group.previewArtifacts).find((file) => file.id === openFileId)
+      ?? null;
+  }, [artifacts, groups, openFileId]);
   const searching = query.length > 0;
+  const filtered = searching || kind !== "all" || Boolean(projectId);
 
   useEffect(() => {
-    if (viewingSelectedStack && selectedGroup) {
-      setBreadcrumbs([
-        { label: "Artifacts", href: "/artifacts" },
-        { label: `${selectedGroup.issue.identifier} · ${selectedGroup.title}` },
-      ]);
-    } else {
-      setBreadcrumbs([{ label: "Artifacts" }]);
-    }
-  }, [setBreadcrumbs, viewingSelectedStack, selectedGroup]);
+    const crumbs: { label: string; href?: string }[] = [{ label: "Files", href: "/artifacts" }];
+    if (selectedProject) crumbs.push({ label: selectedProject.name, href: `/artifacts?project=${selectedProject.id}` });
+    if (viewingSelectedStack && selectedGroup) crumbs.push({ label: `${selectedGroup.issue.identifier} · ${selectedGroup.title}` });
+    const last = crumbs[crumbs.length - 1]!;
+    crumbs[crumbs.length - 1] = { label: last.label };
+    setBreadcrumbs(crumbs);
+  }, [setBreadcrumbs, viewingSelectedStack, selectedGroup, selectedProject]);
 
   if (!selectedCompanyId) {
-    return <EmptyState icon={Package} message="Select an organization to view artifacts." />;
+    return <EmptyState icon={Package} message="Select an organization to view files." />;
   }
 
-  const showGroupCards = viewingStackList;
-  const items = showGroupCards ? groups : artifacts;
+  const clearFilters = () => {
+    setDraftQuery("");
+    updateParams((next) => {
+      next.delete("q");
+      next.delete("kind");
+      next.delete("project");
+    });
+  };
 
-  const emptyMessage = showGroupCards
-    ? searching
-      ? "No artifact stacks match this search."
-      : "No artifact stacks yet."
+  const emptyMessage = viewingStackList
+    ? searching ? `No tasks with files match “${query}”.` : "No files yet. Agents keep their reports and handoffs here."
     : searching
-      ? "No artifacts match this search."
-      : viewingSelectedStack
-        ? "No artifacts in this stack match the current filters."
-        : kind === "all"
-          ? "No artifacts yet. Outputs attached to tasks will appear here."
-          : "No artifacts of this type yet.";
+      ? `No file matches “${query}”.`
+      : filtered
+        ? "No files match these filters."
+        : "Nothing here yet. Agents keep their reports and handoffs here.";
+
+  const empty = viewingStackList ? groups.length === 0 : artifacts.length === 0;
 
   return (
-    <div className="w-full max-w-6xl space-y-5">
-      <ArtifactsToolbar
+    <div className="mx-auto flex w-full max-w-6xl flex-col gap-8 pb-16 pt-2">
+      <FilesHeader
+        title={selectedProject ? selectedProject.name : "Files"}
         query={draftQuery}
         onQueryChange={setDraftQuery}
-        groupBy={groupBy}
-        onGroupByChange={selectGroupBy}
-        kind={kind}
-        onKindChange={selectKind}
-        filters={v1 ? <ArtifactsV1Filters view={artifactsV1View(groupBy, kind)} onViewChange={selectV1View} /> : undefined}
+        searchRef={searchRef}
       />
 
-      {viewingSelectedStack ? (
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          <Link
-            to={backToStacksTo}
-            data-testid="artifact-stack-back"
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-            All stacks
-          </Link>
-          {selectedGroup ? (
-            <span className="truncate text-muted-foreground">
-              <span className="text-foreground/80">{selectedGroup.issue.identifier}</span>{" "}
-              {selectedGroup.title}
-            </span>
-          ) : null}
-        </div>
-      ) : null}
+      <div className="flex min-w-0 flex-col gap-10 lg:flex-row lg:gap-16">
+        <section aria-label={viewingStackList ? "Files by task" : "Recent files"} className="flex min-w-0 flex-1 flex-col gap-3">
+          <FilesFilterBar kind={kind} onKindChange={selectKind} groupBy={groupBy} onGroupByChange={selectGroupBy} />
 
-      {/* Loaded artifacts stay on screen through a failed refetch; an outage
-          before the first load shows the skeleton, a real failure shows copy. */}
-      {artifactsView.kind === "loading" || artifactsView.kind === "reconnecting" ? (
-        <PageSkeleton variant="list" />
-      ) : artifactsView.kind === "error" ? (
-        <QueryErrorState
-          error={artifactsView.error}
-          action="load artifacts"
-          onRetry={artifactsView.retry}
-          retrying={artifactsView.isFetching}
-        />
-      ) : items.length === 0 ? (
-        <EmptyState icon={showGroupCards ? Layers : Package} message={emptyMessage}
-          graphic={<ArtifactEmptyGraphic stack={showGroupCards} kind={kind === "all" ? "file" : kind === "text" ? "code" : kind} />} />
-      ) : v1 ? (
-        <>
-          {/* Artifacts V1 (doc/plans/2026-10-22-artifacts-mvp-v1.md): a task with several artifacts is a stack
-              whose newest artifact is the first page; a task with one, and every flat view, is a single tile. */}
-          <ArtifactTileGrid>
-            {showGroupCards
-              ? groups.map((group) => {
-                  const preview = group.previewArtifacts[0];
-                  if (group.count > 1 || !preview) {
-                    return (
-                      <ArtifactStackTile
-                        key={group.id}
-                        identifier={group.issue.identifier}
-                        title={group.title}
-                        count={group.count}
-                        updatedAt={group.updatedAt}
-                        front={preview ? subjectFromCompanyArtifact(preview) : { kind: "file", title: group.title, updatedAt: group.updatedAt, taskIdentifier: group.issue.identifier }}
-                        to={stackTo(group.issue.id)}
-                      />
-                    );
-                  }
-                  return <ArtifactSingleTile key={group.id} subject={subjectFromCompanyArtifact(preview)} to={preview.href} />;
-                })
-              : artifacts.map((artifact) => (
-                  <ArtifactSingleTile key={`${artifact.source}:${artifact.id}`} subject={subjectFromCompanyArtifact(artifact)} to={artifact.href} />
-                ))}
-          </ArtifactTileGrid>
-          <div ref={loadMoreRef} className="flex min-h-10 items-center justify-center pb-2 text-xs text-muted-foreground">
-            {isFetchingNextPage ? "Loading more artifacts..." : hasNextPage ? null : isFetching ? "Updating artifacts..." : null}
-          </div>
-        </>
-      ) : (
-        <>
-          <div className="grid grid-cols-1 gap-6 md:grid-cols-2 xl:grid-cols-3">
-            {showGroupCards
-              ? groups.map((group) => (
-                  <ArtifactGroupCard key={group.id} group={group} to={stackTo(group.issue.id)} />
+          {viewingSelectedStack ? (
+            <div className="flex min-w-0 items-center gap-2 text-sm">
+              <Link
+                to={linkWith((next) => next.delete("groupIssueId"))}
+                data-testid="artifact-stack-back"
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-muted-foreground hover:bg-(--rf-raised) hover:text-foreground"
+              >
+                <ArrowLeft className="size-3.5" aria-hidden="true" />
+                All tasks
+              </Link>
+              {selectedGroup ? (
+                <span className="min-w-0 truncate text-muted-foreground">
+                  <span className="font-mono text-xs">{selectedGroup.issue.identifier}</span> {selectedGroup.title}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
+          {artifactsView.kind === "loading" || artifactsView.kind === "reconnecting" ? (
+            <PageSkeleton variant="list" />
+          ) : artifactsView.kind === "error" ? (
+            <QueryErrorState
+              error={artifactsView.error}
+              action="load files"
+              onRetry={artifactsView.retry}
+              retrying={artifactsView.isFetching}
+            />
+          ) : empty ? (
+            <FilesEmpty message={emptyMessage} onClear={filtered ? clearFilters : undefined} />
+          ) : viewingStackList ? (
+            <ul className="flex flex-col">
+              {groups.map((group) => {
+                const only = group.count === 1 ? group.previewArtifacts[0] : undefined;
+                return only ? (
+                  <FileRow key={group.id} file={only} onOpen={() => openFile(only)} />
+                ) : (
+                  <FileStackRow
+                    key={group.id}
+                    group={group}
+                    to={linkWith((next) => next.set("groupIssueId", group.issue.id))}
+                  />
+                );
+              })}
+            </ul>
+          ) : (
+            <div className="flex min-w-0 flex-col">
+              <FilesColumnHeader />
+              {viewingSelectedStack ? (
+                <ul className="flex flex-col pt-2">
+                  {artifacts.map((file) => (
+                    <FileRow key={`${file.source}:${file.id}`} file={file} onOpen={() => openFile(file)} />
+                  ))}
+                </ul>
+              ) : (
+                dayGroups.map((day) => (
+                  <FilesDayGroup key={day.label} label={day.label}>
+                    {day.items.map((file) => (
+                      <FileRow key={`${file.source}:${file.id}`} file={file} onOpen={() => openFile(file)} />
+                    ))}
+                  </FilesDayGroup>
                 ))
-              : artifacts.map((artifact) => (
-                  <ArtifactCard key={`${artifact.source}:${artifact.id}`} artifact={artifact} />
-                ))}
+              )}
+            </div>
+          )}
+          <div ref={loadMoreRef} className="flex min-h-10 items-center justify-center text-xs text-muted-foreground" role="status">
+            {isFetchingNextPage ? "Loading more files…" : hasNextPage ? null : isFetching && !empty ? "Updating files…" : null}
           </div>
-          <div ref={loadMoreRef} className="flex min-h-10 items-center justify-center pb-2 text-xs text-muted-foreground">
-            {isFetchingNextPage
-              ? "Loading more artifacts..."
-              : hasNextPage
-                ? null
-                : isFetching
-                  ? "Updating artifacts..."
-                  : null}
-          </div>
-        </>
-      )}
+        </section>
+
+        <aside className="w-full shrink-0 lg:w-64">
+          <FilesProjects projects={projects ?? []} selected={projectId ?? null} onSelect={selectProject} />
+        </aside>
+      </div>
+
+      {openFileId ? (
+        openFileData ? (
+          <FileViewer key={openFileData.id} file={openFileData} onClose={closeFile} />
+        ) : artifactsView.kind === "loading" || isFetching ? null : (
+          <FileViewerMissing onClose={closeFile} />
+        )
+      ) : null}
     </div>
   );
 }

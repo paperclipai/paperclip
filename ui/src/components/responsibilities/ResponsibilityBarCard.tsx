@@ -370,7 +370,7 @@ export function ResponsibilityBarCard({
     <Card id="responsibility-bar" elevation="low" className="gap-5 px-5 py-5" aria-labelledby={headingId}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <h2 id={headingId} className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">The bar</h2>
+  <h2 id={headingId} className="text-xs font-semibold text-muted-foreground">The bar</h2>
           <p className="text-base text-foreground">
             {responsibility.standard?.trim() || <span className="text-muted-foreground">No bar yet. How is success measured?</span>}
           </p>

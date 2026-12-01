@@ -333,7 +333,7 @@ function AgentRow({
         >
           {agent.name}
         </Link>
-        <span className="truncate text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <span className="truncate text-(length:--text-micro) text-muted-foreground">
           {agent.adapterType}
         </span>
       </div>
@@ -371,7 +371,7 @@ function AgentRow({
           </span>
         )}
         {behindLatest > 0 ? (
-          <span className="text-(length:--text-nano) text-amber-500">
+          <span className="text-(length:--text-nano) text-(--rf-held)">
             {behindLatest} version{behindLatest === 1 ? "" : "s"} behind latest
           </span>
         ) : null}
@@ -459,7 +459,7 @@ function AddAgentPicker({
       renderOption={(option) => (
         <span className="flex min-w-0 flex-col">
           <span className="truncate">{option.label}</span>
-          <span className="truncate text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <span className="truncate text-(length:--text-micro) text-muted-foreground">
             {option.agent.adapterType}
           </span>
         </span>

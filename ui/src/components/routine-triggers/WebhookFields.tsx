@@ -82,7 +82,7 @@ export function AgentInstructions({ value }: { value: string }) {
         prompt={value}
         label="Copy for your agent"
         title="Webhook setup"
-        description="Paste this into your agent to connect this webhook to your routine."
+        description="Paste this into your agent to connect this webhook to your loop."
       />
     </section>
   );

@@ -20,7 +20,7 @@ export type ResponsibilityWorkKind = "project" | "task" | "routine" | "skill";
 const TASK_SEARCH_LIMIT = 20;
 const TASK_SEARCH_DEBOUNCE_MS = 200;
 
-const NOUN: Record<ResponsibilityWorkKind, string> = { project: "project", task: "task", routine: "routine", skill: "skill" };
+const NOUN: Record<ResponsibilityWorkKind, string> = { project: "project", task: "task", routine: "loop", skill: "skill" };
 
 interface PickerOption {
   id: string;

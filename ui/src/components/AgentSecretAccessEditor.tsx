@@ -188,7 +188,7 @@ function DeliveryBadge({ mode }: { mode: "env" | "api" }) {
     return (
       <Badge
         variant="outline"
-        className="h-5 gap-1 px-1.5 text-(length:--text-nano) font-normal border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+        className="h-5 gap-1 px-1.5 text-(length:--text-nano) font-normal border-(--rf-live)/30 bg-(--rf-live-bg) text-(--rf-live)"
       >
         <Variable className="size-3" /> Env var
       </Badge>
@@ -197,7 +197,7 @@ function DeliveryBadge({ mode }: { mode: "env" | "api" }) {
   return (
     <Badge
       variant="outline"
-      className="h-5 gap-1 px-1.5 text-(length:--text-nano) font-normal border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300"
+      className="h-5 gap-1 px-1.5 text-(length:--text-nano) font-normal border-(--rf-hairline-strong) bg-(--rf-raised) text-(--rf-ink-2)"
     >
       <ServerCog className="size-3" /> API access
     </Badge>
@@ -437,7 +437,7 @@ export function AgentSecretAccessEditor({
       {/* Pending binding proposals targeting this agent (PAP-14731). */}
       {bindingProposals.length > 0 && onApproveProposal && onRejectProposal ? (
         <div className="space-y-2">
-          <div className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) font-medium text-muted-foreground">
             Proposed access
           </div>
           {bindingProposals.map((proposal) => {
@@ -446,7 +446,7 @@ export function AgentSecretAccessEditor({
             return (
               <div
                 key={proposal.id}
-                className="flex flex-col gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-2.5 py-2 text-xs sm:flex-row sm:items-center"
+                className="flex flex-col gap-2 rounded-md border border-(--rf-held)/30 bg-(--rf-held-bg) px-2.5 py-2 text-xs sm:flex-row sm:items-center"
               >
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -479,7 +479,7 @@ export function AgentSecretAccessEditor({
       {/* Editable API-access grants (access.<ALIAS>). */}
       <div className="space-y-2">
         <div className="space-y-1">
-          <div className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) font-medium text-muted-foreground">
             API access (no env var)
           </div>
           <p className="text-(length:--text-micro) text-muted-foreground">

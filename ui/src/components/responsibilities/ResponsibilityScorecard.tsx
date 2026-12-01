@@ -91,7 +91,7 @@ export function ResponsibilityScorecard({ responsibility, now, notices, onReview
 
         <Card elevation="low" className="gap-0 py-0">
           <dl className="grid grid-cols-1 divide-y divide-border sm:grid-cols-3 sm:divide-x sm:divide-y-0" aria-label="The work">
-            <CountCell label="Routines" count={counts.routines} />
+            <CountCell label="Loops" count={counts.routines} />
             <CountCell label="Projects" count={counts.projects} />
             <CountCell label="Tasks" count={counts.tasks} />
           </dl>

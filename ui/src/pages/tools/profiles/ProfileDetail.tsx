@@ -247,7 +247,7 @@ export function ProfileDetail({
       ) : null}
 
       {archived ? (
-        <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+        <div className="rounded-lg border border-(--rf-held)/40 bg-(--rf-held-bg) px-4 py-3 text-sm text-(--rf-held)">
           This profile is archived. It does not apply to agents until it is restored.
         </div>
       ) : null}
@@ -354,12 +354,12 @@ function NewToolsReviewBanner({
 }) {
   const appLabel = newToolsAppLabel(tools);
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-(--rf-held)/40 bg-(--rf-held-bg) px-4 py-3 text-sm text-(--rf-held)">
       <div>
         <p className="font-medium">
           {loading ? "New tools need review" : `${appLabel} added ${count} new ${count === 1 ? "tool" : "tools"} since your last review`}
         </p>
-        <p className="text-amber-900/80">Choose which ones this profile should allow.</p>
+        <p className="text-(--rf-held)">Choose which ones this profile should allow.</p>
       </div>
       <Button size="sm" onClick={onReview}>Review</Button>
     </div>
@@ -465,7 +465,7 @@ function NewToolsReviewDialog({
 function AllowList({ rows, total }: { rows: AllowRow[]; total: number }) {
   if (rows.length === 0) {
     return (
-      <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+      <div className="rounded-lg border border-(--rf-held)/40 bg-(--rf-held-bg) px-4 py-3 text-sm text-(--rf-held)">
         This profile allows 0 tools. Agents with only this profile will not be able to use app tools.
       </div>
     );
@@ -503,7 +503,7 @@ function AllowList({ rows, total }: { rows: AllowRow[]; total: number }) {
               <td className="px-3 py-2 text-muted-foreground">{row.capabilities}</td>
               <td className="px-3 py-2">
                 {row.source.startsWith("added by rule") ? (
-                  <span className="rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-950">{row.source}</span>
+                  <span className="rounded bg-(--rf-held-bg) px-1.5 py-0.5 text-xs text-(--rf-held)">{row.source}</span>
                 ) : (
                   <span className="text-muted-foreground">{row.source}</span>
                 )}
@@ -858,7 +858,7 @@ function assignmentLabel(
   if (binding.targetType === "company") return "Organization default";
   if (binding.targetType === "agent") return maps.agentsById.get(binding.targetId) ?? "Unknown agent";
   if (binding.targetType === "project") return maps.projectsById.get(binding.targetId) ?? "Unknown project";
-  if (binding.targetType === "routine") return maps.routinesById.get(binding.targetId) ?? "Unknown routine";
+  if (binding.targetType === "routine") return maps.routinesById.get(binding.targetId) ?? "Unknown loop";
   if (binding.targetId === companyId) return "Organization";
   return binding.targetId;
 }
@@ -867,6 +867,6 @@ function assignmentTypeLabel(type: ToolProfileBinding["targetType"]): string {
   if (type === "company") return "Organization default";
   if (type === "agent") return "Agent";
   if (type === "project") return "Project";
-  if (type === "routine") return "Routine";
+  if (type === "routine") return "Loop";
   return "Scoped assignment";
 }

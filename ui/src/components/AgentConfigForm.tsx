@@ -1965,7 +1965,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                     }}
                   />
                 </Field>
-                <div className="rounded-md border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-100">
+                <div className="rounded-md border border-(--rf-held)/25 bg-(--rf-held-bg) px-3 py-2 text-xs text-(--rf-held)">
                   Prompt template is replayed on every heartbeat. Keep it compact and dynamic to avoid recurring token cost and cache churn.
                 </div>
               </>
@@ -1994,7 +1994,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                   {kubernetesEnvironment.name} · Kubernetes sandbox
                 </div>
               ) : (
-                <div className="rounded-md border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                <div className="rounded-md border border-(--rf-held)/25 bg-(--rf-held-bg) px-3 py-2 text-xs text-(--rf-held)">
                   This instance requires the Kubernetes sandbox, but no managed Kubernetes
                   environment is available for this organization yet. Configure one before creating
                   agents; execution will not fall back to local.
@@ -2325,7 +2325,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                   {adapterType === "codex_local" &&
                     codexSearchEnabled &&
                     currentThinkingEffort === "minimal" && (
-                      <p className="text-xs text-amber-400">
+                      <p className="text-xs text-(--rf-held)">
                         Codex may reject `minimal` thinking when search is enabled.
                       </p>
                     )}
@@ -2365,7 +2365,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                       }}
                     />
                   </Field>
-                  <div className="rounded-md border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                  <div className="rounded-md border border-(--rf-held)/25 bg-(--rf-held-bg) px-3 py-2 text-xs text-(--rf-held)">
                     Bootstrap prompt is legacy and will be removed in a future release. Consider moving this content into the agent&apos;s prompt template or instructions file instead.
                   </div>
                 </>
@@ -3370,7 +3370,7 @@ function DisplayedCodeLoginPanel({
               does come first. */}
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <div className="text-(length:--text-micro) uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) text-muted-foreground">
                 1. Code
               </div>
               <span className={cn("font-mono text-xs text-foreground break-all", ANALYTICS_NO_CAPTURE_CLASS)}>{prompt.code}</span>
@@ -3379,7 +3379,7 @@ function DisplayedCodeLoginPanel({
           </div>
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <div className="text-(length:--text-micro) uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) text-muted-foreground">
                 2. Authentication URL
               </div>
               <span className="font-mono text-xs text-foreground break-all">{prompt.url}</span>
@@ -4103,7 +4103,7 @@ function SubmittedBrowserCodeLoginPanel({
             the card tidy would remove a warning about a code travelling in
             clear text. */}
         {transportInsecure && (
-          <p className="flex items-start gap-2 pl-2 text-xs text-amber-700 dark:text-amber-200">
+          <p className="flex items-start gap-2 pl-2 text-xs text-(--rf-held)">
             <TriangleAlert className="mt-0.5 size-3 shrink-0" />
             This connection is not encrypted. The login code travels in clear text on this
             network. Continue only on a network you trust.
@@ -4217,7 +4217,7 @@ function SubmittedBrowserCodeLoginPanel({
           <div className="space-y-2">
             {transportInsecure && (
               <div
-                className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-2 py-1.5 text-(length:--text-micro) text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200"
+                className="flex items-start gap-2 rounded-md border border-(--rf-held)/40 bg-(--rf-held-bg) px-2 py-1.5 text-(length:--text-micro) text-(--rf-held)"
               >
                 <TriangleAlert className="size-3 shrink-0 mt-0.5" />
                 <span>
@@ -4231,7 +4231,7 @@ function SubmittedBrowserCodeLoginPanel({
             </div>
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <div className="text-(length:--text-micro) uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) text-muted-foreground">
                   1. Authorization URL
                 </div>
                 <span className="font-mono text-xs text-foreground break-all">{authorizationUrl}</span>
@@ -4254,7 +4254,7 @@ function SubmittedBrowserCodeLoginPanel({
               </div>
             </div>
             <div className="space-y-1">
-              <div className="text-(length:--text-micro) uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) text-muted-foreground">
                 2. Browser code
               </div>
               <div className="flex items-center gap-2">
@@ -4325,10 +4325,10 @@ export function AdapterEnvironmentResult({ result }: { result: AdapterEnvironmen
     result.status === "pass" ? "Passed" : result.status === "warn" ? "Warnings" : "Failed";
   const statusClass =
     result.status === "pass"
-      ? "text-green-700 dark:text-green-300 border-green-300 dark:border-green-500/40 bg-green-50 dark:bg-green-500/10"
+      ? "text-(--rf-done) border-(--rf-done)/40 bg-(--rf-done-bg)"
       : result.status === "warn"
-        ? "text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10"
-        : "text-red-700 dark:text-red-300 border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-500/10";
+        ? "text-(--rf-held) border-(--rf-held)/40 bg-(--rf-held-bg)"
+        : "text-(--rf-failed) border-(--rf-failed)/40 bg-(--rf-failed-bg)";
 
   return (
     <div className={`rounded-md border px-3 py-2 text-xs ${statusClass}`}>
@@ -4341,7 +4341,7 @@ export function AdapterEnvironmentResult({ result }: { result: AdapterEnvironmen
       <div className="mt-2 space-y-1.5">
         {result.checks.map((check, idx) => (
           <div key={`${check.code}-${idx}`} className="text-(length:--text-micro) leading-relaxed break-words">
-            <span className="font-medium uppercase tracking-wide opacity-80">
+  <span className="font-medium opacity-80">
               {check.level}
             </span>
             <span className="mx-1 opacity-60">·</span>
@@ -4402,7 +4402,7 @@ export function AdapterTypeDropdown({
 
 function ExperimentalBadge() {
   return (
-    <span className="shrink-0 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-(length:--text-nano) font-medium leading-none text-amber-700 dark:text-amber-200">
+    <span className="shrink-0 rounded border border-(--rf-held)/30 bg-(--rf-held-bg) px-1.5 py-0.5 text-(length:--text-nano) font-medium leading-none text-(--rf-held)">
       Experimental
     </span>
   );
@@ -4666,7 +4666,7 @@ export function ModelDropdown({
               <span className="block w-full text-left truncate font-mono text-xs" title={value}>
                 {models.find((m) => m.id === value)?.label ?? value}
               </span>
-              <Badge variant="outline" className="ml-auto text-(length:--text-nano) px-1.5 bg-green-500/15 text-green-400 border-green-500/20">
+              <Badge variant="outline" className="ml-auto text-(length:--text-nano) px-1.5 bg-(--rf-done-bg) text-(--rf-done) border-(--rf-done)/20">
                 current
               </Badge>
             </button>
@@ -4686,7 +4686,7 @@ export function ModelDropdown({
               <span className="block w-full text-left truncate font-mono text-xs" title={detectedModel}>
                 {models.find((m) => m.id === detectedModel)?.label ?? detectedModel}
               </span>
-              <Badge variant="outline" className="ml-auto text-(length:--text-nano) px-1.5 bg-blue-500/15 text-blue-400 border-blue-500/20">
+              <Badge variant="outline" className="ml-auto text-(length:--text-nano) px-1.5 bg-(--rf-live-bg) text-(--rf-live) border-(--rf-live)/20">
                 detected
               </Badge>
             </button>
@@ -4711,7 +4711,7 @@ export function ModelDropdown({
                   <span className="block w-full text-left truncate font-mono text-xs" title={candidate}>
                     {entry?.label ?? candidate}
                   </span>
-                  <Badge variant="outline" className="ml-auto text-(length:--text-nano) px-1.5 bg-sky-500/15 text-sky-400 border-sky-500/20">
+                  <Badge variant="outline" className="ml-auto text-(length:--text-nano) px-1.5 bg-(--rf-live-bg) text-(--rf-live) border-(--rf-live)/20">
                     config
                   </Badge>
                 </button>
@@ -4752,7 +4752,7 @@ export function ModelDropdown({
             {groupedModels.map((group) => (
               <div key={group.provider} className="mb-1 last:mb-0">
                 {groupByProvider && (
-                  <div className="px-2 py-1 text-(length:--text-nano) uppercase tracking-wide text-muted-foreground">
+  <div className="px-2 py-1 text-(length:--text-nano) text-muted-foreground">
                     {group.provider} ({group.entries.length})
                   </div>
                 )}

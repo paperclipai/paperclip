@@ -115,8 +115,8 @@ describe("Responsibilities routine filter", () => {
     act(() => filterBtn!.click());
     await flush();
 
-    const hasRoutines = document.body.querySelector<HTMLButtonElement>('button[role="checkbox"][aria-label="Has routines"]');
-    const noRoutines = document.body.querySelector<HTMLButtonElement>('button[role="checkbox"][aria-label="No routines"]');
+    const hasRoutines = document.body.querySelector<HTMLButtonElement>('button[role="checkbox"][aria-label="Has loops"]');
+    const noRoutines = document.body.querySelector<HTMLButtonElement>('button[role="checkbox"][aria-label="No loops"]');
     expect(hasRoutines).not.toBeNull();
     expect(noRoutines).not.toBeNull();
     expect(hasRoutines?.getAttribute("aria-checked")).toBe("false");

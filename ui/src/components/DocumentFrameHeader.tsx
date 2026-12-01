@@ -96,12 +96,12 @@ export function DocumentFrameHeader({
           {documentLabel ? (
             <>
               <span className="truncate text-sm font-semibold text-foreground">{documentLabel}</span>
-              <Badge variant="outline" className="border-border font-mono text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <Badge variant="outline" className="border-border font-mono text-(length:--text-nano) text-muted-foreground">
                 {documentKey}
               </Badge>
             </>
           ) : (
-            <Badge variant="outline" className="border-border font-mono text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <Badge variant="outline" className="border-border font-mono text-(length:--text-nano) text-muted-foreground">
               {documentKey}
             </Badge>
           )}
@@ -114,7 +114,7 @@ export function DocumentFrameHeader({
                   size="sm"
                   className={cn(
                     "h-auto px-1.5 py-0 text-(length:--text-micro) font-normal text-muted-foreground hover:text-foreground",
-                    revisionMenu.historicalPreview && "text-amber-700 hover:text-amber-800 dark:text-amber-300 dark:hover:text-amber-200",
+                    revisionMenu.historicalPreview && "text-(--rf-held) hover:text-(--rf-held) dark:hover:text-(--rf-held)",
                   )}
                 >
                   rev {revisionMenu.displayedRevisionNumber}
@@ -140,7 +140,7 @@ export function DocumentFrameHeader({
                             <div className="flex items-center gap-2">
                               <span className="font-medium">rev {revision.revisionNumber}</span>
                               {isCurrentRevision ? (
-                                <Badge variant="outline" className="border-border px-1.5 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <Badge variant="outline" className="border-border px-1.5 text-(length:--text-nano) text-muted-foreground">
                                   Current
                                 </Badge>
                               ) : null}

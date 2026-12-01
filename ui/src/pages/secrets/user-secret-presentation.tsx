@@ -8,9 +8,9 @@ import { Badge } from "@/components/ui/badge";
  * (company secrets use neutral/emerald tones). This keeps the two Secrets tabs
  * unmistakable at a glance, per the Phase 2 UX direction.
  */
-export const USER_SECRET_ACCENT_TEXT = "text-violet-700 dark:text-violet-300";
-export const USER_SECRET_ACCENT_BORDER = "border-violet-500/30";
-export const USER_SECRET_ACCENT_BG = "bg-violet-500/10";
+export const USER_SECRET_ACCENT_TEXT = "text-(--rf-ink-2)";
+export const USER_SECRET_ACCENT_BORDER = "border-(--rf-hairline-strong)";
+export const USER_SECRET_ACCENT_BG = "bg-(--rf-raised)";
 
 /** Small pill used to mark user-scoped rows and headers. */
 export function UserSecretChip({ className, label = "User secret" }: { className?: string; label?: string }) {
@@ -34,7 +34,7 @@ export function UserSecretChip({ className, label = "User secret" }: { className
 export function secretStatusTone(status: SecretStatus): string {
   switch (status) {
     case "active":
-      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+      return "border-(--rf-done)/30 bg-(--rf-done-bg) text-(--rf-done)";
     case "disabled":
       return "border-muted bg-muted text-muted-foreground";
     case "archived":
@@ -50,9 +50,9 @@ export type MyValueState = "set" | "not_set" | "inactive";
 export function myValueTone(state: MyValueState): string {
   switch (state) {
     case "set":
-      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+      return "border-(--rf-done)/30 bg-(--rf-done-bg) text-(--rf-done)";
     case "not_set":
-      return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300";
+      return "border-(--rf-held)/30 bg-(--rf-held-bg) text-(--rf-held)";
     case "inactive":
       return "border-muted bg-muted text-muted-foreground";
   }

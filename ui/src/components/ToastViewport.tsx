@@ -14,17 +14,17 @@ import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 const toneClasses: Record<ToastTone, string> = {
-  info: "border-sky-300 bg-sky-50 text-sky-900 dark:border-sky-500/25 dark:bg-sky-950/60 dark:text-sky-100",
-  success: "border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-500/25 dark:bg-emerald-950/60 dark:text-emerald-100",
-  warn: "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-500/25 dark:bg-amber-950/60 dark:text-amber-100",
-  error: "border-red-300 bg-red-50 text-red-900 dark:border-red-500/30 dark:bg-red-950/60 dark:text-red-100",
+  info: "border-(--rf-live)/40 bg-(--rf-live-bg) text-(--rf-live) dark:border-(--rf-live)/25 dark:bg-(--rf-live-bg)",
+  success: "border-(--rf-done)/40 bg-(--rf-done-bg) text-(--rf-done) dark:border-(--rf-done)/25 dark:bg-(--rf-done-bg)",
+  warn: "border-(--rf-held)/40 bg-(--rf-held-bg) text-(--rf-held) dark:border-(--rf-held)/25 dark:bg-(--rf-held-bg)",
+  error: "border-(--rf-failed)/40 bg-(--rf-failed-bg) text-(--rf-failed) dark:border-(--rf-failed)/30 dark:bg-(--rf-failed-bg)",
 };
 
 const toneDotClasses: Record<ToastTone, string> = {
-  info: "bg-sky-500 dark:bg-sky-400",
-  success: "bg-emerald-500 dark:bg-emerald-400",
-  warn: "bg-amber-500 dark:bg-amber-400",
-  error: "bg-red-500 dark:bg-red-400",
+  info: "bg-(--rf-live)",
+  success: "bg-(--rf-done)",
+  warn: "bg-(--rf-held)",
+  error: "bg-(--rf-failed)",
 };
 
 function AnimatedToast({

@@ -352,7 +352,7 @@ export function PluginSettings() {
                               <>
                                 <div className="flex justify-between col-span-2">
                                   <span className="text-muted-foreground flex items-center gap-1">
-                                    <AlertTriangle className="h-3 w-3 text-amber-500" />
+                                    <AlertTriangle className="h-3 w-3 text-(--rf-held)" />
                                     Crashes
                                   </span>
                                   <span className="text-xs">
@@ -471,7 +471,7 @@ export function PluginSettings() {
                             entry.level === "error"
                               ? "text-destructive"
                               : entry.level === "warn"
-                                ? "text-yellow-600 dark:text-yellow-400"
+                                ? "text-(--rf-held)"
                                 : entry.level === "debug"
                                   ? "text-muted-foreground/60"
                                   : "text-muted-foreground"
@@ -516,7 +516,7 @@ export function PluginSettings() {
                                 {check.name}
                               </span>
                               {check.passed ? (
-                                <CheckCircle className="h-4 w-4 shrink-0 text-green-500" />
+                                <CheckCircle className="h-4 w-4 shrink-0 text-(--rf-done)" />
                               ) : (
                                 <XCircle className="h-4 w-4 shrink-0 text-destructive" />
                               )}
@@ -819,7 +819,7 @@ function PluginLocalFolderRow({ pluginId, companyId, declaration, status }: Plug
         <div
           className={`rounded-md border px-3 py-2 text-sm ${
             message.type === "success"
-              ? "border-green-200 bg-green-50 text-green-700 dark:border-green-900 dark:bg-green-950/30 dark:text-green-400"
+              ? "border-(--rf-done)/40 bg-(--rf-done-bg) text-(--rf-done) dark:bg-(--rf-done-bg)"
               : "border-destructive/20 bg-destructive/10 text-destructive"
           }`}
         >
@@ -919,7 +919,7 @@ function RequirementList({
                 key={item}
                 className={`rounded border px-1.5 py-0.5 font-mono text-(length:--text-micro) ${
                   inspectionUnavailable
-                    ? "border-amber-300/60 bg-amber-50 text-amber-700 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-300"
+                    ? "border-(--rf-held)/60 bg-(--rf-held-bg) text-(--rf-held) dark:border-(--rf-held)/70 dark:bg-(--rf-held-bg)"
                     : missing
                     ? "border-destructive/30 bg-destructive/10 text-destructive"
                     : "border-border bg-muted/50 text-foreground/80"
@@ -934,7 +934,7 @@ function RequirementList({
         <p className="text-xs text-muted-foreground">None declared.</p>
       )}
       {inspectionUnavailable ? (
-        <p className="text-xs text-amber-700 dark:text-amber-300">Configured root was not inspected.</p>
+        <p className="text-xs text-(--rf-held)">Configured root was not inspected.</p>
       ) : missingItems.length > 0 ? (
         <p className="text-xs text-destructive">{missingLabel}: {missingItems.join(", ")}</p>
       ) : null}
@@ -1105,7 +1105,7 @@ function PluginConfigForm({ pluginId, companyId, schema, initialValues, needsIni
         <div
           className={`text-sm p-2 rounded border ${
             saveMessage.type === "success"
-              ? "text-green-700 bg-green-50 border-green-200 dark:text-green-400 dark:bg-green-950/30 dark:border-green-900"
+              ? "text-(--rf-done) bg-(--rf-done-bg) border-(--rf-done)/40 dark:bg-(--rf-done-bg)"
               : "text-destructive bg-destructive/10 border-destructive/20"
           }`}
         >
@@ -1117,7 +1117,7 @@ function PluginConfigForm({ pluginId, companyId, schema, initialValues, needsIni
         <div
           className={`text-sm p-2 rounded border ${
             testResult.type === "success"
-              ? "text-green-700 bg-green-50 border-green-200 dark:text-green-400 dark:bg-green-950/30 dark:border-green-900"
+              ? "text-(--rf-done) bg-(--rf-done-bg) border-(--rf-done)/40 dark:bg-(--rf-done-bg)"
               : "text-destructive bg-destructive/10 border-destructive/20"
           }`}
         >
@@ -1223,14 +1223,14 @@ function formatTimestamp(epochMs: number): string {
 function JobStatusDot({ status }: { status: string }) {
   const colorClass =
     status === "success" || status === "succeeded"
-      ? "bg-green-500"
+      ? "bg-(--rf-done)"
       : status === "failed"
-        ? "bg-red-500"
+        ? "bg-(--rf-failed)"
         : status === "running"
-          ? "bg-blue-500 animate-pulse"
+          ? "bg-(--rf-live) animate-pulse"
           : status === "cancelled"
             ? "bg-gray-400"
-            : "bg-amber-500"; // queued, pending
+            : "bg-(--rf-held)"; // queued, pending
   return (
     <span
       className={`inline-block h-2 w-2 rounded-full shrink-0 ${colorClass}`}
@@ -1245,12 +1245,12 @@ function JobStatusDot({ status }: { status: string }) {
 function DeliveryStatusDot({ status }: { status: string }) {
   const colorClass =
     status === "processed" || status === "success"
-      ? "bg-green-500"
+      ? "bg-(--rf-done)"
       : status === "failed"
-        ? "bg-red-500"
+        ? "bg-(--rf-failed)"
         : status === "received"
-          ? "bg-blue-500"
-          : "bg-amber-500"; // pending
+          ? "bg-(--rf-live)"
+          : "bg-(--rf-held)"; // pending
   return (
     <span
       className={`inline-block h-2 w-2 rounded-full shrink-0 ${colorClass}`}

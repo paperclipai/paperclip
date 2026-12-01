@@ -55,7 +55,7 @@ const TREE_ROW_HEIGHT_CLASS = "min-h-9";
 
 const fileTreeToneClass: Record<FileTreeTone, string | undefined> = {
   default: undefined,
-  warning: "bg-amber-500/5 text-amber-700 dark:text-amber-300",
+  warning: "bg-(--rf-held-bg) text-(--rf-held)",
   error: "bg-destructive/5 text-destructive",
   muted: "opacity-50",
 };
@@ -504,7 +504,7 @@ export function FileTree({
             {badge && (
               <Badge variant="ghost"
                 className={cn(
-                  "ml-3 text-(length:--text-nano) uppercase tracking-wide",
+  "ml-3 text-(length:--text-nano)",
                   statusBadge[badge.status] ?? statusBadgeDefault,
                 )}
                 title={badge.tooltip}

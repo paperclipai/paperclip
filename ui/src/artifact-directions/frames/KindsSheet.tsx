@@ -22,7 +22,7 @@ const KIND_GROUP: LabGroup = {
   artifacts: KIND_SPECIMENS,
 };
 
-const LABEL = "font-mono text-(length:--text-nano) uppercase tracking-(--tracking-label) text-muted-foreground";
+const LABEL = "font-mono text-(length:--text-nano) text-muted-foreground";
 
 function Unit({ title, slot, note, children }: { title: string; slot: string; note?: string; children: ReactNode }) {
   return (

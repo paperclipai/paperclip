@@ -44,7 +44,7 @@ describe("routine form saving", () => {
 
   it("says what a partly finished save saved and what it did not", () => {
     expect(new PartialRoutineSaveError(["details", "schedule"], "responsibility", new Error("Not allowed")).message)
-      .toBe("Saved the routine’s details and the schedule, but the responsibility couldn’t be updated (Not allowed). Save again to finish.");
+      .toBe("Saved the loop’s details and the schedule, but the responsibility couldn’t be updated (Not allowed). Save again to finish.");
   });
 
   it("moves the direct responsibility link", async () => {
@@ -105,9 +105,9 @@ describe("responsibility choices", () => {
 describe("routine status copy", () => {
   it("names what a paused or draft routine skips", () => {
     expect(routinePausedNotice({ state: "active", hasWebhooks: true, hasSchedule: true })).toBeNull();
-    expect(routinePausedNotice({ state: "paused", hasWebhooks: true, hasSchedule: true })).toBe("Scheduled runs are skipped and webhook events are ignored until this routine is on.");
-    expect(routinePausedNotice({ state: "draft", hasWebhooks: true, hasSchedule: false })).toBe("Webhook events are ignored until this routine is on. The sending app gets an error.");
-    expect(routinePausedNotice({ state: "paused", hasWebhooks: false, hasSchedule: true })).toBe("Scheduled runs are skipped until this routine is on.");
+    expect(routinePausedNotice({ state: "paused", hasWebhooks: true, hasSchedule: true })).toBe("Scheduled runs are skipped and webhook events are ignored until this loop is on.");
+    expect(routinePausedNotice({ state: "draft", hasWebhooks: true, hasSchedule: false })).toBe("Webhook events are ignored until this loop is on. The sending app gets an error.");
+    expect(routinePausedNotice({ state: "paused", hasWebhooks: false, hasSchedule: true })).toBe("Scheduled runs are skipped until this loop is on.");
     expect(routinePausedNotice({ state: "paused", hasWebhooks: false, hasSchedule: false })).toBeNull();
   });
 

@@ -176,7 +176,7 @@ export function SidebarStarredProjects() {
                     {unstarPending ? (
                       <Loader2 className="size-4 motion-safe:animate-spin" />
                     ) : (
-                      <Star className="size-4 fill-amber-500 text-amber-500" />
+                      <Star className="size-4 fill-(--rf-held) text-(--rf-held)" />
                     )}
                     <span>Remove from starred</span>
                   </DropdownMenuItem>

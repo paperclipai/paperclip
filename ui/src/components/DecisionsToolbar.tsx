@@ -172,7 +172,7 @@ function FilterMenu({
   return (
     <div className="max-h-(--sz-70vh) overflow-y-auto">
       <div className="flex items-center justify-between px-3 py-2">
-        <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Filter</span>
+  <span className="text-xs font-semibold text-muted-foreground">Filter</span>
         {hasActive && (
           <button
             type="button"
@@ -256,7 +256,7 @@ function FilterMenu({
 function FilterSection({ title, children }: { title: string; children: ReactNode }) {
   return (
     <div className="border-t border-border/60 px-2 py-1.5">
-      <p className="px-1 pb-1 text-(length:--text-nano) font-medium uppercase tracking-wide text-muted-foreground">
+  <p className="px-1 pb-1 text-(length:--text-nano) font-medium text-muted-foreground">
         {title}
       </p>
       <div className="space-y-0.5">{children}</div>

@@ -33,7 +33,7 @@ export function RoutineAuditActivity({
   if (activityView.kind === "loading" || activityView.kind === "reconnecting") {
     return (
       <div className="border-y border-border py-14 text-center text-sm text-muted-foreground">
-        Loading routine activity…
+        Loading loop activity…
       </div>
     );
   }
@@ -42,7 +42,7 @@ export function RoutineAuditActivity({
     return (
       <QueryErrorState
         error={activityView.error}
-        action="load routine activity"
+        action="load loop activity"
         onRetry={activityView.retry}
         retrying={activityView.isFetching}
       />
@@ -51,11 +51,11 @@ export function RoutineAuditActivity({
 
   const events = activityView.data ?? [];
   if (events.length === 0) {
-    return <EmptyState icon={Activity} message="No routine activity yet." />;
+    return <EmptyState icon={Activity} message="No loop activity yet." />;
   }
 
   return (
-    <div className="border-y border-border" aria-label="Routine activity">
+    <div className="border-y border-border" aria-label="Loop activity">
       {events.map((event) => (
         <RoutineActivityRow key={event.id} event={event} />
       ))}

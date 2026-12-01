@@ -39,13 +39,13 @@ export function ResponsibilityWhatsMoving({ responsibility, agentsById, now, not
         <h2 id="moving-summary-heading" className="text-base font-semibold text-foreground">What's moving</h2>
         {rollup.workSummary.length === 0 ? (
           <p className="text-sm text-muted-foreground">
-            Nothing to report yet. Once projects, tasks or routines are filed here, what they need shows up here.
+            Nothing to report yet. Once projects, tasks or loops are filed here, what they need shows up here.
           </p>
         ) : (
           <Card elevation="low" className="gap-5 px-5 py-4">
             {attention.length > 0 ? (
               <div className="flex flex-col gap-2" data-signal-group="attention">
-                <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Needs attention</h3>
+  <h3 className="text-xs font-semibold text-muted-foreground">Needs attention</h3>
                 <WorkSignalList signals={attention} responsibilityHref={() => STATUS_ANCHOR} />
               </div>
             ) : (
@@ -53,7 +53,7 @@ export function ResponsibilityWhatsMoving({ responsibility, agentsById, now, not
             )}
             {moving.length > 0 ? (
               <div className="flex flex-col gap-2" data-signal-group="moving">
-                <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Everything else</h3>
+  <h3 className="text-xs font-semibold text-muted-foreground">Everything else</h3>
                 <WorkSignalList signals={moving} responsibilityHref={() => STATUS_ANCHOR} />
               </div>
             ) : null}
@@ -74,7 +74,7 @@ export function ResponsibilityWhatsMoving({ responsibility, agentsById, now, not
             </ul>
           </Card>
         ) : (
-          <p className="text-sm text-muted-foreground">No open projects, tasks or routines are filed here.</p>
+          <p className="text-sm text-muted-foreground">No open projects, tasks or loops are filed here.</p>
         )}
         {work.finished > 0 || responsibility.tasksTruncated ? (
           <p className="text-xs text-muted-foreground">

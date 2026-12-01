@@ -18,7 +18,7 @@ export function webhookAgentInstructions(
   signingMode: WebhookInstructionSigningMode = "app_webhook",
 ) {
   const common = [
-    `Connect the sending app to the Paperclip routine ${JSON.stringify(routineTitle)}.`,
+    `Connect the sending app to the Paperclip loop ${JSON.stringify(routineTitle)}.`,
     `Webhook URL: ${webhookUrl}`,
     "Send an HTTP POST request with a JSON object as the body (not an array or string).",
     "Content-Type: application/json",
@@ -30,7 +30,7 @@ export function webhookAgentInstructions(
           "Use the webhook URL above as Payload URL and select application/json as Content type.",
           `Secret: ${webhookSecret}`,
           "Paste this value into GitHub’s Secret field. GitHub signs requests with X-Hub-Signature-256; do not use Bearer authentication.",
-          "Select the events that should start this routine, enable the webhook, and save.",
+          "Select the events that should start this loop, enable the webhook, and save.",
           "To check the connection, open Recent Deliveries and redeliver an event.",
         ]
       : signingMode === "none"
@@ -55,9 +55,9 @@ export function webhookAgentInstructions(
           ...(signingMode === "fireflies_hmac" ? [] : [
             `For apps with custom headers, use Authorization: Bearer ${webhookSecret}`,
           ]),
-          "Subscribe only to the events that should start this routine. Public services need a publicly reachable HTTPS URL.",
+          "Subscribe only to the events that should start this loop. Public services need a publicly reachable HTTPS URL.",
           "In the sending app, add a webhook using this URL, POST method, JSON body, and headers, then save it.",
-          "Send a unique Idempotency-Key header for each event and reuse it on retries, so retrying a setup test after activation cannot start the routine.",
+          "Send a unique Idempotency-Key header for each event and reuse it on retries, so retrying a setup test after activation cannot start the loop.",
           'Example JSON body: {"event":"deployment.completed","environment":"production"}',
           "To check the connection, send a test event from the app or perform the action that triggers a delivery.",
         ];
@@ -67,11 +67,11 @@ export function webhookAgentInstructions(
     "The webhook in Paperclip shows whether the event arrived and authentication passed.",
     ...(setupPending
       ? [
-          "During setup, deliveries only test the connection. They do not start the routine or create a task.",
+          "During setup, deliveries only test the connection. They do not start the loop or create a task.",
           "Finish in Paperclip to enable this webhook for future events. Test events are not replayed.",
         ]
       : [
-          "This webhook is enabled. Deliveries can start the routine and create tasks.",
+          "This webhook is enabled. Deliveries can start the loop and create tasks.",
         ]),
     signingMode === "none"
       ? "Store the URL securely; do not put it in source control or logs."

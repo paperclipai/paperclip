@@ -101,7 +101,7 @@ export function describeUnavailable(reason: string): { title: string; body: stri
     };
   }
   return {
-    icon: <AlertTriangle aria-hidden="true" className="h-5 w-5 text-amber-500" />,
+    icon: <AlertTriangle aria-hidden="true" className="h-5 w-5 text-(--rf-held)" />,
     title: "Workspace unavailable",
     body: "These workspace files can't be browsed right now.",
   };
@@ -1042,7 +1042,7 @@ export function WorkspaceFileBrowser({
   } else if (listKind === "error" || (changedFilesTemporarilyUnavailable && !data)) {
     body = (
       <StateMessage
-        icon={<AlertTriangle aria-hidden="true" className="h-5 w-5 text-amber-500" />}
+        icon={<AlertTriangle aria-hidden="true" className="h-5 w-5 text-(--rf-held)" />}
         title={changedFilesTemporarilyUnavailable ? "Changed files temporarily unavailable" : "Couldn't load files"}
         body={
           changedFilesTemporarilyUnavailable

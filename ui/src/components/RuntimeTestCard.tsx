@@ -96,7 +96,7 @@ export function RuntimeTestCard({
           className={cn(
             "flex size-9 shrink-0 items-center justify-center rounded-full bg-muted",
             state === "pass"
-              ? "text-green-600 dark:text-green-400"
+              ? "text-(--rf-done)"
               : state === "fail"
                 ? "text-destructive"
                 : "text-muted-foreground",

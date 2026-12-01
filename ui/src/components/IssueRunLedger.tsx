@@ -99,37 +99,37 @@ type LivenessCopy = {
 const LIVENESS_COPY: Record<RunLivenessState, LivenessCopy> = {
   completed: {
     label: "Completed",
-    tone: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+    tone: "border-(--rf-done)/30 bg-(--rf-done-bg) text-(--rf-done)",
     description: "Task reached a terminal state.",
   },
   advanced: {
     label: "Advanced",
-    tone: "border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300",
+    tone: "border-(--rf-live)/30 bg-(--rf-live-bg) text-(--rf-live)",
     description: "Run produced concrete evidence of progress.",
   },
   plan_only: {
     label: "Plan only",
-    tone: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    tone: "border-(--rf-held)/30 bg-(--rf-held-bg) text-(--rf-held)",
     description: "Run described future work without concrete action evidence.",
   },
   empty_response: {
     label: "Empty response",
-    tone: "border-orange-500/30 bg-orange-500/10 text-orange-700 dark:text-orange-300",
+    tone: "border-(--rf-held)/30 bg-(--rf-held-bg) text-(--rf-held)",
     description: "Run finished without useful output.",
   },
   blocked: {
     label: "Blocked",
-    tone: "border-yellow-500/30 bg-yellow-500/10 text-yellow-700 dark:text-yellow-300",
+    tone: "border-(--rf-held)/30 bg-(--rf-held-bg) text-(--rf-held)",
     description: "Run or task declared a blocker.",
   },
   failed: {
     label: "Failed",
-    tone: "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300",
+    tone: "border-(--rf-failed)/30 bg-(--rf-failed-bg) text-(--rf-failed)",
     description: "Run ended unsuccessfully.",
   },
   needs_followup: {
     label: "Needs follow-up",
-    tone: "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+    tone: "border-(--rf-live)/30 bg-(--rf-live-bg) text-(--rf-live)",
     description:
       "Run produced useful output but did not prove concrete progress.",
   },
@@ -143,7 +143,7 @@ const PENDING_LIVENESS_COPY: LivenessCopy = {
 
 const RETRY_PENDING_LIVENESS_COPY: LivenessCopy = {
   label: "Retry pending",
-  tone: "border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300",
+  tone: "border-(--rf-live)/30 bg-(--rf-live-bg) text-(--rf-live)",
   description: "Paperclip queued an automatic retry that has not started yet.",
 };
 
@@ -170,15 +170,15 @@ const RUN_OUTPUT_SILENCE_COPY: Partial<
 > = {
   suspicious: {
     label: "Output silence",
-    tone: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    tone: "border-(--rf-held)/30 bg-(--rf-held-bg) text-(--rf-held)",
   },
   critical: {
     label: "Critical silence",
-    tone: "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300",
+    tone: "border-(--rf-failed)/30 bg-(--rf-failed-bg) text-(--rf-failed)",
   },
   snoozed: {
     label: "Silence snoozed",
-    tone: "border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300",
+    tone: "border-(--rf-live)/30 bg-(--rf-live-bg) text-(--rf-live)",
   },
 };
 
@@ -738,8 +738,8 @@ export function IssueRunLedgerContent({
           className={cn(
             "rounded-md border px-3 py-2 text-xs",
             latestSilentRun.outputSilence.level === "critical"
-              ? "border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200"
-              : "border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-200",
+              ? "border-(--rf-failed)/30 bg-(--rf-failed-bg) text-(--rf-failed)"
+              : "border-(--rf-held)/30 bg-(--rf-held-bg) text-(--rf-held)",
           )}
         >
           <p className="font-medium">
@@ -826,7 +826,7 @@ export function IssueRunLedgerContent({
             </div>
           ) : null}
           {watchdogDecisionError ? (
-            <p className="mt-2 rounded-md border border-red-500/30 bg-red-500/10 px-2 py-1 text-(length:--text-micro) text-red-900 dark:text-red-200">
+            <p className="mt-2 rounded-md border border-(--rf-failed)/30 bg-(--rf-failed-bg) px-2 py-1 text-(length:--text-micro) text-(--rf-failed)">
               {watchdogDecisionError}
             </p>
           ) : null}
@@ -896,8 +896,8 @@ export function IssueRunLedgerContent({
                     {statusLabel(run.status)}
                   </span>
                   {run.isLive && !isWaitingToStart(run) ? (
-                    <span className="inline-flex items-center gap-1 rounded-md border border-blue-500/30 bg-blue-500/10 px-1.5 py-0.5 text-(length:--text-micro) text-blue-700 dark:text-blue-300">
-                      <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />
+                    <span className="inline-flex items-center gap-1 rounded-md border border-(--rf-live)/30 bg-(--rf-live-bg) px-1.5 py-0.5 text-(length:--text-micro) text-(--rf-live)">
+                      <span className="h-1.5 w-1.5 rounded-full bg-(--rf-live)" />
                       live
                     </span>
                   ) : null}
@@ -916,7 +916,7 @@ export function IssueRunLedgerContent({
                     {liveness.label}
                   </span>
                   {exhausted ? (
-                    <span className="rounded-md border border-red-500/30 bg-red-500/10 px-1.5 py-0.5 text-(length:--text-micro) font-medium text-red-700 dark:text-red-300">
+                    <span className="rounded-md border border-(--rf-failed)/30 bg-(--rf-failed-bg) px-1.5 py-0.5 text-(length:--text-micro) font-medium text-(--rf-failed)">
                       Exhausted
                     </span>
                   ) : null}

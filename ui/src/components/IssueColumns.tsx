@@ -126,7 +126,7 @@ export function IssueColumnPicker({
       <DropdownMenuContent align="end" className="w-(--sz-300px) rounded-xl border-border/70 p-1.5 shadow-xl shadow-black/10">
         <DropdownMenuLabel className="px-2 pb-1 pt-1.5">
           <div className="space-y-1">
-            <div className="text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="text-(length:--text-nano) font-semibold text-muted-foreground">
               Desktop task rows
             </div>
             <div className="text-sm font-medium text-foreground">
@@ -228,22 +228,22 @@ export function InboxIssueMetaLeading({
         <Badge variant="ghost"
           className={cn(
             "px-1.5 sm:gap-1.5 sm:px-2",
-            "bg-blue-500/10",
+            "bg-(--rf-live-bg)",
           )}
         >
           <span className="relative flex h-2 w-2">
-            <span className="absolute inline-flex h-full w-full animate-pulse rounded-full bg-blue-400 opacity-75" />
+            <span className="absolute inline-flex h-full w-full animate-pulse rounded-full bg-(--rf-live) opacity-75" />
             <span
               className={cn(
                 "relative inline-flex h-2 w-2 rounded-full",
-                "bg-blue-500",
+                "bg-(--rf-live)",
               )}
             />
           </span>
           <span
             className={cn(
               "hidden text-(length:--text-micro) font-medium sm:inline",
-              "text-blue-600 dark:text-blue-400",
+              "text-(--rf-live)",
             )}
           >
             Live

@@ -184,6 +184,9 @@ function NewTaskStory({
           <p>Task created</p>
           <MarkdownBody>{String(submitted.description ?? submitted.title)}</MarkdownBody>
           <p>Mode: {String(submitted.workMode)}</p>
+          <p>Name: {String(submitted.title ?? "From description")}</p>
+          <p>Status: {String(submitted.status)}</p>
+          <p>Priority: {String(submitted.priority)}</p>
           <p>Worktrees: {String(submitted.executionWorkspacePreference ?? "Project default")}</p>
           <p>Checkout: {String(submitted.projectWorkspaceId ?? "None")}</p>
           {submitted.executionWorkspaceId ? <p>Reused: {String(submitted.executionWorkspaceId)}</p> : null}
@@ -206,7 +209,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "The production new-task dialog renders TaskChatComposer. An inset bar shared with queued messages holds the colored project picker and, for projects with isolation enabled, Worktrees. Choose a new worktree or reuse a project worktree. The shared editor supports agent, person, project, and task mentions plus skill and routine slash-command chips. Agent mentions show the agent's current avatar. The editor, add menu, work modes, assignee/model/effort picker, and send button are shared with task chat. Creation is mocked locally; no agents run.",
+          "The production new-task dialog renders TaskChatComposer as one floating composer: an optional task name (Enter or Down moves to the description, Cmd+Enter creates), the description editor, then a row of quiet property chips for status, priority, project and, for projects with isolation enabled, Worktrees. Choose a new worktree or reuse a project worktree. The send button shows its Cmd+Enter shortcut. The shared editor supports agent, person, project, and task mentions plus skill and routine slash-command chips. Agent mentions show the agent's current avatar. The editor, add menu, work modes, assignee/model/effort picker, and send button are shared with task chat. Creation is mocked locally; no agents run.",
       },
     },
     paperclip: {
@@ -582,5 +585,26 @@ export const ScreenDragOver: Story = {
     transfer.items.add(new File(["image"], "screenshot.png", { type: "image/png" }));
     document.body.dispatchEvent(new DragEvent("dragenter", { bubbles: true, cancelable: true, dataTransfer: transfer }));
     await waitFor(() => expect(page.getByTestId("composer-file-drop-overlay")).toBeVisible());
+  },
+};
+
+/** Name first, then properties as chips; Cmd+Enter from the name creates the task. */
+export const NameAndProperties: Story = {
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    const name = await page.findByRole("textbox", { name: "Task title" });
+    await waitFor(() => expect(name).toHaveFocus());
+    await userEvent.type(name, "Fix the sign-in redirect");
+    await userEvent.click(page.getByRole("button", { name: "Status: Todo" }));
+    await userEvent.click(await page.findByRole("menuitemradio", { name: /In progress/i }));
+    await userEvent.click(page.getByRole("button", { name: "Priority: not set" }));
+    await userEvent.click(await page.findByRole("menuitemradio", { name: /High/ }));
+    await expect(page.getByRole("button", { name: "Priority: High" })).toBeVisible();
+    await userEvent.click(name);
+    await userEvent.keyboard("{Meta>}{Enter}{/Meta}");
+    const receipt = await page.findByRole("status");
+    await expect(receipt).toHaveTextContent("Name: Fix the sign-in redirect");
+    await expect(receipt).toHaveTextContent("Status: in_progress");
+    await expect(receipt).toHaveTextContent("Priority: high");
   },
 };

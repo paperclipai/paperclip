@@ -87,7 +87,6 @@ import {
 } from "../lib/inboxArchiveCache";
 import { EmptyState } from "../components/EmptyState";
 import { CollectionToolbar, type CollectionToolbarProps } from "../components/CollectionToolbar";
-import { IssueGroupHeader } from "../components/IssueGroupHeader";
 import { PageSkeleton } from "../components/PageSkeleton";
 import {
   InboxIssueMetaLeading,
@@ -98,13 +97,28 @@ import {
   issueTrailingColumns,
 } from "../components/IssueColumns";
 import { IssueFiltersPopover } from "../components/IssueFiltersPopover";
-import { InboxArchiveButton, IssueRow } from "../components/IssueRow";
+import { InboxArchiveButton } from "../components/IssueRow";
+import {
+  InboxDateLabel,
+  InboxGroupHeader as InboxGroupLabel,
+  InboxKeyHints,
+  InboxNothingNeedsYou,
+  InboxPageHead,
+  InboxPriorityBars,
+  InboxQuietEmpty,
+  InboxRow,
+  InboxSectionDivider,
+  InboxTabBar,
+  inboxRowLinkClassName,
+  type InboxKeyHint,
+  type InboxRowTone,
+} from "../components/inbox-symphony/InboxSymphony";
 import { BlockedInboxView } from "../components/BlockedInboxView";
 import { SwipeToArchive } from "../components/SwipeToArchive";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { Inbox as LegacyInbox } from "./LegacyInbox";
 
-import { StatusIcon } from "../components/StatusIcon";
+import { StatusIcon, getStatusIconLabel } from "../components/StatusIcon";
 import { cn } from "../lib/utils";
 import { StatusBadge } from "../components/StatusBadge";
 import { approvalLabel, defaultTypeIcon, typeIcon } from "../components/ApprovalPayload";
@@ -119,7 +133,6 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Separator } from "@/components/ui/separator";
-import { Tabs } from "@/components/ui/tabs";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Inbox as InboxIcon,
@@ -137,7 +150,6 @@ import {
   ListTree,
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
-import { PageTabBar } from "../components/PageTabBar";
 import type { Approval, HeartbeatRun, InboxMineSnapshot, Issue, JoinRequest } from "@paperclipai/shared";
 import {
   ACTIONABLE_APPROVAL_STATUSES,
@@ -376,11 +388,50 @@ function InboxRowSurface({ selected, children }: { selected: boolean; children: 
   return <div className={cn(selected && "rounded-lg bg-accent/50")}>{children}</div>;
 }
 
+const INTERRUPTION_USER_ACTION_LABEL: Record<string, string> = {
+  approval: "Approval required",
+  question: "Respond to the pending question",
+  reconnect: "Reconnect account",
+  provider_billing: "Review provider billing and usage",
+  assign_agent: "Assign an agent",
+  choose_model: "Choose a supported model",
+  resume: "Work is paused",
+  budget: "Budget limit reached",
+  project_access: "Agent needs project access",
+  confirm_owner_stop: "Confirm the previous server stopped",
+  confirm_run_stopped: "Confirm the previous run stopped",
+  unblock: "The agent needs your help",
+};
+
+function capitalizeFirst(value: string): string {
+  return value ? value.charAt(0).toUpperCase() + value.slice(1) : value;
+}
+
+/** Quiet hover-revealed dismiss control, used by rows that cannot be archived. */
+function InboxDismissButton({ onDismiss, label = "Dismiss" }: { onDismiss: () => void; label?: string }) {
+  return (
+    <button
+      type="button"
+      data-slot="icon-button"
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onDismiss();
+      }}
+      className="flex size-7 items-center justify-center rounded-md text-muted-foreground transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 sm:pointer-fine:opacity-0"
+      aria-label={label}
+      title={label}
+    >
+      <X className="size-3.5" aria-hidden="true" />
+    </button>
+  );
+}
+
 export function FailedRunInboxRow({
   run,
   issueById,
   agentName: linkedAgentName,
-  issueLinkState,
+  issueLinkState: _issueLinkState,
   onDismiss,
   onRetry,
   isRetrying,
@@ -415,131 +466,54 @@ export function FailedRunInboxRow({
     : interruption?.state === "working" ? "Thinking"
     : interruption?.state === "retry_scheduled" ? `Trying again in ${retrySeconds}s…`
       : interruption?.state === "failed" ? "Couldn’t finish this attempt. Your message is saved."
-        : interruption?.state === "waiting_for_user" ? ({
-          approval: "Approval required", question: "Respond to the pending question", reconnect: "Reconnect account", provider_billing: "Review provider billing and usage", assign_agent: "Assign an agent", choose_model: "Choose a supported model",
-          resume: "Work is paused", budget: "Budget limit reached",
-          project_access: "Agent needs project access",
-          confirm_owner_stop: "Confirm the previous server stopped",
-          confirm_run_stopped: "Confirm the previous run stopped",
-          unblock: "The agent needs your help",
-        }[interruption.userAction ?? "resume"]) : runFailureMessage(run);
+        : interruption?.state === "waiting_for_user"
+          ? INTERRUPTION_USER_ACTION_LABEL[interruption.userAction ?? "resume"] ?? INTERRUPTION_USER_ACTION_LABEL.resume
+          : runFailureMessage(run);
   const retryAvailable = !interruption || (interruption.canRetry && interruption.retryAction !== "move_forward");
-  const showUnreadSlot = unreadState !== null;
-  const showUnreadDot = unreadState === "visible" || unreadState === "fading";
+  const tone: InboxRowTone = isRetrying || interruption?.state === "working"
+    ? "live"
+    : interruption?.state === "waiting_for_user"
+      ? "held"
+      : interruption?.state === "retry_scheduled"
+        ? "muted"
+        : "failed";
+  const identifier = issue ? issue.identifier ?? issue.id.slice(0, 8) : null;
+  const href = issueId ? `/issues/${issueId}` : `/agents/${run.agentId}/runs/${run.id}`;
+  const title = issue ? issue.title : "Failed run";
 
   return (
-    <div className={cn(
-      "group py-2.5 pl-4 pr-2 sm:py-2",
-      className,
-    )}>
-      <div className="flex items-start gap-2 sm:items-center">
-        {showUnreadSlot ? (
-          <span className="hidden sm:inline-flex h-4 w-4 shrink-0 items-center justify-center self-center">
-            {showUnreadDot ? (
-              <button
-                type="button"
-                onClick={onMarkRead}
-                className={cn(
-                  "inline-flex h-4 w-4 items-center justify-center rounded-full transition-colors",
-                  "hover:bg-blue-500/20",
-                )}
-                aria-label="Mark as read"
-              >
-                <span className={cn(
-                  "block h-2 w-2 rounded-full transition-opacity duration-300",
-                  "bg-blue-600 dark:bg-blue-400",
-                  unreadState === "fading" ? "opacity-0" : "opacity-100",
-                )} />
-              </button>
-            ) : (
-              <span className="inline-flex h-4 w-4" aria-hidden="true" />
-            )}
-          </span>
-        ) : null}
-        <Link
-          to={issueId ? `/issues/${issueId}` : `/agents/${run.agentId}/runs/${run.id}`}
-          className={cn(
-            "flex min-w-0 flex-1 items-start gap-2 no-underline text-inherit transition-colors",
-            selected ? "hover:bg-transparent" : "hover:bg-accent/50",
-          )}
-        >
-          {!showUnreadSlot && <span className="hidden h-2 w-2 shrink-0 sm:inline-flex" aria-hidden="true" />}
-          <span className="hidden h-3.5 w-3.5 shrink-0 sm:inline-flex" aria-hidden="true" />
-          <span className="mt-0.5 shrink-0 rounded-md bg-red-500/20 p-1.5 sm:mt-0">
-            <XCircle className="h-4 w-4 text-red-600 dark:text-red-400" />
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="line-clamp-2 text-sm font-medium sm:truncate sm:line-clamp-none">
-              {issue ? (
-                <>
-                  <span className="font-mono text-muted-foreground mr-1.5">
-                    {issue.identifier ?? issue.id.slice(0, 8)}
-                  </span>
-                  {issue.title}
-                </>
-              ) : (
-                <>Failed run{linkedAgentName ? ` — ${linkedAgentName}` : ""}</>
-              )}
-            </span>
-            <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-              {!interruption && <StatusBadge status={run.status} />}
-              {linkedAgentName && issue ? <span>{linkedAgentName}</span> : null}
-              <span className="truncate max-w-(--sz-300px)">{displayError}</span>
-              <span>{timeAgo(run.createdAt)}</span>
-            </span>
-          </span>
+    <InboxRow
+      className={className}
+      data-selected={selected ? "true" : undefined}
+      link={(
+        <Link to={href} className={inboxRowLinkClassName}>
+          <span className="sr-only">Open {identifier ? `${identifier}: ` : ""}{title}</span>
         </Link>
-        <div className="hidden shrink-0 items-center gap-2 sm:flex">
-          {onArchive ? (
-            <InboxArchiveButton onArchive={onArchive} disabled={archiveDisabled} />
+      )}
+      unread={unreadState}
+      onMarkRead={onMarkRead}
+      tile={<XCircle className="size-3.5 text-(--rf-failed)" aria-hidden="true" />}
+      tileLabel="Failed run"
+      who={linkedAgentName ?? "Agent"}
+      ctx={identifier}
+      title={title}
+      meta={!interruption ? <StatusBadge status={run.status} /> : undefined}
+      preview={displayError}
+      previewTone={tone}
+      actions={(
+        <>
+          {onArchive ? <InboxArchiveButton iconOnly onArchive={onArchive} disabled={archiveDisabled} /> : null}
+          {unreadState === null ? <InboxDismissButton onDismiss={onDismiss} /> : null}
+          {retryAvailable ? (
+            <Button type="button" variant="outline" size="sm" onClick={onRetry} disabled={isRetrying}>
+              <RotateCcw className="size-3.5" aria-hidden="true" />
+              {isRetrying ? "Thinking" : "Retry"}
+            </Button>
           ) : null}
-          {retryAvailable && <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-8 shrink-0 px-2.5"
-            onClick={onRetry}
-            disabled={isRetrying}
-          >
-            <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
-            {isRetrying ? "Thinking" : "Retry"}
-          </Button>}
-          {!showUnreadSlot && (
-            <button
-              type="button"
-              onClick={onDismiss}
-              className="rounded-md p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100"
-              aria-label="Dismiss"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          )}
-        </div>
-      </div>
-      <div className="mt-3 flex gap-2 sm:hidden">
-        {retryAvailable && <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="h-8 shrink-0 px-2.5"
-          onClick={onRetry}
-          disabled={isRetrying}
-        >
-          <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
-          {isRetrying ? "Thinking" : "Retry"}
-        </Button>}
-        {!showUnreadSlot && (
-          <button
-            type="button"
-            onClick={onDismiss}
-            className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-            aria-label="Dismiss"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        )}
-      </div>
-    </div>
+        </>
+      )}
+      time={timeAgo(run.createdAt)}
+    />
   );
 }
 
@@ -570,115 +544,43 @@ function ApprovalInboxRow({
 }) {
   const Icon = typeIcon[approval.type] ?? defaultTypeIcon;
   const label = approvalLabel(approval.type, approval.payload as Record<string, unknown> | null);
-  const showResolutionButtons =
-    approval.type !== "budget_override_required" &&
-    ACTIONABLE_APPROVAL_STATUSES.has(approval.status);
-  const showUnreadSlot = unreadState !== null;
-  const showUnreadDot = unreadState === "visible" || unreadState === "fading";
+  const actionable = ACTIONABLE_APPROVAL_STATUSES.has(approval.status);
+  const showResolutionButtons = approval.type !== "budget_override_required" && actionable;
 
   return (
-    <div className={cn(
-      "group py-2.5 pl-4 pr-2 sm:py-2",
-      className,
-    )}>
-      <div className="flex items-start gap-2 sm:items-center">
-        {showUnreadSlot ? (
-          <span className="hidden sm:inline-flex h-4 w-4 shrink-0 items-center justify-center self-center">
-            {showUnreadDot ? (
-              <button
-                type="button"
-                onClick={onMarkRead}
-                className={cn(
-                  "inline-flex h-4 w-4 items-center justify-center rounded-full transition-colors",
-                  "hover:bg-blue-500/20",
-                )}
-                aria-label="Mark as read"
-              >
-                <span className={cn(
-                  "block h-2 w-2 rounded-full transition-opacity duration-300",
-                  "bg-blue-600 dark:bg-blue-400",
-                  unreadState === "fading" ? "opacity-0" : "opacity-100",
-                )} />
-              </button>
-            ) : (
-              <span className="inline-flex h-4 w-4" aria-hidden="true" />
-            )}
-          </span>
-        ) : null}
-        <Link
-          to={`/approvals/${approval.id}`}
-          className={cn(
-            "flex min-w-0 flex-1 items-start gap-2 no-underline text-inherit transition-colors",
-            selected ? "hover:bg-transparent" : "hover:bg-accent/50",
-          )}
-        >
-          {!showUnreadSlot && <span className="hidden h-2 w-2 shrink-0 sm:inline-flex" aria-hidden="true" />}
-          <span className="hidden h-3.5 w-3.5 shrink-0 sm:inline-flex" aria-hidden="true" />
-          <span className="mt-0.5 shrink-0 rounded-md bg-muted p-1.5 sm:mt-0">
-            <Icon className="h-4 w-4 text-muted-foreground" />
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="line-clamp-2 text-sm font-medium sm:truncate sm:line-clamp-none">
-              {label}
-            </span>
-            <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-              <span className="capitalize">{approvalStatusLabel(approval.status)}</span>
-              {requesterName ? <span>requested by {requesterName}</span> : null}
-              <span>updated {timeAgo(approval.updatedAt)}</span>
-            </span>
-          </span>
+    <InboxRow
+      className={className}
+      data-selected={selected ? "true" : undefined}
+      link={(
+        <Link to={`/approvals/${approval.id}`} className={inboxRowLinkClassName}>
+          <span className="sr-only">Open approval: {label}</span>
         </Link>
-        {(onArchive || showResolutionButtons) ? (
-          <div className="hidden shrink-0 items-center gap-2 sm:flex">
-            {onArchive ? (
-              <InboxArchiveButton onArchive={onArchive} disabled={archiveDisabled} />
-            ) : null}
-            {showResolutionButtons ? (
-              <>
-                <Button
-                  size="sm"
-                  className="h-8 min-w-(--sz-64px) justify-center bg-green-700 px-3 text-white hover:bg-green-600"
-                  onClick={onApprove}
-                  disabled={isPending}
-                >
-                  Approve
-                </Button>
-                <Button
-                  variant="destructive"
-                  size="sm"
-                  className="h-8 min-w-(--sz-64px) justify-center px-3"
-                  onClick={onReject}
-                  disabled={isPending}
-                >
-                  Reject
-                </Button>
-              </>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
-      {showResolutionButtons ? (
-        <div className="mt-3 flex gap-2 sm:hidden">
-          <Button
-            size="sm"
-            className="h-8 min-w-(--sz-64px) justify-center bg-green-700 px-3 text-white hover:bg-green-600"
-            onClick={onApprove}
-            disabled={isPending}
-          >
-            Approve
-          </Button>
-          <Button
-            variant="destructive"
-            size="sm"
-            className="h-8 min-w-(--sz-64px) justify-center px-3"
-            onClick={onReject}
-            disabled={isPending}
-          >
-            Reject
-          </Button>
-        </div>
-      ) : null}
-    </div>
+      )}
+      unread={unreadState}
+      onMarkRead={onMarkRead}
+      tile={<Icon className="size-3.5" aria-hidden="true" />}
+      tileLabel="Approval"
+      who={requesterName ?? "Approval"}
+      title={label}
+      preview={actionable ? "Waits for your decision" : capitalizeFirst(approvalStatusLabel(approval.status))}
+      previewTone={actionable ? "held" : "muted"}
+      actions={(
+        <>
+          {onArchive ? <InboxArchiveButton iconOnly onArchive={onArchive} disabled={archiveDisabled} /> : null}
+          {showResolutionButtons ? (
+            <>
+              <Button type="button" variant="outline" size="sm" onClick={onReject} disabled={isPending}>
+                Reject
+              </Button>
+              <Button type="button" size="sm" onClick={onApprove} disabled={isPending}>
+                Approve
+              </Button>
+            </>
+          ) : null}
+        </>
+      )}
+      time={timeAgo(approval.updatedAt)}
+    />
   );
 }
 
@@ -706,97 +608,36 @@ function JoinRequestInboxRow({
   className?: string;
 }) {
   const label = formatJoinRequestInboxLabel(joinRequest);
-  const showUnreadSlot = unreadState !== null;
-  const showUnreadDot = unreadState === "visible" || unreadState === "fading";
+  const preview = [
+    `Requested from IP ${joinRequest.requestIp}`,
+    joinRequest.adapterType ? `adapter ${joinRequest.adapterType}` : null,
+  ].filter(Boolean).join(" · ");
 
   return (
-    <div className={cn(
-      "group py-2.5 pl-4 pr-2 sm:py-2",
-      className,
-    )}>
-      <div className="flex items-start gap-2 sm:items-center">
-        {showUnreadSlot ? (
-          <span className="hidden sm:inline-flex h-4 w-4 shrink-0 items-center justify-center self-center">
-            {showUnreadDot ? (
-              <button
-                type="button"
-                onClick={onMarkRead}
-                className={cn(
-                  "inline-flex h-4 w-4 items-center justify-center rounded-full transition-colors",
-                  "hover:bg-blue-500/20",
-                )}
-                aria-label="Mark as read"
-              >
-                <span className={cn(
-                  "block h-2 w-2 rounded-full transition-opacity duration-300",
-                  "bg-blue-600 dark:bg-blue-400",
-                  unreadState === "fading" ? "opacity-0" : "opacity-100",
-                )} />
-              </button>
-            ) : (
-              <span className="inline-flex h-4 w-4" aria-hidden="true" />
-            )}
-          </span>
-        ) : null}
-        <div className="flex min-w-0 flex-1 items-start gap-2">
-          {!showUnreadSlot && <span className="hidden h-2 w-2 shrink-0 sm:inline-flex" aria-hidden="true" />}
-          <span className="hidden h-3.5 w-3.5 shrink-0 sm:inline-flex" aria-hidden="true" />
-          <span className="mt-0.5 shrink-0 rounded-md bg-muted p-1.5 sm:mt-0">
-            <UserPlus className="h-4 w-4 text-muted-foreground" />
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="line-clamp-2 text-sm font-medium sm:truncate sm:line-clamp-none">
-              {label}
-            </span>
-            <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-              <span>requested {timeAgo(joinRequest.createdAt)} from IP {joinRequest.requestIp}</span>
-              {joinRequest.adapterType && <span>adapter: {joinRequest.adapterType}</span>}
-            </span>
-          </span>
-        </div>
-        <div className="hidden shrink-0 items-center gap-2 sm:flex">
-          {onArchive ? (
-            <InboxArchiveButton onArchive={onArchive} disabled={archiveDisabled} />
-          ) : null}
-          <Button
-            size="sm"
-            className="h-8 bg-green-700 px-3 text-white hover:bg-green-600"
-            onClick={onApprove}
-            disabled={isPending}
-          >
-            Approve
-          </Button>
-          <Button
-            variant="destructive"
-            size="sm"
-            className="h-8 px-3"
-            onClick={onReject}
-            disabled={isPending}
-          >
+    <InboxRow
+      className={className}
+      data-selected={selected ? "true" : undefined}
+      unread={unreadState}
+      onMarkRead={onMarkRead}
+      tile={<UserPlus className="size-3.5" aria-hidden="true" />}
+      tileLabel="Join request"
+      who={joinRequest.requestType === "human" ? "Join request" : "Agent join request"}
+      title={label}
+      preview={preview}
+      previewTone="held"
+      actions={(
+        <>
+          {onArchive ? <InboxArchiveButton iconOnly onArchive={onArchive} disabled={archiveDisabled} /> : null}
+          <Button type="button" variant="outline" size="sm" onClick={onReject} disabled={isPending}>
             Reject
           </Button>
-        </div>
-      </div>
-      <div className="mt-3 flex gap-2 sm:hidden">
-        <Button
-          size="sm"
-          className="h-8 bg-green-700 px-3 text-white hover:bg-green-600"
-          onClick={onApprove}
-          disabled={isPending}
-        >
-          Approve
-        </Button>
-        <Button
-          variant="destructive"
-          size="sm"
-          className="h-8 px-3"
-          onClick={onReject}
-          disabled={isPending}
-        >
-          Reject
-        </Button>
-      </div>
-    </div>
+          <Button type="button" size="sm" onClick={onApprove} disabled={isPending}>
+            Approve
+          </Button>
+        </>
+      )}
+      time={timeAgo(joinRequest.createdAt)}
+    />
   );
 }
 
@@ -807,7 +648,30 @@ function InboxCollectionToolbar({
   controls,
   feedback,
   ariaLabel,
-}: CollectionToolbarProps & { streamlined: boolean }) {
+  pageTitle,
+  tabs,
+}: CollectionToolbarProps & { streamlined: boolean; pageTitle?: string; tabs?: ReactNode }) {
+  // Standalone inbox: the prototype's page head (title left, search and view
+  // controls right) over underline tabs. Hosted in Tasks, the host owns the
+  // context slot and the shared collection toolbar keeps its layout.
+  if (pageTitle) {
+    return (
+      <div role="toolbar" aria-label={ariaLabel} className="flex flex-col gap-5">
+        <InboxPageHead
+          title={pageTitle}
+          right={(
+            <>
+              {search}
+              {controls}
+            </>
+          )}
+        />
+        {tabs}
+        {feedback}
+      </div>
+    );
+  }
+
   if (streamlined) {
     return (
       <CollectionToolbar
@@ -2775,8 +2639,25 @@ function StreamlinedInbox({
     : activeStatusFilterApplied
       ? "Active statuses — open tasks, whether or not an agent is running."
       : null;
+  const inboxKeyHints: InboxKeyHint[] = [
+    { keys: ["J", "K"], label: "Move" },
+    { keys: "Enter", label: "Open" },
+    ...(canArchiveTaskFromTab ? [{ keys: surfaceLabel === "Tasks" ? "E" : "A", label: "Archive" }] : []),
+    ...(canArchiveFromTab ? [{ keys: "R", label: "Mark read" }, { keys: ["⇧", "U"], label: "Mark unread" }] : []),
+  ];
+  const inboxTabItems = ([
+    ["mine", "Mine"],
+    ["recent", "Recent"],
+    ["unread", "Unread"],
+    ["blocked", "Blocked"],
+    ["all", "All"],
+  ] as const).map(([value, label]) => ({
+    value: value as InboxTab,
+    label,
+    count: value === tab && tab !== "blocked" && allLoaded && !listError ? totalVisibleWorkItems : null,
+  }));
   return (
-    <div className="space-y-6">
+    <div className="flex flex-col gap-5">
       <IssueRowDetailsNotice
         error={optionalSourceError ?? rowDetailsError}
         message={optionalSourceError ? "Some inbox items couldn’t load. Showing available items." : undefined}
@@ -2786,20 +2667,14 @@ function StreamlinedInbox({
       <InboxCollectionToolbar
         streamlined={streamlinedUiEnabled}
         ariaLabel={`${surfaceLabel} controls`}
-        context={toolbarContext ?? (
-          <Tabs value={tab} onValueChange={(value) => navigate(`/inbox/${value}`)}>
-            <PageTabBar
-              value={tab}
-              onValueChange={(value) => navigate(`/inbox/${value}`)}
-              items={[
-                { value: "mine", label: "Mine" },
-                { value: "recent", label: "Recent" },
-                { value: "unread", label: "Unread" },
-                { value: "blocked", label: "Blocked" },
-                { value: "all", label: "All" },
-              ]}
-            />
-          </Tabs>
+        context={toolbarContext}
+        pageTitle={toolbarContext ? undefined : surfaceLabel}
+        tabs={toolbarContext ? undefined : (
+          <InboxTabBar<InboxTab>
+            value={tab}
+            onChange={(value) => navigate(`/inbox/${value}`)}
+            items={inboxTabItems}
+          />
         )}
         search={(
           <div className="relative ml-auto w-full sm:w-(--sz-220px)">
@@ -2826,7 +2701,7 @@ function StreamlinedInbox({
                   e.currentTarget.blur();
                 }
               }}
-              className="h-8 w-full pl-8 text-xs"
+              className="h-8 w-full pl-8 text-sm"
               data-page-search-target="true"
             />
           </div>
@@ -3106,20 +2981,11 @@ function StreamlinedInbox({
       )}
 
       {tab !== "blocked" && allLoaded && !listError && !optionalSourceError && visibleSections.length === 0 && (
-        <EmptyState placement={surfaceLabel === "Inbox" ? "upper" : "center"}
-          icon={searchQuery.trim() ? Search : InboxIcon}
-          message={
-            searchQuery.trim()
-              ? "No inbox items match your search."
-              : tab === "mine"
-              ? "Inbox zero."
-              : tab === "unread"
-              ? "No new inbox items."
-              : tab === "recent"
-                ? "No recent inbox items."
-                : "No inbox items match these filters."
-          }
-        />
+        searchQuery.trim()
+          ? <InboxQuietEmpty message="Nothing here matches your search." />
+          : tab === "mine"
+            ? <InboxNothingNeedsYou title="Nothing needs you" body="Approvals, failed runs and tasks that wait on you land here." />
+            : <InboxQuietEmpty message={tab === "unread" ? "Nothing unread." : tab === "recent" ? "Nothing recent." : "Nothing matches these filters."} />
       )}
 
       {tab !== "blocked" && allLoaded && !listError && showWorkItemsSection && (
@@ -3180,40 +3046,86 @@ function StreamlinedInbox({
                   const rowStatusIcon = (
                     <StatusIcon {...taskStatusIconProps(issue)} blockerAttention={blockerAttention} size="md" />
                   );
+                  const issuePathId = issue.identifier ?? issue.id;
+                  const issueIdentifier = issue.identifier ?? issue.id.slice(0, 8);
+                  const detailState = withIssueDetailHeaderSeed(issueLinkState, issue);
+                  const statusLabel = getStatusIconLabel(
+                    issue.status,
+                    issue.externalConversationState,
+                    issue.blockerAttention,
+                    issue.displayStatus,
+                  );
+                  const assigneeUserLabel = formatAssigneeUserLabel(issue.assigneeUserId, currentUserId, companyUserLabelMap)
+                    ?? assigneeUserProfile?.label
+                    ?? null;
+                  const creatorUserLabel = originatingUserId
+                    ? companyUserProfileMap.get(originatingUserId)?.label
+                    : undefined;
+                  const whoCandidates: Array<string | null | undefined> = [
+                    agentName(issue.assigneeAgentId),
+                    assigneeUserLabel,
+                    agentName(issue.createdByAgentId),
+                    creatorUserLabel,
+                  ];
+                  const whoLabel = whoCandidates.find((label): label is string => Boolean(label)) ?? "Unassigned";
+                  const rowDataColumns = visibleTaskDataColumns.filter((column) => column !== "id");
+                  const closed = issue.status === "done" || issue.status === "cancelled";
                   return (
-                    <IssueRow
+                    <InboxRow
                       key={`issue:${issue.id}`}
-                      issue={issue}
-                      presentation={streamlinedUiEnabled ? "task" : "legacy"}
-                      stableLayout
-                      issueLinkState={issueLinkState}
-                      treeGuides={depth}
-                      chevronInGuide={streamlinedUiEnabled && depth > 0 && hasChildren}
-                      selected={selected}
+                      data-issue-id={issue.id}
+                      data-issue-row-details={issue.id}
+                      data-selected={selected ? "true" : undefined}
                       className={
                         isArchiving
                           ? "pointer-events-none -translate-x-4 scale-(--s-0_98) opacity-0 transition-all duration-200 ease-out"
                           : "transition-all duration-200 ease-out"
                       }
-                      leadingControl={streamlinedUiEnabled && nestingEnabled && hasChildren && collapseParentId ? (
-                        <button
-                          type="button"
-                          data-slot="icon-button"
-                          className="inline-flex h-4 w-4 shrink-0 items-center justify-center"
-                          aria-label={isExpanded ? "Collapse sub-tasks" : "Expand sub-tasks"}
-                          onClick={(event) => {
-                            event.preventDefault();
-                            event.stopPropagation();
-                            toggleInboxParentCollapse(collapseParentId);
-                          }}
+                      link={(
+                        <Link
+                          to={createIssueDetailPath(issuePathId)}
+                          state={detailState}
+                          disableIssueQuicklook
+                          issuePrefetch={issue}
+                          data-inbox-issue-link
+                          onClickCapture={() => rememberIssueDetailLocationState(issuePathId, detailState)}
+                          className={inboxRowLinkClassName}
                         >
-                          <ChevronRight className={cn("h-3.5 w-3.5 transition-transform", isExpanded && "rotate-90")} />
-                        </button>
-                      ) : streamlinedUiEnabled ? (
-                        <span data-slot="task-row-disclosure-spacer" className={cn("h-4 w-4 shrink-0", !nestingEnabled && "hidden sm:block")} aria-hidden="true" />
+                          <span className="sr-only">Open {issueIdentifier}: {issue.title}</span>
+                        </Link>
+                      )}
+                      unread={isUnread ? "visible" : isFading ? "fading" : "hidden"}
+                      onMarkRead={() => markReadMutation.mutate(issue.id)}
+                      disclosure={nestingEnabled ? (
+                        hasChildren && collapseParentId ? (
+                          <button
+                            type="button"
+                            data-slot="icon-button"
+                            className="inline-flex size-4 shrink-0 items-center justify-center text-muted-foreground hover:text-foreground"
+                            aria-label={isExpanded ? "Collapse sub-tasks" : "Expand sub-tasks"}
+                            onClick={(event) => {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              toggleInboxParentCollapse(collapseParentId);
+                            }}
+                          >
+                            <ChevronRight className={cn("size-3.5 transition-transform", isExpanded && "rotate-90")} />
+                          </button>
+                        ) : null
                       ) : undefined}
-                      statusSlot={streamlinedUiEnabled ? rowStatusIcon : undefined}
-                      metadata={streamlinedUiEnabled ? (
+                      depth={depth}
+                      tile={rowStatusIcon}
+                      tileLabel={statusLabel}
+                      who={whoLabel}
+                      ctx={issueIdentifier}
+                      title={issue.title}
+                      titleMuted={closed}
+                      titleSuffix={hasChildren && !isExpanded ? (
+                        <span className="ml-1.5 text-xs font-normal text-muted-foreground">
+                          ({childCount} sub-task{childCount !== 1 ? "s" : ""})
+                        </span>
+                      ) : undefined}
+                      meta={(
                         <InboxIssueMetaLeading
                           issue={issue}
                           isLive={isLive}
@@ -3223,105 +3135,48 @@ function StreamlinedInbox({
                           showStatus={false}
                           showIdentifier={false}
                         />
-                      ) : undefined}
-                      showIdentifier={streamlinedUiEnabled
-                        ? visibleIssueColumnSet.has("id") && availableIssueColumnSet.has("id")
-                        : undefined}
-                      desktopMetaLeading={!streamlinedUiEnabled ? (
+                      )}
+                      preview={showStatus ? statusLabel : undefined}
+                      trailing={(
                         <>
-                          {nestingEnabled ? (
-                            depth === 0 && hasChildren && collapseParentId ? (
-                              <button
-                                type="button"
-                                data-slot="icon-button"
-                                className="inline-flex w-4 shrink-0 items-center justify-center"
-                                aria-label={isExpanded ? "Collapse sub-tasks" : "Expand sub-tasks"}
-                                onClick={(event) => {
-                                  event.preventDefault();
-                                  event.stopPropagation();
-                                  toggleInboxParentCollapse(collapseParentId);
-                                }}
-                              >
-                                <ChevronRight className={cn("h-3.5 w-3.5 transition-transform", isExpanded && "rotate-90")} />
-                              </button>
-                            ) : (
-                              <span className="block w-4 shrink-0" />
-                            )
+                          {rowDataColumns.length > 0 ? (
+                            <InboxIssueTrailingColumns
+                              issue={issue}
+                              columns={rowDataColumns}
+                              projectName={project?.name ?? null}
+                              projectColor={project?.color ?? null}
+                              workspaceName={resolveIssueWorkspaceName(issue, {
+                                executionWorkspaceById,
+                                projectWorkspaceById,
+                                defaultProjectWorkspaceIdByProjectId,
+                              })}
+                              assigneeName={agentName(issue.assigneeAgentId)}
+                              assigneeAgent={agents?.find((agent) => agent.id === issue.assigneeAgentId)}
+                              creatorAgent={agents?.find((agent) => agent.id === issue.createdByAgentId)}
+                              assigneeUserName={assigneeUserLabel}
+                              assigneeUserAvatarUrl={assigneeUserProfile?.image ?? null}
+                              creatorAgentName={agentName(issue.createdByAgentId)}
+                              creatorUserName={originatingUserId ? (companyUserProfileMap.get(originatingUserId)?.label ?? null) : null}
+                              creatorUserAvatarUrl={originatingUserId ? (companyUserProfileMap.get(originatingUserId)?.image ?? null) : null}
+                              viaAgentName={originatingViaAgentId ? agentName(originatingViaAgentId) : null}
+                              currentUserId={currentUserId}
+                              parentIdentifier={issue.parentId ? (issueById.get(issue.parentId)?.identifier ?? null) : null}
+                              parentTitle={issue.parentId ? (issueById.get(issue.parentId)?.title ?? null) : null}
+                            />
                           ) : null}
-                          <InboxIssueMetaLeading
-                            issue={issue}
-                            isLive={isLive}
-                          waiting={issueWaitingOf(liveIssueIds, issue.id)}
-                            subtreeLiveCount={runningDescendantCount}
-                            showSubtreeLiveChip={showSubtreeLiveChip}
-                            showStatus={showStatus}
-                            showIdentifier={visibleIssueColumnSet.has("id") && availableIssueColumnSet.has("id")}
-                            statusSlot={rowStatusIcon}
-                          />
+                          <InboxPriorityBars priority={issue.priority} />
                         </>
+                      )}
+                      actions={allowArchive ? (
+                        <InboxArchiveButton
+                          iconOnly
+                          onArchive={() => archiveIssueMutation.mutate(issue.id)}
+                          disabled={isArchiving}
+                        />
                       ) : undefined}
-                      titleSuffix={hasChildren && !isExpanded ? (
-                        <span className="ml-1.5 text-xs text-muted-foreground">
-                          ({childCount} sub-task{childCount !== 1 ? "s" : ""})
-                        </span>
-                      ) : undefined}
-                      mobileTitleMeta={streamlinedUiEnabled ? issueActivityTimestamp(issue) : undefined}
-                      mobileMeta={streamlinedUiEnabled ? undefined : issueActivityText(issue).toLowerCase()}
-                      mobileLeading={!streamlinedUiEnabled ? (
-                        depth === 0 && hasChildren && collapseParentId ? (
-                          <button
-                            type="button"
-                            data-slot="icon-button"
-                            onClick={(event) => {
-                              event.preventDefault();
-                              event.stopPropagation();
-                              toggleInboxParentCollapse(collapseParentId);
-                            }}
-                          >
-                            <ChevronRight className={cn("h-3.5 w-3.5 transition-transform", isExpanded && "rotate-90")} />
-                          </button>
-                        ) : (
-                          <StatusIcon {...taskStatusIconProps(issue)} blockerAttention={blockerAttention} size="md" />
-                        )
-                      ) : undefined}
-                      unreadState={isUnread ? "visible" : isFading ? "fading" : "hidden"}
-                      showUnreadIndicator={false}
-                      onMarkRead={() => markReadMutation.mutate(issue.id)}
-                      onArchive={allowArchive ? () => archiveIssueMutation.mutate(issue.id) : undefined}
-                      archiveDisabled={isArchiving}
-                      desktopTrailing={
-                        (streamlinedUiEnabled ? visibleTaskDataColumns : visibleTrailingIssueColumns).length > 0 ? (
-                          <InboxIssueTrailingColumns
-                            issue={issue}
-                            columns={streamlinedUiEnabled ? visibleTaskDataColumns : visibleTrailingIssueColumns}
-                            projectName={project?.name ?? null}
-                            projectColor={project?.color ?? null}
-                            workspaceName={resolveIssueWorkspaceName(issue, {
-                              executionWorkspaceById,
-                              projectWorkspaceById,
-                              defaultProjectWorkspaceIdByProjectId,
-                            })}
-                            assigneeName={agentName(issue.assigneeAgentId)}
-                            assigneeAgent={agents?.find((agent) => agent.id === issue.assigneeAgentId)}
-                            creatorAgent={agents?.find((agent) => agent.id === issue.createdByAgentId)}
-                            assigneeUserName={
-                              formatAssigneeUserLabel(issue.assigneeUserId, currentUserId, companyUserLabelMap)
-                              ?? assigneeUserProfile?.label
-                              ?? null
-                            }
-                            assigneeUserAvatarUrl={assigneeUserProfile?.image ?? null}
-                            creatorAgentName={agentName(issue.createdByAgentId)}
-                            creatorUserName={originatingUserId ? (companyUserProfileMap.get(originatingUserId)?.label ?? null) : null}
-                            creatorUserAvatarUrl={originatingUserId ? (companyUserProfileMap.get(originatingUserId)?.image ?? null) : null}
-                            viaAgentName={originatingViaAgentId ? agentName(originatingViaAgentId) : null}
-                            currentUserId={currentUserId}
-                            parentIdentifier={issue.parentId ? (issueById.get(issue.parentId)?.identifier ?? null) : null}
-                            parentTitle={issue.parentId ? (issueById.get(issue.parentId)?.title ?? null) : null}
-                          />
-                        ) : undefined
-                      }
-                      trailingMeta={streamlinedUiEnabled && showTaskTimestamp ? issueActivityTimestamp(issue) : null}
+                      time={showTaskTimestamp ? issueActivityTimestamp(issue) : null}
                     />
+
                   );
                 };
 
@@ -3336,16 +3191,10 @@ function StreamlinedInbox({
                     && group.searchSection !== groupedSections[groupIndex - 1]?.searchSection
                   ) {
                     elements.push(
-                      <div
+                      <InboxSectionDivider
                         key={`${group.searchSection}-search-divider`}
-                        className="flex items-center gap-3 border-y border-border/70 bg-muted/30 px-4 py-2"
-                      >
-                        <div className="h-px flex-1 bg-border/80" />
-                        <span className="shrink-0 text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
-                          {group.searchSection === "archived" ? "Archived" : "Other results"}
-                        </span>
-                        <div className="h-px flex-1 bg-border/80" />
-                      </div>,
+                        label={group.searchSection === "archived" ? "Archived" : "Other results"}
+                      />,
                     );
                   }
                   if (group.label) {
@@ -3364,21 +3213,18 @@ function StreamlinedInbox({
                           if (groupNavIdx >= 0) setSelectedIndexFromPointer(groupNavIdx);
                         }}
                       >
-                        {/* Left inset aligns the header chevron with the nested
-                            task chevrons. Read rows no longer reserve a
-                            mark-read column, so inbox rows sit at pl-1 before
-                            their chevron — same as the tasks list. */}
-                        <div className={cn("rounded-lg px-3 sm:pl-0 sm:pr-4", isGroupSelected ? "bg-accent/50" : "hover:bg-accent/50")}>
-                        <IssueGroupHeader
+                        {/* Prototype group label: small mono caps, count, collapse chevron. */}
+                        <InboxGroupLabel
                           label={group.label}
-                          collapsible
+                          count={group.displayItems.length}
                           collapsed={isGroupCollapsed}
+                          selected={isGroupSelected}
                           onToggle={() => toggleGroupCollapse(group.key)}
                           trailing={canCreateIssueInGroup ? (
                             <Button
                               variant="ghost"
                               size="icon-xs"
-                              className="-mr-2 text-muted-foreground"
+                              className="text-muted-foreground"
                               title={`New task in ${group.label}`}
                               aria-label={`New task in ${group.label}`}
                               onClick={(event) => {
@@ -3390,7 +3236,6 @@ function StreamlinedInbox({
                             </Button>
                           ) : null}
                         />
-                        </div>
                       </div>,
                     );
                   }
@@ -3425,29 +3270,17 @@ function StreamlinedInbox({
                     previousTimestamp = item.timestamp > 0 ? item.timestamp : previousTimestamp;
                     if (dateGroupLabel) {
                       elements.push(
-                        <div
+                        <InboxDateLabel
                           key={`date-divider-${group.key}-${currentDateGroup}-${index}`}
-                          className="flex items-center gap-3 px-3 py-1.5 sm:pl-0 sm:pr-4"
-                          data-testid="inbox-date-group"
-                          role="separator"
-                          aria-label={dateGroupLabel}
-                        >
-                          <span className="h-px min-w-0 flex-1 bg-border/80" aria-hidden="true" data-date-group-rule="" />
-                          <span
-                            className="shrink-0 text-(length:--text-nano) font-medium uppercase tracking-wider text-muted-foreground/70"
-                            data-date-group-label=""
-                          >
-                            {dateGroupLabel}
-                          </span>
-                          <span className="h-px min-w-0 flex-1 bg-border/80" aria-hidden="true" data-date-group-rule="" />
-                        </div>,
+                          label={dateGroupLabel}
+                        />,
                       );
                     } else if (showLegacyEarlierDivider) {
                       elements.push(
                         <div key={`earlier-divider-${group.key}-${index}`} className="my-2 flex items-center gap-3 px-4">
                           <div className="flex-1 border-t border-border" />
                           <span
-                            className="shrink-0 text-(length:--text-micro) font-medium uppercase tracking-wider text-muted-foreground/70"
+  className="shrink-0 text-(length:--text-micro) font-medium text-muted-foreground/70"
                             data-date-group-label=""
                           >
                             Earlier
@@ -3661,61 +3494,48 @@ function StreamlinedInbox({
       )}
 
       {allLoaded && !listError && showAlertsSection && (
-        <>
-          {showSeparatorBefore("alerts") && <Separator />}
-          <div>
-            <h3 className="mb-3 text-sm font-semibold uppercase tracking-wide text-muted-foreground">
-              Alerts
-            </h3>
-            <div className="divide-y divide-border border border-border">
-              {showAggregateAgentError && (
-                <div className="group/alert relative flex items-center gap-3 px-4 py-3 transition-colors hover:bg-accent/50">
-                  <Link
-                    to="/agents"
-                    className="flex flex-1 cursor-pointer items-center gap-3 no-underline text-inherit"
-                  >
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
-                    <span className="text-sm">
-                      <span className="font-medium">{dashboard!.agents.error}</span>{" "}
-                      {dashboard!.agents.error === 1 ? "agent has" : "agents have"} errors
-                    </span>
-                  </Link>
-                  <button
-                    type="button"
-                    onClick={() => dismissAlert("alert:agent-errors")}
-                    className="rounded-md p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover/alert:opacity-100"
-                    aria-label="Dismiss"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+        <section aria-label="Alerts" className="flex flex-col">
+          <InboxSectionDivider label="Alerts" />
+          {showAggregateAgentError && (
+            <InboxRow
+              link={(
+                <Link to="/agents" className={inboxRowLinkClassName}>
+                  <span className="sr-only">Open agents</span>
+                </Link>
               )}
-              {showBudgetAlert && (
-                <div className="group/alert relative flex items-center gap-3 px-4 py-3 transition-colors hover:bg-accent/50">
-                  <Link
-                    to="/costs"
-                    className="flex flex-1 cursor-pointer items-center gap-3 no-underline text-inherit"
-                  >
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-yellow-400" />
-                    <span className="text-sm">
-                      Budget at{" "}
-                      <span className="font-medium">{dashboard!.costs.monthUtilizationPercent}%</span>{" "}
-                      utilization this month
-                    </span>
-                  </Link>
-                  <button
-                    type="button"
-                    onClick={() => dismissAlert("alert:budget")}
-                    className="rounded-md p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover/alert:opacity-100"
-                    aria-label="Dismiss"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+              tile={<AlertTriangle className="size-3.5 text-(--rf-failed)" aria-hidden="true" />}
+              tileLabel="Alert"
+              who="Agents"
+              title={`${dashboard!.agents.error} ${dashboard!.agents.error === 1 ? "agent has" : "agents have"} errors`}
+              preview="Open Agents to see which"
+              actions={(
+                <InboxDismissButton onDismiss={() => dismissAlert("alert:agent-errors")} />
               )}
-            </div>
-          </div>
-        </>
+            />
+          )}
+          {showBudgetAlert && (
+            <InboxRow
+              link={(
+                <Link to="/costs" className={inboxRowLinkClassName}>
+                  <span className="sr-only">Open costs</span>
+                </Link>
+              )}
+              tile={<AlertTriangle className="size-3.5 text-(--rf-held)" aria-hidden="true" />}
+              tileLabel="Alert"
+              who="Budget"
+              title={`Budget at ${dashboard!.costs.monthUtilizationPercent}% this month`}
+              preview="Raise the budget or slow the agents down"
+              previewTone="held"
+              actions={(
+                <InboxDismissButton onDismiss={() => dismissAlert("alert:budget")} />
+              )}
+            />
+          )}
+        </section>
+      )}
+
+      {tab !== "blocked" && allLoaded && !listError && showWorkItemsSection && !isMobile && (
+        <InboxKeyHints hints={inboxKeyHints} />
       )}
 
     </div>

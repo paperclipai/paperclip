@@ -41,7 +41,7 @@ function formatMs(value: number | null) {
 function MetricTile({ label, value, testId }: { label: string; value: string; testId: string }) {
   return (
     <div className="rounded-md border border-border bg-background px-3 py-2">
-      <div className="text-(length:--text-micro) font-medium uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <div className="text-(length:--text-micro) font-medium text-muted-foreground">
         {label}
       </div>
       <div data-testid={testId} className="mt-1 font-mono text-sm text-foreground">

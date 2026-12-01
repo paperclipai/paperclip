@@ -587,7 +587,7 @@ function PluginSdkDataTable({ columns, rows, loading, emptyMessage = "No rows." 
     createElement(
       "div",
       {
-        className: "hidden border-b bg-muted/35 px-3 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground md:grid md:[grid-template-columns:var(--plugin-grid-cols)]",
+        className: "hidden border-b bg-muted/35 px-3 py-2 text-xs font-medium text-muted-foreground md:grid md:[grid-template-columns:var(--plugin-grid-cols)]",
         style: { "--plugin-grid-cols": gridColumns },
       },
       columns.map((column) => createElement("div", { key: column.key }, column.header)),
@@ -605,7 +605,7 @@ function PluginSdkDataTable({ columns, rows, loading, emptyMessage = "No rows." 
         columns.map((column) => createElement(
           "div",
           { key: column.key, className: "min-w-0 text-sm" },
-          createElement("div", { className: "mb-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground md:hidden" }, column.header),
+          createElement("div", { className: "mb-1 text-[11px] font-medium text-muted-foreground md:hidden" }, column.header),
           column.render ? column.render(row[column.key], row) : String(row[column.key] ?? ""),
         )),
       )),
@@ -632,7 +632,7 @@ function PluginSdkMetricCard({ label, value, unit }: { label: string; value: str
   return createElement(
     "div",
     { className: "rounded-md border bg-card p-3" },
-    createElement("div", { className: "text-xs font-medium uppercase tracking-wide text-muted-foreground" }, label),
+    createElement("div", { className: "text-xs font-medium text-muted-foreground" }, label),
     createElement("div", { className: "mt-1 text-lg font-semibold" }, `${value}${unit ?? ""}`),
   );
 }

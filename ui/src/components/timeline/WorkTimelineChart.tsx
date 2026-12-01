@@ -787,7 +787,7 @@ function Tooltip({ tooltip, now }: { tooltip: TooltipState; now: number }) {
   return (
     <div
       // design-allow(card-pattern): floating cursor-follow chart tooltip, not a content card (C5a Run 3)
-      className="pointer-events-none fixed z-50 max-w-(--sz-280px) rounded-md border border-foreground bg-card px-2.5 py-2 text-xs shadow-md"
+      className="pointer-events-none fixed z-50 max-w-(--sz-280px) rounded-md border border-foreground bg-card px-2.5 py-2 text-xs"
       style={{ left, top: tooltip.y + 14 }}
     >
       <div className="text-(length:--text-compact) font-medium text-foreground">{truncate(title)}</div>

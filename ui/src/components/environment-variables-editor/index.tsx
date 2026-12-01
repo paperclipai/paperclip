@@ -474,7 +474,7 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
     <TooltipProvider>
       <div ref={editorRootRef} className="@container/env space-y-2">
       {attentionCount > 1 ? (
-        <p className="inline-flex items-center gap-1.5 text-(length:--text-micro) font-medium text-amber-700 dark:text-amber-400">
+        <p className="inline-flex items-center gap-1.5 text-(length:--text-micro) font-medium text-(--rf-held)">
           <AlertCircle className="size-3.5" />
           {attentionCount} bindings need attention
         </p>
@@ -484,8 +484,8 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
         <>
           {/* Header (desktop only) */}
           <div className="hidden gap-x-1.5 @[40rem]/env:grid @[40rem]/env:grid-cols-(--gtc-14)">
-            <span className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">Name</span>
-            <span className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">Value</span>
+  <span className="text-(length:--text-micro) font-medium text-muted-foreground">Name</span>
+  <span className="text-(length:--text-micro) font-medium text-muted-foreground">Value</span>
             <span />
           </div>
 
@@ -560,15 +560,15 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
       {hasUnsavedChanges && !disabled && !hideDraftActions ? (
         <div
           role="status"
-          className="mt-3 flex w-full flex-col gap-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-3 text-amber-950 shadow-sm dark:bg-amber-500/15 dark:text-amber-100 @[34rem]/env:flex-row @[34rem]/env:items-center @[34rem]/env:justify-between"
+          className="mt-3 flex w-full flex-col gap-3 rounded-md border border-(--rf-held)/30 bg-(--rf-held-bg) px-3 py-3 text-(--rf-held) dark:bg-(--rf-held-bg) @[34rem]/env:flex-row @[34rem]/env:items-center @[34rem]/env:justify-between"
         >
           <div className="flex min-w-0 flex-col gap-0.5">
             <div className="flex items-center gap-2 text-sm font-medium">
-              <span className="size-2 rounded-full bg-amber-500 shadow-(--shadow-extract-13)" />
+              <span className="size-2 rounded-full bg-(--rf-held) shadow-(--shadow-extract-13)" />
               <span>Unsaved changes</span>
             </div>
             {changeSummaryText ? (
-              <p className="min-w-0 truncate pl-4 text-xs text-amber-950/80 dark:text-amber-100/80" title={changeSummaryText}>
+              <p className="min-w-0 truncate pl-4 text-xs text-(--rf-held)" title={changeSummaryText}>
                 {changeSummaryText}
               </p>
             ) : null}
@@ -577,7 +577,7 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
             <button
               type="button"
               onClick={revertDraft}
-              className="inline-flex h-9 items-center gap-1.5 rounded-md border border-amber-500/30 bg-background px-3 text-sm font-medium text-foreground transition-colors hover:bg-amber-500/10 dark:bg-background/80"
+              className="inline-flex h-9 items-center gap-1.5 rounded-md border border-(--rf-held)/30 bg-background px-3 text-sm font-medium text-foreground transition-colors hover:bg-(--rf-held-bg) dark:bg-background/80"
             >
               <RotateCcw className="size-4" />
               Revert
