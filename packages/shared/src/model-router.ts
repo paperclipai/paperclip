@@ -56,6 +56,14 @@ export const modelRouterPolicySchema = z.object({
   allowAboveBaseline: z.boolean().default(false),
   /** heuristic: local rules, no cost. decision_model: ask the company's decision model, fall back to heuristic. */
   decider: z.enum(["heuristic", "decision_model"]).default("heuristic"),
+  /**
+   * A Paperclip document, written in plain language, saying when to use which
+   * model and reasoning effort. When set, the decision model reads it on every
+   * decision and follows it ahead of the local scoring. It can only choose among
+   * the candidates this policy allows, so it never goes above the baseline
+   * unless `allowAboveBaseline` is on.
+   */
+  guidanceDocumentId: z.string().uuid().optional(),
 }).strict();
 export type ModelRouterPolicy = z.infer<typeof modelRouterPolicySchema>;
 export type ModelRouterPolicyInput = z.input<typeof modelRouterPolicySchema>;
@@ -241,12 +249,63 @@ export interface ModelRouterDecisionRecord {
   signals: string[];
   decider: "heuristic" | "decision_model" | "pinned";
   decisionInvocationId?: string;
+  /** The guidance revision the decision read, when the policy names a guidance document. */
+  guidance?: { documentId: string; revision: number; followed: boolean };
   reason: string;
   /** Why the router left the run's model alone, when it did. */
   held?: "human_override" | "session_before_routing";
   decidedAt: string;
   /** Set when a later run reused an earlier run's decision for the same task. */
   pinnedFromRunId?: string;
+}
+
+/** Longest guidance sent to the decision model; the rest is cut and the cut is said in the request. */
+export const MODEL_ROUTER_GUIDANCE_MAX_CHARS = 12000;
+
+const BASE_INSTRUCTIONS = "An autonomous agent will work on this task. Pick the cheapest model and reasoning effort that will still finish it correctly on the first try. Prefer cheaper options for routine, well-specified work and stronger ones for ambiguous, risky or multi-step work.";
+const GUIDANCE_INSTRUCTIONS = "An autonomous agent will work on this task. The person who runs these agents wrote guidance, in `guidance`, on when to use which model and reasoning effort. Follow that guidance first: when it covers this kind of task, pick the option it asks for, or the closest option on offer if that exact one is not listed. Only when the guidance says nothing that applies, pick the cheapest option that will still finish the task correctly on the first try. Never pick an option that is not listed.";
+
+/**
+ * The question the router asks the decision model. Each candidate is described
+ * in words the guidance is likely to use: its model name, its reasoning effort,
+ * whether it is the light model or the full one, and its relative cost.
+ */
+export function modelRouterDecisionRequest(input: {
+  task: ModelRouterTaskInput;
+  features: Pick<ModelRouterFeatures, "family" | "difficulty">;
+  candidates: readonly ModelRouterCandidate[];
+  baseline: Pick<ModelRouterCandidate, "model" | "effort">;
+  heuristic: Pick<ModelRouterCandidate, "model" | "effort">;
+  guidance?: string | null;
+}): { state: Record<string, string | number>; questions: { model: { type: "choice"; instructions: string; criteria: Record<string, string> } } } | null {
+  const candidates = input.candidates.slice(0, 20);
+  if (candidates.length < 2) return null;
+  const criteria = Object.fromEntries(candidates.map((candidate) => {
+    const tier = candidate.model === input.baseline.model ? "the agent's full model" : "a lighter, cheaper model";
+    const effort = candidate.effort ? `${candidate.effort} reasoning effort` : "the model's default reasoning effort";
+    return [
+      candidateKey(candidate),
+      `${candidate.model} (${tier}) with ${effort}. Relative cost ${candidate.costRank}; suited to work of difficulty up to ${candidate.capability.toFixed(2)} on a 0-1 scale.`,
+    ];
+  }));
+  const guidance = input.guidance?.trim() ?? "";
+  const state: Record<string, string | number> = {
+    title: input.task.title ?? "",
+    description: (input.task.description ?? "").slice(0, 4000),
+    taskKind: input.features.family,
+    estimatedDifficulty: input.features.difficulty,
+    agentDefault: candidateKey(input.baseline),
+    localRulesWouldPick: candidateKey(input.heuristic),
+  };
+  if (guidance) {
+    state.guidance = guidance.length > MODEL_ROUTER_GUIDANCE_MAX_CHARS
+      ? `${guidance.slice(0, MODEL_ROUTER_GUIDANCE_MAX_CHARS)}\n[guidance cut here for length]`
+      : guidance;
+  }
+  return {
+    state,
+    questions: { model: { type: "choice", instructions: guidance ? GUIDANCE_INSTRUCTIONS : BASE_INSTRUCTIONS, criteria } },
+  };
 }
 
 function clamp01(value: number): number {
