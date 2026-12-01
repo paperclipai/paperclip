@@ -1174,15 +1174,20 @@ function OnboardingWizardInner({
       if (query.state.status === "error") return false;
       const instanceDefault = instanceSettingsForLogin?.defaultEnvironmentId ?? null;
       return agent && (agent.lifecycleError || agentComputerHostsLogin(agent, resolvedLoginEnvironmentId, instanceDefault)
-        || agentComputerAwaitsHire(agent, resolvedLoginEnvironmentId, instanceDefault)) ? false : 1000;
+        || agentComputerAwaitsHire(agent, resolvedLoginEnvironmentId, instanceDefault)) ? false : 500;
     },
   });
   const loginAgent = loginAgentQuery.data?.id === loginAgentId ? loginAgentQuery.data : null;
+  const loginAgentSettled = Boolean(loginAgent
+    && agentHarnessType(loginAgent.adapterType, loginAgent.adapterConfig) === adapterType
+    && (!model.trim() || loginAgent.adapterConfig?.model === model.trim()));
   const loginComputer = useAgentComputerLogin({
     required: loginRequiresAgent,
     agent: loginAgent,
     environmentId: resolvedLoginEnvironmentId,
     instanceDefaultEnvironmentId: instanceSettingsForLogin?.defaultEnvironmentId ?? null,
+    settled: loginAgentSettled,
+    holdKey: adapterType,
   });
   const loginComputerReady = loginComputer.ready;
   const loginOnOwnComputer = loginRequiresAgent && loginComputer.ownComputer;
@@ -2343,7 +2348,8 @@ function OnboardingWizardInner({
     const save = () => {
       setupSave.current = setupSave.current.catch(() => {}).then(async () => {
         if (!stillTheSameCompany(companyId) || hiringAgentRef.current !== null) return;
-        await agentsApi.update(id, JSON.parse(setupSnapshot), companyId);
+        const saved = await agentsApi.update(id, JSON.parse(setupSnapshot), companyId);
+        if (stillTheSameCompany(companyId)) queryClient.setQueryData(queryKeys.agents.detail(id), saved);
       });
       void setupSave.current.catch(cause => {
         if (stillTheSameCompany(companyId)) setError(cause instanceof Error ? cause.message : "Could not save agent setup.");
