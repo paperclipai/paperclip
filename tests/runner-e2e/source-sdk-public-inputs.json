@@ -336,7 +336,7 @@
     "packages/shared/src/portability-fidelity.test.ts": "3cb1d7740cd016d8f2000cf400b87971c571e5ed",
     "packages/shared/src/portability-fidelity.ts": "3465dc57777f0f74bcc018ecc9fa955d3c92f4a3",
     "packages/shared/src/portability-hash.ts": "4465c125a08bef6cd78ac4fdff7062989a2d8a25",
-    "packages/shared/src/portability-zip.test.ts": "1fa6e03b5197ba3a5ee7620497548959a19c5e4c",
+    "packages/shared/src/portability-zip.test.ts": "504df61fefd8531443b9fa72d5571e16ef253e80",
     "packages/shared/src/portability-zip.ts": "6cd958dfb3cfe5b007ed21c3f2e7e4e1761704ba",
     "packages/shared/src/primary-agent.ts": "63d7841ed6228ff01f7639c8bb9648e10f5acae0",
     "packages/shared/src/project-mentions.test.ts": "1bb3bceb1a05f702ecbf2f81e7aa715edfa547fa",
