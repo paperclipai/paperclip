@@ -148,11 +148,11 @@ function createStorageService(body = Buffer.from("test")): TestStorageService {
   };
 }
 
-function loadRouteModules() {
-  return Promise.all([
-    vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-    vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js"),
-  ]);
+async function loadRouteModules() {
+  return [
+    await vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
+    await vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js"),
+  ] as const;
 }
 
 async function createApp(storage: StorageService, options?: { companyIds?: string[]; source?: string }) {

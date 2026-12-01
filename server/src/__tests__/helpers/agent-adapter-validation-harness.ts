@@ -17,10 +17,10 @@ export const externalAdapter: ServerAdapterModule = {
 export const missingAdapterType = "missing_adapter_validation_test";
 
 export async function createAgentValidationApp(actorOverride: Record<string, unknown> = {}) {
-  const [{ agentRoutes }, { errorHandler }] = await Promise.all([
-    vi.importActual<typeof import("../../routes/agents.js")>("../../routes/agents.js"),
-    vi.importActual<typeof import("../../middleware/index.js")>("../../middleware/index.js"),
-  ]);
+  const [{ agentRoutes }, { errorHandler }] = [
+    await vi.importActual<typeof import("../../routes/agents.js")>("../../routes/agents.js"),
+    await vi.importActual<typeof import("../../middleware/index.js")>("../../middleware/index.js"),
+  ];
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {

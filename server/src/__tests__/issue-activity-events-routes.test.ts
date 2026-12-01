@@ -231,10 +231,10 @@ describe("issue activity event routes", () => {
     vi.doUnmock("../routes/authz.js");
     vi.doUnmock("../middleware/index.js");
     registerModuleMocks();
-    const [{ issueRoutes }, { errorHandler }] = await Promise.all([
-      vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js"),
-      vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-    ]);
+    const [{ issueRoutes }, { errorHandler }] = [
+      await vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js"),
+      await vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
+    ];
     loadedIssueRoutes = issueRoutes;
     loadedErrorHandler = errorHandler;
   }, 30_000);

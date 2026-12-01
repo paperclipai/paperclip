@@ -159,10 +159,10 @@ function registerModuleMocks() {
 }
 
 async function createApp(actor: "board" | "agent" = "board", actorCompanyId = companyId) {
-  const [{ issueRoutes }, { errorHandler }] = await Promise.all([
-    vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js"),
-    vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-  ]);
+  const [{ issueRoutes }, { errorHandler }] = [
+    await vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js"),
+    await vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
+  ];
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
@@ -241,10 +241,8 @@ describe("document annotation routes", () => {
       questionWakeAgentId: input.present && input.reaction === "question" ? "99999999-9999-4999-8999-999999999999" : null,
     }));
     // Cold route transforms belong to fixture setup, not the request timeout.
-    await Promise.all([
-      vi.importActual("../routes/issues.js"),
-      vi.importActual("../middleware/index.js"),
-    ]);
+    await vi.importActual("../routes/issues.js");
+    await vi.importActual("../middleware/index.js");
   });
 
   it("includes compact open annotations without comment bodies by default for agent document reads", async () => {
