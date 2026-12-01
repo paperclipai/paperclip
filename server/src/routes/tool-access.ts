@@ -67,6 +67,7 @@ import {
 import { filterConnectionManagementRows, filterConnectionManagementPolicies, connectionManagementGuard, requiredConnectionUserAction, connectionRequestActor, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
 import { assertAgentConnectionInstallAccess, connectionManagementService } from "../services/connection-management.js";
 import { validate } from "../middleware/validate.js";
+import { registerConfigChangePort } from "../services/config-change-requests.js";
 import { getActorInfo, assertBoard, assertBoardOrAgent, assertCompanyAccess, assertInstanceAdmin, getAccessibleResource, hasCompanyAccess } from "./authz.js";
 import { badRequest, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { accessService, logActivity, toolAccessPolicyService, toolAccessService, vercelConnectIntegrationStatus } from "../services/index.js";
@@ -1791,6 +1792,53 @@ function connectorEnrollmentPrincipal(req: Request): string {
       res.json(result);
     },
   );
+
+  // An approved config change request connects a tool by link with the
+  // approver's authority. It never enters credentials: a tool that needs a
+  // sign-in or key is saved, and the person finishes that step themselves.
+  registerConfigChangePort("tool_connect", async ({ companyId, change, actor }) => {
+    if (paperclipPeerFromMcpUrl(change.link)) {
+      throw unprocessable("Connect another Paperclip from Settings > Connections.");
+    }
+    const actorInfo = { ...getActorInfo({ actor } as unknown as Request), responsibleUserId: actor.userId ?? null };
+    const result = await svc.connectGalleryApp(companyId, { link: change.link, ...(change.name ? { name: change.name } : {}) }, actorInfo);
+    const name = result.connection.name;
+    await logActivity(db, {
+      companyId,
+      ...actorInfo,
+      action: "tool_app.connected",
+      entityType: "tool_connection",
+      entityId: result.connectionId,
+      details: { source: "config_change_request", link: redactRemoteUrlCredential(change.link), applicationId: result.application.id },
+    });
+    if (result.auth?.kind === "oauth" || result.connection.status !== "active") {
+      return {
+        message: `Saved ${name}. It needs a sign-in before agents can use it: finish it in Settings > Connections.`,
+        details: { connectionId: result.connectionId, needsSignIn: true },
+      };
+    }
+    if (!change.agentIds.length) {
+      return { message: `Connected ${name}. No agents were named, so it isn't turned on for anyone yet.`, details: { connectionId: result.connectionId } };
+    }
+    try {
+      await svc.finishGalleryAppConnection(companyId, result.connectionId, {
+        preserveExistingAccess: true,
+        enabledCatalogEntryIds: result.actions.readOnly.map((action) => action.catalogEntryId),
+        // Actions that make changes always ask first; destructive ones stay off.
+        askFirstCatalogEntryIds: result.actions.canMakeChanges.filter((action) => !action.isDestructive).map((action) => action.catalogEntryId),
+        access: { agentIds: change.agentIds },
+      }, actorInfo);
+    } catch (error) {
+      return {
+        message: `Connected ${name}, but couldn't turn it on for the agents automatically (${error instanceof Error ? error.message : String(error)}). Finish it in Settings > Connections.`,
+        details: { connectionId: result.connectionId },
+      };
+    }
+    return {
+      message: `Connected ${name} and turned it on for the requested agents. Actions that make changes ask first; destructive ones stay off.`,
+      details: { connectionId: result.connectionId },
+    };
+  });
 
   router.post("/companies/:companyId/tools/apps/:connectionId/finish", managementGuard("connections:configure", "POST /companies/:companyId/tools/apps/:connectionId/finish", { personal: true }), validate(finishToolAppSchema), async (req, res) => {
     const companyId = req.params.companyId as string;

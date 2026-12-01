@@ -23,7 +23,7 @@ set.
 
 - Company skill reads: any same-company actor
 - Company skill mutations: open to same-company actors by default. Missing `skills:create` grants and `canCreateSkills` settings do not deny ordinary skill work; only an explicit company skill policy restriction does. Core safety and company-boundary checks always remain enforced.
-- Agent skill assignment: same permission model as updating that agent
+- Agent skill assignment: same permission model as updating that agent. When you lack it (for example, for yourself), propose the assignment with `POST /api/companies/:companyId/config-change-requests` and `{"change": {"kind": "agent_skills", ...}}`; the owner approves it from the Inbox and the server applies it.
 - Team installs continue to require `agents:create` because they import or create agents in addition to attaching skills.
 
 ## Core Endpoints

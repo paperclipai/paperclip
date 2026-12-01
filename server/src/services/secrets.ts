@@ -3029,7 +3029,17 @@ export function secretService(db: Db | DbTransaction) {
     provider: SecretProvider,
     metadata: Record<string, unknown> | null | undefined,
   ): Record<string, unknown> | null {
-    if (!metadata || provider !== "aws_secrets_manager") return null;
+    if (!metadata) return null;
+    if (provider === "infisical") {
+      // Names-only reference metadata; anything else (values included) is dropped.
+      const safe: Record<string, unknown> = {};
+      for (const key of ["projectId", "environment", "secretPath", "displayPath"]) {
+        const value = metadata[key];
+        if (typeof value === "string" && value.length <= 512) safe[key] = value;
+      }
+      return Object.keys(safe).length > 0 ? safe : null;
+    }
+    if (provider !== "aws_secrets_manager") return null;
     const safe: Record<string, unknown> = {};
     for (const key of ["createdDate", "lastAccessedDate", "lastChangedDate", "deletedDate"]) {
       const value = metadata[key];

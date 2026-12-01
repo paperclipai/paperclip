@@ -149,6 +149,7 @@ import {
   type SecretPathFolder,
 } from "./secrets/secret-path";
 import { SetMyUserSecretDialog } from "./secrets/SetMyUserSecretDialog";
+import { INFISICAL_SETUP_STEPS, infisicalOriginLabel } from "./secrets/infisical";
 import {
   coverageSummaryLabel,
   UserSecretChip,
@@ -202,6 +203,8 @@ type ProviderVaultForm = {
   address: string;
   mountPath: string;
   secretPathPrefix: string;
+  environment: string;
+  secretPath: string;
 };
 
 type SafeProviderErrorDetails = {
@@ -227,6 +230,7 @@ const EMPTY_PROVIDER_CONFIGS: CompanySecretProviderConfig[] = [];
 const PROVIDER_ORDER: SecretProvider[] = [
   "local_encrypted",
   "aws_secrets_manager",
+  "infisical",
   "gcp_secret_manager",
   "vault",
 ];
@@ -253,6 +257,8 @@ function emptyProviderVaultForm(provider: SecretProvider = "local_encrypted"): P
     address: "",
     mountPath: "",
     secretPathPrefix: "",
+    environment: "",
+    secretPath: "",
   };
 }
 
@@ -307,6 +313,8 @@ function providerVaultFormFromConfig(config: CompanySecretProviderConfig): Provi
     address: providerConfigValue(config.config, "address"),
     mountPath: providerConfigValue(config.config, "mountPath"),
     secretPathPrefix: providerConfigValue(config.config, "secretPathPrefix"),
+    environment: providerConfigValue(config.config, "environment"),
+    secretPath: providerConfigValue(config.config, "secretPath"),
   };
 }
 
@@ -687,6 +695,12 @@ function buildProviderVaultConfig(form: ProviderVaultForm): Record<string, unkno
         location: compact(form.location),
         namespace: compact(form.namespace),
         secretNamePrefix: compact(form.secretNamePrefix),
+      };
+    case "infisical":
+      return {
+        projectId: compact(form.projectId),
+        environment: compact(form.environment),
+        secretPath: compact(form.secretPath),
       };
     case "vault":
       return {
@@ -2059,6 +2073,10 @@ export function Secrets() {
     const linked = secret.managedMode === "external_reference";
     if (!config && !linked && secret.provider === "local_encrypted") return null;
     const provider = vaultKindLabel(providers, secret.provider);
+    const infisicalLabel = secret.provider === "infisical" ? infisicalOriginLabel(secret.externalRef) : null;
+    if (infisicalLabel) {
+      return { linked: true, text: infisicalLabel, unavailable: Boolean(getProviderConfigBlockReason(config)) };
+    }
     return {
       linked,
       text: `${linked ? "Linked from" : "Stored in"} ${config ? `${config.displayName} · ${provider}` : provider}`,
@@ -3260,6 +3278,8 @@ export function Secrets() {
                 ? `Edit ${editingVault.displayName}`
                 : vaultForm.provider === "aws_secrets_manager"
                   ? "Connect AWS Secrets Manager"
+                  : vaultForm.provider === "infisical"
+                    ? "Connect Infisical"
                   : vaultForm.provider === "local_encrypted"
                     ? "Add a Paperclip-encrypted vault"
                     : `Add a ${providerLabel(providers, vaultForm.provider)} vault`}
@@ -3267,7 +3287,9 @@ export function Secrets() {
             <DialogDescription>
               {vaultForm.provider === "aws_secrets_manager"
                 ? "Paperclip connects with the AWS role its server runs as. No access keys are stored."
-                : "Only settings are saved here. Credentials stay with Paperclip's server."}
+                : vaultForm.provider === "infisical"
+                  ? "Paperclip signs in with the Machine Identity in its server's .env and only reads from Infisical. Only the project, environment and folder are saved here."
+                  : "Only settings are saved here. Credentials stay with Paperclip's server."}
             </DialogDescription>
           </DialogHeader>
           <form
@@ -3360,7 +3382,11 @@ export function Secrets() {
                 {vaultAdvancedOpen ? <ProviderVaultFields form={vaultForm} onChange={setVaultForm} /> : null}
               </div>
             ) : (
-              <ProviderVaultFields form={vaultForm} onChange={setVaultForm} />
+              <ProviderVaultFields
+                form={vaultForm}
+                onChange={setVaultForm}
+                providerConfigured={providers.find((provider) => provider.id === vaultForm.provider)?.configured !== false}
+              />
             )}
             {!editingVault && vaultForm.provider === "aws_secrets_manager" ? (
               <AwsProviderVaultDiscoveryPanel
@@ -3390,7 +3416,7 @@ export function Secrets() {
                   ? "Saving…"
                   : editingVault
                     ? "Save changes"
-                    : vaultForm.provider === "aws_secrets_manager"
+                    : vaultForm.provider === "aws_secrets_manager" || vaultForm.provider === "infisical"
                       ? "Connect vault"
                       : "Add vault"}
               </Button>
@@ -3864,6 +3890,7 @@ export function ProviderVaultsTab({
             key={config.id}
             config={config}
             providerName={vaultKindLabel(providers, config.provider)}
+            setupMissing={config.provider === "infisical" && providerMap.get("infisical")?.configured === false}
             isOverallDefault={config.id === effectiveLocalDefaultId}
             secretCount={secretCounts ? secretCounts.get(config.id) ?? 0 : null}
             pending={pendingActionId === config.id}
@@ -3884,6 +3911,7 @@ export function ProviderVaultsTab({
 function ProviderVaultCard({
   config,
   providerName,
+  setupMissing = false,
   isOverallDefault,
   secretCount,
   pending,
@@ -3897,6 +3925,8 @@ function ProviderVaultCard({
 }: {
   config: CompanySecretProviderConfig;
   providerName: string;
+  /** The server has not been given this provider's credentials yet. */
+  setupMissing?: boolean;
   /** True for the vault a new secret lands in when nobody picks one. */
   isOverallDefault: boolean;
   secretCount: number | null;
@@ -3931,7 +3961,9 @@ function ProviderVaultCard({
             <Badge variant="outline" className="text-muted-foreground">Not available yet</Badge>
           ) : null}
         </div>
-        {unavailable ? (
+        {setupMissing && !unavailable ? (
+          <InfisicalSetupSteps />
+        ) : unavailable ? (
           <p className="text-xs text-muted-foreground">
             {config.status === "disabled"
               ? "Secrets can't be stored in or read from this vault while it is disabled."
@@ -3993,13 +4025,14 @@ function ProviderVaultCard({
           <DropdownMenuItem onSelect={onHealthCheck}>
             <RefreshCw className="h-4 w-4" /> Check connection
           </DropdownMenuItem>
-          {config.provider === "aws_secrets_manager" ? (
+          {config.provider === "aws_secrets_manager" || config.provider === "infisical" ? (
             <DropdownMenuItem
               onSelect={onImportSecrets}
-              disabled={Boolean(blockReason)}
+              disabled={Boolean(blockReason) || setupMissing}
               data-testid={`provider-vault-refresh-secrets-${config.id}`}
             >
-              <Cloud className="h-4 w-4" /> Import secrets from it
+              <Cloud className="h-4 w-4" />{" "}
+              {config.provider === "infisical" ? "Link from Infisical" : "Import secrets from it"}
             </DropdownMenuItem>
           ) : null}
           {config.isDefault || blockReason ? null : (
@@ -4028,12 +4061,31 @@ function ProviderVaultCard({
   );
 }
 
+export function InfisicalSetupSteps() {
+  return (
+    <div className="flex flex-col gap-1.5 text-xs text-muted-foreground" data-testid="infisical-setup-steps">
+      <p className="flex items-center gap-1.5 text-sm text-foreground">
+        <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden />
+        Infisical isn't set up on this Paperclip server yet.
+      </p>
+      <ol className="list-decimal space-y-1 pl-9">
+        {INFISICAL_SETUP_STEPS.map((step) => (
+          <li key={step}>{step}</li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
 function ProviderVaultFields({
   form,
   onChange,
+  providerConfigured = true,
 }: {
   form: ProviderVaultForm;
   onChange: React.Dispatch<React.SetStateAction<ProviderVaultForm>>;
+  /** False when the server is missing this provider's environment config. */
+  providerConfigured?: boolean;
 }) {
   const setField = (key: keyof ProviderVaultForm, value: string | boolean) => {
     onChange((current) => ({ ...current, [key]: value }));
@@ -4062,6 +4114,22 @@ function ProviderVaultFields({
         <TextField label="KMS key id" value={form.kmsKeyId} onChange={(value) => setField("kmsKeyId", value)} placeholder="alias/paperclip-secrets" />
         <TextField label="Owner tag" value={form.ownerTag} onChange={(value) => setField("ownerTag", value)} placeholder="platform" />
         <TextField label="Environment tag" value={form.environmentTag} onChange={(value) => setField("environmentTag", value)} placeholder="prod" />
+      </div>
+    );
+  }
+
+  if (form.provider === "infisical") {
+    return (
+      <div className="flex flex-col gap-4">
+        {providerConfigured ? null : <InfisicalSetupSteps />}
+        <p className="text-xs text-muted-foreground">
+          Leave these empty to use INFISICAL_PROJECT_ID and INFISICAL_ENVIRONMENT from the server&apos;s .env and the root folder.
+        </p>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <TextField label="Project id" value={form.projectId} onChange={(value) => setField("projectId", value)} placeholder="From .env" />
+          <TextField label="Environment" value={form.environment} onChange={(value) => setField("environment", value)} placeholder="prod" />
+          <TextField label="Folder" value={form.secretPath} onChange={(value) => setField("secretPath", value)} placeholder="/" />
+        </div>
       </div>
     );
   }

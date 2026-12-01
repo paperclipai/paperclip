@@ -1,5 +1,6 @@
 import type { SecretProvider, SecretProviderDescriptor } from "@paperclipai/shared";
 import { awsSecretsManagerProvider } from "./aws-secrets-manager-provider.js";
+import { infisicalProvider } from "./infisical-provider.js";
 import { localEncryptedProvider } from "./local-encrypted-provider.js";
 import {
   gcpSecretManagerProvider,
@@ -13,6 +14,7 @@ const providers: SecretProviderModule[] = [
   awsSecretsManagerProvider,
   gcpSecretManagerProvider,
   vaultProvider,
+  infisicalProvider,
 ];
 
 const providerById = new Map<SecretProvider, SecretProviderModule>(

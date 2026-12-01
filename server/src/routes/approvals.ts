@@ -29,6 +29,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { issueService } from "../services/issues.js";
 import { approvalReadSqlCondition, canActorReadApproval } from "../services/authorization.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-path-recovery.js";
+import { configChangeRequestService } from "../services/config-change-requests.js";
 
 function redactApprovalPayload<T extends { payload: Record<string, unknown> }>(approval: T): T {
   return {
@@ -309,6 +310,7 @@ export function approvalRoutes(
     } catch (error) { next(error); }
   });
   const svc = approvalService(db);
+  const configChanges = configChangeRequestService(db);
   const access = accessService(db);
   const heartbeat = heartbeatService(db, {
     pluginWorkerManager: options.pluginWorkerManager,
@@ -405,6 +407,13 @@ export function approvalRoutes(
       : [];
     const uniqueIssueIds = Array.from(new Set(issueIds));
     const { issueIds: _issueIds, ...approvalInput } = req.body;
+    if (approvalInput.type === "config_change") {
+      // The server must snapshot the before-state itself; a hand-built payload
+      // could claim any "before".
+      throw unprocessable("Propose config changes with POST /api/companies/:companyId/config-change-requests", {
+        code: "config_change_use_dedicated_route",
+      });
+    }
     const normalizedPayload =
       approvalInput.type === "hire_agent"
         ? await secretsSvc.normalizeHireApprovalPayloadForPersistence(
@@ -449,6 +458,21 @@ export function approvalRoutes(
     res.status(201).json(redactApprovalPayload(approval));
   });
 
+  // An agent (or person) proposes one exact config change. It becomes a
+  // pending `config_change` approval; nothing changes until a person approves.
+  router.post("/companies/:companyId/config-change-requests", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (!(await assertApprovalAccessAllowed(req, res, companyId))) return;
+    if (!(await assertApprovalMutationAllowedByRunContext(req, res, companyId))) return;
+    const actor = getActorInfo(req);
+    const approval = await configChanges.propose(companyId, req.body, {
+      agentId: actor.actorType === "agent" ? actor.actorId : null,
+      userId: actor.actorType === "user" ? actor.actorId : null,
+    });
+    res.status(201).json(redactApprovalPayload(approval));
+  });
+
   router.get("/approvals/:id/issues", async (req, res) => {
     const id = req.params.id as string;
     const approval = await getAccessibleResource(req, res, svc.getById(id), "Approval not found");
@@ -468,7 +492,7 @@ export function approvalRoutes(
     const decidedByUserId = req.actor.userId ?? "board";
     // Who the card was for, read before the decision (PAP-749 plan §6).
     const handledFor = await approvalHandledFor(id, req.actor.userId);
-    const { approval, applied } = await svc.approve(id, decidedByUserId, req.body.decisionNote);
+    const { approval, applied } = await svc.approve(id, decidedByUserId, req.body.decisionNote, { actor: req.actor });
 
     if (applied) {
       const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id);
@@ -672,6 +696,12 @@ export function approvalRoutes(
     if (req.actor.type === "agent" && req.actor.agentId !== existing.requestedByAgentId) {
       res.status(403).json({ error: "Only requesting agent can resubmit this approval" });
       return;
+    }
+    if (existing.type === "config_change") {
+      // Its payload is the exact change and the server's snapshot; propose a new one instead.
+      throw unprocessable("Propose the change again with POST /api/companies/:companyId/config-change-requests", {
+        code: "config_change_use_dedicated_route",
+      });
     }
 
     const normalizedPayload = req.body.payload
