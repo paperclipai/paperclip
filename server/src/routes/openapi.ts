@@ -8143,9 +8143,21 @@ registry.registerPath({
   method: "post",
   path: "/api/external-inbox/webhooks/sms/{token}",
   tags: ["inbox"],
-  summary: "Public webhook for an SMS forwarder app. The path token is the credential. JSON: from/sender/number, text/message/body/content, optional sentStamp/receivedStamp/timestamp.",
+  summary: "Public webhook for the phone (MacroDroid). The path token is the credential. JSON: type (sms_in, sms_out, call_in, call_out, call_missed) or event (a trigger name such as \"SMS Received\" or \"Call Missed\"); from/sender/number for incoming, to/recipient/number for outgoing; text/message/body/content; duration (seconds or mm:ss); optional sentStamp/receivedStamp/timestamp. Only sms_in and call_missed reach the inbox; the rest is stored as context. No type or event means sms_in.",
   request: { params: z.object({ token: z.string() }) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/phone-activity",
+  tags: ["inbox"],
+  summary: "Recent phone activity, newest first: texts in and out and calls in, out and missed, with number, direction, time, text or duration, and whether it went to the inbox. Agents acting for a user see only that user's phone.",
+  request: {
+    params: externalInboxParams,
+    query: z.object({ limit: z.coerce.number().int().min(1).max(200).optional(), since: z.string().datetime({ offset: true }).optional() }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
 // ─── Instance settings ────────────────────────────────────────────────────────

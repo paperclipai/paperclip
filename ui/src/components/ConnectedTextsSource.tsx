@@ -12,11 +12,25 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { ToggleSwitch } from "./ui/toggle-switch";
 
-/** Phone setup for the Android "SMS Forwarder" app. */
+/** Phone setup with MacroDroid on Android: one macro, five triggers. */
 export const TEXTS_SETUP_STEPS = [
-  "On your Android phone, install \"SMS Forwarder\" (by bogkonstantin, from F-Droid or GitHub) and let it read SMS.",
-  "Add a forwarding rule of type Webhook. Sender: * (everyone). URL: paste the webhook URL.",
-  "Keep the default JSON payload (method POST, JSON body). Save, then send yourself a text to test.",
+  "On your Android phone, install MacroDroid and let it read SMS and call logs.",
+  "Make one macro with five triggers: SMS Received, SMS Sent, Call Incoming, Call Outgoing, Call Missed.",
+  "Action: HTTP Request, method POST, URL: paste the webhook URL, content type application/json, body below.",
+  "Save, then text or call yourself to test. Incoming texts and missed calls land in the inbox; sent texts and answered or outgoing calls are kept only as context for agents.",
+] as const;
+
+/** The single macro's body. MacroDroid fills the tags; unfilled ones are ignored. */
+export const TEXTS_SINGLE_MACRO_BODY =
+  '{"event":"[trigger_that_fired]","number":"[sms_number][call_number]","text":"[sms_message]","duration":"[call_duration]"}';
+
+/** Alternative: five macros, one per trigger, each with its own body. */
+export const TEXTS_FIVE_MACROS = [
+  { trigger: "SMS Received", body: '{"type":"sms_in","from":"[sms_number]","text":"[sms_message]"}' },
+  { trigger: "SMS Sent", body: '{"type":"sms_out","to":"[sms_number]","text":"[sms_message]"}' },
+  { trigger: "Call Incoming (ended)", body: '{"type":"call_in","from":"[call_number]","duration":"[call_duration]"}' },
+  { trigger: "Call Outgoing (ended)", body: '{"type":"call_out","to":"[call_number]","duration":"[call_duration]"}' },
+  { trigger: "Call Missed", body: '{"type":"call_missed","from":"[call_number]"}' },
 ] as const;
 
 export function textsStatusLine(row: ExternalInboxSourceStatus): string {
@@ -26,11 +40,33 @@ export function textsStatusLine(row: ExternalInboxSourceStatus): string {
   return row.lastSyncedAt ? `On · last text ${timeAgo(row.lastSyncedAt)} · ${open}` : "On · waiting for the first text";
 }
 
+function MacroBody({ body }: { body: string }) {
+  return (
+    <code className="block overflow-x-auto whitespace-pre rounded-md bg-muted px-2 py-1 font-mono text-[11px] text-foreground">
+      {body}
+    </code>
+  );
+}
+
 function SetupSteps() {
   return (
-    <ol className="list-decimal space-y-1 pl-5 text-xs text-muted-foreground">
-      {TEXTS_SETUP_STEPS.map(step => <li key={step}>{step}</li>)}
-    </ol>
+    <div className="space-y-2 text-xs text-muted-foreground">
+      <ol className="list-decimal space-y-1 pl-5">
+        {TEXTS_SETUP_STEPS.map(step => <li key={step}>{step}</li>)}
+      </ol>
+      <MacroBody body={TEXTS_SINGLE_MACRO_BODY} />
+      <details>
+        <summary className="cursor-pointer">Or use five macros, one per trigger</summary>
+        <ul className="mt-1 space-y-1.5">
+          {TEXTS_FIVE_MACROS.map(macro => (
+            <li key={macro.trigger} className="space-y-0.5">
+              <p>{macro.trigger}</p>
+              <MacroBody body={macro.body} />
+            </li>
+          ))}
+        </ul>
+      </details>
+    </div>
   );
 }
 
@@ -75,7 +111,7 @@ export interface ConnectedTextsPanelProps {
   onSet: (input: { account: string; enabled: boolean; regenerate?: boolean }) => void;
 }
 
-/** Texts (SMS from a phone) row inside the Connected sources card. */
+/** Texts (SMS and calls from a phone) row inside the Connected sources card. */
 export function ConnectedTextsPanel({ rows, webhookUrl, pending, disabled, onSet }: ConnectedTextsPanelProps) {
   const [draft, setDraft] = useState("Pixel");
   return (
@@ -83,7 +119,7 @@ export function ConnectedTextsPanel({ rows, webhookUrl, pending, disabled, onSet
       <div className="space-y-0.5">
         <p className="text-sm font-medium text-foreground">Texts</p>
         <p className="text-xs text-muted-foreground">
-          SMS from your phone, forwarded by an app on the phone. Read-only: you can't reply from here.
+          Texts and calls from your phone, sent by MacroDroid. Incoming texts and missed calls show here; the rest is context for agents. Read-only: you can't reply from here.
         </p>
       </div>
 

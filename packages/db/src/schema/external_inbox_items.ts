@@ -20,7 +20,8 @@ export const externalInboxItems = pgTable(
     sender: text("sender"),
     snippet: text("snippet"),
     url: text("url"),
-    status: text("status").$type<"open" | "done">().notNull().default("open"),
+    /** open: waiting in the inbox. done: handled. context: phone activity kept for agents, never in the inbox. */
+    status: text("status").$type<"open" | "done" | "context">().notNull().default("open"),
     receivedAt: timestamp("received_at", { withTimezone: true }),
     payload: jsonb("payload").$type<Record<string, unknown>>().notNull().default({}),
     syncedAt: timestamp("synced_at", { withTimezone: true }).notNull().defaultNow(),
