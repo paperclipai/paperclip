@@ -55,7 +55,7 @@
     "packages/shared/src/agent-eligibility.ts": "bf658da7e9de17719fd1cf1e151c5d231e766805",
     "packages/shared/src/agent-interaction-permissions.ts": "cdcca2078580c0774807bdee62753bea73044840",
     "packages/shared/src/agent-observability.test.ts": "36cd74a8a8d1947364ec96fa30deabff14658df2",
-    "packages/shared/src/agent-observability.ts": "52dc94e13624adeaf1aafa8996099a5dc158ef4b",
+    "packages/shared/src/agent-observability.ts": "a78541c71f2a46be9b8d5c11efceced6d67cd520",
     "packages/shared/src/agent-runner.test.ts": "d02d0bba0cf57838011d4ec5f1304b65c15cff56",
     "packages/shared/src/agent-runner.ts": "8d60a246a8eb0d6304642a28926516066b459b4f",
     "packages/shared/src/agent-setup-progress.ts": "44e3b42853c8c3c795d2b5701a371d95c69adf55",
