@@ -238,6 +238,67 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
     }
   });
 
+  it("uses the claimed slug and host when the claim arrives while PostHog client loading is in flight", async () => {
+    const groupIdentifies: Array<Parameters<PostHogNodeClient["groupIdentify"]>[0]> = [];
+    const fakeClient: PostHogNodeClient = {
+      capture: () => {},
+      groupIdentify: (message) => void groupIdentifies.push(message),
+      flush: async () => {},
+      shutdown: async () => {},
+    };
+    let resolveFactory!: (client: PostHogNodeClient) => void;
+    const factoryPromise = new Promise<PostHogNodeClient>((resolve) => {
+      resolveFactory = resolve;
+    });
+    const transport = createPostHogDirectTransport(
+      {
+        token: "phc_test",
+        host: "http://127.0.0.1:1",
+        environment: "staging",
+        stackId: STACK_ID,
+        directEnabled: true,
+        browserEnabled: false,
+        replayEnabled: false,
+        cloudTrialInferenceEnabled: false,
+      },
+      { factory: () => factoryPromise },
+    );
+
+    try {
+      const announcePromise = transport.announceWorkspace({
+        stackSlug: "pool-123",
+        primaryHost: "pool-123.staging.paperclip.app",
+        app: "paperclip",
+        schemaVersion: "1",
+        version: "1.0.0",
+        installId: "install-1",
+        installHash: "hash-1",
+      });
+
+      await applyCloudRuntimeIdentityAssertion({
+        db,
+        compactJws: assertion(),
+        now: NOW,
+      });
+
+      resolveFactory(fakeClient);
+      await announcePromise;
+
+      expect(groupIdentifies).toHaveLength(1);
+      expect(groupIdentifies[0]).toMatchObject({
+        groupType: "workspace",
+        groupKey: STACK_ID,
+        properties: {
+          stack_slug: "gonzo",
+          primary_host: "gonzo.staging.paperclip.app",
+          environment: "staging",
+        },
+      });
+    } finally {
+      await transport.shutdown();
+    }
+  });
+
   it("applies the assertion on the existing health request and acknowledges the exact origin", async () => {
     const requestTime = Math.floor(Date.now() / 1000);
     const app = express();

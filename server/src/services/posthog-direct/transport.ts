@@ -105,6 +105,7 @@ export function createPostHogDirectTransport(
   let pendingAnnouncement: { startup: WorkspaceStartup; occurredAt: string } | null = null;
   let announcedCohort: boolean | null = null;
   let announcedIdentity: { stackSlug: string | null; primaryHost: string | null } | null = null;
+  let latestIdentity: { stackSlug: string; primaryHost: string } | null = null;
   let explicitCloudTrialInferenceEnabled: boolean | null = null;
 
   const effectiveCloudTrialInferenceEnabled = (): boolean =>
@@ -138,19 +139,30 @@ export function createPostHogDirectTransport(
     syncWorkspaceGroupCohort(enabled);
   });
 
+  const identifyWorkspaceGroup = (
+    client: PostHogNodeClient,
+    activeConfig: CloudPostHogConfig,
+    identity: { stackSlug: string | null; primaryHost: string | null },
+  ) => {
+    client.groupIdentify({
+      groupType: POSTHOG_WORKSPACE_GROUP_TYPE,
+      groupKey: activeConfig.stackId,
+      disableGeoip: true,
+      properties: {
+        stack_slug: identity.stackSlug,
+        primary_host: identity.primaryHost,
+        environment: activeConfig.environment,
+        cloud_trial_inference_enabled: activeConfig.cloudTrialInferenceEnabled,
+        cloud_trial_inference_cohort: cloudTrialInferenceCohort(activeConfig.cloudTrialInferenceEnabled),
+      },
+    });
+  };
+
   const syncWorkspaceGroupIdentity = (stackId: string, stackSlug: string, primaryHost: string) => {
     if (stackId !== config.stackId) return;
-    if (pendingAnnouncement) {
-      pendingAnnouncement = {
-        ...pendingAnnouncement,
-        startup: {
-          ...pendingAnnouncement.startup,
-          stackSlug,
-          primaryHost,
-        },
-      };
-      return;
-    }
+    // Always record the latest claimed identity so an in-flight or retried
+    // startup announcement uses it instead of stale warm-pool values.
+    latestIdentity = { stackSlug, primaryHost };
     if (
       !announcedIdentity ||
       (announcedIdentity.stackSlug === stackSlug && announcedIdentity.primaryHost === primaryHost) ||
@@ -162,18 +174,7 @@ export function createPostHogDirectTransport(
     const activeConfig = currentConfig();
     void clientPromise
       .then(async (client) => {
-        client.groupIdentify({
-          groupType: POSTHOG_WORKSPACE_GROUP_TYPE,
-          groupKey: activeConfig.stackId,
-          disableGeoip: true,
-          properties: {
-            stack_slug: stackSlug,
-            primary_host: primaryHost,
-            environment: activeConfig.environment,
-            cloud_trial_inference_enabled: activeConfig.cloudTrialInferenceEnabled,
-            cloud_trial_inference_cohort: cloudTrialInferenceCohort(activeConfig.cloudTrialInferenceEnabled),
-          },
-        });
+        identifyWorkspaceGroup(client, activeConfig, { stackSlug, primaryHost });
         await client.flush();
       })
       .catch(() => {
@@ -230,23 +231,13 @@ export function createPostHogDirectTransport(
     { startup, occurredAt }: { startup: WorkspaceStartup; occurredAt: string },
   ) {
     const activeConfig = currentConfig();
-    announcedCohort = activeConfig.cloudTrialInferenceEnabled;
-    announcedIdentity = {
+    const identity = latestIdentity ?? {
       stackSlug: startup.stackSlug,
       primaryHost: startup.primaryHost,
     };
-    client.groupIdentify({
-      groupType: POSTHOG_WORKSPACE_GROUP_TYPE,
-      groupKey: activeConfig.stackId,
-      disableGeoip: true,
-      properties: {
-        stack_slug: startup.stackSlug,
-        primary_host: startup.primaryHost,
-        environment: activeConfig.environment,
-        cloud_trial_inference_enabled: activeConfig.cloudTrialInferenceEnabled,
-        cloud_trial_inference_cohort: cloudTrialInferenceCohort(activeConfig.cloudTrialInferenceEnabled),
-      },
-    });
+    announcedCohort = activeConfig.cloudTrialInferenceEnabled;
+    announcedIdentity = { ...identity };
+    identifyWorkspaceGroup(client, activeConfig, identity);
     capture(
       client,
       buildWorkspaceStartedEvent(
