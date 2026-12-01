@@ -198,7 +198,7 @@ export const ExhaustedSingleAgent: Story = {
   play: async () => {
     await waitFor(() => {
       expect(
-        screen.getByRole("heading", { name: "Connect a model provider to continue" }),
+        screen.getByRole("heading", { name: "Connect a model to keep going" }),
       ).toBeInTheDocument();
     });
     expect(screen.getByText("Nova")).toBeInTheDocument();
