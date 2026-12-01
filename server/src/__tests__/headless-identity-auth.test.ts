@@ -25,6 +25,7 @@ import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { accessRoutes } from "../routes/access.js";
 import { assertCompanyAccess } from "../routes/authz.js";
+import { agentRoutes } from "../routes/agents.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { headlessIdentityRoutes } from "../routes/headless-identity.js";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
@@ -871,5 +872,119 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
       .set("Authorization", `Bearer ${scopedToken}`)
       .set("X-Paperclip-Actor-Scopes", JSON.stringify({ channels: ["other"] }))
       .expect(403);
+  });
+
+  it("blocks board_api_keys from approving CLI challenges and restricts key-management and /cli-auth/me metadata", async () => {
+    const adminId = randomUUID();
+    const companyAId = randomUUID();
+    const companyBId = randomUUID();
+    const now = new Date();
+    await db.insert(authUsers).values({
+      id: adminId,
+      name: "Key Admin",
+      email: `${adminId}@example.invalid`,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(instanceUserRoles).values({
+      userId: adminId,
+      role: "instance_admin",
+    });
+    await db.insert(companies).values([
+      { id: companyAId, name: "Scoped Co A", issuePrefix: "SCA", agentIdentityPolicy: "delegated_profiles" },
+      { id: companyBId, name: "Scoped Co B", issuePrefix: "SCB", agentIdentityPolicy: "delegated_profiles" },
+    ]);
+    await db.insert(companyMemberships).values([
+      { companyId: companyAId, principalType: "user", principalId: adminId, status: "active", membershipRole: "owner" },
+      { companyId: companyBId, principalType: "user", principalId: adminId, status: "active", membershipRole: "owner" },
+    ]);
+    const [agentA] = await db
+      .insert(agents)
+      .values({
+        companyId: companyAId,
+        name: "key-agent-a",
+        role: "engineer",
+        adapterType: "headless",
+        status: "idle",
+      })
+      .returning();
+
+    const app = buildAuthenticatedApp(new Set([adminId]), [
+      agentRoutes(db),
+    ]);
+
+    // Seed an unrestricted board key plus three restricted variants (company-scoped, profile-locked, channel-scoped)
+    const targetKeyRes = await request(app)
+      .post("/api/board-api-keys")
+      .set("X-Test-Session", adminId)
+      .send({ name: "Target Unrestricted", expiresAt: "2099-01-01T00:00:00.000Z" })
+      .expect(201);
+    const companyKeyRes = await request(app)
+      .post("/api/board-api-keys")
+      .set("X-Test-Session", adminId)
+      .send({ name: "Company A Only", companyId: companyAId, expiresAt: "2099-01-01T00:00:00.000Z" })
+      .expect(201);
+    const profileKeyRes = await request(app)
+      .post("/api/board-api-keys")
+      .set("X-Test-Session", adminId)
+      .send({ name: "Profile Locked", lockedProfile: "scanner", expiresAt: "2099-01-01T00:00:00.000Z" })
+      .expect(201);
+    const channelKeyRes = await request(app)
+      .post("/api/board-api-keys")
+      .set("X-Test-Session", adminId)
+      .send({ name: "Channel Scoped", scopes: { channels: ["build/*"] }, expiresAt: "2099-01-01T00:00:00.000Z" })
+      .expect(201);
+
+    const challenge = await request(app)
+      .post("/api/cli-auth/challenges")
+      .send({ command: "paperclipai auth login", clientName: "cli", requestedAccess: "board" })
+      .expect(201);
+
+    for (const restricted of [companyKeyRes.body, profileKeyRes.body, channelKeyRes.body]) {
+      const tok = restricted.token as string;
+      // 1. Cannot approve CLI auth challenges to mint an unrestricted key
+      await request(app)
+        .post(`/api/cli-auth/challenges/${challenge.body.id}/approve`)
+        .set("Authorization", `Bearer ${tok}`)
+        .send({ token: challenge.body.token })
+        .expect(403);
+      // 2. Cannot list or revoke other board API keys
+      await request(app)
+        .get("/api/board-api-keys")
+        .set("Authorization", `Bearer ${tok}`)
+        .expect(403);
+      await request(app)
+        .delete(`/api/board-api-keys/${targetKeyRes.body.id}`)
+        .set("Authorization", `Bearer ${tok}`)
+        .expect(403);
+    }
+
+    // 3. Company-scoped key /cli-auth/me hides other companies and instance-admin status
+    const meRes = await request(app)
+      .get("/api/cli-auth/me")
+      .set("Authorization", `Bearer ${companyKeyRes.body.token}`)
+      .expect(200);
+    expect(meRes.body.isInstanceAdmin).toBe(false);
+    expect(meRes.body.companyIds).toEqual([companyAId]);
+    expect(meRes.body.memberships.map((m: { companyId: string }) => m.companyId)).toEqual([companyAId]);
+
+    // 4. Scoped & profile-locked board keys cannot list or revoke agent API keys
+    for (const restricted of [profileKeyRes.body, channelKeyRes.body]) {
+      const tok = restricted.token as string;
+      await request(app)
+        .get(`/api/agents/${agentA!.id}/keys`)
+        .set("Authorization", `Bearer ${tok}`)
+        .expect(403);
+      await request(app)
+        .delete(`/api/agents/${agentA!.id}/keys/${randomUUID()}`)
+        .set("Authorization", `Bearer ${tok}`)
+        .expect(403);
+    }
+
+    // 5. Self-revocation via /cli-auth/revoke-current remains permitted
+    await request(app)
+      .post("/api/cli-auth/revoke-current")
+      .set("Authorization", `Bearer ${companyKeyRes.body.token}`)
+      .expect(200);
   });
 });

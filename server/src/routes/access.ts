@@ -2800,6 +2800,43 @@ export function accessRoutes(
     });
   });
 
+  async function resolveCallingBoardKeyRestrictions(req: Request): Promise<{
+    companyId: string | null;
+    lockedProfile: string | null;
+    scopes: { channels?: string[]; actions?: string[] } | null;
+  }> {
+    let callingKey: {
+      companyId: string | null;
+      lockedProfile: string | null;
+      scopes: { channels?: string[]; actions?: string[] } | null;
+    } | null = null;
+    if (req.actor.source === "board_key" && req.actor.keyId) {
+      const [row] = await db
+        .select({
+          companyId: boardApiKeys.companyId,
+          lockedProfile: boardApiKeys.lockedProfile,
+          scopes: boardApiKeys.scopes,
+        })
+        .from(boardApiKeys)
+        .where(eq(boardApiKeys.id, req.actor.keyId));
+      callingKey = row ?? null;
+    }
+    return {
+      companyId: callingKey?.companyId ?? req.actor.keyCompanyId ?? null,
+      lockedProfile:
+        callingKey?.lockedProfile?.trim() || req.actor.keyLockedProfile?.trim() || null,
+      scopes: callingKey?.scopes ?? req.actor.keyScopes ?? null,
+    };
+  }
+
+  function hasBoardKeyRestrictions(restrictions: {
+    companyId: string | null;
+    lockedProfile: string | null;
+    scopes: { channels?: string[]; actions?: string[] } | null;
+  }): boolean {
+    return Boolean(restrictions.companyId || restrictions.lockedProfile || restrictions.scopes);
+  }
+
   router.post(
     "/cli-auth/challenges/:id/approve",
     validate(resolveCliAuthChallengeSchema),
@@ -2810,6 +2847,16 @@ export function accessRoutes(
         (!req.actor.userId && !isLocalImplicit(req))
       ) {
         throw unauthorized("Sign in before approving CLI access");
+      }
+      if (
+        req.actor.source !== "session" &&
+        req.actor.source !== "cloud_tenant" &&
+        !isLocalImplicit(req)
+      ) {
+        throw forbidden(
+          "Board API keys cannot approve CLI authentication challenges; sign in via browser",
+          { code: "forbidden" },
+        );
       }
       if (!isUuidLike(id)) throw badRequest("Invalid CLI auth challenge ID");
 
@@ -2851,14 +2898,33 @@ export function accessRoutes(
       throw unauthorized("Board authentication required");
     }
     const accessSnapshot = await boardAuth.resolveBoardAccess(req.actor.userId);
+    let isInstanceAdmin =
+      req.actor.source === "cloud_tenant"
+        ? req.actor.isInstanceAdmin === true
+        : accessSnapshot.isInstanceAdmin;
+    let companyIds = accessSnapshot.companyIds;
+    let memberships = accessSnapshot.memberships;
+
+    if (req.actor.source === "board_key") {
+      const restrictions = await resolveCallingBoardKeyRestrictions(req);
+      if (hasBoardKeyRestrictions(restrictions)) {
+        isInstanceAdmin = false;
+        const actorCompanyIds = req.actor.companyIds ?? [];
+        companyIds = restrictions.companyId
+          ? actorCompanyIds.filter((cid) => cid === restrictions.companyId)
+          : actorCompanyIds;
+        memberships = accessSnapshot.memberships.filter((m) =>
+          companyIds.includes(m.companyId),
+        );
+      }
+    }
+
     res.json({
       user: accessSnapshot.user,
       userId: req.actor.userId,
-      isInstanceAdmin: req.actor.source === "cloud_tenant"
-        ? req.actor.isInstanceAdmin === true
-        : accessSnapshot.isInstanceAdmin,
-      companyIds: accessSnapshot.companyIds,
-      memberships: accessSnapshot.memberships,
+      isInstanceAdmin,
+      companyIds,
+      memberships,
       source: req.actor.source ?? "none",
       keyId: req.actor.source === "board_key" ? req.actor.keyId ?? null : null,
     });
@@ -2867,6 +2933,14 @@ export function accessRoutes(
   router.get("/board-api-keys", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
       throw unauthorized("Board authentication required");
+    }
+    if (req.actor.source === "board_key") {
+      const restrictions = await resolveCallingBoardKeyRestrictions(req);
+      if (hasBoardKeyRestrictions(restrictions)) {
+        throw forbidden("Restricted board API keys cannot manage other board API keys", {
+          code: "scope_denied",
+        });
+      }
     }
     const keys = await boardAuth.listBoardApiKeys(req.actor.userId, {
       includeInactive: req.query.includeInactive === "true",
@@ -2890,26 +2964,11 @@ export function accessRoutes(
       let nextLockedProfile = req.body.lockedProfile;
       let nextScopes = req.body.scopes;
       if (req.actor.source === "board_key") {
-        let callingKey: {
-          companyId: string | null;
-          lockedProfile: string | null;
-          scopes: { channels?: string[]; actions?: string[] } | null;
-        } | null = null;
-        if (req.actor.keyId) {
-          const [row] = await db
-            .select({
-              companyId: boardApiKeys.companyId,
-              lockedProfile: boardApiKeys.lockedProfile,
-              scopes: boardApiKeys.scopes,
-            })
-            .from(boardApiKeys)
-            .where(eq(boardApiKeys.id, req.actor.keyId));
-          callingKey = row ?? null;
-        }
-        const effectiveCallerCompanyId = callingKey?.companyId ?? req.actor.keyCompanyId ?? null;
-        const effectiveCallerLockedProfile =
-          callingKey?.lockedProfile?.trim() || req.actor.keyLockedProfile?.trim() || null;
-        const effectiveCallerScopes = callingKey?.scopes ?? req.actor.keyScopes ?? null;
+        const {
+          companyId: effectiveCallerCompanyId,
+          lockedProfile: effectiveCallerLockedProfile,
+          scopes: effectiveCallerScopes,
+        } = await resolveCallingBoardKeyRestrictions(req);
 
         if (effectiveCallerScopes?.actions) {
           const allowed = effectiveCallerScopes.actions.some((pattern) =>
@@ -3038,6 +3097,14 @@ export function accessRoutes(
     const keyId = (req.params.keyId as string).trim();
     if (!isUuidLike(keyId)) {
       throw badRequest("Invalid board API key ID");
+    }
+    if (req.actor.source === "board_key") {
+      const restrictions = await resolveCallingBoardKeyRestrictions(req);
+      if (hasBoardKeyRestrictions(restrictions)) {
+        throw forbidden("Restricted board API keys cannot manage other board API keys", {
+          code: "scope_denied",
+        });
+      }
     }
     const key = await boardAuth.getBoardApiKeyForUser(keyId, req.actor.userId);
     if (!key) throw notFound("Board API key not found");
