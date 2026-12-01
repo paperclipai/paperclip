@@ -384,19 +384,32 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       const access = await boardAuth.resolveBoardAccess(boardKey.userId);
       if (access.user) {
         await boardAuth.touchBoardApiKey(boardKey.id);
+        const scopedCompanyIds = boardKey.companyId
+          ? access.companyIds.filter((id) => id === boardKey.companyId)
+          : access.companyIds;
+        const scopedMemberships = boardKey.companyId
+          ? access.memberships.filter((m) => m.companyId === boardKey.companyId)
+          : access.memberships;
+        const hasKeyRestriction = Boolean(
+          boardKey.companyId || boardKey.lockedProfile || boardKey.scopes,
+        );
         req.actor = {
           type: "board",
           userId: boardKey.userId,
           userName: access.user?.name ?? null,
           userEmail: access.user?.email ?? null,
-          companyIds: access.companyIds,
-          memberships: access.memberships,
-          isInstanceAdmin: access.isInstanceAdmin,
+          companyIds: scopedCompanyIds,
+          memberships: scopedMemberships,
+          isInstanceAdmin: hasKeyRestriction ? false : access.isInstanceAdmin,
+          ignoreInstanceAdmin: hasKeyRestriction ? true : undefined,
           keyId: boardKey.id,
+          keyCompanyId: boardKey.companyId ?? null,
+          keyLockedProfile: boardKey.lockedProfile ?? null,
+          keyScopes: boardKey.scopes ?? null,
           runId: runIdHeader || undefined,
           source: "board_key",
         };
-        if (isCloudManagedInstance() && (access.isInstanceAdmin || access.companyIds.length)) {
+        if (isCloudManagedInstance() && (!hasKeyRestriction && access.isInstanceAdmin || scopedCompanyIds.length)) {
           _res.once("finish", () => { if (_res.statusCode >= 200 && _res.statusCode < 400) idleApiActivity.record(); });
         }
         next();
@@ -408,7 +421,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       .select()
       .from(agentApiKeys)
       .where(and(eq(agentApiKeys.keyHash, hashToken(token)), isNull(agentApiKeys.revokedAt)))
-      .then((rows) => rows[0] ?? null);
+      .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > Date.now()) ?? null);
 
     if (!key) {
       const claims = verifiedClaims;

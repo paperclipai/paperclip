@@ -94,6 +94,7 @@ import {
   type QualifiedAcpxAgent,
 } from "../drivers/acpx/qualified-profiles.js";
 import { ACPX_CREDENTIAL_BINDING_ENV, createAcpxCredentialBinding, createSanitizedAcpxSpawnInput } from "../drivers/acpx/environment.js";
+import { ACPX_AUTH_JSON_FILE_ENV, assertAcpxCredentialFileAdmissible } from "../drivers/acpx/credential-file.js";
 import {
   createSanitizedAwsAgentCoreEnvironment,
   createSanitizedClaudeManagedEnvironment,
@@ -1762,6 +1763,7 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   /** Digest of the build-owned provider-pack manifest that authorized remote artifacts. */
   providerPackAuthorityDigest?: string;
   acpxRuntimeDirectory?: string;
+  harnessStateDirectory?: string;
   managedProfile?: {
     profileId: string;
     anthropicAgentId: string;
@@ -3765,7 +3767,7 @@ function acpxRunnerLaunchProfile(
   const authorityDigest = options.providerPackAuthorityDigest;
   if (!commandSha256 || !sidecarScriptSha256 || !authorityDigest) {
     throw new Error(
-      "runner_remote_provider_artifact_incompatible: ACPX launch profile omitted its provider-pack authority or verified artifact digests",
+      "runner_remote_provider_launch_unprepared: ACPX launch profile omitted its provider-pack authority or verified artifact digests",
     );
   }
   return {
@@ -3809,7 +3811,7 @@ function opencodeRunnerLaunchProfile(
     (usesLocalBuildOwnedDefaults ? localDigest(executable) : null);
   if (!commandSha256 || !proxyScriptSha256 || !executableSha256) {
     throw new Error(
-      "runner_remote_provider_artifact_incompatible: OpenCode launch profile omitted verified artifact digests",
+      "runner_remote_provider_launch_unprepared: OpenCode launch profile omitted verified artifact digests",
     );
   }
   return {
@@ -3825,7 +3827,9 @@ function opencodeRunnerLaunchProfile(
 function resolveRunnerOpenCodeExecutable(options: RunnerdCodexTransportOptions): string {
   if (options.opencodeCommand !== undefined) return options.opencodeCommand;
   if (options.runnerFilesystemRoot) {
-    throw new Error("runner_remote_provider_artifact_incompatible: OpenCode executable is missing from the provider pack");
+    // The controller did not pass the prepared pack's launch inputs. The pack
+    // itself was not judged, so the controller prepares again and retries.
+    throw new Error("runner_remote_provider_launch_unprepared: OpenCode executable is missing from the provider pack launch inputs");
   }
   return resolvePinnedOpenCodeCommand();
 }
@@ -3940,6 +3944,9 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
       PAPERCLIP_OPENCODE_RUNTIME_DIR:
         input.options.opencodeRuntimeDirectory ??
         resolve(input.options.stateDirectory ?? tmpdir(), "opencode"),
+      ...(input.options.harnessStateDirectory === undefined
+        ? {}
+        : { PAPERCLIP_RUNNER_HARNESS_STATE_DIR: input.options.harnessStateDirectory }),
       ...commonIdentity,
     };
   }
@@ -3954,6 +3961,7 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
     const credentialBinding = createAcpxCredentialBinding(
       input.options.environment, input.options.acpxAgent ?? "codex", input.identity.normalizedSessionId,
     );
+    const credentialFile = assertAcpxCredentialFileAdmissible(input.options.environment, input.options.acpxAgent ?? "codex");
     return {
       ...createSanitizedAcpxSpawnInput(
         input.options.environment,
@@ -3962,6 +3970,7 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
       ...(credentialBinding === undefined ? {} : { [ACPX_CREDENTIAL_BINDING_ENV]: credentialBinding }),
       ...(input.options.acpxAgent === "grok" && input.options.environment?.PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET
         ? { PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET: input.options.environment.PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET } : {}),
+      ...(credentialFile === undefined ? {} : { [ACPX_AUTH_JSON_FILE_ENV]: credentialFile }),
       ...(input.options.acpxAgent === "antigravity" && input.options.environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET
         ? { PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: input.options.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET } : {}),
       ...commonIdentity,
@@ -4042,13 +4051,21 @@ export const OPEN_CODE_RUNNER_ENVIRONMENT_KEYS = new Set([
   "WINDIR",
   "RUST_BACKTRACE",
   "OPENROUTER_API_KEY",
+  "PAPERCLIP_OPENROUTER_PROXY_URL",
+  "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
 ]);
 
 function createSanitizedOpenCodeRunnerEnvironment(
   source: NodeJS.ProcessEnv | undefined,
 ): NodeJS.ProcessEnv {
   const candidate = { ...process.env, ...source };
-  for (const key of ["PAPERCLIP_AGENT_KEY_ID", "PAPERCLIP_AGENT_PUBLIC_KEY", "PAPERCLIP_AGENT_PRIVATE_KEY"]) {
+  for (const key of [
+    "PAPERCLIP_AGENT_KEY_ID",
+    "PAPERCLIP_AGENT_PUBLIC_KEY",
+    "PAPERCLIP_AGENT_PRIVATE_KEY",
+    "PAPERCLIP_OPENROUTER_PROXY_URL",
+    "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
+  ]) {
     delete candidate[key];
     if (source?.[key] !== undefined) candidate[key] = source[key];
   }
@@ -5692,7 +5709,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await awaitProbeProof(() => pids.every(maintenanceProcessAbsent), deadline, "confirming recorded process absence");
       if (this.options.provider === "acpx" && this.options.acpxAgent === "antigravity") {
         const sessionId = this.#eventIdentity?.normalizedSessionId ?? this.options.prpIdentity?.normalizedSessionId;
-        if (sessionId) await awaitProbeCleanup(confirmAntigravityProbeNativeRetirement(this.options.acpxRuntimeDirectory ?? resolve(this.#root, "acpx"), sessionId), deadline, "confirming the original Google owner retirement");
+        if (sessionId) await awaitProbeCleanup(confirmAntigravityProbeNativeRetirement(this.options.acpxRuntimeDirectory ?? resolve(this.#root, "acpx"), sessionId, this.options.harnessStateDirectory), deadline, "confirming the original Google owner retirement");
         else if (handle?.child.pid !== undefined) throw new Error("Native probe credential lifetime is unidentified");
       }
     })();
@@ -6442,17 +6459,17 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       if (!this.options.providerNodeCommand) {
         throw new Error(
-          "runner_remote_provider_artifact_incompatible: remote JS provider omitted its provider-pack Node executable",
+          "runner_remote_provider_launch_unprepared: remote JS provider omitted its provider-pack Node executable",
         );
       }
       if (provider === "opencode" && !this.options.opencodeProxyPath) {
         throw new Error(
-          "runner_remote_provider_artifact_incompatible: remote OpenCode omitted its packaged proxy",
+          "runner_remote_provider_launch_unprepared: remote OpenCode omitted its packaged proxy",
         );
       }
       if (provider === "acpx" && !this.options.acpxSidecarPath) {
         throw new Error(
-          "runner_remote_provider_artifact_incompatible: remote ACPX omitted its packaged sidecar",
+          "runner_remote_provider_launch_unprepared: remote ACPX omitted its packaged sidecar",
         );
       }
     }

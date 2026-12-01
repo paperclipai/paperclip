@@ -25,6 +25,7 @@ export type CloudInstanceHealthStatus = {
   stackSlug: string | null;
   stackDisplayName?: string;
   cloudBaseUrl: string | null;
+  runtimeIdentity?: { canonicalOrigin: string; stackSlug: string };
 };
 
 export type HealthStatus = {
@@ -35,6 +36,7 @@ export type HealthStatus = {
   deploymentMode?: "local_trusted" | "authenticated";
   deploymentExposure?: "private" | "public";
   localAiLoginSupported?: boolean;
+  hostedGoogleAiLoginSupported?: boolean;
   authReady?: boolean;
   bootstrapStatus?: "ready" | "bootstrap_pending";
   bootstrapInviteActive?: boolean;

@@ -239,6 +239,25 @@ export function assertCompanyAccess(req: Request, companyId: string) {
     }
   }
   if (req.actor.type === "board" && req.actor.source !== "local_implicit") {
+    if (req.actor.source === "board_key") {
+      if (req.actor.keyCompanyId && req.actor.keyCompanyId !== companyId) {
+        throw forbidden("Board API key is scoped to another company", {
+          code: "company_scope_denied",
+        });
+      }
+      if (req.actor.keyScopes) {
+        const hasChannelRestriction = Array.isArray(req.actor.keyScopes.channels);
+        const actionsList = req.actor.keyScopes.actions;
+        const allowsWildcardAction =
+          Array.isArray(actionsList) &&
+          actionsList.some((action) => action.trim() === "*");
+        if (hasChannelRestriction || (Array.isArray(actionsList) && !allowsWildcardAction)) {
+          throw forbidden("Scoped board API key cannot access unrestricted company routes", {
+            code: "scope_denied",
+          });
+        }
+      }
+    }
     const allowedCompanies = req.actor.companyIds ?? [];
     if (!allowedCompanies.includes(companyId)) {
       throw forbidden("User does not have access to this company");
