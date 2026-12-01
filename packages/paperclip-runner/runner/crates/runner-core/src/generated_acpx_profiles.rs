@@ -1,4 +1,4 @@
-// Generated from acpx-profiles.json and cursor-distributions.json. Do not edit.
+// Generated from acpx-profiles.json, cursor-distributions.json and antigravity-distributions.json. Do not edit.
 pub(crate) const QUALIFIED_ACPX_VERSION: &str = "0.22.0";
 pub(crate) const ACPX_DRIVER_KIND: &str = "acpx_runtime";
 
@@ -25,17 +25,38 @@ pub(crate) fn kimi_native_closure(platform: &str, architecture: &str) -> Option<
     }
 }
 
+pub(crate) fn antigravity_native_closure(
+    platform: &str,
+    architecture: &str,
+) -> Option<&'static str> {
+    match (platform, architecture) {
+        ("darwin", "arm64") => {
+            Some("83d5143264b2f6e944eae9dda9dbdb489e2a7805b2c5246990bf4756e0f6502c")
+        }
+        ("darwin", "x64") => {
+            Some("4d9bca68a74eefbea4aa2545eb50b36afbd5c5b81d9f1278388611f89ec0a0ca")
+        }
+        ("linux", "x64") => {
+            Some("8af424d013ce999900951e707888199ad63f4681ef8c5a5cd4ccae43ba60bfe6")
+        }
+        ("linux", "arm64") => {
+            Some("abbc84893dde911e12878bb611f9e068796686259efcaf9a2bd2e312a4626c8e")
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn acpx_release_profile(agent: &str) -> Option<AcpxReleaseProfile> {
     Some(match agent {
         "antigravity" => AcpxReleaseProfile {
-            agent_server_package: "native:antigravity-acp",
-            agent_server_version: "1.4.3",
-            agent_runtime_package: Some("native:antigravity-localharness"),
-            agent_runtime_version: Some("1.4.3"),
+            agent_server_package: "native:antigravity-cli",
+            agent_server_version: "1.5.19",
+            agent_runtime_package: None,
+            agent_runtime_version: None,
             command_digest:
-                "sha256:acf5f574b6b9ec4388ff9d081890caa330e66bf1ae3fe3b08e7f0fb0e851b9ce",
+                "sha256:7dd51fb0646187701141c5e1a2ddd6296518e5799117e59b5ad2227e64e8394d",
             requires_provider_policy: true,
-            qualification_pending: true,
+            qualification_pending: false,
         },
         "grok" => AcpxReleaseProfile {
             agent_server_package: "builtin:grok-acp",

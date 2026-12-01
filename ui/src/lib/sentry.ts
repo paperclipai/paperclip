@@ -43,11 +43,15 @@
 // starts monitoring, `fetch-rejection-origin.ts` wraps `fetch` itself and
 // tags an unhandled rejection with an enum for who started the request. It
 // sends no URL, path, or stack text.
+//
+// Plugin UI modules run from random `blob:` URLs. `plugin-module-origins.ts`
+// maps such a frame back to its plugin key and tags the event with it.
 
 import {
   buildBrowserErrorContext,
   buildQueryErrorContext,
   classifyRejectionReason,
+  classifyThrownValue,
   readBrowserErrorState,
   readPageLifecycle,
   startPageDiagnostics,
@@ -60,6 +64,7 @@ import {
   startFetchRejectionDiagnostics,
 } from "./fetch-rejection-origin";
 import { isIntentionalAbortReason } from "./intentional-abort";
+import { readPluginModuleOrigin } from "./plugin-module-origins";
 
 let queue: Promise<void> = Promise.resolve();
 
@@ -205,6 +210,11 @@ function enqueueCapture(
   });
 }
 
+export const BROWSER_EXTENSION_SCRIPT_URLS: readonly RegExp[] = [
+  /^(?:chrome|moz|safari|safari-web|ms-browser)-extension:\/\//i,
+  /^webpack:\/\/jam-extension\//,
+];
+
 const POSTHOG_REQUEST_TIMEOUT_MESSAGE = /^PostHog request timed out(?: after \d+ms)?$/;
 
 export function isPostHogRequestTimeout(reason: unknown): boolean {
@@ -215,6 +225,13 @@ export function isPostHogRequestTimeout(reason: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+function isGlobalOnError(event: { exception?: { values?: Array<{ mechanism?: { type?: string } }> } }) {
+  return event.exception?.values?.some((value) =>
+    value.mechanism?.type === "onerror"
+    || value.mechanism?.type === "auto.browser.global_handlers.onerror",
+  ) ?? false;
 }
 
 /**
@@ -238,6 +255,7 @@ export function buildBrowserSentryInitOptions(
     tracesSampleRate: 0,
     sendDefaultPii: false,
     ignoreErrors: ["__firefox__"],
+    denyUrls: [...BROWSER_EXTENSION_SCRIPT_URLS],
     beforeSend: (event, hint) => {
       const isUnhandledRejection = event.exception?.values?.some((value) =>
         value.mechanism?.type === "onunhandledrejection"
@@ -263,6 +281,13 @@ export function buildBrowserSentryInitOptions(
           ...event.tags,
           browser_build_mode: import.meta.env.DEV ? "development" : "production",
         };
+        // A plugin UI module runs from a random `blob:` URL. Name the plugin
+        // whose module holds the innermost such frame, never the URL.
+        const pluginModule = readPluginModuleOrigin(event.exception?.values);
+        if (pluginModule) event.tags.browser_plugin_module = pluginModule;
+        if (isGlobalOnError(event)) {
+          event.tags.browser_thrown_kind = classifyThrownValue(hint.originalException);
+        }
         if (isUnhandledRejection) {
           // The SDK supplies the rejected value directly. Classify without
           // reading object properties, coercing strings, or copying its value.
