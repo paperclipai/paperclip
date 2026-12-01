@@ -26,6 +26,7 @@ function buildSections(): ShortcutSection[] {
         { keys: ["["], label: "Collapse or expand sidebar" },
         { keys: ["]"], label: "Toggle panel" },
         { keys: ["?"], label: "Show keyboard shortcuts" },
+        { keys: [modKeyLabel(), "⇧", "F"], label: "Send feedback", combo: true },
       ],
     },
     {

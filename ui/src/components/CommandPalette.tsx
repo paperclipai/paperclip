@@ -46,8 +46,10 @@ import {
   FileCode2,
   Plus,
   Search,
+  MessageSquareText,
   type LucideIcon,
 } from "lucide-react";
+import { openFeedbackDialog } from "./FeedbackDialog";
 import { agentUrl, projectUrl } from "../lib/utils";
 import {
   NEW_TASK_KEYS,
@@ -426,6 +428,15 @@ export function CommandPalette() {
                 }}
               />
               <PaletteRow icon={Plus} label="New project" onSelect={() => go("/projects")} />
+              <PaletteRow
+                icon={MessageSquareText}
+                label="Send feedback"
+                keys={[modKeyLabel(), "⇧", "F"]}
+                onSelect={() => {
+                  setOpen(false);
+                  openFeedbackDialog();
+                }}
+              />
               {!isMobile ? (
                 <PaletteRow
                   icon={sidebarCollapsed ? PanelLeftOpen : PanelLeftClose}
