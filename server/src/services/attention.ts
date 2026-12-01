@@ -17,6 +17,7 @@ import {
   decisionTrainingExamples,
   decisionTriage,
   decisions,
+  externalInboxItems,
   heartbeatRuns,
   inboxDismissals,
   invites,
@@ -86,6 +87,7 @@ import { activeIssueInteractionCondition, deferrableInteractionCondition } from 
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { decisionQueueService } from "./decision-queues.js";
+import { EXTERNAL_ACTION_LABELS, EXTERNAL_SOURCE_LABELS, externalInboxActions } from "./external-inbox/catalog.js";
 import {
   decisionRetentionService,
   DEFAULT_DECISION_SHELF_DAYS,
@@ -103,6 +105,7 @@ const ATTENTION_SOURCE_KINDS: AttentionSourceKind[] = [
   "failed_run",
   "budget_alert",
   "agent_error_alert",
+  "external_item",
 ];
 
 const SEVERITY_RANK: Record<AttentionSeverity, number> = {
@@ -124,6 +127,7 @@ const SOURCE_RANK: Record<AttentionSourceKind, number> = {
   review: 8,
   productivity_review: 9,
   join_request: 10,
+  external_item: 11,
 };
 
 const PENDING_INTERACTION_STATUSES = ["pending"] as const;
@@ -2693,6 +2697,65 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
       }
 
+      // Outside items (Gmail, Calendar, Linear) belong to the one user who
+      // connected the account. They are never shown to anyone else.
+      if (!questionIssueIds && options.userId && !options.excludeSources?.includes("external_item")) {
+        const externalRows = await db
+          .select()
+          .from(externalInboxItems)
+          .where(and(
+            eq(externalInboxItems.companyId, companyId),
+            eq(externalInboxItems.userId, options.userId),
+            eq(externalInboxItems.status, "open"),
+          ))
+          .orderBy(desc(externalInboxItems.receivedAt), desc(externalInboxItems.id))
+          .limit(200);
+        for (const row of externalRows) {
+          const at = row.receivedAt ?? row.createdAt;
+          const actions = externalInboxActions(row.source);
+          add(createItem({
+            companyId,
+            sourceKind: "external_item",
+            subject: {
+              kind: "external",
+              id: row.id,
+              companyId,
+              title: row.title,
+              identifier: EXTERNAL_SOURCE_LABELS[row.source],
+              status: row.status,
+              href: row.url,
+              metadata: { source: row.source, account: row.account, externalId: row.externalId },
+            },
+            whyNow: `${EXTERNAL_SOURCE_LABELS[row.source]} item waiting on you.`,
+            decisionVerbs: decisionVerbs(...actions.map(action => ({
+              id: action, label: EXTERNAL_ACTION_LABELS[action], description: null,
+            }))),
+            inlineResolvable: actions.length > 0,
+            entryRule: "external_inbox_items.status = 'open' for this user",
+            exitRule: "Handled here or in the source app, or archived for me.",
+            dedupKey: `external:${row.id}`,
+            severity: row.source === "gmail" ? "low" : "medium",
+            activityAt: toIso(at),
+            createdAt: toIso(row.createdAt),
+            updatedAt: toIso(row.updatedAt),
+            relatedIssue: null,
+            detail: {
+              kind: "external",
+              source: row.source,
+              account: row.account,
+              from: row.sender,
+              snippet: excerpt(row.snippet),
+              url: row.url,
+              actions,
+              images: [],
+            },
+          }), { issueId: null, addresseeUserId: row.userId }, {
+            content: { title: row.title, receivedAt: toIso(at) },
+            since: at,
+          });
+        }
+      }
+
       const providerTasks = new Set(collected.flatMap(item => item.providerLimit && item.relatedIssue ? [item.relatedIssue.id] : []));
       const deduped = new Map<string, AttentionItem>();
       for (const item of collected) {
@@ -3241,6 +3304,7 @@ const WITHDRAW_UNSUPPORTED_TEXT: Partial<Record<AttentionSourceKind, string>> = 
   review: "Approve the review or request changes, or archive the card for yourself.",
   blocker_attention: "Unblock the task on its page, or archive the card for yourself.",
   join_request: "Approve or reject the join request, or archive the card for yourself.",
+  external_item: "Use the buttons on the card, or archive it for yourself.",
 };
 
 /**

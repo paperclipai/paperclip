@@ -11,6 +11,7 @@ import {
   decisions,
   decisionTriage,
   decisionTriageEvents,
+  externalInboxItems,
   heartbeatRuns,
   issueApprovals,
   issueRecoveryActions,
@@ -212,8 +213,15 @@ async function sourceIssueId(
   companyId: string,
   sourceKind: AttentionSourceKind,
   sourceId: string,
-): Promise<{ exists: boolean; issueId: string | null; ownerAgentId?: string | null; agentId?: string | null }> {
+): Promise<{ exists: boolean; issueId: string | null; ownerAgentId?: string | null; agentId?: string | null; ownerUserId?: string | null }> {
   switch (sourceKind) {
+    case "external_item": {
+      const row = await db.select({ userId: externalInboxItems.userId })
+        .from(externalInboxItems)
+        .where(and(eq(externalInboxItems.companyId, companyId), eq(externalInboxItems.id, sourceId)))
+        .then((rows) => rows[0] ?? null);
+      return { exists: Boolean(row), issueId: null, ownerUserId: row?.userId ?? null };
+    }
     case "approval": {
       const row = await db.select({ id: approvals.id, issueId: issueApprovals.issueId })
         .from(approvals)
@@ -302,6 +310,11 @@ export async function canReadDecisionSource(
 ) {
   const source = await sourceIssueId(db, companyId, sourceKind, sourceId);
   if (!source.exists) return false;
+  // Mail, invites and Linear items are private to the person whose account
+  // they came from: no admin, other member or agent can read them.
+  if (sourceKind === "external_item") {
+    return actor.type === "board" && Boolean(actor.userId) && actor.userId === source.ownerUserId;
+  }
   const authz = authorizationService(db);
   if (source.issueId) {
     const resource = await loadIssueResource(db, companyId, source.issueId);

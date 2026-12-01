@@ -230,8 +230,15 @@ export type {
   AttentionTriageAttribution,
   AttentionViewCounts,
   AttentionWorkspaceRef,
+  ExternalInboxActionKind,
+  ExternalInboxActionRequest,
+  ExternalInboxActionResult,
+  ExternalInboxSource,
+  ExternalInboxSourceStatus,
 } from "./types/attention.js";
 export {
+  EXTERNAL_INBOX_ACTION_KINDS,
+  EXTERNAL_INBOX_SOURCES,
   ATTENTION_CLAIMABLE_SOURCE_KINDS,
   attentionCardKind,
   attentionCardType,
