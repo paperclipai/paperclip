@@ -107,6 +107,13 @@ export function resolveCloudTrialInferenceEnabled(env: CloudInstanceEnv = proces
 export function isOnboardingVariantExplicitlyResolved(env: CloudInstanceEnv = process.env): boolean {
   if (env === process.env && getResolvedOnboardingVariant() !== null) return true;
   if (env.PAPERCLIP_ONBOARDING_VARIANT?.trim()) return true;
+  // On live Cloud stacks configured to fetch their claim-time assignment from
+  // the control plane (`/v1/tenant/onboarding-config`), defer locking
+  // `initial_onboarding_variant` until that fetch actually resolves.
+  const usesControlPlaneOnboardingConfig = Boolean(
+    env.PAPERCLIP_CLOUD_API_ORIGIN?.trim() && env.PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY?.trim(),
+  );
+  if (usesControlPlaneOnboardingConfig) return false;
   const parsed = parseManagedConfigObject(env);
   const features =
     parsed?.features && typeof parsed.features === "object" && !Array.isArray(parsed.features)

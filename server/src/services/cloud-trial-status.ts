@@ -256,6 +256,8 @@ export async function isCompanyOnTrialOnlyInference(
  * `work_requires_model`, and broadcast `cloud_trial.status.updated` so the UI
  * immediately prompts the user to connect a model.
  */
+const persistedHeldMarkerIds = new Set<string>();
+
 export async function holdIssueForCloudTrialWorkGate(
   db: Db,
   companyId: string,
@@ -276,32 +278,41 @@ export async function holdIssueForCloudTrialWorkGate(
     return { held: false, heldIssueIds: [], heldIssues: [] };
   }
 
-  const { heldIssues, newlyHeld } = keyStore.holdIssue(companyId, issue);
-  const heldIssueIds = heldIssues.map((h) => h.id);
   const cached = keyStore.getCached();
   const gateReason: CloudTrialGateReason =
     cached?.status === "exhausted" ? "exhausted" : "work_requires_model";
 
-  if (newlyHeld) {
-    // Persist an explicit held marker in activityLog so DB hydration only
-    // reconstructs genuinely held issues (never arbitrary open legacy issues).
-    try {
-      await db.insert(activityLog).values({
-        companyId,
-        actorType: "system",
-        actorId: "cloud_trial_work_gate",
-        action: CLOUD_TRIAL_ISSUE_HELD_ACTIVITY_ACTION,
-        entityType: "issue",
-        entityId: issue.id,
-        details: {
-          gateReason,
-          assigneeAgentId: issue.assigneeAgentId,
-        },
-      });
-    } catch {
-      // Best-effort persistence for minimal mock DBs in unit tests.
+  const markerKey = `${companyId}:${issue.id}`;
+  if (!persistedHeldMarkerIds.has(markerKey)) {
+    // Persist the explicit held marker before/independently of in-memory state
+    // so a transient DB write failure is logged and retried on subsequent calls
+    // rather than permanently losing durability across restarts.
+    if (typeof (db as { insert?: unknown }).insert === "function") {
+      try {
+        await db.insert(activityLog).values({
+          companyId,
+          actorType: "system",
+          actorId: "cloud_trial_work_gate",
+          action: CLOUD_TRIAL_ISSUE_HELD_ACTIVITY_ACTION,
+          entityType: "issue",
+          entityId: issue.id,
+          details: {
+            gateReason,
+            assigneeAgentId: issue.assigneeAgentId,
+          },
+        });
+        persistedHeldMarkerIds.add(markerKey);
+      } catch (err) {
+        logger.warn(
+          { err, companyId, issueId: issue.id },
+          "Failed to persist cloud_trial.issue_held marker; keeping in-memory hold and allowing retry",
+        );
+      }
     }
   }
+
+  const { heldIssues, newlyHeld } = keyStore.holdIssue(companyId, issue);
+  const heldIssueIds = heldIssues.map((h) => h.id);
 
   // Keep the broadcast payload content-free (no private issue titles/ids);
   // clients refetch `/api/companies/:companyId/cloud-inference/status` which
@@ -333,32 +344,15 @@ export async function holdIssueForCloudTrialWorkGate(
 }
 
 /**
- * Queries open, executable issues that carry an explicit `cloud_trial.issue_held`
- * marker in `activityLog` so held subtasks survive Cloud stack sleep/wake or
- * process restarts without matching arbitrary open legacy issues or parked/closed
- * tasks (`backlog`, `in_review`, `done`, `cancelled`).
+ * Queries all open, executable issues that carry an explicit
+ * `cloud_trial.issue_held` marker in `activityLog` via an inner join so
+ * historical markers on closed/parked tasks are excluded in SQL and active
+ * holds are never truncated by row caps.
  */
 export async function findHeldTrialIssuesFromDb(
   db: Db,
   companyId: string,
 ): Promise<CloudTrialHeldIssueSummary[]> {
-  const heldActivityRows = await db
-    .select({
-      entityId: activityLog.entityId,
-    })
-    .from(activityLog)
-    .where(
-      and(
-        eq(activityLog.companyId, companyId),
-        eq(activityLog.entityType, "issue"),
-        eq(activityLog.action, CLOUD_TRIAL_ISSUE_HELD_ACTIVITY_ACTION),
-      ),
-    )
-    .limit(200);
-
-  const heldIds = Array.from(new Set(heldActivityRows.map((row) => row.entityId)));
-  if (heldIds.length === 0) return [];
-
   const rows = await db
     .select({
       id: issues.id,
@@ -368,26 +362,38 @@ export async function findHeldTrialIssuesFromDb(
       createdAt: issues.createdAt,
     })
     .from(issues)
+    .innerJoin(
+      activityLog,
+      and(
+        eq(activityLog.companyId, issues.companyId),
+        eq(activityLog.entityType, "issue"),
+        eq(activityLog.entityId, issues.id),
+        eq(activityLog.action, CLOUD_TRIAL_ISSUE_HELD_ACTIVITY_ACTION),
+      ),
+    )
     .where(
       and(
         eq(issues.companyId, companyId),
-        inArray(issues.id, heldIds),
         isNull(issues.conversationAgentId),
         isNull(issues.hiddenAt),
         notInArray(issues.status, [...CLOUD_TRIAL_WORK_GATE_NON_EXECUTABLE_STATUSES]),
         notInArray(issues.originKind, [...CLOUD_TRIAL_WORK_GATE_EXEMPT_ORIGIN_KINDS]),
       ),
     )
-    .orderBy(asc(issues.createdAt))
-    .limit(100);
+    .orderBy(asc(issues.createdAt));
 
-  return rows.map((row) => ({
-    id: row.id,
-    identifier: row.identifier ?? null,
-    title: row.title,
-    assigneeAgentId: row.assigneeAgentId ?? null,
-    heldAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : new Date().toISOString(),
-  }));
+  const deduped = new Map<string, CloudTrialHeldIssueSummary>();
+  for (const row of rows) {
+    if (deduped.has(row.id)) continue;
+    deduped.set(row.id, {
+      id: row.id,
+      identifier: row.identifier ?? null,
+      title: row.title,
+      assigneeAgentId: row.assigneeAgentId ?? null,
+      heldAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : new Date().toISOString(),
+    });
+  }
+  return Array.from(deduped.values());
 }
 
 /**

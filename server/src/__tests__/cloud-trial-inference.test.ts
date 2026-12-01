@@ -485,36 +485,44 @@ describe("cloud-trial-inference", () => {
         },
       }),
       select: (selection?: Record<string, unknown>) => ({
-        from: () => ({
-          where: () => {
+        from: () => {
+          const buildWhere = () => {
             const rows =
               selection && "runtimeConfig" in selection
                 ? [trialAgentRow]
-                : selection && "entityId" in selection
-                  ? heldActivityIds.map((entityId) => ({ entityId }))
-                  : selection && "identifier" in selection && "assigneeAgentId" in selection
-                    ? heldActivityIds.map((id) => ({
-                        id,
-                        identifier: "PAP-1",
-                        title: "Build landing page",
-                        assigneeAgentId: agentId,
-                        createdAt: new Date("2026-01-01T00:00:00.000Z"),
-                      }))
-                    : selection && "errorCode" in selection
-                      ? []
-                      : selection && "id" in selection && Object.keys(selection).length === 1
-                        ? (hasAiConnection ? [{ id: "conn-1" }] : [])
-                        : [settingsRow];
+                : selection && "identifier" in selection && "assigneeAgentId" in selection
+                  ? heldActivityIds.map((id) => ({
+                      id,
+                      identifier: "PAP-1",
+                      title: "Build landing page",
+                      assigneeAgentId: agentId,
+                      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+                    }))
+                  : selection && "errorCode" in selection
+                    ? []
+                    : selection && "id" in selection && Object.keys(selection).length === 1
+                      ? (hasAiConnection ? [{ id: "conn-1" }] : [])
+                      : [settingsRow];
             const result = Promise.resolve(rows) as Promise<unknown[]> & {
               limit: () => Promise<unknown[]>;
-              orderBy: () => { limit: () => Promise<unknown[]> };
+              orderBy: () => Promise<unknown[]> & { limit: () => Promise<unknown[]> };
             };
             result.limit = async () => rows;
-            result.orderBy = () => ({ limit: async () => rows });
+            result.orderBy = () => {
+              const ordered = Promise.resolve(rows) as Promise<unknown[]> & {
+                limit: () => Promise<unknown[]>;
+              };
+              ordered.limit = async () => rows;
+              return ordered;
+            };
             return result;
-          },
-          limit: async () => [settingsRow],
-        }),
+          };
+          return {
+            innerJoin: () => ({ where: buildWhere }),
+            where: buildWhere,
+            limit: async () => [settingsRow],
+          };
+        },
       }),
     } as never;
 
@@ -636,30 +644,38 @@ describe("cloud-trial-inference", () => {
 
     const fakeDb = {
       select: (selection?: Record<string, unknown>) => ({
-        from: () => ({
-          where: () => {
+        from: () => {
+          const buildWhere = () => {
             const rows =
               selection && "runtimeConfig" in selection
                 ? [trialAgentRow]
-                : selection && "entityId" in selection
-                  ? [{ entityId: heldIssueId }]
-                  : selection && "identifier" in selection && "assigneeAgentId" in selection
-                    ? [dbHeldIssueRow]
-                    : selection && "errorCode" in selection
+                : selection && "identifier" in selection && "assigneeAgentId" in selection
+                  ? [dbHeldIssueRow]
+                  : selection && "errorCode" in selection
+                    ? []
+                    : selection && "id" in selection && Object.keys(selection).length === 1
                       ? []
-                      : selection && "id" in selection && Object.keys(selection).length === 1
-                        ? []
-                        : [settingsRow];
+                      : [settingsRow];
             const result = Promise.resolve(rows) as Promise<unknown[]> & {
               limit: () => Promise<unknown[]>;
-              orderBy: () => { limit: () => Promise<unknown[]> };
+              orderBy: () => Promise<unknown[]> & { limit: () => Promise<unknown[]> };
             };
             result.limit = async () => rows;
-            result.orderBy = () => ({ limit: async () => rows });
+            result.orderBy = () => {
+              const ordered = Promise.resolve(rows) as Promise<unknown[]> & {
+                limit: () => Promise<unknown[]>;
+              };
+              ordered.limit = async () => rows;
+              return ordered;
+            };
             return result;
-          },
-          limit: async () => [settingsRow],
-        }),
+          };
+          return {
+            innerJoin: () => ({ where: buildWhere }),
+            where: buildWhere,
+            limit: async () => [settingsRow],
+          };
+        },
       }),
     } as never;
 
