@@ -183,6 +183,13 @@ describe("parseSetupTokenPrompt", () => {
     expect(result).not.toBeNull();
     expect(result?.url).toBe(CLAUDE_COM_URL);
     expect(result?.prompt).toBe(SETUP_TOKEN_PROMPT);
+    const handle = "A1b2-C3d4_E5f6-G7h8_I9j0-K1l2_M3n4-O5p6_Q7r8";
+    const short = `https://claude.ai/oauth/authorize?${handle}`;
+    const withLink = (url: string) => text.replace(osc8Hyperlink(CLAUDE_COM_URL, wrappedDisplay), osc8Hyperlink(url, url));
+    expect(parseSetupTokenPrompt(withLink(short))).toEqual({ url: short, prompt: SETUP_TOKEN_PROMPT });
+    for (const bad of [`https://claude.ai/oauth/authorize?short`, `${short}&next=x`, `${short}=1`, `https://example.com/oauth/authorize?${handle}`, `https://claude.com/cai/oauth/authorize?${handle}`]) {
+      expect(parseSetupTokenPrompt(withLink(bad))).toBeNull();
+    }
   });
 
   it("returns null for a wrong host", () => {

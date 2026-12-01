@@ -153,3 +153,25 @@ EMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&redirect_uri=https%3A%2
 Fcallback&response_type=code&scope=user%3Ainference&state=Xy7Kd2Pq9Rn4Vb8Lf1Mw6Zc3Hj0Tg5Us
 Paste code here if prompted >
 ```
+
+## Re-characterization on Claude Code 2.1.332 (2026-11-29)
+
+- Re-characterized: 2026-11-29
+- Claude Code: `2.1.332`
+- Environment: real pseudo-terminal on Linux x64, headless, no browser. Prompt
+  phase only; no login was completed and no token was minted.
+- Safety: no real authorization URL, browser code, or token is recorded here.
+
+A live run of `claude setup-token` printed a short authorization link:
+
+- URL preamble line: `Browser didn't open? Use the URL below to sign in (c to copy)`,
+  with `URL` in capitals.
+- Authorization URL origin `https://claude.ai`, path `/oauth/authorize`. The query
+  is one opaque handle of 44 characters from `A-Z a-z 0-9 _ -`. It has no `=`, no
+  `&` and none of the eight query keys. No fragment.
+- The link is one OSC 8 hyperlink with the same URL as its text.
+- Prompt line: `Paste code here if prompted`, with no `>` caret, above an input
+  box.
+
+The parser accepts the short form only on the `claude.ai` pair. Reports for
+`2.1.330` on macOS and Linux arm64 describe the same link.
