@@ -398,6 +398,32 @@ function remarkDropHtmlComments() {
   };
 }
 
+/** Turn a Details block around a literal excerpt into a native disclosure. */
+function remarkDetails() {
+  return (tree: MarkdownAstNode) => {
+    if (!tree.children) return;
+    const isMarker = (node: MarkdownAstNode | undefined, text: string) =>
+      node?.type === "paragraph" && node.children?.length === 1 &&
+      node.children[0]?.type === "text" && node.children[0].value === text;
+    const children: MarkdownAstNode[] = [];
+    for (let i = 0; i < tree.children.length; i++) {
+      const [start, excerpt, end] = [tree.children[i]!, tree.children[i + 1], tree.children[i + 2]];
+      if (isMarker(start, "+++ Details") && excerpt?.type === "code" && isMarker(end, "+++")) {
+        children.push({
+          type: "details", data: { hName: "details" }, children: [
+            { type: "summary", data: { hName: "summary" }, children: [{ type: "text", value: "Details" }] },
+            excerpt,
+          ],
+        });
+        i += 2;
+      } else {
+        children.push(start);
+      }
+    }
+    tree.children = children;
+  };
+}
+
 function mergeWrapStyle(style?: React.CSSProperties): React.CSSProperties {
   return {
     ...wrapAnywhereStyle,
@@ -449,6 +475,7 @@ type MarkdownAstNode = {
   url?: string;
   title?: string | null;
   data?: {
+    hName?: string;
     hProperties?: Record<string, string>;
   };
 };
@@ -824,7 +851,7 @@ function MarkdownBodyImpl({
   // parent re-renders frequently (see PAP-10767). Memoize both so re-renders
   // that don't change the inputs are cheap and non-destructive.
   const remarkPlugins = useMemo<NonNullable<Options["remarkPlugins"]>>(() => {
-    const plugins: NonNullable<Options["remarkPlugins"]> = [remarkGfm, remarkDropHtmlComments];
+    const plugins: NonNullable<Options["remarkPlugins"]> = [remarkGfm, remarkDropHtmlComments, remarkDetails];
     if (enableWikiLinks) {
       plugins.push(createRemarkWikiLinks({ wikiLinkRoot, resolveWikiLinkHref }));
     }
