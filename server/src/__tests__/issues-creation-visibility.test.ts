@@ -3,7 +3,7 @@ import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { expect, it } from "vitest";
 import { activityLog, agents, authUsers, chatConversations, chatEndpoints, chatMessageLinks, issueComments, issueReadStates, issues, issueThreadInteractions, toolApplications, toolConnections } from "@paperclipai/db";
-import { isAgentCreatedIssue } from "@paperclipai/shared";
+import { deriveDefaultIssueScope, isAgentCreatedIssue } from "@paperclipai/shared";
 import { issueRoutes } from "../routes/issues.js";
 import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -39,7 +39,7 @@ describeEmbeddedPostgres("issue creation visibility", () => {
       { id: randomUUID(), companyId, title: "Visibility manually run routine", createdByUserId: userId, originKind: "routine_execution" },
     ];
     await ctx.db.insert(issues).values([
-      ...rows.map((row, index) => ({ ...row, status: "todo", updatedAt: new Date(2026, 9, 13, 0, index) })),
+      ...rows.map((row, index) => ({ ...row, scope: deriveDefaultIssueScope(row), status: "todo", updatedAt: new Date(2026, 9, 13, 0, index) })),
       { companyId: other.companyId, title: "Visibility other company", createdByUserId: other.userId },
       { companyId, title: "Visibility private task", createdByUserId: other.userId, visibility: "private" },
     ]);
@@ -59,11 +59,49 @@ describeEmbeddedPostgres("issue creation visibility", () => {
     await request(app).get(`/api/companies/${other.companyId}/issues?includeAgentCreatedTasks=false`).expect(403);
   });
 
+  it.each(["slack", "speko"] as const)("includes waiting %s descendants while preserving task read permissions", async (provider) => {
+    const { companyId, userId, actor } = await seedCompanyWithBoardAccess(ctx.db, "Waiting descendants");
+    const other = await seedCompanyWithBoardAccess(ctx.db, "Other descendants");
+    const [agent] = await ctx.db.insert(agents).values({ companyId, name: "Worker", role: "engineer", adapterType: "process" }).returning();
+    const [application] = await ctx.db.insert(toolApplications).values({ companyId, name: provider, type: "chat" }).returning();
+    const [connection] = await ctx.db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: provider, uid: randomUUID(), transport: "chat_sdk", connectionPurpose: "channel" }).returning();
+    const endpointId = randomUUID();
+    await ctx.db.insert(chatEndpoints).values({ id: endpointId, companyId, connectionId: connection!.id, provider, publicId: endpointId, assignedAgentId: agent!.id, status: "active" });
+    const rootId = randomUUID();
+    const childId = randomUUID();
+    const nestedId = randomUUID();
+    const privateId = randomUUID();
+    await ctx.db.insert(issues).values({ id: rootId, companyId, title: "Parent task", status: "todo", createdByUserId: userId });
+    await ctx.db.insert(issues).values([childId, nestedId, privateId].map(id => ({
+      id, companyId, title: `Waiting ${provider} subtask`, status: "in_review",
+      parentId: id === nestedId ? childId : rootId,
+      assigneeAgentId: agent!.id, originKind: "chat_channel", originId: endpointId,
+      visibility: id === privateId ? "private" : "open",
+      createdByUserId: id === privateId ? other.userId : userId,
+      responsibleUserId: id === privateId ? other.userId : userId,
+    })));
+    await ctx.db.insert(chatConversations).values([childId, nestedId, privateId].map(issueId => ({
+      companyId, endpointId, issueId, externalConversationId: randomUUID(), externalThreadId: randomUUID(), externalLabel: "Waiting subtask", state: "waiting",
+    })));
+    const app = routeApp(ctx.db, actor, issueRoutes);
+    const path = `/api/companies/${companyId}/issues`;
+    const ambient = await request(app).get(path).expect(200);
+    expect(ambient.body.map((task: { id: string }) => task.id)).toEqual([rootId]);
+    for (const view of ["", "&view=compact"]) {
+      const response = await request(app).get(`${path}?descendantOf=${rootId}${view}`).expect(200);
+      expect(response.body.map((task: { id: string }) => task.id).sort()).toEqual([childId, nestedId].sort());
+      expect(response.body.every((task: { externalConversationState: string }) => task.externalConversationState === "waiting")).toBe(true);
+    }
+    const restricted = await issueService(ctx.db).list(companyId, { descendantOf: rootId, readCondition: sql<boolean>`${issues.id} = ${childId}` });
+    expect(restricted.map(task => task.id)).toEqual([childId]);
+    await request(app).get(`/api/companies/${other.companyId}/issues?descendantOf=${rootId}`).expect(403);
+  });
+
   it("preserves participation but excludes routine ownership and read-only activity", async () => {
     const { companyId, userId, actor } = await seedCompanyWithBoardAccess(ctx.db, "Inbox participation");
     const ids = Object.fromEntries(["scheduled", "commented", "assigned", "manual", "read", "touched", "channelScheduled", "channelCommented", "channelManual"].map((name) => [name, randomUUID()]));
     await ctx.db.insert(issues).values(Object.entries(ids).map(([name, id]) => ({
-      id, companyId, title: `Participation ${name}`, status: "todo", originKind: name.startsWith("channel") ? "chat_channel" : "routine_execution",
+      id, companyId, title: `Participation ${name}`, status: "todo", scope: "agent" as const, originKind: name.startsWith("channel") ? "chat_channel" : "routine_execution",
       responsibleUserId: userId,
       assigneeUserId: name === "assigned" ? userId : null,
       createdByUserId: name === "manual" || name === "channelManual" ? userId : null,
@@ -146,7 +184,7 @@ describeEmbeddedPostgres("issue creation visibility", () => {
   it("admits open addressed requests and removes that reason when they resolve", async () => {
     const { companyId, userId, actor } = await seedCompanyWithBoardAccess(ctx.db, "Human requests");
     const ids = Object.fromEntries(["question", "confirmation", "otherUser", "creatorExcluded", "private"].map((name) => [name, randomUUID()]));
-    await ctx.db.insert(issues).values(Object.entries(ids).map(([name, id]) => ({ id, companyId, title: name, status: "todo", originKind: "chat_channel", visibility: name === "private" ? "private" : "open", createdAt: new Date("2026-01-01") })));
+    await ctx.db.insert(issues).values(Object.entries(ids).map(([name, id]) => ({ id, companyId, title: name, status: "todo", scope: "agent" as const, originKind: "chat_channel", visibility: name === "private" ? "private" : "open", createdAt: new Date("2026-01-01") })));
     const requests = await ctx.db.insert(issueThreadInteractions).values(Object.entries(ids).map(([name, issueId]) => ({
       companyId, issueId, kind: name === "confirmation" ? "request_confirmation" : "ask_user_questions",
       addresseeUserId: name === "otherUser" ? "someone-else" : userId,
@@ -254,7 +292,7 @@ describeEmbeddedPostgres("issue creation visibility", () => {
     const names = ["historical", "done", "cancelled", "current", "authorization"];
     const ids = Object.fromEntries(names.map((name) => [name, randomUUID()]));
     await ctx.db.insert(issues).values(names.map((name) => ({
-      id: ids[name]!, companyId, title: name, originKind: "chat_channel",
+      id: ids[name]!, companyId, title: name, scope: "agent" as const, originKind: "chat_channel",
       status: name === "done" || name === "cancelled" ? name : "todo",
       createdAt: new Date("2026-01-01"), updatedAt: new Date("2026-01-01"),
     })));

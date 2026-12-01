@@ -72,6 +72,9 @@ Account identity changes also emit updates, even when token values stay the
 same, and establish the baseline for later refreshes on the new account.
 Hosts must evaluate the current credential through their private credential
 channel and account checks; the event does not authorize an account switch.
+When the execution host supplies `PAPERCLIP_ACPX_AUTH_JSON_FILE` (see the
+Runner README), the observer also writes fresher same-account refreshes back
+to that file before the event, and does so even without the opt-in.
 Metadata-only changes, partial writes, and deletion do not emit updates.
 Unsupported harnesses and refreshes retained only in memory need
 their own observer or native-hook integration; adding this event does not make
@@ -150,3 +153,30 @@ after success. Runner publishes its matching absolute executable as host-owned
 as `PAPERCLIP_RUNTIME_NOTIFICATION_CONTEXT`. Configured task environment cannot
 override either value. Context is invalidated on warm attachment and process
 recovery, so a caller cannot attribute a later completion to a different run.
+
+### Runner attachment downloads
+
+For native workspace providers, the authenticated controller can send
+`runner.attachment.download` as a PRP v3 command after provider preparation.
+The controller authorizes the source and sends `turnId`, an HTTPS `url` with
+no query or fragment, a short-lived opaque bearer `token`, `byteSize`,
+`sha256` (lowercase hex), and `contentType`. The controller must choose the
+tenant download endpoint and issue a grant redeemable for only the admitted
+file during that turn. Keep grants in private controller state.
+
+Runner starts a bounded HTTPS GET with the grant in the Authorization header
+and returns `{ status: "pending", downloadId }`. Runner can process Stop while
+the GET runs. Runner emits one `runner.attachment.settled` event with the same
+`downloadId` and a `ready` or `failed` status. A ready event includes the local
+`path` only after Runner verifies the complete file.
+The path is local to the Runner, uses a random filename, and is valid only
+during the bound turn. Runner clears its private download directory on turn
+settlement, authority rotation, and shutdown. The next use of that Runner
+state directory also clears residue from interrupted processes. The command
+supports files through 10 MiB and limits live downloads to 128 files or
+128 MiB per turn. Providers should receive only the path and file metadata.
+
+The authenticated `session.snapshot` result advertises this command with
+`attachmentDownloadVersion: 1`. The tenant controller uses this capability
+before issuing a grant. Attachment admission and issuance of grants belong
+to the tenant app.

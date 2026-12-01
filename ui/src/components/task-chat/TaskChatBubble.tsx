@@ -11,11 +11,11 @@ import { isVideoLikeOutput } from "@/lib/issue-output";
 import { AgentAvatar, type AvatarAgent } from "../AgentAvatar";
 import { Identity } from "../Identity";
 import { paperclipHumanAvatarUrl } from "@/lib/issue-chat-human-author";
-import { useCallback, useContext, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useState, type ReactNode } from "react";
 import { useEmailComment } from "@/components/EmailMessageCard";
-import type { IssueAttachment } from "@paperclipai/shared";
+import type { Agent, IssueAttachment } from "@paperclipai/shared";
 import { IssueGalleryContext } from "@/context/IssueGalleryContext";
-import { cn } from "@/lib/utils";
+import { agentRouteRef, cn } from "@/lib/utils";
 import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { MarkdownBody } from "@/components/MarkdownBody";
@@ -33,6 +33,7 @@ import {
   AttachmentTrigger,
 } from "@/components/ui/attachment";
 import {
+  attachmentIdFromUrl,
   extractAttachmentRefs,
   extractImageRefs,
   fileKindForAttachment,
@@ -44,7 +45,11 @@ import {
 } from "./task-chat-attachments";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { TaskChatSystemNotice } from "./TaskChatSystemNotice";
+import { RunFileCardsContext } from "./RunFileCardsContext";
+import { ActorProfileIdentity, CommentKvLabelsBar } from "../CommentStructuredMeta";
+import { StandaloneSchemaBlockList } from "../SchemaBlockCard";
 import type { TaskChatMessageItem } from "./task-chat-model";
+import { safeNavigableUrl } from "@/lib/safe-url";
 
 interface TaskChatBubbleProps {
   item: TaskChatMessageItem;
@@ -84,6 +89,8 @@ function initialsForName(name: string) {
   return name.slice(0, 2).toUpperCase();
 }
 
+export const TaskTranscriptAgents = createContext<ReadonlyMap<string, Agent> | null>(null);
+
 export function TaskChatAgentIdentity({
   agentName,
   agentIcon,
@@ -93,6 +100,7 @@ export function TaskChatAgentIdentity({
   agentIcon?: string | null;
   agent?: AvatarAgent;
 }) {
+  const taskAgents = useContext(TaskTranscriptAgents);
   const identity = (
     <>
       <span data-testid="task-chat-agent-avatar"><AgentAvatar agent={agent} name={agentName} size={24} /></span>
@@ -100,18 +108,19 @@ export function TaskChatAgentIdentity({
     </>
   );
   const className = "flex items-center gap-2 px-1";
-  return agent?.id ? (
+  if (!agent?.id) {
+    return <span className={className} data-testid="task-chat-agent-identity">{identity}</span>;
+  }
+  const member = taskAgents?.get(agent.id);
+  const agentRef = member && member.status !== "terminated" ? agentRouteRef(member) : agent.id;
+  return (
     <Link
-      to={agentDetailHref(agent.id)}
+      to={taskAgents ? `/chats/${encodeURIComponent(agentRef)}` : agentDetailHref(agent.id)}
       className={cn(className, "no-underline hover:no-underline")}
       data-testid="task-chat-agent-identity"
     >
       {identity}
     </Link>
-  ) : (
-    <span className={className} data-testid="task-chat-agent-identity">
-      {identity}
-    </span>
   );
 }
 
@@ -170,6 +179,7 @@ function TaskChatBubbleContent({
     ? <CoordinatorRelativeTime value={recordedTimestamp} /> : item.timestamp;
   const { enabled: artifactsV1 } = useArtifactsV1Enabled();
   const openText = useContext(TextAttachmentContext);
+  const runFileCards = useContext(RunFileCardsContext);
   // Task attachments share the page gallery; standalone images retain the bubble viewer.
   const openIssueGallery = useContext(IssueGalleryContext);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
@@ -200,6 +210,22 @@ function TaskChatBubbleContent({
   const isHuman = item.author === "human";
   const isOwnMessage = isHuman && item.isCurrentUser === true;
   const sentFromIMessage = isHuman && item.sourceChannel === "imessage-photon";
+  // Short notes before the timestamp: the message ran as a swarm, or came from iMessage.
+  const footerNotes = [
+    isHuman && item.nativeCommand === "swarm" ? "Swarm" : null,
+    sentFromIMessage ? "Sent from iMessage" : null,
+  ].filter((note): note is string => note !== null);
+  const footerLine = (
+    <>
+      {footerNotes.map((note, index) => (
+        <span key={note} data-testid={note === "Swarm" ? "task-chat-swarm-marker" : undefined}>
+          {index > 0 ? " · " : null}{note}
+        </span>
+      ))}
+      {footerNotes.length > 0 && timestamp ? " · " : null}
+      {timestamp}
+    </>
+  );
   // Non-image file references ("[name](/api/attachments/…/content)") render as
   // attachment chips under the bubble; link-only lines leave the body text.
   const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } =
@@ -222,15 +248,19 @@ function TaskChatBubbleContent({
       openPath: attachment.openPath,
       downloadPath: attachment.downloadPath,
     }));
+  const notRunFileCard = (ref: AttachmentRef) => {
+    const id = ref.id ?? attachmentIdFromUrl(ref.url);
+    return !(item.author === "agent" && item.sourceRunId && id && runFileCards.get(id) === item.sourceRunId);
+  };
   const imageRefs = uniqueAttachmentRefs([
     ...hydratedEmbeddedRefs,
     ...hydratedLinkedRefs.filter(isImageAttachment),
     ...boundAttachmentRefs.filter(isImageAttachment),
-  ]);
+  ]).filter(notRunFileCard);
   const attachmentRefs = uniqueAttachmentRefs([
     ...hydratedLinkedRefs.filter((ref) => !isImageAttachment(ref)),
     ...boundAttachmentRefs.filter((ref) => !isImageAttachment(ref)),
-  ]);
+  ]).filter(notRunFileCard);
   const mediaRefs = [...imageRefs, ...attachmentRefs.filter((ref) => isVideoLikeOutput(ref.contentType, ref.name))];
   const galleryItems: GalleryMediaItem[] =
     lightboxSrc !== null && !mediaRefs.some((ref) => ref.url === lightboxSrc)
@@ -247,7 +277,7 @@ function TaskChatBubbleContent({
       data-conversation-message={isHuman ? "human" : "agent"}
       ref={readRef}
       className={cn(
-        "flex w-full flex-col gap-1",
+        "flex w-full min-w-0 flex-col gap-1",
         animateEntry && "tc-enter-bubble",
         isOwnMessage ? "items-end" : "items-start",
       )}
@@ -256,7 +286,11 @@ function TaskChatBubbleContent({
       {item.chatMessage && <Link to={`/issues/${item.chatMessage.sourceTaskIdentifier}`} className="px-1 text-xs text-muted-foreground underline underline-offset-4">
         From {item.chatMessage.sourceTaskIdentifier}
       </Link>}
-      {isHuman && !item.isCurrentUser && item.authorName ? (
+      {isHuman && !item.isCurrentUser && item.actorProfileAttribution ? (
+        <span className="px-1" data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
+          <ActorProfileIdentity attribution={item.actorProfileAttribution} />
+        </span>
+      ) : isHuman && !item.isCurrentUser && item.authorName ? (
         <span className="px-1 text-sm font-semibold text-foreground" data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
           <Identity name={item.authorName} avatarUrl={paperclipHumanAvatarUrl(item.authorAvatarUrl)} size="default" className="gap-2" />
         </span>
@@ -278,7 +312,7 @@ function TaskChatBubbleContent({
             isHuman ? "task-chat-human-bubble" : "task-chat-agent-bubble"
           }
           className={cn(
-            "break-words py-2 text-sm",
+            "min-w-0 max-w-full break-words py-2 text-sm",
             isOwnMessage
               ? "max-w-(--pct-85) rounded-2xl rounded-br-sm bg-(--liveness-blue) px-3.5 text-white"
               : "w-full bg-transparent px-1 text-foreground",
@@ -298,6 +332,13 @@ function TaskChatBubbleContent({
           >
             {bodyText}
           </MarkdownBody>
+          <StandaloneSchemaBlockList markdown={item.text} schemaBlocks={item.schemaBlocks} />
+          <CommentKvLabelsBar kvLabels={item.kvLabels} />
+        </div>
+      ) : item.schemaBlocks?.length || (item.kvLabels && Object.keys(item.kvLabels).length > 0) ? (
+        <div className="w-full px-1 py-1">
+          <StandaloneSchemaBlockList markdown={item.text} schemaBlocks={item.schemaBlocks} />
+          <CommentKvLabelsBar kvLabels={item.kvLabels} />
         </div>
       ) : null}
       {!artifactsV1 && imageRefs.length > 0 ? (
@@ -308,7 +349,7 @@ function TaskChatBubbleContent({
           <span className="text-xs text-muted-foreground">
             Images · {imageRefs.length}
           </span>
-          <div className="grid grid-cols-4 gap-2">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             {imageRefs
               .slice(0, imageRefs.length > 4 ? 3 : 4)
               .map((ref, index) => (
@@ -372,7 +413,7 @@ function TaskChatBubbleContent({
                     onClick={video ? () => openImage(ref.url) : undefined}
                     render={video ? <button type="button" /> :
                       <a
-                        href={ref.openPath ?? ref.url}
+                        href={safeNavigableUrl(ref.openPath ?? ref.url) ?? undefined}
                         onClick={(event) => {
                           if (openText && ref.id && isTextAttachment({ contentType: ref.contentType ?? "", originalFilename: ref.name }) && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
                             event.preventDefault(); openText(ref.id, ref.name);
@@ -438,9 +479,7 @@ function TaskChatBubbleContent({
             <TaskChatBubbleActions copyText={item.text} />
           </div>
           <span className="px-1 text-(length:--text-micro) text-muted-foreground">
-            {sentFromIMessage ? "Sent from iMessage" : null}
-            {sentFromIMessage && timestamp ? " · " : null}
-            {timestamp}
+            {footerLine}
           </span>
         </div>
       ) : actions ? (
@@ -463,12 +502,10 @@ function TaskChatBubbleContent({
             ) : null}
           </div>
         )
-      ) : timestamp || sentFromIMessage ? (
+      ) : timestamp || footerNotes.length > 0 ? (
         // Timestamps are always visible (round 9) — no longer hover-revealed.
         <span className="px-1 text-(length:--text-micro) text-muted-foreground">
-          {sentFromIMessage ? "Sent from iMessage" : null}
-          {sentFromIMessage && timestamp ? " · " : null}
-          {timestamp}
+          {footerLine}
         </span>
       ) : null}
       {artifactsV1 && imageRefs.length + attachmentRefs.length > 0 ? (
