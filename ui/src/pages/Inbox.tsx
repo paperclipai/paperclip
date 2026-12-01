@@ -119,6 +119,7 @@ import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { useAttentionCloseActions, useAttentionViewFeed } from "../hooks/useAttentionViews";
 import { InboxExternalSection, externalItemMatchesSearch, isExternalInboxItem } from "../components/inbox-symphony/InboxExternalItems";
 import { Inbox as LegacyInbox } from "./LegacyInbox";
+import { InboxThreads } from "./InboxThreads";
 
 import { StatusIcon, getStatusIconLabel } from "../components/StatusIcon";
 import { cn } from "../lib/utils";
@@ -725,7 +726,11 @@ export interface InboxSurfaceProps {
 export function Inbox(props: InboxSurfaceProps = {}) {
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
   const coordinator = useCoordinatorPresentation();
-  return streamlinedUiEnabled || coordinator ? <StreamlinedInbox {...props} /> : <LegacyInbox />;
+  if (!streamlinedUiEnabled && !coordinator) return <LegacyInbox />;
+  // The standalone /inbox page is the thread inbox (Wonder "Titan app"); Tasks
+  // still hosts the work-item inbox through these props.
+  const hosted = props.tab !== undefined || props.toolbarContext !== undefined || props.surfaceLabel !== undefined;
+  return hosted ? <StreamlinedInbox {...props} /> : <InboxThreads />;
 }
 
 function StreamlinedInbox({
