@@ -32,7 +32,7 @@ import { startOpenCodePerformanceDiagnostics } from "./performance-diagnostics.j
 import { PROVIDER_PERFORMANCE_ENV } from "../../contracts/provider-performance.js";
 import { annotateOmittedProviderText, parseOpenCodeSseFrames } from "./sse-frames.js";
 import { githubCredentialEnvironment } from "../../github-credential-environment.js";
-import { configuredOpenCodeEnvironment } from "./environment.js";
+import { configuredOpenCodeEnvironment, openCodeOutputCustodySecrets } from "./environment.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, SECRET_ENVIRONMENT_KEYS, configuredSecretEnvironment } from "../../configured-environment.js";
 import { prepareOpenCodeOutputCustody, redactOpenCodeModelRequest } from "./output-custody.js";
 
@@ -2730,11 +2730,11 @@ async function startRuntime(input: {
   // Configured secrets must never reach OpenCode's captured tool output, its
   // session store, or the model. Prepared before launch; a launch that cannot
   // protect them does not start.
-  const configuredSecrets = configuredSecretEnvironment(input.options.environment);
-  const outputCustodySecrets = googleApiKey && configuredSecrets.some(s => s.name === "GEMINI_API_KEY")
-    && !configuredSecrets.some(s => s.name === "GOOGLE_GENERATIVE_AI_API_KEY")
-    ? [...configuredSecrets, { name: "GOOGLE_GENERATIVE_AI_API_KEY", value: googleApiKey }]
-    : configuredSecrets;
+  const outputCustodySecrets = openCodeOutputCustodySecrets({
+    configuredSecrets: configuredSecretEnvironment(input.options.environment),
+    googleApiKey,
+    environment: explicitEnvironment,
+  });
   const outputCustody = await prepareOpenCodeOutputCustody({
     directory: join(isolatedHome, ".paperclip-output-custody"),
     // Shared by every session of this runtime so the wrapper is written once.

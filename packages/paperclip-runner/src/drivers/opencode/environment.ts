@@ -14,3 +14,21 @@ export function configuredOpenCodeEnvironment(source: NodeJS.ProcessEnv | undefi
   }
   return environment;
 }
+
+export function openCodeOutputCustodySecrets(input: {
+  configuredSecrets: ReadonlyArray<{ name: string; value: string }>;
+  googleApiKey?: string;
+  environment?: NodeJS.ProcessEnv;
+}): Array<{ name: string; value: string }> {
+  const secrets = [...input.configuredSecrets];
+  const add = (name: string, value: string | undefined) => {
+    const trimmed = value?.trim();
+    if (!trimmed || secrets.some(secret => secret.name === name && secret.value === trimmed)) return;
+    secrets.push({ name, value: trimmed });
+  };
+  if (input.googleApiKey) {
+    add("GOOGLE_GENERATIVE_AI_API_KEY", input.googleApiKey);
+    add("GEMINI_API_KEY", input.environment?.GEMINI_API_KEY);
+  }
+  return secrets;
+}

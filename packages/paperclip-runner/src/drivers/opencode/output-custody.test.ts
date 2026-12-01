@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
+import { configuredSecretEnvironment } from "../../configured-environment.js";
+import { openCodeOutputCustodySecrets } from "./environment.js";
 import {
   OUTPUT_CUSTODY_DIRECTORY_ENV,
   OUTPUT_CUSTODY_KEYS_ENV,
@@ -164,5 +166,60 @@ describe("secrets custody cannot protect", () => {
       directory: join(root, "launch"), binDirectory: join(root, "bin"), configDirectory: join(root, "config"),
       environment: { PATH: process.env.PATH, SHORT_SECRET: value }, secrets: [{ name: "SHORT_SECRET", value }],
     })).rejects.toMatchObject({ code: "opencode_output_custody_unavailable" });
+  });
+});
+
+describe("managed Google credential output protection", () => {
+  it.each([
+    { name: "GEMINI_API_KEY", env: { GEMINI_API_KEY: "managed-gemini-secret-991a" }, expected: "managed-gemini-secret-991a" },
+    { name: "GOOGLE_GENERATIVE_AI_API_KEY", env: { GOOGLE_GENERATIVE_AI_API_KEY: "managed-google-genai-secret-882b" }, expected: "managed-google-genai-secret-882b" },
+  ])("registers managed $name for output custody and redacts model requests even when configuredSecretEnvironment is empty", ({ env, expected }) => {
+    const explicitEnvironment = { PATH: process.env.PATH, PLAIN_SETTING: PLAIN, ...env };
+    expect(configuredSecretEnvironment(explicitEnvironment)).toEqual([]);
+
+    const secrets = openCodeOutputCustodySecrets({
+      configuredSecrets: configuredSecretEnvironment(explicitEnvironment),
+      googleApiKey: expected,
+      environment: explicitEnvironment,
+    });
+    const values = outputCustodyValues(secrets.map(secret => secret.value));
+    const redactedBody = redactOpenCodeModelRequest(
+      Buffer.from(JSON.stringify({ model: "google/gemini-2.5-flash-lite", messages: [{ role: "tool", content: `leak=${expected} ok=${PLAIN}` }] })),
+      values,
+    );
+    expect(redactedBody?.toString("utf8")).toBe(
+      JSON.stringify({ model: "google/gemini-2.5-flash-lite", messages: [{ role: "tool", content: `leak=[REDACTED] ok=${PLAIN}` }] }),
+    );
+    expect(openCodeOutputCustodySecrets({ configuredSecrets: [], googleApiKey: undefined, environment: explicitEnvironment })).toEqual([]);
+  });
+
+  it.each([
+    { name: "GEMINI_API_KEY", env: { GEMINI_API_KEY: "managed-gemini-secret-991a" }, expected: "managed-gemini-secret-991a" },
+    { name: "GOOGLE_GENERATIVE_AI_API_KEY", env: { GOOGLE_GENERATIVE_AI_API_KEY: "managed-google-genai-secret-882b" }, expected: "managed-google-genai-secret-882b" },
+  ])("filters managed $name from command output via output custody even when configuredSecretEnvironment is empty", async ({ env, expected }) => {
+    const explicitEnvironment = { PATH: process.env.PATH, PLAIN_SETTING: PLAIN, ...env };
+    expect(configuredSecretEnvironment(explicitEnvironment)).toEqual([]);
+    const secrets = openCodeOutputCustodySecrets({
+      configuredSecrets: configuredSecretEnvironment(explicitEnvironment),
+      googleApiKey: expected,
+      environment: explicitEnvironment,
+    });
+    const root = await mkdtemp(join(tmpdir(), "paperclip-output-custody-managed-google-"));
+    roots.push(root);
+    const launchEnv = { ...explicitEnvironment, GOOGLE_GENERATIVE_AI_API_KEY: expected };
+    const custody = await prepareOpenCodeOutputCustody({
+      directory: join(root, "launch"),
+      binDirectory: join(root, "bin"),
+      configDirectory: join(root, "config"),
+      environment: launchEnv,
+      secrets,
+    });
+    expect(custody).not.toBeNull();
+    expect(custody!.environment[OUTPUT_CUSTODY_KEYS_ENV]?.split(" ")).toContain("GOOGLE_GENERATIVE_AI_API_KEY");
+    const result = await shell(custody!, launchEnv, `echo "leak=$GOOGLE_GENERATIVE_AI_API_KEY"; echo "ok=$PLAIN_SETTING"`);
+    expect(result.code).toBe(0);
+    expect(result.output).not.toContain(expected);
+    expect(result.output).toContain("leak=[REDACTED]");
+    expect(result.output).toContain(`ok=${PLAIN}`);
   });
 });
