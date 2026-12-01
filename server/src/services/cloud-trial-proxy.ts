@@ -7,13 +7,14 @@ import type { Db } from "@paperclipai/db";
 import { CLOUD_TRIAL_EXHAUSTED_ERROR_CODE } from "@paperclipai/shared";
 import { OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/shared/openrouter-attribution";
 import { unprocessable } from "../errors.js";
-import { instanceSettingsService } from "./instance-settings.js";
 import {
   CloudTrialExhaustedError,
+  CloudTrialWorkRequiresModelError,
   readJsonRecord,
   stripOpenRouterPrefix,
   type CloudTrialKeyStore,
 } from "./cloud-trial-key-store.js";
+import { resolveEffectiveOnboardingConfig } from "./cloud-trial-status.js";
 
 const PROXY_REQUEST_TIMEOUT_MS = 180_000;
 const MAX_PROXY_REQUEST_BYTES = 16 * 1024 * 1024;
@@ -84,10 +85,19 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       model?: string;
     },
   ): Promise<PreparedCloudTrialRuntime> {
-    const experimental = await instanceSettingsService(db).getExperimental();
-    if (!experimental.enableCloudTrialInference) {
+    const effective = await resolveEffectiveOnboardingConfig(db, keyStore);
+    if (!effective.trialInferenceEnabled) {
       throw unprocessable("Cloud starter inference is not enabled on this instance.", {
         code: "cloud_trial_disabled",
+      });
+    }
+
+    if (keyStore.getGateReason(input.companyId) === "work_requires_model") {
+      throw new CloudTrialWorkRequiresModelError(undefined, {
+        companyId: input.companyId,
+        agentId: input.agentId,
+        runId: input.runId,
+        heldIssueIds: keyStore.getHeldIssues(input.companyId).map((h) => h.id),
       });
     }
 

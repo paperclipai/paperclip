@@ -11,8 +11,10 @@ import {
 } from "@paperclipai/shared";
 import {
   CloudTrialExhaustedError,
+  CloudTrialWorkRequiresModelError,
   createCloudTrialInferenceController,
 } from "../services/cloud-trial-inference.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { cloudInferenceInternalProxyRoutes } from "../routes/cloud-inference.js";
 import { resolveBrowserAnalyticsConfig } from "../services/cloud-posthog-browser.js";
 import {
@@ -388,8 +390,195 @@ describe("cloud-trial-inference", () => {
         PAPERCLIP_MANAGED_CONFIG: JSON.stringify({ features: { enableCloudTrialInference: false } }),
       },
       {},
-      { cloudTrialInferenceEnabled: true },
+      { cloudTrialInferenceEnabled: true, onboardingVariant: "free_inference_1" },
     );
     expect(browserCfg?.cloudTrialInferenceEnabled).toBe(true);
+    expect(browserCfg?.onboardingVariant).toBe("free_inference_1");
+  });
+
+  it("resolves multi-variant onboarding config from Cloud control plane with Ed25519 signing and safe fallbacks", async () => {
+    const keypair = generateTestEd25519Pair();
+    let configCalls = 0;
+    const mockCloud = express();
+    mockCloud.get("/v1/tenant/onboarding-config", (req, res) => {
+      configCalls += 1;
+      const stackId = String(req.headers["x-paperclip-cloud-stack-id"] ?? "");
+      const ts = String(req.headers["x-paperclip-cloud-stack-timestamp"] ?? "");
+      const sig = String(req.headers["x-paperclip-cloud-stack-signature"] ?? "");
+      const payload = Buffer.from(`GET\n/v1/tenant/onboarding-config\n${stackId}\n${ts}`, "utf8");
+      expect(verify(null, payload, keypair.publicKey, Buffer.from(sig, "base64url"))).toBe(true);
+      res.status(200).json({
+        experimentKey: "onboarding-flow",
+        onboardingVariant: "free_inference_1",
+        trialInferenceEnabled: true,
+      });
+    });
+    const cloud = await listenExpress(mockCloud);
+    closers.push(cloud.close);
+
+    const controller = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_CLOUD_STACK_ID: "stack-variant-1",
+        PAPERCLIP_CLOUD_API_ORIGIN: cloud.baseUrl,
+        PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-unused-for-ed25519",
+        PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: keypair.privateKeyBase64Url,
+      },
+    });
+    const db = fakeDbWithFlag(false);
+    const resolved = await controller.resolveOnboardingConfig(db);
+    expect(resolved).toEqual({
+      onboardingVariant: "free_inference_1",
+      trialInferenceEnabled: true,
+    });
+    expect(configCalls).toBe(1);
+
+    // Self-hosted / unflagged defaults strictly to baseline with trial disabled.
+    const selfHostedController = createCloudTrialInferenceController({ env: {} });
+    expect(await selfHostedController.resolveOnboardingConfig(db)).toEqual({
+      onboardingVariant: "baseline",
+      trialInferenceEnabled: false,
+    });
+
+    // Env fallback works for local dev / staging testing without Cloud control plane.
+    const envFallbackController = createCloudTrialInferenceController({
+      env: { PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1" },
+    });
+    expect(await envFallbackController.resolveOnboardingConfig(db)).toEqual({
+      onboardingVariant: "free_inference_1",
+      trialInferenceEnabled: true,
+    });
+  });
+
+  it("holds subtasks on trial-only inference, flips work_requires_model gate, broadcasts live event, and refuses LLM runs until connected", async () => {
+    const companyId = "00000000-0000-0000-0000-000000000010";
+    const agentId = "00000000-0000-0000-0000-000000000020";
+    const issueId = "00000000-0000-0000-0000-000000000030";
+
+    // Mock DB with one trial-bound agent and zero active AI connections.
+    let hasAiConnection = false;
+    const settingsRow = {
+      id: "00000000-0000-0000-0000-000000000001",
+      singletonKey: "default",
+      general: {},
+      experimental: { enableCloudTrialInference: true },
+      defaultEnvironmentId: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const trialAgentRow = {
+      id: agentId,
+      companyId,
+      name: "Luna",
+      role: "ceo",
+      title: "Chief of Staff",
+      runtimeConfig: { cloudTrialInference: true },
+      createdByUserId: "user-1",
+      lifecycleState: "active",
+      pauseReason: null,
+    };
+
+    const fakeDb = {
+      select: (selection?: Record<string, unknown>) => ({
+        from: () => ({
+          where: () => {
+            const rows =
+              selection && "runtimeConfig" in selection
+                ? [trialAgentRow]
+                : selection && "errorCode" in selection
+                  ? []
+                  : selection && "id" in selection && Object.keys(selection).length === 1
+                    ? (hasAiConnection ? [{ id: "conn-1" }] : [])
+                    : [settingsRow];
+            const result = Promise.resolve(rows) as Promise<unknown[]> & {
+              limit: () => Promise<unknown[]>;
+              orderBy: () => { limit: () => Promise<unknown[]> };
+            };
+            result.limit = async () => rows;
+            result.orderBy = () => ({ limit: async () => rows });
+            return result;
+          },
+          limit: async () => [settingsRow],
+        }),
+      }),
+    } as never;
+
+    const controller = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-local-test-key",
+      },
+    });
+
+    const liveEvents: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(companyId, (event) => {
+      liveEvents.push({ type: event.type, payload: event.payload });
+    });
+    closers.push(async () => {
+      unsubscribe();
+    });
+
+    // Initially active and unblocked.
+    const before = await controller.getCompanyStatus(fakeDb, companyId);
+    expect(before.onboardingVariant).toBe("free_inference_1");
+    expect(before.gateReason).toBeNull();
+    expect(before.llmBlocked).toBe(false);
+    expect(before.heldIssueIds).toEqual([]);
+
+    // Trigger B: creating a subtask/work item holds execution and flips gate.
+    const holdResult = await controller.holdIssueForWorkGate(fakeDb, companyId, {
+      id: issueId,
+      identifier: "PAP-1",
+      title: "Build landing page",
+      assigneeAgentId: agentId,
+    });
+    expect(holdResult.held).toBe(true);
+    expect(holdResult.heldIssueIds).toEqual([issueId]);
+    expect(liveEvents).toContainEqual(
+      expect.objectContaining({
+        type: "cloud_trial.status.updated",
+        payload: expect.objectContaining({
+          gateReason: "work_requires_model",
+          llmBlocked: true,
+          heldIssueIds: [issueId],
+        }),
+      }),
+    );
+
+    const gated = await controller.getCompanyStatus(fakeDb, companyId);
+    expect(gated.gateReason).toBe("work_requires_model");
+    expect(gated.llmBlocked).toBe(true);
+    expect(gated.heldIssueIds).toEqual([issueId]);
+    expect(gated.heldIssues).toHaveLength(1);
+
+    // Dismissible modal, LLM-blocked until connected:
+    // Both prepareCloudTrialRuntime and assertTrialLlmNotBlocked MUST refuse with HTTP 402.
+    await expect(
+      controller.prepareCloudTrialRuntime(fakeDb, {
+        companyId,
+        agentId,
+        runId: "run-blocked-1",
+      }),
+    ).rejects.toBeInstanceOf(CloudTrialWorkRequiresModelError);
+
+    await expect(
+      controller.assertTrialLlmNotBlocked(fakeDb, companyId, agentId),
+    ).rejects.toMatchObject({
+      status: 402,
+      details: expect.objectContaining({
+        code: "cloud_trial_work_requires_model",
+        gateReason: "work_requires_model",
+        heldIssueIds: [issueId],
+      }),
+    });
+
+    // Once a real AI connection exists, new issues are NOT held by the trial work gate.
+    hasAiConnection = true;
+    const afterConnectHold = await controller.holdIssueForWorkGate(fakeDb, companyId, {
+      id: "00000000-0000-0000-0000-000000000031",
+      identifier: "PAP-2",
+      title: "Follow-up task",
+      assigneeAgentId: agentId,
+    });
+    expect(afterConnectHold.held).toBe(false);
   });
 });

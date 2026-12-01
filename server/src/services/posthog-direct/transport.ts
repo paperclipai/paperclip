@@ -4,12 +4,21 @@ import type {
   TelemetryTransport,
 } from "@paperclipai/shared/telemetry";
 import {
+  DEFAULT_ONBOARDING_VARIANT,
+  FREE_INFERENCE_ONBOARDING_VARIANT,
+  ONBOARDING_FLOW_FLAG_KEY,
+  normalizeOnboardingVariant,
+  type OnboardingVariant,
+} from "@paperclipai/shared";
+import {
   cloudTrialInferenceCohort,
   type CloudPostHogConfig,
 } from "../cloud-posthog-config.js";
 import {
   getResolvedCloudTrialInferenceEnabled,
+  getResolvedOnboardingVariant,
   onCloudTrialInferenceCohortChange,
+  onOnboardingVariantChange,
 } from "../cloud-posthog-cohort.js";
 import { onCloudRuntimeIdentityChange } from "../cloud-runtime-identity.js";
 import {
@@ -81,8 +90,12 @@ export type WorkspaceStartup = {
 export type PostHogDirectTransport = TelemetryTransport & {
   /** Whether the stack has the Cloud starter-inference experiment enabled. */
   readonly cloudTrialInferenceEnabled: boolean;
+  /** Active onboarding experiment variant ("baseline", "free_inference_1", etc.). */
+  readonly onboardingVariant: OnboardingVariant;
   /** Syncs the resolved instance setting (including staging overrides) into all future events. */
   setCloudTrialInferenceEnabled(enabled: boolean): void;
+  /** Syncs the resolved onboarding variant into all future events and workspace group. */
+  setOnboardingVariant(variant: OnboardingVariant): void;
   /** Sends `$groupidentify` and `cloud.workspace_started` for this start. */
   announceWorkspace(startup: WorkspaceStartup): Promise<void>;
   /** Captures a Cloud-only direct PostHog event (not in the self-hosted collector contract). */
@@ -104,18 +117,39 @@ export function createPostHogDirectTransport(
   let clientPromise: Promise<PostHogNodeClient> | null = null;
   let pendingAnnouncement: { startup: WorkspaceStartup; occurredAt: string } | null = null;
   let announcedCohort: boolean | null = null;
+  let announcedVariant: OnboardingVariant | null = null;
   let announcedIdentity: { stackSlug: string | null; primaryHost: string | null } | null = null;
   let latestIdentity: { stackSlug: string; primaryHost: string } | null = null;
   let explicitCloudTrialInferenceEnabled: boolean | null = null;
+  let explicitOnboardingVariant: OnboardingVariant | null = null;
 
   const effectiveCloudTrialInferenceEnabled = (): boolean =>
     explicitCloudTrialInferenceEnabled ??
     getResolvedCloudTrialInferenceEnabled() ??
     config.cloudTrialInferenceEnabled;
 
-  const syncWorkspaceGroupCohort = (enabled: boolean) => {
-    if (announcedCohort === null || announcedCohort === enabled || !clientPromise) return;
+  const effectiveOnboardingVariant = (): OnboardingVariant => {
+    if (explicitOnboardingVariant !== null) return explicitOnboardingVariant;
+    const resolved = getResolvedOnboardingVariant();
+    if (resolved !== null) return resolved;
+    if (typeof config.onboardingVariant === "string" && config.onboardingVariant.trim()) {
+      return normalizeOnboardingVariant(config.onboardingVariant);
+    }
+    return effectiveCloudTrialInferenceEnabled()
+      ? FREE_INFERENCE_ONBOARDING_VARIANT
+      : DEFAULT_ONBOARDING_VARIANT;
+  };
+
+  const syncWorkspaceGroupCohort = (enabled: boolean, variant: OnboardingVariant) => {
+    if (
+      announcedCohort === null ||
+      (announcedCohort === enabled && announcedVariant === variant) ||
+      !clientPromise
+    ) {
+      return;
+    }
     announcedCohort = enabled;
+    announcedVariant = variant;
     void clientPromise
       .then((client) => {
         client.groupIdentify({
@@ -126,6 +160,12 @@ export function createPostHogDirectTransport(
             environment: config.environment,
             cloud_trial_inference_enabled: enabled,
             cloud_trial_inference_cohort: cloudTrialInferenceCohort(enabled),
+            onboarding_variant: variant,
+            [`$feature/${ONBOARDING_FLOW_FLAG_KEY}`]: variant,
+            $group_set_once: {
+              initial_onboarding_variant: variant,
+              onboarding_variant: variant,
+            },
           },
         });
       })
@@ -136,7 +176,12 @@ export function createPostHogDirectTransport(
 
   const unsubscribeCohortChange = onCloudTrialInferenceCohortChange((enabled) => {
     if (explicitCloudTrialInferenceEnabled !== null) return;
-    syncWorkspaceGroupCohort(enabled);
+    syncWorkspaceGroupCohort(enabled, effectiveOnboardingVariant());
+  });
+
+  const unsubscribeVariantChange = onOnboardingVariantChange((variant) => {
+    if (explicitOnboardingVariant !== null) return;
+    syncWorkspaceGroupCohort(effectiveCloudTrialInferenceEnabled(), variant);
   });
 
   const identifyWorkspaceGroup = (
@@ -144,6 +189,12 @@ export function createPostHogDirectTransport(
     activeConfig: CloudPostHogConfig,
     identity: { stackSlug: string | null; primaryHost: string | null },
   ) => {
+    const variant = normalizeOnboardingVariant(
+      activeConfig.onboardingVariant ??
+        (activeConfig.cloudTrialInferenceEnabled
+          ? FREE_INFERENCE_ONBOARDING_VARIANT
+          : DEFAULT_ONBOARDING_VARIANT),
+    );
     client.groupIdentify({
       groupType: POSTHOG_WORKSPACE_GROUP_TYPE,
       groupKey: activeConfig.stackId,
@@ -154,6 +205,12 @@ export function createPostHogDirectTransport(
         environment: activeConfig.environment,
         cloud_trial_inference_enabled: activeConfig.cloudTrialInferenceEnabled,
         cloud_trial_inference_cohort: cloudTrialInferenceCohort(activeConfig.cloudTrialInferenceEnabled),
+        onboarding_variant: variant,
+        [`$feature/${ONBOARDING_FLOW_FLAG_KEY}`]: variant,
+        $group_set_once: {
+          initial_onboarding_variant: variant,
+          onboarding_variant: variant,
+        },
       },
     });
   };
@@ -194,9 +251,10 @@ export function createPostHogDirectTransport(
 
   const currentConfig = (): CloudPostHogConfig => {
     const enabled = effectiveCloudTrialInferenceEnabled();
-    return enabled === config.cloudTrialInferenceEnabled
+    const onboardingVariant = effectiveOnboardingVariant();
+    return enabled === config.cloudTrialInferenceEnabled && onboardingVariant === config.onboardingVariant
       ? config
-      : { ...config, cloudTrialInferenceEnabled: enabled };
+      : { ...config, cloudTrialInferenceEnabled: enabled, onboardingVariant };
   };
 
   const getClient = () => {
@@ -236,6 +294,7 @@ export function createPostHogDirectTransport(
       primaryHost: startup.primaryHost,
     };
     announcedCohort = activeConfig.cloudTrialInferenceEnabled;
+    announcedVariant = normalizeOnboardingVariant(activeConfig.onboardingVariant);
     announcedIdentity = { ...identity };
     identifyWorkspaceGroup(client, activeConfig, identity);
     capture(
@@ -259,9 +318,19 @@ export function createPostHogDirectTransport(
       return effectiveCloudTrialInferenceEnabled();
     },
 
+    get onboardingVariant() {
+      return effectiveOnboardingVariant();
+    },
+
     setCloudTrialInferenceEnabled(enabled: boolean) {
       explicitCloudTrialInferenceEnabled = enabled;
-      syncWorkspaceGroupCohort(enabled);
+      syncWorkspaceGroupCohort(enabled, effectiveOnboardingVariant());
+    },
+
+    setOnboardingVariant(variant: OnboardingVariant) {
+      const normalized = normalizeOnboardingVariant(variant);
+      explicitOnboardingVariant = normalized;
+      syncWorkspaceGroupCohort(effectiveCloudTrialInferenceEnabled(), normalized);
     },
 
     hashesPrivateRefs: false,
@@ -362,6 +431,7 @@ export function createPostHogDirectTransport(
 
     async shutdown(): Promise<void> {
       unsubscribeCohortChange();
+      unsubscribeVariantChange();
       unsubscribeIdentityChange();
       if (!clientPromise) return;
       const client = await clientPromise.catch(() => null);
