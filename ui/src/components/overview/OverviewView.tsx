@@ -28,23 +28,6 @@ export interface OverviewDoneRow extends OverviewDoneTask {
   runCount: number | null;
 }
 
-/** One agent run that is going on now. */
-export interface OverviewNowRun {
-  runId: string;
-  agentId: string;
-  agentName: string;
-  status: string;
-  issueId: string | null;
-  identifier: string | null;
-  title: string;
-  startedAt: string | null;
-  createdAt: string;
-  /** The run's latest status line or assistant output. */
-  latest: string | null;
-  /** Spend on the task so far; null while loading. */
-  costCents: number | null;
-}
-
 export interface OverviewTile {
   value: string | number;
   label: string;
@@ -64,7 +47,6 @@ export interface OverviewViewProps {
   /** Every done task in the range that matches the filter. */
   totalDone: number;
   filterActive: boolean;
-  nowRuns: OverviewNowRun[];
 }
 
 const DONE_SORTS: ReadonlyArray<{ value: DoneSort; label: string; className: string }> = [
@@ -141,59 +123,6 @@ function DonePanel({ rows, totalDone, filterActive }: { rows: OverviewDoneRow[];
   );
 }
 
-function NowPanel({ runs }: { runs: OverviewNowRun[] }) {
-  const running = runs.filter((run) => run.status === "running").length;
-  const queued = runs.length - running;
-  return (
-    <Panel
-      title="Now"
-      right={
-        <span className="text-sm tabular-nums text-muted-foreground">
-          {running} running{queued > 0 ? ` · ${queued} queued` : ""}
-        </span>
-      }
-    >
-      {runs.length === 0 ? (
-        <p className="border-t border-border px-4 py-4 text-sm text-muted-foreground">Nothing running right now.</p>
-      ) : (
-        <div className="divide-y divide-border border-t border-border">
-          {runs.map((run) => {
-            const isRunning = run.status === "running";
-            const since = isRunning && run.startedAt ? `started ${timeAgo(run.startedAt)}` : `queued ${timeAgo(run.createdAt)}`;
-            return (
-              <Link
-                key={run.runId}
-                to={run.issueId ? taskHref({ identifier: run.identifier, id: run.issueId }) : `/agents/${run.agentId}/runs/${run.runId}`}
-                className="flex flex-col gap-0.5 px-4 py-3 text-inherit no-underline transition-colors hover:bg-accent"
-              >
-                <span className="flex items-center justify-between gap-3">
-                  <span className="flex min-w-0 items-center gap-2">
-                    <span className="truncate text-sm font-medium text-foreground" title={run.title}>{run.title}</span>
-                    {isRunning ? (
-                      <span className="size-1.5 shrink-0 rounded-full bg-(--rf-live)" aria-label="Running" role="img" />
-                    ) : (
-                      <span className="shrink-0 rounded-full bg-(--rf-raised) px-2 py-0.5 text-xs font-medium text-muted-foreground">Queued</span>
-                    )}
-                  </span>
-                  <span className="shrink-0 text-sm tabular-nums text-muted-foreground">
-                    {since}
-                    {run.costCents !== null && run.costCents > 0 ? ` · ${formatCents(run.costCents)} so far` : ""}
-                  </span>
-                </span>
-                <span className="flex min-w-0 items-center gap-1.5 text-sm text-muted-foreground">
-                  <span className="truncate">{run.agentName}</span>
-                  {run.identifier && <span className="shrink-0 font-mono text-xs">{run.identifier}</span>}
-                </span>
-                {run.latest && <span className="truncate text-sm text-foreground">Latest: {run.latest}</span>}
-              </Link>
-            );
-          })}
-        </div>
-      )}
-    </Panel>
-  );
-}
-
 const TILE_ICONS = { done: CheckCircle2, time: Clock3, cost: DollarSign } as const;
 
 export function OverviewView({
@@ -207,14 +136,13 @@ export function OverviewView({
   rows,
   totalDone,
   filterActive,
-  nowRuns,
 }: OverviewViewProps) {
   return (
-    <div className="flex flex-col gap-5">
+    <section className="flex flex-col gap-5" aria-labelledby="overview-done-heading">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="flex flex-col gap-1.5">
-          <h1 className="text-3xl font-semibold tracking-tight text-foreground">Overview</h1>
-          <p className="text-sm text-muted-foreground">What got done and what it took.</p>
+          <h2 id="overview-done-heading" className="text-xl font-semibold tracking-tight text-foreground">What got done</h2>
+          <p className="text-sm text-muted-foreground">Finished tasks, how long they took and what they cost.</p>
         </div>
         <div className="flex items-center gap-2">
           <OverviewFilterMenu filter={filter} onChange={onFilterChange} agents={agents} projects={projects} />
@@ -241,14 +169,7 @@ export function OverviewView({
         ))}
       </div>
 
-      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-5">
-        <div className="min-w-0 lg:col-span-3">
-          <DonePanel rows={rows} totalDone={totalDone} filterActive={filterActive} />
-        </div>
-        <div className="min-w-0 lg:col-span-2">
-          <NowPanel runs={nowRuns} />
-        </div>
-      </div>
-    </div>
+      <DonePanel rows={rows} totalDone={totalDone} filterActive={filterActive} />
+    </section>
   );
 }

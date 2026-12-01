@@ -3,7 +3,7 @@ import { QueryErrorState } from "@/components/QueryView";
 import { useCompanyHomePath } from "@/hooks/useCompanyHomePath";
 
 /**
- * Redirects to the company home (Dashboard, or Responsibilities when that
+ * Redirects to the company home (Home, or Responsibilities when that
  * experiment is on). Renders nothing until the flag is known, so the user is
  * never sent to one home and then bounced to the other.
  *

@@ -1,6 +1,7 @@
 import { AnnouncementVisitProvider } from "./context/AnnouncementVisitContext";
 import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
 import { AgentChats } from "./pages/AgentChats";
+import { Sessions } from "./pages/Sessions";
 import { lazy, Suspense, useEffect, type ReactNode } from "react";
 import type { ToolConnectionCredentialSource } from "@paperclipai/shared";
 import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useParams } from "@/lib/router";
@@ -77,7 +78,7 @@ const CrossIssueCollaborationUxLab = lazy(() => import("./pages/CrossIssueCollab
 const Agents = lazy(() => import("./pages/Agents").then((module) => ({ default: module.Agents })));
 const Cases = lazy(() => import("./pages/Cases").then((module) => ({ default: module.Cases })));
 const CaseDetail = lazy(() => import("./pages/CaseDetail").then((module) => ({ default: module.CaseDetail })));
-const Dashboard = lazy(() => import("./pages/Dashboard").then((module) => ({ default: module.Dashboard })));
+const Home = lazy(() => import("./pages/Home").then((module) => ({ default: module.Home })));
 const Overview = lazy(() => import("./pages/Overview").then((module) => ({ default: module.Overview })));
 const Responsibilities = lazy(() => import("./pages/Responsibilities").then((module) => ({ default: module.Responsibilities })));
 const ResponsibilityDetail = lazy(() => import("./pages/ResponsibilityDetail").then((module) => ({ default: module.ResponsibilityDetail })));
@@ -111,6 +112,8 @@ const Standup = lazy(() => import("./pages/Standup").then((module) => ({ default
 const AgentRooms = lazy(() => import("./pages/AgentRooms").then((module) => ({ default: module.AgentRooms })));
 const Channels = lazy(() => import("./pages/Channels").then((module) => ({ default: module.Channels })));
 const CompanySettings = lazy(() => import("./pages/CompanySettings").then((module) => ({ default: module.CompanySettings })));
+const AiAccountsSettings = lazy(() => import("./pages/AiAccountsSettings").then((module) => ({ default: module.AiAccountsSettings })));
+const AiProviderSettings = lazy(() => import("./pages/AiAccountsSettings").then((module) => ({ default: module.AiProviderSettings })));
 const CompanyConnections = lazy(() => import("./pages/CompanyConnections").then((module) => ({ default: module.CompanyConnections })));
 const SettingsUsage = lazy(() => import("./pages/SettingsUsage").then((module) => ({ default: module.SettingsUsage })));
 const SettingsAppearance = lazy(() => import("./pages/SettingsAppearance").then((module) => ({ default: module.SettingsAppearance })));
@@ -169,7 +172,9 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
   return (
     <>
       <Route index element={<CompanyHomeRedirect />} />
-      <Route path="dashboard" element={<Dashboard />} />
+      <Route path="home" element={<Home />} />
+      {/* The dashboard's content now opens the Overview page; links to /dashboard mean "home". */}
+      <Route path="dashboard" element={<CompanyHomeRedirect />} />
       <Route path="overview" element={<Overview />} />
       {/* Areas of responsibility (experimental): home when the flag is on. */}
       <Route element={<ResponsibilitiesGate />}>
@@ -184,6 +189,8 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="onboarding" element={<OnboardingRoutePage />} />
       <Route path="companies" element={<Companies />} />
       <Route path="company/settings" element={<CompanySettings />} />
+      <Route path="company/settings/ai-accounts" element={<AiAccountsSettings />} />
+      <Route path="company/settings/agents/:providerSlug" element={<AiProviderSettings />} />
       <Route path="company/settings/connections" element={<CompanyConnections />} />
       <Route path="company/settings/notifications" element={<NotificationSettings />} />
       <Route path="company/settings/instructions" element={<CompanyInstructions />} />
@@ -362,6 +369,7 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       )}
       <Route path="chats" element={<AgentChats />} />
       <Route path="chats/:agentRef" element={<AgentChat />} />
+      <Route path="sessions/:issueId?" element={<Sessions />} />
       <Route path="issues/:issueId" element={<IssueDetail />} />
       {import.meta.env.DEV ? (
         <Route path="tests/perf/long-thread" element={<IssueChatLongThreadPerf />} />
@@ -458,6 +466,13 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
           there. /inbox/requests stays its own page; Settings → Members links to it. */}
       <Route path="inbox" element={<InboxRootRedirect />} />
       <Route path="inbox/mine" element={<Inbox />} />
+      <Route path="inbox/mine/:threadId" element={<Inbox />} />
+      <Route path="inbox/progress" element={<Inbox />} />
+      <Route path="inbox/progress/:threadId" element={<Inbox />} />
+      <Route path="inbox/closed" element={<Inbox />} />
+      <Route path="inbox/closed/:threadId" element={<Inbox />} />
+      <Route path="inbox/hidden" element={<Inbox />} />
+      <Route path="inbox/hidden/:threadId" element={<Inbox />} />
       <Route path="inbox/recent" element={<Inbox />} />
       <Route path="inbox/unread" element={<Inbox />} />
       <Route path="inbox/blocked" element={<Inbox />} />
@@ -893,11 +908,13 @@ export function App() {
           <Route path="projects/:projectId/workspaces/:workspaceId" element={<UnprefixedBoardRedirect />} />
           <Route path="projects/:projectId/configuration" element={<UnprefixedBoardRedirect />} />
           <Route path="workspaces" element={<UnprefixedBoardRedirect />} />
+          <Route path="home" element={<UnprefixedBoardRedirect />} />
           <Route path="dashboard" element={<UnprefixedBoardRedirect />} />
           <Route path="overview" element={<UnprefixedBoardRedirect />} />
           <Route path="apps" element={<UnprefixedBoardRedirect />} />
           <Route path="apps/connect" element={<UnprefixedBoardRedirect />} />
           <Route path="chats" element={<UnprefixedBoardRedirect />} />
+          <Route path="sessions" element={<UnprefixedBoardRedirect />} />
           <Route path="inbox" element={<UnprefixedBoardRedirect />} />
           <Route path="execution-workspaces/:workspaceId" element={<UnprefixedExecutionWorkspaceRedirect />} />
           <Route path="execution-workspaces/:workspaceId/services" element={<UnprefixedExecutionWorkspaceRedirect />} />

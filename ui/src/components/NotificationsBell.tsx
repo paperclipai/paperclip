@@ -25,6 +25,7 @@ import {
   type NotificationCategory,
 } from "@/lib/notifications";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { HotkeyTooltip } from "@/components/HotkeyTooltip";
 
 export const NOTIFICATION_SETTINGS_PATH = "/company/settings/notifications";
 
@@ -44,7 +45,14 @@ type Tab = "unread" | "all";
  * The bell: everything that happened while you weren't looking. Anything
  * that needs a decision is in the Inbox; this is the record of the rest.
  */
-export function NotificationsBell({ className }: { className?: string }) {
+export function NotificationsBell({
+  className,
+  placement = "below",
+}: {
+  className?: string;
+  /** "below" in the sidebar header; "beside" in the collapsed rail, opening to the right like the prototype. */
+  placement?: "below" | "beside";
+}) {
   const { selectedCompanyId } = useCompany();
   const navigate = useNavigate();
   const items = useNotifications(selectedCompanyId);
@@ -77,6 +85,7 @@ export function NotificationsBell({ className }: { className?: string }) {
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
+      <HotkeyTooltip label={unread ? `Notifications · ${unread} unread` : "Notifications"} side={placement === "beside" ? "right" : "bottom"}>
       <PopoverTrigger asChild>
         <button
           type="button"
@@ -96,9 +105,11 @@ export function NotificationsBell({ className }: { className?: string }) {
           ) : null}
         </button>
       </PopoverTrigger>
+      </HotkeyTooltip>
       <PopoverContent
-        align="start"
-        side="bottom"
+        align={placement === "beside" ? "end" : "start"}
+        side={placement === "beside" ? "right" : "bottom"}
+        sideOffset={placement === "beside" ? 8 : 4}
         className="flex w-(--sz-400px) max-w-screen flex-col gap-0 overflow-hidden rounded-xl p-0"
       >
         <div className="flex items-center gap-1 px-4 pb-1 pt-3">

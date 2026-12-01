@@ -48,6 +48,7 @@ function mockSentryPackage() {
   const init = vi.fn();
   const captureException = vi.fn((_error: unknown, _hint?: unknown) => "event-id");
   const close = vi.fn(async () => true);
+  const captureCheckIn = vi.fn((_checkIn: unknown, _config?: unknown) => "check-in-id");
   const httpIntegration = vi.fn((options: unknown) => ({ name: "Http", ...(options as object) }));
   const onUnhandledRejectionIntegration = vi.fn((options: unknown) => ({
     name: "OnUnhandledRejection",
@@ -58,6 +59,7 @@ function mockSentryPackage() {
     getClient: () => ({ on: vi.fn() }),
     init,
     captureException,
+    captureCheckIn,
     close,
     httpIntegration,
     onUnhandledRejectionIntegration,
@@ -66,7 +68,7 @@ function mockSentryPackage() {
     checkExactPeerVersions: () => ({ ok: true }),
   }));
 
-  return { init, captureException, close, httpIntegration, onUnhandledRejectionIntegration };
+  return { init, captureException, captureCheckIn, close, httpIntegration, onUnhandledRejectionIntegration };
 }
 
 // A representative default-integration list, shaped like the array
@@ -127,7 +129,48 @@ describe("sentryReady", () => {
   });
 });
 
+describe("captureCheckIn", () => {
+  it("is a no-op while Sentry is off", async () => {
+    const { captureCheckIn, sentryEnabled } = await importFreshSentry();
+    expect(sentryEnabled()).toBe(false);
+    expect(() => captureCheckIn("paperclip-server-heartbeat", "ok", { intervalMinutes: 5, checkinMarginMinutes: 5, maxRuntimeMinutes: 5 })).not.toThrow();
+  });
+
+  it("sends the check-in with an interval monitor config", async () => {
+    process.env[BACKEND_DSN_ENV] = "https://fixture@example.com/1";
+    const sdk = mockSentryPackage();
+    const { captureCheckIn, sentryEnabled, sentryReady } = await importFreshSentry();
+    await sentryReady;
+    expect(sentryEnabled()).toBe(true);
+    captureCheckIn("paperclip-server-heartbeat", "error", { intervalMinutes: 5, checkinMarginMinutes: 5, maxRuntimeMinutes: 5 }, 0.25);
+    expect(sdk.captureCheckIn.mock.calls[0]).toEqual([
+      { monitorSlug: "paperclip-server-heartbeat", status: "error", duration: 0.25 },
+      { schedule: { type: "interval", value: 5, unit: "minute" }, checkinMargin: 5, maxRuntime: 5, failureIssueThreshold: 2, recoveryThreshold: 1 },
+    ]);
+  });
+});
+
 describe("captureException", () => {
+  it("groups an error that carries its own fingerprint and tags", async () => {
+    process.env[BACKEND_DSN_ENV] = "https://fixture@example.com/1";
+    const sdk = mockSentryPackage();
+    const { captureException, sentryReady } = await importFreshSentry();
+    await sentryReady;
+    const error = Object.assign(new Error("Queued run cannot start: run 123 waits on assignment 456"), {
+      sentryFingerprint: ["queued-run-stuck", "ended_assignment"],
+      sentryTags: { error_code: "queued_run_stuck", blocker_kind: "ended_assignment" },
+    });
+    captureException(error, { runId: "run-1", companyId: "company-1", agentId: "agent-1" });
+    expect(sdk.captureException.mock.calls[0]).toEqual([
+      error,
+      {
+        tags: { run_id: "run-1", company_id: "company-1", agent_id: "agent-1", error_code: "queued_run_stuck", blocker_kind: "ended_assignment" },
+        contexts: {},
+        fingerprint: ["queued-run-stuck", "ended_assignment"],
+      },
+    ]);
+  });
+
   it("sends only private normalized portfolio diagnostics on the matching event", async () => {
     process.env[BACKEND_DSN_ENV] = "https://fixture@example.com/1";
     const sdk = mockSentryPackage();

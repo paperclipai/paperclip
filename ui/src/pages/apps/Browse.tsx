@@ -1,3 +1,4 @@
+import { aiAccountsSettingsHref } from "@/pages/ai-accounts-href";
 import { connectionRemovalToast, GOOGLE_CONTENT_DELETION_NOTICE } from "@/features/connections/googleAccessRemoval";
 import { AGGREGATOR_NAMES, aggregatorManagementUrl, isAppAggregator, type AggregatorAppSnapshot, type AggregatorAppsResponse } from "@paperclipai/shared/aggregator-apps";
 import type { CatalogSource } from "./CatalogSourceFilters";
@@ -244,6 +245,8 @@ function chatConnectHref(
 function connectHrefFor(entry: AppGalleryDisplayEntry): string | null {
   const slug = appDefinitionSlug(entry);
   if (entry.aiConnectionRouter) return appSourceConnectHref(slug);
+  // AI model accounts are connected from Settings → AI accounts (ORG-1422).
+  if (entry.methods?.length && entry.methods.every(method => method.purpose === "ai")) return aiAccountsSettingsHref({ provider: slug });
   const definition = getAppStoreDefinition(slug);
   return appSupportsToolCatalogSetup(definition)
     ? appSourceConnectHref(slug)

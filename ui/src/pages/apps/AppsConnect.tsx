@@ -5,7 +5,9 @@ import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnec
 import { AiProviderSetup } from "@/components/ai-connections/AiProviderSetup";
 import { AiConnectionPoolConnector } from "@/components/ai-connections/AiConnectionPoolConnector";
 import { useEffect } from "react";
-import { isPluginAppSlug, isRetiredComposioConnection } from "@paperclipai/shared";
+import { getAppStoreDefinition, isPluginAppSlug, isRetiredComposioConnection } from "@paperclipai/shared";
+import { aiAccountsSettingsHref } from "@/pages/ai-accounts-href";
+import { setupForConnectSlug } from "@/pages/AiAccountsSettings";
 import { findComposioCatalogApp } from "@paperclipai/shared/aggregator-app-catalog";
 import { toolsApi } from "@/api/tools";
 import { queryKeys } from "@/lib/queryKeys";
@@ -65,7 +67,16 @@ export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vau
     params.set("source", legacyCopilotLink ? "github-copilot" : "antigravity");
     navigate(`/apps/connect?${params.toString()}`, { replace: true });
   }, [legacyCopilotLink, legacyAntigravityLink, searchParams, navigate]);
-  if (legacyCopilotLink || legacyAntigravityLink) return null;
+  // New AI accounts are connected from Settings → AI accounts (ORG-1422).
+  // Reconnects, saved sign-ins and task requests keep their existing hosts.
+  const aiDefinition = source ? getAppStoreDefinition(source) : undefined;
+  const plainAiConnect = Boolean(source && !reconnectId && !aiLoginId && !searchParams.get("intent") && !searchParams.get("resume")
+    && !source.startsWith("ai-router-") && setupForConnectSlug(source)
+    && aiDefinition?.methods.length && aiDefinition.methods.every(method => method.purpose === "ai"));
+  useEffect(() => {
+    if (plainAiConnect) navigate(aiAccountsSettingsHref({ provider: source! }), { replace: true });
+  }, [plainAiConnect, source, navigate]);
+  if (legacyCopilotLink || legacyAntigravityLink || plainAiConnect) return null;
   if (reuseComposio && selectedCompanyId && (saved.isPending || savedView.kind === "reconnecting" || hasSavedComposio)) return <p role="status" className="text-sm text-muted-foreground">Checking saved Composio accounts…</p>;
   if (reuseComposio && savedView.kind === "error") return <div className="space-y-3">
     <QueryErrorState error={saved.error} action="load your Composio accounts" onRetry={savedView.retry} retrying={savedView.isFetching} />

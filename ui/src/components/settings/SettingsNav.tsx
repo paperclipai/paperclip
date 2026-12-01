@@ -16,12 +16,12 @@ import { useSidebar } from "@/context/SidebarContext";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { usePluginSlots } from "@/plugins/slots";
+import { AI_PROVIDER_PAGES, aiProviderPageHref } from "@/pages/ai-provider-pages";
 
 /**
- * Where Settings > Agents > "AI accounts" points. The per-provider accounts
- * pages (ORG-1422) replace this with their own route when they land.
+ * Where Settings > Agents > "AI accounts" points (the ORG-1422 page).
  */
-export const SETTINGS_AI_ACCOUNTS_HREF = "/apps/connect";
+export const SETTINGS_AI_ACCOUNTS_HREF = "/company/settings/ai-accounts";
 
 export interface SettingsNavItem {
   key: string;
@@ -76,6 +76,7 @@ export function buildSettingsNavGroups({
       label: "Agents",
       items: items(
         { key: "ai-accounts", label: "AI accounts", to: SETTINGS_AI_ACCOUNTS_HREF, end: true, keywords: "claude codex openai provider subscription sign in" },
+        ...AI_PROVIDER_PAGES.map((page) => ({ key: `ai-${page.slug}`, label: page.title, to: aiProviderPageHref(page.slug), end: true, keywords: "provider account sign in" })),
         { key: "instructions", label: "Instructions", to: "/company/settings/instructions", end: true, keywords: "rules agents prompt" },
         showPage("instance.adapters") && { key: "adapters", label: "Adapters", to: `${INSTANCE_SETTINGS_PATH_PREFIX}/adapters`, keywords: "runtime harness" },
       ),

@@ -111,6 +111,9 @@ import {
   restoreIssueDocumentRevisionSchema,
   upsertIssueFeedbackVoteSchema,
   upsertIssueWatchdogSchema,
+  upsertTaskContractSchema,
+  submitCompletionReceiptSchema,
+  reviewCompletionReceiptSchema,
   runnerGoalActionRequestSchema,
   selectTaskWorkspaceSchema,
   prepareWorkspaceRepositorySchema,
@@ -4883,6 +4886,45 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/contract",
+  tags: ["issues"],
+  summary: "Get the task contract, its latest completion receipt and whether an agent may mark the task done",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/issues/{id}/contract",
+  tags: ["issues"],
+  summary: "Create or replace the task contract (owner, definition of done, acceptance check, deadline, retry allowance)",
+  request: { params: z.object({ id: z.string() }), body: jsonBody(upsertTaskContractSchema) },
+  responses: { 200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/completion-receipts",
+  tags: ["issues"],
+  summary: "Submit proof of done; the server checks it against the contract and records what it saw",
+  request: { params: z.object({ id: z.string() }), body: jsonBody(submitCompletionReceiptSchema) },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/completion-receipts/{receiptId}/review",
+  tags: ["issues"],
+  summary: "Approve or reject a receipt that waits for an independent reviewer",
+  request: {
+    params: z.object({ id: z.string(), receiptId: z.string().uuid() }),
+    body: jsonBody(reviewCompletionReceiptSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
   method: "delete",
   path: "/api/issues/{id}/watchdog",
   tags: ["issues"],
@@ -8101,9 +8143,21 @@ registry.registerPath({
   method: "post",
   path: "/api/external-inbox/webhooks/sms/{token}",
   tags: ["inbox"],
-  summary: "Public webhook for an SMS forwarder app. The path token is the credential. JSON: from/sender/number, text/message/body/content, optional sentStamp/receivedStamp/timestamp.",
+  summary: "Public webhook for the phone (MacroDroid). The path token is the credential. JSON: type (sms_in, sms_out, call_in, call_out, call_missed) or event (a trigger name such as \"SMS Received\" or \"Call Missed\"); from/sender/number for incoming, to/recipient/number for outgoing; text/message/body/content; duration (seconds or mm:ss); optional sentStamp/receivedStamp/timestamp. Only sms_in and call_missed reach the inbox; the rest is stored as context. No type or event means sms_in.",
   request: { params: z.object({ token: z.string() }) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/phone-activity",
+  tags: ["inbox"],
+  summary: "Recent phone activity, newest first: texts in and out and calls in, out and missed, with number, direction, time, text or duration, and whether it went to the inbox. Agents acting for a user see only that user's phone.",
+  request: {
+    params: externalInboxParams,
+    query: z.object({ limit: z.coerce.number().int().min(1).max(200).optional(), since: z.string().datetime({ offset: true }).optional() }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
 // ─── Instance settings ────────────────────────────────────────────────────────

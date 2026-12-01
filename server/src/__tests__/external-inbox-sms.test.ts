@@ -19,7 +19,10 @@ import {
   createSmsRateLimiter,
   generateSmsToken,
   hashSmsToken,
+  parseDuration,
   parseForwardedText,
+  parsePhoneEvent,
+  phoneEventFromTrigger,
   smsDedupKey,
   smsInboxService,
   smsTokenMatches,
@@ -86,6 +89,84 @@ describe("Texts webhook parsing", () => {
   });
 });
 
+
+describe("Phone events", () => {
+  function ok(body: unknown) {
+    const parsed = parsePhoneEvent(body, NOW);
+    if (!parsed.ok) throw new Error(parsed.error);
+    return parsed.event;
+  }
+
+  it("reads each type from the five-macro bodies", () => {
+    expect(ok({ type: "sms_in", from: "+1555", text: "hi" })).toMatchObject({ type: "sms_in", sender: "+1555", text: "hi", durationSeconds: null });
+    expect(ok({ type: "sms_out", to: "+1555", text: "on my way" })).toMatchObject({ type: "sms_out", sender: "+1555", text: "on my way" });
+    expect(ok({ type: "sms_out", recipient: "+1666", text: "x" }).sender).toBe("+1666");
+    expect(ok({ type: "sms_out", number: "+1777", text: "x" }).sender).toBe("+1777");
+    expect(ok({ type: "call_in", from: "+1555", duration: "2:05" })).toMatchObject({ type: "call_in", sender: "+1555", text: "", durationSeconds: 125 });
+    expect(ok({ type: "call_out", to: "+1555", duration: 42 })).toMatchObject({ type: "call_out", sender: "+1555", durationSeconds: 42 });
+    expect(ok({ type: "CALL_MISSED", from: "+1555" })).toMatchObject({ type: "call_missed", sender: "+1555", text: "", durationSeconds: null });
+  });
+
+  it("treats a body with no type as an incoming text, as before", () => {
+    expect(ok({ from: "Mom", text: "call me" })).toMatchObject({ type: "sms_in", sender: "Mom", text: "call me" });
+    const missing = parsePhoneEvent({ from: "Mom" }, NOW);
+    expect(missing).toEqual({ ok: false, error: "Send JSON with a sender (from) and a message (text)" });
+  });
+
+  it("rejects an unknown type with a clear message", () => {
+    const parsed = parsePhoneEvent({ type: "fax_in", from: "+1555" }, NOW);
+    expect(parsed.ok).toBe(false);
+    expect(!parsed.ok && parsed.error).toMatch(/Unknown type "fax_in".*sms_in, sms_out, call_in, call_out, call_missed/);
+    expect(parsePhoneEvent({ type: "sms_out", text: "no recipient" }, NOW)).toEqual({ ok: false, error: "Send JSON with a recipient (to) and a message (text)" });
+  });
+
+  it("reads durations as seconds, mm:ss or hh:mm:ss", () => {
+    expect([parseDuration(90), parseDuration("90"), parseDuration("01:30"), parseDuration("1:00:05"), parseDuration("[call_duration]"), parseDuration(""), parseDuration("soon")])
+      .toEqual([90, 90, 90, 3605, null, null, null]);
+  });
+
+  it("maps MacroDroid trigger names", () => {
+    expect(phoneEventFromTrigger("SMS Received")).toBe("sms_in");
+    expect(phoneEventFromTrigger("Incoming Text Message")).toBe("sms_in");
+    expect(phoneEventFromTrigger("sms sent")).toBe("sms_out");
+    expect(phoneEventFromTrigger("SMS Outgoing")).toBe("sms_out");
+    expect(phoneEventFromTrigger("Call Incoming (Ended)")).toBe("call_in");
+    expect(phoneEventFromTrigger("Call Outgoing (Ended)")).toBe("call_out");
+    expect(phoneEventFromTrigger("Call Missed")).toBe("call_missed");
+    expect(phoneEventFromTrigger("Battery Low")).toBeNull();
+  });
+
+  it("reads the single-macro body, ignoring tags MacroDroid left unfilled", () => {
+    const single = (event: string, number: string, text: string, duration: string) => ({ event, number, text, duration });
+    expect(ok(single("SMS Received", "+1555[call_number]", "hi there", "[call_duration]")))
+      .toMatchObject({ type: "sms_in", sender: "+1555", text: "hi there", durationSeconds: null });
+    expect(ok(single("SMS Sent", "[sms_number]+1666", "ok", "")))
+      .toMatchObject({ type: "sms_out", sender: "+1666", text: "ok" });
+    expect(ok(single("Call Incoming (Ended)", "[sms_number]+1777", "[sms_message]", "0:45")))
+      .toMatchObject({ type: "call_in", sender: "+1777", text: "", durationSeconds: 45 });
+    expect(ok(single("Call Outgoing", "+1888", "[sms_message]", "75")))
+      .toMatchObject({ type: "call_out", sender: "+1888", durationSeconds: 75 });
+    expect(ok(single("Call Missed", "+1999", "", "[call_duration]")))
+      .toMatchObject({ type: "call_missed", sender: "+1999" });
+    expect(ok(single("Call Missed", "[sms_number][call_number]", "", ""))).toMatchObject({ type: "call_missed", sender: "Unknown number" });
+  });
+
+  it("falls back to an incoming text when the event is unknown, else 400", () => {
+    expect(ok({ event: "Something", number: "+1555", text: "hello", duration: "[call_duration]" })).toMatchObject({ type: "sms_in", text: "hello" });
+    const call = parsePhoneEvent({ event: "Something", number: "+1555", text: "[sms_message]", duration: "1:00" }, NOW);
+    expect(call.ok).toBe(false);
+    expect(!call.ok && call.error).toMatch(/Unknown event "Something"/);
+    expect(parsePhoneEvent({ event: "[trigger_that_fired]", number: "+1555", text: "[sms_message]" }, NOW).ok).toBe(false);
+  });
+
+  it("dedups by type: the same number and time can be a text and a call", () => {
+    const text = ok({ type: "sms_out", to: "+1555", text: "x", timestamp: 1764590400000 });
+    const call = ok({ type: "call_out", to: "+1555", duration: 5, timestamp: 1764590400000 });
+    expect(smsDedupKey(text)).not.toBe(smsDedupKey(call));
+    expect(smsDedupKey(call)).toMatch(/^call_out:/);
+  });
+});
+
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ATTENTION_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalUrl ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -114,29 +195,34 @@ describeEmbeddedPostgres("Texts webhook", () => {
   });
 
   /** The app as mounted in production: 16 KB parser, request logger, actor middleware (local_trusted), routes. */
-  function buildApp(logs: string[]) {
+  function buildApp(logs: string[], options: { limit?: number; board?: boolean } = {}) {
     const stream = new Writable({ write(chunk, _encoding, callback) { logs.push(chunk.toString()); callback(); } });
     const app = express();
     app.use(SMS_WEBHOOK_MOUNT, smsWebhookBodyParser);
     app.use(express.json());
     app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
-    app.use(actorMiddleware(db, { deploymentMode: "local_trusted", localAgentProcessBoundary: null }));
+    app.use(actorMiddleware(db, {
+      deploymentMode: "local_trusted",
+      localAgentProcessBoundary: options.board
+        ? { grantsImplicitBoard: async () => true } as unknown as Parameters<typeof actorMiddleware>[1]["localAgentProcessBoundary"]
+        : null,
+    }));
     const api = express.Router();
     api.use((req, _res, next) => {
       // In local_trusted every other request is the board; the webhook must not be.
       if (req.path.startsWith("/external-inbox/webhooks/") && req.actor.type !== "none") throw new Error("webhook got an actor");
       next();
     });
-    api.use(externalInboxSmsRoutes(db, { rateLimit: createSmsRateLimiter({ limit: 5 }) }));
+    api.use(externalInboxSmsRoutes(db, { rateLimit: createSmsRateLimiter({ limit: options.limit ?? 5 }) }));
     app.use("/api", api);
     app.use(errorHandler);
     return app;
   }
 
-  async function enable() {
+  async function enable(userId = OWNER) {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Veto", issuePrefix: "VET" });
-    const { token, source } = await smsInboxService(db).setSmsSource({ companyId, userId: OWNER, account: "Pixel", enabled: true });
+    const { token, source } = await smsInboxService(db).setSmsSource({ companyId, userId, account: "Pixel", enabled: true });
     expect(source).toMatchObject({ source: "sms", account: "Pixel", enabled: true, webhookSet: true });
     return { companyId, token: token! };
   }
@@ -159,6 +245,62 @@ describeEmbeddedPostgres("Texts webhook", () => {
     const texts = feed.items.filter(item => item.sourceKind === "external_item");
     expect(texts).toHaveLength(1);
     expect(texts[0]!.detail).toMatchObject({ kind: "external", source: "sms", from: "+15551234567", snippet: "Running late, 10 min", actions: [] });
+  });
+
+  it("puts incoming texts and missed calls in the inbox, and keeps the rest as context", async () => {
+    const { companyId, token } = await enable();
+    const app = buildApp([], { limit: 20 });
+    const url = `/api/external-inbox/webhooks/sms/${token}`;
+    const bodies = [
+      { type: "sms_in", from: "+1111", text: "in", timestamp: 1764590400000 },
+      { type: "sms_out", to: "+2222", text: "out", timestamp: 1764590460000 },
+      { type: "call_in", from: "+3333", duration: "1:05", timestamp: 1764590520000 },
+      { type: "call_out", to: "+4444", duration: "30", timestamp: 1764590580000 },
+      { type: "call_missed", from: "+5555", timestamp: 1764590640000 },
+      { from: "+6666", text: "no type", timestamp: 1764590700000 },
+    ];
+    for (const body of bodies) expect((await request(app).post(url).send(body)).status).toBe(201);
+    expect((await request(app).post(url).send(bodies[3])).status).toBe(200);
+    const bad = await request(app).post(url).send({ type: "fax_in", from: "+1" });
+    expect(bad.status).toBe(400);
+    expect(JSON.stringify(bad.body)).toContain("Unknown type");
+
+    const rows = await db.select().from(externalInboxItems);
+    expect(rows).toHaveLength(6);
+    const byNumber = Object.fromEntries(rows.map(row => [row.sender, row]));
+    expect(byNumber["+1111"]).toMatchObject({ status: "open", title: "+1111", snippet: "in", payload: { type: "sms_in", direction: "in" } });
+    expect(byNumber["+2222"]).toMatchObject({ status: "context", title: "Text to +2222", payload: { type: "sms_out", direction: "out" } });
+    expect(byNumber["+3333"]).toMatchObject({ status: "context", title: "Call from +3333 (1:05)", snippet: null, payload: { type: "call_in", durationSeconds: 65 } });
+    expect(byNumber["+4444"]).toMatchObject({ status: "context", title: "Call to +4444 (0:30)", payload: { type: "call_out", durationSeconds: 30 } });
+    expect(byNumber["+5555"]).toMatchObject({ status: "open", title: "Missed call from +5555", snippet: null, payload: { type: "call_missed" } });
+    expect(byNumber["+6666"]).toMatchObject({ status: "open", payload: { type: "sms_in" } });
+
+    const feed = await attentionService(db).list(companyId, { userId: OWNER });
+    const titles = feed.items.filter(item => item.sourceKind === "external_item").map(item => item.subject.title).sort();
+    expect(titles).toEqual(["+1111", "+6666", "Missed call from +5555"]);
+    const [status] = (await smsInboxService(db).listSources(companyId, OWNER));
+    expect(status!.openCount).toBe(3);
+
+    const activity = await smsInboxService(db).recentActivity({ companyId, userId: OWNER });
+    expect(activity.map(item => item.type)).toEqual(["sms_in", "call_missed", "call_out", "call_in", "sms_out", "sms_in"]);
+    expect(activity[2]).toMatchObject({ direction: "out", number: "+4444", text: null, durationSeconds: 30, inInbox: false });
+    expect(activity[4]).toMatchObject({ direction: "out", number: "+2222", text: "out", inInbox: false });
+    expect(await smsInboxService(db).recentActivity({ companyId, userId: "someone-else" })).toEqual([]);
+    expect(await smsInboxService(db).recentActivity({ companyId, limit: 2 })).toHaveLength(2);
+  });
+
+  it("serves recent phone activity to the signed-in board user", async () => {
+    const { companyId, token } = await enable("local-board");
+    const app = buildApp([], { board: true });
+    await request(app).post(`/api/external-inbox/webhooks/sms/${token}`)
+      .send({ event: "Call Outgoing (Ended)", number: "[sms_number]+15550001111", text: "[sms_message]", duration: "3:00" });
+    const res = await request(app).get(`/api/companies/${companyId}/phone-activity?limit=10`);
+    expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("no-store");
+    expect(res.body.items).toEqual([expect.objectContaining({
+      type: "call_out", direction: "out", number: "+15550001111", text: null, durationSeconds: 180, inInbox: false,
+    })]);
+    expect((await request(app).get(`/api/companies/${companyId}/phone-activity?limit=0`)).status).toBe(400);
   });
 
   it("returns the same 401 for a malformed, unknown, old or switched-off token", async () => {

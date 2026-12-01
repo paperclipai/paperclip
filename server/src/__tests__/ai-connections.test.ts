@@ -1,6 +1,7 @@
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
+import { satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
 // Background plan observations have their own provider-fixture coverage. Runtime
@@ -3166,6 +3167,46 @@ describe("AI connection recovery delivery", () => {
       }
     }, 30000,
   );
+});
+
+describe("AI connection repaired outside the card (ORG-1406)", () => {
+  it.each(["connected elsewhere", "still unavailable"])("a blocked AI card resumes only when the agent's connection works: %s", async (scenario) => {
+    const userId = `outside-${randomUUID()}`;
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const failedRunId = randomUUID();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Outside repair agent", status: "active", adapterType: "claude_local", runtimeConfig: { aiConnection: binding } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Repair outside the card", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: failedRunId, companyId, agentId, status: "running", responsibleUserId: userId, contextSnapshot: { issueId } });
+    const intents = connectionIntentService(db);
+    const pending = await intents.request({ sub: agentId, company_id: companyId, run_id: failedRunId, responsible_user_id: userId }, "anthropic", { purpose: "ai" });
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "configuration_incomplete", resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable" } } }).where(eq(heartbeatRuns.id, failedRunId));
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+    await issueRecoveryActionService(db).upsertSourceScoped({ companyId, sourceIssueId: issueId, kind: "configuration_validation", cause: "configuration_incomplete", fingerprint: `ai:${issueId}`, nextAction: "Reconnect", ownerType: "board", evidence: { latestRunId: failedRunId } });
+    // The account is saved from Settings → AI accounts, never through this card.
+    if (scenario === "connected elsewhere") await create(userId, `Outside ${issueId}`);
+    const wakeup = vi.fn(async (_agentId, opts) => {
+      await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", status: "queued", idempotencyKey: opts.idempotencyKey });
+      return null;
+    });
+    await satisfiedConnectionIntentService(db).sweepPending();
+    const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+    await delivery.deliver(pending.interactionId!);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, pending.interactionId!));
+    if (scenario === "connected elsewhere") {
+      expect(card.status).toBe("expired");
+      expect(issue.status).toBe("in_progress");
+      expect(wakeup).toHaveBeenCalledTimes(1);
+      expect(wakeup).toHaveBeenCalledWith(agentId, expect.objectContaining({ contextSnapshot: expect.objectContaining({ forceFreshSession: true }) }));
+      expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, issueId)).toBeNull();
+    } else {
+      expect(card.status).toBe("pending");
+      expect(issue.status).toBe("blocked");
+      expect(wakeup).not.toHaveBeenCalled();
+    }
+  }, 30000);
 });
 
 function deferredSignal() {

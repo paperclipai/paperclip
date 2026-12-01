@@ -5,7 +5,7 @@ import { CommandPalette } from "@/components/CommandPalette";
 async function openPalette(query?: string) {
   const body = within(document.body);
   await userEvent.keyboard("{Meta>}k{/Meta}");
-  const input = await body.findByPlaceholderText("Search or jump to…");
+  const input = await body.findByPlaceholderText("Search tasks or type a command…");
   if (query) await userEvent.type(input, query);
   return body;
 }
@@ -20,7 +20,7 @@ const meta = {
       capabilities: ["navigation-preferences/navigation"],
       implementation: "production",
       boundary: "fixtures",
-      notes: "⌘K palette: pages, settings, agents, agent pages, projects, tasks and actions ranked on the client, with recent picks, match highlights and a preview of the selected row.",
+      notes: "⌘K palette from the Titan prototype: pages, settings, agents, agent pages, projects, tasks and actions ranked on the client, with recent picks and match highlights. ⌘↵ asks an agent; the answer lands in the Inbox.",
     },
   },
   decorators: [(Story) => <div className="min-h-dvh bg-background"><Story /></div>],
@@ -57,6 +57,7 @@ export const NoMatch: Story = {
   play: async () => {
     const body = await openPalette("zzqx");
     await expect(await body.findByTestId("command-search-all")).toBeInTheDocument();
+    await expect(await body.findByText(/Nothing matches/)).toBeInTheDocument();
   },
 };
 

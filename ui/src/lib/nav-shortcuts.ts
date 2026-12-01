@@ -14,6 +14,7 @@ export type NavShortcutId =
   | "overview"
   | "files"
   | "chats"
+  | "sessions"
   | "agents"
   | "settings";
 
@@ -28,15 +29,16 @@ export interface NavShortcut {
 }
 
 export const NAV_SHORTCUTS: readonly NavShortcut[] = [
-  { id: "home", key: "h", label: "Dashboard", path: "/dashboard" },
+  { id: "home", key: "h", label: "Home", path: "/home" },
   { id: "inbox", key: "i", label: "Inbox", path: "/inbox" },
   { id: "tasks", key: "t", label: "Tasks", path: "/issues" },
   { id: "projects", key: "b", label: "Projects", path: "/projects" },
   { id: "loops", key: "l", label: "Loops", path: "/routines" },
   { id: "overview", key: "a", label: "Overview", path: "/overview" },
   { id: "files", key: "f", label: "Files", path: "/artifacts" },
-  { id: "chats", key: "m", label: "Chat", path: "/chats" },
-  { id: "agents", key: "e", label: "Agents", path: "/agents" },
+  { id: "chats", key: "m", label: "Agents", path: "/chats" },
+  { id: "sessions", key: "o", label: "Sessions", path: "/sessions" },
+  { id: "agents", key: "e", label: "All agents", path: "/agents" },
   { id: "settings", key: "s", label: "Settings", path: "/company/settings" },
 ];
 
@@ -78,8 +80,15 @@ export function modKeyLabel(): string {
   return isApplePlatform() ? "⌘" : "Ctrl";
 }
 
-/** Bare-key shortcuts shown on buttons. */
+/** Bare-key shortcuts shown on buttons. N, C and Q all open the quick add. */
 export const NEW_TASK_KEYS = ["N"] as const;
+
+/** The quick add, from the Titan prototype: Q types a task, ⇧Q rambles one. */
+export const QUICK_ADD_KEYS = ["Q"] as const;
+export const QUICK_RAMBLE_KEYS = ["⇧", "Q"] as const;
+/** The same composer from anywhere in Paperclip, even while typing in a field. */
+export const QUICK_ADD_ANYWHERE_KEYS = ["⌥", "Space"] as const;
+export const QUICK_RAMBLE_ANYWHERE_KEYS = ["⌥", "⇧", "R"] as const;
 
 /** Folds the sidebar to its icon rail and back. Bare [ still works too. */
 export function sidebarToggleKeys(): string[] {
@@ -89,3 +98,6 @@ export function sidebarToggleKeys(): string[] {
 export function commandMenuKeys(): string[] {
   return [modKeyLabel(), "K"];
 }
+
+/** Asks the shortcuts cheatsheet to open (from the command menu); the layout that owns it listens. */
+export const OPEN_SHORTCUTS_EVENT = "paperclip:open-shortcuts";

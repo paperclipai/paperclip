@@ -1,10 +1,11 @@
 import {
+  MessagesSquare,
   ChartNoAxesColumn,
   CircleCheck,
   Compass,
   FolderOpen,
   Inbox,
-  LayoutDashboard,
+  House,
   MessageCircle,
   Package,
   PanelLeftClose,
@@ -30,6 +31,7 @@ import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { cn } from "../lib/utils";
 import { HotkeyTooltip } from "./HotkeyTooltip";
 import { NewTaskPlusButton } from "./NewTaskPlusButton";
+import { NotificationsBell } from "./NotificationsBell";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { primarySidebarStyles } from "./primary-sidebar-styles";
@@ -111,9 +113,9 @@ export function SidebarRail() {
 
         <SidebarNavItem
           compact
-          to={responsibilitiesHome ? "/responsibilities" : "/dashboard"}
-          label="Dashboard"
-          icon={responsibilitiesHome ? Compass : LayoutDashboard}
+          to={responsibilitiesHome ? "/responsibilities" : "/home"}
+          label={responsibilitiesHome ? "Dashboard" : "Home"}
+          icon={responsibilitiesHome ? Compass : House}
           shortcut={navShortcutKeys("home")}
         />
         {combinedInboxTasks ? null : (
@@ -144,21 +146,23 @@ export function SidebarRail() {
           <SidebarNavItem
             compact
             to="/chats"
-            label="Chat"
+            label="Agents"
             icon={MessageCircle}
             badge={unreadChatCount}
             badgeLabel="unread chats"
             shortcut={navShortcutKeys("chats")}
           />
         ) : null}
+        <SidebarNavItem compact to="/sessions" label="Sessions" icon={MessagesSquare} shortcut={navShortcutKeys("sessions")} />
         <SidebarNavItem compact to="/projects" label="Projects" icon={FolderOpen} shortcut={navShortcutKeys("projects")} />
         <SidebarNavItem compact to="/routines" label="Loops" icon={Repeat} shortcut={navShortcutKeys("loops")} />
         <SidebarNavItem compact to="/overview" label="Overview" icon={ChartNoAxesColumn} shortcut={navShortcutKeys("overview")} />
         <SidebarNavItem compact to="/artifacts" label="Files" icon={Package} shortcut={navShortcutKeys("files")} />
-        <SidebarNavItem compact to="/agents" label="Agents" icon={Users} shortcut={navShortcutKeys("agents")} />
+        <SidebarNavItem compact to="/agents" label="All agents" icon={Users} shortcut={navShortcutKeys("agents")} />
       </nav>
 
-      <div className="flex shrink-0 flex-col items-center pb-2">
+      <div className="flex shrink-0 flex-col items-center gap-1 pb-2">
+        <NotificationsBell placement="beside" className="size-10" />
         <SidebarCollapseToggle />
       </div>
     </aside>

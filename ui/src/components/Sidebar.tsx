@@ -6,7 +6,7 @@ import {
   ListChecks,
   CircleCheck,
   Target,
-  LayoutDashboard,
+  House,
   DollarSign,
   History,
   Search,
@@ -61,7 +61,7 @@ import { SidebarCollapseToggle, SidebarRail, openCommandMenu } from "./SidebarRa
 import { Kbd } from "./Kbd";
 import { useSidebarRail } from "@/hooks/useSidebarRail";
 import { useSidebar } from "../context/SidebarContext";
-import { NEW_TASK_KEYS, commandMenuKeys, navShortcutKeys } from "@/lib/nav-shortcuts";
+import { QUICK_ADD_KEYS, commandMenuKeys, navShortcutKeys } from "@/lib/nav-shortcuts";
 
 export function Sidebar({ children }: { children?: ReactNode }) {
   const { enabled } = useCoordinatorWorkspaceEnabled();
@@ -73,7 +73,7 @@ export function Sidebar({ children }: { children?: ReactNode }) {
 }
 
 function ClassicSidebar({ children }: { children?: ReactNode }) {
-  const { openNewIssue } = useDialogActions();
+  const { openQuickAdd } = useDialogActions();
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
   const chatNavigation = useAgentChatNavigation();
   const unreadChatCount = chatNavigation.chats.data?.filter(chat => chat.isUnreadForMe).length ?? 0;
@@ -139,7 +139,9 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   // Work. Hidden until the flag is known (no-flash, same as above).
   const { enabled: responsibilitiesHome } = useResponsibilitiesEnabled();
 
-  const chatItem = <SidebarNavItem to="/chats" label="Chat" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" shortcut={navShortcutKeys("chats")} />;
+  const chatItem = <SidebarNavItem to="/chats" label="Agents" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" shortcut={navShortcutKeys("chats")} />;
+  // Sessions: work threads with agents (tasks with an agent), Craft-style.
+  const sessionsItem = <SidebarNavItem to="/sessions" label="Sessions" icon={MessagesSquare} shortcut={navShortcutKeys("sessions")} />;
   // Combined Inbox + Task List: Inbox is a view inside Tasks, so the
   // unread/failed-run badge rides on Tasks.
   const tasksItem = combinedInboxTasks ? (
@@ -168,9 +170,10 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
       shortcut={navShortcutKeys("inbox")}
     />
   ) : null;
-  // The classic dashboard. With Responsibilities as home that page takes the "Dashboard" name and this row is not shown.
-  const dashboardItem = <SidebarNavItem to="/dashboard" label="Dashboard" icon={LayoutDashboard} liveCount={liveRunCount} shortcut={navShortcutKeys("home")} />;
-  const overviewItem = <SidebarNavItem to="/overview" label="Overview" icon={ChartNoAxesColumn} shortcut={navShortcutKeys("overview")} />;
+  // Home: the greeting and task composer. With Responsibilities as home that page takes the "Dashboard" name and this row is not shown.
+  const dashboardItem = <SidebarNavItem to="/home" label="Home" icon={House} shortcut={navShortcutKeys("home")} />;
+  // Overview shows what agents are working on, so it carries the live-run count.
+  const overviewItem = <SidebarNavItem to="/overview" label="Overview" icon={ChartNoAxesColumn} liveCount={liveRunCount} shortcut={navShortcutKeys("overview")} />;
 
   const pluginContext = {
     companyId: selectedCompanyId,
@@ -202,8 +205,8 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
           {/* New task and Search share the nav row rhythm; each shows its hotkey. */}
           <button
             type="button"
-            onClick={() => openNewIssue()}
-            aria-keyshortcuts="N"
+            onClick={() => openQuickAdd()}
+            aria-keyshortcuts="Q"
             data-slot="icon-button"
             className="flex min-h-8 items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:min-h-10 text-(length:--text-compact) font-medium text-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
           >
@@ -212,7 +215,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
               <Plus className="size-3" />
             </span>
             <span className="min-w-0 flex-1 truncate text-left">New task</span>
-            <Kbd keys={NEW_TASK_KEYS} className="ml-0 pointer-coarse:hidden" />
+            <Kbd keys={QUICK_ADD_KEYS} className="ml-0 pointer-coarse:hidden" />
           </button>
           <button
             type="button"
@@ -228,6 +231,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
               <SidebarNavItem to="/responsibilities" label="Dashboard" icon={Compass} shortcut={navShortcutKeys("home")} />
               {overviewItem}
               {agentChatEnabled ? chatItem : null}
+              {sessionsItem}
               {tasksItem}
               {inboxItem}
             </>
@@ -237,6 +241,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
               {overviewItem}
               {inboxItem}
               {agentChatEnabled && !chatRail ? chatItem : null}
+              {sessionsItem}
             </>
           )}
           {showDecisions ? (
@@ -312,7 +317,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
             label="Org"
             collapsible={{ open: organizationOpen, onOpenChange: setOrganizationOpen }}
           >
-            <SidebarNavItem to="/agents" label="Agents" icon={Users} shortcut={navShortcutKeys("agents")} />
+            <SidebarNavItem to="/agents" label="All agents" icon={Users} shortcut={navShortcutKeys("agents")} />
             <SidebarNavItem to="/skills" label="Skills" icon={Boxes} />
             <SidebarNavItem to="/apps" label="Plugins" icon={Unplug} />
             <SidebarNavItem to="/activity" label="Audit" icon={History} />

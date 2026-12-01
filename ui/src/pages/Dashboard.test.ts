@@ -1,6 +1,7 @@
-import type { Agent, CompactIssue, IssueSummary } from "@paperclipai/shared";
+import type { Agent, AttentionItem, CompactIssue } from "@paperclipai/shared";
+import type { LiveRunForIssue } from "../api/heartbeats";
 import { describe, expect, it } from "vitest";
-import { derivePausedAgentBanner, recentTaskIndexRows, withTaskSummaries } from "./Dashboard";
+import { derivePausedAgentBanner, doneTodayCount, needsYouItems, runLatestLine, workingRuns } from "./Dashboard";
 
 function agent(overrides: Partial<Agent>): Agent {
   return {
@@ -44,35 +45,58 @@ describe("derivePausedAgentBanner", () => {
   });
 });
 
-describe("dashboard recent tasks from the task index", () => {
-  const row = (id: string, updatedAt: string): CompactIssue =>
-    ({ id, identifier: id.toUpperCase(), title: id, status: "blocked", updatedAt, assigneeAgentId: "agent-1" }) as unknown as CompactIssue;
+describe("home working now", () => {
+  const run = (id: string, status: string, startedAt: string) =>
+    ({ id, status, startedAt, createdAt: startedAt }) as unknown as LiveRunForIssue;
 
-  it("keeps the ten most recently updated tasks, newest first", () => {
-    const rows = Array.from({ length: 14 }, (_, index) => row(`t${index}`, new Date(Date.UTC(2026, 10, 1 + index)).toISOString()));
-    expect(recentTaskIndexRows(rows.reverse()).map(issue => issue.id)).toEqual(
-      ["t13", "t12", "t11", "t10", "t9", "t8", "t7", "t6", "t5", "t4"]);
+  it("keeps running and queued runs, running first, newest first", () => {
+    const rows = workingRuns([
+      run("q1", "queued", "2026-11-30T10:00:00Z"),
+      run("r1", "running", "2026-11-30T09:00:00Z"),
+      run("done", "succeeded", "2026-11-30T11:00:00Z"),
+      run("r2", "running", "2026-11-30T10:30:00Z"),
+    ]);
+    expect(rows.map(row => row.id)).toEqual(["r2", "r1", "q1"]);
   });
+});
 
-  it("reads each task's update time once, in one pass over a large company", () => {
-    let reads = 0;
-    const rows = Array.from({ length: 5_000 }, (_, index) => {
-      const at = new Date(Date.UTC(2026, 0, 1) + ((index * 7919) % 5_000) * 60_000).toISOString();
-      return Object.defineProperty({ id: `t${index}` }, "updatedAt", { get: () => { reads += 1; return at; } }) as unknown as CompactIssue;
-    });
-    const recent = recentTaskIndexRows(rows);
-    expect(reads).toBe(5_000);
-    const sorted = [...rows].sort((a, b) => Date.parse(String(b.updatedAt)) - Date.parse(String(a.updatedAt))).slice(0, 10);
-    expect(recent.map(issue => issue.id)).toEqual(sorted.map(issue => issue.id));
+describe("home needs you", () => {
+  const item = (id: string, overrides: Partial<AttentionItem> = {}) =>
+    ({ id, dismissal: null, obligationLeadId: null, ...overrides }) as unknown as AttentionItem;
+
+  it("drops hidden cards and folded evidence, keeps leads", () => {
+    const rows = needsYouItems([
+      item("lead", { obligationLeadId: "lead" }),
+      item("evidence", { obligationLeadId: "lead" }),
+      item("hidden", { dismissal: { isActive: true } as AttentionItem["dismissal"] }),
+      item("plain"),
+    ]);
+    expect(rows.map(row => row.id)).toEqual(["lead", "plain"]);
+    expect(needsYouItems(undefined)).toEqual([]);
   });
+});
 
-  it("takes the status glyph fields from the task summary and the rest from the index row", () => {
-    const summary = { id: "t1", displayStatus: "in_queue", externalConversationState: "waiting",
-      blockerAttention: { state: "covered" } } as unknown as IssueSummary;
-    const [merged] = withTaskSummaries([row("t1", "2026-11-01T00:00:00.000Z")], [summary]);
-    expect(merged).toMatchObject({ id: "t1", title: "t1", assigneeAgentId: "agent-1", displayStatus: "in_queue",
-      externalConversationState: "waiting", blockerAttention: { state: "covered" } });
-    const [plain] = withTaskSummaries([row("t2", "2026-11-01T00:00:00.000Z")], undefined);
-    expect(plain).not.toHaveProperty("displayStatus");
+describe("overview done today", () => {
+  const row = (id: string, status: string, completedAt: string | null, updatedAt = "2026-01-01T00:00:00Z") =>
+    ({ id, status, completedAt, updatedAt }) as unknown as CompactIssue;
+
+  it("counts tasks finished since local midnight", () => {
+    const now = new Date(2026, 11, 1, 15, 0, 0);
+    const rows = [
+      row("today", "done", new Date(2026, 11, 1, 9, 0, 0).toISOString()),
+      row("yesterday", "done", new Date(2026, 10, 30, 23, 0, 0).toISOString()),
+      row("open", "todo", null, new Date(2026, 11, 1, 10, 0, 0).toISOString()),
+    ];
+    expect(doneTodayCount(rows, now)).toBe(1);
+  });
+});
+
+describe("working now latest line", () => {
+  const run = (fields: Partial<LiveRunForIssue>) => fields as LiveRunForIssue;
+
+  it("prefers the status message, then the assistant snippet, and drops blank text", () => {
+    expect(runLatestLine(run({ currentStatusMessage: "Running tests", lastAssistantSnippet: "Done" }))).toBe("Running tests");
+    expect(runLatestLine(run({ currentStatusMessage: null, lastAssistantSnippet: " Opened the PR " }))).toBe("Opened the PR");
+    expect(runLatestLine(run({ currentStatusMessage: "  ", lastAssistantSnippet: null }))).toBeNull();
   });
 });

@@ -1,75 +1,32 @@
-import { companyProjectsQuery } from "@/lib/company-projects-query";
-import { useAccountIdentity } from "@/api/companies-query";
-import { AgentIdentity } from "../components/AgentIdentity";
-import { TaskSummaryList } from "../components/TaskSummaryList";
-import { useDesignSandbox } from "../context/DesignSandboxContext";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useAgentlessOnboardingAutoOpen } from "../hooks/useAgentlessOnboardingAutoOpen";
+import { useMemo, type ReactNode } from "react";
 import { Link } from "@/lib/router";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { Agent, AttentionItem, CompactIssue, IssueCostSummary } from "@paperclipai/shared";
+import { Bot, LayoutDashboard, PauseCircle } from "lucide-react";
 import { dashboardApi } from "../api/dashboard";
-import { activityApi } from "../api/activity";
-import { accessApi } from "../api/access";
 import { issuesApi } from "../api/issues";
 import { agentsApi } from "../api/agents";
-import { buildCompanyUserProfileMap } from "../lib/company-members";
+import { heartbeatsApi, type LiveRunForIssue } from "../api/heartbeats";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
-import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
-import { MetricCard } from "../components/MetricCard";
 import { EmptyState } from "../components/EmptyState";
-import { StatusIcon } from "../components/StatusIcon";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
-
-import { ActivityRow } from "../components/ActivityRow";
-import { ActivityList } from "../components/ActivityList";
+import { useAttentionViewFeed } from "../hooks/useAttentionViews";
+import { isAttentionObligationEvidence } from "../lib/attention-obligations";
+import { attentionDetailLine, attentionKind, attentionTaskRef, sourceMeta } from "../lib/attention";
+import { coordinatorCardTitle } from "../lib/coordinator-attention";
 import { timeAgo } from "../lib/timeAgo";
 import { cn, formatCents } from "../lib/utils";
-import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
-import { Bot, CircleDot, DollarSign, ShieldCheck, LayoutDashboard, PauseCircle } from "lucide-react";
-import { ActiveAgentsPanel } from "../components/ActiveAgentsPanel";
-import { ChartCard, RunActivityChart, PriorityChart, IssueStatusChart, SuccessRateChart } from "../components/ActivityCharts";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { Button } from "@/components/ui/button";
 import { InlineBanner } from "../components/InlineBanner";
-import type { Agent, CompactIssue, Issue, IssueSummary } from "@paperclipai/shared";
 import { PluginSlotOutlet } from "@/plugins/slots";
 import { SmokeLabDashboardCard } from "../components/SmokeLabDashboardCard";
-import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
-const DASHBOARD_ACTIVITY_LIMIT = 10;
-const DASHBOARD_RECENT_TASK_LIMIT = 10;
-
-export function recentTaskIndexRows(issues: readonly CompactIssue[]): CompactIssue[] {
-  const recent: Array<{ issue: CompactIssue; at: number }> = [];
-  for (const issue of issues) {
-    const at = new Date(issue.updatedAt).getTime();
-    if (recent.length === DASHBOARD_RECENT_TASK_LIMIT && at <= recent[recent.length - 1]!.at) continue;
-    let index = recent.length;
-    while (index > 0 && recent[index - 1]!.at < at) index -= 1;
-    recent.splice(index, 0, { issue, at });
-    if (recent.length > DASHBOARD_RECENT_TASK_LIMIT) recent.pop();
-  }
-  return recent.map(entry => entry.issue);
-}
-
-export function withTaskSummaries(rows: readonly CompactIssue[], summaries: readonly IssueSummary[] | undefined): Issue[] {
-  const byId = new Map((summaries ?? []).map((summary) => [summary.id, summary]));
-  return rows.map((row) => {
-    const summary = byId.get(row.id);
-    return {
-      ...row,
-      ...(summary ? {
-        displayStatus: summary.displayStatus,
-        externalConversationState: summary.externalConversationState,
-        ...(summary.blockerAttention ? { blockerAttention: summary.blockerAttention } : {}),
-      } : {}),
-    } as Issue;
-  });
-}
-
+const HOME_LIST_LIMIT = 5;
+const HOME_WORKING_LIMIT = 8;
 
 export type PausedAgentBanner =
   | { kind: "imported"; pausedImportedAgentIds: string[] }
@@ -95,15 +52,188 @@ export function derivePausedAgentBanner(agents: Agent[] | undefined): PausedAgen
   return null;
 }
 
-export function Dashboard() {
-  const designSandbox = useDesignSandbox();
+/** Runs an agent is on right now: running first, then queued, newest first within each. */
+export function workingRuns(runs: readonly LiveRunForIssue[]): LiveRunForIssue[] {
+  const rank = (run: LiveRunForIssue) => (run.status === "running" ? 0 : 1);
+  return runs
+    .filter((run) => run.status === "running" || run.status === "queued")
+    .sort((a, b) => rank(a) - rank(b)
+      || Date.parse(b.startedAt ?? b.createdAt) - Date.parse(a.startedAt ?? a.createdAt));
+}
+
+/** The cards that need the viewer: one per obligation, hidden ones left out. */
+export function needsYouItems(items: readonly AttentionItem[] | undefined): AttentionItem[] {
+  return (items ?? []).filter((item) => !item.dismissal?.isActive && !isAttentionObligationEvidence(item));
+}
+
+function doneAt(issue: CompactIssue): number {
+  return Date.parse(String(issue.completedAt ?? issue.updatedAt));
+}
+
+/** Tasks finished since local midnight. */
+export function doneTodayCount(issues: readonly CompactIssue[], now = new Date()): number {
+  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  let count = 0;
+  for (const issue of issues) {
+    if (issue.status === "done" && doneAt(issue) >= midnight) count += 1;
+  }
+  return count;
+}
+
+function Counter({ value, label, to }: { value: number; label: string; to: string }) {
+  return (
+    <Link
+      to={to}
+      className="flex w-24 flex-col gap-0.5 rounded-lg border border-border px-3.5 py-2.5 text-inherit no-underline transition-colors hover:bg-accent/50"
+    >
+      <span className="text-xl font-semibold tabular-nums text-foreground">{value}</span>
+      <span className="text-xs text-muted-foreground">{label}</span>
+    </Link>
+  );
+}
+
+function HomeCard({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {
+  return (
+    <section className="flex min-w-0 flex-col overflow-clip rounded-xl border border-border">
+      <div className="flex items-center justify-between gap-3 px-4 py-3">
+        <h2 className="text-sm font-semibold text-foreground">{title}</h2>
+        {action}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function CardEmpty({ children }: { children: ReactNode }) {
+  return <p className="border-t border-border px-4 py-3 text-sm text-muted-foreground">{children}</p>;
+}
+
+function CardLink({ to, children }: { to: string; children: ReactNode }) {
+  return (
+    <Link to={to} className="text-xs text-muted-foreground no-underline transition-colors hover:text-foreground">
+      {children}
+    </Link>
+  );
+}
+
+type Tone = "held" | "live" | "done" | "failed" | "quiet";
+
+const TONE_CLASS: Record<Tone, string> = {
+  held: "bg-(--rf-held-bg) text-(--rf-held)",
+  live: "bg-(--rf-live-bg) text-(--rf-live)",
+  done: "bg-(--rf-done-bg) text-(--rf-done)",
+  failed: "bg-(--rf-failed-bg) text-(--rf-failed)",
+  quiet: "bg-(--rf-raised) text-muted-foreground",
+};
+
+function Badge({ tone, children }: { tone: Tone; children: ReactNode }) {
+  return (
+    <span className={cn("inline-flex shrink-0 rounded-full px-2 py-0.5 text-xs font-medium", TONE_CLASS[tone])}>
+      {children}
+    </span>
+  );
+}
+
+const WORKING_COLUMNS = "md:grid md:grid-cols-(--dashboard-working-columns) md:gap-4";
+
+/** The run's latest status line or assistant output, if it has one. */
+export function runLatestLine(run: LiveRunForIssue): string | null {
+  const line = (run.currentStatusMessage ?? run.lastAssistantSnippet ?? "").trim();
+  return line || null;
+}
+
+function WorkingTable({
+  runs,
+  issueById,
+  costByIssueId,
+}: {
+  runs: LiveRunForIssue[];
+  issueById: Map<string, CompactIssue>;
+  costByIssueId: Map<string, IssueCostSummary>;
+}) {
+  if (runs.length === 0) return <CardEmpty>No agent is working right now.</CardEmpty>;
+  return (
+    <div>
+      <div className={cn("hidden border-y border-border bg-(--rf-raised) px-4 py-2 text-xs font-medium text-(--rf-ink-3)", WORKING_COLUMNS)}>
+        <span>Task</span>
+        <span>Agent</span>
+        <span>Status</span>
+        <span>Started</span>
+        <span>Last activity</span>
+        <span>Spent</span>
+      </div>
+      <div className="divide-y divide-border max-md:border-t max-md:border-border">
+        {runs.map((run) => {
+          const issue = run.issueId ? issueById.get(run.issueId) : undefined;
+          const started = run.startedAt ?? run.createdAt;
+          const lastActivity = run.lastUsefulActionAt ?? started;
+          const latest = runLatestLine(run);
+          const spent = run.issueId ? costByIssueId.get(run.issueId)?.costCents ?? null : null;
+          return (
+            <Link
+              key={run.id}
+              to={issue ? `/issues/${issue.identifier ?? issue.id}` : `/agents/${run.agentId}/runs/${run.id}`}
+              className={cn("flex flex-col gap-1 px-4 py-3 text-sm text-inherit no-underline transition-colors hover:bg-accent/50 md:items-start", WORKING_COLUMNS)}
+            >
+              <span className="flex min-w-0 flex-col gap-0.5">
+                <span className="font-semibold text-foreground">{issue?.identifier ?? "Run"}</span>
+                <span className="truncate text-muted-foreground" title={issue?.title}>
+                  {issue?.title ?? run.triggerDetail ?? "No task"}
+                </span>
+                {latest ? (
+                  <span className="truncate text-foreground" title={latest}>Latest: {latest}</span>
+                ) : null}
+              </span>
+              <span className="truncate text-foreground">{run.agentName}</span>
+              <span className="flex">
+                <Badge tone={run.status === "running" ? "live" : "quiet"}>
+                  {run.status === "running" ? "working" : "queued"}
+                </Badge>
+              </span>
+              <span className="text-foreground max-md:hidden">{timeAgo(started)}</span>
+              <span className="text-foreground max-md:text-xs max-md:text-muted-foreground">{timeAgo(lastActivity)}</span>
+              <span className="tabular-nums text-foreground max-md:hidden">
+                {spent === null ? <span className="text-(--rf-ink-3)">–</span> : formatCents(spent)}
+              </span>
+            </Link>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function NeedsYouRow({ item }: { item: AttentionItem }) {
+  const failure = attentionKind(item) === "blocking";
+  const taskRef = attentionTaskRef(item);
+  const href = item.subject.href ?? taskRef?.href ?? "/inbox";
+  const ref = [taskRef?.identifier, sourceMeta(item.sourceKind).label].filter(Boolean).join(" · ");
+  const detail = attentionDetailLine(item) ?? item.whyNow;
+  return (
+    <Link
+      to={href}
+      className="flex flex-col gap-0.5 border-t border-border px-4 py-3 text-sm text-inherit no-underline transition-colors hover:bg-accent/50"
+    >
+      <span className="flex items-center justify-between gap-3">
+        <span className="truncate font-semibold text-foreground">{ref}</span>
+        <Badge tone={failure ? "failed" : "held"}>{failure ? "failed" : "needs you"}</Badge>
+      </span>
+      <span className="truncate text-muted-foreground">{coordinatorCardTitle(item)}</span>
+      {detail ? (
+        <span className={cn("line-clamp-2", failure ? "text-(--rf-failed)" : "text-(--rf-ink-3)")}>{detail}</span>
+      ) : null}
+    </Link>
+  );
+}
+
+/**
+ * The top of the Overview page: what needs the viewer, what agents are working
+ * on now (with what each task has cost so far), and the paused, no-agent and
+ * budget banners. What got done lives in the section below it on the same page.
+ */
+export function MyOverview() {
   const { selectedCompanyId, companies } = useCompany();
   const { openOnboarding } = useDialogActions();
-  const { setBreadcrumbs } = useBreadcrumbs();
-  const [animatedActivityIds, setAnimatedActivityIds] = useState<Set<string>>(new Set());
-  const seenActivityIdsRef = useRef<Set<string>>(new Set());
-  const hydratedActivityRef = useRef(false);
-  const activityAnimationTimersRef = useRef<number[]>([]);
 
   // `isFetching` is read alongside the data: a cached list is served while its
   // refetch runs, and an empty one from before the first hire must not pass
@@ -139,14 +269,6 @@ export function Dashboard() {
     },
   });
 
-  // Opens onboarding once for a company with no agent (shared with the
-  // Responsibilities home page).
-  useAgentlessOnboardingAutoOpen();
-
-  useEffect(() => {
-    setBreadcrumbs([{ label: "Dashboard" }]);
-  }, [setBreadcrumbs]);
-
   const dashboardQueryKey = queryKeys.dashboard(selectedCompanyId!);
   const sharedDashboard = useSharedPollingQuery({
     companyId: selectedCompanyId,
@@ -163,135 +285,56 @@ export function Dashboard() {
   const dashboardView = useQueryView(dashboardQuery);
   usePublishSharedQueryData(sharedDashboard, data, dashboardUpdatedAt);
 
-  const activityQueryKey = [...queryKeys.activity(selectedCompanyId!), { limit: DASHBOARD_ACTIVITY_LIMIT }] as const;
-  const sharedActivity = useSharedPollingQuery({
+  const liveRunsQueryKey = [...queryKeys.liveRuns(selectedCompanyId!), "home", { distinctTasks: true }] as const;
+  const sharedLiveRuns = useSharedPollingQuery({
     companyId: selectedCompanyId,
-    resourceKey: `activity:limit:${DASHBOARD_ACTIVITY_LIMIT}`,
-    queryKey: activityQueryKey,
+    resourceKey: "live-runs:home",
+    queryKey: liveRunsQueryKey,
     enabled: !!selectedCompanyId,
+    leaderOnly: true,
   });
-  const { data: activity, dataUpdatedAt: activityUpdatedAt } = useQuery({
-    queryKey: activityQueryKey,
-    queryFn: () => activityApi.list(selectedCompanyId!, { limit: DASHBOARD_ACTIVITY_LIMIT }),
-    enabled: !!selectedCompanyId,
+  const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
+    queryKey: liveRunsQueryKey,
+    queryFn: () => heartbeatsApi.liveRunsForCompany(selectedCompanyId!, { distinctTasks: true }),
+    enabled: sharedLiveRuns.enabled,
   });
-  usePublishSharedQueryData(sharedActivity, activity, activityUpdatedAt);
+  usePublishSharedQueryData(sharedLiveRuns, liveRuns, liveRunsUpdatedAt);
 
   const { data: issues } = useQuery({
     queryKey: queryKeys.issues.listIndex(selectedCompanyId!),
     queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { projection: "index" }, { signal }),
     enabled: !!selectedCompanyId,
   });
-  const { userId: accountUserId, settled: accountSettled } = useAccountIdentity();
-  const recentIndexRows = useMemo(() => recentTaskIndexRows(issues ?? []), [issues]);
-  const recentIds = useMemo(() => recentIndexRows.map((issue) => issue.id).sort(), [recentIndexRows]);
-  const { data: recentSummaries } = useQuery({
-    queryKey: queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, recentIds),
-    queryFn: ({ signal }) => issuesApi.summaries(selectedCompanyId!, recentIds, { signal }),
-    enabled: !!selectedCompanyId && accountSettled && recentIds.length > 0,
-  });
 
-  const { data: projects } = useQuery({
-    ...companyProjectsQuery(selectedCompanyId!, { includeArchived: true }),
-    enabled: !!selectedCompanyId,
-  });
+  const attentionFeed = useAttentionViewFeed(selectedCompanyId, "mine");
 
-  const { data: companyMembers } = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId!),
-    queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
-  });
+  const working = useMemo(() => workingRuns(liveRuns ?? []), [liveRuns]);
+  const needsYou = useMemo(() => needsYouItems(attentionFeed.data?.items), [attentionFeed.data?.items]);
+  const doneToday = useMemo(() => doneTodayCount(issues ?? []), [issues]);
+  const issueById = useMemo(() => new Map((issues ?? []).map((issue) => [issue.id, issue])), [issues]);
+  const shownWorking = useMemo(() => working.slice(0, HOME_WORKING_LIMIT), [working]);
 
-  const userProfileMap = useMemo(
-    () => buildCompanyUserProfileMap(companyMembers?.users),
-    [companyMembers?.users],
+  // What each task being worked on has cost so far, refreshed while it runs.
+  const workingIssueIds = useMemo(
+    () => [...new Set(shownWorking.map((run) => run.issueId).filter((id): id is string => Boolean(id)))],
+    [shownWorking],
   );
-
-  const recentIssues = useMemo(
-    () => withTaskSummaries(recentIndexRows, recentSummaries),
-    [recentIndexRows, recentSummaries],
-  );
-  const recentActivity = useMemo(() => (activity ?? []).slice(0, 10), [activity]);
-
-  useEffect(() => {
-    for (const timer of activityAnimationTimersRef.current) {
-      window.clearTimeout(timer);
-    }
-    activityAnimationTimersRef.current = [];
-    seenActivityIdsRef.current = new Set();
-    hydratedActivityRef.current = false;
-    setAnimatedActivityIds(new Set());
-  }, [selectedCompanyId]);
-
-  useEffect(() => {
-    if (recentActivity.length === 0) return;
-
-    const seen = seenActivityIdsRef.current;
-    const currentIds = recentActivity.map((event) => event.id);
-
-    if (!hydratedActivityRef.current) {
-      for (const id of currentIds) seen.add(id);
-      hydratedActivityRef.current = true;
-      return;
-    }
-
-    const newIds = currentIds.filter((id) => !seen.has(id));
-    if (newIds.length === 0) {
-      for (const id of currentIds) seen.add(id);
-      return;
-    }
-
-    setAnimatedActivityIds((prev) => {
-      const next = new Set(prev);
-      for (const id of newIds) next.add(id);
-      return next;
+  const costQueries = useQueries({
+    queries: workingIssueIds.map((issueId) => ({
+      queryKey: queryKeys.issues.costSummary(issueId),
+      queryFn: () => issuesApi.getCostSummary(issueId),
+      staleTime: 15_000,
+      refetchInterval: 15_000,
+    })),
+  });
+  const costByIssueId = useMemo(() => {
+    const map = new Map<string, IssueCostSummary>();
+    costQueries.forEach((query, index) => {
+      const issueId = workingIssueIds[index];
+      if (query.data && issueId) map.set(issueId, query.data);
     });
-
-    for (const id of newIds) seen.add(id);
-
-    const timer = window.setTimeout(() => {
-      setAnimatedActivityIds((prev) => {
-        const next = new Set(prev);
-        for (const id of newIds) next.delete(id);
-        return next;
-      });
-      activityAnimationTimersRef.current = activityAnimationTimersRef.current.filter((t) => t !== timer);
-    }, 980);
-    activityAnimationTimersRef.current.push(timer);
-  }, [recentActivity]);
-
-  useEffect(() => {
-    return () => {
-      for (const timer of activityAnimationTimersRef.current) {
-        window.clearTimeout(timer);
-      }
-    };
-  }, []);
-
-  const agentMap = useMemo(() => {
-    const map = new Map<string, Agent>();
-    for (const a of agents ?? []) map.set(a.id, a);
     return map;
-  }, [agents]);
-
-  const entityNameMap = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const i of issues ?? []) map.set(`issue:${i.id}`, i.identifier ?? i.id.slice(0, 8));
-    for (const a of agents ?? []) map.set(`agent:${a.id}`, a.name);
-    for (const p of projects ?? []) map.set(`project:${p.id}`, p.name);
-    return map;
-  }, [issues, agents, projects]);
-
-  const entityTitleMap = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const i of issues ?? []) map.set(`issue:${i.id}`, i.title);
-    return map;
-  }, [issues]);
-
-  const agentName = (id: string | null) => {
-    if (!id || !agents) return null;
-    return agents.find((a) => a.id === id)?.name ?? null;
-  };
+  }, [costQueries, workingIssueIds]);
 
   if (!selectedCompanyId) {
     if (companies.length === 0) {
@@ -305,7 +348,7 @@ export function Dashboard() {
       );
     }
     return (
-      <EmptyState icon={LayoutDashboard} message="Create or select an organization to view the dashboard." />
+      <EmptyState icon={LayoutDashboard} message="Create or select an organization to see its overview." />
     );
   }
 
@@ -319,7 +362,7 @@ export function Dashboard() {
       <QueryErrorState
         size="page"
         error={dashboardView.error}
-        action="load the dashboard"
+        action="load the overview"
         onRetry={dashboardView.retry}
         retrying={dashboardView.isFetching}
       />
@@ -333,9 +376,24 @@ export function Dashboard() {
   const pausedBanner = derivePausedAgentBanner(agents);
   const pausedImportedCount =
     pausedBanner?.kind === "imported" ? pausedBanner.pausedImportedAgentIds.length : 0;
+  const needsYouCount = attentionFeed.data?.deskBadgeCount ?? needsYou.length;
 
   return (
-    <div className="space-y-6">
+    <div className="flex flex-col gap-4">
+      <header className="flex flex-wrap items-start justify-between gap-4">
+        <div className="flex flex-col gap-1.5">
+          <h1 className="text-3xl font-semibold tracking-tight text-foreground">Overview</h1>
+          <p className="text-sm text-muted-foreground">
+            What needs you, what your agents are working on, and what got done.
+          </p>
+        </div>
+        <div className="flex gap-2.5">
+          <Counter value={needsYouCount} label="Needs you" to="/inbox" />
+          <Counter value={working.length} label="Working" to="/agents" />
+          <Counter value={doneToday} label="Done today" to="/issues" />
+        </div>
+      </header>
+
       {pausedBanner?.kind === "imported" ? (
         <InlineBanner
           tone="warning"
@@ -386,194 +444,53 @@ export function Dashboard() {
         </div>
       )}
 
-      <ActiveAgentsPanel companyId={selectedCompanyId!} dedupeLinkedTasks />
-
-      {data && (
-        <>
-          {data.budgets.activeIncidents > 0 ? (
-            <div className="flex min-h-12 items-start justify-between gap-3 rounded-xl border border-(--rf-failed)/50 bg-(--rf-failed-bg) px-4 py-3">
-              <div className="flex items-start gap-2.5">
-                <PauseCircle className="mt-0.5 h-4 w-4 shrink-0 text-(--rf-failed)" aria-hidden="true" />
-                <div>
-                  <p className="text-sm font-medium text-foreground">
-                    {data.budgets.activeIncidents} active budget incident{data.budgets.activeIncidents === 1 ? "" : "s"}
-                  </p>
-                  <p className="text-xs tabular-nums text-muted-foreground">
-                    {data.budgets.pausedAgents} agents paused · {data.budgets.pausedProjects} projects paused · {data.budgets.pendingApprovals} pending budget approvals
-                  </p>
-                </div>
-              </div>
-              <Link to="/costs" className="inline-flex h-8 shrink-0 items-center rounded-lg border border-input px-3 text-sm font-medium text-foreground no-underline transition-colors hover:bg-accent">
-                Open budgets
-              </Link>
-            </div>
-          ) : null}
-
-          <div className={cn("grid auto-rows-fr grid-cols-2 items-stretch xl:grid-cols-4", designSandbox ? "gap-4" : "gap-3")}>
-            <MetricCard
-              appearance={designSandbox ? "card" : "plain"}
-              icon={Bot}
-              value={data.agents.active + data.agents.running + data.agents.paused + data.agents.error}
-              label="Agents enabled"
-              to="/agents"
-              description={
-                <span>
-                  {data.agents.running} running{", "}
-                  {data.agents.paused} paused{", "}
-                  {data.agents.error} errors
-                </span>
-              }
-            />
-            <MetricCard
-              appearance={designSandbox ? "card" : "plain"}
-              icon={CircleDot}
-              value={data.tasks.inProgress}
-              label="Tasks in progress"
-              to="/issues"
-              description={
-                <span>
-                  {data.tasks.open} open{", "}
-                  {data.tasks.blocked} blocked
-                </span>
-              }
-            />
-            <MetricCard
-              appearance={designSandbox ? "card" : "plain"}
-              icon={DollarSign}
-              value={formatCents(data.costs.monthSpendCents)}
-              label="Month spend"
-              to="/costs"
-              description={
-                <span>
-                  {data.costs.monthBudgetCents > 0
-                    ? `${data.costs.monthUtilizationPercent}% of ${formatCents(data.costs.monthBudgetCents)} budget`
-                    : "Unlimited budget"}
-                </span>
-              }
-            />
-            <MetricCard
-              appearance={designSandbox ? "card" : "plain"}
-              icon={ShieldCheck}
-              value={data.pendingApprovals + data.budgets.pendingApprovals}
-              label="Pending approvals"
-              to="/approvals"
-              description={
-                <span>
-                  {data.budgets.pendingApprovals > 0
-                    ? `${data.budgets.pendingApprovals} budget overrides awaiting board review`
-                    : "Awaiting board review"}
-                </span>
-              }
-            />
-          </div>
-
-          <SmokeLabDashboardCard companyId={selectedCompanyId!} />
-
-          <div className={cn("grid grid-cols-1 gap-4 sm:grid-cols-2", SHOW_TASK_PRIORITY_UI ? "lg:grid-cols-4" : "lg:grid-cols-3")}>
-            <ChartCard title="Run activity" subtitle="Last 14 days">
-              <RunActivityChart activity={data.runActivity} />
-            </ChartCard>
-            {/* PAP-411: "Tasks by priority" chart hidden behind SHOW_TASK_PRIORITY_UI. */}
-            {SHOW_TASK_PRIORITY_UI && (
-              <ChartCard title="Tasks by priority" subtitle="Last 14 days">
-                <PriorityChart issues={issues ?? []} />
-              </ChartCard>
-            )}
-            <ChartCard title="Tasks by status" subtitle="Last 14 days">
-              <IssueStatusChart issues={issues ?? []} />
-            </ChartCard>
-            <ChartCard title="Success rate" subtitle="Last 14 days">
-              <SuccessRateChart activity={data.runActivity} />
-            </ChartCard>
-          </div>
-
-          <PluginSlotOutlet
-            slotTypes={["dashboardWidget"]}
-            context={{ companyId: selectedCompanyId }}
-            className="grid gap-4 md:grid-cols-2"
-            // design-allow(card-pattern): class-string prop consumed by the plugin outlet; a component can't be passed here (C5a Run 3)
-            itemClassName="rounded-lg border bg-card p-4"
-          />
-
-          <div className="grid items-start gap-4 md:grid-cols-2">
-            {/* Recent Activity */}
-            {recentActivity.length > 0 && (
-              <div className="flex min-w-0 flex-col overflow-clip rounded-xl border border-border">
-                <h3 className="px-4 py-3 text-sm font-semibold text-foreground">
-                  Recent activity
-                </h3>
-                <div className="@container divide-y divide-border border-t border-border [&>*]:px-4">
-                  {designSandbox ? <ActivityList events={recentActivity} agentMap={agentMap} userProfileMap={userProfileMap} entityNameMap={entityNameMap} entityTitleMap={entityTitleMap} rowClassName={event => animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined} /> : recentActivity.map((event) => (
-                    <ActivityRow
-                      key={event.id}
-                      event={event}
-                      agentMap={agentMap}
-                      userProfileMap={userProfileMap}
-                      entityNameMap={entityNameMap}
-                      entityTitleMap={entityTitleMap}
-                      className={animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined}
-                    />
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Recent Tasks */}
-            <div className="flex min-w-0 flex-col self-start overflow-clip rounded-xl border border-border">
-              <h3 className="px-4 py-3 text-sm font-semibold text-foreground">
-                Recent tasks
-              </h3>
-              {recentIssues.length === 0 ? (
-                <div className="border-t border-border px-4 py-3">
-                  <p className="text-sm text-muted-foreground">No tasks yet.</p>
-                </div>
-              ) : (
-                designSandbox ? <div>
-                  <TaskSummaryList issues={recentIssues.slice(0, 10)} />
-                </div> : <div className="@container divide-y divide-border border-t border-border [&>*]:px-4">
-                  {recentIssues.slice(0, 10).map((issue) => (
-                    <Link
-                      key={issue.id}
-                      to={`/issues/${issue.identifier ?? issue.id}`}
-                      className="dashboard-list-row text-sm cursor-pointer hover:bg-accent/50 transition-colors no-underline text-inherit block"
-                    >
-                      <div className="flex items-start gap-2 @xl:grid @xl:grid-cols-(--dashboard-task-list-columns) @xl:items-baseline">
-                        <span className="flex size-6 shrink-0 items-center justify-end @xl:self-center">
-                          <StatusIcon {...taskStatusIconProps(issue)} />
-                        </span>
-                        <span className="flex min-w-0 flex-1 flex-col gap-1 @xl:contents">
-                          <span className="flex min-w-0 items-baseline gap-2 @xl:contents">
-                            <span className="min-w-0 flex-1 truncate text-sm leading-6" title={issue.title}>
-                              {issue.title}
-                            </span>
-                            <span className="ml-auto shrink-0 truncate text-right font-mono text-(length:--text-micro) text-muted-foreground @xl:col-start-4 @xl:row-start-1 @xl:w-(--dashboard-list-id-width)">
-                              {issue.identifier ?? issue.id.slice(0, 8)}
-                            </span>
-                          </span>
-                          <span className="flex min-h-6 min-w-0 items-center gap-2 @xl:contents">
-                            <span className="flex min-w-0 flex-1 items-center @xl:col-start-3 @xl:row-start-1 @xl:self-center">
-                              {issue.assigneeAgentId && (() => {
-                                const name = agentName(issue.assigneeAgentId);
-                                return name
-                                  ? <AgentIdentity agent={agents?.find(agent => agent.id === issue.assigneeAgentId) ?? { id: issue.assigneeAgentId ?? undefined, name }} size="sm" className="max-w-32" />
-                                  : null;
-                              })()}
-                            </span>
-                            <span className="ml-auto w-(--dashboard-list-time-width) shrink-0 whitespace-nowrap text-right text-xs text-muted-foreground">
-                              {timeAgo(issue.updatedAt)}
-                            </span>
-                          </span>
-                        </span>
-                      </div>
-                    </Link>
-                  ))}
-                </div>
-              )}
+      {data && data.budgets.activeIncidents > 0 ? (
+        <div className="flex min-h-12 items-start justify-between gap-3 rounded-xl border border-(--rf-failed)/50 bg-(--rf-failed-bg) px-4 py-3">
+          <div className="flex items-start gap-2.5">
+            <PauseCircle className="mt-0.5 h-4 w-4 shrink-0 text-(--rf-failed)" aria-hidden="true" />
+            <div>
+              <p className="text-sm font-medium text-foreground">
+                {data.budgets.activeIncidents} active budget incident{data.budgets.activeIncidents === 1 ? "" : "s"}
+              </p>
+              <p className="text-xs tabular-nums text-muted-foreground">
+                {data.budgets.pausedAgents} agents paused · {data.budgets.pausedProjects} projects paused · {data.budgets.pendingApprovals} pending budget approvals
+              </p>
             </div>
           </div>
+          <Link to="/costs" className="inline-flex h-8 shrink-0 items-center rounded-lg border border-input px-3 text-sm font-medium text-foreground no-underline transition-colors hover:bg-accent">
+            Open budgets
+          </Link>
+        </div>
+      ) : null}
 
-        </>
-      )}
+
+      <HomeCard
+        title="Working now"
+        action={working.length > HOME_WORKING_LIMIT ? <CardLink to="/agents">All {working.length}</CardLink> : undefined}
+      >
+        <WorkingTable runs={shownWorking} issueById={issueById} costByIssueId={costByIssueId} />
+      </HomeCard>
+
+      <HomeCard
+        title="Needs you"
+        action={needsYouCount > 0 ? <CardLink to="/inbox">{needsYouCount > HOME_LIST_LIMIT ? `All ${needsYouCount}` : "Open inbox"}</CardLink> : undefined}
+      >
+        {needsYou.length === 0 ? (
+          <CardEmpty>{attentionFeed.isLoading ? "Loading…" : "Nothing needs you."}</CardEmpty>
+        ) : (
+          needsYou.slice(0, HOME_LIST_LIMIT).map((item) => <NeedsYouRow key={item.id} item={item} />)
+        )}
+      </HomeCard>
+
+      <SmokeLabDashboardCard companyId={selectedCompanyId!} />
+
+      <PluginSlotOutlet
+        slotTypes={["dashboardWidget"]}
+        context={{ companyId: selectedCompanyId }}
+        className="grid gap-4 md:grid-cols-2"
+        // design-allow(card-pattern): class-string prop consumed by the plugin outlet; a component can't be passed here (C5a Run 3)
+        itemClassName="rounded-lg border bg-card p-4"
+      />
     </div>
   );
 }

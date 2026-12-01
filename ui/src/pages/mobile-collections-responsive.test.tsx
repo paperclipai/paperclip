@@ -13,7 +13,6 @@ import { Agents } from "./Agents";
 import { Approvals } from "./Approvals";
 import { AuditHub } from "./audit/AuditHub";
 import { CompanyAccess } from "./CompanyAccess";
-import { Dashboard } from "./Dashboard";
 import { ProfileSettings } from "./ProfileSettings";
 
 const mockState = vi.hoisted(() => ({
@@ -394,24 +393,6 @@ describe("mobile collections, tables, popovers, and settings polish", () => {
     expect(membersTable?.parentElement?.className).toContain("overflow-x-auto");
     expect(membersTable?.parentElement?.className).toContain("max-w-full");
     expect(membersTable?.closest('[data-slot="tabs-content"]')?.className).toContain("min-w-0");
-  });
-
-  it("stacks Dashboard charts into 1 column on mobile and aligns summary cards to uniform height", async () => {
-    renderWithClient(<Dashboard />);
-    await vi.waitFor(() => {
-      const metricLabel = Array.from(container.querySelectorAll("p")).find((el) => el.textContent === "Agents Enabled");
-      expect(metricLabel).toBeDefined();
-    });
-
-    const metricLabel = Array.from(container.querySelectorAll("p")).find((el) => el.textContent === "Agents Enabled");
-    const metricGrid = metricLabel?.closest(".grid");
-    expect(metricGrid?.className).toContain("auto-rows-fr");
-    expect(metricGrid?.className).toContain("items-stretch");
-
-    const chartHeading = Array.from(container.querySelectorAll("*")).find((el) => el.textContent === "Run Activity");
-    const chartGrid = chartHeading?.closest(".grid");
-    expect(chartGrid?.className).toContain("grid-cols-1");
-    expect(chartGrid?.className).toContain("sm:grid-cols-2");
   });
 
   it("exposes the inline Chat button on touch devices in Agents list view", async () => {

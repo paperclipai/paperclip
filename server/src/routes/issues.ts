@@ -145,6 +145,9 @@ import {
   feedbackVoteValueSchema,
   upsertIssueFeedbackVoteSchema,
   upsertIssueWatchdogSchema,
+  upsertTaskContractSchema,
+  submitCompletionReceiptSchema,
+  reviewCompletionReceiptSchema,
   linkIssueApprovalSchema,
   issueDocumentKeySchema,
   ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
@@ -287,6 +290,7 @@ import type {
   taskWatchdogService,
 } from "../services/task-watchdogs.js";
 import { logger } from "../middleware/logger.js";
+import { createTaskContracts, TaskContractApplicationError } from "../modules/task-contracts/index.js";
 import {
   badRequest,
   conflict,
@@ -10104,6 +10108,113 @@ export function issueRoutes(
     await queueTaskWatchdogEvaluation(issue, actor.runId);
     res.json({ ok: true });
   });
+
+  // Task contracts: owner, definition of done, acceptance check, deadline and
+  // retry allowance, plus completion receipts the server verifies.
+  const taskContracts = createTaskContracts(db);
+
+  function taskContractHttpError(error: unknown): never {
+    if (error instanceof TaskContractApplicationError) {
+      const details = { code: error.code };
+      if (error.code === "contract_not_found" || error.code === "receipt_not_found") {
+        throw notFound(error.message, details);
+      }
+      if (error.code === "receipt_not_pending") throw conflict(error.message, details);
+      if (error.code === "reviewer_not_independent" || error.code === "reviewer_not_named") {
+        throw forbidden(error.message, details);
+      }
+      throw unprocessable(error.message, details);
+    }
+    throw error;
+  }
+
+  function contractActor(req: Request) {
+    const actor = getActorInfo(req);
+    return {
+      agentId: actor.agentId ?? null,
+      userId: actor.actorType === "user" ? actor.actorId : null,
+      runId: actor.runId ?? null,
+    };
+  }
+
+  async function loadContractIssue(req: Request, res: Response, mutate: boolean) {
+    const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
+    if (!issue) return null;
+    if (!(await assertIssueReadAllowed(req, res, issue))) return null;
+    if (mutate) {
+      if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return null;
+      if (await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)) return null;
+    }
+    return issue;
+  }
+
+  async function logContractActivity(req: Request, issue: { companyId: string; id: string; identifier: string | null }, action: string, details: Record<string, unknown>) {
+    const actor = getActorInfo(req);
+    await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId,
+      action,
+      entityType: "issue",
+      entityId: issue.id,
+      details: { identifier: issue.identifier, ...details },
+    });
+  }
+
+  router.get("/issues/:id/contract", async (req, res) => {
+    const issue = await loadContractIssue(req, res, false);
+    if (!issue) return;
+    res.json(await taskContracts.getView(issue.companyId, issue.id));
+  });
+
+  router.put("/issues/:id/contract", validate(upsertTaskContractSchema), async (req, res) => {
+    const issue = await loadContractIssue(req, res, true);
+    if (!issue) return;
+    const { contract, created } = await taskContracts
+      .upsert(issue.companyId, issue.id, req.body, contractActor(req))
+      .catch(taskContractHttpError);
+    await logContractActivity(req, issue, created ? "issue.contract_created" : "issue.contract_updated", {
+      contractId: contract.id,
+      revision: contract.revision,
+      checkKind: contract.acceptanceCheck.kind,
+      deadlineAt: contract.deadlineAt,
+    });
+    res.status(created ? 201 : 200).json(contract);
+  });
+
+  router.post("/issues/:id/completion-receipts", validate(submitCompletionReceiptSchema), async (req, res) => {
+    const issue = await loadContractIssue(req, res, true);
+    if (!issue) return;
+    const receipt = await taskContracts
+      .submitReceipt(issue.companyId, issue.id, req.body, contractActor(req))
+      .catch(taskContractHttpError);
+    await logContractActivity(req, issue, "issue.completion_receipt_submitted", {
+      receiptId: receipt.id,
+      status: receipt.status,
+      reasons: receipt.reasons,
+    });
+    res.status(201).json(receipt);
+  });
+
+  router.post(
+    "/issues/:id/completion-receipts/:receiptId/review",
+    validate(reviewCompletionReceiptSchema),
+    async (req, res) => {
+      const issue = await loadContractIssue(req, res, false);
+      if (!issue) return;
+      const receipt = await taskContracts
+        .reviewReceipt(issue.companyId, issue.id, req.params.receiptId as string, req.body, contractActor(req))
+        .catch(taskContractHttpError);
+      await logContractActivity(req, issue, "issue.completion_receipt_reviewed", {
+        receiptId: receipt.id,
+        status: receipt.status,
+      });
+      res.json(receipt);
+    },
+  );
 
   router.get("/issues/:id/recovery-actions", async (req, res) => {
     const id = req.params.id as string;

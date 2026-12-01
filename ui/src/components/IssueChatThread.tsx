@@ -526,6 +526,8 @@ export function shouldRenderComposerHandoffPreview(
 export interface IssueChatComposerHandle {
   focus: () => void;
   restoreDraft: (submittedBody: string) => void;
+  /** Puts this text in the composer, replacing what is there, and focuses it. */
+  replaceDraft: (body: string) => void;
 }
 
 interface IssueChatComposerProps {
@@ -5077,6 +5079,10 @@ const IssueChatComposer = forwardRef<
             submittedBody,
           }),
         );
+        focusComposer();
+      },
+      replaceDraft: (body: string) => {
+        setBody(body);
         focusComposer();
       },
     }),
