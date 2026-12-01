@@ -35,7 +35,9 @@ import { useToastActions } from "../context/ToastContext";
 import { assigneeValueFromSelection, currentUserAssigneeOption, parseAssigneeValue } from "../lib/assignees";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { Paperclip, FileText, Flag, PauseCircle, ListTree, X, ShieldAlert, Folder, Lock } from "lucide-react";
+import { Paperclip, FileText, Flag, PauseCircle, ListTree, X, ShieldAlert, Folder, Lock, AudioLines } from "lucide-react";
+import { RambleCapture } from "./ramble/RambleCapture";
+import type { RambleCard } from "./ramble/ramble-parse";
 import type { MentionOption } from "./MarkdownEditor";
 import { TaskChatComposer } from "./task-chat/TaskChatComposer";
 import { ComposerWorktreePicker } from "./task-chat/ComposerWorktreePicker";
@@ -679,6 +681,93 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     },
   });
 
+  // Ramble: talk tasks out through Hex, then add them all at once.
+  const [rambling, setRambling] = useState(false);
+  const rambleEscapeRef = useRef<(() => boolean) | null>(null);
+  const rambleKeys = useRef(new Map<string, string>());
+  useEffect(() => {
+    if (!newIssueOpen) {
+      setRambling(false);
+      rambleKeys.current.clear();
+    }
+  }, [newIssueOpen]);
+  const rambleAgents = useMemo(
+    () => (agents ?? []).filter(isAgentTaskTarget).map((agent) => ({ id: agent.id, name: agent.name })),
+    [agents],
+  );
+  const rambleProjects = useMemo(
+    () => orderedProjects.map((project) => ({ id: project.id, name: project.name })),
+    [orderedProjects],
+  );
+  const fileRambleCards = useCallback(
+    async (cards: RambleCard[]): Promise<RambleCard[]> => {
+      const companyId = effectiveCompanyId;
+      if (!companyId) return cards;
+      const parentPrivate = privacyParent?.visibility === "private" || privacyParent?.project?.visibility === "private";
+      const failed: RambleCard[] = [];
+      const created: Array<{ identifier: string | null; id: string }> = [];
+      for (const card of cards) {
+        let idempotencyKey = rambleKeys.current.get(card.key);
+        if (!idempotencyKey) {
+          idempotencyKey = createUuid();
+          rambleKeys.current.set(card.key, idempotencyKey);
+        }
+        const project = card.projectId ? orderedProjects.find((item) => item.id === card.projectId) : undefined;
+        try {
+          assertCurrentOwner();
+          const issue = await issuesApi.create(companyId, {
+            title: card.title.trim(),
+            status: "todo",
+            priority: card.priority ?? "medium",
+            ...(card.agentId ? { assigneeAgentId: card.agentId } : {}),
+            ...(card.projectId ? { projectId: card.projectId } : {}),
+            ...(parentId ? { parentId } : {}),
+            ...(goalId ? { goalId } : {}),
+            ...(parentPrivate || project?.visibility === "private" ? { visibility: "private" } : {}),
+            allowDuplicate: true,
+            idempotencyKey,
+          });
+          rambleKeys.current.delete(card.key);
+          created.push({ identifier: issue.identifier ?? null, id: issue.id });
+          if (issue.projectId) trackRecentProject(issue.projectId, companyId);
+          if (issue.assigneeAgentId) trackRecentAssignee(issue.assigneeAgentId, companyId);
+          if (streamlinedUiEnabled) recordRecentTask(issue, currentUserId, Date.now());
+        } catch (error) {
+          if (error instanceof PendingSendAccountChangedError) throw error;
+          failed.push(card);
+        }
+      }
+      if (created.length > 0) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.list(companyId) });
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.listMineByMe(companyId) });
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.listTouchedByMe(companyId) });
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.listUnreadTouchedByMe(companyId) });
+        queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(companyId) });
+        const prefix = (companies.find((company) => company.id === companyId)?.issuePrefix ?? "").trim();
+        const first = created[0];
+        const firstRef = first.identifier ?? first.id;
+        pushToast({
+          title: created.length === 1 ? `Created ${firstRef}` : `Created ${created.length} tasks`,
+          ...(failed.length > 0
+            ? { body: `${failed.length} more couldn't be created and are still in Ramble.`, tone: "warn" as const }
+            : { tone: "success" as const }),
+          action:
+            created.length === 1 && prefix
+              ? { label: `Open ${firstRef}`, href: `/${prefix}/issues/${firstRef}` }
+              : undefined,
+        });
+      }
+      if (failed.length === 0) {
+        setRambling(false);
+        closeNewIssue();
+      }
+      return failed;
+    },
+    // assertCurrentOwner reads refs; the rest are the values a create needs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [effectiveCompanyId, privacyParent, orderedProjects, parentId, goalId, streamlinedUiEnabled, currentUserId, queryClient, companies, pushToast, closeNewIssue],
+  );
+
   // Issue create is keyed: the server replays the original issue for a known
   // idempotency key, so an outage or a lost response resends safely.
   const stagedFilesByKey = useRef(new Map<string, StagedIssueFile[]>());
@@ -1294,6 +1383,13 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   }
 
   function handleKeyDown(e: React.KeyboardEvent) {
+    // ⌥⇧R switches between typing and Ramble.
+    if (e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey && e.code === "KeyR") {
+      e.preventDefault();
+      setRambling((current) => !current);
+      return;
+    }
+    if (rambling) return;
     if (isWorkModePeriodShortcut(e)) {
       e.preventDefault();
       setWorkMode((current) => nextWorkMode(current));
@@ -1530,6 +1626,12 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         }}
         onEscapeKeyDown={(event) => {
           if (event.defaultPrevented) return;
+          if (rambling) {
+            // Esc stops listening first; the next Esc goes back to typing.
+            event.preventDefault();
+            if (!rambleEscapeRef.current?.()) setRambling(false);
+            return;
+          }
           if (isWorkModeEscapeShortcut(event)) {
             event.preventDefault();
             setWorkMode((current) => nextWorkMode(current));
@@ -1551,6 +1653,20 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
           className="min-h-0 overflow-y-auto overscroll-contain"
         >
           {filesStorageError ? <p className="mb-2 text-sm text-destructive" role="alert">{filesStorageError}</p> : null}
+          {rambling ? (
+            <div className="overflow-hidden rounded-(--radius-task-composer) border border-border bg-card text-card-foreground shadow-xl">
+              <RambleCapture
+                agents={rambleAgents}
+                projects={rambleProjects}
+                defaultProjectId={projectId || null}
+                onFile={fileRambleCards}
+                onExit={() => setRambling(false)}
+                escapeHandlerRef={rambleEscapeRef}
+              />
+            </div>
+          ) : null}
+          {/* The composer stays mounted under Ramble so the typed draft survives a round trip. */}
+          <div className={rambling ? "hidden" : undefined}>
           <TaskChatPresentationProvider mode={streamlinedUiEnabled || coordinatorEnabled ? "streamlined" : "production"}>
             <TaskChatComposer
               workMode={workMode}
@@ -1842,6 +1958,19 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                           contentStyle={entityPickerViewportStyle}
                         />
                       ) : null}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className={cn(newTaskChipClassName, "gap-1.5 text-muted-foreground")}
+                        onClick={() => setRambling(true)}
+                        disabled={submittingRecoveredCreate || Boolean(visiblePending)}
+                        title="Talk your tasks out with Hex (⌥⇧R)"
+                        data-testid="new-issue-ramble"
+                      >
+                        <AudioLines className="size-3.5" aria-hidden />
+                        Ramble
+                      </Button>
                     </div>
                     {assigneeValue && status === "backlog" ? (
                       <div
@@ -1893,6 +2022,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
               }}
             />
           </TaskChatPresentationProvider>
+          </div>
         </div>
       </DialogContent>
     </Dialog>
