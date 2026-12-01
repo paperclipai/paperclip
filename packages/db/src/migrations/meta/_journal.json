@@ -3641,6 +3641,13 @@
       "when": 1796152893961,
       "tag": "0521_linear_project_bridge",
       "breakpoints": true
+    },
+    {
+      "idx": 522,
+      "version": "7",
+      "when": 1796156553420,
+      "tag": "0522_company_default_models",
+      "breakpoints": true
     }
   ]
 }

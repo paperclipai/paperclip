@@ -63,6 +63,22 @@ export function isOutdatedAgentModel(model: unknown): boolean {
   return /^(gpt-|claude-)/.test(id);
 }
 
+/**
+ * The entries a model picker shows: outdated and blocked GPT/Claude models are
+ * hidden, except the one the agent is set to now, which stays with a marked label
+ * so the picker still shows what is configured. Other families pass through.
+ */
+export function pickerAgentModels<T extends { id: string; label: string }>(models: readonly T[], selected?: string | null): T[] {
+  const selectedId = normalizeAgentModelId(selected);
+  return models.flatMap((model) => {
+    const id = normalizeAgentModelId(model.id);
+    const blocked = isBlockedAgentModel(id);
+    if (!blocked && !isOutdatedAgentModel(id)) return [model];
+    if (!selectedId || id !== selectedId) return [];
+    return [{ ...model, label: `${model.label} (${blocked ? "not allowed" : "outdated"})` }];
+  });
+}
+
 export const BLOCKED_AGENT_MODEL_MESSAGE = "gpt-6.1-sol is not allowed. Use gpt-6.2-sol or another current model.";
 
 export const updateCompanyDefaultModelSchema = z.object({

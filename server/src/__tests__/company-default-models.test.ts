@@ -8,7 +8,7 @@ import { agents, companies, companyMemberships, createDb } from "@paperclipai/db
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import {
   agentRuntimeSettingsPatchSchema, aiConnectionPoolMemberSchema, applyDefaultModelToNewAgent, isOutdatedAgentModel,
-  updateCompanyDefaultModelSchema,
+  pickerAgentModels, updateCompanyDefaultModelSchema,
 } from "@paperclipai/shared";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { assertAgentModelAllowed, companyDefaultModelService } from "../services/company-default-models.js";
@@ -83,6 +83,19 @@ describe("company default models", () => {
       profile: { provider: "codex", model: "gpt-6.1-sol" } }).success).toBe(false);
     expect(codexCandidate("gpt-6.1-sol", "medium")).toBeNull();
     expect(codexModelFallbackCandidates("gpt-6.2-sol")).not.toContain("gpt-6.1-sol");
+  });
+
+  it("offers only the newest GPT and Claude models in a picker", () => {
+    const offered = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+      "claude-fable-5-2", "claude-haiku-4-5", "claude-opus-5", "grok-4.7", "openai/gpt-6.2-sol", "openai/gpt-5.6-sol"]
+      .map((id) => ({ id, label: id }));
+    expect(pickerAgentModels(offered).map((model) => model.id)).toEqual([
+      "gpt-6.2-sol", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "grok-4.7", "openai/gpt-6.2-sol",
+    ]);
+    // The model an agent is on now stays, marked, so the picker still shows it.
+    expect(pickerAgentModels(offered, "claude-haiku-4-5").find((model) => model.id === "claude-haiku-4-5")?.label).toBe("claude-haiku-4-5 (outdated)");
+    expect(pickerAgentModels(offered, "gpt-6.1-sol").find((model) => model.id === "gpt-6.1-sol")?.label).toBe("gpt-6.1-sol (not allowed)");
+    expect(pickerAgentModels(offered, "claude-haiku-4-5").some((model) => model.id === "claude-opus-5")).toBe(false);
   });
 
   it("flags outdated models and the agents still on them", async () => {

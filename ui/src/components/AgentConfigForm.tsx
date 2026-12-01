@@ -5,7 +5,7 @@ import { useConnectionModels } from "./ai-connections/useConnectionModels";
 import { agentHarnessName, agentHarnessType, agentRunner, paperclipRunnerProfileForHarness, normalizeClaudeRunnerOptions, type AgentRunnerChoice } from "@paperclipai/shared";
 import { adaptersApi } from "../api/adapters";
 import { canQualifyRunnerEnvironment, qualifyRunnerEnvironment } from "../lib/qualify-claude-setup";
-import { aiRoutingHarness } from "@paperclipai/shared";
+import { aiRoutingHarness, pickerAgentModels } from "@paperclipai/shared";
 import { AiConnectionField } from "./ai-connections/AiConnectionField";
 import { isAiConnectionCompatibleForSelection, personalAiDefault } from "./ai-connections/model";
 import { aiConnectionsApi } from "@/api/ai-connections";
@@ -4411,7 +4411,7 @@ function ExperimentalBadge() {
 export type ModelGroupEntry = { group: string; label: string; note?: string };
 
 export function ModelDropdown({
-  models,
+  models: offeredModels,
   value,
   onChange,
   open,
@@ -4458,6 +4458,8 @@ export function ModelDropdown({
    * the variant (for example a thinking level) and an optional note. */
   groupModel?: (model: AdapterModel) => ModelGroupEntry | null;
 }) {
+  // Older GPT and Claude models are not offered; the agent's current one stays, marked.
+  const models = useMemo(() => pickerAgentModels(offeredModels, value), [offeredModels, value]);
   const [modelSearch, setModelSearch] = useState("");
   const [enteringCustomModel, setEnteringCustomModel] = useState(false);
   const [detectingModel, setDetectingModel] = useState(false);
