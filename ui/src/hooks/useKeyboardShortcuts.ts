@@ -3,8 +3,9 @@ import {
   focusPageSearchShortcutTarget,
   hasBlockingShortcutDialog,
   isKeyboardShortcutTextInputTarget,
-  resolveIssueDetailGoKeyAction,
+  isModifierOnlyKey,
 } from "../lib/keyboardShortcuts";
+import { findNavShortcutByKey, type NavShortcutId } from "../lib/nav-shortcuts";
 
 interface ShortcutHandlers {
   onNewIssue?: () => void;
@@ -13,7 +14,18 @@ interface ShortcutHandlers {
   onTogglePanel?: () => void;
   onShowShortcuts?: () => void;
   onGoToInbox?: () => void;
+  /**
+   * G then a letter from NAV_SHORTCUTS (g h, g b, g l...). G I goes to
+   * `onGoToInbox` when that is given, so callers can keep their own inbox
+   * routing.
+   */
+  onGoTo?: (destination: NavShortcutId) => void;
 }
+
+/** Armed keys that only mean something on the issue detail page (g c focuses
+ *  the comment composer there). Globally they are swallowed so they don't
+ *  fall through to bare shortcuts such as C for a new task. */
+const ISSUE_DETAIL_ONLY_CHORD_KEYS = new Set(["c", "f"]);
 
 export function useKeyboardShortcuts({
   onNewIssue,
@@ -22,11 +34,12 @@ export function useKeyboardShortcuts({
   onTogglePanel,
   onShowShortcuts,
   onGoToInbox,
+  onGoTo,
 }: ShortcutHandlers) {
   useEffect(() => {
-    // g → i chord state. IssueDetail runs its own capture-phase handler with
-    // extra chords (g c, g f) and stops propagation when it handles one, so
-    // this bubble-phase chord only fires outside the issue detail page.
+    // g → letter chord state. IssueDetail runs its own capture-phase handler
+    // with extra chords (g c, g f) and stops propagation when it handles one,
+    // so this bubble-phase chord only sees those outside the issue detail page.
     let goChordArmed = false;
     let goChordTimeout: number | null = null;
     const clearGoChordTimeout = () => {
@@ -47,6 +60,41 @@ export function useKeyboardShortcuts({
         goChordTimeout = null;
       }, 1200);
     };
+    const chordEnabled = Boolean(onGoToInbox || onGoTo);
+
+    /** Returns true when the key was consumed by the go chord. */
+    function handleGoChord(e: KeyboardEvent): boolean {
+      if (e.metaKey || e.ctrlKey || e.altKey || isModifierOnlyKey(e.key)) return false;
+      if (hasBlockingShortcutDialog() || isKeyboardShortcutTextInputTarget(e.target)) {
+        if (goChordArmed) disarmGoChord();
+        return false;
+      }
+
+      const key = e.key.toLowerCase();
+      if (key === "g") {
+        armGoChord();
+        return true;
+      }
+      if (!goChordArmed) return false;
+
+      disarmGoChord();
+      if (key === "i" && onGoToInbox) {
+        e.preventDefault();
+        onGoToInbox();
+        return true;
+      }
+      const destination = findNavShortcutByKey(key);
+      if (destination && onGoTo) {
+        e.preventDefault();
+        onGoTo(destination.id);
+        return true;
+      }
+      if (ISSUE_DETAIL_ONLY_CHORD_KEYS.has(key)) {
+        e.preventDefault();
+        return true;
+      }
+      return false;
+    }
 
     function handleKeyDown(e: KeyboardEvent) {
       if (e.defaultPrevented) {
@@ -54,36 +102,7 @@ export function useKeyboardShortcuts({
         return;
       }
 
-      if (onGoToInbox) {
-        const chordAction = resolveIssueDetailGoKeyAction({
-          armed: goChordArmed,
-          defaultPrevented: e.defaultPrevented,
-          key: e.key,
-          metaKey: e.metaKey,
-          ctrlKey: e.ctrlKey,
-          altKey: e.altKey,
-          target: e.target,
-          hasOpenDialog: hasBlockingShortcutDialog(),
-        });
-        if (chordAction === "arm") {
-          armGoChord();
-          return;
-        }
-        if (chordAction === "navigate_inbox") {
-          disarmGoChord();
-          e.preventDefault();
-          onGoToInbox();
-          return;
-        }
-        if (chordAction === "focus_comment" || chordAction === "open_file_viewer") {
-          // Armed chord keys that only mean something on the issue detail
-          // page — swallow them so they don't trigger bare shortcuts (c).
-          disarmGoChord();
-          e.preventDefault();
-          return;
-        }
-        if (chordAction === "disarm") disarmGoChord();
-      }
+      if (chordEnabled && handleGoChord(e)) return;
 
       // Don't fire shortcuts when typing in inputs
       if (isKeyboardShortcutTextInputTarget(e.target)) {
@@ -96,8 +115,10 @@ export function useKeyboardShortcuts({
         return;
       }
 
+      const bare = !e.metaKey && !e.ctrlKey && !e.altKey;
+
       // / → Page search when available, otherwise quick search
-      if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (e.key === "/" && bare) {
         e.preventDefault();
         if (!focusPageSearchShortcutTarget()) {
           onSearch?.();
@@ -106,22 +127,24 @@ export function useKeyboardShortcuts({
       }
 
       // ? → Show keyboard shortcuts cheatsheet
-      if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (e.key === "?" && bare) {
         e.preventDefault();
         onShowShortcuts?.();
         return;
       }
 
-      // C → New Issue
-      if (e.key === "c" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      // N or C → New task
+      if ((e.key === "n" || e.key === "c") && bare) {
         e.preventDefault();
         onNewIssue?.();
+        return;
       }
 
-      // [ → Toggle Sidebar
+      // [ → Collapse or expand the sidebar
       if (e.key === "[" && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
         onToggleSidebar?.();
+        return;
       }
 
       // ] → Toggle Panel
@@ -145,5 +168,5 @@ export function useKeyboardShortcuts({
       document.removeEventListener("focusin", handleFocusIn, true);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [onNewIssue, onSearch, onToggleSidebar, onTogglePanel, onShowShortcuts, onGoToInbox]);
+  }, [onNewIssue, onSearch, onToggleSidebar, onTogglePanel, onShowShortcuts, onGoToInbox, onGoTo]);
 }

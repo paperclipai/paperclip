@@ -13,6 +13,7 @@ import {
   MoreHorizontal,
   Pencil,
   Radar,
+  Repeat,
   ScrollText,
   Sparkles,
   Terminal,
@@ -113,13 +114,26 @@ export type RoutinePageProps = {
 function Field({ label, children, action }: { label: string; children: ReactNode; action?: ReactNode }) {
   const headingId = useId();
   return (
-    <section className="flex min-w-0 flex-col gap-2" aria-labelledby={headingId}>
-      <div className="flex items-center justify-between gap-2">
-        <h2 id={headingId} className="text-sm text-muted-foreground">{label}</h2>
+    <section className="flex min-w-0 flex-col gap-2.5" aria-labelledby={headingId}>
+      <div className="flex h-7 items-center justify-between gap-2">
+        <h2 id={headingId} className="text-sm font-medium text-foreground">{label}</h2>
         {action}
       </div>
       {children}
     </section>
+  );
+}
+
+function MetaDot() {
+  return <span aria-hidden="true" className="text-(--rf-ink-3)">·</span>;
+}
+
+function DetailRow({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="flex min-w-0 gap-4 border-t border-border px-4 py-3 text-sm first:border-t-0">
+      <dt className="w-28 shrink-0 text-muted-foreground">{label}</dt>
+      <dd className="min-w-0 flex-1">{children}</dd>
+    </div>
   );
 }
 
@@ -386,7 +400,7 @@ function Instructions({
           <Button variant="outline" size="sm" onClick={onEdit}>Add instructions</Button>
         </div>
       ) : (
-        <>
+        <div className="flex min-w-0 flex-col gap-2 rounded-xl border border-border bg-(--rf-raised) px-4 py-3">
           {/* Comments anchor to the full text, so the comment layer only wraps it when the whole text shows. */}
           {expanded || !truncated
             ? renderBody(
@@ -411,7 +425,7 @@ function Instructions({
               <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", expanded && "rotate-180")} />
             </Button>
           ) : null}
-        </>
+        </div>
       )}
     </Field>
   );
@@ -462,245 +476,277 @@ export function RoutinePage({
   const statusDetail = routineStatusDetail({ state, nextRun, hasEnabledWebhook, hasStandingCheck: Boolean(standingCheck) });
 
   return (
-    <div className="mx-auto grid w-full max-w-6xl grid-cols-1 gap-x-12 gap-y-10 px-4 py-8 md:px-8 lg:grid-cols-5">
-      <div className="flex min-w-0 flex-col gap-6 lg:col-span-2">
-        <div className="flex min-w-0 flex-col gap-1.5">
-          <h1 className="text-xl font-semibold text-balance">{routine.title}</h1>
-          {routine.managedByPlugin ? (
-            <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              Managed by {routine.managedByPlugin.pluginDisplayName}
-            </p>
-          ) : null}
-        </div>
-
-        <Field label="Status">
-          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+    <div className="mx-auto flex w-full max-w-3xl flex-col gap-7 px-4 pb-16 pt-8 md:px-6">
+      <div className="flex min-w-0 flex-col gap-3">
+        <span className="flex size-9 items-center justify-center rounded-lg border border-border bg-(--rf-raised) text-muted-foreground" aria-hidden="true">
+          <Repeat className="size-4" />
+        </span>
+        <h1 className="text-2xl font-semibold tracking-tight text-balance">{routine.title}</h1>
+        {routine.managedByPlugin ? (
+          <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+            Managed by {routine.managedByPlugin.pluginDisplayName}
+          </p>
+        ) : null}
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1.5 text-sm text-muted-foreground">
+          <span className="flex items-center gap-2">
             <ToggleSwitch
               checked={state === "active"}
               onCheckedChange={onToggleActive}
               disabled={statusPending || archived || state === "draft"}
-              aria-label={state === "active" ? "Pause this routine" : "Turn this routine on"}
+              aria-label={state === "active" ? "Pause this loop" : "Turn this loop on"}
             />
-            <span className={cn("text-sm font-medium", state !== "active" && "text-muted-foreground")}>
+            <span className={cn("font-medium", state === "active" ? "text-foreground" : "text-muted-foreground")}>
               {ROUTINE_STATE_LABELS[state]}
             </span>
-            {statusDetail ? <span className="text-sm text-muted-foreground">{statusDetail}</span> : null}
-          </div>
-          {pausedNotice ? <p className="text-sm text-muted-foreground" role="note">{pausedNotice}</p> : null}
-          {state === "draft" ? (
-            <p className="text-sm text-muted-foreground">
-              <button type="button" className="font-medium text-foreground underline-offset-4 hover:underline" onClick={onEdit}>
-                Choose a default agent
-              </button>{" "}
-              to turn this routine on.
-            </p>
+          </span>
+          {statusDetail ? (
+            <>
+              <MetaDot />
+              <span>{statusDetail}</span>
+            </>
           ) : null}
-        </Field>
-
-        <Field label="Repeats">
-          <div className="flex min-w-0 flex-col">
-            {schedules.map((trigger) => (
-              <ScheduleRow
-                key={trigger.id}
-                trigger={trigger}
-                routineActive={active}
-                onSave={(change) => onSaveSchedule(trigger.id, change)}
-                onRemove={() => onRemoveSchedule(trigger.id)}
-                onSetPaused={onSetTriggerPaused ? (paused) => onSetTriggerPaused(trigger.id, paused) : undefined}
-              />
-            ))}
-            {webhooks.map((trigger) => (
-              <WebhookRow key={trigger.id} trigger={trigger} routineActive={active} onOpen={() => onOpenWebhook(trigger)} />
-            ))}
-            {standingCheck ? (
-              <StaticTriggerRow
-                icon={Radar}
-                title="Standing check"
-                detail="Each time the agent wakes up"
-                description="The agent carries out these instructions each time it wakes up and reports what it found. It never creates a task by itself."
-                trigger={standingCheck}
-                routineActive={active}
-                onSetPaused={onSetTriggerPaused ? (paused) => onSetTriggerPaused(standingCheck.id, paused) : undefined}
-                onRemove={onRemoveTrigger ? () => onRemoveTrigger(standingCheck) : undefined}
-              />
-            ) : null}
-            {apiTrigger ? (
-              <StaticTriggerRow
-                icon={Terminal}
-                title="API"
-                detail="Started by an API call"
-                description="Starts this routine when an app or agent calls the routine API."
-                trigger={apiTrigger}
-                routineActive={active}
-                onSetPaused={onSetTriggerPaused ? (paused) => onSetTriggerPaused(apiTrigger.id, paused) : undefined}
-                onRemove={onRemoveTrigger ? () => onRemoveTrigger(apiTrigger) : undefined}
-              />
-            ) : null}
-            {removedTriggers.map((trigger) => (
-              <p key={trigger.id} role="status" className="flex min-w-0 items-center gap-2 py-1.5 text-sm text-muted-foreground">
-                <span className="min-w-0 flex-1 truncate">{triggerTitle(trigger)} removed.</span>
-                {onRestoreTrigger ? (
-                  <Button type="button" variant="ghost" size="xs" onClick={() => onRestoreTrigger(trigger)}>Undo</Button>
-                ) : null}
-              </p>
-            ))}
-            {routine.triggers.length === 0 && removedTriggers.length === 0 ? (
-              <p className="py-1.5 text-sm text-muted-foreground">Doesn’t repeat. Runs only when you start it.</p>
-            ) : null}
-          </div>
-        </Field>
-
-        <Field label="Default agent">
-          {agent ? (
-            <Link
-              to={`/agents/${agent.urlKey ?? agent.id}`}
-              className="flex w-fit max-w-full items-center gap-2 py-1.5 text-sm font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <AgentAvatar agent={agent} size={20} className="shrink-0" />
-              <span className="truncate">{agent.name}</span>
-            </Link>
-          ) : (
-            <Button variant="outline" size="sm" className="w-fit" onClick={onEdit}>Choose an agent</Button>
-          )}
-        </Field>
-
-        <Field label="Default responsible user">
-          {responsibleUser ? (
-            <p className="flex min-w-0 items-center gap-2 py-1.5 text-sm font-medium">
-              <PersonAvatar person={responsibleUser} />
-              <span className="truncate">{responsibleUser.name}</span>
-            </p>
-          ) : (
-            <p className="py-1.5 text-sm text-muted-foreground">No one yet</p>
-          )}
-        </Field>
-
-        <Field label="Project">
-          {project ? (
-            <Link
-              to={`/projects/${project.id}`}
-              className="flex w-fit max-w-full items-center gap-2 py-1.5 text-sm font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <span className="h-3.5 w-3.5 shrink-0 rounded-sm" style={{ backgroundColor: project.color ?? "var(--project-none)" }} aria-hidden="true" />
-              <span className="truncate">{project.name}</span>
-            </Link>
-          ) : (
-            <p className="py-1.5 text-sm text-muted-foreground">No project</p>
-          )}
-        </Field>
-
-        {responsibilities ? (
-          <Field label="Responsibility">
-            {responsibilities.length === 0 ? (
-              <p className="py-1.5 text-sm text-muted-foreground">None</p>
+          <MetaDot />
+          <span className="flex min-w-0 items-center gap-1.5">
+            Owned by
+            {responsibleUser ? (
+              <>
+                <PersonAvatar person={responsibleUser} />
+                <span className="truncate text-foreground">{responsibleUser.name}</span>
+              </>
             ) : (
-              <ul className="flex min-w-0 flex-col">
-                {responsibilities.map((responsibility) => (
-                  <li key={responsibility.id} className="flex min-w-0 items-baseline gap-2 py-1.5 text-sm">
-                    <Link
-                      to={`/responsibilities/${responsibility.id}`}
-                      className="min-w-0 truncate font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    >
-                      {responsibility.title}
-                    </Link>
-                    <span className="shrink-0 text-xs text-muted-foreground">
-                      {responsibility.via === "project" && project
-                        ? `Through ${project.name}`
-                        : responsibility.areaTitle ?? ""}
-                    </span>
-                  </li>
-                ))}
-              </ul>
+              <span>no one yet</span>
             )}
-          </Field>
-        ) : null}
-
-        {routine.variables.length > 0 ? (
-          <Field label="Asks for">
-            <ul className="flex min-w-0 flex-col gap-1.5 py-1.5">
-              {routine.variables.map((variable) => (
-                <li key={variable.name} className="flex min-w-0 items-baseline gap-2 text-sm">
-                  <span className="truncate font-medium">{variable.label || variable.name}</span>
-                  <span className="shrink-0 text-xs text-muted-foreground">
-                    {variable.defaultValue != null && variable.defaultValue !== ""
-                      ? `Usually ${String(variable.defaultValue)}`
-                      : variable.required
-                        ? "Required"
-                        : "Optional"}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </Field>
-        ) : null}
-
-        {secretNames.length > 0 ? (
-          <Field label="Secrets">
-            <ul className="flex min-w-0 flex-wrap gap-x-4 gap-y-1.5 py-1.5">
-              {secretNames.map((name) => (
-                <li key={name} className="flex min-w-0 items-center gap-1.5 font-mono text-xs">
-                  <KeyRound className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                  <span className="truncate">{name}</span>
-                </li>
-              ))}
-            </ul>
-          </Field>
-        ) : null}
-
-        {runRules.length > 0 ? (
-          <Field label="Run rules">
-            <ul className="flex flex-col gap-1 py-1.5 text-sm">
-              {runRules.map((rule) => <li key={rule}>{rule}</li>)}
-            </ul>
-          </Field>
+          </span>
+          {project ? (
+            <>
+              <MetaDot />
+              <Link
+                to={`/projects/${project.id}`}
+                className="flex min-w-0 items-center gap-1.5 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <span className="h-2.5 w-2.5 shrink-0 rounded-sm" style={{ backgroundColor: project.color ?? "var(--project-none)" }} aria-hidden="true" />
+                <span className="truncate">{project.name}</span>
+              </Link>
+            </>
+          ) : null}
+        </div>
+        {pausedNotice ? <p className="text-sm text-muted-foreground" role="note">{pausedNotice}</p> : null}
+        {state === "draft" ? (
+          <p className="text-sm text-muted-foreground">
+            <button type="button" className="font-medium text-foreground underline-offset-4 hover:underline" onClick={onEdit}>
+              Choose a default agent
+            </button>{" "}
+            to turn this loop on.
+          </p>
         ) : null}
       </div>
 
-      <div className="flex min-w-0 flex-col gap-8 lg:col-span-3">
-        <Instructions
-          markdown={routine.description ?? ""}
-          commentCount={instructionCommentCount}
-          onOpenComments={onOpenInstructionComments}
-          onEdit={onEdit}
-          forceExpanded={instructionsExpanded}
-          renderBody={renderInstructionsBody}
-        />
+      <Field label="Trigger">
+        <div className="flex min-w-0 flex-col rounded-xl border border-border bg-(--rf-raised) px-4 py-2">
+          {schedules.map((trigger) => (
+            <ScheduleRow
+              key={trigger.id}
+              trigger={trigger}
+              routineActive={active}
+              onSave={(change) => onSaveSchedule(trigger.id, change)}
+              onRemove={() => onRemoveSchedule(trigger.id)}
+              onSetPaused={onSetTriggerPaused ? (paused) => onSetTriggerPaused(trigger.id, paused) : undefined}
+            />
+          ))}
+          {webhooks.map((trigger) => (
+            <WebhookRow key={trigger.id} trigger={trigger} routineActive={active} onOpen={() => onOpenWebhook(trigger)} />
+          ))}
+          {standingCheck ? (
+            <StaticTriggerRow
+              icon={Radar}
+              title="Standing check"
+              detail="Each time the agent wakes up"
+              description="The agent carries out these instructions each time it wakes up and reports what it found. It never creates a task by itself."
+              trigger={standingCheck}
+              routineActive={active}
+              onSetPaused={onSetTriggerPaused ? (paused) => onSetTriggerPaused(standingCheck.id, paused) : undefined}
+              onRemove={onRemoveTrigger ? () => onRemoveTrigger(standingCheck) : undefined}
+            />
+          ) : null}
+          {apiTrigger ? (
+            <StaticTriggerRow
+              icon={Terminal}
+              title="API"
+              detail="Started by an API call"
+              description="Starts this loop when an app or agent calls the loop API."
+              trigger={apiTrigger}
+              routineActive={active}
+              onSetPaused={onSetTriggerPaused ? (paused) => onSetTriggerPaused(apiTrigger.id, paused) : undefined}
+              onRemove={onRemoveTrigger ? () => onRemoveTrigger(apiTrigger) : undefined}
+            />
+          ) : null}
+          {removedTriggers.map((trigger) => (
+            <p key={trigger.id} role="status" className="flex min-w-0 items-center gap-2 py-1.5 text-sm text-muted-foreground">
+              <span className="min-w-0 flex-1 truncate">{triggerTitle(trigger)} removed.</span>
+              {onRestoreTrigger ? (
+                <Button type="button" variant="ghost" size="xs" onClick={() => onRestoreTrigger(trigger)}>Undo</Button>
+              ) : null}
+            </p>
+          ))}
+          {routine.triggers.length === 0 && removedTriggers.length === 0 ? (
+            <p className="py-1.5 text-sm text-muted-foreground">Manual only. Runs when you press Run now.</p>
+          ) : null}
+        </div>
+      </Field>
 
-        <Field label="History">
-          {historyError && history.length === 0 ? (
-            historyError
-          ) : historyLoading ? (
-            <p className="py-1.5 text-sm text-muted-foreground" role="status">Loading tasks…</p>
-          ) : history.length === 0 ? (
-            <p className="py-1.5 text-sm text-muted-foreground">
-              {state === "active" && nextRun
-                ? `No tasks yet. The first one starts ${formatNextRun(nextRun)}.`
-                : "No tasks yet. Each run creates a task here."}
-            </p>
-          ) : (
-            <TaskSummaryList issues={history} label="Tasks created by this routine" issueLinkState={historyLinkState} />
-          )}
-          {historyError && history.length > 0 ? historyError : null}
-          {hasMoreHistory && history.length > 0 ? (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="-mx-2 w-fit text-muted-foreground"
-              disabled={loadingMoreHistory}
-              onClick={onLoadMoreHistory}
-            >
-              {loadingMoreHistory ? "Loading…" : "Load more"}
-            </Button>
+      <Instructions
+        markdown={routine.description ?? ""}
+        commentCount={instructionCommentCount}
+        onOpenComments={onOpenInstructionComments}
+        onEdit={onEdit}
+        forceExpanded={instructionsExpanded}
+        renderBody={renderInstructionsBody}
+      />
+
+      <Field label="Runs on">
+        <dl className="flex min-w-0 flex-col rounded-xl border border-border">
+          <DetailRow label="Agent">
+            {agent ? (
+              <Link
+                to={`/agents/${agent.urlKey ?? agent.id}`}
+                className="flex w-fit max-w-full items-center gap-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <AgentAvatar agent={agent} size={20} className="shrink-0" />
+                <span className="truncate">{agent.name}</span>
+              </Link>
+            ) : (
+              <Button variant="outline" size="sm" className="w-fit" onClick={onEdit}>Choose an agent</Button>
+            )}
+          </DetailRow>
+          <DetailRow label="Responsible">
+            {responsibleUser ? (
+              <span className="flex min-w-0 items-center gap-2">
+                <PersonAvatar person={responsibleUser} />
+                <span className="truncate">{responsibleUser.name}</span>
+              </span>
+            ) : (
+              <span className="text-muted-foreground">No one yet</span>
+            )}
+          </DetailRow>
+          <DetailRow label="Project">
+            {project ? (
+              <Link
+                to={`/projects/${project.id}`}
+                className="flex w-fit max-w-full items-center gap-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <span className="h-3.5 w-3.5 shrink-0 rounded-sm" style={{ backgroundColor: project.color ?? "var(--project-none)" }} aria-hidden="true" />
+                <span className="truncate">{project.name}</span>
+              </Link>
+            ) : (
+              <span className="text-muted-foreground">No project</span>
+            )}
+          </DetailRow>
+          {responsibilities ? (
+            <DetailRow label="Responsibility">
+              {responsibilities.length === 0 ? (
+                <span className="text-muted-foreground">None</span>
+              ) : (
+                <ul className="flex min-w-0 flex-col gap-1">
+                  {responsibilities.map((responsibility) => (
+                    <li key={responsibility.id} className="flex min-w-0 items-baseline gap-2">
+                      <Link
+                        to={`/responsibilities/${responsibility.id}`}
+                        className="min-w-0 truncate hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      >
+                        {responsibility.title}
+                      </Link>
+                      <span className="shrink-0 text-xs text-muted-foreground">
+                        {responsibility.via === "project" && project
+                          ? `Through ${project.name}`
+                          : responsibility.areaTitle ?? ""}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </DetailRow>
           ) : null}
-          {skippedRunCount > 0 ? (
-            <p className="text-xs text-muted-foreground">
-              {skippedRunCount === 1 ? "1 run was" : `${skippedRunCount} runs were`} folded into a task that was still in
-              progress.
-            </p>
-          ) : null}
+        </dl>
+      </Field>
+
+      {runRules.length > 0 || routine.variables.length > 0 || secretNames.length > 0 ? (
+        <Field label="Limits">
+          <dl className="flex min-w-0 flex-col rounded-xl border border-border">
+            {runRules.length > 0 ? (
+              <DetailRow label="Run rules">
+                <ul className="flex flex-col gap-1">
+                  {runRules.map((rule) => <li key={rule}>{rule}</li>)}
+                </ul>
+              </DetailRow>
+            ) : null}
+            {routine.variables.length > 0 ? (
+              <DetailRow label="Asks for">
+                <ul className="flex min-w-0 flex-col gap-1">
+                  {routine.variables.map((variable) => (
+                    <li key={variable.name} className="flex min-w-0 items-baseline gap-2">
+                      <span className="truncate">{variable.label || variable.name}</span>
+                      <span className="shrink-0 text-xs text-muted-foreground">
+                        {variable.defaultValue != null && variable.defaultValue !== ""
+                          ? `Usually ${String(variable.defaultValue)}`
+                          : variable.required
+                            ? "Required"
+                            : "Optional"}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </DetailRow>
+            ) : null}
+            {secretNames.length > 0 ? (
+              <DetailRow label="Secrets">
+                <ul className="flex min-w-0 flex-wrap gap-x-4 gap-y-1">
+                  {secretNames.map((name) => (
+                    <li key={name} className="flex min-w-0 items-center gap-1.5 font-mono text-xs">
+                      <KeyRound className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      <span className="truncate">{name}</span>
+                    </li>
+                  ))}
+                </ul>
+              </DetailRow>
+            ) : null}
+          </dl>
         </Field>
-      </div>
+      ) : null}
+
+      <Field label="History">
+        {historyError && history.length === 0 ? (
+          historyError
+        ) : historyLoading ? (
+          <p className="py-1.5 text-sm text-muted-foreground" role="status">Loading tasks…</p>
+        ) : history.length === 0 ? (
+          <p className="py-1.5 text-sm text-muted-foreground">
+            {state === "active" && nextRun
+              ? `No tasks yet. The first one starts ${formatNextRun(nextRun)}.`
+              : "No tasks yet. Each run creates a task here."}
+          </p>
+        ) : (
+          <TaskSummaryList issues={history} label="Tasks created by this loop" issueLinkState={historyLinkState} />
+        )}
+        {historyError && history.length > 0 ? historyError : null}
+        {hasMoreHistory && history.length > 0 ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="-mx-2 w-fit text-muted-foreground"
+            disabled={loadingMoreHistory}
+            onClick={onLoadMoreHistory}
+          >
+            {loadingMoreHistory ? "Loading…" : "Load more"}
+          </Button>
+        ) : null}
+        {skippedRunCount > 0 ? (
+          <p className="text-xs text-muted-foreground">
+            {skippedRunCount === 1 ? "1 run was" : `${skippedRunCount} runs were`} folded into a task that was still in
+            progress.
+          </p>
+        ) : null}
+      </Field>
     </div>
   );
 }
@@ -759,13 +805,13 @@ export function RoutinePageActions({
   return (
     <div className="flex items-center gap-1">
       {archived ? null : (
-        <Button variant="ghost" size="icon-sm" aria-label="Edit routine" onClick={onEdit}>
+        <Button variant="ghost" size="icon-sm" aria-label="Edit loop" onClick={onEdit}>
           <Pencil />
         </Button>
       )}
       <DropdownMenu defaultOpen={defaultMenuOpen}>
         <DropdownMenuTrigger asChild>
-          <Button variant="ghost" size="icon-sm" aria-label="More routine actions">
+          <Button variant="ghost" size="icon-sm" aria-label="More loop actions">
             <MoreHorizontal />
           </Button>
         </DropdownMenuTrigger>
@@ -780,11 +826,11 @@ export function RoutinePageActions({
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           {archived && onRestore ? (
-            <DropdownMenuItem onSelect={onRestore}>Restore routine</DropdownMenuItem>
+            <DropdownMenuItem onSelect={onRestore}>Restore loop</DropdownMenuItem>
           ) : (
             <DropdownMenuItem variant="destructive" onSelect={onArchive}>
               <Trash2 />
-              Archive routine
+              Archive loop
             </DropdownMenuItem>
           )}
         </DropdownMenuContent>

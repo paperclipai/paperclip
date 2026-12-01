@@ -4,6 +4,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useKeyboardShortcuts } from "./useKeyboardShortcuts";
+import type { NavShortcutId } from "../lib/nav-shortcuts";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -12,15 +13,21 @@ function TestHarness({
   onNewIssue,
   onSearch,
   onGoToInbox,
+  onGoTo,
+  onToggleSidebar,
 }: {
   onNewIssue: () => void;
   onSearch?: () => void;
   onGoToInbox?: () => void;
+  onGoTo?: (destination: NavShortcutId) => void;
+  onToggleSidebar?: () => void;
 }) {
   useKeyboardShortcuts({
     onNewIssue,
     onSearch,
     onGoToInbox,
+    onGoTo,
+    onToggleSidebar,
   });
 
   return <div>keyboard shortcuts test</div>;
@@ -220,6 +227,111 @@ describe("useKeyboardShortcuts", () => {
     // Bare "c" still creates.
     pressKey("c");
     expect(onNewIssue).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it("navigates with the g → letter chords", () => {
+    const root = createRoot(container);
+    const onGoTo = vi.fn();
+    const onNewIssue = vi.fn();
+
+    act(() => {
+      root.render(<TestHarness onNewIssue={onNewIssue} onGoTo={onGoTo} />);
+    });
+
+    for (const [key, destination] of [
+      ["h", "home"],
+      ["i", "inbox"],
+      ["b", "projects"],
+      ["l", "loops"],
+      ["a", "overview"],
+      ["f", "files"],
+      ["m", "chats"],
+      ["t", "tasks"],
+      ["e", "agents"],
+    ] as const) {
+      pressKey("g");
+      const event = pressKey(key);
+      expect(event.defaultPrevented).toBe(true);
+      expect(onGoTo).toHaveBeenLastCalledWith(destination);
+    }
+    expect(onGoTo).toHaveBeenCalledTimes(9);
+
+    // Bare letters do not navigate.
+    pressKey("h");
+    expect(onGoTo).toHaveBeenCalledTimes(9);
+    expect(onNewIssue).not.toHaveBeenCalled();
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it("prefers onGoToInbox for g → i when both are given", () => {
+    const root = createRoot(container);
+    const onGoTo = vi.fn();
+    const onGoToInbox = vi.fn();
+
+    act(() => {
+      root.render(<TestHarness onNewIssue={vi.fn()} onGoTo={onGoTo} onGoToInbox={onGoToInbox} />);
+    });
+
+    pressKey("g");
+    pressKey("i");
+    expect(onGoToInbox).toHaveBeenCalledTimes(1);
+    expect(onGoTo).not.toHaveBeenCalled();
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it("does not fire chords or bare keys while typing", () => {
+    const root = createRoot(container);
+    const onGoTo = vi.fn();
+    const onNewIssue = vi.fn();
+    const input = document.createElement("input");
+    document.body.appendChild(input);
+
+    act(() => {
+      root.render(<TestHarness onNewIssue={onNewIssue} onGoTo={onGoTo} />);
+    });
+
+    for (const key of ["g", "h", "n", "c"]) {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    }
+    expect(onGoTo).not.toHaveBeenCalled();
+    expect(onNewIssue).not.toHaveBeenCalled();
+
+    act(() => {
+      root.unmount();
+    });
+    input.remove();
+  });
+
+  it("opens a new task on n and toggles the sidebar on [", () => {
+    const root = createRoot(container);
+    const onNewIssue = vi.fn();
+    const onToggleSidebar = vi.fn();
+
+    act(() => {
+      root.render(<TestHarness onNewIssue={onNewIssue} onToggleSidebar={onToggleSidebar} />);
+    });
+
+    expect(pressKey("n").defaultPrevented).toBe(true);
+    expect(onNewIssue).toHaveBeenCalledTimes(1);
+
+    // Cmd/Ctrl+N stays with the browser.
+    const metaN = new KeyboardEvent("keydown", { key: "n", metaKey: true, bubbles: true, cancelable: true });
+    document.dispatchEvent(metaN);
+    expect(metaN.defaultPrevented).toBe(false);
+    expect(onNewIssue).toHaveBeenCalledTimes(1);
+
+    pressKey("[");
+    expect(onToggleSidebar).toHaveBeenCalledTimes(1);
 
     act(() => {
       root.unmount();

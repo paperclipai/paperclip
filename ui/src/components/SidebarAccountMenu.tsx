@@ -39,6 +39,8 @@ interface SidebarAccountMenuProps {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   shadow?: CSSProperties["boxShadow"];
+  /** Collapsed sidebar rail: avatar only, the feedback controls stack under it. */
+  compact?: boolean;
 }
 
 interface MenuActionProps {
@@ -120,6 +122,7 @@ export function SidebarAccountMenu({
   open: controlledOpen,
   onOpenChange,
   shadow,
+  compact = false,
 }: SidebarAccountMenuProps) {
   const cloud = useCloudInstance();
   const isCloud = Boolean(cloud);
@@ -169,15 +172,15 @@ export function SidebarAccountMenu({
   }
 
   return (
-    <div data-sidebar-account="" className="bg-border/50 px-3 py-2 dark:bg-muted">
-      <div className="flex items-center gap-0.5 px-2">
+    <div data-sidebar-account="" data-compact={compact || undefined} className={cn("bg-border/50 py-2 dark:bg-muted", compact ? "px-2" : "px-3")}>
+      <div className={cn("flex items-center gap-0.5", compact ? "flex-col" : "px-2")}>
         <Popover open={open} onOpenChange={setOpen}>
           <PopoverTrigger asChild>
             <button
               type="button"
               className={cn(
                 "flex min-w-0 items-center gap-2.5 rounded-lg text-left text-(length:--text-compact) font-medium text-foreground/80 transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
-                "flex-1 px-2 py-1.5",
+                compact ? "size-10 justify-center" : "flex-1 px-2 py-1.5",
               )}
               aria-label="Open account menu"
             >
@@ -185,7 +188,7 @@ export function SidebarAccountMenu({
                 {session?.user.image ? <AvatarImage src={session.user.image} alt={displayName} /> : null}
                 <AvatarFallback>{initials}</AvatarFallback>
               </Avatar>
-              <TruncatedText className="min-w-0 flex-1 truncate">{displayName}</TruncatedText>
+              <TruncatedText className={cn("min-w-0 flex-1 truncate", compact && "sr-only")}>{displayName}</TruncatedText>
             </button>
           </PopoverTrigger>
           <FlyoutContent

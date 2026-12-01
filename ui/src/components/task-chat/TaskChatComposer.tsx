@@ -85,6 +85,7 @@ import { TaskChatPausedTakeover, type TaskComposerPause } from "./TaskChatPaused
 import { ComposerImageAttachments, type ComposerImageAttachment } from "./ComposerImageAttachments";
 import { ComposerRunSettingsPicker } from "./ComposerRunSettingsPicker";
 import { TaskChatComposerBar } from "./TaskChatComposerBar";
+import { Kbd } from "../Kbd";
 import { ComposerAddMenu, ComposerModeChip, ComposerPrivacyChip } from "./ComposerAddMenu";
 import { supportsComposerModel, type ComposerRunSettings } from "./composer-run-settings";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
@@ -1714,6 +1715,7 @@ export function TaskChatComposer({
                 Cancel
               </button>
             ) : null}
+            {creation && !mobile ? <Kbd keys={["⌘", "↵"]} className="ml-0" /> : null}
             <button
               type="button"
               onClick={() => void (showStop ? stopControl.stop() : submit())}

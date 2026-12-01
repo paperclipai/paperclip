@@ -10,6 +10,7 @@ import {
 } from "react";
 import { cn } from "@/lib/utils";
 import { usePaneWidthReset } from "@/hooks/usePaneWidthReset";
+import { SIDEBAR_RAIL_WIDTH } from "@/hooks/useSidebarRail";
 
 const DEFAULT_SIDEBAR_WIDTH = 240;
 const MIN_SIDEBAR_WIDTH = 208;
@@ -48,6 +49,8 @@ type SidebarShellProps = {
   children: ReactNode;
   /** Whether the sidebar occupies space at all (mobile back-compat / hidden). */
   open: boolean;
+  /** Folded to the icon rail: fixed rail width, not resizable. */
+  collapsed?: boolean;
   resizable?: boolean;
   storageKey?: string;
   className?: string;
@@ -56,6 +59,7 @@ type SidebarShellProps = {
 export function SidebarShell({
   children,
   open,
+  collapsed = false,
   resizable = false,
   storageKey = "paperclip.sidebar.width",
   className,
@@ -76,8 +80,11 @@ export function SidebarShell({
 
   useEffect(() => { cancelReset(); }, [open, cancelReset]);
 
-  const canResize = resizable && open;
-  const sidebarStyle = useMemo(() => ({ width: open ? `${width}px` : "0px" }), [open, width]);
+  const canResize = resizable && open && !collapsed;
+  const sidebarStyle = useMemo(
+    () => ({ width: !open ? "0px" : collapsed ? `${SIDEBAR_RAIL_WIDTH}px` : `${width}px` }),
+    [open, collapsed, width],
+  );
 
   const commitWidth = useCallback(
     (nextWidth: number, animate = false) => {
@@ -151,6 +158,7 @@ export function SidebarShell({
 
   return (
     <div ref={shellRef} className={cn("sidebar-shell relative h-full shrink-0", className)} style={sidebarStyle}
+      data-collapsed={collapsed || undefined}
       data-width-resetting={resetting && canResize && !isResizing || undefined} onTransitionEnd={onResetTransitionEnd}>
       <div
         className="sidebar-shell-panel absolute inset-y-0 left-0 flex flex-col overflow-hidden z-0"

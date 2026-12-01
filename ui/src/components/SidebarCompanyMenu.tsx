@@ -52,6 +52,8 @@ interface SidebarCompanyMenuProps {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   showChevron?: boolean;
+  /** Icon-only trigger for the collapsed sidebar rail. */
+  compact?: boolean;
 }
 
 const TRIGGER_WORKSPACE_ICON_CLASS = "size-5 shrink-0 rounded-md text-(length:--text-micro)";
@@ -150,15 +152,15 @@ function SortableCompanyItem({
   );
 }
 
-export function SidebarCompanyMenu({ showChevron, ...props }: SidebarCompanyMenuProps = {}) {
+export function SidebarCompanyMenu({ showChevron, compact, ...props }: SidebarCompanyMenuProps = {}) {
   return (
     <PluginOrganizationSwitcher {...props}>
-      <BuiltinCompanyMenu {...props} showChevron={showChevron} />
+      <BuiltinCompanyMenu {...props} showChevron={showChevron} compact={compact} />
     </PluginOrganizationSwitcher>
   );
 }
 
-function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange, showChevron = true }: SidebarCompanyMenuProps) {
+function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange, showChevron = true, compact = false }: SidebarCompanyMenuProps) {
   const [internalOpen, setInternalOpen] = useState(false);
   const [isEditingOrder, setIsEditingOrder] = useState(false);
   const { companies, selectedCompany, setSelectedCompanyId, companyListUnavailable, retryCompanies } =
@@ -270,7 +272,12 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange, showChevron = 
           // is what lets the name truncate: a flex item's default `min-width:auto`
           // floors it at its content width, so without it a long name widens the
           // trigger past the sidebar and pushes the chevron out of bounds.
-          className="h-9 min-w-0 flex-1 justify-start gap-2 px-4 text-left hover:bg-sidebar-accent hover:text-sidebar-accent-foreground has-[>svg]:px-4 dark:hover:bg-sidebar-accent dark:hover:text-sidebar-accent-foreground"
+          className={cn(
+            "hover:bg-sidebar-accent hover:text-sidebar-accent-foreground dark:hover:bg-sidebar-accent dark:hover:text-sidebar-accent-foreground",
+            compact
+              ? "size-10 flex-none justify-center px-0 has-[>svg]:px-0"
+              : "h-9 min-w-0 flex-1 justify-start gap-2 px-4 text-left has-[>svg]:px-4",
+          )}
           aria-label={
             currentName
               ? `Open ${currentName} ${switcherNoun} switcher`
@@ -278,7 +285,7 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange, showChevron = 
           }
         >
           {/* Customer data: the organization name stays masked in session replay. */}
-          <span className={cn("flex min-w-0 flex-1 items-center gap-2", ANALYTICS_MASK_CLASS)}>
+          <span className={cn("flex min-w-0 items-center gap-2", compact ? "justify-center" : "flex-1", ANALYTICS_MASK_CLASS)}>
             {selectedCompany ? <WorkspaceIcon company={selectedCompany} /> : null}
             {/* The header has room for ~110px of name beside the collapse
                 control (~142px on mobile, which hides it) — search moved to
@@ -286,13 +293,13 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange, showChevron = 
                 truncates stays hover-recoverable via title. */}
             <TruncatedText
               marqueeResetKey={open}
-              className="min-w-0 truncate text-sm font-bold text-foreground"
+              className={cn("min-w-0 truncate text-sm font-bold text-foreground", compact && "sr-only")}
               title={currentName ?? undefined}
             >
               {currentName ?? `Select ${switcherNoun}`}
             </TruncatedText>
           </span>
-          {showChevron && <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />}
+          {showChevron && !compact && <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />}
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent
