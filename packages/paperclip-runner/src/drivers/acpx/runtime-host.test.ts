@@ -1531,7 +1531,7 @@ describe("ACPX runtime host", () => {
       malformed: JSON.stringify({ "https://accounts.x.ai::11111111-1111-4111-8111-111111111111": { key: "host-access" } }) },
   } as const;
 
-  it.each(["codex", "grok"] as const)("seeds the isolated %s home from a host credential file without exposing its path, and keeps a startup refresh for write-back", async agent => {
+  it.each(["codex", "grok"] as const)("seeds the isolated %s home from a host credential file without exposing its path, and keeps a startup refresh for write-back across the next start", async agent => {
     const fixture = await hostFixture();
     const profile = hostCredentialFiles[agent];
     const source = join(fixture.root, "host-auth.json");
@@ -1552,6 +1552,16 @@ describe("ACPX runtime host", () => {
     await expect(readFile(join(home, "auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(join(home, "auth-refresh.json"), "utf8")).toBe(profile.refreshed);
     expect(await readFile(source, "utf8")).toBe(profile.document);
+    await expect(AcpxRuntimeHost.open({
+      ...fixture.options, agent, model: profile.model, permissionMode: profile.permissionMode,
+      environment: { PAPERCLIP_ACPX_AUTH_JSON_FILE: source }, managedCredentialSourcePath: source,
+    }, fixture.dependencies({ openRuntime: async options => {
+      const next = options.launchEnvironment[profile.home]!;
+      expect(next).toBe(home);
+      expect(await readFile(join(next, "auth.json"), "utf8")).toBe(profile.document);
+      expect(await readFile(join(next, "auth-refresh.json"), "utf8")).toBe(profile.refreshed);
+      throw new Error("successor stopped after seeding");
+    } }))).rejects.toThrow("successor stopped after seeding");
   });
 
   it.each(["codex", "grok"] as const)("fails %s admission for an ambiguous, relative or malformed host credential file", async agent => {

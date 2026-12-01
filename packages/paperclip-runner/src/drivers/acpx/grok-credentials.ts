@@ -38,6 +38,7 @@ export async function stageManagedGrokCredential(input: {
   return retainAcpxCredentialRefresh({
     lease, agentHomeDirectory: input.agentHomeDirectory,
     retainRefresh: () => subscription && (input.retainRefresh?.() ?? true),
+    keepPreviousRefresh: file !== undefined,
     // Diagnostics may contain auth fields; session history remains resumable.
     beforeClose: () => rm(join(input.agentHomeDirectory, "logs"), { recursive: true, force: true }),
   });

@@ -565,6 +565,7 @@ export class AcpxRuntimeHost {
             return retainAcpxCredentialRefresh({
               lease, agentHomeDirectory: sandbox.agentHomeDirectory,
               retainRefresh: () => (admissionSucceeded || options.managedCredentialSourcePath !== undefined) && lease.mode !== "api_key",
+              keepPreviousRefresh: options.managedCredentialSourcePath !== undefined,
             });
           },
           resource: "credential",
