@@ -1,4 +1,5 @@
 import { skillExecutionContent } from "../skill-execution-content.js";
+import { companyInstructionsLayer, withCompanyInstructions } from "../company-instructions.js";
 import { withRuntimeAssetUse, removeRuntimeAssetTree } from "./runtime-asset-retention.js";
 import { cachedSkillAsset, rememberSkillAsset } from "./skill-asset-cache.js";
 import { verifyFileManifest, type FileManifestEntry } from "../file-manifest-cache.js";
@@ -168,7 +169,8 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
     const current = await agentInstructionRevisionService(db).readCommittedForRuntime({ companyId: agent.companyId, agentId: agent.id });
     if (!current) throw new Error("Configured instruction entry is missing");
     const entryPath = safeRelativePath(current.revision.entryFile, "instruction entry path");
-    return { entryPath, bundle: await materializeAsset([{ path: entryPath, content: Buffer.from(current.content, "utf8"), mode: 0o444 }]) };
+    const content = await withCompanyInstructions(agent.companyId, current.content);
+    return { entryPath, bundle: await materializeAsset([{ path: entryPath, content: Buffer.from(content, "utf8"), mode: 0o444 }]) };
   }
   const exported = await agentInstructionsService(db).exportFiles(agent, { rejectSymlinks: true });
   if (agentInstructionsBundleMode(agent) === "managed") {
@@ -183,6 +185,9 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
   }
   const entryPath = safeRelativePath(exported.entryFile, "instruction entry path");
   if (!(entryPath in exported.files)) throw new Error(`configured instruction entry is missing: ${entryPath}`);
+  // Company instructions (Settings > Instructions) run ahead of the agent's own.
+  // Only this run's read-only copy changes; the agent's files stay as they are.
+  exported.files[entryPath] = await withCompanyInstructions(agent.companyId, exported.files[entryPath]!);
   const files = Object.entries(exported.files).map(([relativePath, content]) => ({ path: safeRelativePath(relativePath, "instruction path"), content: Buffer.from(content, "utf8"), mode: 0o444 }));
   return { entryPath, bundle: await materializeAsset(files) };
 }
@@ -225,11 +230,16 @@ export async function rehydratePinnedInstructionAsset(
       .where(and(eq(agentInstructionRevisions.companyId, binding.companyId), eq(agentInstructionRevisions.agentId, binding.agentId),
         eq(agentInstructionRevisions.entryFile, context.instructions.entryPath)))
       .orderBy(desc(agentInstructionRevisions.createdAt)).limit(500);
+    const layer = await companyInstructionsLayer(binding.companyId).catch(() => "");
     for (const row of rows) {
-      const content = Buffer.from(row.contentBase64, "base64");
-      if (singleFileAssetDigest(context.instructions.entryPath, content) !== pinned.digest) continue;
-      const bundle = await materializeAsset([{ path: context.instructions.entryPath, content, mode: 0o444 }]);
-      if (matches(bundle)) return { ...context, instructions: { ...context.instructions, bundle } };
+      const raw = Buffer.from(row.contentBase64, "base64");
+      // A run pinned before or after company instructions were set may hold either form.
+      const candidates = layer ? [Buffer.concat([Buffer.from(layer, "utf8"), raw]), raw] : [raw];
+      for (const content of candidates) {
+        if (singleFileAssetDigest(context.instructions.entryPath, content) !== pinned.digest) continue;
+        const bundle = await materializeAsset([{ path: context.instructions.entryPath, content, mode: 0o444 }]);
+        if (matches(bundle)) return { ...context, instructions: { ...context.instructions, bundle } };
+      }
     }
   }
   const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, binding.companyId), eq(agents.id, binding.agentId)));

@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import {
+  Bell,
   ChevronLeft,
   Clock3,
   Cpu,
@@ -10,6 +11,7 @@ import {
   MailPlus,
   MonitorCog,
   Puzzle,
+  ScrollText,
   Shield,
   SlidersHorizontal,
   Upload,
@@ -109,6 +111,7 @@ export function CompanySettingsSidebar() {
               end
             />
           )}
+          <SidebarNavItem to="/company/settings/notifications" label="Notifications" icon={Bell} end />
           {showPage("company.members") && (
             <SidebarNavItem
               to="/company/settings/members"
@@ -118,6 +121,7 @@ export function CompanySettingsSidebar() {
               end
             />
           )}
+          <SidebarNavItem to="/company/settings/instructions" label="Instructions" icon={ScrollText} end />
           {companySettingsPluginSlots
             .filter((slot) => slot.routePath)
             .map((slot) => (

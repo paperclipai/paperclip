@@ -48,6 +48,7 @@ import { TaskChatSystemNotice } from "./TaskChatSystemNotice";
 import { RunFileCardsContext } from "./RunFileCardsContext";
 import type { TaskChatMessageItem } from "./task-chat-model";
 import { safeNavigableUrl } from "@/lib/safe-url";
+import { stripSuggestedReplies } from "@/lib/suggested-replies";
 
 interface TaskChatBubbleProps {
   item: TaskChatMessageItem;
@@ -227,7 +228,7 @@ function TaskChatBubbleContent({
   // Non-image file references ("[name](/api/attachments/…/content)") render as
   // attachment chips under the bubble; link-only lines leave the body text.
   const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } =
-    extractAttachmentRefs(item.text);
+    extractAttachmentRefs(isHuman ? item.text : stripSuggestedReplies(item.text));
   const embeddedImageRefs = extractImageRefs(bodyWithoutAttachmentLinks);
   const bodyText = stripStandaloneImageEmbeds(bodyWithoutAttachmentLinks);
   const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, attachments);

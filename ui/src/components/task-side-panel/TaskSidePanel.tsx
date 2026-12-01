@@ -1,4 +1,3 @@
-import { CoordinatorConversationTasksPanel } from "@/components/coordinator/CoordinatorConversationTasksPanel";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
@@ -42,9 +41,18 @@ import { fileResourcesApi } from "@/api/file-resources";
 import { IssueProperties } from "@/components/IssueProperties";
 import { PROPERTIES_PANE_HEADER_SLOT_ID } from "@/components/PropertiesPanel";
 import { WorkspaceFileBrowser } from "@/components/WorkspaceFileBrowser";
-import { AgentArtifactsPanel, AgentTasksPanel } from "@/components/chat/AgentWorkPanels";
+import {
+  AgentChatAbout,
+  AgentChatAgentTasks,
+  AgentChatArtifacts,
+  AgentChatConversationTasks,
+  AgentChatDetailHeader,
+  AgentChatViewSwitch,
+  isAgentChatView,
+  type AgentChatView,
+} from "@/components/chat/AgentChatPanel";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
-import { IssuePropertiesArtifactsTab, TaskGeneralDocuments, type TaskDocumentEditorOptions } from "@/components/issue-properties/IssuePropertiesArtifactsTab";
+import { IssuePropertiesArtifactsTab, type TaskDocumentEditorOptions } from "@/components/issue-properties/IssuePropertiesArtifactsTab";
 import { ArtifactDropzone } from "@/components/artifacts/ArtifactDropzone";
 import { ArtifactUploadButton } from "@/components/artifacts/ArtifactUploadControls";
 import { useIssueArtifactUploads } from "@/hooks/useIssueArtifactUploads";
@@ -359,7 +367,11 @@ function TaskSidePanelForScope({
     } else if (!coordinatorWorkspaceEnabled && !subtasksDismissedRef.current) {
       tabs = insertSubtasksAfterProperties(tabs);
     }
-    const requestedActive = restored?.activeTabId ?? "properties";
+    // Agent chats always keep one of their three views; Tasks leads.
+    if (conversationAgentId && !tabs.some((tab) => isAgentChatView(tab.payload.kind))) {
+      tabs = [taskPanelAgentTasksTab(), ...tabs];
+    }
+    const requestedActive = restored?.activeTabId ?? (conversationAgentId ? "agent-tasks" : "properties");
     return {
       tabs,
       activeTabId: tabs.some((tab) => tab.id === requestedActive)
@@ -417,6 +429,15 @@ function TaskSidePanelForScope({
   }, [openBrowserId, controller.activeTabId, onBrowserOpened, accountScope, issue.companyId, issue.id, fileTabsEnabled]);
   const activeTab = controller.tabs.find((tab) => tab.id === controller.activeTabId) ?? null;
   const activeKind = activeTab?.payload.kind;
+  // Agent chats show a Tasks · Artifacts · Details switch instead of tabs.
+  // Anything else opened there (a document, a file, a browser) is a detail
+  // view with a Back button to the last list.
+  const agentView: AgentChatView | null = conversationAgentId && isAgentChatView(activeKind) ? activeKind : null;
+  const lastAgentViewRef = useRef<AgentChatView>("agent-tasks");
+  if (agentView) lastAgentViewRef.current = agentView;
+  useEffect(() => {
+    if (conversationAgentId && !activeTab) controller.openTab(taskPanelAgentTasksTab());
+  }, [conversationAgentId, activeTab, controller.openTab]);
   const showsArtifact = activeKind === "artifacts" || activeKind === "issue-document"
     || activeKind === "attachment" || activeKind === "workspace-file" || activeKind === "skill";
   useLayoutEffect(() => {
@@ -627,6 +648,26 @@ function TaskSidePanelForScope({
     controller.openTab(taskPanelDocumentTab(document.key, documentDisplayTitle(document)));
   }
 
+  function agentViewTab(view: AgentChatView) {
+    if (view === "artifacts") return taskPanelArtifactsTab();
+    if (view === "properties") return taskPanelPropertiesTab();
+    return taskPanelAgentTasksTab();
+  }
+
+  function selectAgentView(view: AgentChatView) {
+    captureScroll();
+    markInteracted();
+    lastAgentViewRef.current = view;
+    controller.openTab(agentViewTab(view));
+    if (viewer.state || viewer.browse) viewer.close();
+  }
+
+  function backToAgentList() {
+    const target = lastAgentViewRef.current;
+    if (activeTab && !isAgentChatView(activeTab.payload.kind)) closeTab(activeTab.id);
+    controller.openTab(agentViewTab(target));
+  }
+
   function openWorkspaceFile(ref: {
     path: string;
     workspace: "auto" | "execution" | "project";
@@ -828,7 +869,7 @@ function TaskSidePanelForScope({
       <PluginSlotMount key={taskPluginPanelId(panel)} slot={panel.slot} context={{ companyId: issue.companyId, projectId: issue.projectId, entityId: panel.entityId, entityType: "agent" }} />
     ) : null;
   } else if (activeTab.payload.kind === "properties") {
-    content = (
+    const properties = (
       <IssueProperties
         issue={issue}
         childIssues={childIssues}
@@ -846,6 +887,14 @@ function TaskSidePanelForScope({
         sidePanelContentOnly
       />
     );
+    // In an agent chat this view is About: the agent first, then the chat's
+    // own details below a rule.
+    content = conversationAgentId ? (
+      <div className="flex flex-col gap-5">
+        <AgentChatAbout companyId={issue.companyId} agentId={conversationAgentId} />
+        <div className="border-t border-border pt-4">{properties}</div>
+      </div>
+    ) : properties;
   } else if (activeTab.payload.kind === "subtasks") {
     content = tasksTab?.content ?? (
       <TaskDetailSubtasksPanel
@@ -857,17 +906,17 @@ function TaskSidePanelForScope({
   } else if (activeTab.payload.kind === "agent-tasks") {
     content = conversationAgentId ? (
       coordinatorWorkspaceEnabled
-        ? <CoordinatorConversationTasksPanel conversationIssueId={issue.id} />
-        : <AgentTasksPanel companyId={issue.companyId} agentId={conversationAgentId} excludeIssueId={issue.id} />
+        ? <AgentChatConversationTasks conversationIssueId={issue.id} />
+        : <AgentChatAgentTasks companyId={issue.companyId} agentId={conversationAgentId} excludeIssueId={issue.id} />
     ) : null;
   } else if (activeTab.payload.kind === "artifacts" && conversationAgentId) {
     content = (
-      <div className="space-y-4">
-        <section aria-label="Conversation documents">
-          <TaskGeneralDocuments issue={issue} documentEditor={documentEditor ?? {}} />
-        </section>
-        <AgentArtifactsPanel companyId={issue.companyId} agentId={conversationAgentId} />
-      </div>
+      <AgentChatArtifacts
+        companyId={issue.companyId}
+        agentId={conversationAgentId}
+        documents={documents}
+        onOpenDocument={openDocument}
+      />
     );
   } else if (activeTab.payload.kind === "artifacts") {
     content = <TextAttachmentContext.Provider value={(id, title) => {
@@ -941,7 +990,15 @@ function TaskSidePanelForScope({
   }
 
   const contentMode = activeTab?.contentMode ?? "full-bleed";
-  const header = <>{tabStrip}{hasArtifactUploadSlot ? (
+  const agentHeader = !conversationAgentId ? null : agentView || !activeTab ? (
+    <AgentChatViewSwitch active={agentView ?? "agent-tasks"} onSelect={selectAgentView} />
+  ) : (
+    <AgentChatDetailHeader
+      title={visualTabs.find((tab) => tab.id === activeTab.id)?.label ?? activeTab.label}
+      onBack={backToAgentList}
+    />
+  );
+  const header = agentHeader ?? <>{tabStrip}{hasArtifactUploadSlot ? (
     // Keep the header footprint stable when selection changes. Hidden controls
     // retain their space but cannot receive focus or open the file picker.
     <div
@@ -978,9 +1035,13 @@ function TaskSidePanelForScope({
         aria-labelledby={activeTab ? `side-panel-tab-${activeTab.id}` : undefined}
         className={cn(
           "min-h-0 flex-1",
-          contentMode === "full-bleed" ? "overflow-hidden" : "overflow-auto",
-          contentMode !== "full-bleed" && "scrollbar-while-scrolling",
-          contentMode === "padded" && "p-4",
+          agentView && agentView !== "properties"
+            ? "overflow-auto scrollbar-while-scrolling"
+            : [
+              contentMode === "full-bleed" ? "overflow-hidden" : "overflow-auto",
+              contentMode !== "full-bleed" && "scrollbar-while-scrolling",
+              contentMode === "padded" && "p-4",
+            ],
         )}
       >
         {controller.tabs.map(tab => tab.payload.kind === "browser" ? (

@@ -46,15 +46,26 @@ export interface SkillsToolbarProps {
 /** Shared shipped Skills controls. Canonical proposal: Components / Toolbars / Skills. */
 export function SkillsToolbar({ viewTitle, viewDescription, searchLabel, search, onSearchChange, sort, onSortChange, availableSources, sourceBadgeFilter, setSourceBadgeFilter, onScan, scanPending, onCreate, onBrowseDiscover, onImport, onImportFromProject, folderControl, onCreateFolder, selectMode, onToggleSelectMode, navigation }: SkillsToolbarProps) {
   return (
-    <div data-canonical-toolbar="skills" role="toolbar" aria-label="Skills controls" className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
-      <div className="w-full">
-        <h1 className="text-lg font-semibold text-foreground">{viewTitle}</h1>
-        <p className="text-xs text-muted-foreground">{viewDescription}</p>
+    // Capy-style header: title and search on one line, view tabs on the next
+    // with the quieter controls pushed to the right of the tabs.
+    <div data-canonical-toolbar="skills" role="toolbar" aria-label="Skills controls" className="border-b border-border px-6 pb-3 pt-6">
+      <div className="mx-auto flex w-full max-w-5xl flex-col gap-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-xl font-semibold text-foreground">{viewTitle}</h1>
+          <p className="mt-0.5 text-sm text-muted-foreground">{viewDescription}</p>
+        </div>
+        <div className="w-full sm:w-72">
+          <ToolbarSearch query={search} onQueryChange={onSearchChange} label={searchLabel} placeholder={`${searchLabel}…`} />
+        </div>
       </div>
-      <ToolbarSearch query={search} onQueryChange={onSearchChange} label={searchLabel} placeholder={`${searchLabel}…`} />
+      {folderControl}
+      <div className="flex flex-wrap items-center gap-2">
+      {navigation ? <div className="min-w-0">{navigation}</div> : null}
+      <div className="ml-auto flex flex-wrap items-center gap-1">
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button variant="outline" size="sm">
+          <Button variant="ghost" size="sm">
             <span className="text-muted-foreground">Sort</span>
             <span>{DISCOVERY_SORT_LABELS[sort]}</span>
             <ChevronDown className="ml-1 h-3.5 w-3.5" />
@@ -73,7 +84,7 @@ export function SkillsToolbar({ viewTitle, viewDescription, searchLabel, search,
       {availableSources.length > 1 ? (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button variant="outline" size="sm">
+            <Button variant="ghost" size="sm">
               <span className="text-muted-foreground">Source</span>
               <span>
                 {sourceBadgeFilter === "all"
@@ -105,7 +116,6 @@ export function SkillsToolbar({ viewTitle, viewDescription, searchLabel, search,
       >
         <RefreshCw className={cn("h-4 w-4", scanPending && "animate-spin")} />
       </Button>
-      {folderControl}
       {onCreateFolder ? (
         <Button variant="outline" size="sm" onClick={onCreateFolder}>
           <Plus className="mr-1 h-3.5 w-3.5" />
@@ -146,7 +156,9 @@ export function SkillsToolbar({ viewTitle, viewDescription, searchLabel, search,
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
-      {navigation ? <div className="w-full">{navigation}</div> : null}
+      </div>
+      </div>
+      </div>
     </div>
   );
 }

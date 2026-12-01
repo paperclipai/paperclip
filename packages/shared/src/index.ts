@@ -3,8 +3,11 @@ export { CASE_HANDOFF_STATES, handoffCaseSchema, agentCaseHandoffSchema, doneCas
 export * from "./slack-app-manifest.js";
 export * from "./analytics-consent.js";
 export * from "./routine-suggestions.js";
+export * from "./ideas.js";
 export * from "./responsibility-automation.js";
 export * from "./standing-checks.js";
+export * from "./agent-rooms.js";
+export * from "./standups.js";
 export * from "./responsibility-bars.js";
 export * from "./responsibility-dashboard.js";
 export * from "./responsibility-metrics.js";
@@ -227,8 +230,15 @@ export type {
   AttentionTriageAttribution,
   AttentionViewCounts,
   AttentionWorkspaceRef,
+  ExternalInboxActionKind,
+  ExternalInboxActionRequest,
+  ExternalInboxActionResult,
+  ExternalInboxSource,
+  ExternalInboxSourceStatus,
 } from "./types/attention.js";
 export {
+  EXTERNAL_INBOX_ACTION_KINDS,
+  EXTERNAL_INBOX_SOURCES,
   ATTENTION_CLAIMABLE_SOURCE_KINDS,
   attentionCardKind,
   attentionCardType,

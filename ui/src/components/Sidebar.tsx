@@ -17,6 +17,7 @@ import {
   Layers,
   GitBranch,
   Package,
+  Lightbulb,
   Settings,
   FolderOpen,
   Unplug,
@@ -27,6 +28,7 @@ import {
   Users,
   Compass,
   ChartNoAxesColumn,
+  UsersRound,
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -51,6 +53,7 @@ import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSh
 import { cn } from "../lib/utils";
 import { PluginSlotOutlet } from "@/plugins/slots";
 import { PluginLauncherOutlet } from "@/plugins/launchers";
+import { NotificationsBell } from "./NotificationsBell";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { primarySidebarStyles } from "./primary-sidebar-styles";
 import { SidebarCollapseToggle, SidebarRail, openCommandMenu } from "./SidebarRail";
@@ -189,6 +192,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
           Search is the first nav item below instead. */}
       <div className="flex h-(--sz-60px) shrink-0 items-center gap-1 px-3">
         <SidebarCompanyMenu />
+        <NotificationsBell />
         <SidebarCollapseToggle />
       </div>
 
@@ -249,6 +253,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
           {conferenceRoomChatEnabled ? (
             <SidebarNavItem to="/board-chat" label="Conference Room" icon={MessagesSquare} />
           ) : null}
+          <SidebarNavItem to="/rooms" label="Rooms" icon={UsersRound} />
         </div>
 
         <SidebarSection label="Work" collapsible={{ open: workOpen, onOpenChange: setWorkOpen }}>
@@ -269,6 +274,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
           ) : null}
           <SidebarNavItem to="/routines" label="Loops" icon={Repeat} shortcut={navShortcutKeys("loops")} />
           <SidebarNavItem to="/artifacts" label="Files" icon={Package} shortcut={navShortcutKeys("files")} />
+          <SidebarNavItem to="/ideas" label="Ideas" icon={Lightbulb} />
           {showCases ? (
             <SidebarNavItem to="/cases" label="Cases" icon={Layers} textBadge="beta" />
           ) : null}
