@@ -5,6 +5,9 @@ import type { Agent, Issue } from "@paperclipai/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { KanbanBoard } from "@/components/KanbanBoard";
 import { QueryErrorState } from "@/components/QueryView";
+import { NEW_SESSION_PANE_KEYS, NewPaneButton } from "./SessionPanes";
+import { Kbd } from "@/components/Kbd";
+import { openFreshPane, sessionPanesStore, useSessionPanes } from "@/lib/session-panes";
 import { StatusGlyph } from "@/components/StatusGlyph";
 import { StatusIcon } from "@/components/StatusIcon";
 import { Button } from "@/components/ui/button";
@@ -166,6 +169,7 @@ export function SessionsListHeader({ state, className }: { state: SessionsState;
           </Tooltip>
         ))}
       </div>
+      <NewPaneButton />
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button variant="ghost" size="icon-sm" aria-label="Filter sessions" className={cn("size-8", state.url.agentId && "text-foreground bg-accent")}>
@@ -296,13 +300,12 @@ export function SessionsBoard({ state }: { state: SessionsState }) {
 }
 
 /** Right pane before anything is selected. */
-export function SessionsPickUp({ state }: { state: SessionsState }) {
-  const { start } = useNewSession(state);
+export function SessionsPickUp(_props: { state: SessionsState }) {
   return (
     <div className="flex h-full min-h-(--sz-420px) flex-col items-center justify-center gap-2 px-6 text-center">
-      <h2 className="text-2xl font-semibold tracking-tight">Pick up where you left off</h2>
-      <p className="text-(length:--text-compact) text-muted-foreground">
-        Select a session, or <button type="button" onClick={start} className="underline underline-offset-4 hover:text-foreground">start a new one</button>.
+      <h2 className="font-serif text-3xl tracking-tight">Pick up where you left off</h2>
+      <p className="inline-flex flex-wrap items-center justify-center gap-1.5 text-(length:--text-compact) text-muted-foreground">
+        Select a session, or <button type="button" onClick={() => sessionPanesStore.update(openFreshPane)} className="underline underline-offset-4 hover:text-foreground">start a new one</button> with <Kbd keys={NEW_SESSION_PANE_KEYS()} />
       </p>
     </div>
   );
@@ -311,11 +314,13 @@ export function SessionsPickUp({ state }: { state: SessionsState }) {
 /** The list column beside the reading pane on desktop: nav, then the day-grouped list. */
 export function SessionsSidebar() {
   const state = useSessions();
+  // Several panes need the width more than the filters do.
+  const tiled = useSessionPanes().panes.length > 1;
   return (
     <div className="flex h-full min-h-0">
-      <div className="h-full w-(--sz-220px) shrink-0 overflow-y-auto border-r border-border">
+      {!tiled && <div className="h-full w-(--sz-220px) shrink-0 overflow-y-auto border-r border-border">
         <SessionsNav state={state} />
-      </div>
+      </div>}
       {state.url.view === "list" && (
         <div className="flex h-full w-(--sz-320px) shrink-0 flex-col border-r border-border">
           <SessionsListHeader state={state} className="border-b border-border" />

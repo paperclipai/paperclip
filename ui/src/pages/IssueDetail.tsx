@@ -3295,12 +3295,15 @@ function IssueDetailActivityTab({
 export function IssueDetail({ tasksTab }: { tasksTab?: TaskSidePanelProps["tasksTab"] }) { return <TaskDetailSurface tasksTab={tasksTab} />; }
 
 /** One controller and surface for both task URLs and agent conversations. */
-export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskSidePanelProps["tasksTab"]; conversation?: {
+export function TaskDetailSurface({ conversation, tasksTab, issueRef }: { tasksTab?: TaskSidePanelProps["tasksTab"];
+  /** Shows this task instead of the route's, for tiled session panes. */
+  issueRef?: string;
+  conversation?: {
   agent: Agent; issue: Issue | null; ensureIssue: () => Promise<Issue>;
   onReady?: () => void;
 } }) {
   const { issueId: routeIssueId, companyPrefix } = useParams<{ issueId: string; companyPrefix: string }>();
-  const issueId = conversation ? conversation.issue?.id : routeIssueId;
+  const issueId = conversation ? conversation.issue?.id : issueRef ?? routeIssueId;
   const isAgentChatRoute = Boolean(conversation);
   const persistedAgentChat = Boolean(conversation?.issue);
   const [loadingTitleIssueId, setLoadingTitleIssueId] = useState<string | null>(null);

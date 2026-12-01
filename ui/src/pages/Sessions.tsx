@@ -5,6 +5,7 @@ import { sessionsLocationState, useSessions } from "@/hooks/useSessions";
 import { useLocation, useNavigate, useParams } from "@/lib/router";
 import { readIssueDetailBreadcrumb } from "@/lib/issueDetailBreadcrumb";
 import { TaskDetailSurface } from "./IssueDetail";
+import { SessionPanes } from "@/components/sessions/SessionPanes";
 import {
   SessionsBoard,
   SessionsList,
@@ -32,13 +33,13 @@ export function Sessions() {
   }, [issueId, setBreadcrumbs]);
   // The task thread names where it was opened from; a session opened by a
   // link or reload still belongs to Sessions, not Tasks.
-  const missingSource = !!issueId && !readIssueDetailBreadcrumb(null, location.state, location.search);
+  const missingSource = !readIssueDetailBreadcrumb(null, location.state, location.search);
   useLayoutEffect(() => {
     if (missingSource) navigate({ pathname: location.pathname, search: location.search, hash: location.hash }, { replace: true, state: sessionsLocationState(state.url.search) });
   }, [missingSource, navigate, location.pathname, location.search, location.hash, state.url.search]);
 
-  if (issueId) return <TaskDetailSurface key={issueId} />;
-  if (state.url.view === "board") {
+  if (isMobile && issueId) return <TaskDetailSurface key={issueId} />;
+  if (state.url.view === "board" && !issueId) {
     return (
       <div className="-mx-4 flex h-full min-h-0 flex-col md:-mx-6">
         <SessionsListHeader state={state} />
@@ -58,5 +59,5 @@ export function Sessions() {
       </div>
     );
   }
-  return <SessionsPickUp state={state} />;
+  return <SessionPanes routeRef={issueId ?? null} state={state} emptyState={<SessionsPickUp state={state} />} />;
 }

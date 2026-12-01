@@ -7,12 +7,13 @@ import { PluginLauncherProvider } from "@/plugins/launchers";
 import { Route, Routes, useLocation, useNavigate } from "@/lib/router";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
 import { getRecentTasksStorageKey } from "@/lib/recent-tasks";
+import { sessionPanesStore } from "@/lib/session-panes";
 import { Sessions } from "@/pages/Sessions";
 import { IssueDetail } from "@/pages/IssueDetail";
 import { AgentChats } from "@/pages/AgentChats";
 import { storybookAgents, storybookIssues } from "../../fixtures/paperclipData";
 
-export type SessionsScenario = "list" | "board" | "empty" | "selected";
+export type SessionsScenario = "list" | "board" | "empty" | "selected" | "panes";
 
 const COMPANY_ID = storybookIssues[0]!.companyId;
 const USER_ID = "user-board";
@@ -91,6 +92,10 @@ const threads = new Map<string, IssueChatComment[]>([
   [sessions[0]!.id, [
     comment("c1", sessions[0]!.id, "Can you draft a one-pager for escrow offices? $10 per transaction, invoiced to the office, which can pass it through to the buyer.", null, 6),
     comment("c2", sessions[0]!.id, "Drafted. The page leads with what the office saves on wire-fraud checks, then the price: **$10 per transaction**, invoiced monthly, with a line the office can pass through on the settlement statement.\n\nTwo open questions before I send it to you for review:\n\n1. Do we name the pilot offices as references?\n2. Should the minimum be 50 transactions a month, or none?", "agent-cos", 2),
+  ]],
+  [sessions[1]!.id, [
+    comment("c3", sessions[1]!.id, "Walk through the Pixel texting onboarding and tell me where an escrow officer would get stuck.", null, 95),
+    comment("c4", sessions[1]!.id, "Two places. The verification text arrives before the officer has named the transaction, so it reads like spam. And the reply keyword is case-sensitive.\n\nI moved both into the review doc. Ready for you to look at.", "agent-product", 90),
   ]],
 ]);
 
@@ -180,6 +185,17 @@ export function SessionsPrototype({ scenario = "list" }: SessionsPrototypeProps)
       return Response.json([]);
     };
     queryClient.clear();
+    sessionPanesStore.reset();
+    if (scenario === "panes") {
+      sessionPanesStore.update(() => ({
+        panes: [
+          { id: "story-pane-1", ref: sessions[0]!.identifier, fresh: false },
+          { id: "story-pane-2", ref: sessions[1]!.identifier, fresh: false },
+          { id: "story-pane-3", ref: null, fresh: true },
+        ],
+        focusedId: "story-pane-3",
+      }));
+    }
     setReady(true);
     return () => {
       window.fetch = originalFetch;
@@ -188,6 +204,7 @@ export function SessionsPrototype({ scenario = "list" }: SessionsPrototypeProps)
       if (previousPins === null) localStorage.removeItem(pinKey);
       else localStorage.setItem(pinKey, previousPins);
       queryClient.clear();
+      sessionPanesStore.reset();
     };
   }, [scenario, queryClient]);
   useLayoutEffect(() => {
@@ -205,8 +222,7 @@ export function SessionsPrototype({ scenario = "list" }: SessionsPrototypeProps)
     <PluginLauncherProvider>
       <Routes>
         <Route path="/:companyPrefix" element={<Layout />}>
-          <Route path="sessions" element={<Sessions />} />
-          <Route path="sessions/:issueId" element={<Sessions />} />
+          <Route path="sessions/:issueId?" element={<Sessions />} />
           <Route path="issues/:issueId" element={<IssueDetail />} />
           <Route path="chats" element={<AgentChats />} />
         </Route>

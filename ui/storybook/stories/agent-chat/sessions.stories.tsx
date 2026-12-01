@@ -32,3 +32,4 @@ export const List: Story = { name: "01 · List, nothing selected", args: { scena
 export const Selected: Story = { name: "02 · Session selected", args: { scenario: "selected" } };
 export const Board: Story = { name: "03 · Board", args: { scenario: "board" } };
 export const Empty: Story = { name: "04 · No sessions yet", args: { scenario: "empty" } };
+export const Panes: Story = { name: "05 · Three panes, one blank", args: { scenario: "panes" } };

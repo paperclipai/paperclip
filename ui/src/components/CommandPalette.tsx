@@ -1,3 +1,4 @@
+import { closePane, openFreshPane, sessionPanesStore } from "@/lib/session-panes";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
@@ -508,6 +509,39 @@ export function CommandPalette() {
       },
     });
     if (!isMobile) {
+      entries.push({
+        id: "action:new-session-pane",
+        group: "actions",
+        title: "New session pane",
+        keywords: ["sessions", "pane", "split", "tile", "new chat"],
+        icon: MessagesSquare,
+        keys: [modKeyLabel(), "T"],
+        kind: "Action",
+        description: "Opens a blank session beside the ones you have open.",
+        run: () => {
+          close();
+          sessionPanesStore.update(openFreshPane);
+          go("/sessions");
+        },
+      });
+      if (sessionPanesStore.get().panes.length > 1) entries.push({
+        id: "action:close-session-pane",
+        group: "actions",
+        title: "Close session pane",
+        keywords: ["sessions", "pane", "close"],
+        icon: MessagesSquare,
+        keys: [modKeyLabel(), "W"],
+        kind: "Action",
+        description: "Closes the focused session pane.",
+        searchOnly: true,
+        run: () => {
+          close();
+          sessionPanesStore.update((state) => closePane(state));
+          const next = sessionPanesStore.get();
+          const ref = next.panes.find((pane) => pane.id === next.focusedId)?.ref;
+          go(ref ? `/sessions/${encodeURIComponent(ref)}` : "/sessions");
+        },
+      });
       entries.push({
         id: "action:toggle-sidebar",
         group: "actions",

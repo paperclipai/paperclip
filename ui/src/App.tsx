@@ -357,8 +357,7 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       )}
       <Route path="chats" element={<AgentChats />} />
       <Route path="chats/:agentRef" element={<AgentChat />} />
-      <Route path="sessions" element={<Sessions />} />
-      <Route path="sessions/:issueId" element={<Sessions />} />
+      <Route path="sessions/:issueId?" element={<Sessions />} />
       <Route path="issues/:issueId" element={<IssueDetail />} />
       {import.meta.env.DEV ? (
         <Route path="tests/perf/long-thread" element={<IssueChatLongThreadPerf />} />
