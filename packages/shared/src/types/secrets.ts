@@ -160,11 +160,23 @@ export interface VaultProviderConfig {
   secretPathPrefix?: string | null;
 }
 
+/**
+ * Non-secret Infisical vault overrides. The Machine Identity credentials and
+ * the default project/environment come from the server environment
+ * (INFISICAL_*), never from this config.
+ */
+export interface InfisicalProviderConfig {
+  projectId?: string | null;
+  environment?: string | null;
+  secretPath?: string | null;
+}
+
 export type SecretProviderConfigPayload =
   | LocalEncryptedProviderConfig
   | AwsSecretsManagerProviderConfig
   | GcpSecretManagerProviderConfig
-  | VaultProviderConfig;
+  | VaultProviderConfig
+  | InfisicalProviderConfig;
 
 export interface SecretProviderConfigHealthDetails {
   code: string;
