@@ -48,7 +48,7 @@ vi.mock("./components/CloudAccessGate", async () => {
   return { CloudAccessGate: () => <Outlet /> };
 });
 
-vi.mock("./pages/Dashboard", () => ({ Dashboard: () => <div>DASHBOARD_PAGE</div> }));
+vi.mock("./pages/Home", () => ({ Home: () => <div>HOME_PAGE</div> }));
 vi.mock("./pages/apps/Browse", () => ({ Browse: () => <div>CONNECTORS_PAGE</div> }));
 vi.mock("./pages/apps/AppsConnect", () => ({ AppsConnect: () => <div>CONNECT_APP_PAGE</div> }));
 vi.mock("./pages/AgentChats", () => ({ AgentChats: () => <div>CHATS_PAGE</div> }));
@@ -108,7 +108,8 @@ describe("App deep-link routing for links written outside the app", () => {
   });
 
   it.each([
-    ["/dashboard", "/PAP/dashboard", "DASHBOARD_PAGE"],
+    ["/home", "/PAP/home", "HOME_PAGE"],
+    ["/dashboard", "/PAP/home", "HOME_PAGE"],
     ["/apps", "/PAP/apps", "CONNECTORS_PAGE"],
     ["/chats", "/PAP/chats", "CHATS_PAGE"],
   ])("forwards unprefixed %s to %s", async (from, to, sentinel) => {

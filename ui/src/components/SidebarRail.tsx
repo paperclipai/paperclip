@@ -5,7 +5,7 @@ import {
   Compass,
   FolderOpen,
   Inbox,
-  LayoutDashboard,
+  House,
   MessageCircle,
   Package,
   PanelLeftClose,
@@ -112,9 +112,9 @@ export function SidebarRail() {
 
         <SidebarNavItem
           compact
-          to={responsibilitiesHome ? "/responsibilities" : "/dashboard"}
-          label="Dashboard"
-          icon={responsibilitiesHome ? Compass : LayoutDashboard}
+          to={responsibilitiesHome ? "/responsibilities" : "/home"}
+          label={responsibilitiesHome ? "Dashboard" : "Home"}
+          icon={responsibilitiesHome ? Compass : House}
           shortcut={navShortcutKeys("home")}
         />
         {combinedInboxTasks ? null : (

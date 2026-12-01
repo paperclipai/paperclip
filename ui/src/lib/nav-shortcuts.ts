@@ -29,7 +29,7 @@ export interface NavShortcut {
 }
 
 export const NAV_SHORTCUTS: readonly NavShortcut[] = [
-  { id: "home", key: "h", label: "Dashboard", path: "/dashboard" },
+  { id: "home", key: "h", label: "Home", path: "/home" },
   { id: "inbox", key: "i", label: "Inbox", path: "/inbox" },
   { id: "tasks", key: "t", label: "Tasks", path: "/issues" },
   { id: "projects", key: "b", label: "Projects", path: "/projects" },
