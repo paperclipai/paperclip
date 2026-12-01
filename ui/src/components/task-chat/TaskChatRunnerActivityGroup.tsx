@@ -41,6 +41,8 @@ type Activity = TaskChatActivityPhaseItem["items"][number];
 type ToolActivity = Extract<Activity, { kind: "tool" }>;
 
 const READ_RUN_MIN = 3;
+const DISCLOSURE_CARET_CLASS =
+  "tc-hover-disclosure-caret size-3.5 shrink-0 transition-[opacity,transform] duration-(--motion-duration-fast) ease-(--motion-ease-standard) motion-reduce:transition-none";
 
 /** "120ms", "1.2s", "14s", "2m 03s". */
 export function formatToolDuration(ms: number): string {
@@ -489,8 +491,9 @@ function ExpandedActivity({
           {content}
           <ChevronRight
             className={cn(
-              "size-3.5 shrink-0 opacity-0 transition-[opacity,transform] duration-(--motion-duration-fast) ease-(--motion-ease-standard) group-hover/activity-row:opacity-100 group-focus-visible/activity-row:opacity-100 motion-reduce:transition-none",
-              open && "rotate-90",
+              DISCLOSURE_CARET_CLASS,
+              "group-hover/activity-row:opacity-100 group-focus-visible/activity-row:opacity-100",
+              open ? "rotate-90 opacity-80" : "opacity-0",
             )}
             aria-hidden="true"
             data-testid="task-chat-activity-row-caret"
@@ -573,8 +576,9 @@ function ReadRunActivity({ items }: { items: ToolActivity[] }) {
         </span>
         <ChevronRight
           className={cn(
-            "size-3.5 shrink-0 opacity-0 transition-[opacity,transform] duration-(--motion-duration-fast) ease-(--motion-ease-standard) group-hover/read-run:opacity-100 group-focus-visible/read-run:opacity-100 motion-reduce:transition-none",
-            open && "rotate-90",
+            DISCLOSURE_CARET_CLASS,
+            "group-hover/read-run:opacity-100 group-focus-visible/read-run:opacity-100",
+            open ? "rotate-90 opacity-80" : "opacity-0",
           )}
           aria-hidden="true"
           data-testid="task-chat-read-run-caret"
@@ -680,8 +684,9 @@ export function TaskChatRunnerActivityGroup({
               {expanded ? countLabel : item.active ? activities.length : null}
               <ChevronRight
                 className={cn(
-                  "size-3.5 shrink-0 opacity-0 transition-[opacity,transform] duration-(--motion-duration-fast) ease-(--motion-ease-standard) group-hover/activity-phase:opacity-100 group-focus-visible/activity-phase:opacity-100 motion-reduce:transition-none",
-                  expanded && "rotate-90",
+                  DISCLOSURE_CARET_CLASS,
+                  "group-hover/activity-phase:opacity-100 group-focus-visible/activity-phase:opacity-100",
+                  expanded ? "rotate-90 opacity-80" : "opacity-0",
                 )}
                 aria-hidden="true"
                 data-testid="task-chat-activity-phase-caret"

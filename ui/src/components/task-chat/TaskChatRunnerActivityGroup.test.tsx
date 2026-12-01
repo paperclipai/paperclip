@@ -45,7 +45,7 @@ function renderGroup(item: TaskChatActivityPhaseItem, defaultExpanded = false) {
 }
 
 describe("TaskChatRunnerActivityGroup disclosure carets", () => {
-  it("fades out the completed status summary caret unless hovered or focused", () => {
+  it("fades out the completed status summary caret unless hovered, focused, or expanded", () => {
     const phase: TaskChatActivityPhaseItem = {
       id: "phase-completed",
       kind: "activity_phase",
@@ -65,14 +65,15 @@ describe("TaskChatRunnerActivityGroup disclosure carets", () => {
 
     const caret = toggle?.querySelector<SVGElement>('[data-testid="task-chat-activity-phase-caret"]');
     expect(caret).not.toBeNull();
+    expect(caret?.classList.contains("tc-hover-disclosure-caret")).toBe(true);
     expect(caret?.classList.contains("opacity-0")).toBe(true);
+    expect(caret?.classList.contains("opacity-80")).toBe(false);
     expect(caret?.classList.contains("transition-[opacity,transform]")).toBe(true);
     expect(caret?.classList.contains("duration-(--motion-duration-fast)")).toBe(true);
     expect(caret?.classList.contains("ease-(--motion-ease-standard)")).toBe(true);
     expect(caret?.classList.contains("motion-reduce:transition-none")).toBe(true);
     expect(caret?.classList.contains("group-hover/activity-phase:opacity-100")).toBe(true);
     expect(caret?.classList.contains("group-focus-visible/activity-phase:opacity-100")).toBe(true);
-    expect(caret?.classList.contains("tc-hover-disclosure-caret")).toBe(false);
     expect(caret?.classList.contains("rotate-90")).toBe(false);
 
     act(() => {
@@ -80,10 +81,19 @@ describe("TaskChatRunnerActivityGroup disclosure carets", () => {
     });
     expect(toggle?.getAttribute("aria-expanded")).toBe("true");
     expect(caret?.classList.contains("rotate-90")).toBe(true);
+    expect(caret?.classList.contains("opacity-80")).toBe(true);
+    expect(caret?.classList.contains("opacity-0")).toBe(false);
+
+    act(() => {
+      toggle!.click();
+    });
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(caret?.classList.contains("rotate-90")).toBe(false);
+    expect(caret?.classList.contains("opacity-80")).toBe(false);
     expect(caret?.classList.contains("opacity-0")).toBe(true);
   });
 
-  it("fades out the active status toggle caret unless hovered or focused", () => {
+  it("fades out the active status toggle caret unless hovered, focused, or expanded", () => {
     const phase: TaskChatActivityPhaseItem = {
       id: "phase-active",
       kind: "activity_phase",
@@ -99,12 +109,13 @@ describe("TaskChatRunnerActivityGroup disclosure carets", () => {
 
     const caret = toggle?.querySelector<SVGElement>('[data-testid="task-chat-activity-phase-caret"]');
     expect(caret).not.toBeNull();
+    expect(caret?.classList.contains("tc-hover-disclosure-caret")).toBe(true);
     expect(caret?.classList.contains("opacity-0")).toBe(true);
     expect(caret?.classList.contains("group-hover/activity-phase:opacity-100")).toBe(true);
     expect(caret?.classList.contains("group-focus-visible/activity-phase:opacity-100")).toBe(true);
   });
 
-  it("fades out disclosure carets on expanded activity rows and folded read runs unless hovered or focused", () => {
+  it("fades out disclosure carets on expanded activity rows and folded read runs unless hovered, focused, or open", () => {
     const phase: TaskChatActivityPhaseItem = {
       id: "phase-expanded",
       kind: "activity_phase",
@@ -126,11 +137,20 @@ describe("TaskChatRunnerActivityGroup disclosure carets", () => {
 
     const readRunCaret = readRunButton?.querySelector<SVGElement>('[data-testid="task-chat-read-run-caret"]');
     expect(readRunCaret).not.toBeNull();
+    expect(readRunCaret?.classList.contains("tc-hover-disclosure-caret")).toBe(true);
     expect(readRunCaret?.classList.contains("opacity-0")).toBe(true);
+    expect(readRunCaret?.classList.contains("opacity-80")).toBe(false);
     expect(readRunCaret?.classList.contains("transition-[opacity,transform]")).toBe(true);
     expect(readRunCaret?.classList.contains("group-hover/read-run:opacity-100")).toBe(true);
     expect(readRunCaret?.classList.contains("group-focus-visible/read-run:opacity-100")).toBe(true);
-    expect(readRunCaret?.classList.contains("tc-hover-disclosure-caret")).toBe(false);
+
+    act(() => {
+      readRunButton!.click();
+    });
+    expect(readRunButton?.getAttribute("aria-expanded")).toBe("true");
+    expect(readRunCaret?.classList.contains("rotate-90")).toBe(true);
+    expect(readRunCaret?.classList.contains("opacity-80")).toBe(true);
+    expect(readRunCaret?.classList.contains("opacity-0")).toBe(false);
 
     const rowButton = el.querySelector<HTMLButtonElement>('[data-activity-item-id="cmd-1"] > button');
     expect(rowButton).not.toBeNull();
@@ -138,10 +158,19 @@ describe("TaskChatRunnerActivityGroup disclosure carets", () => {
 
     const rowCaret = rowButton?.querySelector<SVGElement>('[data-testid="task-chat-activity-row-caret"]');
     expect(rowCaret).not.toBeNull();
+    expect(rowCaret?.classList.contains("tc-hover-disclosure-caret")).toBe(true);
     expect(rowCaret?.classList.contains("opacity-0")).toBe(true);
+    expect(rowCaret?.classList.contains("opacity-80")).toBe(false);
     expect(rowCaret?.classList.contains("transition-[opacity,transform]")).toBe(true);
     expect(rowCaret?.classList.contains("group-hover/activity-row:opacity-100")).toBe(true);
     expect(rowCaret?.classList.contains("group-focus-visible/activity-row:opacity-100")).toBe(true);
-    expect(rowCaret?.classList.contains("tc-hover-disclosure-caret")).toBe(false);
+
+    act(() => {
+      rowButton!.click();
+    });
+    expect(rowButton?.getAttribute("aria-expanded")).toBe("true");
+    expect(rowCaret?.classList.contains("rotate-90")).toBe(true);
+    expect(rowCaret?.classList.contains("opacity-80")).toBe(true);
+    expect(rowCaret?.classList.contains("opacity-0")).toBe(false);
   });
 });
