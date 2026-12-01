@@ -1774,10 +1774,13 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             updatedAt: approvals.updatedAt,
           })
           .from(approvals)
-          .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending"), approvalExecutionIssueCondition()))
+          // An approval an agent asks for from a persistent chat (a hire, say)
+          // still needs a person's answer, so it reaches the inbox like a
+          // pending request in that chat does.
+          .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending"), approvalExecutionIssueCondition(true)))
           .orderBy(desc(approvals.updatedAt), desc(approvals.id));
 
-        const readableApprovalIssues = await loadIssues(pendingApprovals.map((row) => row.linkedIssueId));
+        const readableApprovalIssues = await loadIssues(pendingApprovals.map((row) => row.linkedIssueId), true);
 
         for (const approval of pendingApprovals) {
           const linkedIssueId = approval.linkedIssueId ?? null;
