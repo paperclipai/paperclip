@@ -308,9 +308,9 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
-  enableSliteIntegration: {
-    title: "Slite integration",
-    description: "Allow direct Slite calls and Slite actions in Composio tool batches.",
+  enableSliteInstructionSync: {
+    title: "Slite → Paperclip instruction sync",
+    description: "Lets agents run the job that copies agent instructions from Slite into Paperclip. Slite calls work either way.",
     tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,
