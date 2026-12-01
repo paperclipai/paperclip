@@ -289,6 +289,7 @@ import {
 import { COMPANY_IMPORT_API_PATH } from "./routes/company-import-paths.js";
 import { apiCompression } from "./middleware/api-compression.js";
 import { apiServerTiming } from "./middleware/api-server-timing.js";
+import { slowApiRequest } from "./middleware/slow-api-request.js";
 import { instanceServerMetricsRoutes } from "./routes/instance-server-metrics.js";
 import {
   serverMetricsAgentPreHandler,
@@ -544,6 +545,7 @@ export async function createApp(
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   // First, so the reported server time includes admission and database waits.
   app.use("/api", apiServerTiming());
+  app.use("/api", slowApiRequest);
   app.use(databaseOperationMiddleware);
   app.use(idleAdmissionMiddleware);
   const staticUi = express.Router();
