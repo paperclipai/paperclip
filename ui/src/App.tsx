@@ -460,6 +460,13 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
           there. /inbox/requests stays its own page; Settings → Members links to it. */}
       <Route path="inbox" element={<InboxRootRedirect />} />
       <Route path="inbox/mine" element={<Inbox />} />
+      <Route path="inbox/mine/:threadId" element={<Inbox />} />
+      <Route path="inbox/progress" element={<Inbox />} />
+      <Route path="inbox/progress/:threadId" element={<Inbox />} />
+      <Route path="inbox/closed" element={<Inbox />} />
+      <Route path="inbox/closed/:threadId" element={<Inbox />} />
+      <Route path="inbox/hidden" element={<Inbox />} />
+      <Route path="inbox/hidden/:threadId" element={<Inbox />} />
       <Route path="inbox/recent" element={<Inbox />} />
       <Route path="inbox/unread" element={<Inbox />} />
       <Route path="inbox/blocked" element={<Inbox />} />
