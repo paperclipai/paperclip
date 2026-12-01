@@ -253,6 +253,7 @@ const MAX_QUEUED_PRODUCT_EVENTS = 50;
 let state: State | null = null;
 let wantedUser: ProductAnalyticsUser | null = null;
 let identifiedUserId: string | null = null;
+let preStartQueued: QueuedProductEvent[] = [];
 
 function createAnalyticsState(config: BrowserAnalyticsConfig): State {
   return {
@@ -301,9 +302,12 @@ function sendProductEvent(client: ProductAnalyticsClient, queued: QueuedProductE
 }
 
 export function captureProductAnalyticsEvent(event: string, properties: Record<string, string> = {}): void {
-  const current = state;
-  if (!current) return;
   const queued = { event, properties: { ...properties }, timestamp: new Date() };
+  const current = state;
+  if (!current) {
+    if (preStartQueued.length < MAX_QUEUED_PRODUCT_EVENTS) preStartQueued.push(queued);
+    return;
+  }
   if (current.client) {
     sendProductEvent(current.client, queued);
     return;
@@ -343,6 +347,10 @@ export function startProductAnalytics(
 ): void {
   if (state) return;
   const current = createAnalyticsState(config);
+  if (preStartQueued.length > 0) {
+    current.queued.push(...preStartQueued.slice(0, MAX_QUEUED_PRODUCT_EVENTS));
+    preStartQueued = [];
+  }
   state = current;
   const load = options.load ?? loadPostHog;
   current.cancelSchedule = options.schedule(() => {
@@ -380,7 +388,10 @@ export function refreshSessionReplay(): void {
 
 /** Set (or clear, on sign-out) the signed-in user. Safe to call before posthog-js loads. */
 export function setProductAnalyticsUser(user: ProductAnalyticsUser | null): void {
-  if (wantedUser && wantedUser.id !== user?.id && state) state.queued = [];
+  if (wantedUser && wantedUser.id !== user?.id) {
+    preStartQueued = [];
+    if (state) state.queued = [];
+  }
   wantedUser = user;
   if (state?.client) applyIdentity(state.client, state.config);
 }
@@ -410,4 +421,5 @@ export function resetProductAnalyticsForTest(): void {
   state = null;
   wantedUser = null;
   identifiedUserId = null;
+  preStartQueued = [];
 }
