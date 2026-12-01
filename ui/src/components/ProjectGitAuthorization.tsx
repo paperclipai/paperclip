@@ -8,13 +8,24 @@ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import { useProjectRepositoryOptions } from "./ProjectRepositoryInput";
 
+function repositoryUrlKey(url: string) {
+  return url.toLowerCase().replace(/\/$/, "").replace(/\.git$/, "");
+}
+
 export function ProjectGitAuthorization({ project }: { project: Project }) {
-  const { data } = useProjectRepositoryOptions(project.companyId);
-  const visibilityByUrl = useMemo(() => new Map(data?.repositories.map((repo) => [repo.url.toLowerCase(), repo.private])), [data]);
+  const repositories = useProjectRepositoryOptions(project.companyId).data?.repositories;
+  const visibilityByUrl = useMemo(
+    () => new Map(repositories?.map((repo) => [repositoryUrlKey(repo.url), repo.private])),
+    [repositories],
+  );
   const hasPrivateRepo = project.workspaces.some(({ repoUrl, metadata }) => {
     if (!repoUrl) return false;
-    const url = repoUrl.toLowerCase().replace(/\/$/, "").replace(/\.git$/, "");
-    return visibilityByUrl.get(url) ?? (metadata?.githubRepositoryUrl === repoUrl && metadata.githubRepositoryPrivate === true);
+    const url = repositoryUrlKey(repoUrl);
+    return visibilityByUrl.get(url) ?? (
+      metadata?.githubRepositoryPrivate === true &&
+      typeof metadata.githubRepositoryUrl === "string" &&
+      repositoryUrlKey(metadata.githubRepositoryUrl) === url
+    );
   });
   return hasPrivateRepo ? <GitAuthorizationForm project={project} /> : null;
 }

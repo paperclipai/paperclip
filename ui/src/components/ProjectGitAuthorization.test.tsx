@@ -30,9 +30,19 @@ describe("ProjectGitAuthorization", () => {
     const root = createRoot(container);
     const catalogUrl = "https://github.com/team/older";
     const publicUrl = "https://github.com/team/public";
+    const catalogSize = 500;
+    let catalogUrlReads = 0;
+    const otherRepositories = Array.from({ length: catalogSize }, (_, index) => ({
+      id: String(index), fullName: `team/repo-${index}`, private: true, connections: [],
+      get url() {
+        if (++catalogUrlReads > catalogSize) throw new Error("Repeated catalog scan");
+        return `https://github.com/team/repo-${index}`;
+      },
+    }));
     client.setQueryData(repositoryOptionsKey(project.companyId), {
       connectionCount: 1, failedConnectionCount: 0,
       repositories: [
+        ...otherRepositories,
         { id: "older", fullName: "team/older", url: catalogUrl, private: true, connections: [] },
         { id: "public", fullName: "team/public", url: publicUrl, private: false, connections: [] },
       ],
@@ -51,8 +61,10 @@ describe("ProjectGitAuthorization", () => {
       expect(projectsApi.gitAuthorization).not.toHaveBeenCalled();
       expect(await render([publicWorkspace, { repoUrl: catalogUrl + ".git", metadata: null }])).not.toBeNull();
       expect(projectsApi.gitAuthorization).toHaveBeenCalledWith(project.id);
-      expect(await render([privateWorkspace])).not.toBeNull();
+      expect(await render([{ ...privateWorkspace, repoUrl: repoUrl + ".git/" }])).not.toBeNull();
+      expect(await render([{ ...privateWorkspace, repoUrl: "https://github.com/team/another" }])).toBeNull();
       expect(await render([{ ...privateWorkspace, repoUrl: null }, publicWorkspace])).toBeNull();
+      expect(catalogUrlReads).toBe(catalogSize);
     } finally {
       await act(async () => root.unmount());
       client.clear();
