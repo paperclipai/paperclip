@@ -340,6 +340,30 @@ fn host_file_receives_refreshes_during_the_session_and_at_close() {
 }
 
 #[test]
+fn host_file_receives_a_shutdown_refresh_after_a_restart_reseeds_the_home() {
+    let seed = codex_at("seed", "2026-01-01T00:00:00Z");
+    let mut f = Fixture::new("codex", &seed);
+    let host = with_host_file(&mut f, true);
+    f.write("host/auth.json", &seed);
+    f.write("auth.json", &seed);
+    f.observer.activate().unwrap();
+    let closed = codex_at("closed", "2026-02-01T00:00:00Z");
+    f.write("auth-refresh.json", &closed);
+    f.write("auth.json", &seed);
+    f.observer.poll(true).unwrap();
+    assert_eq!(fs::read(&host).unwrap(), bytes(&closed));
+    f.write("auth.json", &closed);
+    f.observer.poll(true).unwrap();
+    assert_eq!(fs::read(&host).unwrap(), bytes(&closed));
+    let later = codex_at("later", "2026-03-01T00:00:00Z");
+    f.write("auth.json", &later);
+    f.observer.poll(true).unwrap();
+    assert_eq!(fs::read(&host).unwrap(), bytes(&later));
+    f.observer.poll(true).unwrap();
+    assert_eq!(fs::read(&host).unwrap(), bytes(&later));
+}
+
+#[test]
 fn a_failed_write_back_fails_the_poll_without_exposing_the_credential() {
     let seed = codex_at("seed", "2026-01-01T00:00:00Z");
     let mut f = Fixture::new("codex", &seed);
@@ -539,7 +563,9 @@ fn a_kept_refresh_is_decided_again_once_its_decision_expires() {
     CLOCK_MS.store((now_s + 120) * 1000, Ordering::Relaxed);
     f.observer.poll(true).unwrap();
     assert_eq!(fs::read(&host).unwrap(), bytes(&seed));
-    f.observer.written.as_mut().unwrap().2 -= KEPT_DECISION_TTL;
+    for decision in &mut f.observer.written {
+        decision.2 -= KEPT_DECISION_TTL;
+    }
     f.observer.poll(true).unwrap();
     assert_eq!(fs::read(&host).unwrap(), bytes(&ahead));
 }

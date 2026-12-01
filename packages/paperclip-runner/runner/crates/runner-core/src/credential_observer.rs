@@ -25,6 +25,7 @@ const MAX_REVISION: u64 = 9_007_199_254_740_991;
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const WRITE_BACK_ATTEMPTS: usize = 3;
 const KEPT_DECISION_TTL: Duration = Duration::from_secs(60);
+const KEPT_DECISIONS: usize = 2;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -59,7 +60,7 @@ pub(crate) struct CredentialObserver {
     dirty: Arc<AtomicBool>,
     last_scan: Instant,
     now_ms: fn() -> f64,
-    written: Option<(String, Option<credential_write_back::HostStamp>, Instant)>,
+    written: Vec<(String, Option<credential_write_back::HostStamp>, Instant)>,
 }
 
 impl CredentialObserver {
@@ -73,7 +74,7 @@ impl CredentialObserver {
             dirty: Arc::new(AtomicBool::new(true)),
             last_scan: Instant::now() - SCAN_INTERVAL,
             now_ms: credential_write_back::now_ms,
-            written: None,
+            written: Vec::new(),
         }
     }
 
@@ -159,7 +160,7 @@ impl CredentialObserver {
         next.host_file = host_file;
         self.save(&next)?;
         self.state = Some(next);
-        self.written = None;
+        self.written.clear();
         self.dirty.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -302,22 +303,32 @@ impl CredentialObserver {
         self.last_scan = Instant::now();
         self.watch_directory();
         let state = self.state.as_ref().expect("configured observer");
-        let bytes = read_private_credential(&state.path).or_else(|| {
-            fs::symlink_metadata(&state.path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                .then(|| read_private_credential(&state.path.with_file_name("auth-refresh.json")))
-                .flatten()
-        });
-        let Some(mut bytes) = bytes else {
-            return Ok(());
+        let auth = read_private_credential(&state.path);
+        let auth_missing = auth.is_none()
+            && fs::symlink_metadata(&state.path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        let refresh = (auth_missing || state.host_file.is_some())
+            .then(|| read_private_credential(&state.path.with_file_name("auth-refresh.json")))
+            .flatten();
+        let (mut bytes, mut retained) = if auth_missing {
+            (refresh, None)
+        } else {
+            (auth, refresh)
         };
-        let snapshot = parse_snapshot(&state.provider, &bytes);
         let host_file = state.host_file.clone();
         let provider = state.provider.clone();
         let written = host_file.map_or(Ok(()), |host_file| {
-            self.write_back(&provider, &bytes, &host_file)
+            [retained.as_deref(), bytes.as_deref()]
+                .into_iter()
+                .flatten()
+                .try_for_each(|candidate| self.write_back(&provider, candidate, &host_file))
         });
-        bytes.fill(0);
+        let snapshot = bytes
+            .as_deref()
+            .and_then(|bytes| parse_snapshot(&provider, bytes));
+        for buffer in [bytes.as_mut(), retained.as_mut()].into_iter().flatten() {
+            buffer.fill(0);
+        }
         written?;
         let state = self.state.as_ref().expect("configured observer");
         let Some(snapshot) = snapshot.filter(|_| !state.silent && state.pending.is_none()) else {
@@ -348,27 +359,27 @@ impl CredentialObserver {
         host_file: &Path,
     ) -> Result<(), DurableRunnerError> {
         let digest = format!("{:x}", Sha256::digest(bytes));
-        if self
-            .written
-            .as_ref()
-            .is_some_and(|(written, stamp, decided)| {
-                *written == digest
-                    && decided.elapsed() < KEPT_DECISION_TTL
-                    && stamp.as_ref().is_none_or(|stamp| {
-                        credential_write_back::host_stamp(host_file).as_ref() == Some(stamp)
-                    })
-            })
-        {
+        if self.written.iter().any(|(written, stamp, decided)| {
+            *written == digest
+                && decided.elapsed() < KEPT_DECISION_TTL
+                && stamp.as_ref().is_none_or(|stamp| {
+                    credential_write_back::host_stamp(host_file).as_ref() == Some(stamp)
+                })
+        }) {
             return Ok(());
         }
         for _ in 0..WRITE_BACK_ATTEMPTS {
             match credential_write_back::write_back(provider, bytes, host_file, (self.now_ms)()) {
                 Ok(WriteBack::Kept(stamp)) => {
-                    self.written = Some((digest, stamp, Instant::now()));
+                    self.written.retain(|(written, ..)| *written != digest);
+                    if self.written.len() == KEPT_DECISIONS {
+                        self.written.remove(0);
+                    }
+                    self.written.push((digest, stamp, Instant::now()));
                     return Ok(());
                 }
                 Ok(WriteBack::Written) => {
-                    self.written = None;
+                    self.written.clear();
                     return Ok(());
                 }
                 Ok(WriteBack::Raced) => {}
