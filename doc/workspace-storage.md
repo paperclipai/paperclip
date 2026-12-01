@@ -111,6 +111,15 @@ precedence over the stored choice. Enrolled workspaces retain remote authority
 when enrollment is disabled; losing a storage prerequisite fails their admission
 instead of falling back to a controller checkout.
 
+A fresh sandbox clone of a network Git remote (`https`, `http`, `ssh`, `git`, or
+`user@host:path`) is a blobless partial clone (`--filter=blob:none`). It holds all
+commits and trees but only the file contents that its checkout needs, so a large
+history does not use the sandbox's per-command Git storage budget. Git fetches
+other file contents from the origin when a command needs them. Agent commands
+get the run's GitHub credential for these fetches through the managed launcher
+(see `doc/execution-github-identity.md`). Snapshots keep the promisor remote. A local path or `file://`
+origin is cloned in full, because a snapshot cannot keep a machine-local promisor.
+
 After enrollment, roll back only to binaries that understand the same remote
 workspace authority and saved-version format. Older local-only binaries are
 unsupported rollback targets.
@@ -363,6 +372,11 @@ selector checks the resolved native warm lifecycle before admission and rejects
 legacy or per-turn execution. External conversation providers keep their existing
 exemption because they own no task filesystem. Source resolution checks this
 contract again before a configured host folder can fall back to local storage.
+When the task source's project uses plugin storage that the selected
+environment cannot serve, the refusal names that storage and environment and
+ends the run `configuration_incomplete` (reason
+`project_storage_environment_incompatible`). See
+[project-environment-compatibility.md](project-environment-compatibility.md).
 
 A replacement controller reconstructs an active remote agent-directory cache
 from the registered sandbox, including unsaved files. The remote directory,

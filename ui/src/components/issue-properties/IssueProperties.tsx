@@ -39,6 +39,8 @@ import { queryKeys } from "../../lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "../../lib/native-model-catalog";
 import { buildCompanyUserInlineOptions, buildCompanyUserLabelMap, buildCompanyUserProfileMap, isAgentTaskTarget } from "../../lib/company-members";
 import { ISSUE_OVERRIDE_ADAPTER_TYPES, type IssueModelLane } from "../../lib/issue-assignee-overrides";
+import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { useProjectOrder } from "../../hooks/useProjectOrder";
 import {
   getRecentAssigneeIds,
@@ -106,6 +108,14 @@ import {
   type WorkspaceRuntimeControlRequest,
 } from "../WorkspaceRuntimeControls";
 import { ExternalObjectRows } from "./external-object-rows";
+import {
+  IssueChannelRow,
+  IssueClaimLeaseRow,
+  IssueKvLabelsRow,
+  IssueProfileAttributionRow,
+  IssueResultSchemaRow,
+  type KvLabelMutationPayload,
+} from "./structured-task-rows";
 import {
   asRecord,
   compactRecord,
@@ -218,6 +228,14 @@ interface IssuePropertiesProps {
   sidePanelContentOnly?: boolean;
   /** Overrides the fetched Context row (Storybook fixtures); null hides it. */
   contextUsage?: import("react").ReactNode;
+  canEditKvLabels?: boolean;
+  onUpdateKvLabels?: (
+    payload: KvLabelMutationPayload,
+  ) =>
+    | Promise<{ kvLabels?: Record<string, string> } | void>
+    | { kvLabels?: Record<string, string> }
+    | void;
+  leaseNowMs?: number;
 }
 
 export interface IssuePropertiesDocumentDeepLink {
@@ -257,6 +275,9 @@ export function IssueProperties({
   documentDeepLink,
   sidePanelContentOnly = false,
   contextUsage,
+  canEditKvLabels = true,
+  onUpdateKvLabels,
+  leaseNowMs,
 }: IssuePropertiesProps) {
   const policyResult = useExecutionPolicy(issue.executionPolicy);
   const policyAvailable = policyResult.success;
@@ -757,8 +778,11 @@ export function IssueProperties({
   const assigneeAdapterType = assignee?.adapterType ?? null;
   const assigneeAdapterOverrides = issue.assigneeAdapterOverrides ?? null;
   const showAssigneeAdapterOptions = assigneeAdapterOverrides !== null;
+  const cloud = Boolean(useCloudInstance());
+  const harnessPolicy = useCloudHarnessPolicy();
   const supportsAssigneeOverrides = Boolean(
-    assigneeAdapterType && (ISSUE_OVERRIDE_ADAPTER_TYPES.has(assigneeAdapterType) || nativeCatalog),
+    assigneeAdapterType && (!cloud || harnessPolicy.isCloudHarnessAllowed(assigneeAdapterType, assignee?.adapterConfig))
+      && (ISSUE_OVERRIDE_ADAPTER_TYPES.has(assigneeAdapterType) || nativeCatalog),
   );
   const assigneeOverrideLane = overrideLane(assigneeAdapterOverrides);
   const assigneeOverrideAdapterConfig = asRecord(assigneeAdapterOverrides?.adapterConfig);
@@ -2467,6 +2491,14 @@ export function IssueProperties({
         >
           {labelsContent}
         </PropertyPicker>
+
+        <IssueChannelRow issue={issue} />
+
+        <IssueKvLabelsRow
+          issue={issue}
+          canEdit={canEditKvLabels}
+          onUpdateKvLabels={onUpdateKvLabels}
+        />
       </PropertySection>
 
       <PropertySection title="Relationships" streamlined={streamlinedPropertiesEnabled}>
@@ -2653,6 +2685,13 @@ export function IssueProperties({
       </PropertySection>
 
       <PropertySection title="Execution" streamlined={streamlinedPropertiesEnabled}>
+        <IssueClaimLeaseRow
+          issue={issue}
+          resolveAgentName={(id) => agentName(id)}
+          resolveUserName={(id) => actualUserLabel(id)}
+          nowMs={leaseNowMs}
+        />
+        <IssueResultSchemaRow issue={issue} />
         {/* Read-only: agents set the policy, the board does not. */}
         {reviewPolicyBadge ? (
           <PropertyRow label="Approvals">
@@ -2951,7 +2990,13 @@ export function IssueProperties({
       ) : null}
 
       <PropertySection title="About" streamlined={streamlinedPropertiesEnabled}>
-        {originatingActor ? (
+        {issue.createdByProfile?.trim() && !issue.createdByAgentId ? (
+          <IssueProfileAttributionRow
+            createdByProfile={issue.createdByProfile}
+            createdByUserId={issue.createdByUserId}
+            resolvedHumanLabel={creatorUserLabel ?? originatingUserProfile?.label ?? null}
+          />
+        ) : originatingActor ? (
           <PropertyRow label="Originating">
             {originatingActor.kind === "agent" ? (
               <Link
