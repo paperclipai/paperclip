@@ -75,6 +75,12 @@ export function AgentProviderConnection({
   managedAccount?: {
     defaultAccountDialog?: boolean;
     preparingEnvironment?: boolean;
+    draft?: {
+      method: "subscription" | "api";
+      setMethod: (method: "subscription" | "api") => void;
+      apiKey: string;
+      setApiKey: (key: string) => void;
+    };
     onOtherModels?: () => void;
     accountFields?: ReactNode;
     advancedProviders?: ReactNode;
@@ -118,7 +124,9 @@ export function AgentProviderConnection({
     setLoginPhase("preparing");
     setLoginRequested(false);
   };
-  const [methodChoice, setMethod] = useState<"subscription" | "api" | null>(managedAccount?.initialMethod === "api_key" ? "api" : managedAccount ? "subscription" : null);
+  const [localMethodChoice, setLocalMethod] = useState<"subscription" | "api" | null>(managedAccount?.initialMethod === "api_key" ? "api" : managedAccount ? "subscription" : null);
+  const methodChoice = managedAccount?.draft?.method ?? localMethodChoice;
+  const setMethod = managedAccount?.draft?.setMethod ?? setLocalMethod;
   const [advanced, setAdvanced] = useState(false);
   // Connections already selected the provider before showing this step.
   const [opened, setOpened] = useState(Boolean(advancedConnection || managedAccount));
@@ -128,7 +136,9 @@ export function AgentProviderConnection({
   const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null);
   const [loginPhase, setLoginPhase] = useState<"preparing" | "ready" | "waiting" | "connecting">("preparing");
   const phaseBeforeSubmit = useRef<"ready" | "waiting">("ready");
-  const [apiKey, setApiKey] = useState("");
+  const [localKey, setLocalKey] = useState("");
+  const apiKey = managedAccount?.draft?.apiKey ?? localKey;
+  const setApiKey = managedAccount?.draft?.setApiKey ?? setLocalKey;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [storedConnection, setStoredConnection] =
