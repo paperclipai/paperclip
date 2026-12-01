@@ -644,11 +644,16 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     await f.completion.completeRun({ ...f.input,
       session: { ...f.input.session, runtimeForAdapter: { sessionId: "old-thread", sessionDisplayId: "old-thread" }, previousSessionParams: { sessionId: "old-thread" } },
       adapterResult: { ...f.input.adapterResult, exitCode: null, timedOut: true, errorMessage: "Timed out", provider: "openai", biller: "openai", billingType: "api",
-        model: "gpt-6-sol", costUsd: null, usage: parsed.usage, usageBasis: parsed.usageBasis, usageSessionId: "fresh-thread" } });
+        model: "gpt-6-sol", costUsd: null, usage: parsed.usage, usageBasis: parsed.usageBasis, usageSessionId: "fresh-thread",
+        sessionId: undefined, sessionParams: undefined, sessionDisplayId: undefined } });
+    expect((await read(f.run.id))?.sessionIdAfter).toBe("old-thread");
     expect(await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, f.run.id))).toMatchObject([
       { inputTokens: 5_000_000, cachedInputTokens: 10_000_000, outputTokens: 500_000 },
     ]);
     expect(await read(f.run.id)).toMatchObject({ usageJson: { rawUsageSessionId: "fresh-thread" } });
+    const oldBaseline = await createHeartbeatRunState(db).resolveNormalizedUsageForSession({ agentId: f.agent.id, runId: randomUUID(), sessionId: "old-thread",
+      rawUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }, usageBasis: "session_cumulative" });
+    expect(oldBaseline.previousRawUsage).toMatchObject({ inputTokens: 4_000_000, outputTokens: 400_000 });
   });
 
   it.each([

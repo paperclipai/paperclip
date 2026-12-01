@@ -1298,8 +1298,8 @@ export function createHeartbeatRunState(db: Db) {
     const conditions = [
       eq(heartbeatRuns.agentId, agentId),
       or(
-        eq(heartbeatRuns.sessionIdAfter, sessionId),
-        and(isNull(heartbeatRuns.sessionIdAfter), sql`${heartbeatRuns.usageJson}->>'rawUsageSessionId' = ${sessionId}`),
+        sql`${heartbeatRuns.usageJson}->>'rawUsageSessionId' = ${sessionId}`,
+        and(sql`${heartbeatRuns.usageJson}->>'rawUsageSessionId' is null`, eq(heartbeatRuns.sessionIdAfter, sessionId)),
       )!,
       sql`(coalesce(${heartbeatRuns.usageJson}->'rawInputTokens', ${heartbeatRuns.usageJson}->'inputTokens', '0'::jsonb) > '0'::jsonb
         or coalesce(${heartbeatRuns.usageJson}->'rawCachedInputTokens', ${heartbeatRuns.usageJson}->'cachedInputTokens', '0'::jsonb) > '0'::jsonb
