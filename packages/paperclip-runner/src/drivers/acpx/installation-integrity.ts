@@ -1,7 +1,7 @@
 import { MAX_ACPX_RUNTIME_EXECUTABLE_BYTES, ACPX_PRIVATE_SNAPSHOT_ENV, createAcpxPrivateSnapshot, type AcpxPrivateSnapshot } from "./private-snapshot.js";
 import { packageModuleFormat, readPackageMetadata, type AcpxCommandFormat, type AcpxPackageJsonResolver, type AcpxPackageMetadata } from "./package-metadata.js";
 export type { AcpxCommandFormat, AcpxPackageJsonResolver, AcpxPackageMetadata } from "./package-metadata.js";
-import { collectDshProviderPackages, createDshPackageJsonResolver, DSH_MAX_DEPENDENCY_ANCESTORS, dshEntryPackageLinks, dshSnapshotPathSkipped, type DshPackageJsonResolver } from "./dsh-installation.js";
+import { collectDshProviderPackages, createDshPackageJsonResolver, DSH_LAUNCHER_DIGEST, DSH_MAX_DEPENDENCY_ANCESTORS, dshEntryPackageLinks, dshSnapshotPathSkipped, type DshPackageJsonResolver } from "./dsh-installation.js";
 import { withDshAdmissionDeadline } from "./dsh-admission.js";
 import { createNativeAcpxDistributionSnapshot, NATIVE_ACPX_BOOTSTRAP_NAME, readNativeAcpxDistributionEntries, type NativeAcpxDistributionInput } from "./native-distribution-integrity.js";
 export type { NativeAcpxDistributionInput } from "./native-distribution-integrity.js";
@@ -720,7 +720,7 @@ async function verifyQualifiedAcpxInstallationWithSignal(
   if (profile.agent === "grok" && (profile.agentServerPackage !== "builtin:grok-acp" || profile.agentServerVersion !== "1" || profile.agentRuntimePackage !== "native:grok" || profile.agentRuntimeVersion !== "1.0.13")) {
     throw new Error("Grok builtin profile identity mismatch");
   }
-  if (profile.agent === "dsh" && (profile.agentServerPackage !== "builtin:dsh-acp" || profile.agentServerVersion !== "1" || profile.agentRuntimePackage !== "@deepseek-ai/dsh" || profile.agentRuntimeVersion !== "0.2.1-rc.5")) {
+  if (profile.agent === "dsh" && (profile.agentServerPackage !== "builtin:dsh-acp" || profile.agentServerVersion !== "1" || profile.agentRuntimePackage !== "@deepseek-ai/dsh" || profile.agentRuntimeVersion !== "0.2.1-rc.5" || profile.commandDigest !== resolveQualifiedAcpxProfile("dsh", profile.qualificationModel).commandDigest)) {
     throw new Error("DSH builtin profile identity mismatch");
   }
   let serverPackageJsonPath: string | null = null;
@@ -775,7 +775,7 @@ async function verifyQualifiedAcpxInstallationWithSignal(
   await verifiedDirectory.handle.close();
   const command = await inspectCommand(
     commandPath,
-    profile.commandDigest,
+    profile.agent === "dsh" ? DSH_LAUNCHER_DIGEST : profile.commandDigest,
     profile.agent,
   );
 
@@ -889,10 +889,9 @@ async function verifyQualifiedAcpxInstallationWithSignal(
   });
   const serverDependencyAncestorCount = serverDependencyAncestors.length;
 
-  const commandDigest = command.digest;
   const commandIdentity = command.identity;
   return Object.freeze({
-    commandDigest,
+    commandDigest: profile.commandDigest,
     agentServerPackageJsonPath: serverPackageJsonPath,
     agentRuntimePackageJsonPath: runtimePackageJsonPath,
     async openCommand(options?: { signal?: AbortSignal }): Promise<VerifiedAcpxCommandLease> {
@@ -940,7 +939,7 @@ async function verifyQualifiedAcpxInstallationWithSignal(
         }
         const current = await inspectCommand(
           commandPath,
-          commandDigest,
+          command.digest,
           "provider",
         );
         if (!sameIdentity(current.identity, commandIdentity)) {

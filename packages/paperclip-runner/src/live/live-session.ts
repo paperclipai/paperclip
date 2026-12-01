@@ -18,7 +18,6 @@ import { codexToolAcceptsResult, isCodexSemanticTool, isRetainableCodexPayload, 
 import { validateCodexResultProposal } from "../mock-core/codex-runner.js";
 import {
   resolveQualifiedAcpxProfile,
-  isAcpxCandidateAgent,
   type QualifiedAcpxAgent,
   type QualifiedAcpxProfile,
 } from "../drivers/acpx/qualified-profiles.js";
@@ -805,7 +804,7 @@ export function assertCapabilityLiveSessionSnapshot(
     const unavailable = record(value);
     const turnId = text(unavailable.turnId);
     if (config.provider !== "acpx" || unavailable.agent !== config.acpxAgent
-      || !isAcpxCandidateAgent(text(unavailable.agent))
+      || !["pi", "cursor", "copilot", "dsh"].includes(text(unavailable.agent))
       || !turnId || turnId.length > 512 || unavailableTurnIds.has(turnId)
       || !text(unavailable.attemptId) || text(unavailable.attemptId).length > 512
       || !text(unavailable.observedAt)
@@ -1842,7 +1841,7 @@ export class CapabilityLiveSession {
       + (selectedWithReportedCost?.outputTokens ?? 0) === 0;
     const candidate = this.#config.acpxAgent;
     if (missingTokens && this.#config.provider === "acpx"
-      && isAcpxCandidateAgent(candidate)
+      && (candidate === "pi" || candidate === "cursor" || candidate === "copilot" || candidate === "dsh")
       && (candidate === "cursor" || this.#transportOptions.acpxCandidateProfile === candidate)) {
       // Native candidate wrappers can complete a turn without a usage receipt,
       // including entitlement-denied turns. Retain the actual result for the

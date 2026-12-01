@@ -4,7 +4,7 @@ import type {
   CapabilityLiveSessionSnapshot,
   CreateCapabilityLiveSessionInput,
 } from "../live/live-session.js";
-import { isAcpxCandidateAgent, type QualifiedAcpxAgent } from "../drivers/acpx/qualified-profiles.js";
+import { isAcpxProviderPolicyAgent, type QualifiedAcpxAgent } from "../drivers/acpx/qualified-profiles.js";
 import {
   estimateModelCostNanodollars,
   type EstimatedModelCost,
@@ -263,7 +263,7 @@ export function parseEvalSessionRequest(
     throw new Error("eval-session acpxAgent requires provider acpx");
   }
   const piThinkingLevel = resolvePiThinkingLevel(provider === "acpx" ? String(acpxAgent) : "", input.piThinkingLevel);
-  const candidate = isAcpxCandidateAgent(acpxAgent);
+  const candidate = isAcpxProviderPolicyAgent(acpxAgent);
   if (options.candidateProfile !== undefined && (provider !== "acpx" || acpxAgent !== options.candidateProfile || !candidate)) {
     throw new Error("--candidate-profile must match the request's registered candidate ACPX agent");
   }
@@ -401,7 +401,7 @@ export function evalSessionUsage(
     throw new Error("completed turn omitted usage accounting");
   }
   const candidate = snapshot.config?.provider === "acpx"
-    && isAcpxCandidateAgent(snapshot.config.acpxAgent);
+    && isAcpxProviderPolicyAgent(snapshot.config.acpxAgent);
   const codex = snapshot.config?.provider === "codex";
   const providerCostUnavailable = candidate || codex;
   let estimate: EstimatedModelCost | null;

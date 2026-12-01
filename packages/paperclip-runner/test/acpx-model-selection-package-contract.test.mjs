@@ -91,7 +91,7 @@ async function fixture(t, agent, behavior = {}) {
   };
 }
 
-for (const agent of ["codex", "cursor", "copilot", "pi"]) {
+for (const agent of ["codex", "cursor", "copilot", "pi", "dsh"]) {
   test(`${agent}: an advertised exact model reaches the provider unchanged on startup and reconnect`, { timeout: 10_000 }, async t => {
     const f = await fixture(t, agent, { model: advertisedModel });
     const first = await f.open();

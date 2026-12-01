@@ -88,7 +88,7 @@ const blocking = (result: AdapterEnvironmentTestResult) =>
   result.status === "fail" ||
   result.checks.some((check) => check.code === ADAPTER_AUTH_MISSING_CHECK_CODE);
 
-const ACP_RUNNER_PROVIDERS = new Set(["claude", "grok", "copilot", "pi", "antigravity", "dsh"]);
+const ACP_RUNNER_PROVIDERS = new Set(["claude", "grok", "copilot", "pi", "antigravity", "kimi", "dsh"]);
 function isAcpRunnerProvider(provider: string): boolean {
   return ACP_RUNNER_PROVIDERS.has(provider);
 }

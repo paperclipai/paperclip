@@ -1121,7 +1121,7 @@ describe("Codex ACPX runtime adapter", () => {
     options.profile = resolveQualifiedAcpxProfile("dsh", "deepseek-v4-flash");
     options.launchEnvironment = { DSH_HOME: "/runtime/dsh-home", DSH_PERMISSION_MODE: "workspace-write" };
 
-    await openCodexAcpxRuntime(options, {
+    await openQualifiedAcpxRuntime(options, {
       createRegistry: ({ overrides }) => {
         expect(overrides).toEqual({ dsh: ["paperclip-verified-acpx-command", "acp"] });
         return registry();

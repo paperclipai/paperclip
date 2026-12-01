@@ -16,7 +16,7 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../contracts/runtime-context.js";
 import { projectCapabilityDevtools } from "../devtools/index.js";
-import { resolveQualifiedAcpxProfile, isAcpxCandidateAgent } from "../drivers/acpx/qualified-profiles.js";
+import { resolveQualifiedAcpxProfile, isAcpxProviderPolicyAgent } from "../drivers/acpx/qualified-profiles.js";
 import { PAPERCLIP_RUNNER_BUILD_METADATA } from "../evals/build-metadata.js";
 import { projectCapabilityIssueThread } from "../issue-thread/live-projection.js";
 import {
@@ -319,7 +319,7 @@ export function boundedEvalSessionUsage(
   }
   const candidate = request.provider === "acpx"
     && request.acpxAgent !== undefined
-    && isAcpxCandidateAgent(request.acpxAgent)
+    && isAcpxProviderPolicyAgent(request.acpxAgent)
     && turn.snapshot.config.provider === "acpx"
     && turn.snapshot.config.acpxAgent === request.acpxAgent;
   const measuredTurns = new Set(turn.snapshot.usageLedger?.map((entry) => entry.turnId));

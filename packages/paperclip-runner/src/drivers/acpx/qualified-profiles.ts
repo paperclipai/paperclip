@@ -8,10 +8,10 @@ export type QualifiedAcpxAgent = NativeAcpxAgent;
 export type AcpxCandidateAgent = "pi" | "cursor" | "copilot" | "antigravity" | "kimi" | "dsh";
 export type AcpxProviderPolicyAgent = "pi" | "cursor" | "copilot" | "kimi" | "dsh";
 export function isAcpxCandidateAgent(agent: string | undefined): agent is AcpxCandidateAgent {
-  return agent === "pi" || agent === "cursor" || agent === "copilot" || agent === "antigravity" || agent === "dsh";
+  return agent === "pi" || agent === "cursor" || agent === "copilot" || agent === "kimi" || agent === "antigravity" || agent === "dsh";
 }
 export function isAcpxProviderPolicyAgent(agent: string | undefined): agent is AcpxProviderPolicyAgent {
-  return agent === "pi" || agent === "cursor" || agent === "copilot" || agent === "dsh";
+  return agent === "pi" || agent === "cursor" || agent === "copilot" || agent === "kimi" || agent === "dsh";
 }
 
 export interface AcpxReleaseProfile {

@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { packageModuleFormat, readPackageMetadata, type AcpxCommandFormat as DshCommandFormat, type AcpxPackageMetadata as DshPackageMetadata } from "./package-metadata.js";
 import type { QualifiedAcpxProfile } from "./qualified-profiles.js";
 
+export const DSH_LAUNCHER_DIGEST = "sha256:09f0bf673d8bd3893958eb1f23b9a0b6f9cde31f0d33ac120cb3b65b3b1b4b3b";
 export const DSH_MAX_DEPENDENCY_ANCESTORS = 2_048;
 
 export function dshSnapshotPathSkipped(source: string, packageRoot: string): boolean {

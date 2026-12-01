@@ -38,7 +38,7 @@ const generate = (root, ...args) => spawnSync(process.execPath, [join(root, "scr
 
 test("every profile declares how its digest attests the upstream release", async () => {
   assert.deepEqual(Object.keys(ACPX_RELEASE_ATTESTATIONS).sort(), Object.keys(manifest.profiles).sort());
-  assert.deepEqual(COMPUTED.sort(), ["antigravity", "copilot", "cursor", "grok", "kimi", "pi"]);
+  assert.deepEqual(COMPUTED.sort(), ["antigravity", "copilot", "cursor", "dsh", "grok", "kimi", "pi"]);
   for (const agent of COMPUTED) {
     assert.equal(manifest.profiles[agent].commandDigest, (await acpxReleaseAttestation(agent, packageRoot)).commandDigest, agent);
   }

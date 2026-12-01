@@ -90,6 +90,7 @@ export async function probeAcpxKimiInstallation(model: string): Promise<void> {
   const installation = await verifyAcpxProfileInstallation(resolveQualifiedAcpxProfile("kimi", model));
   await (await installation.openCommand()).close();
 }
+
 export async function probeAcpxDshInstallation(model: string): Promise<void> {
   const installation = await verifyAcpxProfileInstallation(resolveQualifiedAcpxProfile("dsh", model));
   await (await installation.openCommand()).close();

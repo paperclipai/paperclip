@@ -2523,6 +2523,7 @@ mod mode_tests {
         let mut config = config();
         config.agent = "dsh".to_owned();
         config.model = "deepseek-v4-flash".to_owned();
+        config.mode = None;
         config.validate().unwrap();
     }
 
