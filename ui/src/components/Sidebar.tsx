@@ -26,7 +26,7 @@ import {
   GanttChartSquare,
   LayoutGrid,
   Users,
-  Compass, UsersRound } from "lucide-react";
+  Compass, Hash, UsersRound } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { SidebarSection } from "./SidebarSection";
@@ -222,6 +222,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
             <SidebarNavItem to="/board-chat" label="Conference Room" icon={MessagesSquare} />
           ) : null}
           <SidebarNavItem to="/rooms" label="Rooms" icon={UsersRound} />
+          <SidebarNavItem to="/channels" label="Channels" icon={Hash} />
         </div>
 
         <SidebarSection label="Work" collapsible={{ open: workOpen, onOpenChange: setWorkOpen }}>

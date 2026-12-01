@@ -13,6 +13,14 @@ import {
 import { Router } from "express";
 import { createIdeaSchema, updateIdeaSchema, updateIdeaGuidanceSchema } from "@paperclipai/shared";
 import { createAgentRoomSchema, updateAgentRoomSchema, postAgentRoomMessageSchema } from "@paperclipai/shared";
+import {
+  createChannelSchema,
+  updateChannelSchema,
+  createChannelThreadSchema,
+  updateChannelThreadSchema,
+  updateChannelThreadStateSchema,
+  postChannelThreadMessageSchema,
+} from "@paperclipai/shared";
 import { listStandupsQuerySchema, postStandupSchema, scheduleStandupsSchema, EXTERNAL_INBOX_ACTION_KINDS } from "@paperclipai/shared";
 import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema } from "@paperclipai/shared";
 import { z } from "zod";
@@ -7763,6 +7771,158 @@ registry.registerPath({
   tags: ["agent-rooms"],
   summary: "Post a message in an agent room",
   request: { params: roomParams, body: jsonBody(postAgentRoomMessageSchema) },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+// ─── Channels ────────────────────────────────────────────────────────────────
+
+const channelCompanyParams = z.object({ companyId: z.string() });
+const channelParams = z.object({ id: z.string() });
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/channels",
+  tags: ["channels"],
+  summary: "List the company's channels",
+  request: { params: channelCompanyParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/channels",
+  tags: ["channels"],
+  summary: "Create a channel",
+  request: { params: channelCompanyParams, body: jsonBody(createChannelSchema) },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/channels/{id}",
+  tags: ["channels"],
+  summary: "Get a channel",
+  request: { params: channelParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/api/channels/{id}",
+  tags: ["channels"],
+  summary: "Update a channel",
+  request: { params: channelParams, body: jsonBody(updateChannelSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/channels/{id}",
+  tags: ["channels"],
+  summary: "Delete a channel",
+  request: { params: channelParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/channels/{id}/join",
+  tags: ["channels"],
+  summary: "Join a channel",
+  request: { params: channelParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/channels/{id}/leave",
+  tags: ["channels"],
+  summary: "Leave a channel",
+  request: { params: channelParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/channels/{id}/agents",
+  tags: ["channels"],
+  summary: "List the agents people can mention in a channel",
+  request: { params: channelParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/channel-threads",
+  tags: ["channels"],
+  summary: "List channel threads for one channel, or the unread or saved view",
+  request: {
+    params: channelCompanyParams,
+    query: z.object({ channelId: z.string().optional(), view: z.enum(["unread", "saved"]).optional() }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/channel-threads/read-all",
+  tags: ["channels"],
+  summary: "Mark all channel threads read",
+  request: { params: channelCompanyParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/channels/{id}/threads",
+  tags: ["channels"],
+  summary: "Start a thread in a channel",
+  request: { params: channelParams, body: jsonBody(createChannelThreadSchema) },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/channel-threads/{id}",
+  tags: ["channels"],
+  summary: "Get a channel thread with its messages",
+  request: { params: channelParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/api/channel-threads/{id}",
+  tags: ["channels"],
+  summary: "Update a channel thread",
+  request: { params: channelParams, body: jsonBody(updateChannelThreadSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/channel-threads/{id}",
+  tags: ["channels"],
+  summary: "Delete a channel thread",
+  request: { params: channelParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/channel-threads/{id}/state",
+  tags: ["channels"],
+  summary: "Set the viewer's read, saved and muted state for a channel thread",
+  request: { params: channelParams, body: jsonBody(updateChannelThreadStateSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/channel-threads/{id}/messages",
+  tags: ["channels"],
+  summary: "Post a message in a channel thread",
+  request: { params: channelParams, body: jsonBody(postChannelThreadMessageSchema) },
   responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
