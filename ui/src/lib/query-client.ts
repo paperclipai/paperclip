@@ -104,6 +104,16 @@ export function reconnectDelayFor(failureCount: number, error: unknown): number 
 /** A successful response whose expected state has not arrived yet. */
 export class QueryNotReadyError extends Error {}
 
+/**
+ * A successful read that found a state the user must resolve, such as another
+ * active sign-in. It carries status 409, so it classifies as a conflict: the
+ * page shows its message, a retry would read the same state, and it is not a
+ * Sentry event.
+ */
+export class QueryStateConflictError extends Error {
+  readonly status = 409;
+}
+
 /** Query errors worth a Sentry event: not outages, not denials or missing items. */
 export function shouldReportQueryError(error: unknown): boolean {
   return !(error instanceof QueryNotReadyError) && classifyError(error) === "unknown";

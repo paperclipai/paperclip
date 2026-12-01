@@ -2858,9 +2858,6 @@ export {
   getEnvironmentCapabilities,
   environmentSupportsLoginPty,
   environmentLoginRequiresAgent,
-  isPluginEnvironmentLoginAdapter,
-  pluginEnvironmentLoginReadsCredential,
-  PLUGIN_ENVIRONMENT_LOGIN_ADAPTER_TYPES,
   getAdapterEnvironmentSupport,
   isEnvironmentDriverSupportedForAdapter,
   isSandboxProviderSupportedForAdapter,
@@ -2868,6 +2865,14 @@ export {
   supportedEnvironmentDriversForAdapter,
   supportedSandboxProvidersForAdapter,
 } from "./environment-support.js";
+
+export {
+  ADAPTER_LOGIN_CREDENTIAL_SOURCE,
+  adapterLoginCommandKey,
+  adapterLoginTypes,
+  isAdapterLoginCommandKey,
+} from "./adapter-login.js";
+export type { AdapterLoginCommandKey } from "./adapter-login.js";
 
 export type {
   AdapterEnvironmentSupport,
@@ -3187,3 +3192,4 @@ export * from "./agent-setup-progress.js";
 export { antigravitySwarmAvailable, antigravitySwarmWorkModeAllows, isAntigravityAgent, parseLeadingUserCommand, SWARM_REQUEST_MAX_CHARS, type LeadingUserCommand } from "./leading-user-command.js";
 export * from "./cloud-inference.js";
 export * from "./upstream-failure-codes.js";
+export * from "./headless/index.js";

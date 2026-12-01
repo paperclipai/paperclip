@@ -1164,18 +1164,18 @@ export interface PluginLoginPtyInputParams {
   data: string;
 }
 
-/** Read the fixed Codex result of a bound login allocation; never an arbitrary path. */
+/** Read the fixed result of a bound login allocation; never an arbitrary path. */
 export interface PluginLoginPtyReadCredentialParams {
   driverKey: string;
   companyId: string;
   environmentId: string;
   providerLeaseId: string;
-  loginCommandKey: "codex";
+  loginCommandKey: PluginLoginCommandKey;
 }
 
 export interface PluginLoginPtyReadCredentialResult {
-  kind: "codex-auth-json";
-  authJson: string;
+  kind: "auth-file";
+  content: string;
 }
 
 /** The stop request. It carries the worker session identifier. */

@@ -1358,6 +1358,35 @@ describe("PaperclipRunnerToolAuthority", () => {
     ).rejects.toThrow("paperclip_runner_tool_idempotency_conflict");
   });
 
+  it("honors the revision limit and returns a read too large to journal as a small named tool error", async () => {
+    // A Sentry case document accumulates many large revisions. Its full
+    // history once exceeded the PRP command bound, so the run disconnected
+    // and restart recovery reran the same read and failed the run.
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    let baseRevisionId: string | null = null;
+    for (let revision = 1; revision <= 5; revision += 1) {
+      const written = await authority.execute({ tool: "write_document", callId: `history-${revision}`, arguments: {
+        idempotencyKey: `history-${revision}`, key: "large-history", title: "Case", baseRevisionId,
+        body: `Revision ${revision}\n${"evidence ".repeat(18_000)}`, changeSummary: `Revision ${revision}`,
+      } }) as { document: { latestRevisionId: string } };
+      baseRevisionId = written.document.latestRevisionId;
+    }
+
+    const latest = await authority.execute({ tool: "list_document_revisions", callId: "latest-revision",
+      arguments: { key: "large-history", limit: 1 } }) as { revisions: Array<{ revisionNumber: number }> };
+    expect(latest.revisions.map(revision => revision.revisionNumber)).toEqual([5]);
+    const recent = await authority.execute({ tool: "list_document_revisions", callId: "recent-revisions",
+      arguments: { key: "large-history", limit: 2 } }) as { revisions: Array<{ revisionNumber: number }> };
+    expect(recent.revisions.map(revision => revision.revisionNumber)).toEqual([5, 4]);
+
+    const oversized = { tool: "list_document_revisions", callId: "whole-history", arguments: { key: "large-history" } };
+    await expect(authority.execute(oversized)).rejects.toThrow(/^paperclip_runner_read_result_too_large: The list_document_revisions result is \d+ bytes/);
+    const recovered = await authority.recover(oversized);
+    expect(recovered).toMatchObject({ isError: true, result: { success: false,
+      contentItems: [{ type: "inputText", text: expect.stringContaining("paperclip_runner_read_result_too_large") }] } });
+    expect(Buffer.byteLength(JSON.stringify(recovered))).toBeLessThan(1_000);
+  });
+
   it("settles a write_document a restart orphaned from its transactional receipt, applying it at most once", async () => {
     // A restart can cut a write_document callback after the runner journaled
     // its input but before any result was saved. The revision and its receipt

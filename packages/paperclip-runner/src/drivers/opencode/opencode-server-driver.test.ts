@@ -38,6 +38,7 @@ import {
   OpenCodeServerDriver,
   openCodeServerDriverInternals,
 } from "./opencode-server-driver.js";
+import { harnessStateSessionDirectoryName } from "../harness-state-directory.js";
 
 const upstreamTransport = vi.hoisted(() => ({ endpoint: "", urls: [] as string[] }));
 vi.mock("node:https", async importOriginal => {
@@ -327,6 +328,82 @@ describe("OpenCodeServerDriver", () => {
       expect(persisted).not.toContain(value);
       expect(persisted).not.toContain(JSON.stringify(value).slice(1, -1));
     }
+  });
+
+  it("keeps the session store in the harness state directory and reopens from it", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-opencode-harness-state-")));
+    roots.push(root);
+    const [runtimeDirectory, harnessStateDirectory, workspace] = ["runtime", "state", "workspace"].map(name => join(root, name));
+    await Promise.all([runtimeDirectory, harnessStateDirectory, workspace].map(path => mkdir(path)));
+    const options = { model: "openrouter/test-model", command: fixture, runtimeDirectory, environment: { PATH: process.env.PATH } };
+    const driver = new OpenCodeServerDriver({ ...options, harnessStateDirectory });
+    const session = await driver.openSession({ runId: "state", normalizedSessionId: "state/1", workingDirectory: workspace });
+    const data = join(harnessStateDirectory, "opencode", harnessStateSessionDirectoryName("state/1"), "data");
+    const sessionRoot = join(runtimeDirectory, "state_1");
+    const snapshot = await session.snapshot();
+    try {
+      expect(snapshot.harnessStateDirectory).toBe(harnessStateDirectory);
+      expect(JSON.parse(await readFile(join(data, "fake-environment.json"), "utf8")).configHome).toBe(join(sessionRoot, "config"));
+      for (const path of [join(harnessStateDirectory, "opencode"), dirname(data), data]) expect((await stat(path)).mode & 0o777).toBe(0o700);
+      await expect(stat(join(sessionRoot, "data"))).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await readFile(join(dirname(data), "workspace"), "utf8")).toBe(`${workspace}\n`);
+      await expect(stat(join(sessionRoot, "workspace"))).rejects.toMatchObject({ code: "ENOENT" });
+      expect(JSON.parse(await readFile(join(data, "fake-session.json"), "utf8"))).toMatchObject({ id: snapshot.providerSessionId });
+    } finally {
+      await session.close({ reason: "test" });
+    }
+    const recover = () => new OpenCodeServerDriver({ ...options, harnessStateDirectory }).recoverSession!(snapshot);
+    // A changed, cleared or newly set directory names another store; recovery
+    // refuses it before reading, and the saved store stays untouched.
+    const moved = join(root, "moved");
+    await mkdir(moved);
+    for (const [saved, configured] of [
+      [harnessStateDirectory, moved],
+      [harnessStateDirectory, undefined],
+      [undefined, harnessStateDirectory],
+    ] as const) {
+      const { harnessStateDirectory: _saved, ...rest } = snapshot;
+      const driver = new OpenCodeServerDriver({ ...options, ...(configured === undefined ? {} : { harnessStateDirectory: configured }) });
+      expect(await driver.recoverSession!({ ...rest, ...(saved === undefined ? {} : { harnessStateDirectory: saved }) })).toEqual({
+        recovered: false,
+        reason: "persisted OpenCode session keeps its state in a different harness state directory",
+        failureClass: "provider_attach_refused",
+      });
+    }
+    expect(await readdir(moved)).toEqual([]);
+    await rm(runtimeDirectory, { recursive: true });
+    await rm(join(data, "fake-environment.json"));
+    const recovered = await recover();
+    expect(recovered).toMatchObject({ recovered: true });
+    await expect(recovered.session!.read!()).resolves.toMatchObject({ sessionId: snapshot.providerSessionId });
+    await recovered.session!.close({ reason: "test" });
+    expect(JSON.parse(await readFile(join(data, "fake-environment.json"), "utf8")).configHome).toBe(join(sessionRoot, "config"));
+    await expect(stat(join(sessionRoot, "data"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    await rm(join(data, "fake-session.json"));
+    expect(await recover()).toMatchObject({ recovered: false });
+    await rm(dirname(data), { recursive: true });
+    expect(await recover()).toMatchObject({ recovered: false });
+
+    await symlink(harnessStateDirectory, join(root, "linked"));
+    for (const [value, message] of [[join(root, "linked"), "physical path"], ["state", "absolute normalized"], [root, "overlap"]]) {
+      await expect(new OpenCodeServerDriver({ ...options, harnessStateDirectory: value })
+        .openSession({ runId: "bad", normalizedSessionId: "bad", workingDirectory: workspace })).rejects.toThrow(message);
+    }
+    // Ids that normalize to the same runtime name keep separate durable stores.
+    const shared = new OpenCodeServerDriver({ ...options, harnessStateDirectory });
+    for (const [id, cwd] of [["task:a", workspace], ["task_a", join(root, "other")]] as const) {
+      await mkdir(cwd, { recursive: true });
+      await (await shared.openSession({ runId: id, normalizedSessionId: id, workingDirectory: cwd })).close({ reason: "test" });
+    }
+    const storeOf = (id: string) => join(harnessStateDirectory, "opencode", harnessStateSessionDirectoryName(id), "workspace");
+    expect(await readFile(storeOf("task:a"), "utf8")).toBe(`${workspace}\n`);
+    expect(await readFile(storeOf("task_a"), "utf8")).toBe(`${join(root, "other")}\n`);
+    const plain = await new OpenCodeServerDriver(options).openSession({ runId: "plain", normalizedSessionId: "plain", workingDirectory: workspace });
+    expect(await plain.snapshot()).not.toHaveProperty("harnessStateDirectory");
+    await plain.close({ reason: "test" });
+    await stat(join(runtimeDirectory, "plain", "data", "fake-environment.json"));
+    await expect(stat(join(harnessStateDirectory, "opencode", "plain"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("preserves empty arrays in traces when all configured bindings are runtime-owned", async () => {
@@ -3665,13 +3742,25 @@ describe("OpenCodeServerDriver", () => {
     const opened = new Promise<void>(resolve => { streamOpened = resolve; });
     let serverPid: number | undefined;
     let eventRequests = 0;
+    // A fake cgroup v2 tree: the kernel records the kill as a new oom_kill.
+    const procRoot = join(root, "proc");
+    const cgroupRoot = join(root, "cgroup");
+    const memoryEvents = (oomKills: number) => `oom 0\noom_kill ${oomKills}\n`;
     const refused = () => new TypeError("fetch failed", {
       cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1"), { code: "ECONNREFUSED" }),
     });
     const driver = new OpenCodeServerDriver({
       model: "openrouter/deepseek/deepseek-v4-flash-0731", runtimeDirectory: root, command: fixture,
       environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" },
-      onSpawn: async ({ pid }) => { serverPid = pid; },
+      memoryKillProbe: { procRoot, cgroupRoot },
+      onSpawn: async ({ pid }) => {
+        serverPid = pid;
+        await mkdir(join(procRoot, String(pid)), { recursive: true });
+        await mkdir(join(cgroupRoot, "init.scope"), { recursive: true });
+        await writeFile(join(procRoot, String(pid), "cgroup"), "0::/init.scope\n");
+        await writeFile(join(cgroupRoot, "memory.max"), "8589934592\n");
+        await writeFile(join(cgroupRoot, "init.scope", "memory.events"), memoryEvents(0));
+      },
       // Own the event stream so the fixture cannot finish the turn on its own,
       // then report the refused reconnects a dead server produces.
       fetch: async (input, init) => {
@@ -3687,6 +3776,7 @@ describe("OpenCodeServerDriver", () => {
       const events = collectTurnEvents(session.events());
       const turn = await session.startTurn({ message: { role: "user", text: "install dependencies" } });
       await opened;
+      await writeFile(join(cgroupRoot, "init.scope", "memory.events"), memoryEvents(1));
       process.kill(serverPid!, "SIGKILL");
       stream.error(refused());
       const observed = await events;
@@ -3699,12 +3789,15 @@ describe("OpenCodeServerDriver", () => {
           providerTerminalObserved: false,
           error: {
             code: "opencode_server_exited",
-            opencodeFailure: { kind: "server_exited", signal: "SIGKILL", connectionError: "ECONNREFUSED" },
+            opencodeFailure: { kind: "server_exited", signal: "SIGKILL", connectionError: "ECONNREFUSED", memoryKill: "observed" },
           },
         },
       });
       const diagnostic = observed.find(event => event.eventType === "harness.diagnostic" && event.payload.code === "opencode_sse_failed");
-      expect(diagnostic?.payload.failure).toEqual({ kind: "server_exited", signal: "SIGKILL", connectionError: "ECONNREFUSED" });
+      expect(diagnostic?.payload.failure).toEqual({
+        kind: "server_exited", signal: "SIGKILL", connectionError: "ECONNREFUSED",
+        memoryKill: "observed", memoryLimitBytes: 8_589_934_592,
+      });
       expect(eventRequests).toBe(4);
     } finally {
       await session.close({ reason: "test complete" });

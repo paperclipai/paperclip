@@ -164,4 +164,15 @@ describe("workspace provider call failures", () => {
     expect(escalated.body).toContain("Saved workspace storage no longer matches this workspace");
     expect(escalated.body).toContain("after 2 tries");
   });
+
+  it("names pending project storage without claiming a retry that recovery did not schedule", () => {
+    const notice = buildStrandedRecoveryEscalationNotice({
+      recoveryActionId: id(12),
+      recoveryOwner: null,
+      sourceRun: { id: id(13), status: "failed", errorCode: "workspace_storage_pending" },
+    });
+    expect(JSON.stringify(notice.presentation)).toContain("Project storage was still being prepared");
+    expect(notice.body).toContain("no agent work started");
+    expect(notice.body).not.toMatch(/retried automatically|tries again automatically/);
+  });
 });
