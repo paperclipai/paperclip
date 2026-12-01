@@ -318,7 +318,11 @@ export function FeedbackDialogContent({ onClose }: { onClose: () => void }) {
               disabled={sending}
               className="flex h-8 items-center gap-2 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             >
-              {sending ? "Sending…" : "Send"}
+              {sending
+                ? files.length
+                  ? `Uploading ${files.length === 1 ? "image" : `${files.length} images`}…`
+                  : "Sending…"
+                : "Send"}
               <kbd className="font-sans text-xs opacity-70">⌘↵</kbd>
             </button>
           </div>
