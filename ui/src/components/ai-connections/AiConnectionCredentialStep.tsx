@@ -87,7 +87,8 @@ function SubscriptionConnectionStep({ defaultAccountDialog, onOtherModels, advan
     const rows = envs.data ?? [];
     const catalog = new Map(rows.map(env => [env.id, env]));
     const choices = new Map(Object.entries(caps.data?.pluginLoginTargets ?? {}).map(([plugin, targets]) =>
-      [plugin, pluginLoginChoices(targets, loginAdapter ?? "")]));
+      [plugin, pluginLoginChoices(targets, loginAdapter ?? "",
+        { ownEnvironmentId: loginAgentId ? suppliedEnvironmentId ?? settings.data?.defaultEnvironmentId : null })]));
     const loginEnvironments = rows.filter(env => {
       if (env.status !== "active") return false;
       if (env.driver === "local") return true;
@@ -96,7 +97,7 @@ function SubscriptionConnectionStep({ defaultAccountDialog, onOtherModels, advan
       return Boolean(loginAdapter && (!preferred || preferred.has(env.id)) && environmentSupportsLoginPty(env, caps.data, loginAdapter));
     });
     return { catalog, choices, loginEnvironments };
-  }, [envs.data, caps.data, loginAdapter]);
+  }, [envs.data, caps.data, loginAdapter, loginAgentId, suppliedEnvironmentId, settings.data?.defaultEnvironmentId]);
   const requestedEnvironment = catalog.get(environmentId ?? "");
   const key = requestedEnvironment?.driver === "plugin" && (requestedEnvironment.pluginDriver ?? requestedEnvironment.config).pluginKey;
   const preferred = loginAdapter && typeof key === "string" ? choices.get(key) : undefined;

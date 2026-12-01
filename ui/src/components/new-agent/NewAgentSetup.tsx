@@ -33,7 +33,7 @@ import type {
 import { ADAPTER_AUTH_MISSING_CHECK_CODE, preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { agentsApi } from "@/api/agents";
-import { useAgentComputerLogin } from "@/lib/agent-computer-login";
+import { agentComputerHostsLogin, useAgentComputerLogin } from "@/lib/agent-computer-login";
 import { ApiError } from "@/api/client";
 import { adaptersApi } from "@/api/adapters";
 import { environmentsApi } from "@/api/environments";
@@ -371,7 +371,10 @@ function Setup({
       && transition.environmentId === environmentId && transition.runner === defaultRunner) return;
     resetTest();
   }, [companyId, environmentId, runner === "auto" ? defaultRunner : undefined]);
-  const loginHostId = preferredLoginEnvironmentId(environment, connectionAdapter ?? adapterType, caps.data?.pluginLoginTargets);
+  const ownLoginComputerReady = created && !environmentSaving &&
+    agentComputerHostsLogin(created, environmentId, settings.data?.defaultEnvironmentId ?? null);
+  const loginHostId = preferredLoginEnvironmentId(environment, connectionAdapter ?? adapterType, caps.data?.pluginLoginTargets,
+    { ownEnvironmentId: ownLoginComputerReady ? environmentId : null });
   const loginHost = envs.data?.find(env => env.id === loginHostId);
   const loginOnComputer = environmentLoginRequiresAgent(loginHost, caps.data);
   const canLogin = environmentSupportsLoginPty(loginHost, caps.data, connectionAdapter ?? adapterType);

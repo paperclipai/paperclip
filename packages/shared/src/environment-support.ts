@@ -214,15 +214,17 @@ export function getEnvironmentCapabilities(
   };
 }
 
+type LoginComputerChoice = { ownEnvironmentId?: string | null; allowAutomatic?: boolean };
+
 /** Eligible environments of the first usable driver, indexed for environment pickers. */
-export function pluginLoginChoices(targets: PluginLoginTarget[], adapter: string, computerEnvironmentId?: string | null): Set<string> {
+export function pluginLoginChoices(targets: PluginLoginTarget[], adapter: string, computer?: LoginComputerChoice): Set<string> {
   const choices = new Set<string>();
   let driver: string | undefined;
   for (const target of targets) {
     if (driver && target.driverKey !== driver) break;
     if (!target.loginAdapters.includes(adapter)) continue;
     if (target.automaticComputerAvailable !== undefined &&
-        !(computerEnvironmentId === undefined ? target.automaticComputerAvailable : target.environmentId === computerEnvironmentId)) continue;
+        target.environmentId !== computer?.ownEnvironmentId && (computer?.allowAutomatic === false || !target.automaticComputerAvailable)) continue;
     driver = target.driverKey;
     choices.add(target.environmentId);
   }
@@ -232,14 +234,14 @@ export function pluginLoginChoices(targets: PluginLoginTarget[], adapter: string
 /** Resolve only the login transport. Keep the selected environment on ties within one driver. */
 export function preferredLoginEnvironmentId(
   environment: { id: string; driver: string; config: Record<string, unknown> } & Pick<Environment, "pluginDriver"> | null | undefined,
-  adapter: string, preferences?: EnvironmentCapabilities["pluginLoginTargets"], computerEnvironmentId?: string | null,
+  adapter: string, preferences?: EnvironmentCapabilities["pluginLoginTargets"], computer?: LoginComputerChoice,
 ): string | null {
   if (!environment) return null;
   if (environment.driver !== "plugin" || !adapterLoginCommandKey(adapter)) return environment.id;
   const key = (environment.pluginDriver ?? environment.config)?.pluginKey;
   const targets = typeof key === "string" ? preferences?.[key] : undefined;
   if (!Array.isArray(targets)) return environment.id;
-  const choices = pluginLoginChoices(targets, adapter, computerEnvironmentId);
+  const choices = pluginLoginChoices(targets, adapter, computer);
   return choices.has(environment.id) ? environment.id : choices.values().next().value ?? null;
 }
 

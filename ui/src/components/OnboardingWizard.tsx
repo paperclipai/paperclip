@@ -1238,7 +1238,35 @@ function OnboardingWizardInner({
       effectiveOnboardingOpen &&
       step === 4,
   });
-  const loginHostId = preferredLoginEnvironmentId(resolvedLoginEnvironment, adapterType, loginEnvironmentCapabilities?.pluginLoginTargets);
+  // A newly prepared draft can host its own login before the cached company availability includes it.
+  const ownLoginCandidate = environmentLoginRequiresAgent(resolvedLoginEnvironment, loginEnvironmentCapabilities) &&
+    environmentSupportsLoginPty(resolvedLoginEnvironment, loginEnvironmentCapabilities, adapterType) &&
+    preferredLoginEnvironmentId(resolvedLoginEnvironment, adapterType, loginEnvironmentCapabilities?.pluginLoginTargets,
+      { ownEnvironmentId: resolvedLoginEnvironmentId, allowAutomatic: false }) === resolvedLoginEnvironmentId;
+  const agentSettledOnChoice = (agent: Pick<Agent, "adapterType" | "adapterConfig">) =>
+    agentHarnessType(agent.adapterType, agent.adapterConfig) === adapterType
+    && (!model.trim() || agent.adapterConfig?.model === model.trim());
+  const loginAgentId = createdAgentId ?? setupAgentId;
+  const loginAgentQuery = useQuery({
+    queryKey: queryKeys.agents.detail(loginAgentId ?? "none"),
+    queryFn: () => agentsApi.get(loginAgentId!, createdCompanyId!),
+    enabled: ownLoginCandidate && Boolean(loginAgentId) && credentialMode !== "api"
+      && effectiveOnboardingOpen && step === 4,
+    refetchInterval: (query) => {
+      const agent = query.state.data;
+      if (query.state.status === "error") return false;
+      const instanceDefault = instanceSettingsForLogin?.defaultEnvironmentId ?? null;
+      return agent && (agent.lifecycleError || (agentSettledOnChoice(agent)
+        && (agentComputerHostsLogin(agent, resolvedLoginEnvironmentId, instanceDefault)
+          || agentComputerAwaitsHire(agent, resolvedLoginEnvironmentId, instanceDefault)))) ? false : 500;
+    },
+  });
+  const loginAgent = loginAgentQuery.data?.id === loginAgentId ? loginAgentQuery.data : null;
+  const loginAgentSettled = Boolean(loginAgent && agentSettledOnChoice(loginAgent));
+  const ownLoginComputerReady = loginAgent && loginAgentSettled &&
+    agentComputerHostsLogin(loginAgent, resolvedLoginEnvironmentId, instanceSettingsForLogin?.defaultEnvironmentId ?? null);
+  const loginHostId = preferredLoginEnvironmentId(resolvedLoginEnvironment, adapterType, loginEnvironmentCapabilities?.pluginLoginTargets,
+    { ownEnvironmentId: ownLoginComputerReady ? resolvedLoginEnvironmentId : null });
   const loginHost = loginEnvironmentList.find(env => env.id === loginHostId);
   const loginProviderSupportsPty = environmentSupportsLoginPty(
     loginHost,
@@ -1286,26 +1314,6 @@ function OnboardingWizardInner({
       loginProviderSupportsPty,
   );
   const loginRequiresAgent = canShowAdapterLogin && environmentLoginRequiresAgent(loginHost, loginEnvironmentCapabilities);
-  const agentSettledOnChoice = (agent: Pick<Agent, "adapterType" | "adapterConfig">) =>
-    agentHarnessType(agent.adapterType, agent.adapterConfig) === adapterType
-    && (!model.trim() || agent.adapterConfig?.model === model.trim());
-  const loginAgentId = createdAgentId ?? setupAgentId;
-  const loginAgentQuery = useQuery({
-    queryKey: queryKeys.agents.detail(loginAgentId ?? "none"),
-    queryFn: () => agentsApi.get(loginAgentId!, createdCompanyId!),
-    enabled: loginRequiresAgent && Boolean(loginAgentId) && credentialMode !== "api"
-      && effectiveOnboardingOpen && step === 4,
-    refetchInterval: (query) => {
-      const agent = query.state.data;
-      if (query.state.status === "error") return false;
-      const instanceDefault = instanceSettingsForLogin?.defaultEnvironmentId ?? null;
-      return agent && (agent.lifecycleError || (agentSettledOnChoice(agent)
-        && (agentComputerHostsLogin(agent, loginHostId, instanceDefault)
-          || agentComputerAwaitsHire(agent, loginHostId, instanceDefault)))) ? false : 500;
-    },
-  });
-  const loginAgent = loginAgentQuery.data?.id === loginAgentId ? loginAgentQuery.data : null;
-  const loginAgentSettled = Boolean(loginAgent && agentSettledOnChoice(loginAgent));
   const loginComputer = useAgentComputerLogin({
     required: loginRequiresAgent && loginHostId === resolvedLoginEnvironmentId,
     agent: loginAgent,
