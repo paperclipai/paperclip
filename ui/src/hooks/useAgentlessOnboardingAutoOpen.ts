@@ -1,9 +1,10 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useLocation } from "@/lib/router";
 import { agentsApi } from "@/api/agents";
 import { useCompany } from "@/context/CompanyContext";
 import { useDialogActions } from "@/context/DialogContext";
+import { captureOnboardingWorkspaceLoaded } from "@/lib/analytics/onboarding-analytics";
 import { claimOnboardingOffer, dashboardOnboardingOptions } from "@/lib/onboarding-auto-open";
 import { shouldRouteAgentlessCompanyToOnboarding } from "@/lib/onboarding-route";
 import { onboardingDraftStorage } from "@/lib/onboarding-state";
@@ -51,6 +52,32 @@ export function useAgentlessOnboardingAutoOpen() {
     agentsRefreshing,
     agentCount: onboardingOptions ? 0 : agents?.length ?? 0,
   });
+
+  const reportedCompanyIds = useRef(new Set<string>());
+
+  // Report once per company once the agents query has settled so PostHog can
+  // split workspace_entry -> onboarding_opened into "never loaded app" vs
+  // "loaded app, onboarding skipped (e.g. already has an agent)".
+  useEffect(() => {
+    if (!selectedCompanyId || agents === undefined || agentsRefreshing) return;
+    if (reportedCompanyIds.current.has(selectedCompanyId)) return;
+    reportedCompanyIds.current.add(selectedCompanyId);
+    const hasAgent = !onboardingOptions && agents.length > 0;
+    const isMobile =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(min-width: 40rem)").matches === false
+        : undefined;
+    captureOnboardingWorkspaceLoaded({
+      companyId: selectedCompanyId,
+      hasCompany: true,
+      hasAgent,
+      willAutoOpen: Boolean(shouldOpenOnboarding && onboardingInitialStep),
+      ...(!shouldOpenOnboarding
+        ? { skipReason: hasAgent ? "has_agent" : "not_home_route" }
+        : {}),
+      ...(typeof isMobile === "boolean" ? { isMobile } : {}),
+    });
+  }, [selectedCompanyId, agents, agentsRefreshing, onboardingOptions, shouldOpenOnboarding, onboardingInitialStep]);
 
   // Auto-open once per company. Every input sits behind a query, so a refetch
   // re-runs this, and the customer can navigate away and back; both would
