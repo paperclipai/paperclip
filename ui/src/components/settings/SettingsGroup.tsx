@@ -1,4 +1,6 @@
 import type { ReactNode } from "react";
+import { X } from "lucide-react";
+import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 
 /**
@@ -33,10 +35,18 @@ export function SettingsPageHeader({
   actions?: ReactNode;
 }) {
   return (
-    <div data-slot="settings-page-header" className="flex flex-col gap-1.5">
-      <div className="flex items-center gap-3">
+    <div data-slot="settings-page-header" className="flex flex-col gap-3">
+      <div className="flex min-h-10 items-center gap-3 border-b border-border pb-3">
         <h1 className="flex-1 text-lg font-semibold text-foreground">{title}</h1>
         {actions}
+        <Link
+          to="/dashboard"
+          aria-label="Close settings"
+          title="Close (Esc)"
+          className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        >
+          <X className="h-4 w-4" aria-hidden="true" />
+        </Link>
       </div>
       {description ? (
         <p className="max-w-2xl text-sm leading-relaxed text-muted-foreground">{description}</p>
@@ -87,7 +97,7 @@ export function SettingsGroup({
       <div
         data-slot="settings-group-card"
         className={cn(
-          "flex flex-col overflow-hidden rounded-xl border bg-card",
+          "flex flex-col overflow-hidden rounded-xl border",
           tone === "danger" ? "border-destructive/40" : "border-border",
         )}
       >
@@ -132,14 +142,14 @@ export function SettingsRow({
     >
       <span className="flex min-w-0 flex-1 basis-60 flex-col gap-1">
         {htmlFor ? (
-          <label htmlFor={htmlFor} className="text-sm font-medium text-foreground">
+          <label htmlFor={htmlFor} className="text-sm text-foreground">
             {label}
           </label>
         ) : (
-          <span className="text-sm font-medium text-foreground">{label}</span>
+          <span className="text-sm text-foreground">{label}</span>
         )}
         {description ? (
-          <span className="text-sm leading-relaxed text-muted-foreground">{description}</span>
+          <span className="text-(length:--text-compact) leading-normal text-muted-foreground">{description}</span>
         ) : null}
       </span>
       {children !== undefined && children !== null && children !== false ? (
