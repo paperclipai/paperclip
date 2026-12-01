@@ -24,6 +24,7 @@ import { cursorInstructionBinding } from "./cursor-instructions.js";
 import { persistedAcpxTurnUsage } from "./usage-accounting.js";
 import { createAcpxCommandLeaseOwner } from "./command-lease-owner.js";
 import { resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
+import { acpxTerminalResult } from "./provider-failure.js";
 import type { AcpxRuntimePortOpenOptions } from "./runtime-host.js";
 
 const HANDLE: AcpRuntimeHandle = {
@@ -2561,7 +2562,7 @@ describe("Codex ACPX runtime adapter", () => {
         promptStarted: Promise.resolve(),
         events: { async *[Symbol.asyncIterator]() {} },
         result: Promise.resolve({ status, stopReason: "end_turn", _meta: { jetbrains: { air: { version: 1,
-          sessionFailure: { severity: "error", category: "limit", title: "Usage limit", details: "Monthly allowance exhausted" } } } } }),
+          sessionFailure: { severity: "error", category: "limit", title: "You've hit your 5-hour limit · resets 3pm" } } } } }),
         cancel: vi.fn(),
         closeStream: vi.fn(),
       });
@@ -2570,8 +2571,13 @@ describe("Codex ACPX runtime adapter", () => {
       });
       const onTerminalSessionFailure = vi.fn();
       const turn = port.startTurn({ text: "Complete the task.", requestId: "turn-1", onTerminalSessionFailure });
-      await expect(turn.result).resolves.toEqual({ status: "failed", error: { message: "ACP agent reported a terminal limit failure.", code: "RUNTIME" } });
-      expect(onTerminalSessionFailure).toHaveBeenCalledExactlyOnceWith({ category: "limit", title: "Usage limit", details: "Monthly allowance exhausted" });
+      const result = await turn.result;
+      expect(result).toMatchObject({ status: "failed", error: {
+        message: "ACP agent reported a terminal limit failure.", code: "RUNTIME",
+        providerFailure: { category: "quota_exhausted", phase: "turn", retryAt: expect.stringMatching(/T15:00:00\.000Z$/) },
+      } });
+      expect(acpxTerminalResult(result, "codex")).toEqual(result);
+      expect(onTerminalSessionFailure).toHaveBeenCalledExactlyOnceWith({ category: "limit", title: "You've hit your 5-hour limit · resets 3pm" });
       await port.close({ reason: "test complete" });
     }
   });

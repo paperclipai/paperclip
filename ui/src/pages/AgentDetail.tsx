@@ -983,7 +983,8 @@ export function AgentDetail() {
         return (
           <InlineBanner tone="warning" title="Outdated model">
             {agent.name} runs <span className="font-mono">{configuredModel}</span>, an older model. Switch it to a current
-            one in Configuration, or set company defaults in Settings → Agents.
+            one in <Link to={`/agents/${canonicalAgentRef}/configuration`} className="underline">Configuration</Link>, or set
+            company defaults in <Link to="/company/settings/agent-defaults" className="underline">Settings → Agent defaults</Link>.
           </InlineBanner>
         );
       })()}

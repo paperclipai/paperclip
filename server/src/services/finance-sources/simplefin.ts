@@ -16,6 +16,19 @@ import { cleanAccountName, cleanText, decimalString, maskFrom } from "./types.js
 
 /** SimpleFIN asks clients to stay well under 24 requests a day; data updates about daily. */
 export const SIMPLEFIN_HISTORY_DAYS = 90;
+/**
+ * One request may cover at most 90 days; a longer range is cut and SimpleFIN
+ * adds "Requested date range exceeds limit of 90 days and was capped" to its
+ * errors. Ask for 89 so clock drift between us and SimpleFIN never trips it.
+ */
+export const SIMPLEFIN_WINDOW_DAYS = 89;
+/** How far back a one-time backfill walks, in SimpleFIN_WINDOW_DAYS windows. */
+export const SIMPLEFIN_BACKFILL_DAYS = 365;
+
+/** SimpleFIN's note that it shortened a request to 90 days. Informational, not a bank problem. */
+export function isDateRangeCapNotice(message: string) {
+  return /date range exceeds limit|range[^.]{0,40}was capped/i.test(message);
+}
 
 function allowedHost(hostname: string) {
   const host = hostname.toLowerCase();
@@ -112,6 +125,7 @@ export function simplefinInstitutionErrors(body: SimplefinResponse, institutions
   const out: FinanceInstitutionError[] = [];
   const seen = new Set<string>();
   const add = (institution: string | null, message: string) => {
+    if (isDateRangeCapNotice(message)) return;
     const key = `${institution ?? ""}|${message}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -175,13 +189,18 @@ export function mapSimplefinAccount(account: SimplefinAccount, connectionNames: 
   };
 }
 
-/** GET {accessUrl}/accounts?start-date=…&pending=1. The only data call SimpleFIN offers. */
+/**
+ * GET {accessUrl}/accounts?start-date=…[&end-date=…]&pending=1. The only data
+ * call SimpleFIN offers. Pass until to read an older window (backfill); keep
+ * until - since within SIMPLEFIN_WINDOW_DAYS.
+ */
 export async function fetchSimplefin(
   accessUrl: string,
-  options: { since: Date; fetchImpl?: FinanceFetch },
+  options: { since: Date; until?: Date; fetchImpl?: FinanceFetch },
 ): Promise<FinanceFetchResult> {
   const { url, authorization } = accessRequest(accessUrl, "/accounts");
   url.searchParams.set("start-date", String(Math.floor(options.since.getTime() / 1000)));
+  if (options.until) url.searchParams.set("end-date", String(Math.floor(options.until.getTime() / 1000)));
   url.searchParams.set("pending", "1");
   let response: Response;
   try {

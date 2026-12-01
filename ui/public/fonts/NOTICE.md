@@ -28,3 +28,17 @@ The bundled WOFF2 files are included unmodified from the upstream v4.1 release.
 The refreshed task-row specimen uses this variable webfont for task identifiers.
 It supports upright weights 100–800. Existing uses of the system monospace stack
 remain unchanged until their design is reviewed.
+
+## Geist and Geist Mono
+
+- Upstream project: https://github.com/vercel/geist-font
+- Source: npm `@fontsource-variable/geist@5.3.0` and `@fontsource-variable/geist-mono@5.3.0`
+  (`files/geist-latin-wght-normal.woff2`, `geist-latin-ext-wght-normal.woff2`,
+  `geist-latin-wght-italic.woff2`, `geist-mono-latin-wght-normal.woff2`,
+  `geist-mono-latin-ext-wght-normal.woff2`), bundled without modification as
+  `Geist-Latin.woff2`, `Geist-LatinExt.woff2`, `Geist-Latin-Italic.woff2`,
+  `GeistMono-Latin.woff2` and `GeistMono-LatinExt.woff2`.
+- License: SIL Open Font License 1.1; included in `Geist-OFL.txt`
+
+Geist is the board UI's sans-serif and Geist Mono its monospace face, matching the
+Symphony dashboard. Inter and Paper Mono stay bundled as fallbacks.

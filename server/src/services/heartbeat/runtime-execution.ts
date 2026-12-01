@@ -15,7 +15,7 @@ import { environmentService } from "../environments.js";
 import { writeExecutionControl } from "../execution-control-notifications.js";
 import { inspectPluginWorkspaceForFinalization } from "../native-runtime/native-plugin-workspace-finalization.js";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { drainRunPreparationPhases, measureRunPhase } from "../execution-preparation-timing.js";
+import { drainRunPreparationPhases, measureRunPhase, type RecordedPreparationPhase } from "../execution-preparation-timing.js";
 import { parseNativeSessionGoalControl } from "./scheduling.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import {
@@ -209,6 +209,7 @@ export interface HeartbeatRuntimeExecutionInput {
   effects: {
     onUsageCaptureReady: (persistFailure: () => Promise<void>) => void;
     onNativeDispatchStarted: () => void;
+    onAgentWorking?: (at: number, phases: readonly Pick<RecordedPreparationPhase, "name" | "startedAtMs" | "endedAtMs">[]) => void;
     onLegacyAdapterEntered: () => void;
     onWorkspaceRestoreFailure: (evidence: Record<string, unknown>) => void;
     onProviderResourceDisposition: (disposition: ProviderResourceDisposition) => void;
@@ -635,7 +636,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         nativeRunnerPreparationSpans.unshift(wakeIngressSpan);
       // Named preparation phases (workspace, configuration, runner staging)
       // that ran before dispatch, as run-log spans under task.prepare.
-      nativeRunnerPreparationSpans.push(...drainRunPreparationPhases(run.id).map(phase => ({
+      const preparationPhases = drainRunPreparationPhases(run.id);
+      nativeRunnerPreparationSpans.push(...preparationPhases.map(phase => ({
         name: phase.name, startedAtMs: phase.startedAtMs, endedAtMs: phase.endedAtMs,
         ...(phase.outcome === "failed" ? { outcome: "failed" as const } : {}),
       })));
@@ -655,6 +657,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       identityRedactor.addSecretValues(await outputSecretStore.valuesForRun(run.companyId, run.id));
       const stopCleanup = runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
         && await readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner);
+      let reportAgentWorking = input.effects.onAgentWorking;
       const guardedDispatch =
         await dispatchWithTiming(
           (markDispatchStarted) => {
@@ -715,6 +718,14 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               onLog,
               onPersistedNativeLog: input.output.onPersistedNativeLog,
               onEvent: onAdapterEvent,
+              onAgentWorking: reportAgentWorking && ((at) => {
+                const report = reportAgentWorking;
+                reportAgentWorking = undefined;
+                report?.(at, [
+                  ...preparationPhases,
+                  { name: "runner.startup", startedAtMs: nativeDispatchAtMs, endedAtMs: at },
+                ]);
+              }),
               instructionWorkingCopy: nativeInstructionWorkingCopy(),
 
               onUsage: usageRecorder ? async receipt => { await usageRecorder.capture(receipt); } : undefined,
@@ -892,10 +903,22 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       if (managedMcpConfig) {
         adapterContext.paperclipManagedMcp = managedMcpConfig;
       }
+      let observeLegacyStartup: ((at?: number) => void) | undefined;
       const guardedDispatch =
         await dispatchWithTiming(
           (markDispatchStarted) => {
             input.effects.onLegacyAdapterEntered();
+            const report = input.effects.onAgentWorking;
+            if (report) {
+              const adapterEnteredAt = Date.now();
+              observeLegacyStartup = (at = adapterEnteredAt) => {
+                observeLegacyStartup = undefined;
+                report(at, [
+                  ...drainRunPreparationPhases(run.id),
+                  { name: "adapter.startup", startedAtMs: adapterEnteredAt, endedAtMs: at },
+                ]);
+              };
+            }
             return withAdapterExecutionPhase(executionPhaseContext, "adapter_execution", () => adapter.execute({
               getFreshSessionHandoff,
               agentIdentity,
@@ -933,7 +956,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 );
               },
               onProviderStopped: collectStoppedInstructions,
-              onDispatch: markDispatchStarted,
+              onDispatch: observeLegacyStartup ? () => {
+                observeLegacyStartup?.(Date.now());
+                markDispatchStarted();
+              } : markDispatchStarted,
               signal: executionControl.controller.signal,
               ...(executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" ? {
                 stopRemoteStartup: async () => {
@@ -963,6 +989,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 }
               },
               onSpawn: async (meta) => {
+                observeLegacyStartup?.(Date.now());
                 markDispatchStarted();
                 await persistRunProcessMetadata(run.id, {
                   pid: meta.pid,
@@ -982,6 +1009,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         );
       if (!guardedDispatch.dispatched) return { dispatched: false };
       adapterResult = await guardedDispatch.resultPromise;
+      // Legacy adapters can omit both launch signals. The adapter handoff is
+      // then the last known startup boundary.
+      observeLegacyStartup?.();
     }
     adapterResult = identityRedactor.redact(adapterResult);
     if (run.runtimeMode === "legacy" && hasWorkspaceRestoreFailure(adapterResult.resultJson)

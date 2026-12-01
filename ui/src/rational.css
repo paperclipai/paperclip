@@ -20,6 +20,9 @@
  *     reveals 300-550ms. Motion follows input, never performs.
  *   - Machine values (ids, durations, counts in tables) use mono and
  *     tabular figures.
+ *   - Type is Geist and Geist Mono (as in Symphony), antialiased, with
+ *     slightly tightened headings. Neutrals are zinc greys, and the main
+ *     button is a quiet grey (--action), not white.
  *
  * Source of truth for the screens: Wonder, file "Tuolomne", page "Paperclip",
  * tuned to the "Symphony Overview Dark" frame on page "Active".
@@ -31,24 +34,27 @@
  */
 
 html:root {
-  /* Raw floor (light) */
-  --rf-bg: #ffffff;
-  --rf-panel: #ffffff;
-  --rf-raised: #f4f4f5;
-  --rf-hover: #ececee;
-  --rf-hairline: #e4e4e7;
-  --rf-hairline-strong: #d4d4d8;
-  --rf-ink-1: #111113;
-  --rf-ink-2: #55555c;
-  --rf-ink-3: #6b6b72;
-  --rf-held: #8a560a;
-  --rf-held-bg: #fbf0dc;
-  --rf-live: #1f4fa8;
-  --rf-live-bg: #e6effc;
-  --rf-done: #17733f;
-  --rf-done-bg: #e3f5ea;
-  --rf-failed: #b42318;
-  --rf-failed-bg: #fde8e7;
+  /* Raw floor (light) — Symphony's neutral zinc scale and status pairs. */
+  --rf-bg: hsl(0 0% 100%);
+  --rf-panel: hsl(0 0% 100%);
+  --rf-raised: hsl(240 5% 96%);
+  --rf-hover: hsl(240 5% 94%);
+  --rf-hairline: hsl(240 6% 90%);
+  --rf-hairline-strong: hsl(240 5% 84%);
+  --rf-ink-1: hsl(240 10% 9%);
+  --rf-ink-2: hsl(240 4% 46%);
+  --rf-ink-3: hsl(240 4% 52%);
+  --rf-primary: hsl(240 6% 10%);
+  --rf-primary-fg: hsl(0 0% 98%);
+  --rf-ring: hsl(240 5% 65%);
+  --rf-held: hsl(30 65% 32%);
+  --rf-held-bg: hsl(38 60% 94%);
+  --rf-live: hsl(214 55% 36%);
+  --rf-live-bg: hsl(214 60% 96%);
+  --rf-done: hsl(143 55% 28%);
+  --rf-done-bg: hsl(142 45% 94%);
+  --rf-failed: hsl(0 60% 42%);
+  --rf-failed-bg: hsl(0 60% 96%);
   --rf-overlay-shadow: 0 0 0 1px rgb(0 0 0 / 0.06), 0 12px 32px rgb(0 0 0 / 0.12);
   --rf-ease: cubic-bezier(0.16, 1, 0.3, 1);
   --rf-hover-ms: 150ms;
@@ -56,24 +62,28 @@ html:root {
 }
 
 html.dark {
-  /* Raw floor (dark) — the doctrine's reference values */
-  --rf-bg: #0a0a0c;
-  --rf-panel: #0f0f12;
-  --rf-raised: #18181c;
-  --rf-hover: #1f1f24;
-  --rf-hairline: #26262b;
-  --rf-hairline-strong: #34343a;
-  --rf-ink-1: #f2f2f3;
-  --rf-ink-2: #a3a3aa;
-  --rf-ink-3: #85858c;
-  --rf-held: #f2a93b;
-  --rf-held-bg: #33240f;
-  --rf-live: #8ab4ff;
-  --rf-live-bg: #15223a;
-  --rf-done: #5bcb8f;
-  --rf-done-bg: #11301f;
-  --rf-failed: #f28b82;
-  --rf-failed-bg: #3a1616;
+  /* Raw floor (dark) — Symphony's dark tokens. The primary button is a quiet
+     grey, not white: white read as too loud. */
+  --rf-bg: hsl(240 10% 4%);
+  --rf-panel: hsl(240 8% 7%);
+  --rf-raised: hsl(240 6% 12%);
+  --rf-hover: hsl(240 5% 16%);
+  --rf-hairline: hsl(240 5% 16%);
+  --rf-hairline-strong: hsl(240 5% 20%);
+  --rf-ink-1: hsl(0 0% 96%);
+  --rf-ink-2: hsl(240 5% 60%);
+  --rf-ink-3: hsl(240 4% 50%);
+  --rf-primary: hsl(240 5% 22%);
+  --rf-primary-fg: hsl(0 0% 96%);
+  --rf-ring: hsl(240 5% 44%);
+  --rf-held: hsl(38 70% 68%);
+  --rf-held-bg: hsl(33 40% 15%);
+  --rf-live: hsl(214 65% 74%);
+  --rf-live-bg: hsl(214 45% 16%);
+  --rf-done: hsl(142 50% 70%);
+  --rf-done-bg: hsl(143 35% 14%);
+  --rf-failed: hsl(0 70% 74%);
+  --rf-failed-bg: hsl(0 40% 16%);
   --rf-overlay-shadow: 0 0 0 1px oklch(1 0 0 / 0.08), 0 12px 32px rgb(0 0 0 / 0.45);
 }
 
@@ -106,8 +116,13 @@ html.dark .coordinator-workspace {
   --card-foreground: var(--rf-ink-1);
   --popover: var(--rf-panel);
   --popover-foreground: var(--rf-ink-1);
+  /* --primary stays the top ink: the app uses it for emphasis text, rings and
+     tints (text-primary, border-primary, bg-primary/10). The filled main
+     button reads --action instead, Symphony's quiet grey. */
   --primary: var(--rf-ink-1);
   --primary-foreground: var(--rf-bg);
+  --action: var(--rf-primary);
+  --action-foreground: var(--rf-primary-fg);
   --secondary: var(--rf-raised);
   --secondary-foreground: var(--rf-ink-1);
   --muted: var(--rf-raised);
@@ -118,8 +133,8 @@ html.dark .coordinator-workspace {
   --destructive: var(--rf-failed);
   --border: var(--rf-hairline);
   --input: var(--rf-hairline-strong);
-  --ring: var(--rf-ink-2);
-  --focus-ring-halo: color-mix(in srgb, var(--rf-ink-1) 18%, transparent);
+  --ring: var(--rf-ring);
+  --focus-ring-halo: color-mix(in srgb, var(--rf-ring) 35%, transparent);
 
   --sidebar: var(--rf-panel);
   --primary-sidebar-background: var(--rf-panel);
@@ -129,7 +144,7 @@ html.dark .coordinator-workspace {
   --sidebar-accent: var(--rf-raised);
   --sidebar-accent-foreground: var(--rf-ink-1);
   --sidebar-border: var(--rf-hairline);
-  --sidebar-ring: var(--rf-ink-2);
+  --sidebar-ring: var(--rf-ring);
   --side-panel-bg: var(--rf-bg);
   --side-panel-fg: var(--rf-ink-1);
   --streamlined-task-detail-bg: var(--rf-bg);
@@ -169,11 +184,24 @@ html.dark .coordinator-workspace {
   --default-transition-duration: var(--rf-hover-ms);
 }
 
-/* Machine values line up. */
+/* Machine values line up. Geist is set like Symphony: smoothed, no synthesis. */
 html body {
   font-variant-numeric: tabular-nums;
   background-color: var(--background);
   color: var(--foreground);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Titles sit tight, as in Symphony (semibold, negative tracking). :where()
+   keeps this at zero specificity, so any component's own tracking wins. */
+html :where(h1, h2) {
+  letter-spacing: -0.02em;
+}
+html :where(h3, h4) {
+  letter-spacing: -0.01em;
 }
 
 /* Motion under input only. */

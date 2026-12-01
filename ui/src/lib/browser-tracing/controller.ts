@@ -1,24 +1,16 @@
-// Starts and stops browser performance tracing for one page session.
+// Starts and stops page load measurement for one page session.
 //
-// Main-bundle code. It does nothing unless the authenticated session carries a
-// `browserTracing` config, which the server sends only for a hosted Paperclip
-// Cloud instance with an operator-set endpoint. When active it:
-//   - decides once per page session whether this session is sampled; an
-//     unsampled session does nothing else and downloads nothing,
-//   - measures the hard load and every client-side navigation
-//     (`page-load-recorder.ts`),
-//   - keeps the Resource Timing entries of this origin's `/api/` requests
-//     until the SDK loads, so the SDK can show the hard load's API requests,
-//     and
-//   - after the page settles, downloads the tracing SDK chunk (`sdk.ts`),
-//     which exports the measurements, Web Vitals, and API request spans.
+// The hard load and client navigations are measured when a reporter subscribes
+// or the hosted Cloud tracing config samples the session. Only sampled tracing
+// sessions collect API Resource Timing entries and load the tracing SDK
+// after the page settles.
 // See doc/browser-performance-tracing.md.
 
 import type { QueryClient } from "@tanstack/react-query";
 import type { BrowserTracingConfig } from "@paperclipai/shared";
 import { whenPageSettles } from "@/lib/when-page-settles";
 import { readPageContentGates } from "./page-content-gates";
-import { createPageLoadRecorder, PAGE_LOAD_TIMEOUT_MS, type PageLoadRecorder } from "./page-load-recorder";
+import { createPageLoadRecorder, PAGE_LOAD_TIMEOUT_MS, type PageLoadMeasurement, type PageLoadRecorder } from "./page-load-recorder";
 import { pageViewFor } from "./page-view";
 
 export type RouterNavigationType = "PUSH" | "POP" | "REPLACE";
@@ -53,6 +45,7 @@ export interface BrowserTracingControllerOptions {
   queryClient: QueryClient;
   initialPathname: string;
   initialRouteTemplate: string;
+  onMeasurement?: (measurement: PageLoadMeasurement) => void;
   /** Overridable for tests. */
   loadSdk?: () => Promise<TracingSdkModule>;
   random?: () => number;
@@ -197,10 +190,11 @@ function trackHistoryChanges(now: () => number) {
 }
 
 export function startBrowserTracingController(
-  config: BrowserTracingConfig,
+  config: BrowserTracingConfig | null,
   options: BrowserTracingControllerOptions,
 ): BrowserTracingController | null {
-  if (!isPageSessionSampled(config.sampleRate, options.random)) return null;
+  const tracing = config && isPageSessionSampled(config.sampleRate, options.random) ? config : null;
+  if (!tracing && !options.onMeasurement) return null;
 
   const now = () => performance.now();
   const recorder = createPageLoadRecorder({
@@ -212,9 +206,8 @@ export function startBrowserTracingController(
     isDocumentHidden: () => document.visibilityState === "hidden",
     hasPendingPrimaryData: () => hasPendingPrimaryData(options.queryClient),
     readGates: readPageContentGates,
-    readView: (routeTemplate) => pageViewFor(routeTemplate, window.location.search),
-  });
-  const apiResources = observeApiResources(window.location.origin);
+    readView: tracing ? (routeTemplate) => pageViewFor(routeTemplate, window.location.search) : undefined,
+  }, { bufferLimit: tracing ? undefined : 1, onMeasurement: options.onMeasurement });
   const history = trackHistoryChanges(now);
   const onVisibilityChange = () => {
     if (document.visibilityState === "hidden") recorder.noteHidden(now());
@@ -227,33 +220,36 @@ export function startBrowserTracingController(
 
   let stopped = false;
   let sdk: TracingSdkHandle | null = null;
-  const loadSdk = options.loadSdk ?? (() => import("./sdk"));
-  const schedule = options.scheduleSdkLoad ?? ((start: () => void) => whenPageSettles(options.queryClient, start));
-  let loadStarted = false;
-  let cancelSettled: () => void = () => {};
-  const startLoad = () => {
-    if (loadStarted || stopped) return;
-    loadStarted = true;
-    cancelSettled();
-    window.clearTimeout(deadline);
-    void loadSdk()
-      .then((module) => {
-        if (stopped) return;
-        sdk = module.startTracingSdk(config, recorder, { apiResources });
-      })
-      .catch(() => {
-        // Tracing is optional; a failed chunk load must not affect the page.
-        apiResources.stop();
-      });
-  };
-  const deadline = window.setTimeout(startLoad, options.sdkLoadDeadlineMs ?? SDK_LOAD_DEADLINE_MS);
-  const cancelSchedule = schedule(startLoad);
-  if (loadStarted) cancelSchedule();
-  else cancelSettled = cancelSchedule;
-  const cancelScheduledLoad = () => {
-    cancelSettled();
-    window.clearTimeout(deadline);
-  };
+  let stopTracing = () => {};
+  if (tracing) {
+    const apiResources = observeApiResources(window.location.origin);
+    const loadSdk = options.loadSdk ?? (() => import("./sdk"));
+    const schedule = options.scheduleSdkLoad ?? ((start: () => void) => whenPageSettles(options.queryClient, start));
+    let loadStarted = false;
+    let cancelSettled: () => void = () => {};
+    const startLoad = () => {
+      if (loadStarted || stopped) return;
+      loadStarted = true;
+      cancelSettled();
+      window.clearTimeout(deadline);
+      void loadSdk()
+        .then((module) => {
+          if (stopped) return;
+          sdk = module.startTracingSdk(tracing, recorder, { apiResources });
+        })
+        .catch(() => apiResources.stop());
+    };
+    const deadline = window.setTimeout(startLoad, options.sdkLoadDeadlineMs ?? SDK_LOAD_DEADLINE_MS);
+    const cancelSchedule = schedule(startLoad);
+    if (loadStarted) cancelSchedule();
+    else cancelSettled = cancelSchedule;
+    stopTracing = () => {
+      cancelSettled();
+      window.clearTimeout(deadline);
+      apiResources.stop();
+      void sdk?.shutdown();
+    };
+  }
 
   return {
     onLocationCommitted(pathname, navigationType, routeTemplate) {
@@ -266,13 +262,10 @@ export function startBrowserTracingController(
     stop() {
       if (stopped) return;
       stopped = true;
-      cancelScheduledLoad();
+      stopTracing();
       history.stop();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       recorder.stop();
-      apiResources.stop();
-      void sdk?.shutdown();
-      sdk = null;
     },
   };
 }

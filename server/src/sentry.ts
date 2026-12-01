@@ -108,6 +108,7 @@ interface SentryCaptureContext {
 /** The subset of the `@sentry/node` client surface this gate calls. */
 interface SentryHandle {
   captureException(error: unknown, context?: SentryCaptureContext): string;
+  captureMessage(message: string, context: SentryCaptureContext & { level: "warning" }): string;
   captureCheckIn?(checkIn: SentryCheckIn, monitorConfig?: SentryMonitorConfig): string;
   close(timeout?: number): Promise<boolean>;
 }
@@ -161,6 +162,83 @@ export function sentryEnabled(): boolean {
 
 let sentryHandle: SentryHandle | null = null;
 let shutdownPromise: Promise<void> | null = null;
+const slowWarnings = new Map<string, number>();
+const SLOW_WARNING_INTERVAL_MS = 10 * 60_000;
+
+export function sentrySlowWarningsEnabled(): boolean {
+  return sentryHandle !== null;
+}
+
+function slowThreshold(value: string | undefined, fallback: number): number {
+  const ms = Number(value);
+  return Number.isFinite(ms) && ms > 0 ? ms : fallback;
+}
+
+export function slowAgentStartThreshold(): number {
+  return slowThreshold(process.env.PAPERCLIP_SENTRY_SLOW_START_MS, 60_000);
+}
+
+export function slowApiRequestThreshold(): number {
+  return slowThreshold(process.env.PAPERCLIP_SENTRY_SLOW_REQUEST_MS, 5_000);
+}
+
+function captureSlowWarning(message: string, context: SentryCaptureContext): void {
+  if (!sentryHandle) return;
+  const key = JSON.stringify(context.fingerprint);
+  const now = performance.now();
+  // Capture times are inserted in order. Expire old keys without a timer.
+  for (const [fingerprint, capturedAt] of slowWarnings) {
+    if (now - capturedAt < SLOW_WARNING_INTERVAL_MS) break;
+    slowWarnings.delete(fingerprint);
+  }
+  if (slowWarnings.has(key)) return;
+  slowWarnings.set(key, now);
+  try {
+    sentryHandle.captureMessage(message, { ...context, level: "warning" });
+  } catch (err) {
+    console.error("[paperclip] Sentry slow warning capture failed", err);
+  }
+}
+
+export function captureSlowApiRequest(method: string, routePattern: string, totalMs: number): void {
+  if (!sentryHandle || totalMs <= slowApiRequestThreshold()) return;
+  captureSlowWarning(`Slow API request: ${method} ${routePattern}`, {
+    fingerprint: ["slow-api-request", method, routePattern],
+    tags: { event_kind: "slow_api_request", http_method: method, route_pattern: routePattern },
+    contexts: { slow_api_request: { total_ms: Math.round(totalMs) } },
+  });
+}
+
+type StartupPhase = { name: string; startedAtMs: number; endedAtMs: number };
+
+export function captureSlowAgentStart(
+  reference: SentryRunReference & { taskId?: string | null },
+  status: string,
+  startup: { totalMs: number; phases: readonly StartupPhase[] },
+): void {
+  if (!sentryHandle || status !== "succeeded" || startup.totalMs <= slowAgentStartThreshold()) return;
+  const phases = startup.phases.map(phase => ({ name: phase.name, durationMs: phase.endedAtMs - phase.startedAtMs }));
+  let slowest = { name: "unattributed", durationMs: 0 };
+  for (const phase of phases) {
+    if (phase.durationMs > slowest.durationMs) slowest = phase;
+  }
+  captureSlowWarning(`Slow agent start: ${slowest.name}`, {
+    fingerprint: ["slow-agent-start", slowest.name],
+    tags: {
+      event_kind: "slow_agent_start",
+      slowest_phase: slowest.name,
+      run_id: reference.runId,
+      ...(reference.companyId ? { company_id: reference.companyId } : {}),
+      ...(reference.agentId ? { agent_id: reference.agentId } : {}),
+      ...(reference.taskId ? { task_id: reference.taskId } : {}),
+    },
+    contexts: {
+      slow_agent_start: { total_ms: startup.totalMs, slowest_ms: slowest.durationMs },
+      // Parallel arrays preserve order and repeated phases through SDK normalization.
+      preparation_phases: { names: phases.map(phase => phase.name), durations_ms: phases.map(phase => phase.durationMs) },
+    },
+  });
+}
 
 /**
  * Resolves once the Sentry SDK has started, or once bootstrap has failed and
@@ -651,6 +729,7 @@ async function bootstrapSentry(dsn: string): Promise<void> {
 
     sentryHandle = {
       captureException: (...args) => Sentry.captureException(...args),
+      captureMessage: (message, context) => Sentry.captureMessage(message, context),
       captureCheckIn: (checkIn, monitorConfig) => Sentry.captureCheckIn(checkIn, monitorConfig),
       close: (timeout) => Sentry.close(timeout),
     };

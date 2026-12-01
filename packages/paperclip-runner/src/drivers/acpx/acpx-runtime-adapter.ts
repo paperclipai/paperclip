@@ -8,7 +8,7 @@ import { createGrokSessionOpenGuard } from "./grok-session-rules.js";
 import { resolveClaudeEffort, createClaudeEffortAdmission } from "./claude-effort.js";
 import { CLAUDE_ASYNC_TASKS_CAPABILITY } from "./claude-background-tasks.js";
 import { ClaudeProviderCycles } from "./claude-provider-turns.js";
-import { ANTIGRAVITY_MODEL_UNAVAILABLE, acpxProviderFailure, acpxTypedSessionFailureClientCapabilities, acpxTypedTerminalSessionFailure, type AcpxTerminalSessionFailure } from "./provider-failure.js";
+import { ACPX_SESSION_LIMIT, ANTIGRAVITY_MODEL_UNAVAILABLE, acpxProviderFailure, acpxTypedSessionFailureClientCapabilities, acpxTypedTerminalSessionFailure, type AcpxTerminalSessionFailure } from "./provider-failure.js";
 import type { ProviderFailure } from "../../contracts/provider-failure.generated.js";
 import { createPiThinkingAdmission, resolvePiThinkingLevel } from "./pi-thinking.js";
 import { usesPreconfiguredHome } from "../preconfigured-home.js";
@@ -863,7 +863,7 @@ export async function openQualifiedAcpxRuntime(
       commandLaunches,
       permissionBoundary,
       extensionBoundary,
-      options.profile.agent === "copilot",
+      options.profile.agent,
       options.profile.agent === "copilot" ? assertCopilotPromptPolicy : undefined,
       promptUsage,
       copilotPolicy,
@@ -1315,7 +1315,7 @@ function runtimePort(
   commandLaunches: { count: number; refreshConsumedCommand?: () => Promise<void> },
   permissionBoundary: { active: AbortController | null; hasAdmittedTurn: boolean; handler?: AcpxHostPermissionHandler },
   extensionBoundary: AcpxRuntimeExtensionBoundary,
-  monitorProviderDeath: boolean,
+  agent: string,
   assertPromptPolicy?: (text: string) => void,
   promptUsage?: ReturnType<typeof createGrokPromptUsageCollector>,
   copilotPolicy?: CopilotPolicyEnforcement | null,
@@ -1323,6 +1323,7 @@ function runtimePort(
   promptReceipts?: ReturnType<typeof createAcpxPromptReceiptCollector>,
   providerCycles?: { cycles: ClaudeProviderCycles; turn: { active: AcpxRuntimeExtensionTurn | null } } | null,
 ): AcpxRuntimePort {
+  const monitorProviderDeath = agent === "copilot";
   extensionBoundary.sessionIds = new Set([identity.backendSessionId]);
   let cycleStream: AcpxProviderCycleStream | null = null;
   let extensionControls: Promise<void> = Promise.resolve();
@@ -1792,7 +1793,7 @@ function runtimePort(
       const result = abortableExtensionResult(guarded.result, providerDeath.signal).then(
         (settled) => {
           copilotPolicy?.assertActive();
-          const value = typedTerminalTurnResult(settled, input.onTerminalSessionFailure);
+          const value = typedTerminalTurnResult(settled, agent, input.onTerminalSessionFailure);
           if (monitorProviderDeath && value.status === "failed"
             && (value.error?.code === "AGENT_DISCONNECTED" || value.error?.detailCode === "AGENT_DISCONNECTED")) {
             // ACP can terminalize before the independent exit observer runs.
@@ -2597,6 +2598,7 @@ function definedEnvironment(
 /** A typed AIR session failure fails the turn even though ACP reported a normal stop. */
 export function typedTerminalTurnResult(
   result: AcpRuntimeTurnResult,
+  agent: string,
   onFailure?: (failure: AcpxTerminalSessionFailure) => void,
 ): AcpRuntimeTurnResult {
   if (result.status === "failed") return result;
@@ -2616,7 +2618,12 @@ export function typedTerminalTurnResult(
       ...(provider.model ? { model: provider.model } : {}), ...(provider.route ? { route: provider.route } : {}) };
     return { status: "failed", error };
   }
-  return { status: "failed", error: { message: `ACP agent reported a terminal ${failure.category} failure.`, code: "RUNTIME" } };
+  const limitFailure = failure.category === "limit" && !provider
+    ? acpxProviderFailure(undefined, agent, "turn", {}, false, failure) : null;
+  const providerFailure = limitFailure?.providerCode === ACPX_SESSION_LIMIT ? limitFailure : null;
+  const error = { message: `ACP agent reported a terminal ${failure.category} failure.`, code: "RUNTIME",
+    ...(providerFailure ? { providerFailure } : {}) };
+  return { status: "failed", error };
 }
 
 const GOAL_CAPABILITY_META_KEY = "paperclip.goalCapability";

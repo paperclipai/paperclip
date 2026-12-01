@@ -1,3 +1,4 @@
+import { CODEX_RTK_ENV, CODEX_RTK_SETTING } from "./rtk-config.js";
 import { usesPreconfiguredHome } from "../preconfigured-home.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironmentKeys } from "../../configured-environment.js";
 import { resolve, isAbsolute, join, dirname, delimiter, relative, sep } from "node:path";
@@ -276,6 +277,7 @@ export function createIsolatedCodexAppServerArgs(
     // Certificate-trust names stay inheritable: sandboxes inject their values
     // into the execution environment after this policy is constructed.
     ...CERTIFICATE_ENVIRONMENT_KEYS,
+    ...(source[CODEX_RTK_SETTING] === "1" ? Object.keys(CODEX_RTK_ENV) : []),
     ...githubCredentialEnvironmentKeys(source),
     ...configuredEnvironmentKeys(explicitSource),
     ...["PAPERCLIP_AGENT_KEY_ID", "PAPERCLIP_AGENT_PUBLIC_KEY", "PAPERCLIP_AGENT_PRIVATE_KEY"].filter(key => source[key] !== undefined),

@@ -15,12 +15,16 @@ function TestHarness({
   onGoToInbox,
   onGoTo,
   onToggleSidebar,
+  onTogglePanel,
+  onNavigateHistory,
 }: {
   onNewIssue: () => void;
   onSearch?: () => void;
   onGoToInbox?: () => void;
   onGoTo?: (destination: NavShortcutId) => void;
   onToggleSidebar?: () => void;
+  onTogglePanel?: () => void;
+  onNavigateHistory?: (delta: -1 | 1) => void;
 }) {
   useKeyboardShortcuts({
     onNewIssue,
@@ -28,6 +32,8 @@ function TestHarness({
     onGoToInbox,
     onGoTo,
     onToggleSidebar,
+    onTogglePanel,
+    onNavigateHistory,
   });
 
   return <div>keyboard shortcuts test</div>;
@@ -43,6 +49,45 @@ describe("useKeyboardShortcuts", () => {
 
   afterEach(() => {
     container.remove();
+  });
+
+  it("steps history with modified brackets and keeps bare brackets for the sidebar and panel", () => {
+    const root = createRoot(container);
+    const onNavigateHistory = vi.fn();
+    const onToggleSidebar = vi.fn();
+    const onTogglePanel = vi.fn();
+
+    act(() => {
+      root.render(<TestHarness
+        onNewIssue={vi.fn()}
+        onToggleSidebar={onToggleSidebar}
+        onTogglePanel={onTogglePanel}
+        onNavigateHistory={onNavigateHistory}
+      />);
+    });
+
+    const press = (key: string, modifiers: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...modifiers });
+      document.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    const handled = [
+      press("[", { metaKey: true }),
+      press("]", { metaKey: true }),
+      press("[", { ctrlKey: true }),
+      press("]", { ctrlKey: true }),
+      press("["),
+      press("]"),
+    ];
+    const extraModifierHandled = press("[", { metaKey: true, altKey: true });
+
+    act(() => root.unmount());
+
+    expect(handled).toEqual([true, true, true, true, true, true]);
+    expect(extraModifierHandled).toBe(false);
+    expect(onNavigateHistory.mock.calls).toEqual([[-1], [1], [-1], [1]]);
+    expect(onToggleSidebar).toHaveBeenCalledTimes(1);
+    expect(onTogglePanel).toHaveBeenCalledTimes(1);
   });
 
   it("ignores events already claimed by another handler", () => {

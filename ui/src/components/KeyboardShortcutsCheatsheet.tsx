@@ -1,5 +1,5 @@
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { NAV_SHORTCUTS, modKeyLabel } from "@/lib/nav-shortcuts";
+import { HISTORY_SHORTCUTS, NAV_SHORTCUTS, modKeyLabel } from "@/lib/nav-shortcuts";
 
 export interface ShortcutEntry {
   keys: string[];
@@ -28,6 +28,11 @@ export function buildSections(): ShortcutSection[] {
         { keys: [modKeyLabel(), "\\"], label: "Collapse or expand sidebar", combo: true },
         { keys: ["["], label: "Collapse or expand sidebar" },
         { keys: ["]"], label: "Toggle panel" },
+        ...HISTORY_SHORTCUTS.map(({ key, label }) => ({
+          keys: [modKeyLabel(), key],
+          label,
+          combo: true,
+        })),
         { keys: ["?"], label: "Show keyboard shortcuts" },
         { keys: [modKeyLabel(), "⇧", "F"], label: "Send feedback", combo: true },
       ],

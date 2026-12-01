@@ -20,7 +20,7 @@ import {
   Inbox,
   Keyboard,
   KeyRound,
-  LayoutDashboard,
+  House,
   Library,
   Link2,
   ScrollText,
@@ -654,10 +654,9 @@ export function CommandPalette() {
     }
 
     // Pages
+    page("dashboard", "Home", resolveNavShortcutPath("home"), House, { keywords: ["home", "dashboard", "new task", "prompt"], keys: navShortcutKeys("home") });
     if (responsibilitiesEnabled) {
-      page("dashboard", "Dashboard", "/responsibilities", Compass, { keywords: ["home", "responsibilities"], keys: navShortcutKeys("home") });
-    } else {
-      page("dashboard", "Dashboard", resolveNavShortcutPath("home"), LayoutDashboard, { keywords: ["home"], keys: navShortcutKeys("home") });
+      page("responsibilities", "Responsibilities", "/responsibilities", Compass, { keywords: ["dashboard", "responsibilities", "owners"] });
     }
     page("inbox", "Inbox", "/decisions", Inbox, {
       keywords: ["decisions", "approvals", "needs me", "attention", "notifications"],
@@ -706,6 +705,7 @@ export function CommandPalette() {
       setting("environments", "Environments", `${INSTANCE_SETTINGS_PATH_PREFIX}/environments`, MonitorCog, ["sandbox", "machines", "runtime", "workspaces"], "Where agents run.");
     }
     setting("instructions", "Instructions", "/company/settings/instructions", ScrollText, ["global instructions", "agents.md", "system prompt", "adhd", "prompt", "rules"], "What every agent reads first, on every run.");
+    setting("agent-defaults", "Agent defaults", "/company/settings/agent-defaults", Bot, ["default model", "default connection", "everyday", "light", "gpt", "new agents", "agents settings"], "The connection and model new agents start on.");
     setting("ai-accounts", "AI accounts", "/company/settings/ai-accounts", Bot, ["openai", "anthropic", "claude", "chatgpt", "openrouter", "model", "subscription", "api key", "llm"], "Model accounts your agents run on.");
     setting("connections", "Connections", "/company/settings/connections", Link2, ["integrations", "oauth", "accounts", "apps"], "Accounts connected to this workspace.");
     if (showSetting("instance.access")) {

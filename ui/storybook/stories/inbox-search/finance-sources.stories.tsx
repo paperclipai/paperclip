@@ -65,7 +65,7 @@ const meta = {
       "status": "current",
       "implementation": "production",
       "boundary": "fixtures",
-      "notes": "Connected sources → Finance: read-only SimpleFIN (personal) and Mercury (Veto business) cards with paste fields, status, accounts and Sync now, plus the CreditWise credit score card. Invented fixture data; buttons call spies."
+      "notes": "Connected sources → Finance: read-only SimpleFIN (personal) and Mercury (Veto business) cards with paste fields, status, accounts (balances hidden until Show balances) and Sync now, plus the credit score card (CreditWise, Credit Karma or Experian alerts). Invented fixture data; buttons call spies."
     },
   },
   args: {

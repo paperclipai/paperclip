@@ -9,6 +9,7 @@ import {
 } from "@paperclipai/db";
 import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
 import { HttpError } from "../../errors.js";
+import { ACPX_SESSION_LIMIT } from "../../vendor/paperclip-runner/index.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import { logger } from "../../middleware/logger.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -76,9 +77,8 @@ function holdStartupLimit(evidence: Record<string, unknown> | null | undefined):
  * evidence. Null unless the last turn event is a provider-observed settlement
  * reporting an exhausted allowance with a reset after it, or no turn started
  * and the provider refused the session itself with an exhausted allowance. A
- * rate limit that names no reset (Claude's "try again later") waits the
- * default cooldown, the same wait that holds the agent's new work, so the task
- * is not stranded.
+ * rate limit or typed ACP session limit that names no reset waits the
+ * default cooldown, the same wait that holds the agent's new work.
  */
 export async function readNativeUsageLimitReset(
   db: Pick<Db, "select">,
@@ -109,8 +109,8 @@ export async function readNativeUsageLimitReset(
   if (!failure || !LIMIT_CATEGORIES.includes(failure.category)) return null;
   const typed = failure.retryAt ? new Date(failure.retryAt) : null;
   const reported = typed && Number.isFinite(typed.getTime()) ? typed : parseProviderQuotaClockReset(failure.message, observedAt);
-  // An exhausted allowance without a reset still needs a person; a rate limit passes by itself.
-  const estimated = !reported && failure.category === "rate_limit";
+  // Billing refusals without a reset still require account repair.
+  const estimated = !reported && (failure.category === "rate_limit" || failure.providerCode === ACPX_SESSION_LIMIT);
   const resetAt = estimated ? new Date(observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS) : reported;
   if (!resetAt || resetAt.getTime() <= observedAt.getTime()) return null;
   return { resetAt, observedAt,
@@ -147,7 +147,7 @@ export async function planProviderLimitResume(db: Pick<Db, "select">, runId: str
 
 export function providerLimitNextAction(plan: ProviderLimitResumePlan) {
   if (plan.estimated && plan.resetAt) {
-    const unreported = "The provider did not report when its rate limit resets.";
+    const unreported = "The provider did not report when its usage limit resets.";
     return plan.automatic
       ? `${unreported} Paperclip will retry this task at ${plan.resetAt.toISOString()}; Retry starts it sooner if usage capacity is already restored.`
       : `${unreported} Retry the task after ${plan.resetAt.toISOString()}, or sooner if usage capacity is restored.`;

@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
+import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { agentProviderLimitCooldown, planNativeStartupRetry } from "./native-startup-retry.js";
+import { nativeProviderUsageLimitFromEvent } from "./native-provider-failure.js";
+import { planProviderLimitResume } from "./provider-limit-resume.js";
+import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 
 const HOUR_MS = 60 * 60_000;
 /** These agents sign in with the host's own account. */
@@ -75,6 +78,34 @@ describe("native provider limit cooldown", () => {
     const agentId = await limitedAgent(resetAt);
     expect(await agentProviderLimitCooldown(db, { companyId, agentId, credential: HOST, now: new Date() }))
       .toMatchObject({ resetAt, resetReported: true, category: "quota_exhausted" });
+  });
+
+  it.each([true, false])("waits to retry a settled ACP usage limit with a reported reset: %s", async (reported) => {
+    const observedAt = new Date("2026-12-01T21:00:00.000Z");
+    const resetAt = reported ? new Date("2026-12-01T23:00:00.000Z")
+      : new Date(observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS);
+    const agentId = await limitedAgent(resetAt);
+    const message = "ACP agent reported a terminal limit failure.";
+    const event = {
+      sourceKind: "runner" as const, eventType: "turn.failed" as const,
+      payload: { status: "failed", error: { code: "RUNTIME", message, providerFailure: {
+        schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "turn",
+        category: "quota_exhausted", providerCode: "acpx_session_limit", message, retryability: "requires_action",
+        ...(reported ? { retryAt: resetAt.toISOString() } : {}),
+      } } },
+    };
+    expect(nativeProviderUsageLimitFromEvent(event)).toBe(true);
+    const [run] = await db.update(heartbeatRuns).set({ responsibleUserId: "local-board",
+      startedAt: new Date(observedAt.getTime() - 60_000), finishedAt: observedAt,
+      resultJson: { providerFailure: event.payload.error.providerFailure },
+    }).where(eq(heartbeatRuns.agentId, agentId)).returning({ id: heartbeatRuns.id });
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: run.id,
+      seq: 1, eventType: event.eventType, payload: { prpEvent: event }, createdAt: observedAt });
+    expect(await planProviderLimitResume(db, run.id)).toEqual({
+      automatic: true, actorId: "local-board", resetAt, ...(!reported ? { estimated: true } : {}),
+    });
+    expect(await agentProviderLimitCooldown(db, { companyId, agentId, credential: HOST, now: observedAt }))
+      .toMatchObject({ resetAt, resetReported: reported, category: "quota_exhausted" });
   });
 
   it("does not invent a reset for an account quota that needs billing action", async () => {

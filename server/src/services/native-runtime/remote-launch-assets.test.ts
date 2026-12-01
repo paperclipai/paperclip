@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { parse } from "smol-toml";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -74,6 +75,46 @@ it("restores safe source launch files without replacing runtime context", async 
   ]);
   expect(f.stageDirectory).not.toHaveBeenCalled();
   expect(readFileSync(join(f.root, "codex-home", "config.toml"), "utf8")).toBe("fresh test config");
+});
+
+it("stages a remote Codex hook trusted at the guest path only when RTK resolves there", async () => {
+  const f = fixture();
+  const configPath = join(f.root, "codex-home", "config.toml");
+  const sourceConfig = "[features]\nshell_snapshot = false\n";
+  writeFileSync(configPath, sourceConfig);
+  const warning = vi.fn();
+  f.input.codexRtk = { onLog: warning };
+  const previous = process.env.PAPERCLIP_CODEX_RTK;
+  process.env.PAPERCLIP_CODEX_RTK = "1";
+  let staged = "";
+  f.stageFile.mockImplementation(async ({ sourcePath, targetPath }) => {
+    if (targetPath.endsWith("/config.toml")) staged = readFileSync(sourcePath, "utf8");
+  });
+  try {
+    await stageRemoteLaunchAssets(f.input);
+    expect(staged).toBe(sourceConfig);
+    expect(warning).toHaveBeenCalledOnce();
+    warning.mockClear();
+    f.execute.mockImplementation(async (input) => ({
+      exitCode: 0, signal: null, pid: null, startedAt: null, timedOut: false, stderr: "",
+      stdout: input.args?.[1]?.includes("command -v rtk")
+        ? "\0/usr/local/bin/rtk\0\0/physical/session/codex-home\0"
+        : "",
+    }));
+    await stageRemoteLaunchAssets(f.input);
+    expect(parse(staged)).toMatchObject({
+      features: { hooks: true, shell_snapshot: false },
+      hooks: {
+        PreToolUse: [{ matcher: "Bash", hooks: [{ command: expect.stringContaining("/usr/local/bin/rtk") }] }],
+        state: { "/physical/session/codex-home/config.toml:pre_tool_use:0:0": { trusted_hash: expect.stringMatching(/^sha256:/) } },
+      },
+    });
+    expect(warning).not.toHaveBeenCalled();
+    expect(readFileSync(configPath, "utf8")).toBe(sourceConfig);
+  } finally {
+    if (previous === undefined) delete process.env.PAPERCLIP_CODEX_RTK;
+    else process.env.PAPERCLIP_CODEX_RTK = previous;
+  }
 });
 
 async function filesystemFixture() {

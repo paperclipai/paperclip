@@ -1,3 +1,4 @@
+import { CODEX_RTK_REMOTE_PROBE, codexRtkSessionConfig, remoteRtkExecutable, resolveCodexRtk } from "../codex-rtk.js";
 import { managedAiSessionFingerprintConfig } from "../managed-ai-runtime-env.js";
 import { createWorkspaceRestoreTeardown } from "../workspace-restore-teardown.js";
 import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
@@ -1559,6 +1560,7 @@ function buildCodexStartupConfig(input: {
   requestedThinkingEffort: string;
   fastMode: boolean;
   shellEnvironmentKeys?: string[];
+  rtk?: { executable: string; remote: boolean };
 }): { value: string | null; invalidExistingConfig: boolean } {
   const hasRuntimeConfig = Boolean(
     input.requestedModel || input.requestedThinkingEffort || input.fastMode || input.shellEnvironmentKeys,
@@ -1576,9 +1578,19 @@ function buildCodexStartupConfig(input: {
     }
   }
 
+  const existingHooks = parseObject(existing.hooks);
+  const preToolUse = Array.isArray(existingHooks.PreToolUse) ? existingHooks.PreToolUse : [];
+  const rtk = input.rtk && codexRtkSessionConfig(input.rtk.remote, input.rtk.executable, preToolUse.length);
   return {
     value: JSON.stringify({
       ...existing,
+      ...(rtk ? {
+        hooks: {
+          ...existingHooks,
+          PreToolUse: [...preToolUse, { matcher: rtk.matcher, hooks: [rtk.handler] }],
+          state: { ...parseObject(existingHooks.state), [rtk.key]: { trusted_hash: rtk.trustedHash } },
+        },
+      } : {}),
       ...(input.requestedModel ? { model: input.requestedModel } : {}),
       ...(input.requestedThinkingEffort
         ? { model_reasoning_effort: input.requestedThinkingEffort }
@@ -1593,9 +1605,12 @@ function buildCodexStartupConfig(input: {
           }
         : {}),
       ...(input.shellEnvironmentKeys ? {
-        features: { ...parseObject(existing.features), ...(input.fastMode ? { fast_mode: true } : {}), shell_snapshot: false },
+        features: { ...parseObject(existing.features), ...(input.fastMode ? { fast_mode: true } : {}), ...(rtk ? { hooks: true } : {}), shell_snapshot: false },
         shell_environment_policy: { ...parseObject(existing.shell_environment_policy),
-          inherit: "all", ignore_default_excludes: true, include_only: input.shellEnvironmentKeys },
+          inherit: "all", ignore_default_excludes: true,
+          include_only: [...new Set([...input.shellEnvironmentKeys, ...Object.keys(rtk?.set ?? {})])],
+          ...(rtk ? { set: { ...parseObject(parseObject(existing.shell_environment_policy).set), ...rtk.set } } : {}),
+        },
       } : {}),
     }),
     invalidExistingConfig,
@@ -2142,7 +2157,18 @@ async function buildRuntime(input: {
   }
   if (acpxAgent === "codex") {
     const shellEnvironmentKeys = codexShellEnvironmentKeys(env, resolvedAdapterEnv, Boolean(input.ctx.agentIdentity));
+    const rtk = await resolveCodexRtk({
+      path: env.PATH ?? process.env.PATH,
+      probeRemote: executionTarget?.kind === "remote" ? async () => {
+        const result = await runAdapterExecutionTargetShellCommand(runId, executionTarget, CODEX_RTK_REMOTE_PROBE, {
+          cwd: executionTarget.remoteCwd, env: env.PATH ? { PATH: env.PATH } : {}, timeoutSec: 5,
+        });
+        return remoteRtkExecutable(result);
+      } : undefined,
+      onLog: input.ctx.onLog,
+    });
     const codexStartupConfig = buildCodexStartupConfig({
+      rtk: rtk ? { executable: rtk, remote: executionTarget?.kind === "remote" } : undefined,
       existingConfig: env.CODEX_CONFIG,
       shellEnvironmentKeys,
       requestedModel,
