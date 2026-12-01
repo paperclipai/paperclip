@@ -81,7 +81,7 @@ export function SidebarRail() {
   const chatNavigation = useAgentChatNavigation();
   const unreadChatCount = chatNavigation.chats.data?.filter((chat) => chat.isUnreadForMe).length ?? 0;
   const { enabled: combinedInboxTasks } = useCombinedInboxTasksEnabled();
-  const { enabled: responsibilitiesHome } = useResponsibilitiesEnabled();
+  const { enabled: showResponsibilities } = useResponsibilitiesEnabled();
   const inboxBadge = useInboxBadge(selectedCompanyId);
   const inboxTone = inboxBadge.failedRuns > 0 ? "danger" : "default";
 
@@ -113,9 +113,9 @@ export function SidebarRail() {
 
         <SidebarNavItem
           compact
-          to={responsibilitiesHome ? "/responsibilities" : "/home"}
-          label={responsibilitiesHome ? "Dashboard" : "Home"}
-          icon={responsibilitiesHome ? Compass : House}
+          to="/home"
+          label="Home"
+          icon={House}
           shortcut={navShortcutKeys("home")}
         />
         {combinedInboxTasks ? null : (
@@ -154,9 +154,18 @@ export function SidebarRail() {
           />
         ) : null}
         <SidebarNavItem compact to="/sessions" label="Sessions" icon={MessagesSquare} shortcut={navShortcutKeys("sessions")} />
+
+        <span className="my-1.5 h-px w-6 shrink-0 bg-border" aria-hidden="true" />
+
+        {showResponsibilities ? (
+          <SidebarNavItem compact to="/responsibilities" label="Responsibilities" icon={Compass} />
+        ) : null}
+        <SidebarNavItem compact to="/overview" label="Overview" icon={ChartNoAxesColumn} shortcut={navShortcutKeys("overview")} />
+
+        <span className="my-1.5 h-px w-6 shrink-0 bg-border" aria-hidden="true" />
+
         <SidebarNavItem compact to="/projects" label="Projects" icon={FolderOpen} shortcut={navShortcutKeys("projects")} />
         <SidebarNavItem compact to="/routines" label="Loops" icon={Repeat} shortcut={navShortcutKeys("loops")} />
-        <SidebarNavItem compact to="/overview" label="Overview" icon={ChartNoAxesColumn} shortcut={navShortcutKeys("overview")} />
         <SidebarNavItem compact to="/artifacts" label="Files" icon={Package} shortcut={navShortcutKeys("files")} />
         <SidebarNavItem compact to="/agents" label="All agents" icon={Users} shortcut={navShortcutKeys("agents")} />
       </nav>

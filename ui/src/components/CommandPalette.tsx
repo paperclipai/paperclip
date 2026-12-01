@@ -20,7 +20,7 @@ import {
   Inbox,
   Keyboard,
   KeyRound,
-  LayoutDashboard,
+  House,
   Library,
   Link2,
   ScrollText,
@@ -654,10 +654,9 @@ export function CommandPalette() {
     }
 
     // Pages
+    page("dashboard", "Home", resolveNavShortcutPath("home"), House, { keywords: ["home", "dashboard", "new task", "prompt"], keys: navShortcutKeys("home") });
     if (responsibilitiesEnabled) {
-      page("dashboard", "Dashboard", "/responsibilities", Compass, { keywords: ["home", "responsibilities"], keys: navShortcutKeys("home") });
-    } else {
-      page("dashboard", "Dashboard", resolveNavShortcutPath("home"), LayoutDashboard, { keywords: ["home"], keys: navShortcutKeys("home") });
+      page("responsibilities", "Responsibilities", "/responsibilities", Compass, { keywords: ["dashboard", "responsibilities", "owners"] });
     }
     page("inbox", "Inbox", "/decisions", Inbox, {
       keywords: ["decisions", "approvals", "needs me", "attention", "notifications"],
