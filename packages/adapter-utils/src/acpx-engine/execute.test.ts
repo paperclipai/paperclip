@@ -13,6 +13,7 @@ import {
   startAdapterExecutionTargetPaperclipBridge,
   startAdapterExecutionTargetProcessSessionBridge,
 } from "@paperclipai/adapter-utils/execution-target";
+import { managedAiHomeEnvironment } from "../managed-ai-runtime-env.js";
 
 // Wrap the staging seam + both sandbox bridges in call-recording spies that
 // still delegate to the real implementations (a runner-backed sandbox test
@@ -33,6 +34,7 @@ import {
   buildSessionFingerprint,
   buildSessionKey,
   createAcpxEngineExecutor,
+  evictStaleSessionRecord,
   findAncestorBin,
   geminiVersionSupportsNativeAcpFlag,
   parseGeminiVersionParts,
@@ -199,6 +201,7 @@ async function runExecutor(
     runtimeMcp?: AdapterRuntimeMcpAccess;
     prepareRemoteManagedHome?: AcpxEngineExecutorOptions["prepareRemoteManagedHome"];
     startupTraceContext?: AdapterExecutionContext["startupTraceContext"];
+    onEnsureSession?: (input: Record<string, unknown>) => void;
   } = {},
 ) {
   // Skill reconciliation must never inspect or modify the developer's real
@@ -208,6 +211,7 @@ async function runExecutor(
     defaultGeminiTestHome ??= await makeTempRoot();
     config = { ...config, env: { ...configuredEnv, HOME: defaultGeminiTestHome } };
   }
+  const { onEnsureSession } = options;
   const runtimeOptions: Record<string, unknown>[] = [];
   const configOptions: Array<{ key: string; value: string }> = [];
   const sessionInputs: Record<string, unknown>[] = [];
@@ -225,7 +229,10 @@ async function runExecutor(
       runtimeOptions.push(runtimeInput as unknown as Record<string, unknown>);
       return buildRuntime(
         ({ key, value }) => configOptions.push({ key, value }),
-        (input) => sessionInputs.push(input),
+        (input) => {
+          sessionInputs.push(input);
+          onEnsureSession?.(input);
+        },
         (input) => {
           turnInputs.push(input);
           options.onStartTurn?.();
@@ -2245,6 +2252,101 @@ describe("shared ACPX engine runtime behavior", () => {
     const changed = await withScratch(path.join(root, "run-3"), "/custom/tmp-2");
     expect(second.result.sessionParams?.configFingerprint).toBe(first.result.sessionParams?.configFingerprint);
     expect(changed.result.sessionParams?.configFingerprint).not.toBe(first.result.sessionParams?.configFingerprint);
+  });
+
+  it("keeps the rotated managed-AI credential home and token out of session identity while retaining real adapter env changes", async () => {
+    const root = await makeTempRoot();
+    const config = { agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state") };
+    async function fingerprint(
+      home: string,
+      opts: { model?: string; userHome?: string; flagged?: boolean; token?: string; sessionIdentity?: string } = {},
+    ) {
+      const env: Record<string, string> = {
+        ...managedAiHomeEnvironment(home),
+        ANTHROPIC_MODEL: opts.model ?? "claude-opus-4-7",
+        CLAUDE_CODE_OAUTH_TOKEN: opts.token ?? "token-1",
+      };
+      if (opts.userHome) env.HOME = opts.userHome;
+      const managedAiConnection = { identity: "grant-1", sessionIdentity: opts.sessionIdentity ?? "grant-1:user-1:secret-1:1" };
+      const run = await runExecutor(
+        { ...config, env, managedAiConnection },
+        { context: { taskId: "issue-1", ...(opts.flagged === false ? {} : { managedAiRetainedHome: home }) } },
+      );
+      return run.result.sessionParams?.configFingerprint;
+    }
+    const home1 = path.join(root, "ai-home-1");
+    const home2 = path.join(root, "ai-home-2");
+    const first = await fingerprint(home1);
+
+    expect(await fingerprint(home2)).toBe(first);
+    expect(await fingerprint(home2, { token: "token-2" })).toBe(first);
+    expect(await fingerprint(home2, { sessionIdentity: "grant-1:user-1:secret-1:2" })).not.toBe(first);
+    expect(await fingerprint(home2, { model: "claude-sonnet-5" })).not.toBe(first);
+    expect(await fingerprint(home2, { userHome: path.join(root, "user-home") }))
+      .not.toBe(await fingerprint(home2, { userHome: path.join(root, "other-user-home") }));
+    expect(await fingerprint(home2, { flagged: false })).not.toBe(await fingerprint(home1, { flagged: false }));
+  });
+
+  function staleSessionRecord(sessionKey: string, cwd: string, stateDir: string): AcpSessionRecord {
+    return {
+      schema: "acpx.session.v1", acpxRecordId: sessionKey, acpSessionId: "stale-backend-session",
+      agentCommand: "fixture-provider", cwd, name: "fixture", createdAt: "2026-10-20T00:00:00.000Z",
+      lastUsedAt: "2026-10-20T00:00:01.000Z", lastSeq: 0,
+      eventLog: { active_path: path.join(stateDir, "fixture.jsonl"), segment_count: 1, max_segment_bytes: 1024, max_segments: 2 },
+      messages: [], updated_at: "2026-10-20T00:00:01.000Z", cumulative_token_usage: {}, request_token_usage: {},
+    };
+  }
+
+  it("flags a stale persisted session record so acpx starts a fresh session", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const store = createRuntimeStore({ stateDir });
+    await store.save(staleSessionRecord("fixture-session-key", root, stateDir));
+
+    await evictStaleSessionRecord(store, "fixture-session-key");
+    const flagged = await store.load("fixture-session-key");
+    expect(flagged?.acpx?.reset_on_next_ensure).toBe(true);
+    expect(flagged?.acpSessionId).toBe("stale-backend-session");
+
+    await expect(evictStaleSessionRecord(store, "fixture-session-key")).resolves.toBeUndefined();
+    await expect(evictStaleSessionRecord(store, "no-such-session-key")).resolves.toBeUndefined();
+  });
+
+  it("evicts a stale persisted record when a run starts fresh, but never when a run resumes", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const config = { agentCommand: "node ./fake-acp.js", cwd: root, stateDir };
+    const first = await runExecutor(config);
+    const sessionKey = first.sessionInputs[0]!.sessionKey as string;
+    const store = first.runtimeOptions[0]!.sessionStore as AcpSessionStore;
+
+    await store.save(staleSessionRecord(sessionKey, root, stateDir));
+    await runExecutor(config, { runtime: { sessionParams: first.result.sessionParams } });
+    expect((await store.load(sessionKey))?.acpx?.reset_on_next_ensure).not.toBe(true);
+
+    await store.save(staleSessionRecord(sessionKey, root, stateDir));
+    await runExecutor(config, { runtime: { sessionParams: {} } });
+    expect((await store.load(sessionKey))?.acpx?.reset_on_next_ensure).toBe(true);
+  });
+
+  it("evicts a stale persisted record before the fresh retry after a failed resume", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const config = { agentCommand: "node ./fake-acp.js", cwd: root, stateDir };
+    const first = await runExecutor(config);
+    const sessionKey = first.sessionInputs[0]!.sessionKey as string;
+    const store = first.runtimeOptions[0]!.sessionStore as AcpSessionStore;
+
+    await store.save(staleSessionRecord(sessionKey, root, stateDir));
+    const retried = await runExecutor(config, {
+      runtime: { sessionParams: first.result.sessionParams },
+      onEnsureSession: (input) => {
+        if (input.resumeSessionId) throw new Error("session not found");
+      },
+    });
+
+    expect(retried.sessionInputs.map((input) => Boolean(input.resumeSessionId))).toEqual([true, false]);
+    expect((await store.load(sessionKey))?.acpx?.reset_on_next_ensure).toBe(true);
   });
 
   it("busts the session fingerprint when a stable configured PAPERCLIP_* value rotates", async () => {
