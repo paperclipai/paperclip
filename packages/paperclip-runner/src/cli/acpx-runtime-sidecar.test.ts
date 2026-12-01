@@ -15,7 +15,7 @@ import { stripTypeScriptTypes } from "node:module";
 import { cursorPlanToolIdentity, cursorToolIdentity } from "../drivers/acpx/cursor-plan-tool-identity.js";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
@@ -26,6 +26,7 @@ import { classifyClaudeStatusBanner } from "../drivers/acpx/claude-status-banner
 import { acpxGoalProjection } from "../drivers/acpx/session-goals.js";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { initializeRequest, SidecarProcess } from "../test-support/acpx-sidecar-process.js";
 
 describe("live sidecar pending request snapshots", () => {
   it("preserves explicit turn cost through the sidecar's closed usage projection", () => {
@@ -114,6 +115,12 @@ import {
 } from "./acpx-sidecar-lifecycle.js";
 
 const children = new Set<SidecarProcess>();
+
+function startSidecar(): SidecarProcess {
+  const sidecar = new SidecarProcess();
+  children.add(sidecar);
+  return sidecar;
+}
 
 afterEach(async () => {
   vi.unstubAllEnvs();
@@ -2111,28 +2118,70 @@ describe("qualified ACPX runtime sidecar", () => {
     expect(await sidecar.next(value => value.id === 2)).toMatchObject({ ok: false, error: { message: expect.stringContaining("candidate admission") } });
   });
 
-  it("refuses pending Antigravity bootstrap before any native process opens", async () => {
+  it("initializes qualified Antigravity without a candidate grant and rejects any injected candidate grant", async () => {
     const sidecar = startSidecar();
-    sidecar.write(initializeRequest(1, "antigravity", "caller-exact-model"));
-    expect(await sidecar.next(frame => frame.id === 1)).toMatchObject({ id: 1, ok: false,
-      error: { message: expect.stringContaining("qualification is pending"), retryable: false } });
+    const model = "caller-exact-model";
+    const profile = resolveQualifiedAcpxProfile("antigravity", model);
+    expect(profile.agentProfileVersion).toBe(2);
+    expect(profile.qualificationStatus).toBeUndefined();
+    sidecar.write(initializeRequest(1, "antigravity", model));
+    expect(await sidecar.next(frame => frame.id === 1)).toMatchObject({ id: 1, ok: true, result: { profile } });
+
+    const withGrant = startSidecar();
+    const candidateAdmission = { schema: "paperclip.acpx-candidate-admission.v1", companyId: "company-candidate", agent: "antigravity", model,
+      profileDigest: profile.commandDigest,
+      nativeClosureDigest: `sha256:${ANTIGRAVITY_DISTRIBUTION_PINS["darwin-arm64"].closureSha256}`,
+      platform: "darwin", architecture: "arm64", expiresAt: Date.now() + 60_000, runId: "run-candidate", normalizedSessionId: "session-candidate" };
+    const request = initializeRequest(1, "antigravity", model);
+    withGrant.write({ ...request, params: { ...request.params, candidateAdmission } });
+    expect(await withGrant.next(frame => frame.id === 1)).toMatchObject({ id: 1, ok: false,
+      error: { message: expect.stringContaining("candidate admission"), retryable: false } });
   });
 
-  it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")("admits only matching candidate startup and rejects session replay before provider launch", async () => {
+  // Live /swarm runs failed here: the open parser accepted a provider mode only
+  // for Cursor, so an Antigravity swarm session.open never reached the swarm route.
+  it.skipIf(!Object.hasOwn(ANTIGRAVITY_DISTRIBUTION_PINS, `${process.platform}-${process.arch}`))(
+    "carries a qualified Antigravity swarm session.open to the swarm route and its typed refusal", async () => {
+      const model = "gemini-3.8-flash-low", sessionId = "session-swarm";
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "acpx-swarm-open-")));
+      for (const directory of ["runtime-2", "workspace"]) mkdirSync(join(root, directory), { mode: 0o700 });
+      const open = (sidecar: SidecarProcess, id: number, mode: string) => sidecar.write({ protocolVersion: ACPX_SIDECAR_PROTOCOL_VERSION, id, command: "session.open", params: {
+        runtimeDirectory: join(root, `runtime-${id}`), workingDirectory: join(root, "workspace"), normalizedSessionId: sessionId, agent: "antigravity", model, mode,
+        permissionMode: "approve-all", permissionModePinned: false, providerPolicy: { readOnly: false }, systemInstructions: "Paperclip instructions", tools: [] } });
+      try {
+        // A Gemini API key run (no Google sign-in binding): the swarm route itself refuses, typed, with a plain message.
+        const sidecar = startSidecar();
+        const request = initializeRequest(1, "antigravity", model);
+        sidecar.write(request);
+        expect(await sidecar.next(frame => frame.id === 1)).toMatchObject({ ok: true });
+        open(sidecar, 2, "swarm");
+        const refused = await sidecar.next(frame => frame.id === 2);
+        expect(refused).toMatchObject({ ok: false, error: { code: "ANTIGRAVITY_SWARM_UNAVAILABLE", retryable: false,
+          providerFailure: { provider: "antigravity", message: expect.stringMatching(/Gemini API key/) } } });
+        expect((refused.error as { providerFailure: unknown }).providerFailure).not.toHaveProperty("providerCode");
+        expect(JSON.stringify(refused)).not.toContain("only for Cursor");
+
+        // Only the registered provider modes pass the parser; the refusal names its contract.
+        const other = startSidecar();
+        other.write(request);
+        expect(await other.next(frame => frame.id === 1)).toMatchObject({ ok: true });
+        open(other, 2, "plan");
+        expect(await other.next(frame => frame.id === 2)).toMatchObject({ ok: false,
+          error: { code: "ACPX_SIDECAR_REQUEST_INVALID", message: expect.stringContaining("supports only the swarm provider mode") } });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+  it("refuses a provider mode for an agent without a qualified mode adapter", async () => {
     const sidecar = startSidecar();
-    const model = "gemini-3.8-flash-low";
-    const candidateAdmission = bindAcpxCandidateAdmission({ schema: "paperclip.acpx-candidate-admission.v1", companyId: "company-candidate", agent: "antigravity", model,
-      profileDigest: resolveQualifiedAcpxProfile("antigravity", model).commandDigest,
-      nativeClosureDigest: `sha256:${ANTIGRAVITY_DISTRIBUTION_PINS["darwin-arm64"].closureSha256}`,
-      platform: "darwin", architecture: "arm64", expiresAt: Date.now() + 60_000 }, { runId: "run-candidate", normalizedSessionId: "session-candidate" });
-    const request = initializeRequest(1, "antigravity", model);
-    sidecar.write({ ...request, params: { ...request.params, candidateAdmission } });
-    expect(await sidecar.next(frame => frame.id === 1)).toMatchObject({ ok: true, result: { profile: { agent: "antigravity", qualificationStatus: "pending", reportedModelId: model } } });
+    sidecar.write(initializeRequest(1, "codex"));
+    expect(await sidecar.next(frame => frame.id === 1)).toMatchObject({ ok: true });
     sidecar.write({ protocolVersion: ACPX_SIDECAR_PROTOCOL_VERSION, id: 2, command: "session.open", params: {
-      runtimeDirectory: "/unused", workingDirectory: "/unused", normalizedSessionId: "other-session", agent: "antigravity", model,
-      candidateAdmission, permissionMode: "deny-all", permissionModePinned: true, providerPolicy: { readOnly: true }, systemInstructions: "", tools: [],
-    } });
-    expect(await sidecar.next(frame => frame.id === 2)).toMatchObject({ ok: false, error: { message: expect.stringContaining("candidate admission") } });
+      runtimeDirectory: "/unused", workingDirectory: "/unused", normalizedSessionId: "codex-mode", agent: "codex", model: "gpt-5.6-sol",
+      mode: "swarm", permissionMode: "deny-all", tools: [] } });
+    expect(await sidecar.next(frame => frame.id === 2)).toMatchObject({ ok: false,
+      error: { code: "ACPX_SIDECAR_REQUEST_INVALID", message: expect.stringContaining("does not support configurable native modes") } });
   });
 
   it("fails closed after an unsupported provider bootstrap", async () => {
@@ -2174,138 +2223,6 @@ describe("qualified ACPX runtime sidecar", () => {
   });
 });
 
-function initializeRequest(
-  id: number,
-  agent: string,
-  model = "gpt-5.6-sol",
-) {
-  return {
-    protocolVersion: ACPX_SIDECAR_PROTOCOL_VERSION,
-    id,
-    command: "initialize",
-    params: { agent, model },
-  };
-}
-
-function startSidecar(): SidecarProcess {
-  const sidecar = new SidecarProcess();
-  children.add(sidecar);
-  return sidecar;
-}
-
-class SidecarProcess {
-  readonly #child: ChildProcessWithoutNullStreams;
-  readonly #frames: Array<Record<string, unknown>> = [];
-  readonly #signals: Array<() => void> = [];
-  #stderr = "";
-  #closed = false;
-  readonly #exit: Promise<{code:number|null;signal:NodeJS.Signals|null}>;
-
-  constructor(options: {loader?:string;environment?:Record<string,string>} = {}) {
-    this.#child = spawn(
-      options.loader ? process.execPath : fileURLToPath(new URL("../../node_modules/.bin/tsx", import.meta.url)),
-      [...(options.loader ? ["--import","tsx","--import",options.loader] : []), fileURLToPath(new URL("./acpx-runtime-sidecar.ts", import.meta.url))],
-      { stdio: ["pipe", "pipe", "pipe"], env: { PATH: process.env.PATH, LANG: "C.UTF-8", ...options.environment } },
-    );
-    this.#exit = new Promise(resolve => this.#child.once("exit", (code, signal) => resolve({code,signal})));
-    let stdout = "";
-    this.#child.stdout.setEncoding("utf8");
-    this.#child.stdout.on("data", (chunk: string) => {
-      stdout += chunk;
-      for (;;) {
-        const newline = stdout.indexOf("\n");
-        if (newline < 0) break;
-        const line = stdout.slice(0, newline);
-        stdout = stdout.slice(newline + 1);
-        if (!line.trim()) continue;
-        this.#frames.push(JSON.parse(line) as Record<string, unknown>);
-        for (const signal of this.#signals.splice(0)) signal();
-      }
-    });
-    this.#child.stderr.setEncoding("utf8");
-    this.#child.stderr.on("data", (chunk: string) => {
-      this.#stderr += chunk;
-    });
-  }
-
-  write(value: Record<string, unknown>): void {
-    this.#child.stdin.write(`${JSON.stringify(value)}\n`);
-  }
-
-  closeOutput(): void {
-    this.#child.stdout.destroy();
-  }
-
-  async shutdown(trigger: "stdin" | "SIGTERM" | "SIGINT") {
-    if (trigger === "stdin") this.#child.stdin.end();
-    else this.#child.kill(trigger);
-    return this.exited();
-  }
-
-  async exited() {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        this.#exit,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("Sidecar did not exit without forced cleanup")), 5000);
-        }),
-      ]);
-    } finally { clearTimeout(timer); }
-  }
-
-  stderr(): string {
-    return this.#stderr;
-  }
-
-  pending(predicate: (frame: Record<string, unknown>) => boolean): number {
-    return this.#frames.filter(predicate).length;
-  }
-
-  async next(
-    predicate: (frame: Record<string, unknown>) => boolean,
-  ): Promise<Record<string, unknown>> {
-    const deadline = Date.now() + 5_000;
-    for (;;) {
-      const index = this.#frames.findIndex(predicate);
-      if (index >= 0) return this.#frames.splice(index, 1)[0]!;
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        throw new Error(
-          `Timed out waiting for sidecar frame. stderr=${JSON.stringify(this.#stderr)}`,
-        );
-      }
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          const index = this.#signals.indexOf(signal);
-          if (index >= 0) this.#signals.splice(index, 1);
-          reject(new Error("Timed out waiting for sidecar output"));
-        }, remaining);
-        const signal = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        this.#signals.push(signal);
-      });
-    }
-  }
-
-  async close(): Promise<void> {
-    if (this.#closed || this.#child.exitCode !== null || this.#child.signalCode !== null) return;
-    this.#closed = true;
-    this.#child.stdin.end();
-    const exit = new Promise<void>((resolve) => {
-      this.#child.once("exit", () => resolve());
-    });
-    const timeout = new Promise<void>((resolve) => {
-      setTimeout(() => {
-        if (this.#child.exitCode === null) this.#child.kill("SIGKILL");
-        resolve();
-      }, 2_000).unref();
-    });
-    await Promise.race([exit, timeout]);
-  }
-}
 
 type ToolCallResponseBody = { result: { content: Array<{ text: string }>; isError?: boolean } };
 
@@ -2329,6 +2246,7 @@ function loadWaitForTool(input: {
     "boundedIdentity", "tools", "turnId", "emit", "PRP_COMPLETION_TOOL_NAME",
     "PRP_BLOCK_TOOL_NAME", "validatePrpStructuredRunResult", "boundedSidecarValue", "record", "MAX_PENDING_TOOLS", "stringifyAcpxSidecarFrame",
     "resolveCompletionContinuation", "runId", "normalizingTools", "randomUUID", "callIdNamespace", "toolUseAdmission", "MAX_EVENT_PAYLOAD_BYTES",
+    "providerCycles",
     `return (${functionSource});`,
   );
   return factory(
@@ -2353,6 +2271,7 @@ function loadWaitForTool(input: {
     input.callIdNamespace ?? null,
     input.toolUseAdmission ?? null,
     256 * 1024,
+    null,
   );
 }
 
