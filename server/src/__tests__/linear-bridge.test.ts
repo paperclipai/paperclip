@@ -406,7 +406,7 @@ describe("what the bridge can never do", () => {
   });
 
   it("issueUpdate only ever sends title, description and state; never projectId, teamId or assigneeId", async () => {
-    const request = vi.fn(async (body: { query: string; variables?: Record<string, unknown> }) => {
+    const request = vi.fn(async (body: { query: string; variables?: Record<string, unknown> }, _key: string) => {
       if (body.query.includes("issueUpdate")) {
         return { issueUpdate: { success: true, issue: { id: "i", identifier: "ACME-1", url: "u", title: "t", description: null, updatedAt: "x", state: null } } };
       }
