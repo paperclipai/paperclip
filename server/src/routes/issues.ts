@@ -326,6 +326,11 @@ import {
 } from "../attachment-types.js";
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
+import {
+  getDefaultCloudTrialInferenceController,
+  isCloudTrialWorkGateExecutableStatus,
+  isCloudTrialWorkGateExemptOriginKind,
+} from "../services/cloud-trial-inference.js";
 import { shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import {
@@ -13854,9 +13859,26 @@ export function issueRoutes(
       // (deterministic, no LLM) and the user's first comment wakes the assignee
       // through the normal comment path. A task created already done or
       // cancelled is a record, not work: like restoring an assignee on closed
-      // work, it must not wake the assignee. Every other create keeps its wake.
+      // work, it must not wake the assignee. Every other create keeps its wake,
+      // unless the company is on Cloud trial-only inference (Trigger B): allow
+      // the task/subtask to be created in a held state without dispatching a
+      // trial run and flip the connect-model gate.
+      const cloudTrialWorkHeld =
+        !isOnboardingFirstTask &&
+        !issue.conversationAgentId &&
+        isCloudTrialWorkGateExecutableStatus(issue.status) &&
+        !isCloudTrialWorkGateExemptOriginKind(issue.originKind)
+          ? (
+              await getDefaultCloudTrialInferenceController().holdIssueForWorkGate(db, companyId, {
+                id: issue.id,
+                identifier: issue.identifier ?? null,
+                title: issue.title,
+                assigneeAgentId: issue.assigneeAgentId ?? null,
+              })
+            ).held
+          : false;
 
-      if (!isOnboardingFirstTask && !isClosedIssueStatus(issue.status)) {
+      if (!isOnboardingFirstTask && !isClosedIssueStatus(issue.status) && !cloudTrialWorkHeld) {
         void queueIssueAssignmentWakeup({
           heartbeat,
           issue,
@@ -18719,6 +18741,21 @@ export function issueRoutes(
       }
 
       for (const createdIssue of createdIssues) {
+        const heldByTrialGate = isCloudTrialWorkGateExecutableStatus(createdIssue.status)
+          ? (
+              await getDefaultCloudTrialInferenceController().holdIssueForWorkGate(
+                db,
+                issue.companyId,
+                {
+                  id: createdIssue.id,
+                  identifier: null,
+                  title: "Suggested task",
+                  assigneeAgentId: createdIssue.assigneeAgentId ?? null,
+                },
+              )
+            ).held
+          : false;
+        if (heldByTrialGate) continue;
         void queueIssueAssignmentWakeup({
           heartbeat,
           issue: createdIssue,
@@ -19729,6 +19766,14 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
+      const targetTrialAgentId = issue.conversationAgentId ?? issue.assigneeAgentId;
+      if (req.actor.type === "board" && targetTrialAgentId) {
+        await getDefaultCloudTrialInferenceController().assertTrialLlmNotBlocked(
+          db,
+          issue.companyId,
+          targetTrialAgentId,
+        );
+      }
       // Trusted /swarm: the composer sends it as a structured field; comment text is never read as a command.
       const swarmRequested = req.body.nativeCommand === ANTIGRAVITY_SWARM_COMMAND;
       if (swarmRequested) {

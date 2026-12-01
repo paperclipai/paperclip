@@ -166,11 +166,13 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
   });
 
   it("re-identifies the PostHog workspace group with the claimed slug and host", async () => {
-    const groupIdentifies: Array<Parameters<PostHogNodeClient["groupIdentify"]>[0]> = [];
+    const groupIdentifies: Array<Parameters<PostHogNodeClient["capture"]>[0]> = [];
     const flush = vi.fn(async () => {});
     const fakeClient: PostHogNodeClient = {
-      capture: () => {},
-      groupIdentify: (message) => void groupIdentifies.push(message),
+      capture: (message) => {
+        if (message.event === "$groupidentify") groupIdentifies.push(message);
+      },
+      groupIdentify: () => {},
       flush,
       shutdown: async () => {},
     };
@@ -201,7 +203,7 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
       });
 
       expect(groupIdentifies).toHaveLength(1);
-      expect(groupIdentifies[0]?.properties).toMatchObject({
+      expect(groupIdentifies[0]?.properties?.$group_set).toMatchObject({
         stack_slug: "pool-123",
         primary_host: "pool-123.staging.paperclip.app",
       });
@@ -215,10 +217,10 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
       await vi.waitFor(() => {
         expect(groupIdentifies).toHaveLength(2);
       });
-      expect(groupIdentifies[1]).toMatchObject({
-        groupType: "workspace",
-        groupKey: STACK_ID,
-        properties: {
+      expect(groupIdentifies[1]?.properties).toMatchObject({
+        $group_type: "workspace",
+        $group_key: STACK_ID,
+        $group_set: {
           stack_slug: "gonzo",
           primary_host: "gonzo.staging.paperclip.app",
           environment: "staging",
@@ -240,10 +242,12 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
   });
 
   it("uses the claimed slug and host when the claim arrives while PostHog client loading is in flight", async () => {
-    const groupIdentifies: Array<Parameters<PostHogNodeClient["groupIdentify"]>[0]> = [];
+    const groupIdentifies: Array<Parameters<PostHogNodeClient["capture"]>[0]> = [];
     const fakeClient: PostHogNodeClient = {
-      capture: () => {},
-      groupIdentify: (message) => void groupIdentifies.push(message),
+      capture: (message) => {
+        if (message.event === "$groupidentify") groupIdentifies.push(message);
+      },
+      groupIdentify: () => {},
       flush: async () => {},
       shutdown: async () => {},
     };
@@ -287,10 +291,10 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
       await announcePromise;
 
       expect(groupIdentifies).toHaveLength(1);
-      expect(groupIdentifies[0]).toMatchObject({
-        groupType: "workspace",
-        groupKey: STACK_ID,
-        properties: {
+      expect(groupIdentifies[0]?.properties).toMatchObject({
+        $group_type: "workspace",
+        $group_key: STACK_ID,
+        $group_set: {
           stack_slug: "gonzo",
           primary_host: "gonzo.staging.paperclip.app",
           environment: "staging",

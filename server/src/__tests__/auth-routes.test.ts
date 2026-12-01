@@ -97,6 +97,7 @@ describe("auth routes", () => {
       sentryEnvironment: null,
       browserTracing: null,
       browserAnalytics: null,
+      onboardingVariant: "baseline",
     });
   });
 
@@ -135,6 +136,7 @@ describe("auth routes", () => {
       replayWorkContentEnabled: false,
       consentRequired: false,
       cloudTrialInferenceEnabled: false,
+      onboardingVariant: "baseline",
     });
 
     vi.stubEnv("PAPERCLIP_POSTHOG_REPLAY_WORK_CONTENT_ENABLED", "1");
