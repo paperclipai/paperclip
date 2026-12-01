@@ -39,7 +39,7 @@ export function classifyShellRoute(
 
   return {
     companySegments,
-    isTaskDetail: (root === "issues" || root === "chats") && companySegments.length >= 2,
+    isTaskDetail: (root === "issues" || root === "chats" || root === "sessions") && companySegments.length >= 2,
     builtInContextualSurface: isCompanySettings
       ? "settings"
       : root === "apps" || root === "tools"

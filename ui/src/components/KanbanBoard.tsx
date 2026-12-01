@@ -160,6 +160,8 @@ interface KanbanBoardProps {
   revealIncrement?: number;
   /** Proposed clipping indicators, with a single horizontal scroll owner. */
   showOverflowFades?: boolean;
+  /** Where a card opens; defaults to the task page. */
+  issueHref?: (issue: Issue) => string;
   onUpdateIssue: (id: string, data: Record<string, unknown>) => void;
 }
 
@@ -176,7 +178,9 @@ function KanbanColumn({
   visibleCount,
   revealIncrement,
   onShowMore,
+  issueHref,
 }: {
+  issueHref?: (issue: Issue) => string;
   status: IssueDisplayStatus;
   issues: Issue[];
   agents?: Agent[];
@@ -250,6 +254,7 @@ function KanbanColumn({
               subtreeLiveCount={subtreeLiveCounts?.get(issue.id) ?? 0}
               compact={compactCards}
               className={tone.card}
+              href={issueHref?.(issue)}
             />
           ))}
         </SortableContext>
@@ -282,7 +287,9 @@ function KanbanCard({
   isOverlay,
   compact = false,
   className,
+  href,
 }: {
+  href?: string;
   issue: Issue;
   agents?: Agent[];
   isLive?: boolean;
@@ -326,7 +333,7 @@ function KanbanCard({
       )}
     >
       <Link
-        to={`/issues/${issue.identifier ?? issue.id}`}
+        to={href ?? `/issues/${issue.identifier ?? issue.id}`}
         disableIssueQuicklook
         className="block no-underline text-inherit"
         onClick={(e) => {
@@ -398,6 +405,7 @@ export function KanbanBoard({
   initialVisibleCount = KANBAN_COLUMN_INITIAL_VISIBLE_LIMIT,
   revealIncrement = KANBAN_COLUMN_REVEAL_INCREMENT,
   showOverflowFades = false,
+  issueHref,
   onUpdateIssue,
 }: KanbanBoardProps) {
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -476,6 +484,7 @@ export function KanbanBoard({
       collapsed={collapsedStatusSet.has(status) || (collapsedStatusSet.size > 0 && columnIssues[status].length === 0)}
       visibleCount={visibleCountByStatus[status] ?? initialVisibleCount}
       revealIncrement={revealIncrement}
+      issueHref={issueHref}
       onShowMore={() => {
         setVisibleState((current) => {
           const counts = current.paginationKey === paginationKey ? current.counts : {};
