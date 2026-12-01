@@ -1,6 +1,7 @@
 import { isWaitingToStart } from "../lib/agent-queue-wait";
 import {
   Inbox,
+  ShieldCheck,
   ListChecks,
   CircleDot,
   Target,
@@ -36,6 +37,7 @@ import { heartbeatsApi } from "../api/heartbeats";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { queryKeys } from "../lib/queryKeys";
 import { useAttentionBadge } from "../hooks/useAttentionViews";
+import { useApprovalQueue } from "../hooks/useApprovalQueue";
 import { useInboxBadge } from "../hooks/useInboxBadge";
 import { useResponsibilitiesEnabled } from "../hooks/useResponsibilitiesEnabled";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
@@ -52,6 +54,7 @@ export function Sidebar() {
   const [companyOpen, setCompanyOpen] = useState(true);
   const { selectedCompanyId, selectedCompany } = useCompany();
   const inboxBadge = useInboxBadge(selectedCompanyId);
+  const pendingApprovals = useApprovalQueue(selectedCompanyId).entries.length;
   const { data: experimentalSettings } = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
@@ -151,6 +154,7 @@ export function Sidebar() {
             badgeTone={inboxBadge.failedRuns > 0 ? "danger" : "default"}
             alert={inboxBadge.failedRuns > 0}
           />
+          <SidebarNavItem to="/approvals" label="Approvals" icon={ShieldCheck} badge={pendingApprovals} badgeLabel="pending approvals" />
           {showDecisions ? (
             <SidebarNavItem
               to="/decisions"

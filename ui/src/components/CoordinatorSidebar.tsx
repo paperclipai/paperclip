@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Inbox, Boxes, ChartNoAxesColumn, CircleCheck, Compass, Folder, History, House, MessageCircle, MessagesSquare, MoreHorizontal, Network, Plus, Repeat, Search, Settings, SquarePen, Unplug, UsersRound, type LucideIcon } from "lucide-react";
+import { Inbox, Boxes, ChartNoAxesColumn, CircleCheck, Compass, Folder, History, House, MessageCircle, MessagesSquare, MoreHorizontal, Network, Plus, Repeat, Search, Settings, ShieldCheck, SquarePen, Unplug, UsersRound, type LucideIcon } from "lucide-react";
 import type { Agent, IssueSummary, Project } from "@paperclipai/shared";
+import { useApprovalQueue } from "@/hooks/useApprovalQueue";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
@@ -133,6 +134,7 @@ function RecentNavigationList({ children }: { children: ReactNode }) {
  * or task just because someone visits or switches agents. */
 export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
+  const pendingApprovals = useApprovalQueue(companyId).entries.length;
   const unreadChatCount = chats.data?.filter(chat => chat.isUnreadForMe).length ?? 0;
   const pinnedNavigation = usePinnedNavigation(userId);
   const pinnedTaskIds = useMemo(() => {
@@ -206,6 +208,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
           {/* Your day first, then conversations, then the dashboards. */}
           <SidebarNavItem className="design-sidebar-item" to="/home" label="Home" icon={House} />
           <SidebarNavItem className="design-sidebar-item" to="/inbox/mine" active={/\/inbox(\/|$)/.test(location.pathname)} label="Inbox" icon={Inbox} badge={attentionCount} badgeLabel="decisions" />
+          <SidebarNavItem className="design-sidebar-item" to="/approvals" label="Approvals" icon={ShieldCheck} badge={pendingApprovals} badgeLabel="pending approvals" />
           <div className="group/coordinator-new relative">
             <SidebarNavItem to="/issues" label="Tasks" icon={CircleCheck} className="design-sidebar-item pr-9" />
             <button type="button" aria-label="New task" title="New task" onClick={() => openNewIssue()}

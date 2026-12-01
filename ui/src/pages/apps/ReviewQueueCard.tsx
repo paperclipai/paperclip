@@ -117,17 +117,19 @@ export function ReviewQueueCard({
   );
 }
 
-function ReviewRow({
+export function ReviewRow({
   companyId,
   item,
   plain,
   decision = false,
+  showTaskLink = false,
   agent = null,
 }: {
   companyId: string;
   item: ToolActionRequestListItem;
   plain: boolean;
   decision?: boolean;
+  showTaskLink?: boolean;
   agent?: Agent | null;
 }) {
   const queryClient = useQueryClient();
@@ -144,6 +146,7 @@ function ReviewRow({
   const invalidate = () => {
     queryClient.invalidateQueries({ queryKey: queryKeys.tools.actionRequests(companyId, "pending") });
     queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(companyId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.tools.trustRules(companyId) });
     if (item.request.issueId) queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(item.request.issueId) });
   };
@@ -219,7 +222,18 @@ function ReviewRow({
       finally { invalidate(); }
     }}
   />;
-    return decision ? <article className="coordinator-decision-card space-y-3">{card}</article> : card;
+    return decision ? (
+      <article className="coordinator-decision-card space-y-3">
+        {showTaskLink && (
+          <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+            {agent && <span>from {agent.name}</span>}
+            <time dateTime={new Date(item.request.createdAt).toISOString()}>{timeAgo(item.request.createdAt)}</time>
+            <Link to={`/issues/${item.request.issueId}#interaction-${item.request.interactionId}`} className="hover:text-foreground">Open task</Link>
+          </div>
+        )}
+        {card}
+      </article>
+    ) : card;
   }
 
   const busy = resolving !== null;
