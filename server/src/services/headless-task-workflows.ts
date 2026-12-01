@@ -1,24 +1,20 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
   channels,
   issueComments,
-  issueRelations,
   issues,
 } from "@paperclipai/db";
 import {
   applyKvLabelMutation,
   TaskAssignSchema,
   TaskCancelSchema,
-  TaskDependenciesMutationSchema,
   TaskHandoffSchema,
   TaskReopenSchema,
   type BoardEventView,
   type HeadlessIssueView,
   type IssueStatus,
-  type TaskDependenciesView,
-  type TaskDependencyItemView,
 } from "@paperclipai/shared";
 import { badRequest, conflict, notFound } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -33,11 +29,8 @@ import {
   appendBoardEvent,
   assertIssueChannelScopeAccess,
   enforceHeadlessScopes,
-  getLatestCompanyEventCursor,
   loadHeadlessIssueView,
   publishCommittedBoardEvent,
-  resolveIssueByIdOrIdentifier,
-  type DbOrTx,
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { assertSchemaExists } from "./headless-schemas.js";
@@ -615,17 +608,25 @@ export async function cancelTask(
     );
 
     const hadActiveLease = issue.claimTokenHash !== null;
-    if (hadActiveLease && !input.force) {
-      const epochMatches =
-        input.claimEpoch === undefined || Number(issue.claimEpoch ?? 0) === input.claimEpoch;
-      if (!verifyClaimToken(issue.claimTokenHash, token) || !epochMatches) {
-        throw conflict(
-          "Task has an active lease held by another worker; pass --force to cancel anyway",
-          {
-            code: "task_claimed",
-            currentEpoch: Number(issue.claimEpoch ?? 0),
-          },
-        );
+    const epochMatches =
+      input.claimEpoch === undefined || Number(issue.claimEpoch ?? 0) === input.claimEpoch;
+    if (!input.force) {
+      if (hadActiveLease) {
+        if (!verifyClaimToken(issue.claimTokenHash, token) || !epochMatches) {
+          throw conflict(
+            "Task has an active lease held by another worker; pass --force to cancel anyway",
+            {
+              code: "task_claimed",
+              currentEpoch: Number(issue.claimEpoch ?? 0),
+            },
+          );
+        }
+      } else if (token !== undefined || !epochMatches) {
+        throw conflict("claim_lost", {
+          code: "claim_lost",
+          currentEpoch: Number(issue.claimEpoch ?? 0),
+          status: issue.status,
+        });
       }
     }
 
@@ -842,302 +843,5 @@ export async function reopenTask(
     }
   }
 
-  return committed.view;
-}
-
-async function loadDependenciesView(
-  dbOrTx: DbOrTx,
-  issue: typeof issues.$inferSelect,
-  cursor: string,
-): Promise<TaskDependenciesView> {
-  const [incoming, outgoing] = await Promise.all([
-    dbOrTx
-      .select({
-        id: issues.id,
-        identifier: issues.identifier,
-        title: issues.title,
-        status: issues.status,
-      })
-      .from(issueRelations)
-      .innerJoin(issues, eq(issues.id, issueRelations.issueId))
-      .where(
-        and(
-          eq(issueRelations.companyId, issue.companyId),
-          eq(issueRelations.relatedIssueId, issue.id),
-          eq(issueRelations.type, "blocks"),
-        ),
-      ),
-    dbOrTx
-      .select({
-        id: issues.id,
-        identifier: issues.identifier,
-        title: issues.title,
-        status: issues.status,
-      })
-      .from(issueRelations)
-      .innerJoin(issues, eq(issues.id, issueRelations.relatedIssueId))
-      .where(
-        and(
-          eq(issueRelations.companyId, issue.companyId),
-          eq(issueRelations.issueId, issue.id),
-          eq(issueRelations.type, "blocks"),
-        ),
-      ),
-  ]);
-
-  const mapItem = (row: {
-    id: string;
-    identifier: string | null;
-    title: string;
-    status: string;
-  }): TaskDependencyItemView => ({
-    id: row.id,
-    identifier: row.identifier ?? row.id,
-    title: row.title,
-    status: row.status as IssueStatus,
-  });
-
-  return {
-    issueId: issue.id,
-    identifier: issue.identifier ?? issue.id,
-    status: issue.status as IssueStatus,
-    blockedBy: incoming.map(mapItem),
-    blocks: outgoing.map(mapItem),
-    cursor,
-  };
-}
-
-async function wouldIntroduceDependencyCycle(
-  tx: DbOrTx,
-  companyId: string,
-  targetIssueId: string,
-  candidateBlockerIds: string[],
-): Promise<boolean> {
-  // Adding edge: blocker -> targetIssueId.
-  // A cycle exists iff targetIssueId can already reach any candidateBlocker via existing `blocks` edges.
-  const targetSet = new Set(candidateBlockerIds);
-  if (targetSet.has(targetIssueId)) return true;
-
-  const visited = new Set<string>([targetIssueId]);
-  let frontier: string[] = [targetIssueId];
-
-  while (frontier.length > 0) {
-    const rows = await tx
-      .select({ relatedIssueId: issueRelations.relatedIssueId })
-      .from(issueRelations)
-      .where(
-        and(
-          eq(issueRelations.companyId, companyId),
-          inArray(issueRelations.issueId, frontier),
-          eq(issueRelations.type, "blocks"),
-        ),
-      );
-    const nextFrontier: string[] = [];
-    for (const row of rows) {
-      if (targetSet.has(row.relatedIssueId)) return true;
-      if (!visited.has(row.relatedIssueId)) {
-        visited.add(row.relatedIssueId);
-        nextFrontier.push(row.relatedIssueId);
-      }
-    }
-    frontier = nextFrontier;
-  }
-
-  return false;
-}
-
-export async function listTaskDependencies(
-  db: Db,
-  issueId: string,
-  actor: HeadlessActorContext,
-): Promise<TaskDependenciesView> {
-  enforceHeadlessScopes(actor, { action: "read" });
-  const [issue] = await db
-    .select()
-    .from(issues)
-    .where(and(eq(issues.id, issueId), eq(issues.companyId, actor.companyId)))
-    .limit(1);
-  if (!issue) {
-    throw notFound("Issue not found");
-  }
-  await assertIssueChannelScopeAccess(db, issue, actor);
-  const cursor = await getLatestCompanyEventCursor(db, issue.companyId);
-  return loadDependenciesView(db, issue, cursor);
-}
-
-export async function mutateTaskDependencies(
-  db: Db,
-  issueId: string,
-  actor: HeadlessActorContext,
-  rawInput: unknown,
-  headerToken?: string,
-): Promise<TaskDependenciesView> {
-  enforceHeadlessScopes(actor, { action: "tasks.dependencies" });
-  const parsed = TaskDependenciesMutationSchema.safeParse(rawInput ?? {});
-  if (!parsed.success) {
-    throw badRequest(
-      parsed.error.issues
-        .map((i) => `${i.path.join(".") || "$"}: ${i.message}`)
-        .join("; "),
-    );
-  }
-  const input = parsed.data;
-  const token = extractClaimToken(input.claimToken, headerToken);
-
-  const committed = await db.transaction(async (tx) => {
-    await tx.execute(
-      sql`SELECT id FROM issues WHERE id = ${issueId} AND company_id = ${actor.companyId} FOR UPDATE`,
-    );
-    const [issue] = await tx
-      .select()
-      .from(issues)
-      .where(and(eq(issues.id, issueId), eq(issues.companyId, actor.companyId)));
-    if (!issue) {
-      throw notFound("Issue not found");
-    }
-
-    const { channel: targetChannel } = await assertIssueChannelScopeAccess(
-      tx,
-      issue,
-      actor,
-    );
-
-    const addIds: string[] = [];
-    for (const ref of input.add ?? []) {
-      const dep = await resolveIssueByIdOrIdentifier(tx, ref, issue.companyId);
-      if (dep.id === issue.id) {
-        throw badRequest("A task cannot depend on itself", {
-          code: "cyclic_dependencies",
-        });
-      }
-      addIds.push(dep.id);
-    }
-
-    const removeIds: string[] = [];
-    for (const ref of input.remove ?? []) {
-      const dep = await resolveIssueByIdOrIdentifier(tx, ref, issue.companyId);
-      removeIds.push(dep.id);
-    }
-
-    if (addIds.length > 0) {
-      const hasCycle = await wouldIntroduceDependencyCycle(
-        tx,
-        issue.companyId,
-        issue.id,
-        addIds,
-      );
-      if (hasCycle) {
-        throw badRequest("Adding dependency would create a cycle", {
-          code: "cyclic_dependencies",
-        });
-      }
-
-      await tx
-        .insert(issueRelations)
-        .values(
-          Array.from(new Set(addIds)).map((blockerId) => ({
-            companyId: issue.companyId,
-            issueId: blockerId,
-            relatedIssueId: issue.id,
-            type: "blocks" as const,
-            createdByAgentId: actor.agentId ?? null,
-            createdByUserId: actor.agentId ? null : (actor.userId ?? null),
-          })),
-        )
-        .onConflictDoNothing();
-    }
-
-    if (removeIds.length > 0) {
-      await tx
-        .delete(issueRelations)
-        .where(
-          and(
-            eq(issueRelations.companyId, issue.companyId),
-            eq(issueRelations.relatedIssueId, issue.id),
-            eq(issueRelations.type, "blocks"),
-            inArray(issueRelations.issueId, removeIds),
-          ),
-        );
-    }
-
-    let currentIssue = issue;
-    if (input.releaseLease && issue.claimTokenHash !== null) {
-      const epochMatches =
-        input.claimEpoch === undefined || Number(issue.claimEpoch ?? 0) === input.claimEpoch;
-      if (
-        issue.status !== "in_progress" ||
-        !verifyClaimToken(issue.claimTokenHash, token) ||
-        !epochMatches
-      ) {
-        throw conflict("claim_lost", {
-          code: "claim_lost",
-          currentEpoch: Number(issue.claimEpoch ?? 0),
-          status: issue.status,
-        });
-      }
-
-      const now = new Date();
-      await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
-      const [updated] = await tx
-        .update(issues)
-        .set({
-          status: "todo",
-          claimEpoch: Number(issue.claimEpoch ?? 0) + 1,
-          claimTokenHash: null,
-          claimLeasedAt: null,
-          claimLeaseExpiresAt: null,
-          claimHolderAgentId: null,
-          claimHolderUserId: null,
-          claimHolderProfile: null,
-          claimAttemptCount: Math.max(0, (issue.claimAttemptCount ?? 0) - 1),
-          updatedAt: now,
-        })
-        .where(eq(issues.id, issue.id))
-        .returning();
-      currentIssue = updated!;
-    }
-
-    if (input.comment?.trim()) {
-      await tx.insert(issueComments).values({
-        companyId: issue.companyId,
-        issueId: issue.id,
-        body: input.comment.trim(),
-        ...commentAuthorFields(actor),
-      });
-    }
-
-    await tx.insert(activityLog).values({
-      companyId: issue.companyId,
-      ...activityActorFields(actor),
-      action: "issue.dependencies_changed",
-      entityType: "issue",
-      entityId: issue.id,
-      details: {
-        added: addIds,
-        removed: removeIds,
-        releasedLease: Boolean(input.releaseLease && issue.claimTokenHash !== null),
-      },
-    });
-
-    const event = await appendBoardEvent(tx, {
-      companyId: issue.companyId,
-      type: "task.dependencies_changed",
-      channelId: currentIssue.channelId,
-      channelPath: targetChannel?.path ?? null,
-      issueId: currentIssue.id,
-      identifier: currentIssue.identifier ?? currentIssue.id,
-      actor,
-      payload: {
-        added: addIds,
-        removed: removeIds,
-        status: currentIssue.status,
-      },
-    });
-
-    const view = await loadDependenciesView(tx, currentIssue, event.cursor);
-    return { view, event };
-  });
-
-  publishCommittedBoardEvent(committed.event);
   return committed.view;
 }

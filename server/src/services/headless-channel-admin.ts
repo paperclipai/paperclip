@@ -4,6 +4,7 @@ import {
   agents,
   channelAccessMembers,
   channels,
+  companyMemberships,
   issues,
 } from "@paperclipai/db";
 import {
@@ -15,7 +16,7 @@ import {
   type ChannelQueueConfig,
   type ChannelView,
 } from "@paperclipai/shared";
-import { badRequest, notFound } from "../errors.js";
+import { badRequest, forbidden, notFound } from "../errors.js";
 import {
   logActivity,
   publishActivity,
@@ -85,6 +86,50 @@ export async function resolveChannelByIdOrPath(
   return byPath;
 }
 
+async function assertCanManageChannel(
+  dbOrTx: DbOrTx,
+  companyId: string,
+  channel: typeof channels.$inferSelect,
+  actor: HeadlessActorContext,
+): Promise<void> {
+  enforceHeadlessScopes(actor, {
+    action: "channels.manage",
+    channelPath: channel.path,
+  });
+  await assertChannelAccess(dbOrTx, channel, actor);
+
+  const isOwnerOrCreator =
+    actor.isInstanceAdmin ||
+    actor.principalType === "local_trusted" ||
+    (Boolean(actor.userId) && channel.createdByUserId === actor.userId) ||
+    (Boolean(actor.agentId) && channel.createdByAgentId === actor.agentId);
+  let canManage = isOwnerOrCreator;
+
+  if (!canManage && actor.userId && actor.principalType === "user") {
+    const [membership] = await dbOrTx
+      .select({ role: companyMemberships.membershipRole })
+      .from(companyMemberships)
+      .where(
+        and(
+          eq(companyMemberships.companyId, companyId),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, actor.userId),
+          eq(companyMemberships.status, "active"),
+          inArray(companyMemberships.membershipRole, ["owner", "admin"]),
+        ),
+      )
+      .limit(1);
+    canManage = Boolean(membership);
+  }
+
+  if (!canManage) {
+    throw forbidden(
+      "Only the channel creator or a company admin can update channel settings or membership",
+      { code: "channel_manage_denied" },
+    );
+  }
+}
+
 export async function updateChannel(
   db: Db,
   companyId: string,
@@ -110,81 +155,86 @@ export async function updateChannel(
 
   const publications: ActivityPublication[] = [];
   const committed = await db.transaction(async (tx) => {
-    const existing = await resolveChannelByIdOrPath(tx, companyId, channelRef);
-    enforceHeadlessScopes(actor, {
-      action: "channels.update",
-      channelPath: existing.path,
-    });
-    await assertChannelAccess(tx, existing, actor);
+    const resolved = await resolveChannelByIdOrPath(tx, companyId, channelRef);
+    await tx.execute(
+      sql`SELECT id FROM channels WHERE id = ${resolved.id} AND company_id = ${companyId} FOR UPDATE`,
+    );
+    const [existing] = await tx
+      .select()
+      .from(channels)
+      .where(and(eq(channels.id, resolved.id), eq(channels.companyId, companyId)))
+      .limit(1);
+    if (!existing) {
+      throw notFound(`Channel '${channelRef}' not found`);
+    }
 
-    let nextDefaultProjectId = existing.defaultProjectId;
+    await assertCanManageChannel(tx, companyId, existing, actor);
+
+    const updates: Partial<typeof channels.$inferInsert> = {};
+    if (input.description !== undefined) {
+      updates.description = input.description;
+    }
     if (input.defaultProjectId !== undefined) {
-      nextDefaultProjectId =
+      updates.defaultProjectId =
         input.defaultProjectId === null
           ? null
           : await resolveProjectReference(tx, companyId, input.defaultProjectId, actor);
     }
 
-    let nextQueueConfig: ChannelQueueConfig =
-      input.queueConfig === null
-        ? {}
-        : input.queueConfig !== undefined
-          ? { ...(existing.queueConfig ?? {}), ...input.queueConfig }
-          : { ...(existing.queueConfig ?? {}) };
+    if (input.queueConfig !== undefined || input.managedPool !== undefined) {
+      let nextQueueConfig: ChannelQueueConfig =
+        input.queueConfig === null
+          ? {}
+          : input.queueConfig !== undefined
+            ? { ...(existing.queueConfig ?? {}), ...input.queueConfig }
+            : { ...(existing.queueConfig ?? {}) };
 
-    if (input.managedPool !== undefined) {
-      if (input.managedPool === null) {
-        const { managedPool: _removed, ...rest } = nextQueueConfig;
-        nextQueueConfig = rest;
-      } else {
-        const resolvedAgentId = await resolveAssigneeAgent(tx, companyId, {
-          for: input.managedPool.agent,
-        });
-        if (!resolvedAgentId) {
-          throw notFound(`Agent '${input.managedPool.agent}' not found`);
+      if (input.managedPool !== undefined) {
+        if (input.managedPool === null) {
+          const { managedPool: _removed, ...rest } = nextQueueConfig;
+          nextQueueConfig = rest;
+        } else {
+          const resolvedAgentId = await resolveAssigneeAgent(tx, companyId, {
+            for: input.managedPool.agent,
+          });
+          if (!resolvedAgentId) {
+            throw notFound(`Agent '${input.managedPool.agent}' not found`);
+          }
+          nextQueueConfig = {
+            ...nextQueueConfig,
+            managedPool: {
+              agentId: resolvedAgentId,
+              maxConcurrency: input.managedPool.maxConcurrency,
+            },
+          };
         }
-        nextQueueConfig = {
-          ...nextQueueConfig,
-          managedPool: {
-            agentId: resolvedAgentId,
-            maxConcurrency: input.managedPool.maxConcurrency,
-          },
-        };
       }
-    }
 
-    const validatedQc = channelQueueConfigSchema.safeParse(nextQueueConfig);
-    if (!validatedQc.success) {
-      throw badRequest(
-        validatedQc.error.issues
-          .map((i) => `${i.path.join(".") || "$"}: ${i.message}`)
-          .join("; "),
-        {
-          error: "validation_error",
-          code: "validation_error",
-          issues: validatedQc.error.issues,
-        },
-      );
+      const validatedQc = channelQueueConfigSchema.safeParse(nextQueueConfig);
+      if (!validatedQc.success) {
+        throw badRequest(
+          validatedQc.error.issues
+            .map((i) => `${i.path.join(".") || "$"}: ${i.message}`)
+            .join("; "),
+          {
+            error: "validation_error",
+            code: "validation_error",
+            issues: validatedQc.error.issues,
+          },
+        );
+      }
+      updates.queueConfig = validatedQc.data;
     }
 
     const now = new Date();
-    const nextArchivedAt =
-      input.archived === undefined
-        ? existing.archivedAt
-        : input.archived
-          ? (existing.archivedAt ?? now)
-          : null;
+    if (input.archived !== undefined) {
+      updates.archivedAt = input.archived ? (existing.archivedAt ?? now) : null;
+    }
+    updates.updatedAt = now;
 
     const [updated] = await tx
       .update(channels)
-      .set({
-        description:
-          input.description !== undefined ? input.description : existing.description,
-        defaultProjectId: nextDefaultProjectId,
-        queueConfig: validatedQc.data,
-        archivedAt: nextArchivedAt,
-        updatedAt: now,
-      })
+      .set(updates)
       .where(eq(channels.id, existing.id))
       .returning();
 
@@ -353,11 +403,7 @@ export async function addChannelMember(
 
   const view = await db.transaction(async (tx) => {
     const ch = await resolveChannelByIdOrPath(tx, companyId, input.channel);
-    enforceHeadlessScopes(actor, {
-      action: "channels.update",
-      channelPath: ch.path,
-    });
-    await assertChannelAccess(tx, ch, actor);
+    await assertCanManageChannel(tx, companyId, ch, actor);
 
     const target = await resolveChannelMemberTarget(tx, companyId, input);
     const [inserted] = await tx
@@ -445,11 +491,7 @@ export async function removeChannelMember(
 
   const removed = await db.transaction(async (tx) => {
     const ch = await resolveChannelByIdOrPath(tx, companyId, input.channel);
-    enforceHeadlessScopes(actor, {
-      action: "channels.update",
-      channelPath: ch.path,
-    });
-    await assertChannelAccess(tx, ch, actor);
+    await assertCanManageChannel(tx, companyId, ch, actor);
 
     const target = await resolveChannelMemberTarget(tx, companyId, input);
     const deleted = await tx
@@ -542,6 +584,12 @@ export async function dispatchManagedChannelPool(
   }
 
   const assignedInTx = await db.transaction(async (tx) => {
+    // Lock the channel row before counting active slots so concurrent dispatchers
+    // cannot both observe free capacity and exceed maxConcurrency.
+    await tx.execute(
+      sql`SELECT id FROM channels WHERE id = ${channelId} AND company_id = ${companyId} FOR UPDATE`,
+    );
+
     // Count active tasks already assigned to this managed pool agent in this channel
     const activeRows = await tx.execute<{ cnt: number }>(sql`
       SELECT count(*)::int AS cnt

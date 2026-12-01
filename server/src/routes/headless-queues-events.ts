@@ -28,10 +28,13 @@ import {
   assignTask,
   cancelTask,
   handoffTask,
-  listTaskDependencies,
-  mutateTaskDependencies,
   reopenTask,
 } from "../services/headless-task-workflows.js";
+import {
+  listTaskDependencies,
+  mutateTaskDependencies,
+} from "../services/headless-task-dependencies.js";
+import { dispatchManagedChannelPool } from "../services/headless-channel-admin.js";
 import {
   approveOnIssue,
   cancelSchedule,
@@ -286,6 +289,12 @@ export function headlessQueuesEventsRoutes(
       req.body,
       req.header("x-paperclip-claim-token") ?? undefined,
     );
+    if (issue.channelId) {
+      await dispatchManagedChannelPool(db, issue.companyId, issue.channelId, {
+        heartbeat,
+        actor,
+      });
+    }
     res.json(result);
   });
 
@@ -304,6 +313,12 @@ export function headlessQueuesEventsRoutes(
       req.body,
       req.header("x-paperclip-claim-token") ?? undefined,
     );
+    if (result.channelId) {
+      await dispatchManagedChannelPool(db, issue.companyId, result.channelId, {
+        heartbeat,
+        actor,
+      });
+    }
     res.json(result);
   });
 
@@ -373,6 +388,12 @@ export function headlessQueuesEventsRoutes(
       req.body,
       req.header("x-paperclip-claim-token") ?? undefined,
     );
+    if (result.channelId) {
+      await dispatchManagedChannelPool(db, issue.companyId, result.channelId, {
+        heartbeat,
+        actor,
+      });
+    }
     res.json(result);
   });
 

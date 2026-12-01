@@ -284,7 +284,7 @@ export function headlessChannelsSchemasRoutes(
       }
       const actor = await resolveHeadlessActor(db, req, companyId, {
         deploymentMode,
-        requiredAction: "channels.update",
+        requiredAction: "channels.manage",
         requiredChannel: channelRef,
       });
       const updated = await updateChannel(db, companyId, channelRef, actor, body, {
@@ -322,7 +322,7 @@ export function headlessChannelsSchemasRoutes(
         typeof body.channel === "string" ? body.channel.trim() : "";
       const actor = await resolveHeadlessActor(db, req, companyId, {
         deploymentMode,
-        requiredAction: "channels.update",
+        requiredAction: "channels.manage",
         ...(channelRef ? { requiredChannel: channelRef } : {}),
       });
       const member = await addChannelMember(db, companyId, actor, body);
@@ -350,7 +350,7 @@ export function headlessChannelsSchemasRoutes(
         typeof body.channel === "string" ? body.channel.trim() : "";
       const actor = await resolveHeadlessActor(db, req, companyId, {
         deploymentMode,
-        requiredAction: "channels.update",
+        requiredAction: "channels.manage",
         ...(channelRef ? { requiredChannel: channelRef } : {}),
       });
       const result = await removeChannelMember(db, companyId, actor, body);
@@ -505,6 +505,21 @@ export function headlessChannelsSchemasRoutes(
         actor,
         req.body ?? {},
       );
+      if (!result.idempotentReplay) {
+        const channelIds = Array.from(
+          new Set(
+            result.tasks
+              .map((t) => t.issue.channelId)
+              .filter((id): id is string => Boolean(id)),
+          ),
+        );
+        for (const chId of channelIds) {
+          await dispatchManagedChannelPool(db, companyId, chId, {
+            heartbeat,
+            actor,
+          });
+        }
+      }
       res.status(result.idempotentReplay ? 200 : 201).json(result);
     },
   );

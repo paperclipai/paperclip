@@ -1,6 +1,6 @@
 ---
 name: channels-queues-and-workflows
-description: Design and run multi-agent queues, inboxes, and chained workflows using Paperclip channels, pull leases, push assignment, atomic handoffs, key-value labels (with CAS), DAG dependencies, human gates, and result schemas. Use when building or explaining channel-based queues, inbox/triage flows, software factories, review pipelines, content/SEO/AEO engines, or launch workflows.
+description: Design and run Paperclip channel queues, inboxes, and multi-agent workflows with leases, assign, handoff, CAS labels, DAG deps, and human gates.
 ---
 
 # Channels, Queues, and Workflows

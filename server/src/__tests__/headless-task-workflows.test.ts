@@ -430,5 +430,69 @@ describeEmbeddedPostgres("headless task workflows, claim filters, and channel ad
       agentAId,
       expect.objectContaining({ reason: "issue_assigned" }),
     );
+
+    // Completing task 1 frees the managedPool slot and automatically dispatches task 2!
+    const firstAssigned =
+      t1View.kind === "thread" && t1View.issue.assigneeAgentId === agentAId ? t1 : t2;
+    const secondTask = firstAssigned.id === t1.id ? t2 : t1;
+    const claimedFirst = await agentA.tasks.claim(firstAssigned.identifier);
+    await claimedFirst!.complete("Done 1");
+
+    const secondAfterComplete = await board.read(secondTask.identifier);
+    expect(secondAfterComplete.kind).toBe("thread");
+    if (secondAfterComplete.kind === "thread") {
+      expect(secondAfterComplete.issue.assigneeAgentId).toBe(agentAId);
+    }
+  });
+
+  it("enforces creator/admin auth on channel admin, blocks cross-channel private dependency leaks, and fences stale cancel tokens", async () => {
+    const board = makeBoardClient();
+    const agentA = makeAgentClient(agentAId);
+    const agentB = makeAgentClient(agentBId);
+
+    // 1. Non-creator member cannot update channel config or manage members
+    await board.channels.create("sec/locked", { visibility: "private" });
+    await board.channels.members.add("sec/locked", { agent: "@backend-eng" });
+
+    await expect(
+      agentA.channels.update("sec/locked", { description: "Hijacked" }),
+    ).rejects.toMatchObject({ status: 403, code: "channel_manage_denied" });
+    await expect(
+      agentA.channels.members.add("sec/locked", { agent: "@qa-reviewer" }),
+    ).rejects.toMatchObject({ status: 403, code: "channel_manage_denied" });
+    await expect(
+      agentA.channels.members.remove("sec/locked", { agent: "@backend-eng" }),
+    ).rejects.toMatchObject({ status: 403, code: "channel_manage_denied" });
+
+    // 2. Agent without access to private channel cannot attach or view private issue via dependencies
+    const secretTask = await board.tasks.create("sec/locked", "Secret credential rotation");
+    const publicTask = await board.tasks.create("pub/work", "Public task");
+
+    await expect(
+      agentB.tasks.updateDependencies(publicTask.identifier, {
+        add: [secretTask.identifier],
+      }),
+    ).rejects.toMatchObject({ status: 404 });
+
+    // Even if an admin links secretTask -> publicTask, agentB's dependencies list hides secretTask
+    await board.tasks.updateDependencies(publicTask.identifier, {
+      add: [secretTask.identifier],
+    });
+    const depsForB = await agentB.tasks.dependencies(publicTask.identifier);
+    expect(depsForB.blockedBy).toEqual([]);
+
+    // 3. Stale worker claim token cannot cancel an already-completed task
+    const raceTask = await board.tasks.create("pub/work", "Race cancel test");
+    const staleClaim = await board.as("stale-worker").tasks.claim(raceTask.identifier);
+    expect(staleClaim).not.toBeNull();
+    await staleClaim!.complete("Finished cleanly");
+
+    await expect(
+      board.tasks.cancel(raceTask.identifier, {
+        claimToken: staleClaim!.claimToken,
+        claimEpoch: staleClaim!.claimEpoch,
+        reason: "Delayed stale cancel",
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "claim_lost" });
   });
 });
