@@ -40,6 +40,10 @@ import type { Issue } from "@paperclipai/shared";
 
 const pageSize = 200;
 
+export function coordinatorTaskReadStateFilters(view: TaskListView): { includeReadState: true; unreadForUserId?: "me" } {
+  return view === "unread" ? { includeReadState: true, unreadForUserId: "me" } : { includeReadState: true };
+}
+
 /** Coordinator's existing IA and attention feed, rendered with the production
  * components reviewed in Design proposals / Pages / Tasks. */
 export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = {}) {
@@ -131,7 +135,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
       projection: "index", limit: pageSize, offset: pageParam, includeAgentCreatedTasks: true, includeRoutineExecutions: true,
       sortField: serverSortField, sortDir: serverSortDir,
       includeBlockedBy: includeBlockedBy || undefined, updatedBefore, q: deferredQuery || undefined, participantAgentId, workspaceId, originKind,
-      unreadForUserId: view === "unread" ? "me" : undefined,
+      ...coordinatorTaskReadStateFilters(view),
       inboxArchivedByUserId: hideArchived && userId ? "me" : undefined,
       inboxArchive,
       }, { signal })));
