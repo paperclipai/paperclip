@@ -10,6 +10,7 @@ import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOpti
 import { cn } from "@/lib/utils";
 import { useMobileEntityPickerViewportStyle } from "@/hooks/useMobileEntityPickerViewportStyle";
 import { getLastComposerEffort, rememberComposerEffort } from "@/lib/recent-composer-effort";
+import { isOpenRouterModelId, isValidManualModelId } from "@/lib/model-utils";
 import type { InlineEntityOption } from "@/components/InlineEntitySelector";
 import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -177,10 +178,8 @@ export function ComposerRunSettingsPicker({
   const exactMatch = models.some((item) => item.id.toLowerCase() === query.toLowerCase());
   const needsProvider = agent && (["opencode_local", "pi_local", "kimi_local"].includes(agent.adapterType)
     || (agent.adapterType === "paperclip_runner" && provider === "opencode"));
-  const openRouterId = provider === "openrouter" || query.startsWith("openrouter/");
-  const manualValid = query.length > 0
-    && (!needsProvider || /^[^/]+\/.*[^/]$/.test(query))
-    && (!openRouterId || (/^openrouter\/[^/]+\/.*[^/]$/.test(query) && !/\s/.test(query)));
+  const openRouterId = isOpenRouterModelId(query, provider);
+  const manualValid = isValidManualModelId(query, { needsProvider: Boolean(needsProvider), provider });
 
   const previousAgentId = useRef(agentId);
   useEffect(() => {
