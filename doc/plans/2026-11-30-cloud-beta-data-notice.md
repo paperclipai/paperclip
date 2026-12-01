@@ -6,7 +6,7 @@ Target: the content switch is turned on for production on Friday, December 4,
 2026.
 Owner: Michael (GTM). Engineering decisions: Dotta and Devin.
 This plan is not legal advice. The policy changes are not sent to a legal
-advisor for review. The team decides the wording.
+advisor for review. Michael approves the wording.
 
 ## Goal
 
@@ -114,7 +114,7 @@ first.
 | Priority | Repository | Change | Size | Depends on |
 | --- | --- | --- | --- | --- |
 | 1 | `paperclip` | #22820: work content in replays, behind the switch. Review and merge with the switch off. | Open, checks green | Review by Dotta or Devin |
-| 2 | `paperclip-website` | Privacy Policy and Terms: beta section, connected-account rule, retention, no sale and no training for beta data, self-hosted wording | Medium. A draft is open. | Wording agreed by Michael and Dotta; an open draft in that repository that rewrites the Google data sections of the same page |
+| 2 | `paperclip-website` | Privacy Policy and Terms: beta section, connected-account rule, retention, no sale and no training for beta data, self-hosted wording | Medium. A draft is open. | Wording approved by Michael; an open draft in that repository that rewrites the Google data sections of the same page |
 | 3 | `paperclip-cloud` | Sign-up line and teammate invite email | Small: copy and the height of the sign-in card. A draft is open. | Final wording |
 | 4 | Announcement feed and fleet setting | The notice in the product: publish a hosted-only manifest and set `PAPERCLIP_ANNOUNCEMENTS_FEED_URL` on hosted stacks | Small, no pull request | Final wording |
 | 5 | `paperclip` | README Telemetry paragraph and `doc/cloud-browser-analytics.md` | Small, docs only | None |
@@ -152,8 +152,8 @@ Later, not needed for the switch:
 
 ## Order of work
 
-1. **Gates, before any merge to a public surface.** Michael and Dotta agree
-   the wording of the policy changes. The switch date is set.
+1. **Gates, before any merge to a public surface.** Michael approves the
+   wording of the policy changes. The switch date is set.
 2. **Build in parallel.** Priorities 2, 3 and 5. Merge #22820 with the
    switch off.
 3. **Release.** #22820 must be in a release that every hosted stack runs.
@@ -173,7 +173,7 @@ each step confirm them.
 
 | Day | What happens |
 | --- | --- |
-| Tuesday, December 1 | Michael and Dotta agree the wording of the Privacy Policy and the Terms. #22820 merges with the switch off. |
+| Tuesday, December 1 | Michael approves the wording of the Privacy Policy and the Terms. #22820 merges with the switch off. |
 | Wednesday, December 2 | A release carries #22820 to every hosted stack. The policies are published. The sign-up line and the invite email ship. The email goes to existing users. The notice in the product is published. |
 | Thursday, December 3 | The switch is set on staging. One ordinary company and one with a Google or Slack connection are checked in a real replay. |
 | Friday, December 4 | The switch is set for production. |
@@ -225,7 +225,7 @@ checks on staging are not shortened to keep the date.
 - **A short path to Friday.** The sign-up and policy changes are drafts, the
   README paragraph is not written, #22820 has no approving review, and the
   policy wording is not final. Any one of them can move the date.
-- **No legal review.** The policy changes are written and agreed by the team.
+- **No legal review.** Michael approves the policy changes without one.
   The parts where a legal review would matter most are the rule on who may
   read connected-account data (Privacy Policy, section 4), the content licence
   (Terms, section 7), and users in the EU, the UK and Switzerland.
