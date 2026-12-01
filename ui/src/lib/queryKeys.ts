@@ -735,6 +735,9 @@ export const queryKeys = {
   dashboard: (companyId: string) => ["dashboard", companyId] as const,
   attention: (companyId: string) => ["attention", companyId] as const,
   externalInboxSources: (companyId: string) => ["external-inbox", companyId, "sources"] as const,
+  financeConnections: (companyId: string) => ["finance", companyId, "connections"] as const,
+  financeAccounts: (companyId: string) => ["finance", companyId, "accounts"] as const,
+  financeCreditScores: (companyId: string) => ["finance", companyId, "credit-scores"] as const,
   decisions: {
     list: (companyId: string, status?: string) =>
       ["decisions", companyId, status ?? "__all-statuses__"] as const,

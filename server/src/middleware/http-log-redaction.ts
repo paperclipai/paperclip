@@ -38,6 +38,8 @@ export const HTTP_LOG_REDACT_PATHS = [
   "reqBody.browserCode",
   // Linear key pasted in Settings → Connected sources.
   "reqBody.apiKey",
+  // SimpleFIN Setup Token pasted in Connected sources → Finance (Mercury uses apiKey).
+  "reqBody.setupToken",
   "reqBody.redirectUrl",
   "errorContext.details.credentials",
   // Texts webhook (/api/external-inbox/webhooks/sms/:token): the path token is

@@ -8196,6 +8196,110 @@ registry.registerPath({
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
+// ─── Finance (read-only) ─────────────────────────────────────────────────────
+
+const financeParams = z.object({ companyId: z.string() });
+const FINANCE_READ_ONLY = "Finance is strictly read-only: there is no API to pay, transfer, move money or change anything at a bank. "
+  + "Never act on it outside Paperclip; tell the board instead.";
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/finance/connections",
+  tags: ["finance"],
+  summary: "Board only. Status of the Finance sources (simplefin, mercury): connected, lastSyncedAt, lastAttemptAt, lastError, institutionErrors "
+    + "(e.g. a bank that needs re-linking at SimpleFIN) and accountCount. The SimpleFIN access URL and the Mercury token are never returned.",
+  request: { params: financeParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/finance/simplefin",
+  tags: ["finance"],
+  summary: "Instance admin only. Claims a one-time SimpleFIN Bridge Setup Token (POST once to its claim URL), stores the returned Access URL as a "
+    + "server-only secret, then syncs. The token and the Access URL are never logged or returned.",
+  request: { params: financeParams, body: jsonBody(z.object({ setupToken: z.string().min(10).max(4000) }).strict()) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/finance/mercury",
+  tags: ["finance"],
+  summary: "Instance admin only. Checks a Mercury read-only API token with GET /accounts, stores it as a server-only secret, then syncs. Never returned.",
+  request: { params: financeParams, body: jsonBody(z.object({ apiKey: z.string().min(10).max(500) }).strict()) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/companies/{companyId}/finance/{provider}",
+  tags: ["finance"],
+  summary: "Instance admin only. Forgets a Finance source in Paperclip: its stored credential, accounts and transactions. Changes nothing at the bank.",
+  request: { params: z.object({ companyId: z.string(), provider: z.enum(["simplefin", "mercury"]) }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/finance/sync",
+  tags: ["finance"],
+  summary: "Board only. Sync now: reads balances and transactions again (one provider, or all plus credit score emails). "
+    + "Refused with 409 within 10 minutes of the last try, to stay inside SimpleFIN's daily limit. Sources also sync every 6 hours.",
+  request: { params: financeParams, body: jsonBody(z.object({ provider: z.enum(["simplefin", "mercury"]).optional() }).strict()) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/finance/accounts",
+  tags: ["finance"],
+  summary: "Bank, brokerage and card accounts with balances. Readable by the board and by agents the board granted Finance (403 otherwise). "
+    + "Returns { accounts: [{ id, provider, name, institution, type, mask (last 4 at most), currency, balance, availableBalance, balanceDate, syncedAt }], readOnly: true }. "
+    + "Amounts are decimal strings. " + FINANCE_READ_ONLY,
+  request: { params: financeParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/finance/transactions",
+  tags: ["finance"],
+  summary: "Transactions, newest first. Same access as accounts. Filters: account (an account id), since/before (ISO dates, on the posted date), "
+    + "q (words in the description, payee or memo), limit (1-500, default 100). Returns { transactions: [{ id, accountId, accountName, institution, postedAt, "
+    + "amount (negative is money out), currency, description, payee, memo, pending }], readOnly: true }. " + FINANCE_READ_ONLY,
+  request: {
+    params: financeParams,
+    query: z.object({
+      account: z.string().uuid().optional(),
+      since: z.string().datetime({ offset: true }).optional(),
+      before: z.string().datetime({ offset: true }).optional(),
+      q: z.string().optional(),
+      limit: z.coerce.number().int().min(1).max(500).optional(),
+    }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/finance/credit-scores",
+  tags: ["finance"],
+  summary: "Credit scores read from alert emails (Capital One CreditWise: TransUnion and Experian) in the inbox's Gmail. Same access as accounts. "
+    + "Filters: bureau (TransUnion, Experian, Equifax), since (ISO date), limit (1-200, default 50). Returns { latest (newest scored entry per bureau), "
+    + "entries: [{ id, source, bureau, score, change, reportedAt }], gmailAccounts, lastSyncedAt, lastError, readOnly: true }. "
+    + "score is null when the email only said the score changed.",
+  request: {
+    params: financeParams,
+    query: z.object({
+      bureau: z.enum(["TransUnion", "Experian", "Equifax"]).optional(),
+      since: z.string().datetime({ offset: true }).optional(),
+      limit: z.coerce.number().int().min(1).max(200).optional(),
+    }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
 // ─── Instance settings ────────────────────────────────────────────────────────
 
 // Agents cannot read or write experimental settings; the person turns a feature on in the UI.

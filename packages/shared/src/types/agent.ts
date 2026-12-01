@@ -27,6 +27,8 @@ export interface AgentPermissions extends Record<string, unknown> {
   interactions?: AgentInteractionPermissions;
   /** Board-only. When not true, email from the agent's own inbox to anyone outside the company waits for approval. */
   canEmailOutsideCompany?: boolean;
+  /** Board-only. When true, the agent may read Finance (bank accounts, transactions and credit scores). Off unless granted. */
+  canReadFinance?: boolean;
 }
 
 export interface AgentProjectAccess {

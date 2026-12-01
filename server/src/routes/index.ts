@@ -47,6 +47,7 @@ export { resourceMembershipRoutes } from "./resource-memberships.js";
 export { inboxDismissalRoutes } from "./inbox-dismissals.js";
 export { ideaRoutes } from "./ideas.js";
 export { externalInboxRoutes } from "./external-inbox.js";
+export { financeRoutes } from "./finance.js";
 export { llmRoutes } from "./llms.js";
 export { accessRoutes } from "./access.js";
 export { instanceSettingsRoutes } from "./instance-settings.js";
