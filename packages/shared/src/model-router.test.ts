@@ -4,6 +4,7 @@ import {
   extractModelRouterFeatures,
   heuristicModelRouterDecision,
   modelRouterBucket,
+  modelRouterDecisionRequest,
   parseModelRouterPolicy,
   type ModelRouterCandidate,
 } from "./model-router.js";
@@ -103,5 +104,36 @@ describe("signal matching", () => {
   it("still flags real auth work", () => {
     const features = extractModelRouterFeatures({ title: "Fix OAuth token refresh", description: "" });
     expect(features.signals).toContain("architecture");
+  });
+});
+
+describe("guidance", () => {
+  const candidates = [light("low", 0.3, 1), strong("medium", 0.7, 3), strong("high", 0.8, 4)];
+  const base = { task: { title: "Sort the inbox" }, features: { family: "triage" as const, difficulty: 0.2 }, candidates, baseline: candidates[2]!, heuristic: candidates[0]! };
+
+  it("accepts a guidance document on the policy and rejects one that is not an id", () => {
+    expect(parseModelRouterPolicy({ mode: "shadow", baseline: { model: "strong" }, guidanceDocumentId: "8f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b" })?.guidanceDocumentId)
+      .toBe("8f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b");
+    expect(parseModelRouterPolicy({ mode: "shadow", baseline: { model: "strong" }, guidanceDocumentId: "the doc" })).toBeNull();
+  });
+
+  it("puts the guidance in front of the decision model and tells it to follow it first", () => {
+    const request = modelRouterDecisionRequest({ ...base, guidance: "Triage always uses the light model at low effort." })!;
+    expect(request.state.guidance).toBe("Triage always uses the light model at low effort.");
+    expect(request.questions.model.instructions).toContain("Follow that guidance first");
+    expect(Object.keys(request.questions.model.criteria)).toEqual(["light@low", "strong@medium", "strong@high"]);
+    expect(request.questions.model.criteria["light@low"]).toContain("lighter, cheaper model");
+    expect(request.questions.model.criteria["strong@high"]).toContain("the agent's full model");
+  });
+
+  it("asks the plain question without guidance, and cuts guidance that is too long", () => {
+    expect(modelRouterDecisionRequest(base)!.state.guidance).toBeUndefined();
+    expect(modelRouterDecisionRequest(base)!.questions.model.instructions).not.toContain("guidance");
+    const long = modelRouterDecisionRequest({ ...base, guidance: "x".repeat(20000) })!;
+    expect(String(long.state.guidance)).toContain("[guidance cut here for length]");
+  });
+
+  it("asks nothing when there is only one option", () => {
+    expect(modelRouterDecisionRequest({ ...base, candidates: [candidates[2]!] })).toBeNull();
   });
 });
