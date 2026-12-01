@@ -86,6 +86,7 @@ import { ComposerImageAttachments, type ComposerImageAttachment } from "./Compos
 import { ComposerRunSettingsPicker } from "./ComposerRunSettingsPicker";
 import { TaskChatComposerBar } from "./TaskChatComposerBar";
 import { Kbd } from "../Kbd";
+import { modKeyLabel } from "@/lib/nav-shortcuts";
 import { ComposerAddMenu, ComposerModeChip, ComposerPrivacyChip } from "./ComposerAddMenu";
 import { supportsComposerModel, type ComposerRunSettings } from "./composer-run-settings";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
@@ -146,6 +147,11 @@ interface TaskChatComposerProps {
   };
   confirmedSubmissionIds?: ReadonlySet<string>;
   onStop?: () => Promise<void>;
+  /**
+   * Cmd/Ctrl+Enter while an agent run is live: this send waits in the queue
+   * behind the run instead of being steered into it. Plain Enter steers.
+   */
+  onHoldInQueue?: (clientRequestId: string) => void;
   confirmedStoppedRunIds?: ReadonlySet<string>;
   stopPending?: boolean;
   stopScope?: "leaf" | "subtree";
@@ -343,6 +349,7 @@ export function TaskChatComposer({
   creation,
   confirmedSubmissionIds,
   onStop,
+  onHoldInQueue,
   confirmedStoppedRunIds,
   stopPending = false,
   workMode,
@@ -381,6 +388,8 @@ export function TaskChatComposer({
   const streamlined = useStreamlinedTaskChatPresentation();
   const submitKey = useComposerSubmitKey();
   const stopControl = useComposerStop(onStop, stopPending, confirmedStoppedRunIds);
+  // Set by the key that triggers a send: Cmd/Ctrl+Enter queues, Enter steers.
+  const holdInQueueRef = useRef(false);
   const [localBody, setBody] = useState(() => (draftKey ? loadDraft(draftKey) : ""));
   const body = creation ? creation.value : localBody;
   const [submitting, setSubmitting] = useState(false);
@@ -865,6 +874,9 @@ export function TaskChatComposer({
     attachments.length === 0 &&
     Boolean(onStop || stopControl.stopping);
   const uploadPending = attachments.some((item) => item.status === "uploading");
+  // A live run with something typed: Enter steers it, Cmd/Ctrl+Enter queues.
+  const queueHintVisible = Boolean(onStop && onHoldInQueue) && !showStop && !creation && !queuedEdit &&
+    !mobile && submitKey === "enter";
   const uploadFailed = attachments.some((item) => item.status === "error");
   const takeoverVisible = Boolean(takeover && !pause);
   const { element: takeoverElement, playing: revealChoices } = useVisibleWelcomeEntry<HTMLElement>(
@@ -885,6 +897,9 @@ export function TaskChatComposer({
   const canResetPausedConversation = conversationMode && !queuedEdit && body.trim() === "/new" && attachments.length === 0;
 
   async function submit() {
+    // Read once: only the keystroke that started this send may hold it.
+    const holdInQueue = holdInQueueRef.current;
+    holdInQueueRef.current = false;
     if (disabled || (pause && !canResetPausedConversation)) return;
     if (creation) {
       // A swarm is started from a comment on an existing task; never create an ordinary task from it.
@@ -1100,6 +1115,7 @@ export function TaskChatComposer({
       }
       attemptId = createUuid();
       if (requestOwner === undefined) markRequestUnbound(attemptId);
+      if (holdInQueue) onHoldInQueue?.(attemptId);
       // IDs come only from this composer's upload receipts, never from parsing
       // arbitrary Markdown. A removed inline image no longer selects its receipt.
       const attachmentIds = [
@@ -1407,6 +1423,7 @@ export function TaskChatComposer({
         // editor is focused and win over Lexical/browser bindings. Match the
         // period by key and code because hardware keyboards on iOS can omit
         // `code` for Cmd+Period.
+        holdInQueueRef.current = e.key === "Enter" && (e.metaKey || e.ctrlKey) && submitKey === "enter";
         if (disabled || queuedEdit) return;
         const isPeriod = e.key === "." || e.code === "Period";
         const isModeShortcut =
@@ -1716,6 +1733,12 @@ export function TaskChatComposer({
               </button>
             ) : null}
             {creation && !mobile ? <Kbd keys={["⌘", "↵"]} className="ml-0" /> : null}
+            {queueHintVisible ? (
+              <span className="flex shrink-0 items-center gap-1 text-(length:--text-micro) text-muted-foreground" data-testid="task-chat-composer-steer-hint">
+                <Kbd keys={["↵"]} className="ml-0" /> steer
+                <Kbd keys={[modKeyLabel(), "↵"]} className="ml-1" /> queue
+              </span>
+            ) : null}
             <button
               type="button"
               onClick={() => void (showStop ? stopControl.stop() : submit())}
@@ -1744,7 +1767,9 @@ export function TaskChatComposer({
                       ? "Waiting for upload to finish"
                       : uploadFailed
                         ? "Remove the failed attachment to send"
-                        : `${creation?.submitLabel ?? "Send"} (${submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter"})`
+                        : queueHintVisible
+                          ? "Steer into the running turn (Enter) · Queue behind it (⌘/Ctrl+Enter)"
+                          : `${creation?.submitLabel ?? "Send"} (${submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter"})`
               }
               aria-label={
                 showStop

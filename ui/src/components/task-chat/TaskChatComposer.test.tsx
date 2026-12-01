@@ -1160,6 +1160,27 @@ describe("TaskChatComposer", () => {
     expect(onAdd).toHaveBeenCalledWith("hello", undefined, undefined, undefined, expect.any(String));
   });
 
+  it("queues a Cmd+Enter send behind a live run and steers a plain Enter send", async () => {
+    const onAdd = vi.fn().mockResolvedValue(undefined);
+    const onHoldInQueue = vi.fn();
+    render(<TaskChatComposer onAdd={onAdd} onStop={vi.fn().mockResolvedValue(undefined)} onHoldInQueue={onHoldInQueue} workMode="standard" />);
+
+    typeText("wait for this run");
+    expect(container.querySelector('[data-testid="task-chat-composer-steer-hint"]')).not.toBeNull();
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(onHoldInQueue).toHaveBeenCalledWith(onAdd.mock.calls[0]![4]);
+
+    typeText("steer now");
+    pressKey("Enter");
+    await flushAsync();
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(2);
+    expect(onHoldInQueue).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["standard", "ask", "planning"] as const)("submits %s messages on Enter by default", async (workMode) => {
     const onAdd = vi.fn().mockResolvedValue(undefined);
     render(<TaskChatComposer onAdd={onAdd} workMode={workMode} />);
