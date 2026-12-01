@@ -167,6 +167,13 @@ export async function discoverOpenCodeModels(
       OPENCODE_DISABLE_PROJECT_CONFIG: "true",
     }),
   );
+  const configuredTimeoutMs = Number(
+    runtimeEnv.PAPERCLIP_OPENCODE_MODELS_DISCOVERY_TIMEOUT_MS,
+  );
+  const timeoutMs =
+    Number.isFinite(configuredTimeoutMs) && configuredTimeoutMs > 0
+      ? configuredTimeoutMs
+      : MODELS_DISCOVERY_TIMEOUT_MS;
 
   const maxAttempts = MODELS_DISCOVERY_RETRY_DELAYS_MS.length + 1;
   let lastError: Error | undefined;
@@ -179,7 +186,7 @@ export async function discoverOpenCodeModels(
       {
         cwd,
         env: runtimeEnv,
-        timeoutSec: MODELS_DISCOVERY_TIMEOUT_MS / 1000,
+        timeoutSec: timeoutMs / 1000,
         graceSec: 3,
         onLog: async () => {},
       },
@@ -187,7 +194,7 @@ export async function discoverOpenCodeModels(
 
     if (result.timedOut) {
       lastError = new Error(
-        `\`opencode models\` timed out after ${MODELS_DISCOVERY_TIMEOUT_MS / 1000}s.`,
+        `\`opencode models\` timed out after ${timeoutMs / 1000}s.`,
       );
     } else if ((result.exitCode ?? 1) !== 0) {
       const detail =
