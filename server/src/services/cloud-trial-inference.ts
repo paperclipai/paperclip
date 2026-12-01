@@ -63,6 +63,11 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
       assertCloudTrialInferenceEligibleWithKeyStore(db, companyId, keyStore),
     isCompanyOnTrialOnlyInference: (db: Db, companyId: string) =>
       isCompanyOnTrialOnlyInference(db, companyId),
+    hasActiveTrialState: (companyId: string) => {
+      if (keyStore.getGateReason(companyId) !== null) return true;
+      const status = keyStore.getCached()?.status;
+      return status === "active" || status === "exhausted";
+    },
     holdIssueForWorkGate: (
       db: Db,
       companyId: string,

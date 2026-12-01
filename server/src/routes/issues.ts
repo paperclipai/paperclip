@@ -13877,11 +13877,12 @@ export function issueRoutes(
                   assigneeAgentId: issue.assigneeAgentId ?? null,
                 })
                 .catch((err) => {
+                  const failClosed = getDefaultCloudTrialInferenceController().hasActiveTrialState(companyId);
                   logger.warn(
-                    { err, companyId, issueId: issue.id },
-                    "Cloud trial work gate check failed; failing closed without dispatching",
+                    { err, companyId, issueId: issue.id, failClosed },
+                    "Cloud trial work gate check failed",
                   );
-                  return { held: true };
+                  return { held: failClosed };
                 })
             ).held
           : false;
@@ -18759,11 +18760,12 @@ export function issueRoutes(
                   assigneeAgentId: createdIssue.assigneeAgentId ?? null,
                 })
                 .catch((err) => {
+                  const failClosed = getDefaultCloudTrialInferenceController().hasActiveTrialState(issue.companyId);
                   logger.warn(
-                    { err, companyId: issue.companyId, issueId: createdIssue.id },
-                    "Cloud trial work gate check failed; failing closed without dispatching",
+                    { err, companyId: issue.companyId, issueId: createdIssue.id, failClosed },
+                    "Cloud trial work gate check failed",
                   );
-                  return { held: true };
+                  return { held: failClosed };
                 })
             ).held
           : false;

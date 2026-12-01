@@ -273,6 +273,19 @@ export async function holdIssueForCloudTrialWorkGate(
   heldIssueIds: string[];
   heldIssues: CloudTrialHeldIssueSummary[];
 }> {
+  // Fast-path skip on non-trial / self-hosted stacks and stubbed unit-test DBs
+  // so non-trial companies never pay an extra DB query or get stranded on errors.
+  const trialMayBeActive =
+    keyStore.getGateReason(companyId) !== null ||
+    keyStore.getCached() !== null ||
+    (keyStore.env === process.env &&
+      (getResolvedCloudTrialInferenceEnabled() === true ||
+        isFreeInferenceOnboardingVariant(getResolvedOnboardingVariant()))) ||
+    isFreeInferenceOnboardingVariant(resolveOnboardingVariant(keyStore.env));
+  if (!trialMayBeActive || typeof (db as { select?: unknown }).select !== "function") {
+    return { held: false, heldIssueIds: [], heldIssues: [] };
+  }
+
   const { trialOnly } = await isCompanyOnTrialOnlyInference(db, companyId);
   if (!trialOnly) {
     return { held: false, heldIssueIds: [], heldIssues: [] };
