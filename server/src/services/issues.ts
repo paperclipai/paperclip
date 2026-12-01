@@ -11572,6 +11572,11 @@ export function issueService(db: Db) {
             responsibleUserId: null,
             requestDepth: clampIssueRequestDepth(undefined),
             originKind: "manual",
+            scope: deriveDefaultIssueScope({
+              createdByAgentId: null,
+              createdByUserId: null,
+              originKind: "manual",
+            }),
             // The caller resolves parentId against ids in this same batch, so a
             // parent always lands in the same insert (rows arrive parents-first).
             parentId: row.parentId ?? null,

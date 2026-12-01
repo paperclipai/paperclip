@@ -493,4 +493,37 @@ describeEmbeddedPostgres("issues.scope visibility and lifecycle", () => {
         .sort(),
     ).toEqual([boardTask.id, agentTask.id, touchedAgentTask.id].sort());
   });
+
+  it("derives scope='agent' for creatorless imported tasks so includeAgentCreatedTasks=false excludes them", async () => {
+    const { companyId } = await seedCompanyWithBoardAccess(ctx.db, "Imported scope");
+    const svc = issueService(ctx.db);
+    const importedId = randomUUID();
+
+    await svc.importIssues(companyId, [
+      {
+        id: importedId,
+        ref: "imported-task",
+        projectId: null,
+        projectWorkspaceId: null,
+        title: "Imported historical task",
+        description: null,
+        assigneeAgentId: null,
+        status: "todo",
+        priority: "medium",
+        billingCode: null,
+        assigneeAdapterOverrides: null,
+        executionWorkspaceSettings: null,
+        labelIds: [],
+        monitorNotes: null,
+        monitorScheduledBy: null,
+      },
+    ]);
+
+    const imported = await svc.getById(importedId);
+    expect(imported?.scope).toBe("agent");
+    expect(await svc.list(companyId, { includeAgentCreatedTasks: false })).toEqual([]);
+    expect((await svc.list(companyId, { scope: "agent" })).map((row) => row.id)).toEqual([
+      importedId,
+    ]);
+  });
 });
