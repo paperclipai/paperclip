@@ -102,12 +102,10 @@ export function Sidebar() {
   // is a new surface, hidden entirely while the flag is off (same no-flash
   // pattern as showWorkspacesLink above).
   const conferenceRoomChatEnabled = experimentalSettings?.enableConferenceRoomChat === true;
-  // Responsibilities (experimental) is home: it leads the primary group with
-  // Tasks and Inbox directly beneath it (this shell has no Chat row), and
-  // Dashboard moves down into Work.
-  const { enabled: responsibilitiesHome } = useResponsibilitiesEnabled();
+  // Responsibilities (experimental) is its own row under the dashboard.
+  const { enabled: showResponsibilities } = useResponsibilitiesEnabled();
   const tasksItem = <SidebarNavItem to="/issues" label="Tasks" icon={CircleDot} />;
-  // The classic dashboard. With Responsibilities as home that page takes the "Dashboard" name and this row is not shown.
+  // The classic dashboard.
   const dashboardItem = <SidebarNavItem to="/dashboard" label="Dashboard" icon={LayoutDashboard} liveCount={liveRunCount} />;
 
   const pluginContext = {
@@ -140,12 +138,10 @@ export function Sidebar() {
             <span className="truncate">New Task</span>
           </button>
           <SidebarNavItem to="/search" label="Search" icon={Search} />
-          {responsibilitiesHome ? (
-            <>
-              <SidebarNavItem to="/responsibilities" label="Dashboard" icon={Compass} />
-              {tasksItem}
-            </>
-          ) : dashboardItem}
+          {dashboardItem}
+          {showResponsibilities ? (
+            <SidebarNavItem to="/responsibilities" label="Responsibilities" icon={Compass} />
+          ) : null}
           <SidebarNavItem
             to="/inbox"
             label="Inbox"
@@ -175,7 +171,7 @@ export function Sidebar() {
         </div>
 
         <SidebarSection label="Work" collapsible={{ open: workOpen, onOpenChange: setWorkOpen }}>
-          {responsibilitiesHome ? null : tasksItem}
+          {tasksItem}
           {showCases ? (
             <SidebarNavItem to="/cases" label="Cases" icon={Layers} textBadge="beta" />
           ) : null}

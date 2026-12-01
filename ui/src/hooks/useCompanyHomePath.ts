@@ -2,11 +2,10 @@ import { HOME_PATH, resolveCompanyHomePath, type CompanyHomePath } from "@/lib/c
 import { useResponsibilitiesEnabled } from "./useResponsibilitiesEnabled";
 
 /**
- * The company-relative home path (`/home` or `/responsibilities`).
+ * The company-relative home path, always `/home`.
  *
- * `path` falls back to Home while the flag loads so links always have a
- * target; redirects should wait for `loaded` (or use `CompanyHomeRedirect`)
- * to avoid landing on Home and then jumping to Responsibilities.
+ * `loaded` still waits for instance settings so redirects keep their old
+ * timing; Responsibilities is its own sidebar page, not home.
  */
 export function useCompanyHomePath(): { path: CompanyHomePath; loaded: boolean; error: unknown; retry: () => void } {
   const flag = useResponsibilitiesEnabled();

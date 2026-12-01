@@ -58,15 +58,8 @@ export function navShortcutKeys(id: NavShortcutId): string[] {
   return ["G", getNavShortcut(id).key.toUpperCase()];
 }
 
-/**
- * Where a go-to shortcut lands. Home follows the sidebar: with the
- * Responsibilities experiment on, that page is the dashboard.
- */
-export function resolveNavShortcutPath(
-  id: NavShortcutId,
-  options: { responsibilitiesHome?: boolean } = {},
-): string {
-  if (id === "home" && options.responsibilitiesHome) return "/responsibilities";
+/** Where a go-to shortcut lands. G H is always Home, the task composer. */
+export function resolveNavShortcutPath(id: NavShortcutId): string {
   return getNavShortcut(id).path;
 }
 
