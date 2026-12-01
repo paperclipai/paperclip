@@ -29,6 +29,7 @@ function parseOAuthDcrString(
   input: { required: boolean; maxLength: number },
 ): string | null {
   const value = record[field];
+  if (field === "client_secret" && !input.required && value === "") return null;
   if (value === undefined || value === null) {
     if (input.required) throw invalidOAuthDcrResponse(field, "missing");
     return null;
