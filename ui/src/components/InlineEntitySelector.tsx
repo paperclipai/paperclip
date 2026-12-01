@@ -16,8 +16,12 @@ interface InlineEntitySelectorProps {
   options: InlineEntityOption[];
   placeholder: string;
   noneLabel: string;
+  /** Keep the no-selection action before the selected and recent choices. */
+  noneAtTop?: boolean;
   /** Keep the no-selection action after the project choices. */
   noneAtEnd?: boolean;
+  /** Leave out the no-selection action, for a value that can be changed but not cleared. */
+  hideNone?: boolean;
   searchPlaceholder: string;
   emptyMessage: string;
   onChange: (id: string) => void;
@@ -40,6 +44,8 @@ interface InlineEntitySelectorProps {
   contentStyle?: CSSProperties;
   /** Heading for the large mobile selector modal. Defaults to the placeholder. */
   mobileTitle?: string;
+  /** Own the scroll lock when this picker portals outside a parent dialog. */
+  modal?: boolean;
 }
 
 const EMPTY_RECENT_OPTION_IDS: string[] = [];
@@ -70,7 +76,9 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
       options,
       placeholder,
       noneLabel,
+      noneAtTop = false,
       noneAtEnd = false,
+      hideNone = false,
       searchPlaceholder,
       emptyMessage,
       onChange,
@@ -86,6 +94,7 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
       triggerDataSlot,
       contentStyle,
       mobileTitle,
+      modal = false,
     },
     ref,
   ) {
@@ -101,19 +110,22 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
     const isPointerDownRef = useRef(false);
 
     const allOptions = useMemo<InlineEntityOption[]>(() => {
+      if (hideNone) return orderItemsBySelectedAndRecent([...options], value, recentOptionIds);
       const baseOptions = [{ id: "", label: noneLabel, searchText: noneLabel }, ...options];
       const ordered = orderItemsBySelectedAndRecent(baseOptions, value, recentOptionIds);
+      if (noneAtTop) return [baseOptions[0]!, ...ordered.filter((option) => option.id)];
       return noneAtEnd ? [...ordered.filter((option) => option.id), baseOptions[0]!] : ordered;
-    }, [noneAtEnd, noneLabel, options, recentOptionIds, value]);
+    }, [hideNone, noneAtEnd, noneAtTop, noneLabel, options, recentOptionIds, value]);
 
     const filteredOptions = useMemo(() => {
       const term = query.trim().toLowerCase();
       if (!term) return allOptions;
       return allOptions.filter((option) => {
+        if (noneAtTop && !option.id) return true;
         const haystack = `${option.label} ${option.searchText ?? ""}`.toLowerCase();
         return haystack.includes(term);
       });
-    }, [allOptions, query]);
+    }, [allOptions, noneAtTop, query]);
 
     const currentOption = options.find((option) => option.id === value) ?? null;
 
@@ -125,9 +137,14 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
 
     useEffect(() => {
       if (!open) return;
+      const firstSearchResultIndex = noneAtTop && query.trim()
+        ? filteredOptions.findIndex((option) => option.id)
+        : -1;
       const selectedIndex = filteredOptions.findIndex((option) => option.id === value);
-      setHighlightedIndexValue(selectedIndex >= 0 ? selectedIndex : 0);
-    }, [filteredOptions, open, setHighlightedIndexValue, value]);
+      setHighlightedIndexValue(
+        firstSearchResultIndex >= 0 ? firstSearchResultIndex : selectedIndex >= 0 ? selectedIndex : 0,
+      );
+    }, [filteredOptions, noneAtTop, open, query, setHighlightedIndexValue, value]);
 
     const commitSelection = (index: number, moveNext: boolean) => {
       const option = filteredOptions[index] ?? filteredOptions[0];
@@ -144,9 +161,9 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
 
     return (
       <Popover
-        // Mobile sheets portal outside their parent dialog. Give the sheet its
-        // own scroll lock so the parent does not cancel touch drags in its list.
-        modal={mobileSelectorModal}
+        // Portalled mobile sheets and modal callers need their own scroll lock
+        // so a parent dialog does not cancel wheel or touch events in the list.
+        modal={mobileSelectorModal || modal}
         open={open}
         onOpenChange={(next) => {
           if (disabled) return;

@@ -5,12 +5,20 @@ import {
   createToolMcpGatewayTokenSchema,
   createToolConnectionSchema,
   startConnectionAuthorizationSchema,
+  startToolOAuthSchema,
   toolCredentialSecretRefSchema,
   toolRedactedValueSummarySchema,
   toolTransportConfigSchema,
 } from "./tool-access.js";
 
 describe("tool access validators", () => {
+  it("accepts only nonempty reviewed Workspace service groups", () => {
+    expect(startToolOAuthSchema.parse({ workspaceServices: { gmail: "read", drive: "write" } }).workspaceServices).toEqual({ gmail: "read", drive: "write" });
+    for (const workspaceServices of [{}, { chat: "read" }, { people: "read" }, { gmail: "admin" }]) {
+      expect(startToolOAuthSchema.safeParse({ workspaceServices }).success).toBe(false);
+      expect(connectToolAppSchema.safeParse({ galleryKey: "google-workspace", workspaceServices }).success).toBe(false);
+    }
+  });
   it("treats a gateway token owner note as optional", () => {
     const parsed = createToolMcpGatewayTokenSchema.parse({
       name: "cursor-client",
@@ -159,7 +167,7 @@ describe("tool access validators", () => {
     }).success).toBe(true);
   });
 
-  it("allows only curated app setup to resume an exact draft", () => {
+  it("allows curated and generic link setup to resume an exact draft", () => {
     const resumeConnectionId = "11111111-1111-4111-8111-111111111111";
     expect(connectToolAppSchema.safeParse({
       galleryKey: "notion",
@@ -167,6 +175,9 @@ describe("tool access validators", () => {
     }).success).toBe(true);
     expect(connectToolAppSchema.safeParse({
       link: "https://mcp.example.test/mcp",
+      resumeConnectionId,
+    }).success).toBe(true);
+    expect(connectToolAppSchema.safeParse({
       resumeConnectionId,
     }).success).toBe(false);
   });

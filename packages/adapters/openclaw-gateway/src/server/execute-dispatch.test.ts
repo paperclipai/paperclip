@@ -9,6 +9,7 @@ const websocketState = vi.hoisted(() => ({
   agentAckDelayMs: 0,
   events: [] as string[],
   messages: [] as string[],
+  assistantChunks: [] as Array<{ delta: string; text?: string }>,
 }));
 
 vi.mock("ws", async () => {
@@ -52,6 +53,15 @@ vi.mock("ws", async () => {
         ? { protocol: 3 }
         : { status: "ok", runId: "remote-run-1", summary: "done" };
       const deliver = () => {
+        if (request.method === "agent") {
+          for (const data of websocketState.assistantChunks) {
+            this.emit("message", JSON.stringify({
+              type: "event",
+              event: "agent",
+              payload: { runId: "run-1", stream: "assistant", data },
+            }));
+          }
+        }
         this.emit("message", JSON.stringify({
           type: "res",
           id: request.id,
@@ -116,10 +126,23 @@ describe("openclaw_gateway execute dispatch boundary", () => {
     websocketState.agentAckDelayMs = 0;
     websocketState.events = [];
     websocketState.messages = [];
+    websocketState.assistantChunks = [];
   });
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("preserves a space delta when the event also includes accumulated text", async () => {
+    websocketState.assistantChunks = [
+      { delta: "Hello", text: "Hello" },
+      { delta: " ", text: "Hello " },
+      { delta: "world", text: "Hello world" },
+    ];
+
+    const result = await execute(createContext());
+    expect(result.exitCode).toBe(0);
+    expect(result.summary).toBe("Hello world");
   });
 
   it.each([false, true])("sends conversation policy without the issue-completion workflow (resumed=%s)", async (resumed) => {

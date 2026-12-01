@@ -1,5 +1,6 @@
 import type {
   AskUserQuestionsQuestion,
+  PaperclipQuestionSetPayload,
   ConnectionSearchResultItem,
 } from "./types/index.js";
 import {
@@ -216,9 +217,19 @@ for (const [toolkit, name] of composioCatalog.toolkits as Array<[string, string]
   }
 }
 
+const supportIdentities = new Map<AggregatorServiceDefinition, string>();
+function supportIdentity(entry: AggregatorServiceDefinition) {
+  let identity = supportIdentities.get(entry);
+  if (identity === undefined) {
+    identity = aggregatorAppIdentity(entry.name);
+    supportIdentities.set(entry, identity);
+  }
+  return identity;
+}
 for (const app of arcadeCatalog.apps) {
+  const appIdentity = aggregatorAppIdentity(app.name);
   const existing = AGGREGATOR_SUPPORT_INDEX.find((entry) =>
-    entry.slug === app.slug || aggregatorAppIdentity(entry.name) === aggregatorAppIdentity(app.name));
+    entry.slug === app.slug || supportIdentity(entry) === appIdentity);
   if (existing) {
     existing.aliases = [...new Set([...existing.aliases, app.slug, ...app.aliases])];
     existing.providers = { ...existing.providers, arcade: arcadeCatalog.verifiedAt };
@@ -335,6 +346,20 @@ export function aggregatorProviderQuestion(
         description: "Do not connect through an external service.",
       },
     ],
+  };
+}
+
+/** Native question form, preserving the exact saved-answer authorization contract. */
+export function aggregatorProviderQuestionSet(question: AskUserQuestionsQuestion): PaperclipQuestionSetPayload {
+  return {
+    schema: "paperclip.question_set.v1",
+    questions: [{
+      id: question.id,
+      prompt: question.prompt,
+      required: true,
+      answerMode: "single_select",
+      options: question.options.map(({ id, label, description }) => ({ id, label, ...(description != null ? { description } : {}) })),
+    }],
   };
 }
 
