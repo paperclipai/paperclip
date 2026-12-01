@@ -264,7 +264,12 @@ export async function runSetupTokenLogin(
     }
     if (controller.signal.aborted) return;
     const separator = code.indexOf("#");
-    if (separator !== -1 && code.slice(separator + 1) !== new URL(prompt.url).searchParams.get("state")) {
+    // The full-parameter URL carries `state`, so the runner rejects a code from
+    // another sign-in before it reaches the CLI. The 2.1.333 opaque URL carries
+    // no `state`; the CLI still checks the state it holds and reports an OAuth
+    // error on a mismatch.
+    const expectedState = new URL(prompt.url).searchParams.get("state");
+    if (separator !== -1 && expectedState !== null && code.slice(separator + 1) !== expectedState) {
       failureReason = "code_state_mismatch";
       controller.abort();
       return;
