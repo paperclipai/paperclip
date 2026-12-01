@@ -3627,6 +3627,13 @@
       "when": 1796146559213,
       "tag": "0519_task_contracts",
       "breakpoints": true
+    },
+    {
+      "idx": 522,
+      "version": "7",
+      "when": 1796152893961,
+      "tag": "0522_linear_project_bridge",
+      "breakpoints": true
     }
   ]
 }
