@@ -30,6 +30,7 @@ import {
   parseEventCursor,
   parseLabelFilterExpr,
   parseSchemaRef,
+  ResolveInteractionInputSchema,
   SchedulePostSchema,
   splitMessageIntoTitleAndDescription,
   type AskUserQuestionsPayload,
@@ -78,14 +79,7 @@ function isIssueReferenceTarget(target: string): boolean {
   return isUuidLike(trimmed) || ISSUE_REF_RE.test(trimmed);
 }
 
-export const ResolveInteractionInputSchema = z
-  .object({
-    note: z.string().optional(),
-    reason: z.string().optional(),
-    answer: z.string().optional(),
-    interactionId: z.string().uuid().optional(),
-  })
-  .strict();
+export { ResolveInteractionInputSchema };
 
 export interface BoardEventFilterInput {
   channel?: string;

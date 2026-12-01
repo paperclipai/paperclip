@@ -6,7 +6,8 @@ import {
   type BoardEventView,
   type DeploymentMode,
 } from "@paperclipai/shared";
-import { badRequest, notFound, unauthorized } from "../errors.js";
+import { badRequest, forbidden, notFound, unauthorized } from "../errors.js";
+import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import {
   assertCanonicalIssueAccess,
@@ -188,6 +189,36 @@ export function headlessQueuesEventsRoutes(
   const router = Router();
   const deploymentMode = opts?.deploymentMode;
   const heartbeat = opts?.heartbeat ?? heartbeatService(db);
+  const access = authorizationService(db);
+
+  async function assertCanAssignTask(
+    req: Request,
+    issue: Awaited<ReturnType<typeof resolveIssueByIdOrIdentifier>>,
+  ) {
+    const decision = await access.decide({
+      actor: req.actor,
+      action: "tasks:assign",
+      resource: {
+        type: "issue",
+        companyId: issue.companyId,
+        issueId: issue.id,
+        projectId: issue.projectId,
+        parentIssueId: issue.parentId,
+        assigneeAgentId: issue.assigneeAgentId,
+        assigneeUserId: issue.assigneeUserId,
+      },
+      scope: {
+        issueId: issue.id,
+        projectId: issue.projectId,
+        parentIssueId: issue.parentId,
+        assigneeAgentId: issue.assigneeAgentId,
+        assigneeUserId: issue.assigneeUserId,
+      },
+    });
+    if (!decision.allowed) {
+      throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    }
+  }
 
   const buildWakeHandler = () => async (wake: {
     companyId: string;
@@ -352,6 +383,7 @@ export function headlessQueuesEventsRoutes(
       deploymentMode,
       "tasks.assign",
     );
+    await assertCanAssignTask(req, issue);
     const result = await assignTask(db, issue.id, actor, req.body, {
       heartbeat,
     });
@@ -366,6 +398,12 @@ export function headlessQueuesEventsRoutes(
       deploymentMode,
       "tasks.handoff",
     );
+    const body = (req.body && typeof req.body === "object"
+      ? (req.body as Record<string, unknown>)
+      : {}) as Record<string, unknown>;
+    if (body.assignee !== undefined || body.unassign === true) {
+      await assertCanAssignTask(req, issue);
+    }
     const result = await handoffTask(
       db,
       issue.id,
@@ -409,6 +447,9 @@ export function headlessQueuesEventsRoutes(
       deploymentMode,
       "tasks.reopen",
     );
+    if (issue.status === "done" || issue.status === "cancelled") {
+      await assertCanAssignTask(req, issue);
+    }
     const result = await reopenTask(db, issue.id, actor, req.body, {
       heartbeat,
     });

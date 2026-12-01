@@ -533,16 +533,34 @@ export function headlessChannelsSchemasRoutes(
         req.body && typeof req.body === "object"
           ? (req.body as Record<string, unknown>)
           : {};
+      const hasNonUuidClientRequestId =
+        typeof b.clientRequestId === "string" &&
+        b.clientRequestId.trim().length > 0 &&
+        !isUuidLike(b.clientRequestId.trim());
       const hasHeadlessBody =
-        b.kvLabels !== undefined ||
         b.labels !== undefined ||
         b.blocks !== undefined ||
         b.schema !== undefined ||
         b.after !== undefined ||
         b.afterCommentId !== undefined ||
         b.internal !== undefined ||
-        b.idempotencyKey !== undefined;
+        b.idempotencyKey !== undefined ||
+        (b.text !== undefined && b.body === undefined) ||
+        hasNonUuidClientRequestId;
+      const hasCanonicalOnlyBody =
+        b.kvLabels !== undefined ||
+        b.schemaBlocks !== undefined ||
+        b.attachmentIds !== undefined ||
+        (typeof b.clientRequestId === "string" &&
+          isUuidLike(b.clientRequestId.trim())) ||
+        b.reopen !== undefined ||
+        b.resume !== undefined ||
+        b.interrupt !== undefined ||
+        b.presentation !== undefined ||
+        b.metadata !== undefined ||
+        b.nativeCommand !== undefined;
       const hasProfileHeader = Boolean(req.header("x-paperclip-actor-profile"));
+      const isExplicitHeadless = hasHeadlessBody || hasProfileHeader;
 
       let targetIssue: typeof issues.$inferSelect;
       try {
@@ -556,7 +574,9 @@ export function headlessChannelsSchemasRoutes(
       }
 
       const isHeadless =
-        hasHeadlessBody || hasProfileHeader || targetIssue.channelId !== null;
+        req.actor?.source !== "mcp_oauth" &&
+        (isExplicitHeadless ||
+          (!hasCanonicalOnlyBody && targetIssue.channelId !== null));
       const isRestrictedKey = isRestrictedBoardKeyRequest(req);
       if (!isHeadless && !isRestrictedKey) {
         next();
@@ -821,11 +841,11 @@ export function headlessChannelsSchemasRoutes(
           ? (req.body as Record<string, unknown>)
           : {};
       const isHeadless =
-        b.kvLabels !== undefined ||
-        b.labels !== undefined ||
-        b.for !== undefined ||
-        b.resultSchema !== undefined ||
-        Boolean(req.header("x-paperclip-actor-profile"));
+        req.actor?.source !== "mcp_oauth" &&
+        (b.labels !== undefined ||
+          b.for !== undefined ||
+          b.resultSchema !== undefined ||
+          Boolean(req.header("x-paperclip-actor-profile")));
       const isRestrictedKey = isRestrictedBoardKeyRequest(req);
 
       if (!isHeadless && !isRestrictedKey) {
@@ -1224,13 +1244,13 @@ export function headlessChannelsSchemasRoutes(
       const labelParams = toStringArray(req.query.label);
       const explicitHeadless = req.query.headless === "1" || req.query.headless === "true";
       const isHeadless =
-        explicitHeadless ||
-        req.query.channel !== undefined ||
-        req.query.ready !== undefined ||
-        req.query.after !== undefined ||
-        req.query.assignee !== undefined ||
-        req.query.project !== undefined ||
-        labelParams.some((l) => l.includes("="));
+        req.actor?.source !== "mcp_oauth" &&
+        (explicitHeadless ||
+          req.query.ready !== undefined ||
+          req.query.after !== undefined ||
+          req.query.assignee !== undefined ||
+          req.query.project !== undefined ||
+          labelParams.some((l) => l.includes("=")));
 
       if (!isHeadless) {
         next();
@@ -1529,7 +1549,7 @@ export function headlessChannelsSchemasRoutes(
       await assertCanonicalIssueAccess(db, req, targetIssue, "issue:read");
       await assertIssueChannelScopeAccess(db, targetIssue, actor);
 
-      if (!explicitThreadView && isBrowserRequest) {
+      if (!explicitThreadView && (isBrowserRequest || req.actor?.source === "mcp_oauth")) {
         next();
         return;
       }

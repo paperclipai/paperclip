@@ -765,3 +765,87 @@ export async function dispatchManagedChannelPoolsForCompletedIssue(
     await dispatchManagedChannelPool(db, companyId, chId, opts);
   }
 }
+
+/**
+ * One-shot startup recovery for managed channel pools (zero idle polling).
+ * Wakes any assigned `todo` tasks whose wakeup was interrupted before an agent run started,
+ * and fills any remaining free concurrency slots up to `maxConcurrency`.
+ */
+export async function recoverManagedChannelPools(
+  db: Db,
+  heartbeat: ReturnType<typeof heartbeatService>,
+): Promise<{ recoveredChannels: number; wokenIssueIds: string[]; dispatchedIssueIds: string[] }> {
+  const poolChannels = await db
+    .select()
+    .from(channels)
+    .where(
+      and(
+        isNull(channels.archivedAt),
+        sql`jsonb_exists(${channels.queueConfig}, 'managedPool')`,
+      ),
+    );
+
+  const wokenIssueIds: string[] = [];
+  const dispatchedIssueIds: string[] = [];
+
+  for (const ch of poolChannels) {
+    const pool = ch.queueConfig?.managedPool;
+    if (!pool) continue;
+
+    // 1. Re-wake any todo tasks already assigned to this pool agent that never started a run
+    const stranded = await db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(
+        and(
+          eq(issues.companyId, ch.companyId),
+          eq(issues.channelId, ch.id),
+          eq(issues.assigneeAgentId, pool.agentId),
+          eq(issues.status, "todo"),
+          isNull(issues.executionRunId),
+          isNull(issues.checkoutRunId),
+          isNull(issues.hiddenAt),
+        ),
+      );
+
+    for (const row of stranded) {
+      await heartbeat
+        .wakeup(pool.agentId, {
+          source: "assignment",
+          triggerDetail: "system",
+          reason: "issue_assigned",
+          payload: {
+            issueId: row.id,
+            channelId: ch.id,
+            channelPath: ch.path,
+            managedPool: true,
+            startupRecovery: true,
+          },
+          idempotencyKey: `managed-pool-recovery:${ch.id}:${row.id}`,
+          requestedByActorType: "system",
+          requestedByActorId: "managed_channel_pool_recovery",
+          contextSnapshot: {
+            issueId: row.id,
+            taskId: row.id,
+            wakeReason: "issue_assigned",
+          },
+        })
+        .catch(() => {
+          // Best-effort startup wakeup
+        });
+      wokenIssueIds.push(row.id);
+    }
+
+    // 2. Dispatch any remaining free capacity in this channel
+    const res = await dispatchManagedChannelPool(db, ch.companyId, ch.id, {
+      heartbeat,
+    });
+    dispatchedIssueIds.push(...res.dispatchedIssueIds);
+  }
+
+  return {
+    recoveredChannels: poolChannels.length,
+    wokenIssueIds,
+    dispatchedIssueIds,
+  };
+}

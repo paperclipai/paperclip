@@ -19,6 +19,7 @@ import {
 import { badRequest, conflict, notFound } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { heartbeatService } from "./heartbeat.js";
+import { issueTreeControlService } from "./issue-tree-control.js";
 import {
   ensureChannel,
   resolveAssigneeAgent,
@@ -346,6 +347,13 @@ export async function handoffTask(
       issue,
       actor,
     );
+
+    if (issue.status === "done" || issue.status === "cancelled") {
+      throw conflict("Cannot hand off a completed or cancelled task; reopen it first", {
+        code: "task_finished",
+        status: issue.status,
+      });
+    }
 
     // Fence active lease if one exists
     const epochMatches =
@@ -739,6 +747,18 @@ export async function reopenTask(
       throw conflict("Cannot reopen a task that currently holds an active lease", {
         code: "task_claimed",
         status: issue.status,
+      });
+    }
+
+    const activePauseHold = await issueTreeControlService(db).getActivePauseHoldGate(
+      actor.companyId,
+      issue.id,
+    );
+    if (activePauseHold) {
+      throw conflict("Issue tree is currently paused", {
+        code: "issue_paused",
+        holdId: activePauseHold.holdId,
+        rootIssueId: activePauseHold.rootIssueId,
       });
     }
 
