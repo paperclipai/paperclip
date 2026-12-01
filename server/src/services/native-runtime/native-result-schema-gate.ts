@@ -250,8 +250,8 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
   //    never from requester-seeded prompt examples or pre-existing task fields.
   const [runFieldEdits] = await db
     .select({
-      updatedSchemaBlocks: sql<boolean>`coalesce(bool_or(jsonb_typeof(${activityLog.details}) = 'object' and ((${activityLog.details} ? 'schemaBlocks') or (jsonb_typeof(${activityLog.details}->'changes') = 'object' and (${activityLog.details}->'changes' ? 'schemaBlocks')))), false)`,
-      updatedDescription: sql<boolean>`coalesce(bool_or(jsonb_typeof(${activityLog.details}) = 'object' and ((${activityLog.details} ? 'description') or (jsonb_typeof(${activityLog.details}->'changes') = 'object' and (${activityLog.details}->'changes' ? 'description')))), false)`,
+      updatedSchemaBlocks: sql<boolean>`coalesce(bool_or(jsonb_typeof(${activityLog.details}) = 'object' and jsonb_typeof(${activityLog.details}->'changes') = 'object' and (${activityLog.details}->'changes' ? 'schemaBlocks')), false)`,
+      updatedDescription: sql<boolean>`coalesce(bool_or(jsonb_typeof(${activityLog.details}) = 'object' and jsonb_typeof(${activityLog.details}->'changes') = 'object' and (${activityLog.details}->'changes' ? 'description')), false)`,
     })
     .from(activityLog)
     .where(

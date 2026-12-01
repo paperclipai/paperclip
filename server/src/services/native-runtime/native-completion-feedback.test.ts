@@ -684,7 +684,22 @@ describe("native final-response feedback", () => {
     await expect(nativeCompletionFeedback(db, value.runId, done)).rejects.toThrow(
       /deploy-summary@1[\s\S]*report_progress/,
     );
-    // When this run actually records an issue.updated description edit (even alongside >20 other updates), it counts
+    // A no-op PATCH that logs top-level details.description without details.changes.description is still rejected
+    await db.insert(activityLog).values({
+      companyId: value.companyId,
+      actorType: "agent",
+      actorId: value.agentId,
+      agentId: value.agentId,
+      runId: value.runId,
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: value.issueId,
+      details: { description: "unchanged prompt", changes: {} },
+    });
+    await expect(nativeCompletionFeedback(db, value.runId, done)).rejects.toThrow(
+      /deploy-summary@1[\s\S]*report_progress/,
+    );
+    // When this run records a real details.changes.description edit (even alongside >20 other updates), it counts
     await db.insert(activityLog).values([
       {
         companyId: value.companyId,
@@ -695,7 +710,10 @@ describe("native final-response feedback", () => {
         action: "issue.updated",
         entityType: "issue",
         entityId: value.issueId,
-        details: { description: "updated by run" },
+        details: {
+          description: "updated by run",
+          changes: { description: { from: null, to: "updated by run", updated: true } },
+        },
       },
       ...Array.from({ length: 25 }, (_, idx) => ({
         companyId: value.companyId,
@@ -706,7 +724,7 @@ describe("native final-response feedback", () => {
         action: "issue.updated",
         entityType: "issue",
         entityId: value.issueId,
-        details: { priority: idx % 2 === 0 ? "high" : "medium" },
+        details: { priority: idx % 2 === 0 ? "high" : "medium", changes: { priority: { from: "low", to: "high" } } },
       })),
     ]);
     await expect(nativeCompletionFeedback(db, value.runId, done)).resolves.toContain(
