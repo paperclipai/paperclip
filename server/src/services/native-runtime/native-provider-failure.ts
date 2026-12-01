@@ -190,10 +190,13 @@ function memoryCountField<K extends OpenCodeMemoryCountKey>(key: K, value: unkno
 /** Kernel task names are at most 15 bytes; the driver reports any other name as `other`. */
 const OPENCODE_PROCESS_NAME = /^[A-Za-z0-9._+:-]{1,15}$/;
 
-function openCodeMemoryFields(entry: Record<string, unknown>) {
+function openCodeMemoryFields(
+  entry: Record<string, unknown>,
+): Pick<NativeOpenCodeTurnFailureDiagnostic, OpenCodeMemoryCountKey | "memoryKill" | "largestProcessName"> {
   const { memoryKill, largestProcessName } = entry;
   return {
-    ...(memoryKill === "observed" || memoryKill === "not_observed" ? { memoryKill } : {}),
+    ...(memoryKill === "observed" || memoryKill === "not_observed"
+      ? { memoryKill: memoryKill as "observed" | "not_observed" } : {}),
     ...memoryCountField("memoryLimitBytes", entry.memoryLimitBytes, 1),
     ...memoryCountField("memoryPeakBytes", entry.memoryPeakBytes, 1),
     ...memoryCountField("opencodeRssBytes", entry.opencodeRssBytes),
@@ -202,7 +205,7 @@ function openCodeMemoryFields(entry: Record<string, unknown>) {
     ...memoryCountField("cgroupShmemBytes", entry.cgroupShmemBytes),
     ...memoryCountField("cgroupFileBytes", entry.cgroupFileBytes),
     ...(typeof largestProcessName === "string" && OPENCODE_PROCESS_NAME.test(largestProcessName)
-      ? { largestProcessName } : {}),
+      ? { largestProcessName: largestProcessName as string } : {}),
     ...memoryCountField("largestProcessRssBytes", entry.largestProcessRssBytes),
     ...memoryCountField("memorySampleAgeMs", entry.memorySampleAgeMs),
   };

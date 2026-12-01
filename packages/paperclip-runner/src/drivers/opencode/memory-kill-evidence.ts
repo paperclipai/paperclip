@@ -59,8 +59,12 @@ const DEFAULT_PATHS: OpenCodeMemoryKillProbePaths = {
   procRoot: "/proc",
 };
 const DEFAULT_SAMPLE_INTERVAL_MS = 1_000;
-/** Bounds one process scan; a sandbox runs far fewer processes. */
-const MAX_SCANNED_PROCESSES = 1_024;
+/**
+ * Bounds one sample. A sandbox runs a few dozen processes; at these limits one
+ * sample reads at most 64 `cgroup.procs` files and 256 `status` files.
+ */
+const MAX_SCANNED_CGROUPS = 64;
+const MAX_SCANNED_PROCESSES = 256;
 /** Kernel task names are at most 15 bytes. Anything else is reported as `other`. */
 const PROCESS_NAME = /^[A-Za-z0-9._+:-]{1,15}$/;
 
@@ -151,19 +155,39 @@ function processMemory(procRoot: string, pid: string): { name: string | null; rs
   return { name, rssBytes: kilobytes("VmRSS"), peakRssBytes: kilobytes("VmHWM") };
 }
 
-/** The process with the largest resident set, other than OpenCode itself. */
-function largestOtherProcess(procRoot: string, opencodePid: string): { name: string; rssBytes: number } | null {
-  let entries: string[];
-  try {
-    entries = readdirSync(procRoot);
-  } catch {
-    return null;
+/**
+ * Processes charged to the limited cgroup: the `cgroup.procs` of that cgroup
+ * and its descendants. Processes in other cgroups do not use this limit.
+ */
+function limitedProcesses(limitDirectory: string): string[] {
+  const pids: string[] = [];
+  const pending = [limitDirectory];
+  for (let scannedCgroups = 0; pending.length > 0 && scannedCgroups < MAX_SCANNED_CGROUPS; scannedCgroups++) {
+    const directory = pending.shift()!;
+    for (const pid of readText(join(directory, "cgroup.procs"))?.split("\n") ?? []) {
+      if (!/^\d+$/.test(pid)) continue;
+      pids.push(pid);
+      if (pids.length >= MAX_SCANNED_PROCESSES) return pids;
+    }
+    try {
+      for (const entry of readdirSync(directory, { withFileTypes: true }))
+        if (entry.isDirectory()) pending.push(join(directory, entry.name));
+    } catch {
+      // An unreadable cgroup has no visible children.
+    }
   }
+  return pids;
+}
+
+/** The process charged to the limit with the largest resident set, other than OpenCode. */
+function largestOtherProcess(
+  procRoot: string,
+  limitDirectory: string,
+  opencodePid: string,
+): { name: string; rssBytes: number } | null {
   let largest: { name: string; rssBytes: number } | null = null;
-  let scanned = 0;
-  for (const entry of entries) {
-    if (!/^\d+$/.test(entry) || entry === opencodePid) continue;
-    if (++scanned > MAX_SCANNED_PROCESSES) break;
+  for (const entry of limitedProcesses(limitDirectory)) {
+    if (entry === opencodePid) continue;
     const memory = processMemory(procRoot, entry);
     if (!memory || memory.rssBytes === null) continue;
     if (largest && memory.rssBytes <= largest.rssBytes) continue;
@@ -213,8 +237,9 @@ export function startOpenCodeMemoryKillProbe(
   const sample = () => {
     if (stopped || limitDirectory === null) return;
     const opencode = processMemory(paths.procRoot, opencodePid);
-    // OpenCode is gone: keep the sample taken while it was alive.
-    if (!opencode) return;
+    // OpenCode is gone, or is a zombie whose status has no resident set: keep
+    // the sample taken while it was alive, not post-kill totals.
+    if (!opencode || opencode.rssBytes === null) return;
     const stat = readText(join(limitDirectory, "memory.stat"));
     lastSample = {
       at: now(),
@@ -223,7 +248,7 @@ export function startOpenCodeMemoryKillProbe(
       cgroupAnonBytes: stat === null ? null : keyedCount(stat, "anon"),
       cgroupShmemBytes: stat === null ? null : keyedCount(stat, "shmem"),
       cgroupFileBytes: stat === null ? null : keyedCount(stat, "file"),
-      largestProcess: largestOtherProcess(paths.procRoot, opencodePid),
+      largestProcess: largestOtherProcess(paths.procRoot, limitDirectory, opencodePid),
     };
   };
   const interval = options.sampleIntervalMs ?? DEFAULT_SAMPLE_INTERVAL_MS;
