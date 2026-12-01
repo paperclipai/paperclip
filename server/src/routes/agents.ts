@@ -10,6 +10,7 @@ import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { assertOutsideEmailSwitchChange } from "../services/email-outside-recipients.js";
+import { assertFinanceSwitchChange } from "../services/finance-access.js";
 import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionManagementService, continuingConnectionManagement } from "../services/connection-management.js";
@@ -5184,6 +5185,7 @@ export function agentRoutes(
       // board denied hiring must not restore it for itself or pass it to
       // another agent to hire through.
       assertOutsideEmailSwitchChange(existing.permissions, req.body, true);
+      assertFinanceSwitchChange(existing.permissions, req.body, true);
       const savedCanCreateAgents = normalizeAgentPermissions(existing.permissions, { role: existing.role }).canCreateAgents;
       if (typeof req.body.canCreateAgents === "boolean" && req.body.canCreateAgents !== savedCanCreateAgents) {
         await assertCanCreateAgentsForCompany(req, existing.companyId, { hiring: true });
@@ -5242,6 +5244,7 @@ export function agentRoutes(
         canAssignTasks: effectiveCanAssignTasks,
         trustPreset: agent.permissions?.trustPreset ?? "standard",
         canEmailOutsideCompany: agent.permissions?.canEmailOutsideCompany === true,
+        canReadFinance: agent.permissions?.canReadFinance === true,
       },
     });
 
