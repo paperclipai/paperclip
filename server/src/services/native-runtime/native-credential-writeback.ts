@@ -30,7 +30,6 @@ export function prepareNativeCredentialWriteback(input: {
   const harness = provider.kind === "acpx" ? provider.agent : provider.kind;
   const strategy = managedAuthFileStrategy(harness);
   if (!strategy && !antigravityCredential?.credential) return;
-  // Operator-owned auth files still report updates without granting tenant writeback.
   if (strategy && input.preconfiguredHome) return {};
   const relativeHome = provider.kind === "acpx"
     ? `acpx/acpx/${acpxRuntimeSessionDirectoryName(input.sessionId)}/${harness}-home` : "codex-home";
@@ -39,7 +38,6 @@ export function prepareNativeCredentialWriteback(input: {
 
   if (antigravityCredential?.home && antigravityCredential.credential) {
     const { home: managedHome, credential } = antigravityCredential;
-    // Google account verification can rotate the token. Export only after the process stops.
     const runtimeStore = remote ? createNativeCredentialStore({
       filename: "acp_token.json", localHome: join(runtimeHome, "antigravity-acp"),
       remoteHome: posix.join(remote.root, relativeHome, "antigravity-acp"), runner: remote.runner,

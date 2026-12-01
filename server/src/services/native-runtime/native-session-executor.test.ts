@@ -20502,7 +20502,6 @@ describe("runnerd provider runtime wiring", () => {
     const run: NativeExecutionInput = { ...current, provider: { kind: "opencode", model: "openai/test" } };
     const synchronize = vi.fn(async () => {});
     const liveWriteback = enabled ? { provider: "opencode", synchronize } : undefined;
-    // Model a harness gaining an exporter without changing the transport or event handler.
     const prepared = vi.spyOn(nativeCredentialWriteback, "prepareNativeCredentialWriteback").mockReturnValue(liveWriteback ? { liveWriteback } : undefined);
     const append = vi.spyOn(nativeCredentialEvents, "appendNativeCredentialUpdate").mockResolvedValue(undefined);
     try {
