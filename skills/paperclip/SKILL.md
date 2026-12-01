@@ -51,6 +51,26 @@ document before claiming handoff. Preserve the source plan in this conversation.
 The ordinary completion, child-task, and blocker instructions below apply to
 execution tasks; they do not override chat mode.
 
+### Suggested replies
+
+In chat mode (Paperclip's own chat, not external chat turns such as Slack,
+which would show the block as raw text) you may end a reply with up to four
+short prompts the user is
+likely to send next. Put them in a fenced block tagged `suggestions`, one per
+line, as the very last thing in the reply:
+
+```suggestions
+Draft the email to Maya
+Show me the plan first
+```
+
+Paperclip hides the block and shows each line as a tappable chip above the
+composer; tapping one sends that exact text as the user's next message. Write
+them in the user's voice, keep each under about 60 characters, and make each
+one a real next step from your reply. Leave the block out when there is no
+obvious next step, and never use it for questions that need a structured
+answer (use a question interaction for those).
+
 ## Server-Verified External Chat Turns
 
 Paperclip may identify an ordinary external-chat turn as already checked out and
