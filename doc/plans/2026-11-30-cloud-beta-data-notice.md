@@ -50,6 +50,9 @@ Made by Michael on 2026-11-30.
 11. The target for the switch in production is Friday, December 4, 2026.
 12. Existing users get two days' notice before the switch. The group of active
     beta accounts is small.
+13. The notices say replays show tasks, documents and artifacts. They do not
+    say chats: #22820 keeps chat messages, comments and run output masked,
+    and that code is not changed for this plan.
 
 Answered by Devin on 2026-11-30: "detailed telemetry", which the Terms and the
 Privacy Policy describe, is not built yet. When it ships it is opt-in for
@@ -177,10 +180,6 @@ checks on staging are not shortened to keep the date.
 
 ## Open questions
 
-- **What the notices say replays show.** The draft notices say "tasks, chats,
-  documents and artifacts". #22820 keeps chat messages, comments and run
-  output masked. Either the wording changes or the code does, before anything
-  is published. Owner: Michael, with Dotta and Devin.
 - **A removed Google or Slack connection.** The check in #22820 counts a
   connection in any status, also disabled and archived. Does removing a
   connection delete its row, so that the company's content shows again?
