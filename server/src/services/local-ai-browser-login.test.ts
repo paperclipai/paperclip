@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { ChildProcess, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { startLocalBrowserLogin } from "./local-ai-browser-login.js";
 import { resolveCodexCommand } from "../vendor/paperclip-runner/index.js";
@@ -170,6 +170,7 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     const login = startLocalBrowserLogin("openai", home);
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
     expect(login.error).toMatch(/requires Python 3.*Install Python 3/);
+    await expect(login.abort()).resolves.toBeUndefined();
     expect(JSON.stringify(login)).not.toContain(process.env.PATH);
   });
 
@@ -194,21 +195,24 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     expect(login.code).toBe("ABCD-EFGHJ");
   });
 
-  it("accepts a Claude browser code and stores its token only in the attempt home", async () => {
+  it("accepts a Claude auth login code and keeps the full credential only in the attempt home", async () => {
     const url = "https://claude.com/cai/oauth/authorize?client_id=cid&code=abcdefgh&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&response_type=code&scope=user&state=0123456789abcdef";
     const home = await fakeCli("claude", [
-      'printf "Welcome to Claude Code\\nOpening browser to sign in…\\nBrowser didn\x27t open? Use the url below to sign in (c to copy)\\n"',
+      '[ "$1 $2" = "auth login" ] || exit 11',
+      'printf "If the browser didn\x27t open, visit:\\n"',
       `printf '%s\\n' '${url}'`,
       'printf "Paste code here if prompted >\\n"',
       'read -r entered',
-      'printf "✓ Long-lived authentication token created successfully!\\n\\nYour OAuth token (valid for 1 year):\\n\\nsk-ant-oat01-AAAABBBBCCCCDDDDEEEE11112222FFFFGGGG_HHHH-IIII\\n\\nStore this token securely. You won\x27t be able to see it again.\\n"',
+      'umask 077',
+      `printf '%s' '${JSON.stringify({ claudeAiOauth: { accessToken: "fixture-access", refreshToken: "fixture-refresh", expiresAt: Date.now() + 28800_000 } })}' > "$CLAUDE_CONFIG_DIR/.credentials.json"`,
+      'printf "Login successful\\n"',
     ].join("\n"));
     const login = startLocalBrowserLogin("anthropic", home);
     await vi.waitFor(() => expect(login.authorizationUrl).toBe(url), { timeout: 5000 });
     login.submitCode?.("fixture-code");
     await vi.waitFor(() => expect(login.outcome).toBe("success"), { timeout: 5000 });
     const credential = JSON.parse(await readFile(path.join(home, ".credentials.json"), "utf8"));
-    expect(credential.claudeAiOauth.accessToken).toMatch(/^sk-ant-oat01-/);
+    expect(credential.claudeAiOauth).toMatchObject({ accessToken: "fixture-access", refreshToken: "fixture-refresh" });
     expect((await stat(path.join(home, ".credentials.json"))).mode & 0o777).toBe(0o600);
   });
 
@@ -238,9 +242,11 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     const login = startLocalBrowserLogin("openai", home);
     let pid = 0;
     await vi.waitFor(async () => { pid = Number(await readFile(path.join(home, "login.pid"), "utf8")); expect(pid).toBeGreaterThan(0); });
-    login.abort();
+    vi.spyOn(ChildProcess.prototype, "kill").mockImplementationOnce(function (this: ChildProcess) { this.emit("error", new Error("kill EPERM")); return false; });
+    await expect(login.abort()).rejects.toThrow("kill EPERM");
+    await login.abort();
+    expect(() => process.kill(pid, 0)).toThrow();
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5000 });
   });
 
   it("cancels Claude while waiting for its browser code and terminates the provider", async () => {
@@ -254,9 +260,9 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     const login = startLocalBrowserLogin("anthropic", home);
     await vi.waitFor(() => expect(login.authorizationUrl).toBeDefined());
     const pid = Number(await readFile(path.join(home, "login.pid"), "utf8"));
-    login.abort();
+    await login.abort();
+    expect(() => process.kill(pid, 0)).toThrow();
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5000 });
     await expect(readFile(path.join(home, ".credentials.json"))).rejects.toThrow();
   });
 

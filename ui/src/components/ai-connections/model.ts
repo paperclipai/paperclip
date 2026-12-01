@@ -102,6 +102,26 @@ export function personalAiDefault(
   );
 }
 
+const SIGN_IN_NOTICE_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function aiSignInNotice(connection: Pick<AiConnectionSummary, "signInEndsAt">, now = Date.now(), canReconnect = true): string | null {
+  const endsAt = connection.signInEndsAt ? Date.parse(connection.signInEndsAt) : NaN;
+  if (!Number.isFinite(endsAt) || endsAt - now > SIGN_IN_NOTICE_MS) return null;
+  if (endsAt <= now) return `This sign-in has ended. ${canReconnect ? "Reconnect" : "Its owner must reconnect"} to restore runs.`;
+  const day = (time: number) => { const date = new Date(time); return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86_400_000; };
+  const days = day(endsAt) - day(now);
+  return `This sign-in ends ${days < 1 ? "today" : `${days === 1 ? "tomorrow" : `in ${days} days`} or sooner`}. ${canReconnect ? "Reconnect" : "Its owner must reconnect"} to keep runs working.`;
+}
+
+export function aiSignInNoticeChangesAt(connection: Pick<AiConnectionSummary, "signInEndsAt">, now = Date.now()): number | null {
+  const endsAt = connection.signInEndsAt ? Date.parse(connection.signInEndsAt) : NaN;
+  if (!Number.isFinite(endsAt) || endsAt <= now) return null;
+  if (endsAt - now > SIGN_IN_NOTICE_MS) return endsAt - SIGN_IN_NOTICE_MS;
+  const today = new Date(now);
+  const midnight = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1).getTime();
+  return Math.min(midnight, endsAt);
+}
+
 export function aiConnectionProblem(connection?: AiConnectionSummary) {
   if (!connection)
     return "No connection selected. Connect an account to continue.";

@@ -201,6 +201,7 @@ export interface AiManagedConnectionSummary {
   canSetDefault?: boolean;
   status: "connected" | "needs_attention" | "expired" | "revoked";
   unavailableReason?: string;
+  signInEndsAt?: string;
   usageProbeSupported?: boolean;
 }
 /** Safe provider account details for one authorized saved credential. */
