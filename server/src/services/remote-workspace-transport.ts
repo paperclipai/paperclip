@@ -1,8 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { createSshCommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/ssh";
 import type { RemoteWorkspaceSource } from "@paperclipai/shared";
 import { captureRemoteWorkspaceDirectory, remoteWorkspaceArchiveScript, remoteWorkspaceCaptureFailureMessage, remoteWorkspaceFailureDetail } from "./remote-workspace-snapshot-archive.js";
 import { readWorkspaceInventory, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
@@ -13,7 +15,8 @@ import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/work
 import { MAX_SANDBOX_SYNC_TIMEOUT_MS, type SandboxSyncOperation } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH } from "./remote-workspace-archive-io.js";
 
-export type RemoteWorkspaceTarget = Extract<AdapterExecutionTarget, { transport: "sandbox" }>;
+export type RemoteWorkspaceTarget = Extract<AdapterExecutionTarget, { transport: "sandbox" }>
+  | (Extract<AdapterExecutionTarget, { transport: "ssh" }> & { runner: CommandManagedRuntimeRunner });
 
 async function transferArchive(target: RemoteWorkspaceTarget, direction: "syncIn" | "syncOut",
   operations: SandboxSyncOperation[], byteSize: number) {
@@ -30,21 +33,59 @@ const checkoutConfiguredRefScript = String.raw`if(input.ref){const remoteRef=inp
  await git(['checkout','--detach',selected.stdout.trim()]);}`;
 
 export function requireRemoteWorkspaceTarget(target: AdapterExecutionTarget | null): RemoteWorkspaceTarget {
+  if (target?.kind === "remote" && target.transport === "ssh") {
+    return { ...target, runner: createSshCommandManagedRuntimeRunner({ spec: { ...target.spec, remoteCwd: target.remoteCwd }, fileSync: true }) };
+  }
   if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner || target.runnerTask
     || !target.runner.syncIn || !target.runner.syncOut) throw new Error("remote_workspace_transport_unsupported");
   return target;
+}
+
+export async function syncRemoteWorkspaceRecoveryDirectory(input: {
+  target: RemoteWorkspaceTarget; sourcePath: string; targetPath: string;
+}) {
+  if (input.target.transport === "sandbox") {
+    await input.target.runner!.syncIn!([{ operationId: randomUUID(), files: [{
+      kind: "directory", sourcePath: input.sourcePath, targetPath: input.targetPath,
+    }] }]);
+    return;
+  }
+  const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-recovery-transfer-"));
+  try {
+    const archivePath = path.join(scratch, "recovery.pcws");
+    const captured = await captureRemoteWorkspaceDirectory({ cwd: input.sourcePath, archivePath });
+    const restorationIdentity = createHash("sha256").update(JSON.stringify([input.targetPath, captured.manifestDigest])).digest("hex");
+    const restored = await restoreRemoteWorkspaceDirectory({ target: input.target, remoteCwd: input.targetPath,
+      archivePath, manifestDigest: captured.manifestDigest, restorationIdentity });
+    await cleanupRemoteWorkspaceArchive({ target: input.target, remoteCwd: restored.stagingRoot, operationId: restored.operationId });
+  } finally { await removeTaskDirectoryTree(scratch); }
 }
 
 /** The workspace archive is built inside the sandbox, so a full sandbox disk stops the save. */
 export const REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE = "remote_workspace_sandbox_disk_full";
 export const REMOTE_WORKSPACE_SANDBOX_DISK_FULL =
   `${REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE}: the sandbox disk is full; free space in the sandbox before saving the workspace`;
-// Node reports ENOSPC or EDQUOT. Git and tar child processes report the text.
-const DISK_FULL_CHECK = String.raw`const diskFull=e=>['ENOSPC','EDQUOT'].includes(e?.code)||/No space left on device|Disk quota exceeded/i.test(String(e?.stderr??'')+String(e?.message??''));`;
+
+const SANDBOX_PREPARE_DISK_FULL =
+  /(?:^|; )remote_workspace_(?:prepare|repository)_failed: stage=[a-z_]{1,32}(?: (?:reason|archive|disk|git|code|exit|signal|syscall|killed|program|name)=[A-Za-z0-9_]{1,64}){0,16}? disk=full(?: |$)/;
+
+export function isRemoteWorkspaceSandboxDiskFullError(error: unknown): boolean {
+  let current = error;
+  for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
+    if (current.message === REMOTE_WORKSPACE_SANDBOX_DISK_FULL) return true;
+    if (current instanceof RemoteWorkspaceOperationError && SANDBOX_PREPARE_DISK_FULL.test(current.message)) return true;
+    current = current.cause;
+  }
+  return false;
+}
+// Node reports ENOSPC or EDQUOT. Git, tar, and sandbox Git storage-guard child processes report the text.
+const DISK_FULL_CHECK = String.raw`const diskFull=e=>['ENOSPC','EDQUOT'].includes(e?.code)||/No space left on device|Disk quota exceeded|paperclip_git_storage_limit:[^\n]*(?:too little free disk space|too few free inodes|stopped at its storage budget)/i.test(String(e?.stderr??'')+String(e?.message??''));`;
 const CAPTURE_FAILURE_CHECK = `const captureFailure=${remoteWorkspaceCaptureFailureMessage.toString()};const failureDetail=${remoteWorkspaceFailureDetail.toString()};`;
 // The only sandbox text a capture failure may add: a fixed stage plus bounded
 // structured fields from remoteWorkspaceFailureDetail. Anything else is dropped.
 const SANDBOX_CAPTURE_CAUSE = /^remote_workspace_capture_failed: stage=(?:helper|archive|publish)(?: (?:helper_)?(?:code|exit|signal|syscall|killed|program|name|reason)=[A-Za-z0-9_]{1,64}){0,16}$/;
+// The sandbox inventory script's own refusal: a fixed token or an errno code.
+const READONLY_INVENTORY_FAILURE = /^remote_workspace_readonly_capture_(?:unsafe|budget|git_storage_limit|git_storage_guard_unavailable|fs_e[a-z0-9]{2,15})$/;
 // Setup scripts name the step they were in plus closed, structured fields. A
 // reason is only a script's own snake_case refusal code; Git output selects a
 // fixed label and is never copied. The server drops anything outside this grammar.
@@ -58,9 +99,11 @@ const SETUP_FAILURE_CHECK = String.raw`const setupFailure=(prefix,stage,error)=>
   const git=[[/Authentication failed|could not read Username|Permission denied \(publickey\)|terminal prompts disabled|returned error: 40[13]/i,'auth_failed'],
    [/Repository not found|does not appear to be a git repository|returned error: 404/i,'repository_not_found'],
    [/Could not resolve host|Connection (?:timed out|refused|reset)|Failed to connect|unable to access/i,'network'],
-   [/unknown revision|not a valid ref|Needed a single revision|invalid reference|did not match any|couldn't find remote ref/i,'ref_not_found']]
+   [/unknown revision|not a valid ref|Needed a single revision|invalid reference|did not match any|couldn't find remote ref/i,'ref_not_found'],
+   [/paperclip_git_storage_limit:[^\n]*(?:too little free disk space|too few free inodes|stopped at its storage budget)/i,'storage_limit'],
+   [/paperclip_git_storage_limit:/i,'storage_guard_unavailable']]
    .find(([pattern])=>pattern.test(stderr))?.[1];if(git)fields.push('git='+git);}
- for(const field of failureDetail(error).split(' ').filter(Boolean))if(!fields.some(value=>value.startsWith(field.split('=')[0]+'=')))fields.push(field);
+ for(const field of failureDetail(error).split(' ').filter(Boolean))if(!fields.some(value=>value.startsWith(field.split('=')[0]+'='))&&!(field==='reason=git_storage_guard_unavailable'&&fields.includes('git=storage_guard_unavailable')))fields.push(field);
  return prefix+': '+fields.join(' ');};`;
 const SANDBOX_SETUP_CAUSE = /^remote_workspace_(prepare|repository|restore)_failed: stage=[a-z_]{1,32}(?: (?:reason|archive|disk|git|code|exit|signal|syscall|killed|program|name)=[A-Za-z0-9_]{1,64}){0,16}$/;
 
@@ -89,13 +132,19 @@ export class RemoteWorkspaceOperationError extends Error {
  * error text is not one of these redacted forms and must stay off the record.
  */
 const READONLY_CAPTURE_FAILURE_CAUSE =
-  /^remote_workspace_readonly_capture_failed: stage=(?:inspect|transfer|verify|archive) reason=[a-z_]{1,32} transport=[a-z_]{1,48}(?: code=[A-Z][A-Z0-9_]{1,31})?$/;
+  /^remote_workspace_readonly_capture_failed: stage=(?:inspect|transfer|verify|archive) reason=[a-z0-9_]{1,32} transport=[a-z_]{1,48}(?: code=[A-Z][A-Z0-9_]{1,31})?$/;
 
 export function remoteWorkspaceFailureCause(error: unknown): string | null {
   if (error instanceof RemoteWorkspaceOperationError || error instanceof RemoteWorkspaceOperationTimeoutError
     || error instanceof RemoteWorkspaceRestoreError) return error.message;
   if (!(error instanceof Error)) return null;
-  if (remoteWorkspaceCaptureFailureMessage({ message: error.message }) === error.message) return error.message;
+  if (remoteWorkspaceCaptureFailureMessage({ message: error.message }) === error.message) {
+    // A full disk keeps its exact message for retry and cache reclaim; the
+    // record also names where the read-only fallback stopped.
+    const fallback = error.message === REMOTE_WORKSPACE_SANDBOX_DISK_FULL && error.cause instanceof Error
+      && READONLY_CAPTURE_FAILURE_CAUSE.test(error.cause.message) ? error.cause.message : null;
+    return fallback ? `${error.message}; ${fallback}` : error.message;
+  }
   // A read-only capture failure is server-built from closed fields.
   if (READONLY_CAPTURE_FAILURE_CAUSE.test(error.message)) return error.message;
   const operation = providerRefusals.get(error);
@@ -107,10 +156,11 @@ export const REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE = "remote_workspace_prepa
 export class RemoteWorkspacePreparationTimeoutError extends RemoteWorkspaceOperationTimeoutError {
   readonly code = REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE;
 
-  constructor(error: RemoteWorkspaceOperationTimeoutError) {
+  constructor(error: RemoteWorkspaceOperationTimeoutError, message?: string) {
     super("prepare", error.timeoutMs);
     this.name = "RemoteWorkspacePreparationTimeoutError";
     this.cause = error;
+    if (message) this.message = message;
   }
 }
 
@@ -143,6 +193,14 @@ function remoteWorkspaceRestoreFailureDetail(step: RemoteWorkspaceRestoreStep, c
   if (cause instanceof Error && /^remote_workspace_[a-z_]{3,64}$/.test(cause.message)) return cause.message;
   const { label, code, status } = sandboxProviderFailureLabel(cause);
   return `${step === "snapshot_download" ? "storage" : "transport"}=${label}${code ? ` code=${code}` : ""}${status ? ` status=${status}` : ""}`;
+}
+
+// A restore stage that reports a full sandbox disk, in the grammar of SANDBOX_SETUP_CAUSE.
+const RESTORE_DISK_FULL = /(?:^|; )remote_workspace_restore_failed: stage=[a-z_]{1,32}(?: [a-z_]+=[A-Za-z0-9_]{1,64}){0,16}? reason=sandbox_disk_full(?: |$)/;
+
+/** A sandbox restore refused because the sandbox disk is full, at any restore stage. */
+export function isRemoteWorkspaceRestoreDiskFull(error: unknown): boolean {
+  return error instanceof Error && RESTORE_DISK_FULL.test(error.message);
 }
 
 /** The restore failure carried by a setup error, through at most four causes. */
@@ -230,7 +288,8 @@ async function command(target: RemoteWorkspaceTarget, operation: RemoteWorkspace
     const output = [result.stderr.trim(), result.stdout.trim()];
     const reported = output.find(value => [gitOperation, REMOTE_WORKSPACE_SANDBOX_DISK_FULL].includes(value))
       ?? (operation === "capture" || operation === "archive_helper"
-        ? output.find(value => remoteWorkspaceCaptureFailureMessage({ message: value }) === value) : undefined);
+        ? output.find(value => remoteWorkspaceCaptureFailureMessage({ message: value }) === value || READONLY_INVENTORY_FAILURE.test(value))
+        : undefined);
     if (reported) throw new Error(reported);
     const cause = operation === "capture" || operation === "archive_helper"
       ? output.find(value => value.length <= 1024 && SANDBOX_CAPTURE_CAUSE.test(value))
@@ -296,6 +355,25 @@ export async function removeRemoteRecoveryAttachment(input: {
   return output === "removed";
 }
 
+// A fresh clone from a network remote is blobless (--filter=blob:none): it gets
+// every commit and tree, but only the file contents a checkout needs. A full
+// clone also downloads every historical blob, which alone can exceed a Cloud
+// sandbox's per-command Git storage budget. Checkout of another revision can
+// fetch missing blobs, so the staged checkout steps use the clone's credentials.
+// A server without filter support ignores the filter and sends a full clone.
+// A local path or file:// origin is cloned in full: a saved workspace keeps
+// only a promisor remote whose URL works on another machine.
+function bloblessCloneSource(repoUrl: string): boolean {
+  if (!repoUrl || /[\u0000-\x20\u007f\\]/u.test(repoUrl)) return false;
+  if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(repoUrl)) {
+    try {
+      const url = new URL(repoUrl);
+      return ["http:", "https:", "ssh:", "git:"].includes(url.protocol) && Boolean(url.hostname);
+    } catch { return false; }
+  }
+  return !/^[a-z]:[\/\\]/iu.test(repoUrl) && /^(?:[a-z0-9._-]+@)?(?:[a-z0-9._-]+|\[[a-f0-9:]+\]):[^\s]+$/iu.test(repoUrl);
+}
+
 const PREPARE = String.raw`
 const fs = require('node:fs/promises'), path = require('node:path'), cp = require('node:child_process');
 const {promisify}=require('node:util'); const exec=promisify(cp.execFile);
@@ -306,7 +384,6 @@ ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='valid
  const noConfig={GIT_TERMINAL_PROMPT:'0',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_SYSTEM:'/dev/null',GIT_CONFIG_COUNT:'0',GIT_CONFIG_PARAMETERS:'',GIT_TEMPLATE_DIR:'',GIT_ASKPASS:'',SSH_ASKPASS:''};
  const isolated={...process.env,...noConfig};for(const key of Object.keys(isolated))if(/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key))delete isolated[key];
  const cloneEnv={...isolated};for(const key of input.authEnvKeys)if(/^GIT_CONFIG_(COUNT|(KEY|VALUE)_\d+)$/.test(key)&&process.env[key]!==undefined)cloneEnv[key]=process.env[key];
- const localEnv={...isolated};for(const key of input.authEnvKeys)delete localEnv[key];Object.assign(localEnv,noConfig);
  stage='create_parent';let current='/'; for(const part of path.dirname(root).split('/').filter(Boolean)) {
   current=path.join(current,part); await fs.mkdir(current,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});
   const s=await fs.lstat(current); if(!s.isDirectory()||s.isSymbolicLink())throw Error('unsafe_root');
@@ -321,10 +398,11 @@ ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='valid
   process.stdout.write(JSON.stringify({cwd:root}));return;
  }
  if(input.probeOnly){process.stdout.write(JSON.stringify({cloneRequired:true}));return;}
- stage='stage';const staged=await fs.mkdtemp(root+'.preparing-');
+ stage='stage';const staged=await fs.mkdtemp(root+'.preparing-');let published=false;
+ try{
  if(input.kind==='git'){
-  stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks','--',input.repoUrl,staged],{env:cloneEnv});
-  const git=async args=>exec('git',['-c','core.hooksPath=/dev/null','-C',staged,...args],{env:localEnv});
+  stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks',...(input.blobless?['--filter=blob:none']:[]),'--',input.repoUrl,staged],{env:cloneEnv});
+  const git=async args=>exec('git',['-c','core.hooksPath=/dev/null',...input.authArgs,'-C',staged,...args],{env:cloneEnv});
   if(input.branchMode==='existing'){
    stage='checkout_branch';if(!input.branchName)throw Error('existing_branch_required');
    await git(['check-ref-format','--branch',input.branchName]);
@@ -346,8 +424,9 @@ ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='valid
  const runtimeStat=await fs.lstat(runtime);if(!runtimeStat.isDirectory()||runtimeStat.isSymbolicLink())throw Error('unsafe_receipt');
  await fs.writeFile(path.join(runtime,'workspace-ready.json'),JSON.stringify({preparationIdentity:input.preparationIdentity}),{flag:'wx',mode:0o600});
  stage='publish';if(await fs.realpath(path.dirname(root))!==path.dirname(root))throw Error('unsafe_root');
- await fs.rename(staged,root);
+ await fs.rename(staged,root);published=true;
  process.stdout.write(JSON.stringify({cwd:await fs.realpath(root)}));
+ }finally{if(!published)await fs.rm(staged,{recursive:true,force:true}).catch(()=>{});}
 })().catch(error=>{process.stderr.write(setupFailure('remote_workspace_prepare_failed',stage,error));process.exitCode=1});`;
 
 export async function prepareRemoteWorkspaceDirectory(input: {
@@ -364,6 +443,7 @@ export async function prepareRemoteWorkspaceDirectory(input: {
   const auth = input.source.kind === "git" ? await input.resolveGitAuth(input.source.repoUrl) : null;
   const output = await command(input.target, "prepare", ["-e", PREPARE, input.remoteCwd,
     JSON.stringify({ ...input.source, preparationIdentity: input.preparationIdentity,
+      blobless: input.source.kind === "git" && bloblessCloneSource(input.source.repoUrl),
       authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env);
   const result = JSON.parse(output) as { cwd: string };
   if (result.cwd !== input.remoteCwd) throw new Error("remote_workspace_root_changed");
@@ -397,8 +477,8 @@ export async function prepareRemoteRepository(input: {
   if(existing){if(!existing.isDirectory()||existing.isSymbolicLink())throw Error('unsafe_repository')}
   else{if(input.verifyOnly||input.savedArchive)throw Error('repository_missing');if(input.probeOnly){process.stdout.write(JSON.stringify({cloneRequired:true}));return;}
    stage='stage';const staged=await fs.mkdtemp(root+'.preparing-');try{
-    stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks','--',input.repoUrl,staged],{env:cloneEnv});
-    const git=async args=>exec('git',['-c','core.hooksPath=/dev/null','-C',staged,...args],opts);
+    stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks',...(input.blobless?['--filter=blob:none']:[]),'--',input.repoUrl,staged],{env:cloneEnv});
+    const git=async args=>exec('git',['-c','core.hooksPath=/dev/null',...input.authArgs,'-C',staged,...args],{env:cloneEnv});
     stage='checkout_ref';
     ${checkoutConfiguredRefScript}
     stage='publish';await fs.rename(staged,root);
@@ -422,7 +502,8 @@ export async function prepareRemoteRepository(input: {
   }
   const auth = await input.resolveGitAuth(input.repoUrl);
   const output = await command(input.target, "repository", ["-e", script, input.remoteCwd,
-    JSON.stringify({ ...payload, authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env);
+    JSON.stringify({ ...payload, blobless: bloblessCloneSource(input.repoUrl),
+      authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env);
   const value = JSON.parse(output) as { cwd: string; pinnedCommit: string; branchName: string | null };
   if (value.cwd !== input.remoteCwd || !/^[a-f0-9]{40,64}$/.test(value.pinnedCommit)) throw new Error("remote_workspace_repository_receipt_invalid");
   return value;
@@ -557,9 +638,14 @@ export async function captureReadOnlyWorkspaceArchive(input: {
     return { ...receipt, archivePath, cleanup: () => removeTaskDirectoryTree(savedRoot) };
   } catch (error) {
     if (root) await removeTaskDirectoryTree(root);
-    const reason = error instanceof Error && error.message === "remote_workspace_readonly_capture_unsafe" ? "unsafe_source"
-      : error instanceof Error && error.message === "remote_workspace_readonly_capture_changed" ? "source_changed"
-        : error instanceof Error && error.message === "remote_workspace_readonly_capture_budget" ? "budget_exceeded" : "operation_failed";
+    const message = error instanceof Error ? error.message : "";
+    const reason = message === "remote_workspace_readonly_capture_unsafe" ? "unsafe_source"
+      : message === "remote_workspace_readonly_capture_changed" ? "source_changed"
+        : message === "remote_workspace_readonly_capture_budget" ? "budget_exceeded"
+          : message === REMOTE_WORKSPACE_SANDBOX_DISK_FULL ? "disk_full"
+            : /^remote_workspace_readonly_capture_(git_storage_limit|git_storage_guard_unavailable)$/.exec(message)?.[1]
+              ?? /^remote_workspace_(?:readonly_capture|archive)_(fs_e[a-z0-9]{2,15})$/.exec(message)?.[1]
+              ?? (error instanceof RemoteWorkspaceOperationTimeoutError ? "timed_out" : "operation_failed");
     const { label, code } = sandboxProviderFailureLabel(error);
     throw new Error(`remote_workspace_readonly_capture_failed: stage=${stage} reason=${reason} transport=${label}${code ? ` code=${code}` : ""}`);
   }

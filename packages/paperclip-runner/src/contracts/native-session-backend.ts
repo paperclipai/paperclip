@@ -60,6 +60,7 @@ export interface PersistedNativeSession {
   /** Tagged provider-owned identity required for safe driver recovery. */
   providerIdentity?: PersistedHarnessProviderIdentity;
   workingDirectory?: string;
+  harnessStateDirectory?: PersistedHarnessSession["harnessStateDirectory"];
   codexUsageBaseline?: PersistedHarnessSession["codexUsageBaseline"];
   providerRecoveryPolicy?:
     | "same_session_only"
@@ -245,6 +246,7 @@ export interface NativeSession {
   beginRunAttachment?(input: { identity: NativeRunIdentity }): boolean;
   /** Return the confirmed released source, or false when active use was not released. */
   release?(): Promise<DurableRecoveryIdentity | false>;
+  retireReleasedController?(): Promise<{ source: DurableRecoveryIdentity; runner: { version: string; digest: string } } | null>;
   /** Relinquish controller authority without suspending provider execution. */
   detachControllerForRestart?(): Promise<void>;
   events(input?: { afterCursor?: string | null }): AsyncIterable<PrpEvent>;

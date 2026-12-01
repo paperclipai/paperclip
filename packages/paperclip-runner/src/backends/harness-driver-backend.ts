@@ -126,6 +126,9 @@ export class HarnessDriverBackend implements NativeSessionBackend {
       ...(snapshot.workingDirectory === undefined
         ? {}
         : { workingDirectory: snapshot.workingDirectory }),
+      ...(snapshot.harnessStateDirectory === undefined
+        ? {}
+        : { harnessStateDirectory: snapshot.harnessStateDirectory }),
       ...(snapshot.codexUsageBaseline === undefined
         ? {}
         : { codexUsageBaseline: structuredClone(snapshot.codexUsageBaseline) }),
@@ -537,6 +540,11 @@ class HarnessNativeSession implements NativeSession {
     return this.#session.release?.() ?? false;
   }
 
+  async retireReleasedController(): Promise<{ source: DurableRecoveryIdentity; runner: { version: string; digest: string } } | null> {
+    this.#assertProtocolIntegrity();
+    return this.#session.retireReleasedController?.() ?? null;
+  }
+
   async detachControllerForRestart(): Promise<void> {
     if (this.#session.detachControllerForRestart === undefined) return;
     await this.#session.detachControllerForRestart();
@@ -891,6 +899,9 @@ class HarnessNativeSession implements NativeSession {
       ...(snapshot.workingDirectory === undefined
         ? {}
         : { workingDirectory: snapshot.workingDirectory }),
+      ...(snapshot.harnessStateDirectory === undefined
+        ? {}
+        : { harnessStateDirectory: snapshot.harnessStateDirectory }),
       ...(snapshot.codexUsageBaseline === undefined
         ? {}
         : { codexUsageBaseline: structuredClone(snapshot.codexUsageBaseline) }),
