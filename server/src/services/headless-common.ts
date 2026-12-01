@@ -634,9 +634,9 @@ export async function canAccessChannel(
   return Boolean(member);
 }
 
-export async function assertCanonicalIssueAccess(
-  db: Db,
-  req: Request,
+export async function assertCanonicalIssueAccessForActor(
+  dbOrTx: DbOrTx,
+  authActor: AuthorizationActor,
   issue: {
     id: string;
     companyId: string;
@@ -648,7 +648,7 @@ export async function assertCanonicalIssueAccess(
   },
   action: "issue:read" | "issue:comment" | "issue:mutate",
 ): Promise<void> {
-  const access = authorizationService(db);
+  const access = authorizationService(dbOrTx as Db);
   const resource = {
     type: "issue" as const,
     companyId: issue.companyId,
@@ -667,7 +667,7 @@ export async function assertCanonicalIssueAccess(
     assigneeUserId: issue.assigneeUserId,
   };
   const readDecision = await access.decide({
-    actor: req.actor,
+    actor: authActor,
     action: "issue:read",
     resource,
     scope,
@@ -677,7 +677,7 @@ export async function assertCanonicalIssueAccess(
   }
   if (action !== "issue:read") {
     const writeDecision = await access.decide({
-      actor: req.actor,
+      actor: authActor,
       action,
       resource,
       scope,
@@ -686,6 +686,23 @@ export async function assertCanonicalIssueAccess(
       throw forbidden(writeDecision.explanation ?? "Forbidden");
     }
   }
+}
+
+export async function assertCanonicalIssueAccess(
+  db: Db,
+  req: Request,
+  issue: {
+    id: string;
+    companyId: string;
+    projectId: string | null;
+    parentId: string | null;
+    assigneeAgentId: string | null;
+    assigneeUserId: string | null;
+    status: string;
+  },
+  action: "issue:read" | "issue:comment" | "issue:mutate",
+): Promise<void> {
+  return assertCanonicalIssueAccessForActor(db, req.actor, issue, action);
 }
 
 export async function resolveHeadlessIssueReadCondition(db: Db, req: Request) {
@@ -715,7 +732,7 @@ export function allowsUnchanneledScope(
   actor: Pick<HeadlessActorContext, "scopes">,
 ): boolean {
   const channelScopes = actor.scopes?.channels;
-  if (!channelScopes || channelScopes.length === 0) return true;
+  if (!channelScopes) return true;
   return channelScopes.some((pattern) => {
     const t = pattern.trim().toLowerCase();
     return t === "*" || t === "**";

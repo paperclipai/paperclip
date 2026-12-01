@@ -858,5 +858,18 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
       .set("Authorization", `Bearer ${scopedToken}`)
       .send({ target: unchanneledIssue!.identifier, message: "Ping", in: "5m" })
       .expect(403);
+
+    // Disjoint X-Paperclip-Actor-Scopes header narrows to empty [] (deny-all), NEVER widens to unrestricted
+    const disjointList = await request(app)
+      .get(`/api/companies/${companyId}/issues?headless=1`)
+      .set("Authorization", `Bearer ${scopedToken}`)
+      .set("X-Paperclip-Actor-Scopes", JSON.stringify({ channels: ["other"] }))
+      .expect(200);
+    expect(disjointList.body.items).toEqual([]);
+    await request(app)
+      .get(`/api/issues/${unchanneledIssue!.identifier}?view=thread`)
+      .set("Authorization", `Bearer ${scopedToken}`)
+      .set("X-Paperclip-Actor-Scopes", JSON.stringify({ channels: ["other"] }))
+      .expect(403);
   });
 });

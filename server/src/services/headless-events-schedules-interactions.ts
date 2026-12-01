@@ -56,6 +56,7 @@ import { logger } from "../middleware/logger.js";
 import {
   allowsUnchanneledScope,
   appendBoardEvent,
+  assertCanonicalIssueAccessForActor,
   assertChannelAccess,
   assertIssueChannelScopeAccess,
   buildAuthActorFromHeadless,
@@ -1741,18 +1742,13 @@ export async function createSchedule(
 
     if (isIssueReferenceTarget(input.target)) {
       const issue = await resolveIssueByIdOrIdentifier(tx, input.target, companyId);
-      const readCondition = await issueReadSqlCondition(
-        tx as unknown as Db,
-        opts.authActor ?? buildAuthActorFromHeadless(actor),
+      const effectiveAuthActor = opts.authActor ?? buildAuthActorFromHeadless(actor);
+      await assertCanonicalIssueAccessForActor(
+        tx,
+        effectiveAuthActor,
+        issue,
+        "issue:comment",
       );
-      const [readable] = await tx
-        .select({ id: issues.id })
-        .from(issues)
-        .where(and(eq(issues.id, issue.id), readCondition))
-        .limit(1);
-      if (!readable) {
-        throw notFound(`Issue '${input.target}' not found`);
-      }
       await assertIssueChannelScopeAccess(tx, issue, actor);
       targetIssueId = issue.id;
       normalizedTarget = issue.identifier ?? issue.id;
