@@ -151,7 +151,7 @@ function installOverviewApi(fixture: OverviewFixture) {
       return Response.json(offset > 0 ? [] : fixture.done);
     }
     // The task index the top of the page reads to name the tasks being worked on.
-    if (path === `${base}/issues` && url.searchParams.get("projection") === "index" && !url.searchParams.get("status")) {
+    if (path === `${base}/issues` && url.searchParams.get("view") === "index" && !url.searchParams.get("status")) {
       return Response.json([...fixture.done, ...fixture.liveIssues.values()]);
     }
     if (path === `${base}/costs/summary`) {
