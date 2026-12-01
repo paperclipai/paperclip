@@ -80,6 +80,7 @@ const Cases = lazy(() => import("./pages/Cases").then((module) => ({ default: mo
 const CaseDetail = lazy(() => import("./pages/CaseDetail").then((module) => ({ default: module.CaseDetail })));
 const Home = lazy(() => import("./pages/Home").then((module) => ({ default: module.Home })));
 const Overview = lazy(() => import("./pages/Overview").then((module) => ({ default: module.Overview })));
+const CombinedDashboard = lazy(() => import("./pages/CombinedDashboard"));
 const Responsibilities = lazy(() => import("./pages/Responsibilities").then((module) => ({ default: module.Responsibilities })));
 const ResponsibilityDetail = lazy(() => import("./pages/ResponsibilityDetail").then((module) => ({ default: module.ResponsibilityDetail })));
 const DashboardLive = lazy(() => import("./pages/DashboardLive").then((module) => ({ default: module.DashboardLive })));
@@ -178,6 +179,7 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       {/* The dashboard's content now opens the Overview page; links to /dashboard mean "home". */}
       <Route path="dashboard" element={<CompanyHomeRedirect />} />
       <Route path="overview" element={<Overview />} />
+      <Route path="dashboard-preview" element={<CombinedDashboard />} />
       {/* Areas of responsibility (experimental): home when the flag is on. */}
       <Route element={<ResponsibilitiesGate />}>
         <Route path="responsibilities" element={<Responsibilities />} />
