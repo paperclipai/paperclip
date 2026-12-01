@@ -32,6 +32,7 @@ import { DevRestartBanner } from "./DevRestartBanner";
 import { StandaloneBrowserControls } from "./StandaloneBrowserControls";
 import { RouteErrorBoundary } from "./RouteErrorBoundary";
 import { AgentConversationsSidebar } from "./AgentConversationsSidebar";
+import { SessionsSidebar } from "./sessions/SessionsBrowser";
 import { useAgentChatEnabled } from "../hooks/useAgentChatEnabled";
 import { SidebarShell } from "./SidebarShell";
 import { SecondarySidebar } from "./SecondarySidebar";
@@ -149,6 +150,8 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   // Standup lives at the top of the chat list, so its page keeps that list beside it.
   const isStandupRoute = agentChatEnabled && companyPathSegments[0]?.toLowerCase() === "standup";
   const showsChatList = isAgentChatRoute || isStandupRoute;
+  // Sessions keeps its filters and list beside the reading pane, like Chat.
+  const isSessionsRoute = companyPathSegments[0]?.toLowerCase() === "sessions";
   const desktopAgentChat = !isMobile && isAgentChatRoute;
   const measureChatSpace = desktopAgentChat && panelVisible && panelContent != null && panelShowsArtifact;
   const chatAreaRef = useRef<HTMLDivElement>(null);
@@ -169,7 +172,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   }, [measureChatSpace]);
 
   // Chat keeps its header beside the agent sidebar, including before an agent is selected.
-  const useStreamlinedTaskDetailShell = streamlinedUiEnabled && (isTaskDetailRoute || isAgentChatRoute);
+  const useStreamlinedTaskDetailShell = streamlinedUiEnabled && (isTaskDetailRoute || isAgentChatRoute || isSessionsRoute);
   const useInsetTaskDetailHeader = useStreamlinedTaskDetailShell && !isAgentChatRoute;
   const isToolsRoute = companyPathSegments[0]?.toLowerCase() === "tools";
   const isAppsRoute = companyPathSegments[0]?.toLowerCase() === "apps";
@@ -643,6 +646,11 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               <SecondarySidebar className="w-60 shrink-0 bg-background">
                 {secondarySidebar}
               </SecondarySidebar>
+            ) : null}
+            {!isMobile && isSessionsRoute ? (
+              <div data-sessions-sidebar="" className="h-full shrink-0 bg-background">
+                <SessionsSidebar />
+              </div>
             ) : null}
             <div
               ref={desktopAgentChat ? chatAreaRef : undefined}

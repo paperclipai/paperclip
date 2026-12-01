@@ -54,6 +54,13 @@ function buildSections(): ShortcutSection[] {
       ],
     },
     {
+      title: "Sessions",
+      shortcuts: [
+        { keys: [modKeyLabel(), "T"], label: "New session pane", combo: true },
+        { keys: [modKeyLabel(), "W"], label: "Close focused pane", combo: true },
+      ],
+    },
+    {
       title: "Task detail",
       shortcuts: [
         { keys: ["y"], label: "Quick-archive back to inbox" },

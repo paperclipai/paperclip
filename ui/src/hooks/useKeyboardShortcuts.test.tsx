@@ -250,6 +250,7 @@ describe("useKeyboardShortcuts", () => {
       ["a", "overview"],
       ["f", "files"],
       ["m", "chats"],
+      ["o", "sessions"],
       ["t", "tasks"],
       ["e", "agents"],
     ] as const) {
@@ -258,11 +259,11 @@ describe("useKeyboardShortcuts", () => {
       expect(event.defaultPrevented).toBe(true);
       expect(onGoTo).toHaveBeenLastCalledWith(destination);
     }
-    expect(onGoTo).toHaveBeenCalledTimes(9);
+    expect(onGoTo).toHaveBeenCalledTimes(10);
 
     // Bare letters do not navigate.
     pressKey("h");
-    expect(onGoTo).toHaveBeenCalledTimes(9);
+    expect(onGoTo).toHaveBeenCalledTimes(10);
     expect(onNewIssue).not.toHaveBeenCalled();
 
     act(() => {

@@ -1,7 +1,9 @@
+import { closePane, openFreshPane, sessionPanesStore } from "@/lib/session-panes";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
 import {
+  MessagesSquare,
   ArrowRight,
   Bot,
   ChartNoAxesColumn,
@@ -508,6 +510,39 @@ export function CommandPalette() {
     });
     if (!isMobile) {
       entries.push({
+        id: "action:new-session-pane",
+        group: "actions",
+        title: "New session pane",
+        keywords: ["sessions", "pane", "split", "tile", "new chat"],
+        icon: MessagesSquare,
+        keys: [modKeyLabel(), "T"],
+        kind: "Action",
+        description: "Opens a blank session beside the ones you have open.",
+        run: () => {
+          close();
+          sessionPanesStore.update(openFreshPane);
+          go("/sessions");
+        },
+      });
+      if (sessionPanesStore.get().panes.length > 1) entries.push({
+        id: "action:close-session-pane",
+        group: "actions",
+        title: "Close session pane",
+        keywords: ["sessions", "pane", "close"],
+        icon: MessagesSquare,
+        keys: [modKeyLabel(), "W"],
+        kind: "Action",
+        description: "Closes the focused session pane.",
+        searchOnly: true,
+        run: () => {
+          close();
+          sessionPanesStore.update((state) => closePane(state));
+          const next = sessionPanesStore.get();
+          const ref = next.panes.find((pane) => pane.id === next.focusedId)?.ref;
+          go(ref ? `/sessions/${encodeURIComponent(ref)}` : "/sessions");
+        },
+      });
+      entries.push({
         id: "action:toggle-sidebar",
         group: "actions",
         title: sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar",
@@ -538,13 +573,14 @@ export function CommandPalette() {
     if (combinedInboxTasksEnabled) {
       page("my-work", "My work", "/issues?view=mine", Inbox, { keywords: ["assigned to me", "mine"] });
     }
-    page("chat", "Chat", "/chats", MessageCircle, { keywords: ["messages", "conversations", "dm", "talk"], keys: navShortcutKeys("chats") });
+    page("chat", "Agents", "/chats", MessageCircle, { keywords: ["chat", "messages", "conversations", "dm", "talk"], keys: navShortcutKeys("chats") });
+    page("sessions", "Sessions", "/sessions", MessagesSquare, { keywords: ["threads", "work", "conversations", "craft"], keys: navShortcutKeys("sessions") });
     page("rooms", "Rooms", "/rooms", UsersRound, { keywords: ["group chat", "multi-agent", "channels"], searchOnly: true });
     page("tasks", "Tasks", "/issues", CircleCheck, { keywords: ["issues", "tickets", "todo", "board"], keys: navShortcutKeys("tasks") });
     page("projects", "Projects", "/projects", Hexagon, { keywords: ["bets", "cycles"], keys: navShortcutKeys("projects") });
     page("overview", "Overview", resolveNavShortcutPath("overview"), ChartNoAxesColumn, { keywords: ["summary", "status", "health"], keys: navShortcutKeys("overview") });
     page("goals", "Goals", "/goals", Target, { keywords: ["objectives", "okrs"], searchOnly: true });
-    page("agents", "Agents", "/agents/all", Bot, { keywords: ["team", "org chart", "employees", "bots"], keys: navShortcutKeys("agents") });
+    page("agents", "All agents", "/agents/all", Bot, { keywords: ["team", "org chart", "employees", "bots"], keys: navShortcutKeys("agents") });
     page("routines", "Loops", "/routines", Repeat, { keywords: ["routines", "schedules", "recurring", "cron"], keys: navShortcutKeys("loops") });
     page("artifacts", "Files", "/artifacts", Package, { keywords: ["artifacts", "documents", "outputs", "deliverables"], keys: navShortcutKeys("files") });
     page("skills", "Skills", "/skills", Library, { keywords: ["abilities", "playbooks"], searchOnly: true });
