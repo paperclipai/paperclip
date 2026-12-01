@@ -6256,8 +6256,17 @@ export function agentRoutes(
     res.json({ ok: true });
   });
 
+  function assertBoardKeyCanManageAgentKeys(req: Request) {
+    if (req.actor.source === "board_key" && (req.actor.keyLockedProfile || req.actor.keyScopes)) {
+      throw forbidden("Scoped or profile-locked board API keys cannot manage agent API keys", {
+        code: "scope_denied",
+      });
+    }
+  }
+
   router.get("/agents/:id/keys", async (req, res) => {
     assertBoard(req);
+    assertBoardKeyCanManageAgentKeys(req);
     const id = req.params.id as string;
     const agent = await getAccessibleAgent(req, res, id);
     if (!agent) {
@@ -6269,6 +6278,7 @@ export function agentRoutes(
 
   router.post("/agents/:id/keys", validate(createAgentKeySchema), async (req, res) => {
     assertBoard(req);
+    assertBoardKeyCanManageAgentKeys(req);
     const id = req.params.id as string;
     const agent = await getAccessibleAgent(req, res, id);
     if (!agent) {
@@ -6298,6 +6308,7 @@ export function agentRoutes(
 
   router.delete("/agents/:id/keys/:keyId", async (req, res) => {
     assertBoard(req);
+    assertBoardKeyCanManageAgentKeys(req);
     const id = req.params.id as string;
     const keyId = req.params.keyId as string;
     const agent = await getAccessibleAgent(req, res, id);

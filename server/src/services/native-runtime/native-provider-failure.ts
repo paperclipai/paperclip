@@ -142,6 +142,11 @@ export interface NativeOpenCodeTurnFailureDiagnostic {
   exitCode?: number;
   signal?: string;
   connectionError?: string;
+  /** Whether the kernel recorded an OOM kill in `opencode serve`'s cgroup, for a signal death. */
+  memoryKill?: "observed" | "not_observed";
+  /** The nearest cgroup memory limit over `opencode serve`, and that cgroup's peak use. */
+  memoryLimitBytes?: number;
+  memoryPeakBytes?: number;
   /** The stream failure's HTTP status, or else the provider error's status. */
   httpStatus?: number;
   /** The provider error's category and retryability, when the turn carried one. */
@@ -161,16 +166,24 @@ function runnerFailureCodeField(value: unknown, codes: ReadonlySet<string> = NAT
   return { runnerFailureCode: codes.has(value) ? value : "unrecognized" };
 }
 
+function byteCountField<K extends "memoryLimitBytes" | "memoryPeakBytes">(key: K, value: unknown): { [P in K]?: number } {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+    ? { [key]: value } as { [P in K]?: number } : {};
+}
+
 function openCodeStreamFailureFields(value: unknown): Omit<NativeOpenCodeTurnFailureDiagnostic, "provider" | "category" | "runnerFailureCode"> {
   const entry = record(value);
   const kind = entry.kind ?? entry.streamFailure;
   if (typeof kind !== "string" || !OPENCODE_STREAM_FAILURE_KINDS.has(kind)) return {};
-  const { exitCode, signal, connectionError } = entry;
+  const { exitCode, signal, connectionError, memoryKill } = entry;
   return {
     streamFailure: kind,
     ...(typeof exitCode === "number" && Number.isInteger(exitCode) && exitCode >= 0 && exitCode <= 255 ? { exitCode } : {}),
     ...(typeof signal === "string" && OPENCODE_EXIT_SIGNALS.has(signal) ? { signal } : {}),
     ...(typeof connectionError === "string" && OPENCODE_CONNECTION_ERRORS.has(connectionError) ? { connectionError } : {}),
+    ...(memoryKill === "observed" || memoryKill === "not_observed" ? { memoryKill } : {}),
+    ...byteCountField("memoryLimitBytes", entry.memoryLimitBytes),
+    ...byteCountField("memoryPeakBytes", entry.memoryPeakBytes),
     ...httpStatusField(entry.httpStatus),
   };
 }
