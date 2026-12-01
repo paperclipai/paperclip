@@ -18,12 +18,13 @@ export interface AgentCharacterProps extends Omit<AgentAvatarProps, "pose"> {
   motion?: "auto" | "still";
   trackingRegion?: RefObject<HTMLElement | null>;
   trackingScope?: "region" | "page";
+  /** Off by default: agent avatars animate on their own and do not track the pointer. */
   followCursor?: boolean;
   followRotation?: boolean;
   /** Org leadership cards may animate together, within a bounded canvas budget. */
   animationGroup?: "hero" | "org-chart";
 }
-export function AgentCharacter({ agent, appearance, size = 256, state = "idle", muted = false, motion = "auto", trackingRegion, trackingScope = "region", followCursor = true, followRotation = true, animationGroup = "hero", className, label, name }: AgentCharacterProps) {
+export function AgentCharacter({ agent, appearance, size = 256, state = "idle", muted = false, motion = "auto", trackingRegion, trackingScope = "region", followCursor = false, followRotation = false, animationGroup = "hero", className, label, name }: AgentCharacterProps) {
   const identity = useMemo(() => resolveAgentAppearance(appearance ?? agent?.appearance, agent?.id), [appearance, agent?.appearance, agent?.id]);
   const root = useRef<HTMLSpanElement>(null), host = useRef<HTMLSpanElement>(null), player = useRef<Player | null>(null);
   const slotId = useRef(Symbol("agent-character"));

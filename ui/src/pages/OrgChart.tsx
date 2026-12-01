@@ -645,7 +645,7 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
                 </div>
                 <div className="org-card-character flex min-h-0 items-center justify-center">
                   {node.leader ? (
-                    <AgentCharacter agent={agent ?? { id: node.id, name: node.name }} size={256} state="idle" trackingScope="page" followCursor animationGroup="org-chart" className="org-card-live-character" />
+                    <AgentCharacter agent={agent ?? { id: node.id, name: node.name }} size={256} state="idle" animationGroup="org-chart" className="org-card-live-character" />
                   ) : (
                     <AgentAvatar agent={agent ?? { id: node.id, name: node.name }} size={128} pose="rest" view="portrait" className="org-card-avatar" />
                   )}
