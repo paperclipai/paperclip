@@ -8,10 +8,12 @@ This plan is not legal advice. The legal points are questions for the advisor.
 
 ## Goal
 
-During the Paperclip Cloud beta, session replays will show work content
-(tasks, chats, documents and artifacts) for eligible companies. The switch for
-that is in [#22820](https://github.com/paperclipai/paperclip/pull/22820) and is
-off by default.
+During the Paperclip Cloud beta, session replays will show work content for
+eligible companies. In
+[#22820](https://github.com/paperclipai/paperclip/pull/22820), work content is
+the task description, document bodies, attachment and artifact previews, and
+the file viewer. Comments, chat messages and run output stay masked. The switch
+is off by default.
 
 Before the switch is turned on, every hosted user must be told, in the product
 and in the policies, what is collected, who can view it, how long it is kept
@@ -52,8 +54,9 @@ Made by Michael on 2026-11-30.
 Answered by Devin on 2026-11-30: "detailed telemetry", which the Terms and the
 Privacy Policy describe, is not built yet. When it ships it is opt-in for
 self-hosted users. "AI feedback sharing" in instance settings is a separate
-opt-in that exists today. The policy edit names both as the ways that content
-from a self-hosted installation can reach Paperclip.
+opt-in that exists today. The draft Terms name both as the ways that content
+from a self-hosted installation can reach Paperclip. The draft Privacy Policy
+says only "a feature that shares it with us".
 
 ## What users are told, and where
 
@@ -106,7 +109,7 @@ first.
 | Priority | Repository | Change | Size | Depends on |
 | --- | --- | --- | --- | --- |
 | 1 | `paperclip` | #22820: work content in replays, behind the switch. Review and merge with the switch off. | Open, checks green | Review by Dotta or Devin |
-| 2 | `paperclip-website` | Privacy Policy and Terms: beta section, connected-account rule, retention, no sale and no training for beta data, self-hosted wording | Medium | Legal advisor |
+| 2 | `paperclip-website` | Privacy Policy and Terms: beta section, connected-account rule, retention, no sale and no training for beta data, self-hosted wording | Medium | Legal advisor; an open draft in that repository that rewrites the Google data sections of the same page |
 | 3 | `paperclip-cloud` | Sign-up line and teammate invite email | Small, copy only | Final wording |
 | 4 | Announcement feed and fleet setting | The notice in the product: publish a hosted-only manifest and set `PAPERCLIP_ANNOUNCEMENTS_FEED_URL` on hosted stacks | Small, no pull request | Final wording |
 | 5 | `paperclip` | README Telemetry paragraph and `doc/cloud-browser-analytics.md` | Small, docs only | None |
@@ -174,6 +177,23 @@ checks on staging are not shortened to keep the date.
 
 ## Open questions
 
+- **What the notices say replays show.** The draft notices say "tasks, chats,
+  documents and artifacts". #22820 keeps chat messages, comments and run
+  output masked. Either the wording changes or the code does, before anything
+  is published. Owner: Michael, with Dotta and Devin.
+- **A removed Google or Slack connection.** The check in #22820 counts a
+  connection in any status, also disabled and archived. Does removing a
+  connection delete its row, so that the company's content shows again?
+  Owner: Devin.
+- **The Google data draft.** An open draft in `paperclip-website` says Google
+  data is used only to carry out assigned tasks and is deleted when access
+  ends. The beta section must be written on top of it and must not weaken it.
+  Owner: Dotta.
+- **Self-hosted telemetry.** Whether detailed telemetry ships as an opt-in on
+  the target date, and whether the default telemetry changes, is not decided.
+  The README and the Terms wording depend on the answer. Owner: Michael and
+  Devin.
+
 - **Per-stack settings.** Does a later fleet-wide setting overwrite
   `PAPERCLIP_POSTHOG_REPLAY_ENABLED=0` on one stack? Owner: Devin.
 - **AI feedback sharing in the policies.** The Terms and the Privacy Policy do
@@ -196,8 +216,8 @@ checks on staging are not shortened to keep the date.
 - **A short path to Friday.** Three pull requests are not open yet, #22820 has
   no approving review, and the policies wait for the legal advisor. Any one of
   them can move the date.
-- **A key pasted into a task or chat.** Typed fields are always masked. Text
-  shown as work content is masked only where the redaction in #22820
+- **A key pasted into a task or a document.** Typed fields are always masked.
+  Text shown as work content is masked only where the redaction in #22820
   recognises a secret. The wording says "we detect", not "never".
 - **Admin and database reads.** #22820 hides content in replays for a company
   with a Google or Slack connection. No code stops a person with fleet access
