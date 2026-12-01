@@ -218,21 +218,44 @@ export async function isCandidateEligibleForPoolDispatch(
     }
   }
 
-  const decision = await authorizationService(dbOrTx as unknown as Db).decide({
-    action: "tasks:assign",
-    actor: channelPolicyActor(ch),
-    resource: {
-      type: "issue",
-      companyId,
-      issueId: candidate.id,
-      projectId: candidate.projectId,
-      parentIssueId: candidate.parentId,
-      assigneeAgentId: poolAgentId,
-      assigneeUserId: null,
-    },
-    scope: { companyId },
-  });
-  return decision.allowed;
+  const authz = authorizationService(dbOrTx as unknown as Db);
+  const policyActor = channelPolicyActor(ch);
+  const candidateResource = {
+    type: "issue" as const,
+    companyId,
+    issueId: candidate.id,
+    projectId: candidate.projectId,
+    parentIssueId: candidate.parentId,
+    assigneeAgentId: poolAgentId,
+    assigneeUserId: null,
+  };
+
+  // Enforce canonical issue:read privacy gates for both the channel owner and the pool agent
+  const [ownerRead, agentRead, assignDecision] = await Promise.all([
+    authz.decide({
+      action: "issue:read",
+      actor: policyActor,
+      resource: candidateResource,
+      scope: { companyId },
+    }),
+    authz.decide({
+      action: "issue:read",
+      actor: {
+        type: "agent",
+        agentId: poolAgentId,
+        companyId,
+      },
+      resource: candidateResource,
+      scope: { companyId },
+    }),
+    authz.decide({
+      action: "tasks:assign",
+      actor: policyActor,
+      resource: candidateResource,
+      scope: { companyId },
+    }),
+  ]);
+  return ownerRead.allowed && agentRead.allowed && assignDecision.allowed;
 }
 
 /**
