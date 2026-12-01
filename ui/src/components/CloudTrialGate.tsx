@@ -1,11 +1,13 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { CloudTrialInferenceStatus } from "@paperclipai/shared";
 import { cloudInferenceApi } from "@/api/cloud-inference";
 import { instanceSettingsApi } from "@/api/instanceSettings";
-import { CloudTrialExhaustedModal } from "@/components/CloudTrialExhaustedModal";
 import { useCompany } from "@/context/CompanyContext";
 import { queryKeys } from "@/lib/queryKeys";
+
+const CloudTrialExhaustedModal = lazy(() => import("./CloudTrialExhaustedModal")
+  .then((module) => ({ default: module.CloudTrialExhaustedModal })));
 
 /**
  * Global shell controller that watches the selected company's Cloud starter
@@ -67,28 +69,30 @@ export function CloudTrialGate() {
   }
 
   return (
-    <CloudTrialExhaustedModal
-      open={shouldShowModal}
-      companyId={selectedCompanyId}
-      status={modalStatus}
-      required={!migrationComplete && modalStatus.canMigrate !== false}
-      onOpenChange={(open) => {
-        if (!open) {
-          setHoldingMigrationSuccess(false);
-          setMigrationComplete(false);
-          setDismissedAfterMigration(true);
-        }
-      }}
-      onMigrationStart={() => {
-        // Lock the modal open BEFORE POST /migrate fires so the server's
-        // WebSocket `cloud_trial.status.updated` event cannot unmount the
-        // dialog before the confirmation screen renders.
-        setHoldingMigrationSuccess(true);
-      }}
-      onMigrated={() => {
-        setHoldingMigrationSuccess(true);
-        setMigrationComplete(true);
-      }}
-    />
+    <Suspense fallback={null}>
+      <CloudTrialExhaustedModal
+        open={shouldShowModal}
+        companyId={selectedCompanyId}
+        status={modalStatus}
+        required={!migrationComplete && modalStatus.canMigrate !== false}
+        onOpenChange={(open) => {
+          if (!open) {
+            setHoldingMigrationSuccess(false);
+            setMigrationComplete(false);
+            setDismissedAfterMigration(true);
+          }
+        }}
+        onMigrationStart={() => {
+          // Lock the modal open BEFORE POST /migrate fires so the server's
+          // WebSocket `cloud_trial.status.updated` event cannot unmount the
+          // dialog before the confirmation screen renders.
+          setHoldingMigrationSuccess(true);
+        }}
+        onMigrated={() => {
+          setHoldingMigrationSuccess(true);
+          setMigrationComplete(true);
+        }}
+      />
+    </Suspense>
   );
 }
