@@ -131,6 +131,18 @@ describe("runSetupTokenLogin", () => {
     expect(fake.writes).toEqual([]);
   });
 
+  it("sends a code#state paste to the CLI for the 2.1.333 opaque URL, which carries no state", async () => {
+    const opaqueOutput = PROMPT_OUTPUT.replace(VALID_URL, "https://claude.ai/oauth/authorize?FAKEopaqueTOKEN_0123456789-abcdefghijklmnopq");
+    const fake = createFakeDriver({ chunks: [opaqueOutput] });
+    const code = BROWSER_CODE + "#0123456789abcdef";
+    const result = await runSetupTokenLogin(fake.driver, {
+      onPrompt: () => {}, provideCode: async () => code, codeSubmitSettleMs: 0,
+      timeoutMs: 1000, codeExchangeTimeoutMs: 15,
+    });
+    expect(fake.writes).toEqual([code, CODE_SUBMISSION_TERMINATOR]);
+    expect(result.failureReason).not.toBe("code_state_mismatch");
+  });
+
   it("delimits the paste so Return still submits when the terminal reads both writes together", async () => {
     const fake = createFakeDriver({ chunks: ["\x1b[?200", "4h" + PROMPT_OUTPUT] });
     const code = BROWSER_CODE + "#0123456789abcdef";

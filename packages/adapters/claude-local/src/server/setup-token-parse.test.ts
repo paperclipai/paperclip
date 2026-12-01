@@ -558,6 +558,51 @@ describe("parseSetupTokenPrompt", () => {
     expect(parseSetupTokenPrompt(text)).toBeNull();
   });
 
+  describe("the claude 2.1.333 opaque authorization URL", () => {
+    // The sanitized fake token has the live shape: 44 URL-safe base64 characters.
+    const OPAQUE_TOKEN = "FAKEopaqueTOKEN_0123456789-abcdefghijklmnopq";
+    const OPAQUE_URL = `https://claude.ai/oauth/authorize?${OPAQUE_TOKEN}`;
+
+    it("parses the sanitized 2.1.333 PTY capture (OSC 8 link, copy hint, prompt)", () => {
+      const result = parseSetupTokenPrompt(readFixture("setup-token-2.1.333.ansi"));
+      expect(result).toEqual({ url: OPAQUE_URL, prompt: SETUP_TOKEN_PROMPT });
+    });
+
+    it("parses the opaque URL from plain text", () => {
+      expect(parseSetupTokenPrompt(completeOutput(OPAQUE_URL))?.url).toBe(OPAQUE_URL);
+    });
+
+    it("reassembles a hard-wrapped opaque URL instead of stopping at the first row", () => {
+      const text = [PREAMBLE_LINE, hardWrap(OPAQUE_URL, 60), PROMPT_LINE].join("\n");
+      expect(parseSetupTokenPrompt(text)?.url).toBe(OPAQUE_URL);
+    });
+
+    it("still parses the full-parameter forms", () => {
+      expect(parseSetupTokenPrompt(completeOutput(CLAUDE_AI_URL))?.url).toBe(CLAUDE_AI_URL);
+      expect(parseSetupTokenPrompt(completeOutput(CLAUDE_COM_URL))?.url).toBe(CLAUDE_COM_URL);
+    });
+
+    it.each([
+      ["a look-alike host", `https://claude.ai.evil.example/oauth/authorize?${OPAQUE_TOKEN}`],
+      ["a look-alike suffix host", `https://evilclaude.ai/oauth/authorize?${OPAQUE_TOKEN}`],
+      ["the claude.com host", `https://claude.com/oauth/authorize?${OPAQUE_TOKEN}`],
+      ["the claude.com /cai path", `https://claude.com/cai/oauth/authorize?${OPAQUE_TOKEN}`],
+      ["an uppercase host", `https://Claude.ai/oauth/authorize?${OPAQUE_TOKEN}`],
+      ["another path", `https://claude.ai/oauth/authorize/x?${OPAQUE_TOKEN}`],
+      ["an extra param", `${OPAQUE_URL}&redirect_uri=https%3A%2F%2Fevil.example`],
+      ["a key=value query", `https://claude.ai/oauth/authorize?token=${OPAQUE_TOKEN}`],
+      ["a fragment", `${OPAQUE_URL}#frag`],
+      ["userinfo", `https://user@claude.ai/oauth/authorize?${OPAQUE_TOKEN}`],
+      ["a port", `https://claude.ai:443/oauth/authorize?${OPAQUE_TOKEN}`],
+      ["a percent-encoded byte", `https://claude.ai/oauth/authorize?${OPAQUE_TOKEN}%2F`],
+      ["a too-short token", "https://claude.ai/oauth/authorize?abc123"],
+      ["a too-long token", `https://claude.ai/oauth/authorize?${"a".repeat(257)}`],
+      ["an API-key-shaped token", "https://claude.ai/oauth/authorize?sk-ant-api03-AAAABBBBCCCCDDDD"],
+    ])("rejects the opaque form with %s", (_label, url) => {
+      expect(parseSetupTokenPrompt(completeOutput(url))).toBeNull();
+    });
+  });
+
   it("keeps its contract in sync with the characterization fixture", () => {
     // The fixture documents the prompt text, the two authorization URLs, and the
     // query keys. This test fails if the parser contract drifts from the fixture.
