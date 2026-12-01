@@ -7,7 +7,7 @@ import { coordinatorAttentionQueryKey } from "@/lib/coordinator-attention";
 import { storybookAuthSession } from "../../fixtures/paperclipData";
 import { Layout } from "@/components/Layout";
 import { Route, Routes } from "@/lib/router";
-import { Dashboard } from "@/pages/Dashboard";
+import { Overview } from "@/pages/Overview";
 import { PluginLauncherProvider } from "@/plugins/launchers";
 
 const companyId = "company-storybook";
@@ -55,7 +55,7 @@ function RoutedDashboardPage() {
     <PluginLauncherProvider>
       <Routes>
         <Route path="/:companyPrefix" element={<Layout />}>
-          <Route path="dashboard" element={<Dashboard />} />
+          <Route path="overview" element={<Overview />} />
         </Route>
       </Routes>
     </PluginLauncherProvider>
@@ -69,11 +69,11 @@ const meta = {
   component: RoutedDashboardPage,
   parameters: {
     layout: "fullscreen",
-    initialEntries: ["/PAP/dashboard"],
+    initialEntries: ["/PAP/overview"],
     docs: {
       description: {
         component:
-          "Production Dashboard (home) page inside the app shell at mobile (390×844) and desktop viewports: counters, Working now, Needs you and Recently done.",
+          "The viewer's overview (formerly the Dashboard page), now the top of the Overview page, inside the app shell at mobile (390×844) and desktop viewports: counters, Working now and Needs you, with What got done underneath.",
       },
     },
     paperclip: {
@@ -82,7 +82,7 @@ const meta = {
       implementation: "production",
       boundary: "fixtures",
       notes:
-        "Mounts Layout with the shipped Dashboard route over Storybook API fixtures, with a seeded For you attention feed. Verifies the home blocks render and zero horizontal overflow on mobile; live WebSocket updates and server aggregation are not verified.",
+        "Mounts Layout with the shipped Overview route over Storybook API fixtures, with a seeded For you attention feed. Verifies the home blocks render and zero horizontal overflow on mobile; live WebSocket updates and server aggregation are not verified.",
     },
   },
 } satisfies Meta<typeof RoutedDashboardPage>;
@@ -95,7 +95,7 @@ export const DashboardMobile: Story = {
   parameters: {
     layout: "fullscreen",
     waitForViewport: true,
-    initialEntries: ["/PAP/dashboard"],
+    initialEntries: ["/PAP/overview"],
   },
   play: async () => {
     const page = within(document.body);
@@ -108,11 +108,12 @@ export const DashboardMobile: Story = {
 export const DashboardDesktop: Story = {
   parameters: {
     layout: "fullscreen",
-    initialEntries: ["/PAP/dashboard"],
+    initialEntries: ["/PAP/overview"],
   },
   play: async () => {
     const page = within(document.body);
     await expect(await page.findByText("Working now")).toBeVisible();
-    await expect(await page.findByText("Recently done")).toBeVisible();
+    await expect(await page.findByText("Needs you", { selector: "h2" })).toBeVisible();
+    await expect(await page.findByText("What got done")).toBeVisible();
   },
 };

@@ -1,7 +1,7 @@
 import type { Agent, AttentionItem, CompactIssue } from "@paperclipai/shared";
 import type { LiveRunForIssue } from "../api/heartbeats";
 import { describe, expect, it } from "vitest";
-import { derivePausedAgentBanner, doneTodayCount, needsYouItems, recentlyDoneTasks, workingRuns } from "./Dashboard";
+import { derivePausedAgentBanner, doneTodayCount, needsYouItems, runLatestLine, workingRuns } from "./Dashboard";
 
 function agent(overrides: Partial<Agent>): Agent {
   return {
@@ -76,20 +76,9 @@ describe("home needs you", () => {
   });
 });
 
-describe("home recently done", () => {
+describe("overview done today", () => {
   const row = (id: string, status: string, completedAt: string | null, updatedAt = "2026-01-01T00:00:00Z") =>
     ({ id, status, completedAt, updatedAt }) as unknown as CompactIssue;
-
-  it("keeps only done tasks, newest finish first, up to the limit", () => {
-    const rows = Array.from({ length: 8 }, (_, index) => row(`d${index}`, "done", new Date(Date.UTC(2026, 10, 1 + index)).toISOString()));
-    rows.push(row("open", "in_progress", null, "2026-12-01T00:00:00Z"));
-    expect(recentlyDoneTasks(rows).map(issue => issue.id)).toEqual(["d7", "d6", "d5", "d4", "d3"]);
-  });
-
-  it("falls back to the update time when a done task has no finish time", () => {
-    const rows = [row("a", "done", null, "2026-11-02T00:00:00Z"), row("b", "done", "2026-11-01T00:00:00Z")];
-    expect(recentlyDoneTasks(rows).map(issue => issue.id)).toEqual(["a", "b"]);
-  });
 
   it("counts tasks finished since local midnight", () => {
     const now = new Date(2026, 11, 1, 15, 0, 0);
@@ -99,5 +88,15 @@ describe("home recently done", () => {
       row("open", "todo", null, new Date(2026, 11, 1, 10, 0, 0).toISOString()),
     ];
     expect(doneTodayCount(rows, now)).toBe(1);
+  });
+});
+
+describe("working now latest line", () => {
+  const run = (fields: Partial<LiveRunForIssue>) => fields as LiveRunForIssue;
+
+  it("prefers the status message, then the assistant snippet, and drops blank text", () => {
+    expect(runLatestLine(run({ currentStatusMessage: "Running tests", lastAssistantSnippet: "Done" }))).toBe("Running tests");
+    expect(runLatestLine(run({ currentStatusMessage: null, lastAssistantSnippet: " Opened the PR " }))).toBe("Opened the PR");
+    expect(runLatestLine(run({ currentStatusMessage: "  ", lastAssistantSnippet: null }))).toBeNull();
   });
 });

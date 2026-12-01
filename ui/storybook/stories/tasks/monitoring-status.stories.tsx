@@ -6,7 +6,7 @@ import { Layout } from "@/components/Layout";
 import { IssueDetail } from "@/pages/IssueDetail";
 import { Issues } from "@/pages/Issues";
 import { Search } from "@/pages/Search";
-import { Dashboard } from "@/pages/Dashboard";
+import { Overview } from "@/pages/Overview";
 import { Inbox } from "@/pages/Inbox";
 import { UserProfile } from "@/pages/UserProfile";
 import { StatusCardDetailDrawer } from "@/pages/StatusCards/StatusCardDetailDrawer";
@@ -74,7 +74,7 @@ function MonitoringPage({ path }: { path: string }) {
     <Route path="issues" element={<Issues />} />
     <Route path="issues/:issueId" element={<IssueDetail />} />
     <Route path="search" element={<Search />} />
-    <Route path="dashboard" element={<Dashboard />} />
+    <Route path="overview" element={<Overview />} />
     <Route path="inbox" element={<Inbox tab="recent" />} />
     <Route path="users/:userSlug" element={<UserProfile />} />
   </Route></Routes></PluginLauncherProvider>;
@@ -92,7 +92,7 @@ type Story = StoryObj<typeof meta>;
 export const TaskDetail: Story = { render: () => <MonitoringPage path="/PAP/issues/PAP-120" /> };
 export const TaskList: Story = { render: () => <MonitoringPage path="/PAP/issues?view=all" /> };
 export const SearchResults: Story = { render: () => <MonitoringPage path="/PAP/search?q=deployment" /> };
-export const CompanyDashboard: Story = { render: () => <MonitoringPage path="/PAP/dashboard" /> };
+export const CompanyDashboard: Story = { render: () => <MonitoringPage path="/PAP/overview" /> };
 export const InboxRecent: Story = { render: () => <MonitoringPage path="/PAP/inbox" /> };
 export const ProfileRecentTasks: Story = { render: () => <MonitoringPage path="/PAP/users/riley" /> };
 export const StatusCardWatchedTasks: Story = { render: () => <StatusCardDetailDrawer card={makeStatusCard({ mentionedIssueIds: [monitored.id] })} companyId={companyId} open onOpenChange={() => undefined} initialTab="watched" /> };

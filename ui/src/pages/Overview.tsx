@@ -1,25 +1,23 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { LayoutDashboard } from "lucide-react";
-import type { CompactIssue, Issue, IssueCostSummary } from "@paperclipai/shared";
+import type { CompactIssue, IssueCostSummary } from "@paperclipai/shared";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { agentsApi } from "../api/agents";
 import { costsApi } from "../api/costs";
-import { heartbeatsApi } from "../api/heartbeats";
 import { issuesApi } from "../api/issues";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
 import { formatCents } from "../lib/utils";
 import { EmptyState } from "../components/EmptyState";
-import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import {
   OverviewView,
   type OverviewDoneRow,
-  type OverviewNowRun,
   type OverviewTile,
 } from "../components/overview/OverviewView";
+import { MyOverview } from "./Dashboard";
 import {
   EMPTY_OVERVIEW_FILTER,
   costComparison,
@@ -39,12 +37,10 @@ const DONE_PAGE_SIZE = 500;
 const DONE_MAX_PAGES = 6;
 /** Rows in the Done table; each one reads its task's cost summary. */
 const DONE_ROW_LIMIT = 25;
-const LIVE_RUN_LIMIT = 20;
 
 export const overviewQueryKeys = {
   done: (companyId: string, range: OverviewRange) => ["overview", companyId, "done", range] as const,
   costs: (companyId: string, range: OverviewRange) => [...queryKeys.costs(companyId, "overview", range)] as const,
-  liveRuns: (companyId: string) => [...queryKeys.liveRuns(companyId), "overview"] as const,
 };
 
 /**
@@ -114,13 +110,6 @@ export function Overview() {
     enabled: !!selectedCompanyId,
   });
 
-  const { data: liveRuns } = useQuery({
-    queryKey: overviewQueryKeys.liveRuns(companyId),
-    queryFn: () => heartbeatsApi.liveRunsForCompany(companyId, { limit: LIVE_RUN_LIMIT, distinctTasks: true }),
-    enabled: !!selectedCompanyId,
-    refetchInterval: 10_000,
-  });
-
   // Bounds move with each refetch, so the window always ends at the data's read time.
   const bounds = useMemo(
     () => overviewBounds(range, doneQuery.dataUpdatedAt ? new Date(doneQuery.dataUpdatedAt) : new Date()),
@@ -130,38 +119,12 @@ export function Overview() {
   const summary = useMemo(() => summarizeDone(doneTasks, bounds, filter), [doneTasks, bounds, filter]);
   const latest = useMemo(() => summary.current.slice(0, DONE_ROW_LIMIT), [summary.current]);
 
-  const activeRuns = useMemo(
-    () => (liveRuns ?? []).filter((run) => run.status === "running" || run.status === "queued"),
-    [liveRuns],
-  );
-  const liveIssueIds = useMemo(
-    () => [...new Set(activeRuns.map((run) => run.issueId).filter((id): id is string => Boolean(id)))],
-    [activeRuns],
-  );
-  const liveIssueQueries = useQueries({
-    queries: liveIssueIds.map((issueId) => ({
-      queryKey: queryKeys.issues.detail(issueId),
-      queryFn: () => issuesApi.get(issueId),
-      staleTime: 30_000,
-    })),
-  });
-  const liveIssueById = useMemo(() => {
-    const map = new Map<string, Issue>();
-    for (const query of liveIssueQueries) if (query.data) map.set(query.data.id, query.data);
-    return map;
-  }, [liveIssueQueries]);
-
-  const costIssueIds = useMemo(
-    () => [...new Set([...latest.map((task) => task.id), ...liveIssueIds])],
-    [latest, liveIssueIds],
-  );
-  const liveIssueIdSet = useMemo(() => new Set(liveIssueIds), [liveIssueIds]);
+  const costIssueIds = useMemo(() => latest.map((task) => task.id), [latest]);
   const costQueries = useQueries({
     queries: costIssueIds.map((issueId) => ({
       queryKey: queryKeys.issues.costSummary(issueId),
       queryFn: () => issuesApi.getCostSummary(issueId),
       staleTime: 60_000,
-      refetchInterval: liveIssueIdSet.has(issueId) ? 15_000 : (false as const),
     })),
   });
   const costByIssueId = useMemo(() => {
@@ -194,35 +157,6 @@ export function Overview() {
       };
     }),
     [latest, costByIssueId, agentNameById],
-  );
-
-  const nowRuns: OverviewNowRun[] = useMemo(
-    () => activeRuns
-      .filter((run) => {
-        if (filter.agentIds.length > 0 && !filter.agentIds.includes(run.agentId)) return false;
-        if (filter.projectIds.length > 0) {
-          const projectId = run.issueId ? liveIssueById.get(run.issueId)?.projectId : null;
-          if (!projectId || !filter.projectIds.includes(projectId)) return false;
-        }
-        return true;
-      })
-      .map((run) => {
-        const issue = run.issueId ? liveIssueById.get(run.issueId) : undefined;
-        return {
-          runId: run.id,
-          agentId: run.agentId,
-          agentName: run.agentName,
-          status: run.status,
-          issueId: run.issueId ?? null,
-          identifier: issue?.identifier ?? null,
-          title: issue?.title ?? (run.issueId ? "Loading task…" : run.invocationSource === "timer" ? "Scheduled heartbeat" : "No linked task"),
-          startedAt: run.startedAt,
-          createdAt: run.createdAt,
-          latest: run.currentStatusMessage ?? run.lastAssistantSnippet ?? null,
-          costCents: run.issueId ? costByIssueId.get(run.issueId)?.costCents ?? null : null,
-        };
-      }),
-    [activeRuns, filter, liveIssueById, costByIssueId],
   );
 
   const filterActive = isFilterActive(filter);
@@ -286,22 +220,18 @@ export function Overview() {
       />
     );
   }
-  if (doneQuery.isLoading || doneView.kind === "reconnecting") {
-    return <PageSkeleton variant="dashboard" />;
-  }
-  if (doneView.kind === "error") {
-    return (
-      <QueryErrorState
-        size="page"
-        error={doneView.error}
-        action="load the overview"
-        onRetry={doneView.retry}
-        retrying={doneView.isFetching}
-      />
-    );
-  }
-
-  return (
+  // One long page: the viewer's overview on top, what got done underneath.
+  // The lower section loads and fails on its own, so the top never waits on it.
+  const doneSection = doneQuery.isLoading || doneView.kind === "reconnecting" ? (
+    <p className="rounded-xl border border-border px-4 py-4 text-sm text-muted-foreground">Reading finished tasks…</p>
+  ) : doneView.kind === "error" ? (
+    <QueryErrorState
+      error={doneView.error}
+      action="load what got done"
+      onRetry={doneView.retry}
+      retrying={doneView.isFetching}
+    />
+  ) : (
     <OverviewView
       range={range}
       onRangeChange={setRange}
@@ -313,7 +243,13 @@ export function Overview() {
       rows={rows}
       totalDone={doneCount}
       filterActive={filterActive}
-      nowRuns={nowRuns}
     />
+  );
+
+  return (
+    <div className="flex flex-col gap-10">
+      <MyOverview />
+      {doneSection}
+    </div>
   );
 }

@@ -150,6 +150,10 @@ function installOverviewApi(fixture: OverviewFixture) {
       const offset = Number(url.searchParams.get("offset") ?? 0);
       return Response.json(offset > 0 ? [] : fixture.done);
     }
+    // The task index the top of the page reads to name the tasks being worked on.
+    if (path === `${base}/issues` && url.searchParams.get("projection") === "index" && !url.searchParams.get("status")) {
+      return Response.json([...fixture.done, ...fixture.liveIssues.values()]);
+    }
     if (path === `${base}/costs/summary`) {
       const cents = url.searchParams.get("to") ? fixture.spend.previous : fixture.spend.current;
       return Response.json({ companyId: COMPANY_ID, eventCount: 40, pendingRunCount: 0, unpricedEventCount: 0, pricingComplete: true, spendCents: cents, budgetCents: 0, utilizationPercent: 0 });
@@ -209,7 +213,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "Production Overview page inside the app shell: tasks done in the chosen range, time and cost per task, the latest done tasks, and the runs going on now.",
+          "Production Overview page inside the app shell, one long page: counters, Working now (with each task's spend so far) and Needs you on top; under them, what got done in the chosen range with time and cost per task and the latest done tasks.",
       },
       story: { inline: false, height: "900px" },
     },
@@ -233,6 +237,8 @@ export const Busy: Story = {
     await expect(await page.findByText("Tasks done")).toBeVisible();
     await expect(await page.findByText("Show token usage per provider")).toBeVisible();
     await expect(await page.findByText("Ability to stop an individual run")).toBeVisible();
+    await expect(await page.findByText("What got done")).toBeVisible();
+    await expect(await page.findByText("Working now")).toBeVisible();
   },
 };
 
@@ -249,6 +255,6 @@ export const Quiet: Story = {
   play: async () => {
     const page = within(document.body);
     await expect(await page.findByText("Nothing finished in this range.")).toBeVisible();
-    await expect(await page.findByText("Nothing running right now.")).toBeVisible();
+    await expect(await page.findByText("No agent is working right now.")).toBeVisible();
   },
 };
