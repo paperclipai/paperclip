@@ -343,6 +343,18 @@ describe("createHostClientHandlers capability gating for LOOA-641 methods", () =
     expect(respondInteraction).toHaveBeenCalledOnce();
   });
 
+  it("gates startup stage reports on environment.drivers.register", async () => {
+    const reportStartupStage = vi.fn(async () => undefined);
+    const services = { environmentTasks: { reportStartupStage } } as unknown as HostServices;
+    const params = { taskId: "task-a", stage: "starting_environment" as const };
+    const denied = createHostClientHandlers({ pluginId: "paperclip.test", capabilities: ["issues.read"], services });
+    await expect(denied["environmentTasks.reportStartupStage"](params, context)).rejects.toBeInstanceOf(CapabilityDeniedError);
+    expect(reportStartupStage).not.toHaveBeenCalled();
+    const allowed = createHostClientHandlers({ pluginId: "paperclip.test", capabilities: ["environment.drivers.register"], services });
+    await expect(allowed["environmentTasks.reportStartupStage"](params, context)).resolves.toBeUndefined();
+    expect(reportStartupStage).toHaveBeenCalledExactlyOnceWith(params);
+  });
+
   it("denies approvals.decide without approvals.respond", async () => {
     const decide = vi.fn(async () => ({ approval: { id: "a" }, applied: true }));
     const services = { approvals: { decide } } as unknown as HostServices;
@@ -450,5 +462,27 @@ describe("project instance secrets", () => {
     expect(getInstanceSecrets).not.toHaveBeenCalled();
     await expect(allowed["projects.getInstanceSecrets"](params, context)).resolves.toEqual({ mount_grants: "fixture" });
     expect(getInstanceSecrets).toHaveBeenCalledWith(params);
+  });
+});
+
+describe("project Git credentials", () => {
+  it("requires capability, company, project and repository scope before calling credential services", async () => {
+    const resolveGitCredential = vi.fn(async () => "transient-token");
+    const services = { projects: { resolveGitCredential } } as unknown as HostServices;
+    const params = { companyId: "company-a", projectId: "project-a", workspaceId: "workspace-a" };
+    const context = { invocationScope: { companyId: "company-a", projectGit: { projectId: "project-a", workspaceId: "workspace-a", runId: "run-a", agentId: "agent-a" } } };
+    const denied = createHostClientHandlers({ pluginId: "fixture", capabilities: [], services });
+    await expect(denied["projects.resolveGitCredential"](params, context)).rejects.toBeInstanceOf(CapabilityDeniedError);
+    const allowed = createHostClientHandlers({ pluginId: "fixture", capabilities: ["projects.git-credentials"], services });
+    for (const invalid of [undefined, { invocationScope: { companyId: "other" } },
+      { invocationScope: { companyId: "company-a" } },
+      { invocationScope: { companyId: "company-a", projectGit: { projectId: "other" } } },
+      { invocationScope: { companyId: "company-a", projectGit: { projectId: "project-a", workspaceId: "other" } } },
+      { ...context, invalidInvocationScope: true }]) {
+      await expect(allowed["projects.resolveGitCredential"](params, invalid)).rejects.toThrow();
+    }
+    expect(resolveGitCredential).not.toHaveBeenCalled();
+    await expect(allowed["projects.resolveGitCredential"](params, context)).resolves.toBe("transient-token");
+    expect(resolveGitCredential).toHaveBeenCalledWith(params, context);
   });
 });

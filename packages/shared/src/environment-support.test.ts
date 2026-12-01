@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   adapterSupportsRemoteManagedEnvironments,
+  environmentLoginRequiresAgent,
+  environmentSupportsLoginPty,
   getEnvironmentCapabilities,
   isSandboxProviderSupportedForAdapter,
   supportedEnvironmentDriversForAdapter,
@@ -99,4 +101,34 @@ describe("getEnvironmentCapabilities reusable leases default", () => {
     // The built-in fake provider presents as false.
     expect(capabilities.sandboxProviders.fake.supportsReusableLeases).toBe(false);
   });
+});
+
+
+describe("environment login PTY support", () => {
+  it("offers a plugin sign-in only for the adapters its running driver hosts", async () => {
+    const { environmentSupportsLoginPty } = await import("./environment-support.js");
+    const computer = { driver: "plugin", config: { pluginKey: "fixture", driverKey: "computer" } };
+    const capabilities = { ...getEnvironmentCapabilities(["codex_local"]),
+      loginPtyDrivers: { "fixture:computer": { supportsLoginPty: true, loginAdapters: ["claude_local", "grok_local"] } } };
+    expect(environmentSupportsLoginPty(computer, capabilities)).toBe(true);
+    expect(environmentSupportsLoginPty({ driver: "plugin", config: { pluginKey: "other", driverKey: "computer" } }, capabilities)).toBe(false);
+    expect(environmentSupportsLoginPty({ driver: "local", config: {} }, capabilities)).toBe(false);
+    expect(environmentSupportsLoginPty(computer, capabilities, "grok_local")).toBe(true);
+    expect(environmentSupportsLoginPty(computer, capabilities, "claude_local")).toBe(true);
+    expect(environmentSupportsLoginPty(computer, capabilities, "codex_local")).toBe(false);
+    const none = { ...capabilities, loginPtyDrivers: { "fixture:computer": { supportsLoginPty: true, loginAdapters: [] } } };
+    expect(environmentSupportsLoginPty(computer, none)).toBe(false);
+    expect(environmentSupportsLoginPty(computer, none, "claude_local")).toBe(false);
+  });
+});
+
+it("offers the declared adapters for a plugin login that needs no agent", () => {
+  const environment = { driver: "plugin", config: { pluginKey: "test", driverKey: "temporary" } };
+  const capabilities = { ...getEnvironmentCapabilities(["codex_local"]), loginPtyDrivers: {
+    "test:temporary": { supportsLoginPty: true, loginAdapters: ["codex_local"], supportsAgentlessLogin: true },
+  } };
+  expect(environmentLoginRequiresAgent(environment, capabilities)).toBe(false);
+  expect(environmentLoginRequiresAgent(environment)).toBe(true);
+  expect(environmentSupportsLoginPty(environment, capabilities, "codex_local")).toBe(true);
+  expect(environmentSupportsLoginPty(environment, capabilities, "claude_local")).toBe(false);
 });
