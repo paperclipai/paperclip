@@ -76,11 +76,9 @@ export function MobileDesktopNudge({
           aria-controls={handoffId}
           aria-expanded={expanded}
           onClick={() => {
-            setExpanded((open) => {
-              const next = !open;
-              if (next) captureOnboardingMobileHandoffAction({ action: "expanded", companyId });
-              return next;
-            });
+            const next = !expanded;
+            setExpanded(next);
+            if (next) captureOnboardingMobileHandoffAction({ action: "expanded", companyId });
           }}
         >
           Continue on desktop

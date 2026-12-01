@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import {
   ONBOARDING_TELEMETRY_EVENTS,
+  onboardingTelemetryEventToPostHogProperties,
   type AgentChatSurface,
   type OnboardingAnalyticsOutcome,
   type OnboardingAnalyticsStep,
@@ -13,6 +14,7 @@ import {
   type OnboardingTelemetryEventInput,
   type OnboardingWorkspaceSkipReason,
 } from "@paperclipai/shared";
+import { captureProductAnalyticsEvent } from "./product-analytics";
 
 export const ONBOARDING_ANALYTICS_EVENTS = ONBOARDING_TELEMETRY_EVENTS;
 
@@ -49,6 +51,15 @@ const WIZARD_STEP_ORDER: Record<number, number> = {
 
 export type OnboardingTelemetrySender = (payload: OnboardingTelemetryEventInput) => void;
 
+function fallbackToBrowserAnalytics(payload: OnboardingTelemetryEventInput): void {
+  const props = onboardingTelemetryEventToPostHogProperties(payload);
+  const stringProps: Record<string, string> = {};
+  for (const [key, value] of Object.entries(props)) {
+    stringProps[key] = String(value);
+  }
+  captureProductAnalyticsEvent(payload.event, stringProps);
+}
+
 function defaultSendOnboardingTelemetry(payload: OnboardingTelemetryEventInput): void {
   if (typeof fetch !== "function") return;
   try {
@@ -58,9 +69,18 @@ function defaultSendOnboardingTelemetry(payload: OnboardingTelemetryEventInput):
       keepalive: true,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-    }).catch(() => {
-      // Best-effort analytics must never interrupt onboarding.
-    });
+    })
+      .then((res) => {
+        // Only fall back to browser posthog-js when the server explicitly
+        // reports direct server-side delivery is inactive (e.g.
+        // PAPERCLIP_POSTHOG_DIRECT=0 with browser analytics enabled).
+        if (res.ok && res.headers.get("X-Paperclip-Telemetry-Delivered") === "0") {
+          fallbackToBrowserAnalytics(payload);
+        }
+      })
+      .catch(() => {
+        // Best-effort analytics must never interrupt onboarding.
+      });
   } catch {
     // Best-effort analytics must never interrupt onboarding.
   }
@@ -357,33 +377,39 @@ export function useOnboardingAnalytics(input: {
   const latest = useRef(input);
   latest.current = input;
 
-  const emitStepViewed = useCallback((step: OnboardingAnalyticsStep) => {
-    const companyId = normalizeCompanyId(latest.current.companyId);
-    const meta = step === "connect_model" ? latest.current.stepViewMeta : undefined;
-    sendEvent({
-      event: ONBOARDING_TELEMETRY_EVENTS.stepViewed,
-      ...(companyId ? { companyId } : {}),
-      step,
-      ...(meta && typeof meta.cloudTrialAvailable === "boolean"
-        ? { cloudTrialAvailable: meta.cloudTrialAvailable }
-        : {}),
-      ...(meta && typeof meta.mobileHandoffShown === "boolean"
-        ? { mobileHandoffShown: meta.mobileHandoffShown }
-        : {}),
-      ...(meta && typeof meta.savedKeysCount === "number"
-        ? { savedKeysCount: meta.savedKeysCount }
-        : {}),
-      ...(meta && typeof meta.hasExistingSubscription === "boolean"
-        ? { hasExistingSubscription: meta.hasExistingSubscription }
-        : {}),
-    });
-  }, []);
+  const emitStepViewed = useCallback(
+    (step: OnboardingAnalyticsStep, companyIdOverride?: string | null) => {
+      const companyId = normalizeCompanyId(
+        companyIdOverride !== undefined ? companyIdOverride : latest.current.companyId,
+      );
+      const meta = step === "connect_model" ? latest.current.stepViewMeta : undefined;
+      sendEvent({
+        event: ONBOARDING_TELEMETRY_EVENTS.stepViewed,
+        ...(companyId ? { companyId } : {}),
+        step,
+        ...(meta && typeof meta.cloudTrialAvailable === "boolean"
+          ? { cloudTrialAvailable: meta.cloudTrialAvailable }
+          : {}),
+        ...(meta && typeof meta.mobileHandoffShown === "boolean"
+          ? { mobileHandoffShown: meta.mobileHandoffShown }
+          : {}),
+        ...(meta && typeof meta.savedKeysCount === "number"
+          ? { savedKeysCount: meta.savedKeysCount }
+          : {}),
+        ...(meta && typeof meta.hasExistingSubscription === "boolean"
+          ? { hasExistingSubscription: meta.hasExistingSubscription }
+          : {}),
+      });
+    },
+    [],
+  );
 
   const opened = useCallback(
     (
       entryStep: number,
       renderedStep: number,
       meta?: {
+        companyId?: string | null;
         source?: OnboardingOpenSource;
         isMobile?: boolean;
         resumedDraft?: boolean;
@@ -396,7 +422,9 @@ export function useOnboardingAnalytics(input: {
         viewedStep: entryStep,
       };
       const step = onboardingAnalyticsStepFor(entryStep);
-      const companyId = normalizeCompanyId(latest.current.companyId);
+      const resolvedCompanyId =
+        meta?.companyId !== undefined ? meta.companyId : latest.current.companyId;
+      const companyId = normalizeCompanyId(resolvedCompanyId);
       sendEvent({
         event: ONBOARDING_TELEMETRY_EVENTS.opened,
         ...(companyId ? { companyId } : {}),
@@ -408,7 +436,7 @@ export function useOnboardingAnalytics(input: {
           ? { hasExistingCompany: meta.hasExistingCompany }
           : {}),
       });
-      if (step) emitStepViewed(step);
+      if (step) emitStepViewed(step, resolvedCompanyId);
     },
     [emitStepViewed],
   );

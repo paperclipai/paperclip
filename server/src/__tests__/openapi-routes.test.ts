@@ -49,6 +49,7 @@ const apiPrefixes: Record<string, string> = {
   "email.ts": "/api",
   "cloud.ts": "/api/cloud",
   "cloud-inference.ts": "/api",
+  "onboarding-telemetry.ts": "/api",
   "customer-success.ts": "/api/customer-success/v1",
   "companies.ts": "/api/companies",
   "company-skills.ts": "/api",

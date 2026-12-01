@@ -4,24 +4,33 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
 
 const mockTrackCloudPostHogEvent = vi.hoisted(() => vi.fn());
+const mockIsPostHogDirectTelemetryActive = vi.hoisted(() => vi.fn(() => true));
 
 vi.mock("../telemetry.js", () => ({
+  isPostHogDirectTelemetryActive: mockIsPostHogDirectTelemetryActive,
   trackCloudPostHogEvent: mockTrackCloudPostHogEvent,
 }));
 
-import { onboardingTelemetryRoutes } from "../routes/onboarding-telemetry.js";
+import {
+  onboardingTelemetryRoutes,
+  TELEMETRY_DELIVERED_HEADER,
+  type OnboardingTelemetryRouteOptions,
+} from "../routes/onboarding-telemetry.js";
 
 const COMPANY_ID = "11111111-1111-4111-8111-111111111111";
 const OTHER_COMPANY_ID = "22222222-2222-4222-8222-222222222222";
 
-function createTestApp(actor: Express.Request["actor"]) {
+function createTestApp(
+  actor: Express.Request["actor"],
+  options?: OnboardingTelemetryRouteOptions,
+) {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
     req.actor = actor;
     next();
   });
-  app.use("/api", onboardingTelemetryRoutes());
+  app.use("/api", onboardingTelemetryRoutes(options));
   app.use(errorHandler);
   return app;
 }
@@ -29,6 +38,8 @@ function createTestApp(actor: Express.Request["actor"]) {
 describe("POST /api/onboarding/telemetry", () => {
   beforeEach(() => {
     mockTrackCloudPostHogEvent.mockReset();
+    mockIsPostHogDirectTelemetryActive.mockReset();
+    mockIsPostHogDirectTelemetryActive.mockReturnValue(true);
   });
 
   it("forwards validated onboarding events to PostHog with board user and company context", async () => {
@@ -235,5 +246,62 @@ describe("POST /api/onboarding/telemetry", () => {
       });
     expect(extraField.status).toBe(400);
     expect(mockTrackCloudPostHogEvent).not.toHaveBeenCalled();
+  });
+
+  it("signals X-Paperclip-Telemetry-Delivered: 0 when direct delivery is inactive", async () => {
+    mockIsPostHogDirectTelemetryActive.mockReturnValue(false);
+    const app = createTestApp({
+      type: "board",
+      userId: "paperclip-id:user-1",
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+      companyIds: [COMPANY_ID],
+    });
+
+    const res = await request(app)
+      .post("/api/onboarding/telemetry")
+      .send({ event: "onboarding_opened", step: "create_agent" });
+
+    expect(res.status).toBe(204);
+    expect(res.headers[TELEMETRY_DELIVERED_HEADER.toLowerCase()]).toBe("0");
+    expect(mockTrackCloudPostHogEvent).not.toHaveBeenCalled();
+  });
+
+  it("rate limits excessive events per actor", async () => {
+    let clock = 1_000;
+    const app = createTestApp(
+      {
+        type: "board",
+        userId: "paperclip-id:user-1",
+        source: "cloud_tenant",
+        isInstanceAdmin: false,
+        companyIds: [COMPANY_ID],
+      },
+      { maxEventsPerWindow: 2, windowMs: 60_000, now: () => clock },
+    );
+
+    const first = await request(app)
+      .post("/api/onboarding/telemetry")
+      .send({ event: "onboarding_opened", step: "create_agent" });
+    const second = await request(app)
+      .post("/api/onboarding/telemetry")
+      .send({ event: "onboarding_step_viewed", step: "create_agent" });
+    const third = await request(app)
+      .post("/api/onboarding/telemetry")
+      .send({ event: "onboarding_step_viewed", step: "connect_model" });
+
+    expect(first.status).toBe(204);
+    expect(first.headers[TELEMETRY_DELIVERED_HEADER.toLowerCase()]).toBe("1");
+    expect(second.status).toBe(204);
+    expect(third.status).toBe(429);
+    expect(mockTrackCloudPostHogEvent).toHaveBeenCalledTimes(2);
+
+    // After the window advances, the actor can send again.
+    clock += 60_001;
+    const afterWindow = await request(app)
+      .post("/api/onboarding/telemetry")
+      .send({ event: "onboarding_step_viewed", step: "connect_model" });
+    expect(afterWindow.status).toBe(204);
+    expect(mockTrackCloudPostHogEvent).toHaveBeenCalledTimes(3);
   });
 });
