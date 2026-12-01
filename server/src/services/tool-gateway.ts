@@ -7642,7 +7642,7 @@ export function createToolGatewayService(
   }) => Promise<void>;
   /** A call that ended with one of these may attach to its task on a retry with the same key. */
   const MCP_TASK_RETRY_CODES = new Set(["provider_task_pending", "provider_interaction_required", "provider_input_required", "elicitation_required"]);
-  const REPEATABLE_KEYLESS_STATUSES = new Set(["failed", "denied", "rate_limited", "cancelled"]);
+  const REPEATABLE_KEYLESS_STATUSES = new Set(["succeeded", "failed", "denied", "rate_limited", "cancelled"]);
   /** How long a settled task waits for the agent's run to end before a wake is reconsidered. */
   const MCP_TASK_WAKE_RECHECK_MS = 2 * 60_000;
   /** How long a settled, undelivered task can still be collected by the same call. */

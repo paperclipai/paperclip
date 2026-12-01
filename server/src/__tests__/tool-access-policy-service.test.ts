@@ -1931,6 +1931,21 @@ describeEmbeddedPostgres("tool access policy service", () => {
     expect(rows.map((row) => row.status)).toEqual(["denied", "denied", "succeeded"]);
   });
 
+  it("runs a succeeded side-effecting gateway call again when the caller gave no idempotency key", async () => {
+    const { call } = await updateNoteGateway();
+    const parameters = { noteId: "n1", body: "ship" };
+
+    const first = await call(parameters);
+    const again = await call(parameters);
+
+    expect(first).toMatchObject({ status: "completed" });
+    expect(again).toMatchObject({ status: "completed" });
+    expect(again.invocationId).not.toBe(first.invocationId);
+    const rows = await db.select().from(toolInvocations).orderBy(toolInvocations.createdAt);
+    expect(rows.map((row) => row.status)).toEqual(["succeeded", "succeeded"]);
+    expect(rows[1].idempotencyKey).toBe(`${rows[0].idempotencyKey}:after:${rows[0].id}`);
+  });
+
   it("keeps replaying a keyless side-effecting gateway call that is still open or has an uncertain outcome", async () => {
     const { call } = await updateNoteGateway();
     const parameters = { noteId: "n1", body: "ship" };
