@@ -7,7 +7,7 @@ import { runtimePublicOrigin } from "../services/cloud-runtime-identity.js";
 import {
   createSmsRateLimiter,
   hashSmsToken,
-  parseForwardedText,
+  parsePhoneEvent,
   smsInboxService,
   smsWebhookUrl,
 } from "../services/external-inbox/sms.js";
@@ -29,10 +29,11 @@ export const smsWebhookBodyParser: RequestHandler = (req, res, next) => {
 };
 
 /**
- * Texts (SMS) for the inbox. Two halves:
+ * Texts and calls from the phone. Three parts:
  *  - board routes to switch Texts on or off and mint the webhook URL;
  *  - the public webhook the phone's forwarder app POSTs to. It has no board
- *    session: the token in the path is the credential (see actorMiddleware).
+ *    session: the token in the path is the credential (see actorMiddleware);
+ *  - a read route for recent phone activity, for the board user and agents.
  * Never log the token or the message body.
  */
 export function externalInboxSmsRoutes(db: Db, options: { rateLimit?: ReturnType<typeof createSmsRateLimiter> } = {}) {
@@ -71,15 +72,47 @@ export function externalInboxSmsRoutes(db: Db, options: { rateLimit?: ReturnType
     res.json({ source, webhookUrl: token ? smsWebhookUrl(origin, token) : null });
   });
 
+  const activityQuery = z.object({
+    limit: z.coerce.number().int().min(1).max(200).optional(),
+    since: z.string().datetime({ offset: true }).optional(),
+  });
+
+  /**
+   * Recent phone activity (texts in and out, calls in, out and missed) as
+   * context. Readable by the board user (their own phone) and by agents in
+   * the company: an agent acting for a user sees only that user's phone.
+   */
+  router.get("/companies/:companyId/phone-activity", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    let userId: string | null = null;
+    if (req.actor.type === "agent") userId = req.actor.onBehalfOfUserId?.trim() || null;
+    else {
+      assertBoard(req);
+      userId = req.actor.userId ?? null;
+      if (!userId) throw forbidden("Board user context required");
+    }
+    const parsed = activityQuery.safeParse(req.query);
+    if (!parsed.success) throw badRequest("limit must be 1-200 and since an ISO date");
+    const items = await svc.recentActivity({
+      companyId,
+      userId,
+      limit: parsed.data.limit,
+      since: parsed.data.since ? new Date(parsed.data.since) : undefined,
+    });
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ items });
+  });
+
   router.post("/external-inbox/webhooks/sms/:token", async (req, res) => {
     const token = String(req.params.token ?? "");
     if (!allow(hashSmsToken(token))) throw tooManyRequests();
     const source = TOKEN_SHAPE.test(token) ? await svc.findSourceByToken(token) : null;
     // Same answer whether the token is malformed, unknown or switched off.
     if (!source) throw unauthorized();
-    const text = parseForwardedText(req.body);
-    if (!text) throw badRequest("Send JSON with a sender (from) and a message (text)");
-    const created = await svc.receive(source, text);
+    const parsed = parsePhoneEvent(req.body);
+    if (!parsed.ok) throw badRequest(parsed.error);
+    const created = await svc.receive(source, parsed.event);
     res.status(created ? 201 : 200).json({ ok: true, duplicate: !created });
   });
 

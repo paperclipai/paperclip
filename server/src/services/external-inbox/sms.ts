@@ -1,13 +1,13 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq, gte } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { externalInboxItems, externalInboxSources } from "@paperclipai/db";
 import type { ExternalInboxSourceStatus } from "@paperclipai/shared";
 import { externalInboxService } from "./service.js";
 
 /**
- * Texts: SMS pushed from a forwarder app on the user's phone. Read-only. The
- * phone POSTs each text to a private webhook URL whose last path segment is a
+ * Texts: SMS and calls pushed from a forwarder app (MacroDroid) on the user's
+ * phone. Read-only. The phone POSTs each event to a private webhook URL whose last path segment is a
  * random token; only a SHA-256 of that token is stored.
  */
 
@@ -37,19 +37,52 @@ export function smsWebhookUrl(origin: string, token: string): string {
   return `${origin.replace(/\/+$/, "")}${SMS_WEBHOOK_PATH_PREFIX}${token}`;
 }
 
+/** What the phone reports. Only sms_in and call_missed land in the inbox; the rest is context for agents. */
+export const PHONE_EVENT_TYPES = ["sms_in", "sms_out", "call_in", "call_out", "call_missed"] as const;
+export type PhoneEventType = (typeof PHONE_EVENT_TYPES)[number];
+const INBOX_EVENT_TYPES: readonly PhoneEventType[] = ["sms_in", "call_missed"];
+
+export function phoneEventNeedsUser(type: PhoneEventType): boolean {
+  return INBOX_EVENT_TYPES.includes(type);
+}
+
+export function phoneEventDirection(type: PhoneEventType): "in" | "out" {
+  return type === "sms_out" || type === "call_out" ? "out" : "in";
+}
+
 export interface ParsedText {
+  type: PhoneEventType;
+  /** The other party: who texted or called in, or who was texted or called. */
   sender: string;
+  /** Message text; empty for calls. */
   text: string;
+  /** Call length in seconds, when the phone sent one. */
+  durationSeconds: number | null;
   receivedAt: Date;
   /** True when the time came from the phone, not from this server's clock. */
   stampFromPhone: boolean;
 }
 
-function firstString(body: Record<string, unknown>, keys: readonly string[]): string | null {
+export type ParsedPhoneEvent = { ok: true; event: ParsedText } | { ok: false; error: string };
+
+/** MacroDroid leaves unfilled magic-text tags in place, e.g. "[call_duration]". */
+const UNFILLED_TAG = /\[[a-z0-9_]+\]/gi;
+
+function cleanValue(value: unknown, stripTags: boolean): string | null {
+  let text: string | null = null;
+  if (typeof value === "string") text = value;
+  else if (typeof value === "number" && Number.isFinite(value)) text = String(value);
+  if (text === null) return null;
+  // A value that is only a tag was never filled in.
+  if (/^\s*\[[^\]]*\]\s*$/.test(text)) return null;
+  if (stripTags) text = text.replace(UNFILLED_TAG, "");
+  return text.trim() ? text : null;
+}
+
+function firstString(body: Record<string, unknown>, keys: readonly string[], stripTags = true): string | null {
   for (const key of keys) {
-    const value = body[key];
-    if (typeof value === "string" && value.trim()) return value;
-    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+    const value = cleanValue(body[key], stripTags);
+    if (value !== null) return value;
   }
   return null;
 }
@@ -72,38 +105,148 @@ export function parseStamp(value: unknown): Date | null {
   return date;
 }
 
+/** Seconds as a number or digits, or "mm:ss" / "hh:mm:ss". */
+export function parseDuration(value: unknown): number | null {
+  const raw = cleanValue(value, true);
+  if (raw === null) return null;
+  const text = raw.trim();
+  if (/^\d+(\.\d+)?$/.test(text)) return Math.round(Number(text));
+  if (/^\d+(:\d{1,2}){1,2}$/.test(text)) {
+    return text.split(":").map(Number).reduce((total, part) => total * 60 + part, 0);
+  }
+  return null;
+}
+
 /**
- * Reads one forwarded text. Forwarder apps name their fields differently, so
- * several spellings are accepted. Returns null when sender or text is missing.
+ * Maps a MacroDroid trigger name ("SMS Received", "Call Incoming (Ended)",
+ * "Call Missed"...) to an event type. Null when it says nothing we know.
  */
-export function parseForwardedText(body: unknown, now: Date = new Date()): ParsedText | null {
-  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+export function phoneEventFromTrigger(value: string): PhoneEventType | null {
+  const text = value.toLowerCase();
+  const has = (...words: string[]) => words.some(word => text.includes(word));
+  if (has("missed")) return "call_missed";
+  const incoming = has("received", "incoming", "inbound");
+  const outgoing = has("sent", "outgoing", "outbound", "dialed", "dialled");
+  if (has("call")) {
+    if (incoming && !outgoing) return "call_in";
+    if (outgoing && !incoming) return "call_out";
+    return null;
+  }
+  if (has("sms", "text", "message", "mms")) {
+    if (incoming && !outgoing) return "sms_in";
+    if (outgoing && !incoming) return "sms_out";
+  }
+  return null;
+}
+
+const FROM_KEYS = ["from", "sender", "number", "phone", "phoneNumber", "address"] as const;
+const TO_KEYS = ["to", "recipient", "number", "phone", "phoneNumber", "address"] as const;
+const TEXT_KEYS = ["text", "message", "body", "content", "msg"] as const;
+
+/**
+ * Reads one phone event. A `type` field names it exactly; MacroDroid's single
+ * macro sends `event` with the trigger's name instead. With neither, a text
+ * with no duration is an incoming SMS, as before.
+ */
+export function parsePhoneEvent(body: unknown, now: Date = new Date()): ParsedPhoneEvent {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { ok: false, error: "Send JSON with a type, a number and a text or duration" };
+  }
   const record = body as Record<string, unknown>;
-  const sender = firstString(record, ["from", "sender", "number", "phone", "phoneNumber", "address"]);
-  const text = firstString(record, ["text", "message", "body", "content", "msg"]);
-  if (!sender || text === null) return null;
+  const text = firstString(record, TEXT_KEYS, false);
+  const durationSeconds = parseDuration(record.duration);
+  let type: PhoneEventType | null = null;
+  const rawType = cleanValue(record.type, false);
+  if (rawType !== null) {
+    const normalized = rawType.trim().toLowerCase();
+    if (!(PHONE_EVENT_TYPES as readonly string[]).includes(normalized)) {
+      return { ok: false, error: `Unknown type "${rawType.trim().slice(0, 40)}". Use one of: ${PHONE_EVENT_TYPES.join(", ")}` };
+    }
+    type = normalized as PhoneEventType;
+  } else {
+    const rawEvent = cleanValue(record.event, false);
+    if (rawEvent !== null) type = phoneEventFromTrigger(rawEvent);
+    if (!type) {
+      if (text !== null && durationSeconds === null) type = "sms_in";
+      else {
+        return {
+          ok: false,
+          error: rawEvent !== null
+            ? `Unknown event "${rawEvent.trim().slice(0, 60)}". Name it like SMS Received, SMS Sent, Call Incoming, Call Outgoing or Call Missed`
+            : durationSeconds === null
+              ? "Send JSON with a sender (from) and a message (text)"
+              : `Send a type (${PHONE_EVENT_TYPES.join(", ")}) with a call duration`,
+        };
+      }
+    }
+  }
+
+  const isCall = type.startsWith("call_");
+  const party = firstString(record, phoneEventDirection(type) === "out" ? TO_KEYS : FROM_KEYS);
+  if (!party && !isCall) {
+    return { ok: false, error: type === "sms_out" ? "Send JSON with a recipient (to) and a message (text)" : "Send JSON with a sender (from) and a message (text)" };
+  }
+  if (!isCall && text === null) return { ok: false, error: "Send JSON with a sender (from) and a message (text)" };
+
   let stamp: Date | null = null;
   for (const key of ["receivedStamp", "sentStamp", "timestamp", "receivedAt", "time", "date"]) {
     stamp = parseStamp(record[key]);
     if (stamp) break;
   }
   return {
-    sender: sender.trim().slice(0, MAX_SENDER),
-    text: text.slice(0, MAX_TEXT),
-    receivedAt: stamp ?? now,
-    stampFromPhone: stamp !== null,
+    ok: true,
+    event: {
+      type,
+      // A hidden caller ID still matters for a missed call.
+      sender: (party ?? "Unknown number").trim().slice(0, MAX_SENDER),
+      text: isCall ? "" : text!.slice(0, MAX_TEXT),
+      durationSeconds: type === "call_in" || type === "call_out" ? durationSeconds : null,
+      receivedAt: stamp ?? now,
+      stampFromPhone: stamp !== null,
+    },
   };
+}
+
+/** Incoming-text-only reader kept for callers that predate phone events. */
+export function parseForwardedText(body: unknown, now: Date = new Date()): ParsedText | null {
+  const parsed = parsePhoneEvent(body, now);
+  return parsed.ok ? parsed.event : null;
 }
 
 /**
  * Same text, same sender, same time: same item. Without a phone timestamp the
  * server time is rounded to the minute so a quick retry still dedups.
+ * Incoming texts keep the original key format so old rows still dedup.
  */
 export function smsDedupKey(parsed: ParsedText): string {
   const time = parsed.stampFromPhone
     ? parsed.receivedAt.getTime()
     : Math.floor(parsed.receivedAt.getTime() / 60_000) * 60_000;
-  return `sms:${createHash("sha256").update(`${parsed.sender}\n${time}\n${parsed.text}`, "utf8").digest("hex")}`;
+  if (parsed.type === "sms_in") {
+    return `sms:${createHash("sha256").update(`${parsed.sender}\n${time}\n${parsed.text}`, "utf8").digest("hex")}`;
+  }
+  const hash = createHash("sha256")
+    .update(`${parsed.sender}\n${time}\n${parsed.text}\n${parsed.durationSeconds ?? ""}`, "utf8")
+    .digest("hex");
+  return `${parsed.type}:${hash}`;
+}
+
+function formatDuration(seconds: number | null): string {
+  if (seconds === null) return "";
+  const m = Math.floor(seconds / 60);
+  const s = String(seconds % 60).padStart(2, "0");
+  return ` (${m}:${s})`;
+}
+
+/** The one-line title stored for each kind of event. */
+export function phoneEventTitle(event: ParsedText): string {
+  switch (event.type) {
+    case "sms_in": return event.sender;
+    case "sms_out": return `Text to ${event.sender}`;
+    case "call_in": return `Call from ${event.sender}${formatDuration(event.durationSeconds)}`;
+    case "call_out": return `Call to ${event.sender}${formatDuration(event.durationSeconds)}`;
+    case "call_missed": return `Missed call from ${event.sender}`;
+  }
 }
 
 /** Simple fixed-window limiter keyed by token hash. In memory; one server process. */
@@ -194,9 +337,14 @@ export function smsInboxService(db: Db) {
     return match;
   }
 
-  /** Stores one text. Returns false when it was already stored. */
+  /**
+   * Stores one phone event. Incoming texts and missed calls are open inbox
+   * items; everything else is stored as context, which the inbox never shows.
+   * Returns false when it was already stored.
+   */
   async function receive(source: typeof externalInboxSources.$inferSelect, parsed: ParsedText): Promise<boolean> {
     const now = new Date();
+    const needsUser = phoneEventNeedsUser(parsed.type);
     const inserted = await db.insert(externalInboxItems).values({
       companyId: source.companyId,
       userId: source.userId,
@@ -204,13 +352,17 @@ export function smsInboxService(db: Db) {
       account: source.account,
       externalId: smsDedupKey(parsed),
       threadId: parsed.sender,
-      title: parsed.sender,
+      title: phoneEventTitle(parsed),
       sender: parsed.sender,
-      snippet: parsed.text,
+      snippet: parsed.text || null,
       url: null,
       receivedAt: parsed.receivedAt,
-      payload: {},
-      status: "open",
+      payload: {
+        type: parsed.type,
+        direction: phoneEventDirection(parsed.type),
+        ...(parsed.durationSeconds !== null ? { durationSeconds: parsed.durationSeconds } : {}),
+      },
+      status: needsUser ? "open" : "context",
       syncedAt: now,
     }).onConflictDoNothing().returning({ id: externalInboxItems.id });
     await db.update(externalInboxSources)
@@ -219,5 +371,35 @@ export function smsInboxService(db: Db) {
     return inserted.length > 0;
   }
 
-  return { listSources, setSmsSource, findSourceByToken, receive };
+  /**
+   * Recent phone activity, newest first: every text and call the phone sent,
+   * whether or not it went to the inbox. Scoped to one owner when given.
+   */
+  async function recentActivity(input: { companyId: string; userId?: string | null; since?: Date; limit?: number }) {
+    const rows = await db.select().from(externalInboxItems).where(and(
+      eq(externalInboxItems.companyId, input.companyId),
+      eq(externalInboxItems.source, "sms"),
+      ...(input.userId ? [eq(externalInboxItems.userId, input.userId)] : []),
+      ...(input.since ? [gte(externalInboxItems.receivedAt, input.since)] : []),
+    ))
+      .orderBy(desc(externalInboxItems.receivedAt), desc(externalInboxItems.id))
+      .limit(Math.min(Math.max(input.limit ?? 50, 1), 200));
+    return rows.map(row => {
+      const payload = row.payload ?? {};
+      const type = (PHONE_EVENT_TYPES as readonly unknown[]).includes(payload.type) ? payload.type as PhoneEventType : "sms_in";
+      return {
+        id: row.id,
+        type,
+        direction: phoneEventDirection(type),
+        number: row.sender,
+        text: type.startsWith("sms_") ? row.snippet : null,
+        durationSeconds: typeof payload.durationSeconds === "number" ? payload.durationSeconds : null,
+        at: (row.receivedAt ?? row.createdAt).toISOString(),
+        inInbox: row.status !== "context",
+        account: row.account,
+      };
+    });
+  }
+
+  return { listSources, setSmsSource, findSourceByToken, receive, recentActivity };
 }
