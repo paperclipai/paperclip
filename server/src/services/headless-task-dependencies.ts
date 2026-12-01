@@ -14,6 +14,7 @@ import {
   type TaskDependencyItemView,
 } from "@paperclipai/shared";
 import { badRequest, conflict, notFound } from "../errors.js";
+import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import {
   allowsUnchanneledScope,
@@ -62,8 +63,61 @@ function isChannelAllowedByScopes(
   }
 }
 
+function toAuthorizationActor(actor: HeadlessActorContext): AuthorizationActor {
+  if (actor.principalType === "agent" && actor.agentId) {
+    return {
+      type: "agent",
+      agentId: actor.agentId,
+    };
+  }
+  if (actor.principalType === "local_trusted") {
+    return {
+      type: "board",
+      userId: actor.userId ?? "local-board",
+      source: "local_implicit",
+      isInstanceAdmin: true,
+    };
+  }
+  return {
+    type: "board",
+    userId: actor.userId ?? "unknown-user",
+    source: "session",
+    isInstanceAdmin: actor.isInstanceAdmin,
+  };
+}
+
+async function canReadDependencyIssue(
+  dbOrTx: DbOrTx,
+  actor: HeadlessActorContext,
+  companyId: string,
+  row: {
+    id: string;
+    projectId: string | null;
+    parentId: string | null;
+    assigneeAgentId: string | null;
+    assigneeUserId: string | null;
+  },
+): Promise<boolean> {
+  const decision = await authorizationService(dbOrTx as unknown as Db).decide({
+    action: "issue:read",
+    actor: toAuthorizationActor(actor),
+    resource: {
+      type: "issue",
+      companyId,
+      issueId: row.id,
+      projectId: row.projectId,
+      parentIssueId: row.parentId,
+      assigneeAgentId: row.assigneeAgentId,
+      assigneeUserId: row.assigneeUserId,
+    },
+    scope: { companyId },
+  });
+  return decision.allowed;
+}
+
 async function filterVisibleDependencyItems(
   dbOrTx: DbOrTx,
+  companyId: string,
   actor: HeadlessActorContext,
   rows: Array<{
     id: string;
@@ -71,6 +125,10 @@ async function filterVisibleDependencyItems(
     title: string;
     status: string;
     channelId: string | null;
+    projectId: string | null;
+    parentId: string | null;
+    assigneeAgentId: string | null;
+    assigneeUserId: string | null;
   }>,
 ): Promise<TaskDependencyItemView[]> {
   if (rows.length === 0) return [];
@@ -101,6 +159,9 @@ async function filterVisibleDependencyItems(
     } else if (!unchanneledAllowed) {
       continue;
     }
+    if (!(await canReadDependencyIssue(dbOrTx, actor, companyId, row))) {
+      continue;
+    }
     visible.push({
       id: row.id,
       identifier: row.identifier ?? row.id,
@@ -125,6 +186,10 @@ async function loadDependenciesView(
         title: issues.title,
         status: issues.status,
         channelId: issues.channelId,
+        projectId: issues.projectId,
+        parentId: issues.parentId,
+        assigneeAgentId: issues.assigneeAgentId,
+        assigneeUserId: issues.assigneeUserId,
       })
       .from(issueRelations)
       .innerJoin(issues, eq(issues.id, issueRelations.issueId))
@@ -142,6 +207,10 @@ async function loadDependenciesView(
         title: issues.title,
         status: issues.status,
         channelId: issues.channelId,
+        projectId: issues.projectId,
+        parentId: issues.parentId,
+        assigneeAgentId: issues.assigneeAgentId,
+        assigneeUserId: issues.assigneeUserId,
       })
       .from(issueRelations)
       .innerJoin(issues, eq(issues.id, issueRelations.relatedIssueId))
@@ -155,8 +224,8 @@ async function loadDependenciesView(
   ]);
 
   const [blockedBy, blocks] = await Promise.all([
-    filterVisibleDependencyItems(dbOrTx, actor, incoming),
-    filterVisibleDependencyItems(dbOrTx, actor, outgoing),
+    filterVisibleDependencyItems(dbOrTx, issue.companyId, actor, incoming),
+    filterVisibleDependencyItems(dbOrTx, issue.companyId, actor, outgoing),
   ]);
 
   return {
@@ -301,6 +370,9 @@ export async function mutateTaskDependencies(
     for (const ref of input.add ?? []) {
       const dep = await resolveIssueByIdOrIdentifier(tx, ref, issue.companyId);
       await assertIssueChannelScopeAccess(tx, dep, actor);
+      if (!(await canReadDependencyIssue(tx, actor, issue.companyId, dep))) {
+        throw notFound(`Issue '${ref}' not found`);
+      }
       if (dep.id === issue.id) {
         throw badRequest("A task cannot depend on itself", {
           code: "cyclic_dependencies",
@@ -313,6 +385,9 @@ export async function mutateTaskDependencies(
     for (const ref of input.remove ?? []) {
       const dep = await resolveIssueByIdOrIdentifier(tx, ref, issue.companyId);
       await assertIssueChannelScopeAccess(tx, dep, actor);
+      if (!(await canReadDependencyIssue(tx, actor, issue.companyId, dep))) {
+        throw notFound(`Issue '${ref}' not found`);
+      }
       removeIds.push(dep.id);
     }
 

@@ -1345,9 +1345,11 @@ export async function completeTaskClaim(
     if (issue.claimTokenHash !== null) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
     }
-    if (issue.channelId) {
-      await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, issue.channelId);
-    }
+    await notifyDeliveryWork(
+      tx,
+      DELIVERY_QUEUES.managedChannelPools,
+      JSON.stringify({ companyId: issue.companyId, issueId: issue.id }),
+    );
 
     const [updated] = await tx
       .update(issues)

@@ -72,7 +72,11 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
         await notifyChatInboundWakeNotices(tx, { companyId });
         await notifyBudgetResumeAgentReady(tx, agentId);
         await readmitAgentContinuations(tx, { companyId, agentId });
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, agentId);
+        await notifyDeliveryWork(
+          tx,
+          DELIVERY_QUEUES.managedChannelPools,
+          JSON.stringify({ companyId, agentId }),
+        );
       }
     },
     reportFailure(context, error) {

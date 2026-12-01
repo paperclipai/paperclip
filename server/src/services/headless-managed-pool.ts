@@ -6,6 +6,7 @@ import {
   channels,
   issueRelations,
   issues,
+  projects,
 } from "@paperclipai/db";
 import { isUuidLike, type ChannelQueueConfig } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
@@ -109,6 +110,113 @@ async function isAgentEligibleForChannelPool(
   }
 
   return true;
+}
+
+function readNestedAuthorizationPolicy(
+  container: unknown,
+): Record<string, unknown> | null {
+  if (!container || typeof container !== "object" || Array.isArray(container)) {
+    return null;
+  }
+  const policy = (container as Record<string, unknown>).authorizationPolicy;
+  if (!policy || typeof policy !== "object" || Array.isArray(policy)) {
+    return null;
+  }
+  return policy as Record<string, unknown>;
+}
+
+function channelPolicyActor(
+  ch: Pick<typeof channels.$inferSelect, "createdByAgentId" | "createdByUserId">,
+): AuthorizationActor {
+  if (ch.createdByAgentId) {
+    return {
+      type: "agent",
+      agentId: ch.createdByAgentId,
+    };
+  }
+  return {
+    type: "board",
+    userId: ch.createdByUserId ?? "local-board",
+    source: "local_implicit",
+    isInstanceAdmin: true,
+  };
+}
+
+async function isCandidateEligibleForPoolDispatch(
+  dbOrTx: DbOrTx,
+  ch: Pick<typeof channels.$inferSelect, "companyId" | "createdByAgentId" | "createdByUserId">,
+  poolAgentId: string,
+  candidate: {
+    id: string;
+    projectId: string | null;
+    parentId: string | null;
+    executionPolicy: unknown;
+  },
+  treeControl: ReturnType<typeof issueTreeControlService>,
+): Promise<boolean> {
+  const companyId = ch.companyId;
+  const pauseHold = await treeControl.getActivePauseHoldGate(companyId, candidate.id);
+  if (pauseHold) {
+    return false;
+  }
+
+  // Enforce issue, parent, and project assignment policies before auto-dispatch
+  if (
+    evaluateAuthorizationPolicyForAssignment(
+      readNestedAuthorizationPolicy(candidate.executionPolicy),
+      "Target issue",
+    ).kind !== "none"
+  ) {
+    return false;
+  }
+
+  if (candidate.projectId) {
+    const [proj] = await dbOrTx
+      .select({ executionWorkspacePolicy: projects.executionWorkspacePolicy })
+      .from(projects)
+      .where(and(eq(projects.id, candidate.projectId), eq(projects.companyId, companyId)))
+      .limit(1);
+    if (
+      evaluateAuthorizationPolicyForAssignment(
+        readNestedAuthorizationPolicy(proj?.executionWorkspacePolicy),
+        "Target project",
+      ).kind !== "none"
+    ) {
+      return false;
+    }
+  }
+
+  if (candidate.parentId && candidate.parentId !== candidate.id) {
+    const [parent] = await dbOrTx
+      .select({ executionPolicy: issues.executionPolicy })
+      .from(issues)
+      .where(and(eq(issues.id, candidate.parentId), eq(issues.companyId, companyId)))
+      .limit(1);
+    if (
+      evaluateAuthorizationPolicyForAssignment(
+        readNestedAuthorizationPolicy(parent?.executionPolicy),
+        "Parent issue",
+      ).kind !== "none"
+    ) {
+      return false;
+    }
+  }
+
+  const decision = await authorizationService(dbOrTx as unknown as Db).decide({
+    action: "tasks:assign",
+    actor: channelPolicyActor(ch),
+    resource: {
+      type: "issue",
+      companyId,
+      issueId: candidate.id,
+      projectId: candidate.projectId,
+      parentIssueId: candidate.parentId,
+      assigneeAgentId: poolAgentId,
+      assigneeUserId: null,
+    },
+    scope: { companyId },
+  });
+  return decision.allowed;
 }
 
 /**
@@ -310,107 +418,133 @@ export async function dispatchManagedChannelPool(
           ELSE 4
         END ASC, i.created_at ASC`;
 
-    const candidates = await tx.execute<{ id: string }>(sql`
-      SELECT i.id
-      FROM issues i
-      WHERE i.company_id = ${companyId}
-        AND i.channel_id = ${channelId}
-        AND i.status = 'todo'
-        AND i.assignee_agent_id IS NULL
-        AND i.assignee_user_id IS NULL
-        AND i.claim_token_hash IS NULL
-        AND i.claim_lease_expires_at IS NULL
-        AND i.checkout_run_id IS NULL
-        AND i.execution_run_id IS NULL
-        AND i.hidden_at IS NULL
-        AND i.conversation_agent_id IS NULL
-        AND COALESCE(i.source_trust->>'level', '') <> 'untrusted'
-        AND COALESCE(i.source_trust->>'disposition', '') <> 'quarantined'
-        AND NOT EXISTS (
-          SELECT 1
-          FROM issue_relations ir
-          INNER JOIN issues bi ON bi.id = ir.issue_id
-          WHERE ir.company_id = i.company_id
-            AND ir.related_issue_id = i.id
-            AND ir.type = 'blocks'
-            AND bi.status <> 'done'
-        )
-      ORDER BY ${orderClause}
-      LIMIT ${slots}
-      FOR UPDATE OF i SKIP LOCKED
-    `);
-
-    if (candidates.length === 0) {
-      return {
-        items: [] as Array<{ id: string; identifier: string }>,
-        events: [],
-        channel: ch,
-        poolAgentId: pool.agentId,
-      };
-    }
-
     const now = new Date();
     const items: Array<{ id: string; identifier: string }> = [];
     const events = [];
     const treeControl = issueTreeControlService(tx as unknown as Db);
+    const BATCH_SIZE = Math.max(slots * 4, 25);
+    const seenIds = new Set<string>();
+    let offset = 0;
 
-    for (const row of candidates) {
-      const pauseHold = await treeControl.getActivePauseHoldGate(companyId, row.id);
-      if (pauseHold) {
-        continue;
+    while (items.length < slots) {
+      const candidates = await tx.execute<{
+        id: string;
+        project_id: string | null;
+        parent_id: string | null;
+        execution_policy: unknown;
+      }>(sql`
+        SELECT i.id, i.project_id, i.parent_id, i.execution_policy
+        FROM issues i
+        WHERE i.company_id = ${companyId}
+          AND i.channel_id = ${channelId}
+          AND i.status = 'todo'
+          AND i.assignee_agent_id IS NULL
+          AND i.assignee_user_id IS NULL
+          AND i.claim_token_hash IS NULL
+          AND i.claim_lease_expires_at IS NULL
+          AND i.checkout_run_id IS NULL
+          AND i.execution_run_id IS NULL
+          AND i.hidden_at IS NULL
+          AND i.conversation_agent_id IS NULL
+          AND COALESCE(i.source_trust->>'level', '') <> 'untrusted'
+          AND COALESCE(i.source_trust->>'disposition', '') <> 'quarantined'
+          AND NOT EXISTS (
+            SELECT 1
+            FROM issue_relations ir
+            INNER JOIN issues bi ON bi.id = ir.issue_id
+            WHERE ir.company_id = i.company_id
+              AND ir.related_issue_id = i.id
+              AND ir.type = 'blocks'
+              AND bi.status <> 'done'
+          )
+        ORDER BY ${orderClause}
+        LIMIT ${BATCH_SIZE}
+        OFFSET ${offset}
+        FOR UPDATE OF i SKIP LOCKED
+      `);
+
+      if (candidates.length === 0) {
+        break;
       }
 
-      const [updated] = await tx
-        .update(issues)
-        .set({
-          assigneeAgentId: pool.agentId,
-          updatedAt: now,
-        })
-        .where(eq(issues.id, row.id))
-        .returning({ id: issues.id, identifier: issues.identifier, kvLabels: issues.kvLabels });
-      if (!updated) continue;
+      for (const row of candidates) {
+        if (items.length >= slots) break;
+        if (seenIds.has(row.id)) continue;
+        seenIds.add(row.id);
 
-      const identifier = updated.identifier ?? updated.id;
-      items.push({ id: updated.id, identifier });
+        const eligible = await isCandidateEligibleForPoolDispatch(
+          tx,
+          ch,
+          pool.agentId,
+          {
+            id: row.id,
+            projectId: row.project_id,
+            parentId: row.parent_id,
+            executionPolicy: row.execution_policy,
+          },
+          treeControl,
+        );
+        if (!eligible) {
+          continue;
+        }
 
-      await logActivity(
-        tx as unknown as Db,
-        {
+        const [updated] = await tx
+          .update(issues)
+          .set({
+            assigneeAgentId: pool.agentId,
+            updatedAt: now,
+          })
+          .where(eq(issues.id, row.id))
+          .returning({ id: issues.id, identifier: issues.identifier, kvLabels: issues.kvLabels });
+        if (!updated) continue;
+
+        const identifier = updated.identifier ?? updated.id;
+        items.push({ id: updated.id, identifier });
+
+        await logActivity(
+          tx as unknown as Db,
+          {
+            companyId,
+            actorType: "system",
+            actorId: "managed_channel_pool",
+            action: "issue.assigned",
+            entityType: "issue",
+            entityId: updated.id,
+            details: {
+              identifier,
+              channelId: ch.id,
+              channelPath: ch.path,
+              assigneeAgentId: pool.agentId,
+              managedPool: true,
+            },
+          },
+          publications,
+        );
+
+        const ev = await appendBoardEvent(tx, {
           companyId,
-          actorType: "system",
-          actorId: "managed_channel_pool",
-          action: "issue.assigned",
-          entityType: "issue",
-          entityId: updated.id,
-          details: {
-            identifier,
-            channelId: ch.id,
-            channelPath: ch.path,
+          type: "task.assigned",
+          channelId: ch.id,
+          channelPath: ch.path,
+          issueId: updated.id,
+          identifier,
+          actor: opts.actor ?? {
+            principalType: "system" as const,
+            actorProfile: "managed-pool-dispatcher",
+          },
+          payload: {
             assigneeAgentId: pool.agentId,
             managedPool: true,
+            kvLabels: updated.kvLabels ?? {},
           },
-        },
-        publications,
-      );
+        });
+        events.push(ev);
+      }
 
-      const ev = await appendBoardEvent(tx, {
-        companyId,
-        type: "task.assigned",
-        channelId: ch.id,
-        channelPath: ch.path,
-        issueId: updated.id,
-        identifier,
-        actor: opts.actor ?? {
-          principalType: "system" as const,
-          actorProfile: "managed-pool-dispatcher",
-        },
-        payload: {
-          assigneeAgentId: pool.agentId,
-          managedPool: true,
-          kvLabels: updated.kvLabels ?? {},
-        },
-      });
-      events.push(ev);
+      if (candidates.length < BATCH_SIZE) {
+        break;
+      }
+      offset += candidates.length;
     }
 
     return { items, events, channel: ch, poolAgentId: pool.agentId };
@@ -551,6 +685,7 @@ export async function recoverManagedChannelPools(
   db: Db,
   heartbeat: ReturnType<typeof heartbeatService>,
   scope?: ManagedPoolRecoveryScope,
+  signal?: AbortSignal,
 ): Promise<{ recoveredChannels: number; wokenIssueIds: string[]; dispatchedIssueIds: string[] }> {
   const channelIdsToCheck = new Set<string>(scope?.channelIds ?? []);
   const companyIdsToCheck = new Set<string>(scope?.companyIds ?? []);
@@ -617,6 +752,7 @@ export async function recoverManagedChannelPools(
   const dispatchedIssueIds: string[] = [];
 
   for (const ch of poolChannels) {
+    if (signal?.aborted) break;
     const pool = ch.queueConfig?.managedPool;
     if (!pool) continue;
 
@@ -795,6 +931,11 @@ export function createManagedChannelPoolWorker(
         const companyIds = [...pendingCompanyIds];
         const agentTargets = [...pendingAgentTargets.values()];
         const issueTargets = [...pendingIssueTargets.values()];
+        const hasScopedHints =
+          channelIds.length > 0 ||
+          companyIds.length > 0 ||
+          agentTargets.length > 0 ||
+          issueTargets.length > 0;
 
         fullScan = false;
         pendingChannelIds.clear();
@@ -803,19 +944,24 @@ export function createManagedChannelPoolWorker(
         pendingIssueTargets.clear();
 
         try {
-          if (doFull) {
-            await recoverManagedChannelPools(db, heartbeat);
+          if (doFull || !hasScopedHints) {
+            await recoverManagedChannelPools(db, heartbeat, undefined, signal);
           } else {
-            await recoverManagedChannelPools(db, heartbeat, {
-              channelIds,
-              companyIds,
-              agentTargets,
-              issueTargets,
-            });
+            await recoverManagedChannelPools(
+              db,
+              heartbeat,
+              {
+                channelIds,
+                companyIds,
+                agentTargets,
+                issueTargets,
+              },
+              signal,
+            );
           }
         } catch (err) {
           // Restore scope so the coordinator retry covers the interrupted work
-          if (doFull) fullScan = true;
+          if (doFull || !hasScopedHints) fullScan = true;
           for (const id of channelIds) pendingChannelIds.add(id);
           for (const id of companyIds) pendingCompanyIds.add(id);
           for (const t of agentTargets) pendingAgentTargets.set(`${t.companyId}:${t.agentId}`, t);
@@ -825,8 +971,8 @@ export function createManagedChannelPoolWorker(
       },
       hasPending: async (runAllowed = true) => {
         if (!runAllowed) return false;
-        const [pending] = await db
-          .select({ id: channels.id })
+        const candidateChannels = await db
+          .select()
           .from(channels)
           .where(
             and(
@@ -848,36 +994,90 @@ export function createManagedChannelPoolWorker(
                   AND active_i.status IN ('todo', 'in_progress')
                   AND active_i.hidden_at IS NULL
               ) < COALESCE((${channels.queueConfig}->'managedPool'->>'maxConcurrency')::int, 1)`,
-              sql`EXISTS (
-                SELECT 1
-                FROM issues i
-                WHERE i.company_id = ${channels.companyId}
-                  AND i.channel_id = ${channels.id}
-                  AND i.status = 'todo'
-                  AND i.hidden_at IS NULL
-                  AND i.assignee_agent_id IS NULL
-                  AND i.assignee_user_id IS NULL
-                  AND i.claim_token_hash IS NULL
-                  AND i.claim_lease_expires_at IS NULL
-                  AND i.checkout_run_id IS NULL
-                  AND i.execution_run_id IS NULL
-                  AND i.conversation_agent_id IS NULL
-                  AND COALESCE(i.source_trust->>'level', '') <> 'untrusted'
-                  AND COALESCE(i.source_trust->>'disposition', '') <> 'quarantined'
-                  AND NOT EXISTS (
-                    SELECT 1
-                    FROM issue_relations ir
-                    INNER JOIN issues bi ON bi.id = ir.issue_id
-                    WHERE ir.company_id = i.company_id
-                      AND ir.related_issue_id = i.id
-                      AND ir.type = 'blocks'
-                      AND bi.status <> 'done'
-                  )
-              )`,
             ),
-          )
-          .limit(1);
-        return Boolean(pending);
+          );
+
+        if (candidateChannels.length === 0) return false;
+
+        const treeControl = issueTreeControlService(db);
+        for (const ch of candidateChannels) {
+          const pool = ch.queueConfig?.managedPool;
+          if (!pool) continue;
+
+          const [agentRow] = await db
+            .select({
+              id: agents.id,
+              role: agents.role,
+              status: agents.status,
+              permissions: agents.permissions,
+            })
+            .from(agents)
+            .where(
+              and(
+                eq(agents.id, pool.agentId),
+                eq(agents.companyId, ch.companyId),
+                ne(agents.status, "terminated"),
+                ne(agents.status, "paused"),
+              ),
+            )
+            .limit(1);
+          if (!agentRow || !(await isAgentEligibleForChannelPool(db, ch, agentRow))) {
+            continue;
+          }
+
+          const readyRows = await db.execute<{
+            id: string;
+            project_id: string | null;
+            parent_id: string | null;
+            execution_policy: unknown;
+          }>(sql`
+            SELECT i.id, i.project_id, i.parent_id, i.execution_policy
+            FROM issues i
+            WHERE i.company_id = ${ch.companyId}
+              AND i.channel_id = ${ch.id}
+              AND i.status = 'todo'
+              AND i.hidden_at IS NULL
+              AND i.assignee_agent_id IS NULL
+              AND i.assignee_user_id IS NULL
+              AND i.claim_token_hash IS NULL
+              AND i.claim_lease_expires_at IS NULL
+              AND i.checkout_run_id IS NULL
+              AND i.execution_run_id IS NULL
+              AND i.conversation_agent_id IS NULL
+              AND COALESCE(i.source_trust->>'level', '') <> 'untrusted'
+              AND COALESCE(i.source_trust->>'disposition', '') <> 'quarantined'
+              AND NOT EXISTS (
+                SELECT 1
+                FROM issue_relations ir
+                INNER JOIN issues bi ON bi.id = ir.issue_id
+                WHERE ir.company_id = i.company_id
+                  AND ir.related_issue_id = i.id
+                  AND ir.type = 'blocks'
+                  AND bi.status <> 'done'
+              )
+            LIMIT 25
+          `);
+
+          for (const row of readyRows) {
+            const eligible = await isCandidateEligibleForPoolDispatch(
+              db,
+              ch,
+              pool.agentId,
+              {
+                id: row.id,
+                projectId: row.project_id,
+                parentId: row.parent_id,
+                executionPolicy: row.execution_policy,
+              },
+              treeControl,
+            );
+            if (eligible) {
+              return true;
+            }
+          }
+        }
+
+        return false;
       },
     },
   };

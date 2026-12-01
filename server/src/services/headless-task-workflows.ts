@@ -850,8 +850,25 @@ export async function reopenTask(
       });
     }
 
+    const blockerRows = await tx.execute<{ cnt: number }>(sql`
+      SELECT count(*)::int AS cnt
+      FROM issue_relations ir
+      INNER JOIN issues bi ON bi.id = ir.issue_id
+      WHERE ir.company_id = ${issue.companyId}
+        AND ir.related_issue_id = ${issue.id}
+        AND ir.type = 'blocks'
+        AND bi.status <> 'done'
+    `);
+    const hasOpenBlockers = Number(blockerRows[0]?.cnt ?? 0) > 0;
+
     const now = new Date();
-    if (targetStatus === "todo" && !issue.assigneeAgentId && !issue.assigneeUserId && issue.channelId) {
+    if (
+      targetStatus === "todo" &&
+      !hasOpenBlockers &&
+      !issue.assigneeAgentId &&
+      !issue.assigneeUserId &&
+      issue.channelId
+    ) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, issue.channelId);
     }
     const [updated] = await tx
@@ -905,7 +922,12 @@ export async function reopenTask(
     });
     events.push(reopenEvent);
 
-    if (targetStatus === "todo" && !updated!.assigneeAgentId && !updated!.assigneeUserId) {
+    if (
+      targetStatus === "todo" &&
+      !hasOpenBlockers &&
+      !updated!.assigneeAgentId &&
+      !updated!.assigneeUserId
+    ) {
       const readyEvent = await appendBoardEvent(tx, {
         companyId: issue.companyId,
         type: "task.ready",
@@ -932,6 +954,7 @@ export async function reopenTask(
       channelId: updated!.channelId,
       assigneeAgentId: updated!.assigneeAgentId,
       channelPath: targetChannel?.path ?? null,
+      hasOpenBlockers,
     };
   });
 
@@ -939,7 +962,7 @@ export async function reopenTask(
     publishCommittedBoardEvent(ev);
   }
 
-  if (targetStatus === "todo") {
+  if (targetStatus === "todo" && !committed.hasOpenBlockers) {
     if (committed.assigneeAgentId) {
       await wakeAssignedAgent(opts?.heartbeat, {
         issueId: committed.view.id,
