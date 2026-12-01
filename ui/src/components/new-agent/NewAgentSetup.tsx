@@ -214,7 +214,7 @@ function Setup({
       const agent = query.state.data;
       if (!agent || agent.lifecycleError) return false;
       return (agent.pauseReason === "setup" && ["preparing", "pausing"].includes(agent.lifecycleState ?? ""))
-        || (screen === "saved" && !isDot && ["preparing", "verifying", "resuming", "pausing"].includes(agent.lifecycleState ?? "")) ? 1000 : false;
+        || (screen === "saved" && !isDot && ["preparing", "verifying", "resuming", "pausing"].includes(agent.lifecycleState ?? "")) ? 500 : false;
     },
   });
   const created =
@@ -378,6 +378,8 @@ function Setup({
     agent: created,
     environmentId,
     instanceDefaultEnvironmentId: settings.data?.defaultEnvironmentId ?? null,
+    settled: !environmentSaving,
+    holdKey: connectionAdapter ?? adapterType,
   });
   const envKey =
     isKimi ? "KIMI_API_KEY" : SETUP_CREDENTIAL_KEYS[adapterType] ?? providerKeys[provider] ?? "API_KEY";

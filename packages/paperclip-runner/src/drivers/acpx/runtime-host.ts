@@ -20,6 +20,7 @@ import { bindAcpxAgentFiles } from "./agent-files-binding.js";
 import { assertAcpxProfileEnvironment, assertAcpxProfileWorkspace, classifyAcpxProfileError, verifyAcpxProfileInstallation } from "./profile-installation.js";
 import { createAcpxRuntimeSkillLease } from "./runtime-skill-lease.js";
 import { stageManagedGrokCredential } from "./grok-credentials.js";
+import { supportsAcpxCredentialFile, validateCodexAuthDocument } from "./credential-file.js";
 import { stageManagedAntigravityCredential } from "./antigravity-credentials.js";
 import { claudeNativeSkillPrompt } from "./native-skill-prompt.js";
 import { prepareStdioMcpBindings } from "../stdio-mcp.js";
@@ -291,6 +292,7 @@ export interface OpenAcpxRuntimeHostOptions {
   /** Never persisted as session options or recovery identity. */
   clientCapabilities?: Record<string, unknown>;
   runtimeDirectory: string;
+  harnessStateDirectory?: string;
   normalizedSessionId: string;
   workingDirectory: string;
   agent: QualifiedAcpxAgent;
@@ -304,7 +306,7 @@ export interface OpenAcpxRuntimeHostOptions {
   systemInstructions?: string;
   runtimeContext?: NativeRuntimeContextSnapshot | null;
   environment?: NodeJS.ProcessEnv;
-  managedCodexCredentialSourcePath?: string;
+  managedCredentialSourcePath?: string;
   expectedIdentity?: AcpxExpectedSessionIdentity;
   /** Revalidate a pinned recovery workspace through provider admission. */
   assertWorkspaceHeld?: () => void;
@@ -426,6 +428,7 @@ export class AcpxRuntimeHost {
       () =>
         createAcpxRecoveryBinding({
           runtimeDirectory: options.runtimeDirectory,
+          ...(options.harnessStateDirectory === undefined ? {} : { harnessStateDirectory: options.harnessStateDirectory }),
           normalizedSessionId: options.normalizedSessionId,
           workingDirectory: options.workingDirectory,
           profile,
@@ -450,11 +453,11 @@ export class AcpxRuntimeHost {
     }
     options.assertWorkspaceHeld?.();
     if (
-      options.agent !== "codex" &&
-      options.managedCodexCredentialSourcePath !== undefined
+      options.managedCredentialSourcePath !== undefined &&
+      !supportsAcpxCredentialFile(options.agent)
     ) {
       throw new Error(
-        "Managed Codex credentials require the Codex ACPX profile",
+        "Managed credential files require the Codex or Grok ACPX profile",
       );
     }
 
@@ -556,11 +559,15 @@ export class AcpxRuntimeHost {
             const lease = await (dependencies.stageCredential ?? stageManagedCodexCredential)({
               agentHomeDirectory: sandbox.agentHomeDirectory,
               environment: options.environment,
-              sourcePath: options.managedCodexCredentialSourcePath,
+              ...(options.managedCredentialSourcePath === undefined ? {} : {
+                sourcePath: options.managedCredentialSourcePath,
+                validateDocument: validateCodexAuthDocument,
+              }),
             });
             return retainAcpxCredentialRefresh({
               lease, agentHomeDirectory: sandbox.agentHomeDirectory,
-              retainRefresh: () => admissionSucceeded && lease.mode !== "api_key",
+              retainRefresh: () => (admissionSucceeded || options.managedCredentialSourcePath !== undefined) && lease.mode !== "api_key",
+              keepPreviousRefresh: options.managedCredentialSourcePath !== undefined,
             });
           },
           resource: "credential",
@@ -579,7 +586,9 @@ export class AcpxRuntimeHost {
       } else if (options.agent === "grok") {
         credential = await acquireAbortableAdmissionResource({
           signal: options.signal,
-          acquire: () => stageManagedGrokCredential({ agentHomeDirectory: sandbox.agentHomeDirectory, environment: options.environment, retainRefresh: () => admissionSucceeded }),
+          acquire: () => stageManagedGrokCredential({ agentHomeDirectory: sandbox.agentHomeDirectory, environment: options.environment,
+            sourcePath: options.managedCredentialSourcePath,
+            retainRefresh: () => admissionSucceeded || options.managedCredentialSourcePath !== undefined }),
           resource: "credential", releaseLate: (lease) => lease.close(),
           reportFailure: (failure) => dependencies.reportRetainedCleanupFailure(failure),
         });
@@ -629,6 +638,7 @@ export class AcpxRuntimeHost {
       // requires verified provider shutdown in the native executor.
       const agentFiles = ["cursor", "copilot", "pi", "kimi"].includes(options.agent)
         ? bindAcpxAgentFiles(options.runtimeContext, [sandbox.root,
+          ...(sandbox.harnessStateRoot === undefined ? [] : [sandbox.harnessStateRoot]),
           ...(installation.agentServerPackageJsonPath === null ? [] : [dirname(installation.agentServerPackageJsonPath)]),
         ]) : null;
       if (agentFiles) {
