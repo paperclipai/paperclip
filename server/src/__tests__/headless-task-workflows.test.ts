@@ -9,7 +9,9 @@ import {
   it,
   vi,
 } from "vitest";
+import { and, eq } from "drizzle-orm";
 import {
+  activityLog,
   agents,
   companies,
   createDb,
@@ -451,6 +453,50 @@ describeEmbeddedPostgres("headless task workflows, claim filters, and channel ad
     if (secondAfterComplete.kind === "thread") {
       expect(secondAfterComplete.issue.assigneeAgentId).toBe(agentAId);
     }
+
+    // Automatic managedPool assignments must be recorded in activityLog
+    const autoAssignActivity = await db
+      .select()
+      .from(activityLog)
+      .where(
+        and(
+          eq(activityLog.companyId, companyId),
+          eq(activityLog.entityId, firstAssigned.id),
+          eq(activityLog.action, "issue.assigned"),
+        ),
+      );
+    expect(autoAssignActivity.length).toBeGreaterThanOrEqual(1);
+    expect(autoAssignActivity[0]?.actorType).toBe("system");
+
+    // ManagedPool cannot target a non-member agent on a private channel
+    await expect(
+      board.channels.update("sec/private", {
+        managedPool: { agent: "@qa-reviewer", maxConcurrency: 1 },
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+
+    // ManagedPool cannot target a protected agent with blockAssignment
+    const protectedAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: protectedAgentId,
+      companyId,
+      name: "Protected Bot",
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {
+        authorizationPolicy: {
+          protectedAgent: { blockAssignment: true },
+        },
+      },
+    });
+    await expect(
+      board.channels.update("auto/drain", {
+        managedPool: { agent: protectedAgentId, maxConcurrency: 1 },
+      }),
+    ).rejects.toMatchObject({ status: 403 });
   });
 
   it("enforces creator/admin auth on channel admin, blocks cross-channel private dependency leaks, and fences stale cancel tokens", async () => {

@@ -49,8 +49,8 @@ import { authorizationService } from "../services/authorization.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import {
   addChannelMember,
-  dispatchManagedChannelPool,
-  dispatchManagedChannelPoolsForCompletedIssue,
+  dispatchManagedChannelPoolBestEffort,
+  dispatchManagedChannelPoolsForCompletedIssueBestEffort,
   listChannelMembers,
   removeChannelMember,
   updateChannel,
@@ -379,7 +379,7 @@ export function headlessChannelsSchemasRoutes(
         !result.issue.assigneeUserId &&
         result.issue.channelId
       ) {
-        await dispatchManagedChannelPool(db, companyId, result.issue.channelId, {
+        await dispatchManagedChannelPoolBestEffort(db, companyId, result.issue.channelId, {
           heartbeat,
           actor,
         });
@@ -515,7 +515,7 @@ export function headlessChannelsSchemasRoutes(
           ),
         );
         for (const chId of channelIds) {
-          await dispatchManagedChannelPool(db, companyId, chId, {
+          await dispatchManagedChannelPoolBestEffort(db, companyId, chId, {
             heartbeat,
             actor,
           });
@@ -1214,7 +1214,7 @@ export function headlessChannelsSchemasRoutes(
         publishCommittedBoardEvent(evt);
       }
       if (nextStatus === "done") {
-        await dispatchManagedChannelPoolsForCompletedIssue(
+        await dispatchManagedChannelPoolsForCompletedIssueBestEffort(
           db,
           targetIssue.companyId,
           updatedView.id,
@@ -1225,7 +1225,7 @@ export function headlessChannelsSchemasRoutes(
         updatedView.channelId &&
         (nextStatus === "todo" || nextStatus === "cancelled" || nextStatus === "blocked")
       ) {
-        await dispatchManagedChannelPool(
+        await dispatchManagedChannelPoolBestEffort(
           db,
           targetIssue.companyId,
           updatedView.channelId,

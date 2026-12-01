@@ -36,8 +36,8 @@ import {
   mutateTaskDependencies,
 } from "../services/headless-task-dependencies.js";
 import {
-  dispatchManagedChannelPool,
-  dispatchManagedChannelPoolsForCompletedIssue,
+  dispatchManagedChannelPoolBestEffort,
+  dispatchManagedChannelPoolsForCompletedIssueBestEffort,
 } from "../services/headless-channel-admin.js";
 import {
   approveOnIssue,
@@ -329,7 +329,7 @@ export function headlessQueuesEventsRoutes(
       req.header("x-paperclip-claim-token") ?? undefined,
     );
     if (issue.channelId) {
-      await dispatchManagedChannelPool(db, issue.companyId, issue.channelId, {
+      await dispatchManagedChannelPoolBestEffort(db, issue.companyId, issue.channelId, {
         heartbeat,
         actor,
       });
@@ -352,7 +352,7 @@ export function headlessQueuesEventsRoutes(
       req.body,
       req.header("x-paperclip-claim-token") ?? undefined,
     );
-    await dispatchManagedChannelPoolsForCompletedIssue(
+    await dispatchManagedChannelPoolsForCompletedIssueBestEffort(
       db,
       issue.companyId,
       result.id,
@@ -435,7 +435,7 @@ export function headlessQueuesEventsRoutes(
       req.header("x-paperclip-claim-token") ?? undefined,
     );
     if (result.channelId) {
-      await dispatchManagedChannelPool(db, issue.companyId, result.channelId, {
+      await dispatchManagedChannelPoolBestEffort(db, issue.companyId, result.channelId, {
         heartbeat,
         actor,
       });

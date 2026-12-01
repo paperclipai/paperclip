@@ -25,7 +25,7 @@ import {
   resolveAssigneeAgent,
   validateWritableKvLabelsOrThrow,
 } from "./headless-channels.js";
-import { dispatchManagedChannelPool } from "./headless-channel-admin.js";
+import { dispatchManagedChannelPoolBestEffort } from "./headless-channel-admin.js";
 import {
   appendBoardEvent,
   assertIssueChannelScopeAccess,
@@ -37,6 +37,18 @@ import {
 } from "./headless-common.js";
 import { assertSchemaExists } from "./headless-schemas.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
+
+function hasActiveWork(issue: {
+  claimTokenHash: string | null;
+  checkoutRunId: string | null;
+  executionRunId: string | null;
+}): boolean {
+  return (
+    issue.claimTokenHash !== null ||
+    issue.checkoutRunId !== null ||
+    issue.executionRunId !== null
+  );
+}
 
 function activityActorFields(actor: HeadlessActorContext) {
   return {
@@ -155,9 +167,9 @@ export async function assignTask(
       actor,
     );
 
-    if (issue.claimTokenHash !== null && !input.force) {
+    if (hasActiveWork(issue) && !input.force) {
       throw conflict(
-        "Task currently has an active pool lease; pass --force to fence the active worker and reassign",
+        "Task currently has an active lease or execution run; pass --force to fence the active worker and reassign",
         {
           code: "task_claimed",
           claimEpoch: Number(issue.claimEpoch ?? 0),
@@ -178,7 +190,7 @@ export async function assignTask(
     }
 
     const now = new Date();
-    const clearingLease = issue.claimTokenHash !== null;
+    const clearingLease = hasActiveWork(issue);
     const shouldPromoteBacklog =
       resolvedAgentId !== null && issue.status === "backlog" && !input.keepStatus;
     const shouldReturnLeasedToTodo =
@@ -209,6 +221,8 @@ export async function assignTask(
               claimHolderAgentId: null,
               claimHolderUserId: null,
               claimHolderProfile: null,
+              checkoutRunId: null,
+              executionRunId: null,
             }
           : {}),
         updatedAt: now,
@@ -307,7 +321,7 @@ export async function assignTask(
     committed.nextStatus === "todo" &&
     committed.channelId
   ) {
-    await dispatchManagedChannelPool(db, actor.companyId, committed.channelId, {
+    await dispatchManagedChannelPoolBestEffort(db, actor.companyId, committed.channelId, {
       heartbeat: opts?.heartbeat,
       actor,
     });
@@ -387,6 +401,11 @@ export async function handoffTask(
           status: issue.status,
         });
       }
+    } else if (issue.checkoutRunId !== null || issue.executionRunId !== null) {
+      throw conflict("Task currently has an active execution run", {
+        code: "task_claimed",
+        status: issue.status,
+      });
     } else if (token !== undefined || !epochMatches) {
       throw conflict("claim_lost", {
         code: "claim_lost",
@@ -606,7 +625,7 @@ export async function handoffTask(
     committed.nextStatus === "todo" &&
     committed.channelId
   ) {
-    await dispatchManagedChannelPool(db, actor.companyId, committed.channelId, {
+    await dispatchManagedChannelPoolBestEffort(db, actor.companyId, committed.channelId, {
       heartbeat: opts?.heartbeat,
       actor,
     });
@@ -653,6 +672,7 @@ export async function cancelTask(
     );
 
     const hadActiveLease = issue.claimTokenHash !== null;
+    const hadActiveRun = issue.checkoutRunId !== null || issue.executionRunId !== null;
     const epochMatches =
       input.claimEpoch === undefined || Number(issue.claimEpoch ?? 0) === input.claimEpoch;
     if (!input.force) {
@@ -666,6 +686,14 @@ export async function cancelTask(
             },
           );
         }
+      } else if (hadActiveRun) {
+        throw conflict(
+          "Task has an active execution run; pass --force to cancel anyway",
+          {
+            code: "task_claimed",
+            status: issue.status,
+          },
+        );
       } else if (token !== undefined || !epochMatches) {
         throw conflict("claim_lost", {
           code: "claim_lost",
@@ -676,7 +704,8 @@ export async function cancelTask(
     }
 
     const now = new Date();
-    if (hadActiveLease) {
+    const clearingActiveWork = hadActiveLease || hadActiveRun;
+    if (clearingActiveWork) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
     }
     if (issue.channelId) {
@@ -688,7 +717,7 @@ export async function cancelTask(
       .set({
         status: "cancelled",
         cancelledAt: now,
-        ...(hadActiveLease
+        ...(clearingActiveWork
           ? {
               claimEpoch: Number(issue.claimEpoch ?? 0) + 1,
               claimTokenHash: null,
@@ -697,6 +726,8 @@ export async function cancelTask(
               claimHolderAgentId: null,
               claimHolderUserId: null,
               claimHolderProfile: null,
+              checkoutRunId: null,
+              executionRunId: null,
             }
           : {}),
         updatedAt: now,
@@ -783,8 +814,9 @@ export async function reopenTask(
       actor,
     );
 
-    if (issue.claimTokenHash !== null) {
-      throw conflict("Cannot reopen a task that currently holds an active lease", {
+    const isTerminal = issue.status === "done" || issue.status === "cancelled";
+    if (issue.claimTokenHash !== null || (!isTerminal && hasActiveWork(issue))) {
+      throw conflict("Cannot reopen a task that currently holds an active lease or run", {
         code: "task_claimed",
         status: issue.status,
       });
@@ -828,6 +860,8 @@ export async function reopenTask(
         status: targetStatus,
         completedAt: null,
         cancelledAt: null,
+        checkoutRunId: null,
+        executionRunId: null,
         updatedAt: now,
       })
       .where(eq(issues.id, issue.id))
@@ -915,7 +949,7 @@ export async function reopenTask(
         channelPath: committed.channelPath,
       });
     } else if (committed.channelId) {
-      await dispatchManagedChannelPool(db, actor.companyId, committed.channelId, {
+      await dispatchManagedChannelPoolBestEffort(db, actor.companyId, committed.channelId, {
         heartbeat: opts?.heartbeat,
         actor,
       });

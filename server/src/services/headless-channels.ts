@@ -62,6 +62,7 @@ import {
   publishActivity,
   type ActivityPublication,
 } from "./activity-log.js";
+import { assertCanConfigureManagedPool } from "./headless-managed-pool.js";
 import {
   appendBoardEvent,
   assertChannelAccess,
@@ -426,6 +427,20 @@ export async function ensureChannel(
     visibility = "private";
   }
 
+  if (validatedQueueConfig?.managedPool) {
+    await assertCanConfigureManagedPool(
+      dbOrTx,
+      companyId,
+      {
+        visibility: visibility ?? "open",
+        createdByAgentId: actor.agentId,
+        defaultProjectId: resolvedDefaultProjectId ?? null,
+      },
+      validatedQueueConfig.managedPool.agentId,
+      actor,
+    );
+  }
+
   const now = new Date();
   const [inserted] = await dbOrTx
     .insert(channels)
@@ -545,6 +560,24 @@ export async function ensureChannel(
     }
     if (!canManage) {
       throw forbidden("Only the channel creator or a company admin can update channel settings");
+    }
+
+    if (updates.queueConfig?.managedPool) {
+      await assertCanConfigureManagedPool(
+        dbOrTx,
+        companyId,
+        {
+          id: existing.id,
+          visibility: updates.visibility ?? existing.visibility,
+          createdByAgentId: existing.createdByAgentId,
+          defaultProjectId:
+            updates.defaultProjectId !== undefined
+              ? updates.defaultProjectId
+              : existing.defaultProjectId,
+        },
+        updates.queueConfig.managedPool.agentId,
+        actor,
+      );
     }
 
     updates.updatedAt = new Date();
