@@ -12,6 +12,7 @@ import {
   issueWorkProducts,
   labels,
   projects,
+  toolActionRequests,
 } from "@paperclipai/db";
 import {
   BUILT_IN_COMPANY_SCHEMAS,
@@ -36,6 +37,8 @@ import {
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
+import { listIssueDependencyReadinessMap } from "./issues.js";
+import { assertRequiredQualityReviewComplete } from "./required-quality-review.js";
 import {
   validateSchemaBlocks,
 } from "./headless-schemas.js";
@@ -370,22 +373,16 @@ export async function claimTask(
           });
         }
 
-        const [unresolvedBlocker] = await tx
-          .select({ id: issueRelations.id })
-          .from(issueRelations)
-          .innerJoin(issues, eq(issueRelations.issueId, issues.id))
-          .where(
-            and(
-              eq(issueRelations.companyId, companyId),
-              eq(issueRelations.relatedIssueId, fresh.id),
-              eq(issueRelations.type, "blocks"),
-              ne(issues.status, "done"),
-              ne(issues.status, "cancelled"),
-            ),
+        const readiness = (
+          await listIssueDependencyReadinessMap(
+            tx as unknown as Db,
+            companyId,
+            [fresh.id],
+            false,
           )
-          .limit(1);
+        ).get(fresh.id);
 
-        if (unresolvedBlocker) {
+        if (readiness && !readiness.isDependencyReady) {
           throw conflict("task_not_claimable", {
             code: "task_not_claimable",
             status: fresh.status,
@@ -494,7 +491,7 @@ export async function claimTask(
             WHERE ir.company_id = i.company_id
               AND ir.related_issue_id = i.id
               AND ir.type = 'blocks'
-              AND bi.status NOT IN ('done', 'cancelled')
+              AND bi.status <> 'done'
           )`,
           sql`NOT EXISTS (
             WITH RECURSIVE tree_anc(id, parent_id, depth) AS (
@@ -572,25 +569,55 @@ export async function claimTask(
               ELSE 4
             END ASC, i.created_at ASC`;
 
-        const candidateRows = await tx.execute<{ id: string }>(sql`
-          SELECT i.id
-          FROM issues i
-          WHERE ${sql.join(conditions, sql` AND `)}
-          ORDER BY ${orderClause}
-          LIMIT 1
-          FOR UPDATE OF i SKIP LOCKED
-        `);
+        const skippedCandidateIds: string[] = [];
+        let fresh: typeof issues.$inferSelect | undefined;
+        while (true) {
+          const loopConditions =
+            skippedCandidateIds.length > 0
+              ? [
+                  ...conditions,
+                  sql`i.id NOT IN (${sql.join(
+                    skippedCandidateIds.map((id) => sql`${id}`),
+                    sql`, `,
+                  )})`,
+                ]
+              : conditions;
 
-        const candidateId = candidateRows[0]?.id;
-        if (!candidateId) {
-          return null;
+          const candidateRows = await tx.execute<{ id: string }>(sql`
+            SELECT i.id
+            FROM issues i
+            WHERE ${sql.join(loopConditions, sql` AND `)}
+            ORDER BY ${orderClause}
+            LIMIT 1
+            FOR UPDATE OF i SKIP LOCKED
+          `);
+
+          const candidateId = candidateRows[0]?.id;
+          if (!candidateId) {
+            return null;
+          }
+
+          const readiness = (
+            await listIssueDependencyReadinessMap(
+              tx as unknown as Db,
+              companyId,
+              [candidateId],
+              false,
+            )
+          ).get(candidateId);
+          if (readiness && !readiness.isDependencyReady) {
+            skippedCandidateIds.push(candidateId);
+            continue;
+          }
+
+          const [candidate] = await tx
+            .select()
+            .from(issues)
+            .where(eq(issues.id, candidateId));
+          if (!candidate) return null;
+          fresh = candidate;
+          break;
         }
-
-        const [fresh] = await tx
-          .select()
-          .from(issues)
-          .where(eq(issues.id, candidateId));
-        if (!fresh) return null;
 
         lockedIssue = fresh;
         targetChannel = fresh.channelId
@@ -1014,6 +1041,30 @@ export async function completeTaskClaim(
       });
     }
 
+    await assertRequiredQualityReviewComplete(tx as unknown as Db, issue, true);
+    if (actor.agentId) {
+      const [pendingToolReview] = await tx
+        .select({ id: toolActionRequests.id })
+        .from(toolActionRequests)
+        .where(
+          and(
+            eq(toolActionRequests.companyId, issue.companyId),
+            eq(toolActionRequests.issueId, issue.id),
+            inArray(toolActionRequests.status, ["pending", "approved", "executing"]),
+          ),
+        )
+        .limit(1);
+      if (pendingToolReview) {
+        throw conflict(
+          "This task is waiting for a connection review. Finish unrelated work, then yield in_review without retrying the governed call.",
+          {
+            code: "tool_review_pending",
+            actionRequestId: pendingToolReview.id,
+          },
+        );
+      }
+    }
+
     if (
       issue.resultSchemaRef &&
       input.resultSchema &&
@@ -1219,23 +1270,16 @@ export async function completeTaskClaim(
           : [];
       const depChannelMap = new Map(depChannelRows.map((c) => [c.id, c.path]));
 
-      for (const dep of dependentRows) {
-        const [remainingBlocker] = await tx
-          .select({ id: issueRelations.id })
-          .from(issueRelations)
-          .innerJoin(issues, eq(issueRelations.issueId, issues.id))
-          .where(
-            and(
-              eq(issueRelations.companyId, issue.companyId),
-              eq(issueRelations.relatedIssueId, dep.id),
-              eq(issueRelations.type, "blocks"),
-              ne(issues.status, "done"),
-              ne(issues.status, "cancelled"),
-            ),
-          )
-          .limit(1);
+      const dependentReadinessMap = await listIssueDependencyReadinessMap(
+        tx as unknown as Db,
+        issue.companyId,
+        dependentRows.map((d) => d.id),
+        false,
+      );
 
-        if (!remainingBlocker) {
+      for (const dep of dependentRows) {
+        const depReadiness = dependentReadinessMap.get(dep.id);
+        if (!depReadiness || depReadiness.isDependencyReady) {
           const depChannelPath = dep.channelId
             ? depChannelMap.get(dep.channelId) ?? null
             : null;

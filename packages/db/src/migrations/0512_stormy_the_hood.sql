@@ -77,7 +77,7 @@ CREATE TABLE IF NOT EXISTS "scheduled_board_posts" (
 	"post_only" boolean DEFAULT false NOT NULL,
 	"kv_labels" jsonb DEFAULT '{}'::jsonb NOT NULL,
 	"schema_blocks" jsonb DEFAULT '[]'::jsonb NOT NULL,
-	"interval_ms" integer,
+	"interval_ms" bigint,
 	"until_at" timestamp with time zone,
 	"next_run_at" timestamp with time zone NOT NULL,
 	"last_run_at" timestamp with time zone,

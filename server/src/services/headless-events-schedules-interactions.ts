@@ -10,7 +10,6 @@ import {
   companies,
   issueComments,
   issueLabels,
-  issueRelations,
   issues,
   issueThreadInteractions,
   labels,
@@ -52,6 +51,7 @@ import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { ensureChannel } from "./headless-channels.js";
 import { heartbeatService } from "./heartbeat.js";
+import { listIssueDependencyReadinessMap } from "./issues.js";
 import { logger } from "../middleware/logger.js";
 import {
   allowsUnchanneledScope,
@@ -1007,22 +1007,16 @@ async function resolveInteractionOnIssue(
         )
         .limit(1);
 
-      const [unresolvedBlocker] = await tx
-        .select({ id: issueRelations.id })
-        .from(issueRelations)
-        .innerJoin(issues, eq(issueRelations.issueId, issues.id))
-        .where(
-          and(
-            eq(issueRelations.companyId, issue.companyId),
-            eq(issueRelations.relatedIssueId, issue.id),
-            eq(issueRelations.type, "blocks"),
-            ne(issues.status, "done"),
-            ne(issues.status, "cancelled"),
-          ),
+      const readiness = (
+        await listIssueDependencyReadinessMap(
+          tx as unknown as Db,
+          issue.companyId,
+          [issue.id],
+          false,
         )
-        .limit(1);
+      ).get(issue.id);
 
-      if (!otherPending && !unresolvedBlocker) {
+      if (!otherPending && (!readiness || readiness.isDependencyReady)) {
         await tx
           .update(issues)
           .set({

@@ -316,6 +316,7 @@ export async function executeTasksRun(
     PAPERCLIP_CLAIM_EPOCH: String(claimed.claimEpoch),
     PAPERCLIP_API_URL: resolved.apiBase,
     PAPERCLIP_COMPANY_ID: claimed.task.companyId,
+    ...(resolved.apiKey ? { PAPERCLIP_API_KEY: resolved.apiKey } : {}),
     PAPERCLIP_PROFILE: resolved.profile ?? "",
   };
 
@@ -387,11 +388,14 @@ export async function executeTasksRun(
             { method: "GET" },
           );
           const issue = "issue" in detail ? detail.issue : detail;
+          const interactions = "interactions" in detail ? detail.interactions : [];
+          const hasPendingInteraction = interactions.some(
+            (item) => item.status === "pending",
+          );
           if (
-            issue.status === "done" ||
-            issue.status === "in_review" ||
-            issue.status === "blocked" ||
-            issue.status === "cancelled"
+            (issue.status === "done" && issue.claimEpoch === currentEpoch) ||
+            ((issue.status === "blocked" || issue.status === "in_review") &&
+              hasPendingInteraction)
           ) {
             childAlreadySettled = true;
           }

@@ -649,4 +649,84 @@ describe("@paperclipai/sdk", () => {
     expect(event?.cursor).toBe("evt_18");
     expect(seenAfterParams).toEqual([null, "evt_17"]);
   });
+
+  it("loads fallback board credential from auth.json for matching apiBase unless apiBase came from repo-local config", async () => {
+    const homeDir = mkdtempSync(join(tmpdir(), "paperclip-sdk-authjson-"));
+    const repoDir = mkdtempSync(join(tmpdir(), "paperclip-sdk-authrepo-"));
+    const prevHome = process.env.PAPERCLIP_HOME;
+    const prevAuthStore = process.env.PAPERCLIP_AUTH_STORE;
+    const prevCtx = process.env.PAPERCLIP_CONTEXT;
+    const prevKey = process.env.PAPERCLIP_API_KEY;
+    const prevUrl = process.env.PAPERCLIP_API_URL;
+    const prevCwd = process.cwd();
+    try {
+      delete process.env.PAPERCLIP_HOME;
+      delete process.env.PAPERCLIP_AUTH_STORE;
+      delete process.env.PAPERCLIP_CONTEXT;
+      delete process.env.PAPERCLIP_API_KEY;
+      delete process.env.PAPERCLIP_API_URL;
+
+      mkdirSync(join(homeDir, ".paperclip"), { recursive: true });
+      const mem = createInMemoryPaperclipBackend({
+        agentIdentityPolicy: "delegated_profiles",
+      });
+      mem.seedBoardToken({ token: "brd_from_auth_json", userId: "user-auth-json" });
+
+      writeFileSync(
+        join(homeDir, ".paperclip", "auth.json"),
+        JSON.stringify({
+          version: 1,
+          credentials: {
+            "http://127.0.0.1:49992": {
+              apiBase: "http://127.0.0.1:49992",
+              token: "brd_from_auth_json",
+              createdAt: "2026-01-01T00:00:00.000Z",
+              updatedAt: "2026-01-01T00:00:00.000Z",
+            },
+          },
+        }),
+      );
+
+      // Direct apiBase uses ~/.paperclip/auth.json fallback
+      const authed = paperclip({
+        apiBase: "http://127.0.0.1:49992/",
+        company: mem.companyId,
+        homeDir,
+        fetch: mem.fetch,
+      });
+      const who = await authed.as("worker-auth").whoami();
+      expect(who.principalType).toBe("user");
+      expect(who.userId).toBe("user-auth-json");
+      expect(who.actorProfile).toBe("worker-auth");
+
+      // Repo-local apiBase refuses to send stored auth.json token silently
+      mkdirSync(join(repoDir, ".git"));
+      writeFileSync(
+        join(repoDir, ".paperclip.json"),
+        JSON.stringify({ apiBase: "http://127.0.0.1:49992", companyId: mem.companyId }),
+      );
+      process.chdir(repoDir);
+      process.env.PAPERCLIP_AUTH_STORE = join(homeDir, ".paperclip", "auth.json");
+
+      const untrustedRepoClient = paperclip({ fetch: mem.fetch });
+      await expect(untrustedRepoClient.whoami()).rejects.toMatchObject({
+        status: 401,
+        code: "unauthorized",
+      });
+    } finally {
+      process.chdir(prevCwd);
+      if (prevHome === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = prevHome;
+      if (prevAuthStore === undefined) delete process.env.PAPERCLIP_AUTH_STORE;
+      else process.env.PAPERCLIP_AUTH_STORE = prevAuthStore;
+      if (prevCtx === undefined) delete process.env.PAPERCLIP_CONTEXT;
+      else process.env.PAPERCLIP_CONTEXT = prevCtx;
+      if (prevKey === undefined) delete process.env.PAPERCLIP_API_KEY;
+      else process.env.PAPERCLIP_API_KEY = prevKey;
+      if (prevUrl === undefined) delete process.env.PAPERCLIP_API_URL;
+      else process.env.PAPERCLIP_API_URL = prevUrl;
+      rmSync(homeDir, { recursive: true, force: true });
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });

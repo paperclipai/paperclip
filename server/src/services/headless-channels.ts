@@ -9,7 +9,6 @@ import {
   isNull,
   like,
   ne,
-  notInArray,
   or,
   sql,
   type SQL,
@@ -25,7 +24,6 @@ import {
   companyMemberships,
   issueComments,
   issueLabels,
-  issueRelations,
   issues,
   labels,
   projects,
@@ -88,6 +86,7 @@ import {
   formatBlocksAsFencedJson,
   validateSchemaBlocks,
 } from "./headless-schemas.js";
+import { listIssueDependencyReadinessMap } from "./issues.js";
 
 const DEFAULT_TAG_LABEL_COLOR = "#64748b";
 
@@ -644,22 +643,16 @@ export async function buildChannelViews(
 
   const blockedIssueIds = new Set<string>();
   if (candidateReadyIds.length > 0) {
-    const blockerEdges = await dbOrTx
-      .select({
-        blockedIssueId: issueRelations.relatedIssueId,
-      })
-      .from(issueRelations)
-      .innerJoin(issues, eq(issueRelations.issueId, issues.id))
-      .where(
-        and(
-          eq(issueRelations.companyId, companyId),
-          eq(issueRelations.type, "blocks"),
-          inArray(issueRelations.relatedIssueId, candidateReadyIds),
-          notInArray(issues.status, ["done", "cancelled"]),
-        ),
-      );
-    for (const edge of blockerEdges) {
-      blockedIssueIds.add(edge.blockedIssueId);
+    const readinessMap = await listIssueDependencyReadinessMap(
+      dbOrTx as unknown as Db,
+      companyId,
+      candidateReadyIds,
+      false,
+    );
+    for (const [issueId, readiness] of readinessMap) {
+      if (!readiness.isDependencyReady) {
+        blockedIssueIds.add(issueId);
+      }
     }
   }
 

@@ -10,7 +10,6 @@ import {
   channels,
   companies,
   issueLabels,
-  issueRelations,
   issues,
   labels,
   projects,
@@ -43,6 +42,7 @@ import {
   type AuthorizationActor,
 } from "./authorization.js";
 import { publishLiveEvent } from "./live-events.js";
+import { listIssueDependencyReadinessMap } from "./issues.js";
 
 export type DbOrTx = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -1023,7 +1023,7 @@ export async function loadHeadlessIssueViews(
   );
   const companyId = issueRows[0]!.companyId;
 
-  const [channelRows, labelRows, blockerRows, latestEvents, fallbackCursor] =
+  const [channelRows, labelRows, readinessMap, latestEvents, fallbackCursor] =
     await Promise.all([
       channelIds.length > 0
         ? dbOrTx
@@ -1039,21 +1039,7 @@ export async function loadHeadlessIssueViews(
         .from(issueLabels)
         .innerJoin(labels, eq(issueLabels.labelId, labels.id))
         .where(inArray(issueLabels.issueId, issueIds)),
-      dbOrTx
-        .select({
-          blockedIssueId: issueRelations.relatedIssueId,
-          blockerIssueId: issueRelations.issueId,
-          blockerStatus: issues.status,
-        })
-        .from(issueRelations)
-        .innerJoin(issues, eq(issueRelations.issueId, issues.id))
-        .where(
-          and(
-            eq(issueRelations.companyId, companyId),
-            eq(issueRelations.type, "blocks"),
-            inArray(issueRelations.relatedIssueId, issueIds),
-          ),
-        ),
+      listIssueDependencyReadinessMap(dbOrTx as unknown as Db, companyId, issueIds, false),
       explicitCursor
         ? Promise.resolve([])
         : dbOrTx
@@ -1082,13 +1068,10 @@ export async function loadHeadlessIssueViews(
     tagMap.set(row.issueId, arr);
   }
   const blockerMap = new Map<string, string[]>();
-  for (const row of blockerRows) {
-    if (row.blockerStatus === "done" || row.blockerStatus === "cancelled") {
-      continue;
+  for (const [issueId, readiness] of readinessMap) {
+    if (readiness.unresolvedBlockerIssueIds.length > 0) {
+      blockerMap.set(issueId, readiness.unresolvedBlockerIssueIds);
     }
-    const arr = blockerMap.get(row.blockedIssueId) ?? [];
-    arr.push(row.blockerIssueId);
-    blockerMap.set(row.blockedIssueId, arr);
   }
   const seqMap = new Map<string, number>();
   for (const row of latestEvents) {

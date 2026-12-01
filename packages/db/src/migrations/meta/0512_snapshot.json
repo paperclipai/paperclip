@@ -36184,7 +36184,7 @@
         },
         "interval_ms": {
           "name": "interval_ms",
-          "type": "integer",
+          "type": "bigint",
           "primaryKey": false,
           "notNull": false
         },

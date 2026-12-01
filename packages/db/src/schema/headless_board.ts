@@ -1,6 +1,7 @@
 import type { BoardEventType, SchemaBlock } from "@paperclipai/shared";
 import { sql } from "drizzle-orm";
 import {
+  bigint,
   bigserial,
   boolean,
   check,
@@ -88,7 +89,7 @@ export const scheduledBoardPosts = pgTable(
       .notNull()
       .default({}),
     schemaBlocks: jsonb("schema_blocks").$type<SchemaBlock[]>().notNull().default([]),
-    intervalMs: integer("interval_ms"),
+    intervalMs: bigint("interval_ms", { mode: "number" }),
     untilAt: timestamp("until_at", { withTimezone: true }),
     nextRunAt: timestamp("next_run_at", { withTimezone: true }).notNull(),
     lastRunAt: timestamp("last_run_at", { withTimezone: true }),

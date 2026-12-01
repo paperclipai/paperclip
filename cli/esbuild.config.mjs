@@ -76,7 +76,9 @@ export function emitSdkTypes() {
   cpSync(resolve(sharedDist, "constants.d.ts"), resolve(sdkTypesDir, "constants.d.ts"));
   cpSync(resolve(sharedDist, "headless"), resolve(sdkTypesDir, "headless"), {
     recursive: true,
-    filter: (src) => statSync(src).isDirectory() || src.endsWith(".d.ts"),
+    filter: (src) =>
+      statSync(src).isDirectory() ||
+      (src.endsWith(".d.ts") && !src.endsWith(".test.d.ts")),
   });
   for (const name of ["client.d.ts", "env.d.ts", "lite.d.ts", "sse.d.ts", "types.d.ts"]) {
     cpSync(resolve(sharedDist, "sdk", name), resolve(sdkTypesDir, "sdk", name));

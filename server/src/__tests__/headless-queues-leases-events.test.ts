@@ -1317,4 +1317,135 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
       await new Promise<void>((resolve) => authSrv.close(() => resolve()));
     }
   });
+
+  it("10. enforces completion gates, cancelled-blocker holds, 30d schedule intervalMs, and browser-path interaction.resolved events", async () => {
+    const { company, channel } = await seedCompanyAndChannel("gates-bigint-events");
+
+    // 1. Cancelled blocker keeps dependent unready across explicit claim and pool claim
+    const cancelledBlocker = await seedTask(company.id, company.issuePrefix, {
+      title: "Cancelled blocker",
+      channelId: channel.id,
+      status: "cancelled",
+    });
+    const gatedDep = await seedTask(company.id, company.issuePrefix, {
+      title: "Dependent held by cancelled blocker",
+      channelId: channel.id,
+    });
+    await db.insert(issueRelations).values({
+      companyId: company.id,
+      issueId: cancelledBlocker.id,
+      relatedIssueId: gatedDep.id,
+      type: "blocks",
+    });
+    const claimBlocked = await fetch(
+      `${baseUrl}/api/companies/${company.id}/tasks/claim`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ issueId: gatedDep.id }),
+      },
+    );
+    expect(claimBlocked.status).toBe(409);
+    const poolBlocked = await fetch(
+      `${baseUrl}/api/companies/${company.id}/tasks/claim`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ channel: channel.path, wait: 0 }),
+      },
+    );
+    expect(poolBlocked.status).toBe(204);
+
+    // 2. completeTaskClaim enforces requiredQualityReview gate
+    const qrTask = await seedTask(company.id, company.issuePrefix, {
+      title: "Quality review gated task",
+      channelId: channel.id,
+    });
+    await db
+      .update(issues)
+      .set({
+        executionPolicy: {
+          requiredQualityReview: {
+            version: 1,
+            deliverables: [{ key: "report", label: "Report" }],
+          },
+        },
+      })
+      .where(eq(issues.id, qrTask.id));
+    const qrClaimRes = await fetch(
+      `${baseUrl}/api/companies/${company.id}/tasks/claim`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ issueId: qrTask.id }),
+      },
+    );
+    expect(qrClaimRes.status).toBe(200);
+    const qrClaim = (await qrClaimRes.json()) as TaskClaimView;
+    const blockedComplete = await fetch(
+      `${baseUrl}/api/issues/${qrTask.id}/claim/complete`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-paperclip-claim-token": qrClaim.claimToken,
+        },
+        body: JSON.stringify({ claimEpoch: qrClaim.claimEpoch }),
+      },
+    );
+    expect(blockedComplete.status).toBe(422);
+    expect(((await blockedComplete.json()) as { code: string }).code).toBe(
+      "required_quality_review_incomplete",
+    );
+
+    // 3. Long recurrence intervals (> int32 max ms) persist in scheduled_board_posts.interval_ms
+    const sched30dRes = await fetch(
+      `${baseUrl}/api/companies/${company.id}/schedules`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          target: channel.path,
+          message: "Monthly audit",
+          every: "30d",
+        }),
+      },
+    );
+    expect(sched30dRes.status).toBe(201);
+    const sched30d = (await sched30dRes.json()) as ScheduleView;
+    expect(sched30d.intervalMs).toBe(2_592_000_000);
+
+    // 4. Web UI / service-path interaction resolution emits interaction.resolved board event
+    const askRes = await fetch(
+      `${baseUrl}/api/issues/${qrTask.id}/ask`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-paperclip-claim-token": qrClaim.claimToken,
+        },
+        body: JSON.stringify({
+          question: "Approve rollout?",
+          choices: ["yes", "no"],
+          claimToken: qrClaim.claimToken,
+        }),
+      },
+    );
+    expect(askRes.status).toBe(200);
+    const askView = (await askRes.json()) as InteractionView;
+    const waitEvPromise = fetch(
+      `${baseUrl}/api/companies/${company.id}/events/wait?issueId=${qrTask.id}&event=interaction.resolved&after=${askView.cursor}&timeoutMs=3000`,
+    );
+    await issueThreadInteractionService(db).answerQuestions(
+      { id: qrTask.id, companyId: company.id, status: "blocked" },
+      askView.id,
+      { answers: [{ questionId: "q1", optionIds: ["opt_1"] }] },
+      { userId: "board-user" },
+    );
+    const waitEvRes = await waitEvPromise;
+    expect(waitEvRes.status).toBe(200);
+    const resolvedEv = (await waitEvRes.json()) as BoardEventView;
+    expect(resolvedEv.type).toBe("interaction.resolved");
+    expect(resolvedEv.payload.interactionId).toBe(askView.id);
+  });
 });

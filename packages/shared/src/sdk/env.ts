@@ -201,6 +201,69 @@ export function readTrustedContext(homeDirOverride?: string): StoredContextConfi
   );
 }
 
+interface StoredBoardAuthFile {
+  credentials?: Record<
+    string,
+    {
+      apiBase?: unknown;
+      token?: unknown;
+    }
+  >;
+}
+
+function normalizeStoreApiBase(apiBase: string): string {
+  return apiBase.trim().replace(/\/+$/, "");
+}
+
+export function readStoredBoardAuthToken(
+  apiBase: string,
+  homeDirOverride?: string,
+): string | undefined {
+  if (!isNodeRuntime() || !apiBase.trim()) return undefined;
+  const os = getNodeBuiltin<NodeOsLike>("os");
+  const path = getNodeBuiltin<NodePathLike>("path");
+  if (!os || !path) return undefined;
+
+  let authPath: string | null = null;
+  if (homeDirOverride !== undefined) {
+    if (!homeDirOverride) return undefined;
+    authPath = path.join(homeDirOverride, ".paperclip", "auth.json");
+  } else {
+    const envAuthStore = process.env?.PAPERCLIP_AUTH_STORE?.trim();
+    if (envAuthStore) {
+      authPath = path.resolve(envAuthStore);
+    } else {
+      const envHome = process.env?.PAPERCLIP_HOME?.trim();
+      if (envHome) {
+        authPath = path.join(path.resolve(envHome), "auth.json");
+      } else {
+        const home = os.homedir();
+        if (!home) return undefined;
+        authPath = path.join(home, ".paperclip", "auth.json");
+      }
+    }
+  }
+
+  const parsed = readJsonFileSync<StoredBoardAuthFile>(authPath);
+  const credentials = parsed?.credentials;
+  if (!credentials || typeof credentials !== "object") return undefined;
+
+  const targetBase = normalizeStoreApiBase(apiBase);
+  for (const [key, entry] of Object.entries(credentials)) {
+    if (!entry || typeof entry !== "object") continue;
+    const token = typeof entry.token === "string" && entry.token.trim() ? entry.token.trim() : undefined;
+    if (!token) continue;
+    const entryBase =
+      typeof entry.apiBase === "string" && entry.apiBase.trim()
+        ? normalizeStoreApiBase(entry.apiBase)
+        : normalizeStoreApiBase(key);
+    if (entryBase === targetBase) {
+      return token;
+    }
+  }
+  return undefined;
+}
+
 export function readStoredContext(homeDirOverride?: string): StoredContextConfig | null {
   if (!isNodeRuntime()) return null;
   const fs = getNodeBuiltin<NodeFsLike>("fs");

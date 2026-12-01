@@ -53,6 +53,7 @@ import {
 } from "../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
+import { listIssueDependencyReadinessMap } from "../services/issues.js";
 import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
 import {
   buildChannelViews,
@@ -1027,20 +1028,15 @@ export function headlessChannelsSchemasRoutes(
           lastCursor = createdEvt.cursor;
 
           if (!saved!.assigneeAgentId && !saved!.assigneeUserId) {
-            const [openBlocker] = await tx
-              .select({ id: issueRelations.id })
-              .from(issueRelations)
-              .innerJoin(issues, eq(issueRelations.issueId, issues.id))
-              .where(
-                and(
-                  eq(issueRelations.companyId, locked.companyId),
-                  eq(issueRelations.type, "blocks"),
-                  eq(issueRelations.relatedIssueId, locked.id),
-                  notInArray(issues.status, ["done", "cancelled"]),
-                ),
+            const readiness = (
+              await listIssueDependencyReadinessMap(
+                tx as unknown as Db,
+                locked.companyId,
+                [locked.id],
+                false,
               )
-              .limit(1);
-            if (!openBlocker) {
+            ).get(locked.id);
+            if (!readiness || readiness.isDependencyReady) {
               const readyEvt = await appendBoardEvent(tx, {
                 companyId: locked.companyId,
                 type: "task.ready",
@@ -1272,7 +1268,7 @@ export function headlessChannelsSchemasRoutes(
             WHERE ir.company_id = ${issues.companyId}
               AND ir.related_issue_id = ${issues.id}
               AND ir.type = 'blocks'
-              AND bi.status NOT IN ('done', 'cancelled')
+              AND bi.status <> 'done'
           )`,
         );
       }
@@ -1325,12 +1321,25 @@ export function headlessChannelsSchemasRoutes(
 
       const snapshotCursor = await getLatestCompanyEventCursor(db, companyId);
 
-      const candidateRows = await db
+      const rawCandidateRows = await db
         .select()
         .from(issues)
         .where(and(...conditions))
         .orderBy(desc(issues.createdAt), desc(issues.id))
         .limit(limit);
+
+      let candidateRows = rawCandidateRows;
+      if (readyFilter && rawCandidateRows.length > 0) {
+        const readinessMap = await listIssueDependencyReadinessMap(
+          db,
+          companyId,
+          rawCandidateRows.map((row) => row.id),
+          false,
+        );
+        candidateRows = rawCandidateRows.filter(
+          (row) => readinessMap.get(row.id)?.isDependencyReady !== false,
+        );
+      }
 
       const items = await loadHeadlessIssueViews(db, candidateRows);
       res.json({ items, cursor: snapshotCursor });

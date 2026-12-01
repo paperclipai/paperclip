@@ -722,6 +722,14 @@ export function createInMemoryPaperclipBackend(
     bodyEpoch: number | undefined,
   ): Response | null => {
     expireLeases();
+    if (issue.status !== "in_progress") {
+      return errorResponse(
+        409,
+        "claim_lost",
+        "Task is no longer in progress",
+        { claimEpoch: issue.claimEpoch, status: issue.status },
+      );
+    }
     const token = claimTokenHeader ?? bodyToken ?? null;
     if (!token || !issue.claimToken || token !== issue.claimToken) {
       return errorResponse(
@@ -1329,6 +1337,13 @@ export function createInMemoryPaperclipBackend(
         const prevStatus = issue.status;
         if (typeof patch.status === "string") {
           issue.status = patch.status as IssueStatus;
+          if (issue.status !== "in_progress" && issue.claimToken !== null) {
+            issue.claimToken = null;
+            issue.claimHolderAgentId = null;
+            issue.claimHolderUserId = null;
+            issue.claimHolderProfile = null;
+            issue.claimLeaseExpiresAt = null;
+          }
         }
         if (typeof patch.priority === "string") {
           issue.priority = patch.priority as IssuePriority;

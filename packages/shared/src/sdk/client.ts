@@ -27,6 +27,7 @@ import type {
 import {
   extractProfileApiKey,
   readNodeEnv,
+  readStoredBoardAuthToken,
   readStoredContext,
   readStoredProfile,
   readTrustedContext,
@@ -148,6 +149,9 @@ function createHandle(state: InternalClientState): PaperclipHandle {
     const headers: Record<string, string> = {};
     const nodeEnv = readNodeEnv();
     const trustedCtx = readTrustedContext(state.homeDir);
+    const storedBoardAuthToken = state.apiBaseFromRepoLocal
+      ? undefined
+      : readStoredBoardAuthToken(state.apiBase, state.homeDir);
 
     const ambientKey =
       nodeEnv.apiKey ?? trustedCtx?.apiKey ?? trustedCtx?.token;
@@ -168,7 +172,9 @@ function createHandle(state: InternalClientState): PaperclipHandle {
       );
     }
 
-    let token = state.explicitApiKey ?? (state.apiBaseFromRepoLocal ? undefined : ambientKey);
+    let token =
+      state.explicitApiKey ??
+      (state.apiBaseFromRepoLocal ? undefined : (ambientKey ?? storedBoardAuthToken));
     let sendProfileHeader = false;
 
     if (state.profile) {

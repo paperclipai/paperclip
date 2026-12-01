@@ -474,16 +474,18 @@ describe("headless board CLI (pc)", () => {
   });
 
   it("runs tasks via pc tasks run -- <cmd> with env injection, exit settlement, and claim_lost termination", async () => {
-    // 1. Happy path with PAPERCLIP_* env verification
+    // 1. Happy path with PAPERCLIP_* env verification (including PAPERCLIP_API_KEY)
+    backend.seedBoardToken({ token: "brd_run_secret", userId: "user-run" });
     const t1 = await runCli(["tasks", "create", "build/run", "Verify env injection", "--json"]);
     expect(t1.exitCode).toBe(0);
     const id1 = (JSON.parse(t1.stdout.join("\n")) as { identifier: string }).identifier;
 
     const envCheckScript = [
-      "const req = ['PAPERCLIP_TASK_ID','PAPERCLIP_ISSUE_UUID','PAPERCLIP_CLAIM_TOKEN','PAPERCLIP_CLAIM_EPOCH','PAPERCLIP_API_URL','PAPERCLIP_COMPANY_ID','PAPERCLIP_PROFILE'];",
+      "const req = ['PAPERCLIP_TASK_ID','PAPERCLIP_ISSUE_UUID','PAPERCLIP_CLAIM_TOKEN','PAPERCLIP_CLAIM_EPOCH','PAPERCLIP_API_URL','PAPERCLIP_COMPANY_ID','PAPERCLIP_PROFILE','PAPERCLIP_API_KEY'];",
       "for (const k of req) { if (!process.env[k]) { console.error('missing ' + k); process.exit(2); } }",
       `if (process.env.PAPERCLIP_TASK_ID !== ${JSON.stringify(id1)}) process.exit(3);`,
       "if (process.env.PAPERCLIP_PROFILE !== 'runner-1') process.exit(4);",
+      "if (process.env.PAPERCLIP_API_KEY !== 'brd_run_secret') process.exit(5);",
     ].join(" ");
 
     const runOk = await runCli([
@@ -493,6 +495,8 @@ describe("headless board CLI (pc)", () => {
       "build/run",
       "--as",
       "runner-1",
+      "--api-key",
+      "brd_run_secret",
       "--result",
       "Env verified",
       "--",
@@ -523,7 +527,7 @@ describe("headless board CLI (pc)", () => {
     expect(runFail.exitCode).toBe(7);
     expect(backend.getState().issues.find((i) => i.identifier === id2)!.status).toBe("todo");
 
-    // 3. Lease renewal 409 claim_lost terminates child and exits 1
+    // 3. Lease renewal 409 claim_lost terminates child and exits 1 (including external cancel)
     const t3 = await runCli(["tasks", "create", "build/run", "Lost claim test", "--json"]);
     const id3 = (JSON.parse(t3.stdout.join("\n")) as { identifier: string }).identifier;
 
@@ -552,6 +556,37 @@ describe("headless board CLI (pc)", () => {
       deleteClaimRecord(backend.companyId, id3);
     }
   });
+
+  it("terminates pc tasks run child process on external cancel", async () => {
+    const t4 = await runCli(["tasks", "create", "build/run", "External cancel claim_lost test", "--json"]);
+    const id4 = (JSON.parse(t4.stdout.join("\n")) as { identifier: string }).identifier;
+    const cancelTimer = setTimeout(() => {
+      void backend.fetch(`http://127.0.0.1/api/issues/${encodeURIComponent(id4)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ status: "cancelled" }),
+      });
+    }, 150);
+    try {
+      const runCancelled = await runCli([
+        "tasks",
+        "run",
+        id4,
+        "--lease",
+        "1s",
+        "--as",
+        "runner-4",
+        "--",
+        process.execPath,
+        "-e",
+        "setTimeout(() => {}, 15000)",
+      ]);
+      expect(runCancelled.exitCode).toBe(1);
+    } finally {
+      clearTimeout(cancelTimer);
+      deleteClaimRecord(backend.companyId, id4);
+    }
+  }, 10_000);
 
   it("supports ask/approve requeue, schemas, schedules, and wait cursor replay/timeout", async () => {
     const t = await runCli(["tasks", "create", "db/migrations", "Drop old col", "--json"]);
