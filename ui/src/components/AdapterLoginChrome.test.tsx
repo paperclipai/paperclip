@@ -429,6 +429,43 @@ describe("session replay", () => {
     expect(submitCode).toHaveBeenCalledWith("http://127.0.0.1:41234/?state=good&code=xyz");
   });
 
+  it("validates and normalizes pasted Claude codes in LocalProviderLoginInstructions", async () => {
+    const submitCode = vi.fn(async () => {});
+    const container = await render(
+      <LocalProviderLoginInstructions
+        adapterType="claude_local"
+        login={{
+          ...login,
+          authorizationUrl: "https://claude.ai/oauth/authorize?IQ2RDWoHouqywHRo76dCv-ms1Qxya8PGzuNNvHH1OX8o",
+          submitCode,
+        }}
+      />,
+    );
+    const input = container.querySelector('input[aria-label="Authorization code"]') as HTMLInputElement;
+    expect(input).not.toBeNull();
+
+    // Invalid input with spaces shows an inline alert without calling submitCode.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "not a valid code");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit code") as HTMLButtonElement;
+    await act(async () => { submitButton.click(); });
+    expect(submitCode).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("doesn’t look like an authorization code");
+
+    // Pasting a full callback URL normalizes to code#state before submitting.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        input,
+        "https://platform.claude.com/oauth/code/callback?code=abc123&state=xyz789",
+      );
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { submitButton.click(); });
+    expect(submitCode).toHaveBeenCalledWith("abc123#xyz789");
+  });
+
   it("keeps the direct local Antigravity prompt without a paste field when hostedRedirect is false", async () => {
     const container = await render(
       <LocalProviderLoginInstructions
