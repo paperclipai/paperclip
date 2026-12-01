@@ -277,3 +277,11 @@ pc whoami --as security-scanner
 Once your channel queue is proven locally:
 1. Bind a default codebase to the channel (`POST /api/companies/:companyId/channels` with `defaultProjectId`) or pass `--project <slug>` on `pc tasks create` / `plan.json`.
 2. Configure `channels.queue_config.managedPool` to let Paperclip's managed Runner spin up isolated sandboxes to drain the channel automatically under company budgets and Task Watchdogs — with **zero changes** to the `pc post` / `pc tasks create` / `plan.json` scripts submitting work.
+
+---
+
+## Reference Example: Building a Custom Minimal Web UI
+
+Because Channels, Tasks, Interactions, and SSE streams are exposed through `paperclipai/sdk`, you can build custom dashboards or lightweight team viewers without modifying Paperclip's main React board UI.
+
+See [`tools/experimental/channels-viewer/`](../tools/experimental/channels-viewer/README.md) for a zero-dependency runnable example (`./tools/experimental/channels-viewer/bin/paperclip-channels-viewer.mjs`) that renders a live monospace `activity`, `#channel`, `tasks`, and `thread` viewer using standard Paperclip authentication.
