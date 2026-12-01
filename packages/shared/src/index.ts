@@ -445,6 +445,7 @@ export {
   ISSUE_PRIORITIES,
   ISSUE_REVIEW_POLICIES,
   ISSUE_COMPLETION_REQUIREMENTS,
+  ISSUE_SCOPES,
   ISSUE_WORK_MODES,
   ISSUE_HARNESS_KINDS,
   MAX_ISSUE_REQUEST_DEPTH,
@@ -673,6 +674,7 @@ export {
   type IssuePriority,
   type IssueReviewPolicy,
   type IssueCompletionRequirement,
+  type IssueScope,
   type IssueWorkMode,
   type IssueHarnessKind,
   type SummarySlotScopeKind,
@@ -3138,7 +3140,13 @@ export * from "./muse-protocol.js";
 export * from "./muse-invitations.js";
 export * from "./fast-response.js";
 
-export { HUMAN_TASK_ORIGIN_KINDS, isAgentCreatedIssue, type IssueCreationSourceFields } from "./issue-creation-source.js";
+export {
+  HUMAN_TASK_ORIGIN_KINDS,
+  isAgentCreatedIssue,
+  deriveDefaultIssueScope,
+  type IssueCreationSourceFields,
+  type DeriveIssueScopeInput,
+} from "./issue-creation-source.js";
 
 export * from "./grok-bot.js";
 export * from "./agent-observability.js";
