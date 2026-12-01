@@ -2487,6 +2487,12 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     expect(isAiConnectionCompatible(binding, "paperclip_runner", "same-model", "acpx", "claude")).toBe(true);
     expect(isAiConnectionCompatible(binding, "paperclip_runner", "same-model", "acpx", "codex")).toBe(false);
     expect(isAiConnectionCompatible({ provider: "openrouter", method: "api_key" }, "opencode_local", "anthropic/model")).toBe(false);
+    expect(isAiConnectionCompatible({ provider: "openrouter", method: "api_key" }, "opencode_local", "openrouter/anthropic/claude-sonnet-4.6")).toBe(true);
+    expect(isAiConnectionCompatible({ provider: "openrouter", method: "api_key" }, "opencode_local", "google/gemini-2.5-flash-lite")).toBe(false);
+    expect(isAiConnectionCompatible({ provider: "google", method: "api_key", mode: "responsible_user" }, "opencode_local", "google/gemini-2.5-flash-lite")).toBe(true);
+    expect(isAiConnectionCompatible({ provider: "google", method: "api_key", mode: "shared", connectionId: randomUUID(), grantId: randomUUID() }, "opencode_local", "google/gemini-2.5-flash-lite")).toBe(true);
+    expect(isAiConnectionCompatible({ provider: "google", method: "api_key", mode: "shared", connectionId: randomUUID(), grantId: randomUUID() }, "opencode_local", "openrouter/anthropic/claude-sonnet-4.6")).toBe(false);
+    expect(isAiConnectionCompatible({ provider: "google", method: "subscription" }, "opencode_local", "google/gemini-2.5-flash-lite")).toBe(false);
   });
   it("does not let a forged delegation bypass human access or accept an expired subscription attempt", async () => {
     const selected = await service.select({ ...input, userId: "alice" });

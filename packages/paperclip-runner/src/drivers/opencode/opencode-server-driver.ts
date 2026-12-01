@@ -2704,6 +2704,11 @@ async function startRuntime(input: {
   const identityValues = identityKey ? [identityKey, JSON.stringify(identityKey).slice(1, -1),
     ...identityKey.split(/\r?\n/).filter(line => line && !line.startsWith("-----"))] : [];
   const providerEnvironment = input.options.environment ?? process.env;
+  const [modelProvider, ...modelIdParts] = input.options.model.split("/");
+  const providerModelId = modelIdParts.join("/");
+  const googleApiKey = modelProvider === "google"
+    ? (taskEnvironment.GOOGLE_GENERATIVE_AI_API_KEY?.trim() || taskEnvironment.GEMINI_API_KEY?.trim() || undefined)
+    : undefined;
   const sensitiveValues = [
     ...identityValues,
     ...Object.entries(taskEnvironment).flatMap(([key, value]) =>
@@ -2714,18 +2719,27 @@ async function startRuntime(input: {
     providerEnvironment.OPENROUTER_API_KEY,
     providerEnvironment.PAPERCLIP_AI_PROVIDER_KEY,
     providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN,
+    googleApiKey,
   ].filter((value): value is string => Boolean(value));
   input.trace?.addSensitiveValues(sensitiveValues);
   // Configured secrets must never reach OpenCode's captured tool output, its
   // session store, or the model. Prepared before launch; a launch that cannot
   // protect them does not start.
+  const configuredSecrets = configuredSecretEnvironment(input.options.environment);
+  const outputCustodySecrets = googleApiKey && configuredSecrets.some(s => s.name === "GEMINI_API_KEY")
+    && !configuredSecrets.some(s => s.name === "GOOGLE_GENERATIVE_AI_API_KEY")
+    ? [...configuredSecrets, { name: "GOOGLE_GENERATIVE_AI_API_KEY", value: googleApiKey }]
+    : configuredSecrets;
   const outputCustody = await prepareOpenCodeOutputCustody({
     directory: join(isolatedHome, ".paperclip-output-custody"),
     // Shared by every session of this runtime so the wrapper is written once.
     binDirectory: join(resolve(input.options.runtimeDirectory), "output-custody"),
     configDirectory: join(configHome, "opencode"),
-    environment: sanitizedEnvironment(input.options.environment, {}),
-    secrets: configuredSecretEnvironment(input.options.environment),
+    environment: sanitizedEnvironment(
+      input.options.environment,
+      googleApiKey ? { GOOGLE_GENERATIVE_AI_API_KEY: googleApiKey } : {},
+    ),
+    secrets: outputCustodySecrets,
   }).catch(async error => {
     await bridge.close().catch(() => {});
     await removeIsolatedHome(isolatedHome).catch(() => {});
@@ -2742,8 +2756,6 @@ async function startRuntime(input: {
     externalDirectories[`${root}/**`] = "allow";
   }
   if (instructionRoot) externalDirectories[`${instructionRoot}/**`] = "allow";
-  const [modelProvider, ...modelIdParts] = input.options.model.split("/");
-  const providerModelId = modelIdParts.join("/");
   const providerRoute = modelProvider === "openrouter"
     ? providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL
       ? {
@@ -2872,6 +2884,7 @@ async function startRuntime(input: {
         OPENCODE_SERVER_USERNAME: username,
         OPENCODE_SERVER_PASSWORD: password,
         ...performanceDiagnostics?.environment,
+        ...(googleApiKey ? { GOOGLE_GENERATIVE_AI_API_KEY: googleApiKey } : {}),
         ...(providerProxy ? { NO_PROXY: [providerEnvironment.no_proxy ?? providerEnvironment.NO_PROXY, "127.0.0.1", "localhost"].filter(Boolean).join(",") } : {}),
       },
     );
