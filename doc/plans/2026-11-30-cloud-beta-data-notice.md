@@ -1,10 +1,12 @@
 # Cloud beta: tell users what session replay shows
 
-Status: plan only, 2026-11-30. Nothing in this plan is built.
+Status: plan, 2026-11-30. Two drafts are open. Nothing is merged or switched
+on.
 Target: the content switch is turned on for production on Friday, December 4,
 2026.
 Owner: Michael (GTM). Engineering decisions: Dotta and Devin.
-This plan is not legal advice. The legal points are questions for the advisor.
+This plan is not legal advice. The policy changes are not sent to a legal
+advisor for review. The team decides the wording.
 
 ## Goal
 
@@ -112,12 +114,13 @@ first.
 | Priority | Repository | Change | Size | Depends on |
 | --- | --- | --- | --- | --- |
 | 1 | `paperclip` | #22820: work content in replays, behind the switch. Review and merge with the switch off. | Open, checks green | Review by Dotta or Devin |
-| 2 | `paperclip-website` | Privacy Policy and Terms: beta section, connected-account rule, retention, no sale and no training for beta data, self-hosted wording | Medium. A draft is open. | Legal advisor; an open draft in that repository that rewrites the Google data sections of the same page |
+| 2 | `paperclip-website` | Privacy Policy and Terms: beta section, connected-account rule, retention, no sale and no training for beta data, self-hosted wording | Medium. A draft is open. | Wording agreed by Michael and Dotta; an open draft in that repository that rewrites the Google data sections of the same page |
 | 3 | `paperclip-cloud` | Sign-up line and teammate invite email | Small: copy and the height of the sign-in card. A draft is open. | Final wording |
 | 4 | Announcement feed and fleet setting | The notice in the product: publish a hosted-only manifest and set `PAPERCLIP_ANNOUNCEMENTS_FEED_URL` on hosted stacks | Small, no pull request | Final wording |
 | 5 | `paperclip` | README Telemetry paragraph and `doc/cloud-browser-analytics.md` | Small, docs only | None |
 
-Count: three repositories and four pull requests (one already open).
+Count: three repositories and four pull requests. Three are open: #22820 and
+the drafts for priorities 2 and 3.
 
 Later, not needed for the switch:
 
@@ -149,8 +152,8 @@ Later, not needed for the switch:
 
 ## Order of work
 
-1. **Gates, before any merge to a public surface.** Legal advisor review of
-   the policy changes. The switch date is set.
+1. **Gates, before any merge to a public surface.** Michael and Dotta agree
+   the wording of the policy changes. The switch date is set.
 2. **Build in parallel.** Priorities 2, 3 and 5. Merge #22820 with the
    switch off.
 3. **Release.** #22820 must be in a release that every hosted stack runs.
@@ -170,7 +173,7 @@ each step confirm them.
 
 | Day | What happens |
 | --- | --- |
-| Tuesday, December 1 | The legal advisor signs off the Privacy Policy and the Terms. #22820 merges with the switch off. |
+| Tuesday, December 1 | Michael and Dotta agree the wording of the Privacy Policy and the Terms. #22820 merges with the switch off. |
 | Wednesday, December 2 | A release carries #22820 to every hosted stack. The policies are published. The sign-up line and the invite email ship. The email goes to existing users. The notice in the product is published. |
 | Thursday, December 3 | The switch is set on staging. One ordinary company and one with a Google or Slack connection are checked in a real replay. |
 | Friday, December 4 | The switch is set for production. |
@@ -203,14 +206,14 @@ checks on staging are not shortened to keep the date.
 - **Per-stack settings.** Does a later fleet-wide setting overwrite
   `PAPERCLIP_POSTHOG_REPLAY_ENABLED=0` on one stack? Owner: Devin.
 - **AI feedback sharing in the policies.** The Terms and the Privacy Policy do
-  not describe it today. The advisor decides the wording. Owner: Michael.
+  not describe it today, and the wording is not written. Owner: Michael.
 - **Release timing.** Can a release reach every hosted stack on Wednesday,
   December 2? Owner: Dotta and Devin.
 - **The proposed dates.** Each owner confirms their day. Owner: Michael.
 - **Users in the EU, the UK and Switzerland.** The consent banner was removed
   for the private beta in
   [#23333](https://github.com/paperclipai/paperclip/pull/23333). Whether these
-  users need more than a notice is a question for the advisor.
+  users need more than a notice is not decided. Owner: Michael.
 
 ## Risks
 
@@ -219,9 +222,13 @@ checks on staging are not shortened to keep the date.
   the provider settings and the per-stack switch.
 - **The notice reaches users after the switch.** The order above puts every
   notice two days before the switch. Do not set the switch early.
-- **A short path to Friday.** Three pull requests are not open yet, #22820 has
-  no approving review, and the policies wait for the legal advisor. Any one of
-  them can move the date.
+- **A short path to Friday.** The sign-up and policy changes are drafts, the
+  README paragraph is not written, #22820 has no approving review, and the
+  policy wording is not final. Any one of them can move the date.
+- **No legal review.** The policy changes are written and agreed by the team.
+  The parts where a legal review would matter most are the rule on who may
+  read connected-account data (Privacy Policy, section 4), the content licence
+  (Terms, section 7), and users in the EU, the UK and Switzerland.
 - **A key pasted into a task or a document.** Typed fields are always masked.
   Text shown as work content is masked only where the redaction in #22820
   recognises a secret. The wording says "we detect", not "never".
@@ -232,7 +239,6 @@ checks on staging are not shortened to keep the date.
 ## Not in this plan
 
 - A rewrite of the content licence in the Terms, a data processing agreement,
-  a public list of providers and breach notice terms. The advisor decides
-  these.
+  a public list of providers and breach notice terms. These are not decided.
 - A way for a user to turn session replay off by themselves.
 - Claims in the public docs about budgets and the activity log.
