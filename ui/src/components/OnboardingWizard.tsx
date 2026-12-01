@@ -1005,41 +1005,45 @@ function OnboardingWizardInner({
     setStartingCloudTrial(true);
     setError(null);
     try {
-      const hireName = agentName.trim() || AGENT_ROLE_LABELS[agentRole];
-      const trialModel = resolveCloudTrialModel(cloudTrialStatus?.defaultModel);
-      await setupSave.current.catch(() => {});
-      const hire = await agentsApi.hire(createdCompanyId, {
-        ...(setupAgentId ? { setupAgentId } : {}),
-        name: hireName,
-        appearance: agentAppearance,
-        role: agentRole,
-        ...(restoredSetup?.companyId === createdCompanyId ? { reportsTo: restoredSetup.reportsTo } : {}),
-        adapterType: "paperclip_runner",
-        adapterConfig: {
-          provider: "opencode",
-          model: trialModel,
-        },
-        onboardingFirstAgent: true,
-        ...(restoredSetup?.companyId === createdCompanyId && restoredSetup.defaultEnvironmentId
-          ? { defaultEnvironmentId: resolvedLoginEnvironmentId }
-          : {}),
-        runtimeConfig: {
-          ...buildNewAgentRuntimeConfig({ heartbeatEnabled: false }),
-          cloudTrialInference: true,
-        },
-      });
-      if (hire.approval) {
-        await approvalsApi.approve(
-          hire.approval.id,
-          "Approved during onboarding starter-credit setup.",
-        );
-        queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(createdCompanyId) });
+      let agentId = createdAgentId;
+      if (!agentId) {
+        const hireName = agentName.trim() || AGENT_ROLE_LABELS[agentRole];
+        const trialModel = resolveCloudTrialModel(cloudTrialStatus?.defaultModel);
+        await setupSave.current.catch(() => {});
+        const hire = await agentsApi.hire(createdCompanyId, {
+          ...(setupAgentId ? { setupAgentId } : {}),
+          name: hireName,
+          appearance: agentAppearance,
+          role: agentRole,
+          ...(restoredSetup?.companyId === createdCompanyId ? { reportsTo: restoredSetup.reportsTo } : {}),
+          adapterType: "paperclip_runner",
+          adapterConfig: {
+            provider: "opencode",
+            model: trialModel,
+          },
+          onboardingFirstAgent: true,
+          ...(restoredSetup?.companyId === createdCompanyId && restoredSetup.defaultEnvironmentId
+            ? { defaultEnvironmentId: resolvedLoginEnvironmentId }
+            : {}),
+          runtimeConfig: {
+            ...buildNewAgentRuntimeConfig({ heartbeatEnabled: false }),
+            cloudTrialInference: true,
+          },
+        });
+        if (hire.approval) {
+          await approvalsApi.approve(
+            hire.approval.id,
+            "Approved during onboarding starter-credit setup.",
+          );
+          queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(createdCompanyId) });
+        }
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(createdCompanyId) });
+        queryClient.invalidateQueries({ queryKey: queryKeys.cloudInference.status(createdCompanyId) });
+        agentId = hire.agent.id;
+        setCreatedAgentId(agentId);
       }
-      queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(createdCompanyId) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.cloudInference.status(createdCompanyId) });
-      setCreatedAgentId(hire.agent.id);
       if (options?.launchToChat) {
-        await prepareChat(createdCompanyId, hire.agent.id).issue;
+        await prepareChat(createdCompanyId, agentId).issue;
         captureOnboardingStepCompleted("launch", "succeeded");
         if (!stillTheSameCompany(createdCompanyId)) return;
         onboardingAnalytics.finished();
@@ -1047,7 +1051,7 @@ function OnboardingWizardInner({
         setSelectedCompanyId(createdCompanyId, { source: "route_sync" });
         reset();
         closeOnboarding();
-        navigate(`${prefix ? `/${prefix}` : ""}/chats/${hire.agent.id}`, {
+        navigate(`${prefix ? `/${prefix}` : ""}/chats/${agentId}`, {
           state: { onboardingWelcome: true },
         });
       } else {
