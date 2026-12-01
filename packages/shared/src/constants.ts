@@ -872,6 +872,7 @@ export const APPROVAL_TYPES = [
   "approve_ceo_strategy",
   "budget_override_required",
   "request_board_approval",
+  "config_change",
 ] as const;
 export type ApprovalType = (typeof APPROVAL_TYPES)[number];
 
@@ -881,6 +882,8 @@ export const APPROVAL_STATUSES = [
   "approved",
   "rejected",
   "cancelled",
+  /** A config change whose target changed after it was proposed; never applied. */
+  "stale",
 ] as const;
 export type ApprovalStatus = (typeof APPROVAL_STATUSES)[number];
 
