@@ -99,6 +99,25 @@ describe("claude_local edge rejections are not credential failures", () => {
     expect(result.errorMessage).toMatch(/not invalid credentials/);
   });
 
+  it("does not keep an edge page from the top-level error field in the saved result", async () => {
+    mockExecutionResult(buildProcResult({
+      subtype: "success",
+      is_error: true,
+      api_error_status: 403,
+      result: "Failed to authenticate. API Error: 403",
+      error: `API Error: 403 ${CHALLENGE_HTML}`,
+    }));
+
+    const result = await execute(buildContext() as never);
+
+    expect(result.errorCode).toBe("claude_edge_rejected");
+    expect(result.resultJson?.error).toBe(result.errorMessage);
+    const saved = JSON.stringify(result.resultJson);
+    expect(saved).not.toContain("<!DOCTYPE");
+    expect(saved).not.toContain("<script");
+    expect(saved).not.toContain(COOKIE_MARKER);
+  });
+
   it("does not treat Cloudflare text wrapped in \"Failed to authenticate\" as an auth failure", async () => {
     mockExecutionResult(buildProcResult(authFailure(403, "Failed to authenticate. API Error: 403 Attention Required! | Cloudflare")));
 
