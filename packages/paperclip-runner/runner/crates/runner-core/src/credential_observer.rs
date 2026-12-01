@@ -47,6 +47,8 @@ struct State {
     pending: Option<PolledEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    write_intent: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     silent: bool,
 }
@@ -120,6 +122,12 @@ impl CredentialObserver {
                     "auth.json"
                 }
             })
+            || state.write_intent.as_ref().is_some_and(|digest| {
+                state.provider != "antigravity"
+                    || state.host_file.is_none()
+                    || state.pending.is_some()
+                    || !valid_digest(digest)
+            })
             || state.revision > MAX_REVISION
             || state
                 .snapshot
@@ -161,6 +169,7 @@ impl CredentialObserver {
         }
         let mut next = state.clone();
         next.host_file = host_file;
+        next.write_intent = None;
         self.save(&next)?;
         self.state = Some(next);
         self.written.clear();
@@ -294,6 +303,7 @@ impl CredentialObserver {
             revision: 0,
             armed: false,
             pending: None,
+            write_intent: None,
             host_file,
             silent: !observe,
         };
@@ -399,9 +409,18 @@ impl CredentialObserver {
     // The CLI stores a nested token and the ACP server stores a canonical Google credential.
     // Only the refresh token crosses back into the originally seeded document.
     fn poll_antigravity(&mut self) -> Result<(), DurableRunnerError> {
-        let state = self.state.as_ref().expect("configured observer");
+        let state = self.state.clone().expect("configured observer");
         if state.pending.is_some() {
             return Ok(());
+        }
+        if let (Some(intent), Some(file)) = (&state.write_intent, &state.host_file) {
+            let (mut bytes, _) = credential_write_back::read_host_credential(file)
+                .map_err(|_| observer_error("cannot recover the bound Google credential"))?;
+            let host = parse_snapshot("antigravity", &bytes);
+            bytes.fill(0);
+            if let Some(host) = host.filter(|host| &host.fingerprint == intent) {
+                return self.finish_antigravity_rotation(state, host);
+            }
         }
         let acp = state
             .path
@@ -433,7 +452,6 @@ impl CredentialObserver {
         if state.snapshot.as_ref() == Some(&snapshot) {
             return Ok(());
         }
-        let mut next = state.clone();
         if let Some(previous) = &state.snapshot {
             if let Some(file) = &state.host_file {
                 let (mut content, metadata) = credential_write_back::read_host_credential(file)
@@ -453,6 +471,11 @@ impl CredentialObserver {
                     doc["refresh_token"] = Value::String(token.to_owned());
                     let mut output = serde_json::to_vec(&doc)
                         .map_err(|_| observer_error("invalid Google credential"))?;
+                    // The host file and observer state have separate atomic renames.
+                    let mut intent = state.clone();
+                    intent.write_intent = Some(snapshot.fingerprint.clone());
+                    self.save(&intent)?;
+                    self.state = Some(intent);
                     let written =
                         credential_write_back::replace_if_unchanged(&output, file, &metadata);
                     output.fill(0);
@@ -465,15 +488,24 @@ impl CredentialObserver {
                     }
                 }
             }
-            if !state.silent {
-                next.revision = next
-                    .revision
-                    .checked_add(1)
-                    .filter(|n| *n <= MAX_REVISION)
-                    .ok_or_else(|| observer_error("revision exhausted"))?;
-                next.pending = Some(update_event(&next.provider, next.revision));
-            }
         }
+        self.finish_antigravity_rotation(state, snapshot)
+    }
+
+    fn finish_antigravity_rotation(
+        &mut self,
+        mut next: State,
+        snapshot: Snapshot,
+    ) -> Result<(), DurableRunnerError> {
+        if !next.silent {
+            next.revision = next
+                .revision
+                .checked_add(1)
+                .filter(|n| *n <= MAX_REVISION)
+                .ok_or_else(|| observer_error("revision exhausted"))?;
+            next.pending = Some(update_event(&next.provider, next.revision));
+        }
+        next.write_intent = None;
         next.snapshot = Some(snapshot);
         self.save(&next)?;
         self.state = Some(next);
