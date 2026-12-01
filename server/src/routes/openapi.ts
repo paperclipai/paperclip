@@ -8143,20 +8143,42 @@ registry.registerPath({
   method: "post",
   path: "/api/external-inbox/webhooks/sms/{token}",
   tags: ["inbox"],
-  summary: "Public webhook for the phone (MacroDroid). The path token is the credential. JSON: type (sms_in, sms_out, call_in, call_out, call_missed) or event (a trigger name such as \"SMS Received\" or \"Call Missed\"); from/sender/number for incoming, to/recipient/number for outgoing; text/message/body/content; duration (seconds or mm:ss); optional sentStamp/receivedStamp/timestamp. Only sms_in and call_missed reach the inbox; the rest is stored as context. No type or event means sms_in.",
+  summary: "Public webhook for the phone's forwarder app (MacroDroid or Message487). The path token is the credential. "
+    + "MacroDroid JSON: type (sms_in, sms_out, call_in, call_out, call_missed) or event (a trigger name such as \"SMS Received\" or \"Call Missed\"); from/sender/number for incoming, to/recipient/number for outgoing; text/message/body/content; duration (seconds or mm:ss); optional sentStamp/receivedStamp/timestamp. "
+    + "Message487 JSON: title (the conversation, used as the sender when there is no sender), text, source_name (the app), occurred_at, event_id (dedups retries); message_type \"test\" is acknowledged and not stored; images are ignored. "
+    + "No type or event means sms_in. Only sms_in (including chat-app messages) and call_missed reach the inbox; the rest is stored as context. Replies carry status \"accepted\" and the event_id when sent.",
   request: { params: z.object({ token: z.string() }) },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+  responses: { 200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+const phoneActivityQuery = z.object({
+  q: z.string().optional(),
+  from: z.string().optional(),
+  since: z.string().datetime({ offset: true }).optional(),
+  before: z.string().datetime({ offset: true }).optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional(),
+  type: z.string().optional(),
 });
 
 registry.registerPath({
   method: "get",
   path: "/api/companies/{companyId}/phone-activity",
   tags: ["inbox"],
-  summary: "Recent phone activity, newest first: texts in and out and calls in, out and missed, with number, direction, time, text or duration, and whether it went to the inbox. Agents acting for a user see only that user's phone.",
-  request: {
-    params: externalInboxParams,
-    query: z.object({ limit: z.coerce.number().int().min(1).max(200).optional(), since: z.string().datetime({ offset: true }).optional() }),
-  },
+  summary: "Recent phone activity, newest first: texts in and out, chat-app messages (RCS, WhatsApp and others) and calls in, out and missed. "
+    + "Read only: there is no API to send, reply, call or forward from the phone. Never contact anyone because of it; tell the board instead. "
+    + "Filters: q (words in the message or the other party), from (part of a name or number), since/before (ISO dates), limit (1-200, default 50), type (comma-separated: sms_in, sms_out, call_in, call_out, call_missed). "
+    + "Returns { items: [{ id, type, direction, number, app, text, durationSeconds, at, inInbox, account }], readOnly: true }. Agents acting for a user see only that user's phone.",
+  request: { params: externalInboxParams, query: phoneActivityQuery },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/texts",
+  tags: ["inbox"],
+  summary: "Alias of phone-activity for messages only (sms_in and sms_out), kept for existing callers. Same filters and scoping. "
+    + "Returns { texts: [{ id, phone, from, app, text, receivedAt, type, direction }], readOnly: true }; for sms_out, from is the recipient. Prefer phone-activity.",
+  request: { params: externalInboxParams, query: phoneActivityQuery },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 

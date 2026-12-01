@@ -31,6 +31,9 @@ describe("ConnectedTextsPanel", () => {
     expect(container.textContent).toContain("MacroDroid");
     expect(container.textContent).toContain('"event":"[trigger_that_fired]"');
     expect(container.textContent).toContain('"type":"call_missed"');
+    expect(container.textContent).toContain("Message487");
+    expect(container.textContent).toContain("arrive twice only if both apps are set to catch it");
+    expect(container.textContent).toContain("nothing here can send or reply");
     act(() => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
     expect(onSet).toHaveBeenCalledWith({ account: "Pixel", enabled: true });
   });

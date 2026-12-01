@@ -1,18 +1,21 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, desc, eq, gte } from "drizzle-orm";
+import { and, desc, eq, gte, ilike, inArray, lt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { externalInboxItems, externalInboxSources } from "@paperclipai/db";
 import type { ExternalInboxSourceStatus } from "@paperclipai/shared";
 import { externalInboxService } from "./service.js";
 
 /**
- * Texts: SMS and calls pushed from a forwarder app (MacroDroid) on the user's
- * phone. Read-only. The phone POSTs each event to a private webhook URL whose last path segment is a
- * random token; only a SHA-256 of that token is stored.
+ * Texts: phone activity pushed from a forwarder app on the user's phone.
+ * MacroDroid sends texts in and out and calls; Message487 forwards message
+ * notifications (Google Messages texts and RCS, WhatsApp and other chat apps).
+ * Receive and read only: nothing here can send from the phone. The phone POSTs
+ * each event to a private webhook URL whose last path segment is a random
+ * token; only a SHA-256 of that token is stored.
  */
 
 export const SMS_WEBHOOK_PATH_PREFIX = "/api/external-inbox/webhooks/sms/";
-/** Longest text kept. The request body itself is capped at 16 KB. */
+/** Longest text kept. The request body is capped at 1 MB; images in it are dropped. */
 const MAX_TEXT = 8_000;
 const MAX_SENDER = 200;
 
@@ -61,6 +64,26 @@ export interface ParsedText {
   receivedAt: Date;
   /** True when the time came from the phone, not from this server's clock. */
   stampFromPhone: boolean;
+  /** App the message came through, when the forwarder says (for example "Messages" or "WhatsApp"). */
+  app?: string;
+  /** The forwarder's own id for this message, kept across its retries. */
+  eventId?: string;
+}
+
+const MAX_APP = 80;
+const MAX_EVENT_ID = 200;
+
+/** True for a forwarder's "send a test" ping (Message487 sends message_type "test"). */
+export function isForwarderTest(body: unknown): boolean {
+  return Boolean(body && typeof body === "object" && !Array.isArray(body)
+    && (body as Record<string, unknown>).message_type === "test");
+}
+
+/** The forwarder's event id, if it sent one, for dedup and its delivery acknowledgement. */
+export function forwarderEventId(body: unknown): string | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const value = (body as Record<string, unknown>).event_id;
+  return typeof value === "string" && value.trim() ? value.trim().slice(0, MAX_EVENT_ID) : null;
 }
 
 export type ParsedPhoneEvent = { ok: true; event: ParsedText } | { ok: false; error: string };
@@ -139,14 +162,20 @@ export function phoneEventFromTrigger(value: string): PhoneEventType | null {
   return null;
 }
 
-const FROM_KEYS = ["from", "sender", "number", "phone", "phoneNumber", "address"] as const;
+/**
+ * Message487 sends the conversation as `title` (its SMS source sends `sender`),
+ * so `title` is the last resort for who a message is from.
+ */
+const FROM_KEYS = ["from", "sender", "number", "phone", "phoneNumber", "address", "title"] as const;
 const TO_KEYS = ["to", "recipient", "number", "phone", "phoneNumber", "address"] as const;
 const TEXT_KEYS = ["text", "message", "body", "content", "msg"] as const;
 
 /**
  * Reads one phone event. A `type` field names it exactly; MacroDroid's single
  * macro sends `event` with the trigger's name instead. With neither, a text
- * with no duration is an incoming SMS, as before.
+ * with no duration is an incoming message: a plain SMS forwarder, or a
+ * Message487 notification (title, source_name, occurred_at, event_id).
+ * Attached images are ignored.
  */
 export function parsePhoneEvent(body: unknown, now: Date = new Date()): ParsedPhoneEvent {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -189,10 +218,12 @@ export function parsePhoneEvent(body: unknown, now: Date = new Date()): ParsedPh
   if (!isCall && text === null) return { ok: false, error: "Send JSON with a sender (from) and a message (text)" };
 
   let stamp: Date | null = null;
-  for (const key of ["receivedStamp", "sentStamp", "timestamp", "receivedAt", "time", "date"]) {
+  for (const key of ["receivedStamp", "sentStamp", "timestamp", "occurred_at", "receivedAt", "time", "date"]) {
     stamp = parseStamp(record[key]);
     if (stamp) break;
   }
+  const app = firstString(record, ["source_name", "app"]);
+  const eventId = forwarderEventId(record);
   return {
     ok: true,
     event: {
@@ -203,6 +234,8 @@ export function parsePhoneEvent(body: unknown, now: Date = new Date()): ParsedPh
       durationSeconds: type === "call_in" || type === "call_out" ? durationSeconds : null,
       receivedAt: stamp ?? now,
       stampFromPhone: stamp !== null,
+      ...(app ? { app: app.trim().slice(0, MAX_APP) } : {}),
+      ...(eventId ? { eventId } : {}),
     },
   };
 }
@@ -214,11 +247,16 @@ export function parseForwardedText(body: unknown, now: Date = new Date()): Parse
 }
 
 /**
- * Same text, same sender, same time: same item. Without a phone timestamp the
- * server time is rounded to the minute so a quick retry still dedups.
- * Incoming texts keep the original key format so old rows still dedup.
+ * Same text, same sender, same time: same item. A forwarder that sends its own
+ * event id (Message487) keeps it across retries, so that id is the key when
+ * present. Without a phone timestamp the server time is rounded to the minute
+ * so a quick retry still dedups. Incoming texts keep the original key format
+ * so old rows still dedup.
  */
 export function smsDedupKey(parsed: ParsedText): string {
+  if (parsed.eventId) {
+    return `sms:evt:${createHash("sha256").update(parsed.eventId, "utf8").digest("hex")}`;
+  }
   const time = parsed.stampFromPhone
     ? parsed.receivedAt.getTime()
     : Math.floor(parsed.receivedAt.getTime() / 60_000) * 60_000;
@@ -247,6 +285,28 @@ export function phoneEventTitle(event: ParsedText): string {
     case "call_out": return `Call to ${event.sender}${formatDuration(event.durationSeconds)}`;
     case "call_missed": return `Missed call from ${event.sender}`;
   }
+}
+
+export const MAX_ACTIVITY_PAGE = 200;
+
+/** Filters for reading phone activity. */
+export interface PhoneActivityFilters {
+  companyId: string;
+  /** Only this owner's phone, when given. */
+  userId?: string | null;
+  /** Only these kinds of event. */
+  types?: readonly PhoneEventType[];
+  /** Words to find in the message or the other party. */
+  q?: string;
+  /** Part of the other party's name or number. */
+  from?: string;
+  since?: Date;
+  before?: Date;
+  limit?: number;
+}
+
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, ch => `\\${ch}`);
 }
 
 /** Simple fixed-window limiter keyed by token hash. In memory; one server process. */
@@ -361,6 +421,7 @@ export function smsInboxService(db: Db) {
         type: parsed.type,
         direction: phoneEventDirection(parsed.type),
         ...(parsed.durationSeconds !== null ? { durationSeconds: parsed.durationSeconds } : {}),
+        ...(parsed.app ? { app: parsed.app } : {}),
       },
       status: needsUser ? "open" : "context",
       syncedAt: now,
@@ -372,18 +433,29 @@ export function smsInboxService(db: Db) {
   }
 
   /**
-   * Recent phone activity, newest first: every text and call the phone sent,
-   * whether or not it went to the inbox. Scoped to one owner when given.
+   * Recent phone activity, newest first: every text, chat message and call the
+   * phone sent, whether or not it went to the inbox. Scoped to one owner when
+   * given. Read only; there is no way to send or reply.
    */
-  async function recentActivity(input: { companyId: string; userId?: string | null; since?: Date; limit?: number }) {
-    const rows = await db.select().from(externalInboxItems).where(and(
+  async function recentActivity(input: PhoneActivityFilters) {
+    // Rows stored before phone events existed have no type: they are incoming texts.
+    const typeOf = sql<string>`coalesce(${externalInboxItems.payload}->>'type', 'sms_in')`;
+    const conditions = [
       eq(externalInboxItems.companyId, input.companyId),
       eq(externalInboxItems.source, "sms"),
-      ...(input.userId ? [eq(externalInboxItems.userId, input.userId)] : []),
-      ...(input.since ? [gte(externalInboxItems.receivedAt, input.since)] : []),
-    ))
+    ];
+    if (input.userId) conditions.push(eq(externalInboxItems.userId, input.userId));
+    if (input.types?.length) conditions.push(inArray(typeOf, [...input.types]));
+    if (input.since) conditions.push(gte(externalInboxItems.receivedAt, input.since));
+    if (input.before) conditions.push(lt(externalInboxItems.receivedAt, input.before));
+    if (input.from) conditions.push(ilike(externalInboxItems.sender, `%${escapeLike(input.from)}%`));
+    if (input.q) {
+      const pattern = `%${escapeLike(input.q)}%`;
+      conditions.push(or(ilike(externalInboxItems.snippet, pattern), ilike(externalInboxItems.sender, pattern))!);
+    }
+    const rows = await db.select().from(externalInboxItems).where(and(...conditions))
       .orderBy(desc(externalInboxItems.receivedAt), desc(externalInboxItems.id))
-      .limit(Math.min(Math.max(input.limit ?? 50, 1), 200));
+      .limit(Math.min(Math.max(input.limit ?? 50, 1), MAX_ACTIVITY_PAGE));
     return rows.map(row => {
       const payload = row.payload ?? {};
       const type = (PHONE_EVENT_TYPES as readonly unknown[]).includes(payload.type) ? payload.type as PhoneEventType : "sms_in";
@@ -392,6 +464,8 @@ export function smsInboxService(db: Db) {
         type,
         direction: phoneEventDirection(type),
         number: row.sender,
+        /** The app a message came through (Message487), else null. */
+        app: typeof payload.app === "string" ? payload.app : null,
         text: type.startsWith("sms_") ? row.snippet : null,
         durationSeconds: typeof payload.durationSeconds === "number" ? payload.durationSeconds : null,
         at: (row.receivedAt ?? row.createdAt).toISOString(),
