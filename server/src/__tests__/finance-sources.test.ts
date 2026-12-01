@@ -544,6 +544,35 @@ describeEmbeddedPostgres("Finance service and routes", () => {
     expect(logs.join("")).not.toContain(MERCURY_TOKEN);
   });
 
+  it("keeps a Work and a Personal Mercury token side by side, each with its own accounts", async () => {
+    const companyId = await company();
+    const { fn, calls } = mercuryFetch();
+    const logs: string[] = [];
+    const app = buildAppAs(board(companyId), fn, logs);
+
+    const work = await request(app).put(`/api/companies/${companyId}/finance/mercury`).send({ apiKey: MERCURY_TOKEN });
+    expect(work.body.connection).toMatchObject({ provider: "mercury", connected: true, accountCount: 1 });
+    const personal = await request(app).put(`/api/companies/${companyId}/finance/mercury`)
+      .send({ apiKey: `${MERCURY_TOKEN}_personal`, which: "personal" });
+    expect(personal.status).toBe(200);
+    expect(personal.body.connection).toMatchObject({ provider: "mercury_personal", connected: true, accountCount: 1 });
+    expect(calls.every(c => c.method === "GET")).toBe(true);
+
+    const accounts = await request(app).get(`/api/companies/${companyId}/finance/accounts`);
+    expect(accounts.body.accounts.map((a: { provider: string }) => a.provider).sort()).toEqual(["mercury", "mercury_personal"]);
+
+    const bad = await request(app).put(`/api/companies/${companyId}/finance/mercury`).send({ apiKey: MERCURY_TOKEN, which: "family" });
+    expect(bad.status).toBe(400);
+
+    const removed = await request(app).delete(`/api/companies/${companyId}/finance/mercury_personal`);
+    expect(removed.status).toBe(200);
+    const left = removed.body.connections as Array<{ provider: string; connected: boolean }>;
+    expect(left.find(c => c.provider === "mercury")).toMatchObject({ connected: true });
+    expect(left.find(c => c.provider === "mercury_personal")).toMatchObject({ connected: false });
+    expect((await db.select().from(bankAccounts)).length).toBe(1);
+    expect(logs.join("")).not.toContain(MERCURY_TOKEN);
+  });
+
   it("shows the Infisical setup steps when INFISICAL_* is missing", async () => {
     const companyId = await company();
     for (const name of INFISICAL_ENV_NAMES) vi.stubEnv(name, "");

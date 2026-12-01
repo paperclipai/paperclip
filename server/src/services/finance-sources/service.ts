@@ -11,7 +11,7 @@ import type {
   FinanceProvider,
   FinanceTransaction,
 } from "@paperclipai/shared";
-import { FINANCE_PROVIDERS } from "@paperclipai/shared";
+import { FINANCE_PROVIDERS, isMercuryProvider, mercuryProvider, type MercuryKind } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../../errors.js";
 import { getConfiguredSecretProvider } from "../../secrets/configured-provider.js";
 import { INFISICAL_SETUP_STEPS } from "../../secrets/infisical-provider.js";
@@ -128,7 +128,8 @@ export function financeService(db: Db, deps: FinanceDeps = {}) {
    * part of the value.
    */
   async function saveCredential(companyId: string, userId: string, provider: FinanceProvider, value: string) {
-    const label = provider === "simplefin" ? "SimpleFIN access URL" : "Mercury API token";
+    const label = provider === "simplefin" ? "SimpleFIN access URL"
+      : provider === "mercury_personal" ? "Mercury API token (Personal)" : "Mercury API token (Work)";
     const secret = await secrets.createSystemSecret(companyId, {
       name: `Finance ${label} ${randomBytes(4).toString("hex")}`,
       provider: getConfiguredSecretProvider(),
@@ -173,11 +174,12 @@ export function financeService(db: Db, deps: FinanceDeps = {}) {
   }
 
   /** Checks a Mercury token with GET /accounts, stores it encrypted, then syncs. */
-  async function connectMercury(input: { companyId: string; userId: string; apiKey: string }) {
+  async function connectMercury(input: { companyId: string; userId: string; apiKey: string; kind?: MercuryKind }) {
+    const provider = mercuryProvider(input.kind);
     await listMercuryAccounts(input.apiKey, deps.fetchImpl);
-    const row = await saveCredential(input.companyId, input.userId, "mercury", input.apiKey);
+    const row = await saveCredential(input.companyId, input.userId, provider, input.apiKey);
     await syncConnection(row);
-    return (await listConnections(input.companyId)).find(c => c.provider === "mercury")!;
+    return (await listConnections(input.companyId)).find(c => c.provider === provider)!;
   }
 
   /**
@@ -207,31 +209,33 @@ export function financeService(db: Db, deps: FinanceDeps = {}) {
    * reference; the value is read from Infisical when a sync runs. The token
    * is checked with GET /accounts before the connection is saved.
    */
-  async function linkMercuryFromInfisical(input: { companyId: string; userId: string; externalRef: string }) {
+  async function linkMercuryFromInfisical(input: { companyId: string; userId: string; externalRef: string; kind?: MercuryKind }) {
+    const provider = mercuryProvider(input.kind);
+    const which = provider === "mercury_personal" ? "Personal" : "Work";
     if (!infisical().descriptor().configured) {
       throw unprocessable("Infisical isn't set up on this Paperclip yet.");
     }
     if (!input.externalRef.startsWith("infisical://")) throw unprocessable("Pick a secret from Infisical");
     const secret = await secrets.createSystemSecret(input.companyId, {
-      name: `Finance Mercury API token (Infisical) ${randomBytes(4).toString("hex")}`,
+      name: `Finance Mercury API token (${which}, Infisical) ${randomBytes(4).toString("hex")}`,
       provider: "infisical",
       managedMode: "external_reference",
       externalRef: input.externalRef,
-      description: "Read-only Mercury API token for Finance, read from Infisical. Server-only.",
+      description: `Read-only Mercury API token (${which}) for Finance, read from Infisical. Server-only.`,
     }, SECRET_PURPOSE, { userId: input.userId });
     let row: ConnectionRow;
     try {
       const token = await secrets.resolveSystemSecretValue(
-        input.companyId, secret.id, "latest", SECRET_PURPOSE, "finance-connect:mercury",
+        input.companyId, secret.id, "latest", SECRET_PURPOSE, `finance-connect:${provider}`,
       );
       await listMercuryAccounts(token, deps.fetchImpl);
-      row = await attachCredential(input.companyId, input.userId, "mercury", secret.id);
+      row = await attachCredential(input.companyId, input.userId, provider, secret.id);
     } catch (error) {
       await secrets.remove(secret.id).catch(() => null);
       throw error;
     }
     await syncConnection(row);
-    return (await listConnections(input.companyId)).find(c => c.provider === "mercury")!;
+    return (await listConnections(input.companyId)).find(c => c.provider === provider)!;
   }
 
   /** Forgets the credential and everything synced from it, in Paperclip only. */
@@ -365,7 +369,7 @@ export function financeService(db: Db, deps: FinanceDeps = {}) {
   }
 
   async function syncConnection(row: ConnectionRow) {
-    if (!row.credentialSecretId || (row.provider !== "simplefin" && row.provider !== "mercury")) return;
+    if (!row.credentialSecretId || (row.provider !== "simplefin" && !isMercuryProvider(row.provider))) return;
     const at = now();
     await db.update(bankConnections).set({ lastAttemptAt: at, updatedAt: at }).where(eq(bankConnections.id, row.id));
     const historyDays = row.provider === "simplefin" ? SIMPLEFIN_WINDOW_DAYS : SIMPLEFIN_HISTORY_DAYS;

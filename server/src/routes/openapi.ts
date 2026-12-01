@@ -8303,7 +8303,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/finance/mercury",
   tags: ["finance"],
   summary: "Instance admin only. Checks a Mercury read-only API token with GET /accounts, stores it as a server-only secret, then syncs. Never returned.",
-  request: { params: financeParams, body: jsonBody(z.object({ apiKey: z.string().min(10).max(500) }).strict()) },
+  request: { params: financeParams, body: jsonBody(z.object({ apiKey: z.string().min(10).max(500), which: z.enum(["work", "personal"]).optional() }).strict()) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
@@ -8312,7 +8312,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/finance/{provider}",
   tags: ["finance"],
   summary: "Instance admin only. Forgets a Finance source in Paperclip: its stored credential, accounts and transactions. Changes nothing at the bank.",
-  request: { params: z.object({ companyId: z.string(), provider: z.enum(["simplefin", "mercury"]) }) },
+  request: { params: z.object({ companyId: z.string(), provider: z.enum(["simplefin", "mercury", "mercury_personal"]) }) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
@@ -8322,7 +8322,7 @@ registry.registerPath({
   tags: ["finance"],
   summary: "Board only. Sync now: reads balances and transactions again (one provider, or all plus credit score emails). "
     + "Refused with 409 within 10 minutes of the last try, to stay inside SimpleFIN's daily limit. Sources also sync every 6 hours.",
-  request: { params: financeParams, body: jsonBody(z.object({ provider: z.enum(["simplefin", "mercury"]).optional() }).strict()) },
+  request: { params: financeParams, body: jsonBody(z.object({ provider: z.enum(["simplefin", "mercury", "mercury_personal"]).optional() }).strict()) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
