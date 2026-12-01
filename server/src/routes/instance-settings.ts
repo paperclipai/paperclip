@@ -276,28 +276,38 @@ export function instanceSettingsRoutes(
         (field) =>
           hidden.has("instance.experimental") || hidden.has(`instance.experimental.${field}`),
       );
-      const updated = await svc.updateExperimental(req.body);
       const actor = getActorInfo(req);
-      const companyIds = await svc.listCompanyIds();
-      await Promise.all(
-        companyIds.map((companyId) =>
-          logActivity(db, {
-            companyId,
-            actorType: actor.actorType,
-            actorId: actor.actorId,
-            agentId: actor.agentId,
-            runId: actor.runId,
-            agentApiKeyId: actor.agentApiKeyId,
-            action: "instance.settings.experimental_updated",
-            entityType: "instance_settings",
-            entityId: updated.id,
-            details: {
-              experimental: updated.experimental,
-              changedKeys: Object.keys(req.body).sort(),
-            },
-          }),
-        ),
-      );
+      const postCommitActivityPublications: ActivityPublication[] = [];
+      const updated = await db.transaction(async (tx) => {
+        const txSvc = instanceSettingsService(tx as unknown as Db);
+        const next = await txSvc.updateExperimental(req.body);
+        const companyIds = await txSvc.listCompanyIds();
+        await Promise.all(
+          companyIds.map((companyId) =>
+            logActivity(
+              tx as unknown as Db,
+              {
+                companyId,
+                actorType: actor.actorType,
+                actorId: actor.actorId,
+                agentId: actor.agentId,
+                runId: actor.runId,
+                agentApiKeyId: actor.agentApiKeyId,
+                action: "instance.settings.experimental_updated",
+                entityType: "instance_settings",
+                entityId: next.id,
+                details: {
+                  experimental: next.experimental,
+                  changedKeys: Object.keys(req.body).sort(),
+                },
+              },
+              postCommitActivityPublications,
+            ),
+          ),
+        );
+        return next;
+      });
+      publishActivitiesBestEffort(postCommitActivityPublications, "instance.settings.experimental_updated");
       res.json(updated.experimental);
     },
   );

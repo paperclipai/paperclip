@@ -53,7 +53,8 @@ import {
   applyOperatorGeneralDefaults,
   stripOperatorGeneralEchoes,
 } from "@paperclipai/shared";
-import { eq } from "drizzle-orm";
+import { eq, is } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
@@ -742,7 +743,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         }
       }
       const now = new Date();
-      const [updated] = await db.transaction(async tx => {
+      const applyExperimentalUpdate = async (tx: InstanceSettingsTransaction) => {
         await announceInstanceSettingsChange(tx);
         if (patch.enableStatusCards !== undefined) await notifyStatusCardEvaluation(tx);
         await notifyPluginAvailability(tx);
@@ -783,7 +784,10 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           })
           .where(eq(instanceSettings.id, current.id))
           .returning();
-      });
+      };
+      const [updated] = await (is(db, PgTransaction)
+        ? applyExperimentalUpdate(db as unknown as InstanceSettingsTransaction)
+        : db.transaction(applyExperimentalUpdate));
       return toInstanceSettings(updated ?? current);
     },
 
