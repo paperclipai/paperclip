@@ -12,11 +12,16 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { ToggleSwitch } from "./ui/toggle-switch";
 
-/** Phone setup for the Android "SMS Forwarder" app. */
+/**
+ * Phone setup for the Android "Message487" app (F-Droid, free). It forwards
+ * message notifications, so RCS and chat apps come through as well as SMS. It
+ * has no way to send, and Paperclip has none either.
+ */
 export const TEXTS_SETUP_STEPS = [
-  "On your Android phone, install \"SMS Forwarder\" (by bogkonstantin, from F-Droid or GitHub) and let it read SMS.",
-  "Add a forwarding rule of type Webhook. Sender: * (everyone). URL: paste the webhook URL.",
-  "Keep the default JSON payload (method POST, JSON body). Save, then send yourself a text to test.",
+  "On your Android phone, install \"Message487\" from F-Droid or the developer's official releases (it isn't on Google Play) and give it notification access.",
+  "Add a delivery: paste the webhook URL. If it asks for a token, paste the part of the URL after /sms/.",
+  "Pick the apps to forward: Messages (texts and RCS), WhatsApp, and any other chat apps. Leave the SMS source off, or each text arrives twice.",
+  "Send the test message, then have someone text you. Only incoming messages arrive; sent messages and older history don't.",
 ] as const;
 
 export function textsStatusLine(row: ExternalInboxSourceStatus): string {
@@ -83,7 +88,8 @@ export function ConnectedTextsPanel({ rows, webhookUrl, pending, disabled, onSet
       <div className="space-y-0.5">
         <p className="text-sm font-medium text-foreground">Texts</p>
         <p className="text-xs text-muted-foreground">
-          SMS from your phone, forwarded by an app on the phone. Read-only: you can't reply from here.
+          Messages from your phone (texts, RCS and chat apps), forwarded by an app on the phone. Read-only: you and
+          your agents can read them, and nothing here can send or reply from your number.
         </p>
       </div>
 

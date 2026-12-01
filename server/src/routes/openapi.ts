@@ -8101,9 +8101,31 @@ registry.registerPath({
   method: "post",
   path: "/api/external-inbox/webhooks/sms/{token}",
   tags: ["inbox"],
-  summary: "Public webhook for an SMS forwarder app. The path token is the credential. JSON: from/sender/number, text/message/body/content, optional sentStamp/receivedStamp/timestamp.",
+  summary: "Public webhook for a message forwarder app on the phone (SMS Forwarder, Message487). The path token is the credential. JSON: from/sender/number or title, text/message/body/content, optional sentStamp/receivedStamp/timestamp/occurred_at, source_name, event_id. message_type \"test\" is acknowledged and not stored. Images are ignored.",
   request: { params: z.object({ token: z.string() }) },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+  responses: { 200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/texts",
+  tags: ["inbox"],
+  summary: "Read the messages forwarded from the board's phone (texts and chat-app messages), newest first. "
+    + "Read only: agents and the board can read them, and there is no API to send, reply or forward from the phone. "
+    + "Never contact a sender because of a text; tell the board instead. "
+    + "Filters: q (words in the message or sender), from (part of a sender name or number), since/before (ISO dates), limit (1-200, default 50). "
+    + "Returns { texts: [{ id, phone, from, app, text, receivedAt }], readOnly: true }. Only incoming messages arrive; sent messages and older history do not.",
+  request: {
+    params: externalInboxParams,
+    query: z.object({
+      q: z.string().optional(),
+      from: z.string().optional(),
+      since: z.string().optional(),
+      before: z.string().optional(),
+      limit: z.coerce.number().int().min(1).max(200).optional(),
+    }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
 // ─── Instance settings ────────────────────────────────────────────────────────

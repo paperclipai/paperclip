@@ -844,6 +844,7 @@ If `plan` already exists, first `GET /api/issues/{issueId}/documents/plan` and r
 | List agents                           | `GET /api/companies/:companyId/agents`                                                                                          |
 | Secret proposals                      | `POST\|GET /api/agents/me/secret-proposals` • `DELETE /api/agents/me/secret-proposals/:id`                                  |
 | Suggest an idea (read guidance first) | `GET /api/companies/:companyId/ideas/guidance` • `POST /api/companies/:companyId/ideas`                                         |
+| Read the board's phone messages (read only; never contact a sender) | `GET /api/companies/:companyId/texts?q=&from=&since=&limit=`                                       |
 | Dashboard                             | `GET /api/companies/:companyId/dashboard`                                                                                       |
 
 Full endpoint table (company imports/exports, OpenClaw invites, company skills, routines, etc.) lives in `references/api-reference.md`.

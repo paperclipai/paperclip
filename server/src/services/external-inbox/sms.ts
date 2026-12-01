@@ -1,18 +1,20 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq, gte, ilike, lt, or } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { externalInboxItems, externalInboxSources } from "@paperclipai/db";
 import type { ExternalInboxSourceStatus } from "@paperclipai/shared";
 import { externalInboxService } from "./service.js";
 
 /**
- * Texts: SMS pushed from a forwarder app on the user's phone. Read-only. The
- * phone POSTs each text to a private webhook URL whose last path segment is a
- * random token; only a SHA-256 of that token is stored.
+ * Texts: messages pushed from a forwarder app on the user's phone (SMS, or
+ * message notifications from apps such as Google Messages and WhatsApp).
+ * Receive and read only: nothing here can send from the phone. The phone POSTs
+ * each message to a private webhook URL whose last path segment is a random
+ * token; only a SHA-256 of that token is stored.
  */
 
 export const SMS_WEBHOOK_PATH_PREFIX = "/api/external-inbox/webhooks/sms/";
-/** Longest text kept. The request body itself is capped at 16 KB. */
+/** Longest text kept. The request body is capped at 1 MB; images in it are dropped. */
 const MAX_TEXT = 8_000;
 const MAX_SENDER = 200;
 
@@ -43,6 +45,26 @@ export interface ParsedText {
   receivedAt: Date;
   /** True when the time came from the phone, not from this server's clock. */
   stampFromPhone: boolean;
+  /** App the message came through, when the forwarder says (for example "Messages" or "WhatsApp"). */
+  app?: string;
+  /** The forwarder's own id for this message, kept across its retries. */
+  eventId?: string;
+}
+
+const MAX_APP = 80;
+const MAX_EVENT_ID = 200;
+
+/** True for a forwarder's "send a test" ping (Message487 sends message_type "test"). */
+export function isForwarderTest(body: unknown): boolean {
+  return Boolean(body && typeof body === "object" && !Array.isArray(body)
+    && (body as Record<string, unknown>).message_type === "test");
+}
+
+/** The forwarder's event id, if it sent one, for its delivery acknowledgement. */
+export function forwarderEventId(body: unknown): string | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const value = (body as Record<string, unknown>).event_id;
+  return typeof value === "string" && value.trim() ? value.trim().slice(0, MAX_EVENT_ID) : null;
 }
 
 function firstString(body: Record<string, unknown>, keys: readonly string[]): string | null {
@@ -73,37 +95,76 @@ export function parseStamp(value: unknown): Date | null {
 }
 
 /**
- * Reads one forwarded text. Forwarder apps name their fields differently, so
- * several spellings are accepted. Returns null when sender or text is missing.
+ * Reads one forwarded message. Forwarder apps name their fields differently, so
+ * several spellings are accepted. A notification forwarder (Message487) sends
+ * the conversation as `title` and the app as `source_name`, so `title` stands
+ * in for the sender. Returns null when sender or text is missing. Attached
+ * images are ignored.
  */
 export function parseForwardedText(body: unknown, now: Date = new Date()): ParsedText | null {
   if (!body || typeof body !== "object" || Array.isArray(body)) return null;
   const record = body as Record<string, unknown>;
-  const sender = firstString(record, ["from", "sender", "number", "phone", "phoneNumber", "address"]);
+  const sender = firstString(record, ["from", "sender", "number", "phone", "phoneNumber", "address", "title"]);
   const text = firstString(record, ["text", "message", "body", "content", "msg"]);
   if (!sender || text === null) return null;
   let stamp: Date | null = null;
-  for (const key of ["receivedStamp", "sentStamp", "timestamp", "receivedAt", "time", "date"]) {
+  for (const key of ["receivedStamp", "sentStamp", "timestamp", "occurred_at", "receivedAt", "time", "date"]) {
     stamp = parseStamp(record[key]);
     if (stamp) break;
   }
+  const app = firstString(record, ["source_name", "app"]);
+  const eventId = forwarderEventId(record);
   return {
     sender: sender.trim().slice(0, MAX_SENDER),
     text: text.slice(0, MAX_TEXT),
     receivedAt: stamp ?? now,
     stampFromPhone: stamp !== null,
+    ...(app ? { app: app.trim().slice(0, MAX_APP) } : {}),
+    ...(eventId ? { eventId } : {}),
   };
 }
 
 /**
- * Same text, same sender, same time: same item. Without a phone timestamp the
- * server time is rounded to the minute so a quick retry still dedups.
+ * Same text, same sender, same time: same item. A forwarder that sends its own
+ * event id keeps it across retries, so that id is the key when present.
+ * Without a phone timestamp the server time is rounded to the minute so a
+ * quick retry still dedups.
  */
 export function smsDedupKey(parsed: ParsedText): string {
+  if (parsed.eventId) {
+    return `sms:evt:${createHash("sha256").update(parsed.eventId, "utf8").digest("hex")}`;
+  }
   const time = parsed.stampFromPhone
     ? parsed.receivedAt.getTime()
     : Math.floor(parsed.receivedAt.getTime() / 60_000) * 60_000;
   return `sms:${createHash("sha256").update(`${parsed.sender}\n${time}\n${parsed.text}`, "utf8").digest("hex")}`;
+}
+
+export const MAX_TEXTS_PAGE = 200;
+
+export interface TextsFilters {
+  /** Words to find in the message or the sender. */
+  q?: string;
+  /** Part of a sender name or number. */
+  sender?: string;
+  since?: Date;
+  before?: Date;
+  limit?: number;
+}
+
+/** One forwarded message as agents and the board read it. */
+export interface ForwardedText {
+  id: string;
+  /** The phone it came from, as named when Texts was turned on. */
+  phone: string;
+  from: string;
+  app: string | null;
+  text: string;
+  receivedAt: string | null;
+}
+
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, ch => `\\${ch}`);
 }
 
 /** Simple fixed-window limiter keyed by token hash. In memory; one server process. */
@@ -209,7 +270,7 @@ export function smsInboxService(db: Db) {
       snippet: parsed.text,
       url: null,
       receivedAt: parsed.receivedAt,
-      payload: {},
+      payload: parsed.app ? { app: parsed.app } : {},
       status: "open",
       syncedAt: now,
     }).onConflictDoNothing().returning({ id: externalInboxItems.id });
@@ -219,5 +280,40 @@ export function smsInboxService(db: Db) {
     return inserted.length > 0;
   }
 
-  return { listSources, setSmsSource, findSourceByToken, receive };
+  /**
+   * Read-only view of the company's forwarded messages, newest first. Used by
+   * board users and the company's agents; there is no way to send or reply.
+   */
+  async function listTexts(companyId: string, filters: TextsFilters = {}): Promise<ForwardedText[]> {
+    const limit = Math.min(Math.max(filters.limit ?? 50, 1), MAX_TEXTS_PAGE);
+    const conditions = [eq(externalInboxItems.companyId, companyId), eq(externalInboxItems.source, "sms")];
+    if (filters.since) conditions.push(gte(externalInboxItems.receivedAt, filters.since));
+    if (filters.before) conditions.push(lt(externalInboxItems.receivedAt, filters.before));
+    if (filters.sender) conditions.push(ilike(externalInboxItems.sender, `%${escapeLike(filters.sender)}%`));
+    if (filters.q) {
+      const pattern = `%${escapeLike(filters.q)}%`;
+      conditions.push(or(ilike(externalInboxItems.snippet, pattern), ilike(externalInboxItems.sender, pattern))!);
+    }
+    const rows = await db.select({
+      id: externalInboxItems.id,
+      account: externalInboxItems.account,
+      sender: externalInboxItems.sender,
+      snippet: externalInboxItems.snippet,
+      payload: externalInboxItems.payload,
+      receivedAt: externalInboxItems.receivedAt,
+    }).from(externalInboxItems)
+      .where(and(...conditions))
+      .orderBy(desc(externalInboxItems.receivedAt), desc(externalInboxItems.id))
+      .limit(limit);
+    return rows.map(row => ({
+      id: row.id,
+      phone: row.account,
+      from: row.sender ?? "",
+      app: typeof row.payload?.app === "string" ? row.payload.app : null,
+      text: row.snippet ?? "",
+      receivedAt: row.receivedAt ? row.receivedAt.toISOString() : null,
+    }));
+  }
+
+  return { listSources, setSmsSource, findSourceByToken, receive, listTexts };
 }

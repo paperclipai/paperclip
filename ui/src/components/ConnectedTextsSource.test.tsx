@@ -28,7 +28,8 @@ describe("ConnectedTextsPanel", () => {
   it("offers to turn Texts on with the phone setup steps", () => {
     const onSet = vi.fn();
     act(() => root.render(<ConnectedTextsPanel rows={[]} webhookUrl={null} onSet={onSet} />));
-    expect(container.textContent).toContain("SMS Forwarder");
+    expect(container.textContent).toContain("Message487");
+    expect(container.textContent).toContain("nothing here can send or reply");
     act(() => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
     expect(onSet).toHaveBeenCalledWith({ account: "Pixel", enabled: true });
   });
