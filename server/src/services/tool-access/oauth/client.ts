@@ -26,11 +26,17 @@ function invalidOAuthDcrResponse(field: string, reason: string): HttpError {
 function parseOAuthDcrString(
   record: Record<string, unknown>,
   field: "client_id" | "client_secret",
-  input: { required: boolean; maxLength: number },
+  input: { required: boolean; maxLength: number; errorField?: string },
 ): string | null {
+  const errorField = input.errorField ?? field;
+  const invalidValue = (reason: string) =>
+    invalidOAuthDcrResponse(
+      errorField,
+      errorField === field ? reason : `${field}_${reason}`,
+    );
   const value = record[field];
   if (value === undefined || value === null) {
-    if (input.required) throw invalidOAuthDcrResponse(field, "missing");
+    if (input.required) throw invalidValue("missing");
     return null;
   }
   if (
@@ -38,10 +44,10 @@ function parseOAuthDcrString(
     value.length === 0 ||
     value.length > input.maxLength
   ) {
-    throw invalidOAuthDcrResponse(field, "invalid_string");
+    throw invalidValue("invalid_string");
   }
   if (field === "client_id" && value.trim() !== value) {
-    throw invalidOAuthDcrResponse(field, "invalid_string");
+    throw invalidValue("invalid_string");
   }
   return value;
 }
@@ -117,18 +123,22 @@ function selectOAuthDcrTokenEndpointAuthMethod(
   );
 }
 
+function isOAuthTokenEndpointAuthMethod(
+  value: unknown,
+): value is OAuthTokenEndpointAuthMethod {
+  return (
+    value === "none" ||
+    value === "client_secret_basic" ||
+    value === "client_secret_post"
+  );
+}
+
 export function storedOAuthTokenEndpointAuthMethod(
   oauth: Record<string, unknown>,
   clientSecret: string | null | undefined,
 ): OAuthTokenEndpointAuthMethod {
   const method = oauth.clientTokenEndpointAuthMethod;
-  if (
-    method === "none" ||
-    method === "client_secret_basic" ||
-    method === "client_secret_post"
-  ) {
-    return method;
-  }
+  if (isOAuthTokenEndpointAuthMethod(method)) return method;
   const advertised = Array.isArray(oauth.tokenEndpointAuthMethodsSupported)
     ? oauth.tokenEndpointAuthMethodsSupported.filter(
         (value): value is string => typeof value === "string",
@@ -168,7 +178,7 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
         },
       );
     }
-    const tokenEndpointAuthMethod = selectOAuthDcrTokenEndpointAuthMethod(
+    const requestedAuthMethod = selectOAuthDcrTokenEndpointAuthMethod(
       input.endpoints.tokenEndpointAuthMethodsSupported,
     );
 
@@ -191,7 +201,7 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
           : []),
       ],
       response_types: ["code"],
-      token_endpoint_auth_method: tokenEndpointAuthMethod,
+      token_endpoint_auth_method: requestedAuthMethod,
       // MCP requires an explicit `application_type`: `web` for Paperclip's
       // server-side HTTPS callback, `native` for a local install's localhost
       // callback, which OIDC servers refuse for web clients.
@@ -233,9 +243,26 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
       required: true,
       maxLength: MAX_OAUTH_DCR_CLIENT_ID_LENGTH,
     })!;
+    // RFC 7591 allows the registrar to replace requested metadata. Desktop
+    // Commander, for example, registers client_secret_post when we request none.
+    const registeredAuthMethod = record.token_endpoint_auth_method;
+    const tokenEndpointAuthMethod = registeredAuthMethod === undefined
+      ? requestedAuthMethod
+      : registeredAuthMethod;
+    if (!isOAuthTokenEndpointAuthMethod(tokenEndpointAuthMethod)) {
+      throw invalidOAuthDcrResponse(
+        "token_endpoint_auth_method",
+        "unsupported_method",
+      );
+    }
+    const requiresClientSecret = tokenEndpointAuthMethod !== "none";
     const clientSecret = parseOAuthDcrString(record, "client_secret", {
-      required: tokenEndpointAuthMethod !== "none",
+      required: requiresClientSecret,
       maxLength: MAX_OAUTH_DCR_CLIENT_SECRET_LENGTH,
+      errorField:
+        requiresClientSecret && tokenEndpointAuthMethod !== requestedAuthMethod
+          ? "token_endpoint_auth_method"
+          : undefined,
     });
     // Some authorization servers add provider-owned metadata to the registered
     // client. Paperclip still uses only the exact redirect, grant and response
@@ -267,16 +294,6 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
         allowOmitted: true,
       },
     );
-    if (
-      record.token_endpoint_auth_method !== undefined &&
-      record.token_endpoint_auth_method !==
-        requestedMetadata.token_endpoint_auth_method
-    ) {
-      throw invalidOAuthDcrResponse(
-        "token_endpoint_auth_method",
-        "registered_value_mismatch",
-      );
-    }
     const clientIdIssuedAt = parseOAuthDcrTimestamp(
       record,
       "client_id_issued_at",

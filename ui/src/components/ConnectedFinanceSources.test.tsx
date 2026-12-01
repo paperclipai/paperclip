@@ -42,7 +42,7 @@ describe("FinancePanel", () => {
     const h = handlers();
     act(() => root.render(<FinancePanel connections={[]} accounts={[]} {...h} />));
     expect(container.textContent).toContain("SimpleFIN Bridge");
-    expect(container.textContent).toContain("Merrill, Bank of America, Fidelity, Schwab, Chase and Capital One");
+    expect(container.textContent).toContain("Merrill, Bank of America, Fidelity, Schwab and Chase");
     expect(container.textContent).toContain("Settings → API tokens");
     expect(container.textContent).toContain("Nothing in Paperclip can pay, transfer or change anything at a bank");
     expect(container.textContent).toContain("CreditWise");
@@ -74,6 +74,40 @@ describe("FinancePanel", () => {
     const sync = [...mercury.querySelectorAll("button")].find(b => b.textContent?.includes("Sync now"))!;
     act(() => sync.click());
     expect(h.onSync).toHaveBeenCalledWith("mercury");
+  });
+
+  it("shows Link from Infisical switched off, with the setup steps, when Infisical isn't set up", () => {
+    const h = handlers();
+    const onLinkInfisical = vi.fn();
+    act(() => root.render(
+      <FinancePanel connections={[]} accounts={[]} {...h} onLinkInfisical={onLinkInfisical}
+        infisical={{ configured: false, setupSteps: ["Put the five INFISICAL_* values in the .env."], secrets: [] }} />,
+    ));
+    const mercury = container.querySelector('[data-finance-provider="mercury"]')!;
+    const block = mercury.querySelector('[data-finance-infisical="not-configured"]')!;
+    expect(block.textContent).toContain("Infisical isn't set up on this Paperclip yet");
+    expect(block.textContent).toContain("INFISICAL_* values");
+    const button = [...block.querySelectorAll("button")].find(b => b.textContent?.includes("Link from Infisical"))!;
+    expect(button.disabled).toBe(true);
+    // SimpleFIN gets no Infisical option.
+    expect(container.querySelector('[data-finance-provider="simplefin"] [data-finance-infisical]')).toBeNull();
+  });
+
+  it("links Mercury to the picked Infisical secret, preselecting the Mercury one", () => {
+    const h = handlers();
+    const onLinkInfisical = vi.fn();
+    act(() => root.render(
+      <FinancePanel connections={[]} accounts={[]} {...h} onLinkInfisical={onLinkInfisical}
+        infisical={{ configured: true, setupSteps: [], secrets: [
+          { externalRef: "infisical://p/prod/OTHER_KEY", name: "OTHER_KEY", path: "/OTHER_KEY" },
+          { externalRef: "infisical://p/prod/finance/MERCURY_API_TOKEN", name: "MERCURY_API_TOKEN", path: "/finance/MERCURY_API_TOKEN" },
+        ] }} />,
+    ));
+    const select = container.querySelector<HTMLSelectElement>('select[aria-label="Mercury token in Infisical"]')!;
+    expect(select.value).toBe("infisical://p/prod/finance/MERCURY_API_TOKEN");
+    act(() => select.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(onLinkInfisical).toHaveBeenCalledWith("infisical://p/prod/finance/MERCURY_API_TOKEN");
+    expect(h.onConnect).not.toHaveBeenCalled();
   });
 
   it("formats status lines and money", () => {

@@ -8,7 +8,7 @@ import type {
   FinanceConnectionStatus,
   FinanceProvider,
 } from "@paperclipai/shared";
-import { financeApi } from "../api/finance";
+import { financeApi, type FinanceInfisicalOptions } from "../api/finance";
 import { ApiError } from "../api/client";
 import { useOptionalToastActions } from "../context/ToastContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -27,7 +27,7 @@ import { Input } from "./ui/input";
 
 export const SIMPLEFIN_STEPS = [
   "Sign up at SimpleFIN Bridge (beta-bridge.simplefin.org). It's a small paid subscription.",
-  "In SimpleFIN Bridge, link Merrill, Bank of America, Fidelity, Schwab, Chase and Capital One.",
+  "In SimpleFIN Bridge, link Merrill, Bank of America, Fidelity, Schwab and Chase.",
   "Still in SimpleFIN Bridge, open Apps → New connection and copy the Setup Token.",
   "Paste it below. It works once: Paperclip swaps it for a private read-only link and keeps that encrypted.",
 ] as const;
@@ -51,7 +51,7 @@ const PROVIDERS: ReadonlyArray<{
   {
     key: "simplefin",
     title: "Personal (SimpleFIN)",
-    blurb: "Merrill, Bank of America, Fidelity, Schwab, Chase and Capital One, through SimpleFIN Bridge.",
+    blurb: "Merrill, Bank of America, Fidelity, Schwab and Chase, through SimpleFIN Bridge.",
     steps: SIMPLEFIN_STEPS,
     field: "SimpleFIN Setup Token",
     placeholder: "aHR0cHM6Ly9iZXRhLWJyaWRnZS5zaW1wbGVmaW4ub3Jn…",
@@ -127,6 +127,62 @@ function PasteForm({ label, placeholder, disabled, pending, submitLabel, onSubmi
   );
 }
 
+/**
+ * Mercury only: link to a token already kept in Infisical. Shows secret names
+ * and paths, never values. When Infisical isn't set up, the button is off and
+ * the setup steps show.
+ */
+export function InfisicalLink({ options, disabled, pending, onLink }: {
+  options: FinanceInfisicalOptions | undefined; disabled?: boolean; pending?: boolean; onLink: (externalRef: string) => void;
+}) {
+  const [selected, setSelected] = useState("");
+  if (!options) return null;
+  if (!options.configured) {
+    return (
+      <div className="space-y-2 border-t border-border pt-3" data-finance-infisical="not-configured">
+        <div className="flex items-center gap-2">
+          <Button type="button" variant="outline" size="sm" disabled>Link from Infisical</Button>
+          <p className="text-xs text-muted-foreground">Infisical isn't set up on this Paperclip yet.</p>
+        </div>
+        <Steps steps={options.setupSteps} />
+      </div>
+    );
+  }
+  const choice = selected || options.secrets.find(s => /mercury/i.test(s.name))?.externalRef || "";
+  return (
+    <form
+      className="space-y-2 border-t border-border pt-3"
+      data-finance-infisical="configured"
+      onSubmit={event => {
+        event.preventDefault();
+        if (choice) onLink(choice);
+      }}
+    >
+      <p className="text-xs text-muted-foreground">Or link a token you keep in Infisical. Paperclip stores only where it is and reads it at each sync.</p>
+      {options.secrets.length === 0 ? (
+        <p className="text-xs text-muted-foreground">No secrets found in the Infisical project.</p>
+      ) : (
+        <div className="flex items-center gap-2">
+          <select
+            aria-label="Mercury token in Infisical"
+            className="h-8 flex-1 rounded-md border border-input bg-background px-2 font-mono text-xs"
+            value={choice}
+            disabled={disabled || pending}
+            onChange={event => setSelected(event.target.value)}
+          >
+            <option value="" disabled>Pick a secret…</option>
+            {options.secrets.map(secret => <option key={secret.externalRef} value={secret.externalRef}>{secret.path}</option>)}
+          </select>
+          <Button type="submit" size="sm" variant="outline" disabled={!choice || disabled || pending}>
+            {pending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+            Link from Infisical
+          </Button>
+        </div>
+      )}
+    </form>
+  );
+}
+
 function AccountsList({ accounts }: { accounts: FinanceAccount[] }) {
   if (accounts.length === 0) return <p className="text-xs text-muted-foreground">No accounts yet.</p>;
   return (
@@ -154,19 +210,25 @@ function AccountsList({ accounts }: { accounts: FinanceAccount[] }) {
   );
 }
 
-function ProviderCard({ def, row, accounts, disabled, pending, syncing, onConnect, onSync, onDisconnect }: {
+function ProviderCard({ def, row, accounts, disabled, pending, syncing, infisical, onConnect, onLinkInfisical, onSync, onDisconnect }: {
   def: (typeof PROVIDERS)[number];
   row: FinanceConnectionStatus | undefined;
   accounts: FinanceAccount[];
   disabled?: boolean;
   pending?: boolean;
   syncing?: boolean;
+  /** Mercury only: the Infisical picker's options. */
+  infisical?: FinanceInfisicalOptions;
   onConnect: (secret: string) => void;
+  onLinkInfisical?: (externalRef: string) => void;
   onSync: () => void;
   onDisconnect: () => void;
 }) {
   const connected = Boolean(row?.connected);
   const failed = connected && Boolean(row?.lastError);
+  const infisicalLink = def.key === "mercury" && onLinkInfisical
+    ? <InfisicalLink options={infisical} disabled={disabled} pending={pending} onLink={onLinkInfisical} />
+    : null;
   return (
     <Card className="block space-y-3 rounded-xl border-border/70 px-5 py-4" data-finance-provider={def.key}>
       <div className="flex items-start gap-3">
@@ -205,6 +267,7 @@ function ProviderCard({ def, row, accounts, disabled, pending, syncing, onConnec
             <div className="mt-2 space-y-2">
               <PasteForm label={`New ${def.field}`} placeholder={def.placeholder} disabled={disabled} pending={pending}
                 submitLabel="Replace" onSubmit={onConnect} />
+              {infisicalLink}
               <Button type="button" variant="ghost" size="sm" disabled={disabled || pending} onClick={onDisconnect}>
                 Disconnect (forgets it in Paperclip only)
               </Button>
@@ -216,6 +279,7 @@ function ProviderCard({ def, row, accounts, disabled, pending, syncing, onConnec
           <Steps steps={def.steps} />
           <PasteForm label={def.field} placeholder={def.placeholder} disabled={disabled} pending={pending}
             submitLabel="Connect" onSubmit={onConnect} />
+          {infisicalLink}
         </div>
       )}
     </Card>
@@ -288,13 +352,16 @@ export interface FinancePanelProps {
   /** The provider whose token is being saved. */
   pendingProvider?: FinanceProvider | null;
   syncingProvider?: FinanceProvider | null;
+  /** Options for Mercury's "Link from Infisical"; leave out to hide it. */
+  infisical?: FinanceInfisicalOptions;
   onConnect: (provider: FinanceProvider, secret: string) => void;
+  onLinkInfisical?: (externalRef: string) => void;
   onSync: (provider: FinanceProvider) => void;
   onDisconnect: (provider: FinanceProvider) => void;
 }
 
 export function FinancePanel({
-  connections, accounts, credit, notice, pendingProvider, syncingProvider, onConnect, onSync, onDisconnect,
+  connections, accounts, credit, notice, pendingProvider, syncingProvider, infisical, onConnect, onLinkInfisical, onSync, onDisconnect,
 }: FinancePanelProps) {
   return (
     <section className="space-y-2" aria-labelledby="finance-sources-heading">
@@ -315,7 +382,9 @@ export function FinancePanel({
           disabled={Boolean(notice)}
           pending={pendingProvider === def.key}
           syncing={syncingProvider === def.key}
+          infisical={infisical}
           onConnect={secret => onConnect(def.key, secret)}
+          onLinkInfisical={onLinkInfisical}
           onSync={() => onSync(def.key)}
           onDisconnect={() => onDisconnect(def.key)}
         />
@@ -336,6 +405,12 @@ export function ConnectedFinanceSources({ companyId }: { companyId: string }) {
   const accounts = useQuery({ queryKey: accountsKey, queryFn: () => financeApi.accounts(companyId) });
   const credit = useQuery({ queryKey: creditKey, queryFn: () => financeApi.creditScores(companyId) });
   const [forbidden, setForbidden] = useState(false);
+  const infisical = useQuery({
+    queryKey: [...connectionsKey, "mercury-infisical"],
+    queryFn: () => financeApi.mercuryInfisicalOptions(companyId),
+    enabled: !forbidden,
+    retry: false,
+  });
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: connectionsKey });
     void queryClient.invalidateQueries({ queryKey: accountsKey });
@@ -356,6 +431,16 @@ export function ConnectedFinanceSources({ companyId }: { companyId: string }) {
       refresh();
     },
     onError: fail("Couldn't connect"),
+  });
+  const linkInfisical = useMutation({
+    mutationFn: (externalRef: string) => financeApi.linkMercuryFromInfisical(companyId, externalRef),
+    onSuccess: result => {
+      toasts?.pushToast(result.connection.lastError
+        ? { title: "Linked, but the first sync failed", body: result.connection.lastError, tone: "error" }
+        : { title: "Mercury linked from Infisical", tone: "success" });
+      refresh();
+    },
+    onError: fail("Couldn't link from Infisical"),
   });
   const sync = useMutation({
     mutationFn: (provider: FinanceProvider) => financeApi.sync(companyId, provider),
@@ -381,9 +466,15 @@ export function ConnectedFinanceSources({ companyId }: { companyId: string }) {
       accounts={accounts.data?.accounts ?? []}
       credit={credit.data}
       notice={forbidden ? "Only this computer's owner can connect or disconnect Finance." : null}
-      pendingProvider={connect.isPending ? connect.variables?.provider ?? null : disconnect.isPending ? disconnect.variables ?? null : null}
+      pendingProvider={
+        connect.isPending ? connect.variables?.provider ?? null
+          : linkInfisical.isPending ? "mercury"
+          : disconnect.isPending ? disconnect.variables ?? null : null
+      }
       syncingProvider={sync.isPending ? sync.variables ?? null : null}
+      infisical={infisical.data}
       onConnect={(provider, secret) => connect.mutate({ provider, secret })}
+      onLinkInfisical={externalRef => linkInfisical.mutate(externalRef)}
       onSync={provider => sync.mutate(provider)}
       onDisconnect={provider => {
         const what = provider === "simplefin" ? "SimpleFIN (you'll need a new Setup Token to reconnect)" : "Mercury";
