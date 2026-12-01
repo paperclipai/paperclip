@@ -6,8 +6,8 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, writeFile, rm, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { decideCodexAuthMerge, readSubscriptionAccountId, withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
-import { decideGrokAuthMerge, parseGrokAuthPayload, hasUsableGrokAuthValue } from "@paperclipai/adapter-grok-local/server";
+import { copyBackCodexAuth, decideCodexAuthMerge, readSubscriptionAccountId, withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
+import { copyBackGrokAuth, decideGrokAuthMerge, parseGrokAuthPayload, hasUsableGrokAuthValue } from "@paperclipai/adapter-grok-local/server";
 import { WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { aiConnectionService } from "./ai-connections.js";
 import { secretService } from "./secrets.js";
@@ -22,15 +22,44 @@ export const managedAiCredentialWritebackBindingSchema = z.object({
 }).strict();
 export type ManagedAiCredentialWritebackBinding = z.infer<typeof managedAiCredentialWritebackBindingSchema>;
 
+type ReadAuth = () => Promise<Buffer>;
+
+const authFileStrategies = {
+  codex: {
+    provider: "codex", connectionProvider: "openai", decideMerge: decideCodexAuthMerge,
+    usable: (content: string) => readSubscriptionAccountId(Buffer.from(content)) !== null,
+    copyBack: async (home: string, readSandboxAuth: ReadAuth) => {
+      await copyBackCodexAuth({ hostAuthPath: join(home, "auth.json"), readSandboxAuth, log: () => {} });
+    },
+  },
+  grok: {
+    provider: "grok", connectionProvider: "xai", decideMerge: decideGrokAuthMerge,
+    usable: (content: string) => {
+      try {
+        const parsed = parseGrokAuthPayload(JSON.parse(content));
+        return parsed !== null && hasUsableGrokAuthValue(parsed.value);
+      } catch { return false; }
+    },
+    copyBack: async (home: string, readSandboxAuth: ReadAuth) => {
+      await copyBackGrokAuth({ hostHomeDir: home, readSandboxAuth, log: () => {} });
+    },
+  },
+} as const;
+
+export function managedAuthFileStrategy(harness: string) {
+  return Object.hasOwn(authFileStrategies, harness) ? authFileStrategies[harness as keyof typeof authFileStrategies] : undefined;
+}
+
 /** Credential ownership survives the invocation home; reconnects and revocations win. */
 export async function syncManagedAiCredentials(
   db: Db,
   companyId: string,
   binding: ManagedAiCredentialWritebackBinding,
-  provider: "codex" | "grok",
+  provider: keyof typeof authFileStrategies,
   fetchCredential: () => Promise<string | null>,
 ) {
   managedAiCredentialWritebackBindingSchema.parse(binding);
+  const strategy = authFileStrategies[provider];
   const home = await mkdtemp(join(await realpath(tmpdir()), "paperclip-ai-credential-"));
   try {
     // Revocation or an explicit account replacement intentionally discards an old refresh.
@@ -50,7 +79,7 @@ export async function syncManagedAiCredentials(
         eq(toolConnections.companyId, companyId), eq(toolConnections.id, grant.connectionId),
       ));
       const ai = aiConnectionMetadataSchema.safeParse(connection?.config.ai);
-      if (!connection || !ai.success || ai.data.provider !== (provider === "codex" ? "openai" : "xai") || ai.data.method !== "subscription") return null;
+      if (!connection || !ai.success || ai.data.provider !== strategy.connectionProvider || ai.data.method !== "subscription") return null;
       return { connection, grant };
     };
     const mutate = <T>(operation: (database: Db) => Promise<T>) => withAccountHomeSecretMutationLock(
@@ -62,15 +91,7 @@ export async function syncManagedAiCredentials(
     const credential = await fetchCredential();
     if (credential === null) return "no_credentials" as const;
     // A partial provider write must replay, not be acknowledged as unchanged.
-    let usable = false;
-    if (provider === "codex") usable = readSubscriptionAccountId(Buffer.from(credential)) !== null;
-    else {
-      try {
-        const parsed = parseGrokAuthPayload(JSON.parse(credential));
-        usable = parsed !== null && hasUsableGrokAuthValue(parsed.value);
-      } catch { /* Do not expose credential bytes through JSON parser errors. */ }
-    }
-    if (!usable) throw new Error("Managed credential snapshot invalid");
+    if (!strategy.usable(credential)) throw new Error("Managed credential snapshot invalid");
     const incoming = join(home, "incoming.json"), destination = join(home, "current.json");
     await writeFile(incoming, credential, { mode: 0o600 });
     const writeBack = () => mutate(async database => {
@@ -78,7 +99,7 @@ export async function syncManagedAiCredentials(
       if (!selected) return "binding_changed" as const;
       const value = await aiConnectionService(database).credential(selected);
       await writeFile(destination, value, { mode: 0o600 });
-      if (await (provider === "codex" ? decideCodexAuthMerge : decideGrokAuthMerge)(incoming, destination, { errorLabel: "AI account refresh" }) !== 10) return "unchanged" as const;
+      if (await strategy.decideMerge(incoming, destination, { errorLabel: "AI account refresh" }) !== 10) return "unchanged" as const;
       await secretService(database).rotate(binding.secretId, {
         value: credential, preserveAiSessionEpoch: true,
       }, { userId: selected.grant.subjectUserId });

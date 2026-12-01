@@ -113,7 +113,7 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
   it("delivers the sanitized saved sign-in and binds writeback to its exact generation", async () => {
     const saved = signIn("fixture-original", { project_id: "fixture-project" });
     const f = await fixture(saved);
-    expect(f.transfer).toMatchObject({ needsWriteback: true, credential: { type: "provider-env", provider: "antigravity", environment: { [SIGN_IN]: saved } } });
+    expect(f.transfer).toMatchObject({ writeback: { mode: "on_stop", requiresGoogleGeneration: true }, credential: { type: "provider-env", provider: "antigravity", environment: { [SIGN_IN]: saved } } });
     expect(f.managed.credentialWriteback).toMatchObject({ google: { credentialSha256: createHash("sha256").update(saved).digest("hex") } });
     expect(leaked(JSON.stringify((await f.lease()).metadata))).toEqual([]);
   });

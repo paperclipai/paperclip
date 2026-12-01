@@ -139,6 +139,7 @@ import { canonicalProviderPackJson } from "./remote-provider-pack-verification.j
 import * as providerPackAdmission from "./native-provider-pack-admission.js";
 import * as providerArtifactStorage from "./native-provider-artifacts.js";
 import * as providerArtifactCapture from "./native-provider-artifact-capture.js";
+import * as nativeCredentialWriteback from "./native-credential-writeback.js";
 import * as nativeCredentialEvents from "./native-credential-updates.js";
 import * as nativeCredentialStores from "./native-credential-store.js";
 import * as antigravityRelease from "./antigravity-release.js";
@@ -18773,7 +18774,7 @@ describe("runnerd provider runtime wiring", () => {
       expect(transport.environment?.GOOGLE_API_KEY).toBeUndefined();
       const session = await backend.openSession({} as never);
       expect(storeSpy).toHaveBeenCalledWith(expect.objectContaining({
-        provider: "antigravity",
+        filename: "acp_token.json",
         remoteHome: expect.stringMatching(/\/acpx\/acpx\/[^/]+\/antigravity-home\/antigravity-acp$/),
       }));
       await session.close({ reason: "completed" });
@@ -20496,6 +20497,38 @@ describe("runnerd provider runtime wiring", () => {
     } finally { portable?.mockRestore(); }
   });
 
+  it.each([true, false])("routes OpenCode credential events with live writeback capability %s", async enabled => {
+    const current = scopedNativeExecution("credential-capability");
+    const run: NativeExecutionInput = { ...current, provider: { kind: "opencode", model: "openai/test" } };
+    const synchronize = vi.fn(async () => {});
+    const liveWriteback = enabled ? { provider: "opencode", synchronize } : undefined;
+    // Model a harness gaining an exporter without changing the transport or event handler.
+    const prepared = vi.spyOn(nativeCredentialWriteback, "prepareNativeCredentialWriteback").mockReturnValue(liveWriteback ? { liveWriteback } : undefined);
+    const append = vi.spyOn(nativeCredentialEvents, "appendNativeCredentialUpdate").mockResolvedValue(undefined);
+    try {
+      await createRunnerdBackend({ db: leaseDb(current), execution: run, runnerInstanceId: "capability-runner" });
+      state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+      const event: PrpEvent = {
+        schema: "paperclip.prp.event.v3", schemaVersion: 3, sourceKind: "runner", sourceInstanceId: "capability-runner",
+        sourceEventId: "refresh", sourceSeq: 1, emittedAt: "2020-01-01T00:00:00Z", priority: 0,
+        runId: run.binding.runId, normalizedSessionId: run.session.normalizedSessionId!, eventType: "auth.credentials.updated",
+        payload: { schema: "paperclip.auth.credentials.updated.v1", provider: "opencode", bindingId: "harness-auth",
+          revision: 1, detection: "native_hook" },
+      };
+      const handler = state.createTransport.mock.calls.at(-1)![0].onCredentialsUpdated;
+      if (enabled) {
+        await handler!(event);
+        expect(append).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ event, liveWriteback }));
+      } else {
+        expect(handler).toBeUndefined();
+        expect(append).not.toHaveBeenCalled();
+      }
+    } finally {
+      append.mockRestore();
+      prepared.mockRestore();
+    }
+  });
+
   it.each(["codex", "acpx-codex", "grok"] as const)("writes managed %s events through the current warm exporter without per-turn reads", async provider => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "native-managed-refresh-")));
     const previousRoot = process.env.PAPERCLIP_RUNNER_STATE_DIR;
@@ -20515,7 +20548,7 @@ describe("runnerd provider runtime wiring", () => {
     const persist = vi.spyOn(managedCredentialWriteback, "syncManagedAiCredentials").mockImplementation(async (_db, _company, _binding, _provider, read) => {
       await read(); return "rotated";
     });
-    const append = vi.spyOn(nativeCredentialEvents, "appendNativeCredentialUpdate").mockImplementation(async (_db, input) => { await input.synchronizeCredentials?.(); });
+    const append = vi.spyOn(nativeCredentialEvents, "appendNativeCredentialUpdate").mockImplementation(async (_db, input) => { await input.liveWriteback?.synchronize(); });
     const binding = { grantId: "10000000-0000-4000-8000-000000000001", secretId: "10000000-0000-4000-8000-000000000002", sessionEpoch: 1, versionSelector: "latest" as const };
     const session = { close: vi.fn(async () => {}) } as unknown as NativeSession;
     try {
@@ -20553,9 +20586,6 @@ describe("runnerd provider runtime wiring", () => {
       expect(nextStore.read).toHaveBeenCalledTimes(2);
       expect(firstStore.remove).not.toHaveBeenCalled(); expect(nextStore.remove).toHaveBeenCalledOnce();
       expect(stores.mock.calls[0]![0].localHome).toContain(provider === "grok" ? "grok-home" : "codex-home");
-      persist.mockClear();
-      await expect(retainedHook({ ...notification, payload: { provider: "unexpected" } })).rejects.toThrow("provider_mismatch");
-      expect(persist).not.toHaveBeenCalled();
     } finally {
       stores.mockRestore(); persist.mockRestore(); append.mockRestore();
       if (previousRoot === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;

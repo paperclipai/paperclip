@@ -161,7 +161,7 @@ describe("plugin Runner probe for Google Antigravity", () => {
       harness: "antigravity",
       credentialIdentity: "google-id",
       accountIdentity: "google-session",
-      needsWriteback: true,
+      writeback: { mode: "on_stop", requiresGoogleGeneration: true },
       credential: {
         type: "provider-env",
         provider: "antigravity",
