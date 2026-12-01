@@ -583,6 +583,11 @@ outlives the original campaign deadline fails without making a decision.
 
 The hire-delegate-reuse observer applies the same exact-session retry wait to
 lead and hired-agent runs. Its idle check still requires every run to succeed.
+For each delegated task, the journey saves its creation intent after the exact
+mention chips are ready and before it clicks Send. Navigation or editor failures
+before that boundary do not leave an intent for an unsubmitted request. A failed
+intent save stops the send. Once submission can occur, the intent remains subject
+to the existing creation-receipt and uncertain-outcome cleanup checks.
 A journey failure from a hosted API call keeps its fixed code, such as
 `api_status_500` or `api_request_failed`; other errors stay
 `journey_operation_failed`.
