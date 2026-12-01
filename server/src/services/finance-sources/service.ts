@@ -21,7 +21,13 @@ import { secretService } from "../secrets.js";
 import type { GogRunner } from "../external-inbox/gog.js";
 import { fetchCreditScoreEmails } from "./credit-email.js";
 import { fetchMercury, listMercuryAccounts } from "./mercury.js";
-import { claimSetupToken, fetchSimplefin, SIMPLEFIN_HISTORY_DAYS } from "./simplefin.js";
+import {
+  claimSetupToken,
+  fetchSimplefin,
+  SIMPLEFIN_BACKFILL_DAYS,
+  SIMPLEFIN_HISTORY_DAYS,
+  SIMPLEFIN_WINDOW_DAYS,
+} from "./simplefin.js";
 import type { FinanceFetch, FinanceFetchResult } from "./types.js";
 
 /**
@@ -84,6 +90,8 @@ type ConnectionRow = typeof bankConnections.$inferSelect;
 export function financeService(db: Db, deps: FinanceDeps = {}) {
   const now = () => deps.now?.() ?? new Date();
   const secrets = deps.secrets ?? secretService(db);
+  /** Connections whose older SimpleFIN history this instance already tried to fetch. */
+  const backfilled = new Set<string>();
   const infisical = () => deps.infisical ?? getSecretProvider("infisical");
   const SECRET_PURPOSE = "finance_credential" as const;
 
@@ -295,11 +303,73 @@ export function financeService(db: Db, deps: FinanceDeps = {}) {
     }
   }
 
+  /**
+   * SimpleFIN returns at most 90 days per request, so a regular sync only sees
+   * the last ~3 months. Once per connection (per server process), walk further
+   * back one window at a time, up to SIMPLEFIN_BACKFILL_DAYS, and stop at the
+   * first window with no transactions (the bank keeps no older history). Skipped
+   * when older transactions are already stored. At most 4 extra requests, well
+   * under SimpleFIN's daily budget. A failure here never marks the sync failed.
+   */
+  async function backfillSimplefin(row: ConnectionRow, accessUrl: string, at: Date) {
+    if (backfilled.has(row.id)) return;
+    backfilled.add(row.id);
+    const windowMs = SIMPLEFIN_WINDOW_DAYS * FINANCE_DAY_MS;
+    const oldestWanted = at.getTime() - SIMPLEFIN_BACKFILL_DAYS * FINANCE_DAY_MS;
+    const accountIds = db.select({ id: bankAccounts.id }).from(bankAccounts).where(eq(bankAccounts.connectionId, row.id));
+    const [older] = await db.select({ id: bankTransactions.id }).from(bankTransactions).where(and(
+      inArray(bankTransactions.accountId, accountIds),
+      lt(bankTransactions.postedAt, new Date(at.getTime() - windowMs - OVERLAP_DAYS * FINANCE_DAY_MS)),
+    )).limit(1);
+    if (older) return;
+    let until = new Date(at.getTime() - windowMs);
+    try {
+      while (until.getTime() > oldestWanted) {
+        const since = new Date(Math.max(until.getTime() - windowMs, oldestWanted));
+        const result = await fetchSimplefin(accessUrl, { since, until, fetchImpl: deps.fetchImpl });
+        if (!result.accounts.some(account => account.transactions.length > 0)) return;
+        // Store older transactions only; leave today's balances from the main sync alone.
+        await storeTransactions(row, result);
+        until = since;
+      }
+    } catch {
+      // Older history is a bonus; the regular sync already succeeded.
+    }
+  }
+
+  /** Saves transactions for accounts already stored, without touching balances. */
+  async function storeTransactions(row: ConnectionRow, result: FinanceFetchResult) {
+    const at = now();
+    const saved = await db.select({ id: bankAccounts.id, providerAccountId: bankAccounts.providerAccountId })
+      .from(bankAccounts).where(eq(bankAccounts.connectionId, row.id));
+    const byProviderId = new Map(saved.map(account => [account.providerAccountId, account.id]));
+    for (const account of result.accounts) {
+      const accountId = byProviderId.get(account.providerAccountId);
+      if (!accountId) continue;
+      for (const txn of account.transactions) {
+        await db.insert(bankTransactions).values({
+          companyId: row.companyId,
+          accountId,
+          providerTransactionId: txn.providerTransactionId,
+          postedAt: txn.postedAt,
+          amount: txn.amount,
+          currency: txn.currency,
+          description: txn.description,
+          payee: txn.payee,
+          memo: txn.memo,
+          pending: txn.pending,
+          syncedAt: at,
+        }).onConflictDoNothing({ target: [bankTransactions.accountId, bankTransactions.providerTransactionId] });
+      }
+    }
+  }
+
   async function syncConnection(row: ConnectionRow) {
     if (!row.credentialSecretId || (row.provider !== "simplefin" && row.provider !== "mercury")) return;
     const at = now();
     await db.update(bankConnections).set({ lastAttemptAt: at, updatedAt: at }).where(eq(bankConnections.id, row.id));
-    const fallback = new Date(at.getTime() - SIMPLEFIN_HISTORY_DAYS * FINANCE_DAY_MS);
+    const historyDays = row.provider === "simplefin" ? SIMPLEFIN_WINDOW_DAYS : SIMPLEFIN_HISTORY_DAYS;
+    const fallback = new Date(at.getTime() - historyDays * FINANCE_DAY_MS);
     const overlap = row.lastSyncedAt ? new Date(row.lastSyncedAt.getTime() - OVERLAP_DAYS * FINANCE_DAY_MS) : fallback;
     const since = overlap > fallback ? overlap : fallback;
     try {
@@ -313,6 +383,7 @@ export function financeService(db: Db, deps: FinanceDeps = {}) {
       await db.update(bankConnections)
         .set({ lastSyncedAt: now(), lastError: null, institutionErrors: result.institutionErrors, updatedAt: now() })
         .where(eq(bankConnections.id, row.id));
+      if (row.provider === "simplefin") await backfillSimplefin(row, secret, at);
     } catch (error) {
       await db.update(bankConnections)
         .set({ lastError: errorText(error), updatedAt: now() })

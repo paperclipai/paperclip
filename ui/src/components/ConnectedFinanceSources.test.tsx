@@ -46,6 +46,8 @@ describe("FinancePanel", () => {
     expect(container.textContent).toContain("Settings → API tokens");
     expect(container.textContent).toContain("Nothing in Paperclip can pay, transfer or change anything at a bank");
     expect(container.textContent).toContain("CreditWise");
+    expect(container.textContent).toContain("no Capital One account or card needed");
+    expect(container.textContent).toContain("Credit Karma");
     const input = container.querySelector<HTMLInputElement>('input[aria-label="Mercury read-only API token"]')!;
     expect(input.type).toBe("password");
     act(() => setInput(input, " secret-token:invented "));
@@ -68,9 +70,22 @@ describe("FinancePanel", () => {
       />,
     ));
     expect(container.textContent).toContain("Chase needs attention at SimpleFIN");
-    expect(container.textContent).toContain("$50,123.45");
-    expect(container.textContent).toContain("$50,000.00 available");
     const mercury = container.querySelector('[data-finance-provider="mercury"]')!;
+    // Balances start hidden; Show balances reveals them, Hide balances hides them again.
+    expect(container.textContent).not.toContain("$50,123.45");
+    expect(container.textContent).not.toContain("available");
+    expect(mercury.textContent).toContain("••••••");
+    const show = [...mercury.querySelectorAll("button")].find(b => b.textContent?.includes("Show balances"))!;
+    act(() => show.click());
+    expect(mercury.textContent).toContain("$50,123.45");
+    expect(mercury.textContent).toContain("$50,000.00 available");
+    const hide = [...mercury.querySelectorAll("button")].find(b => b.textContent?.includes("Hide balances"))!;
+    act(() => hide.click());
+    expect(mercury.textContent).not.toContain("$50,123.45");
+    // Clicking a hidden amount also reveals them.
+    const hidden = [...mercury.querySelectorAll("button")].find(b => b.textContent === "••••••")!;
+    act(() => hidden.click());
+    expect(mercury.textContent).toContain("$50,123.45");
     const sync = [...mercury.querySelectorAll("button")].find(b => b.textContent?.includes("Sync now"))!;
     act(() => sync.click());
     expect(h.onSync).toHaveBeenCalledWith("mercury");

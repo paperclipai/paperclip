@@ -25,7 +25,14 @@ import { createHttpLogger } from "../middleware/logger.js";
 import { financeRoutes } from "../routes/finance.js";
 import { infisicalProvider } from "../secrets/infisical-provider.js";
 import { agentMayReadFinance, assertFinanceSwitchChange } from "../services/finance-access.js";
-import { creditWiseParser, fetchCreditScoreEmails, parseScoreText } from "../services/finance-sources/credit-email.js";
+import {
+  CREDIT_EMAIL_PARSERS,
+  creditKarmaParser,
+  creditWiseParser,
+  experianParser,
+  fetchCreditScoreEmails,
+  parseScoreText,
+} from "../services/finance-sources/credit-email.js";
 import { fetchMercury, mapMercuryAccount, mapMercuryTransaction } from "../services/finance-sources/mercury.js";
 import { financeService } from "../services/finance-sources/service.js";
 import { claimSetupToken, decodeSetupToken, fetchSimplefin } from "../services/finance-sources/simplefin.js";
@@ -181,6 +188,20 @@ describe("SimpleFIN client", () => {
     ]);
   });
 
+  it("sends an end date when given one and drops SimpleFIN's 90-day cap notice", async () => {
+    const { fn, calls } = simplefinFetch(() => {
+      const body = simplefinBody();
+      return { ...body, errors: ["Requested date range exceeds limit of 90 days and was capped.", ...body.errors] };
+    });
+    const result = await fetchSimplefin(ACCESS_URL, {
+      since: new Date(T0 * 1000), until: new Date((T0 + 89 * DAY) * 1000), fetchImpl: fn,
+    });
+    expect(calls[0]!.url).toBe(`https://beta-bridge.simplefin.org/simplefin/accounts?start-date=${T0}&end-date=${T0 + 89 * DAY}&pending=1`);
+    expect(result.institutionErrors).toEqual([
+      { institution: "Chase", message: "Chase: You must re-authenticate this connection at SimpleFIN Bridge." },
+    ]);
+  });
+
   it("says when SimpleFIN no longer accepts the connection", async () => {
     const { fn } = mockFetch(() => new Response("", { status: 403 }));
     const error = await fetchSimplefin(ACCESS_URL, { since: new Date(), fetchImpl: fn }).catch(e => e as Error);
@@ -258,14 +279,44 @@ describe("CreditWise parser", () => {
       ] });
     };
     const found = await fetchCreditScoreEmails("seb@example.com", { run });
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.slice(0, 3)).toEqual(["gmail", "messages", "search"]);
-    expect(calls[0]).toContain("--readonly");
+    // One search per sender: CreditWise, Credit Karma, Experian.
+    expect(calls).toHaveLength(3);
+    expect(calls.every(c => c.slice(0, 3).join(" ") === "gmail messages search" && c.includes("--readonly"))).toBe(true);
+    expect(calls.map(c => c[3])).toEqual([
+      expect.stringContaining("from:capitalone.com"),
+      expect.stringContaining("from:creditkarma.com"),
+      expect.stringContaining("from:experian.com"),
+    ]);
     expect(calls.flat().some(a => /send|reply|archive|trash|modify|mark/.test(a))).toBe(false);
     expect(found.map(f => [f.externalId, f.bureau, f.score, f.change, f.reportedAt.toISOString()])).toEqual([
       ["msg-1", "TransUnion", 731, 4, "2026-11-25T14:00:00.000Z"],
       ["msg-2", "TransUnion", 727, 3, "2026-11-18T14:00:00.000Z"],
     ]);
+  });
+});
+
+describe("Credit Karma and Experian parsers", () => {
+  const email = (from: string, subject: string, text: string) => ({ id: "m", from, subject, text, date: null });
+
+  it("reads Credit Karma's TransUnion and Equifax alerts and skips its offers", () => {
+    const karma = "Credit Karma <notifications@creditkarma.com>";
+    const alert = email(karma, "Your Equifax score went up", "Nice work! Your Equifax credit score went up 9 points to 712.");
+    expect(creditKarmaParser.matches(alert)).toBe(true);
+    expect(creditKarmaParser.parse(alert)).toEqual({ bureau: "Equifax", score: 712, change: 9 });
+    expect(creditKarmaParser.matches(email(karma, "New card offers for you", "See cards picked for you."))).toBe(false);
+    expect(creditKarmaParser.matches(email("Promo <x@example.com>", "Your score went up", "to 700"))).toBe(false);
+  });
+
+  it("reads Experian's FICO alerts as Experian when the bureau isn't named", () => {
+    const experian = "Experian <alerts@experian.com>";
+    const alert = email(experian, "Your FICO® Score changed", "Your FICO® Score decreased 4 points to 765.");
+    expect(experianParser.matches(alert)).toBe(true);
+    expect(experianParser.parse(alert)).toEqual({ bureau: "Experian", score: 765, change: -4 });
+    expect(experianParser.parse(email(experian, "Your monthly score summary", "Your score is 770"))).toEqual({ bureau: "Experian", score: 770, change: null });
+  });
+
+  it("are all searched, after CreditWise", () => {
+    expect(CREDIT_EMAIL_PARSERS.map(p => p.id)).toEqual(["creditwise", "creditkarma", "experian"]);
   });
 });
 
@@ -424,6 +475,45 @@ describeEmbeddedPostgres("Finance service and routes", () => {
 
     expect(logs.join("")).not.toContain(SETUP_TOKEN);
     expect(logs.join("")).not.toContain(ACCESS_PASS);
+  });
+
+  it("reads SimpleFIN in 89-day windows and backfills older history once, without touching balances", async () => {
+    const companyId = await company();
+    const nowSec = clock.getTime() / 1000;
+    const windows: Array<[number, number | null]> = [];
+    const { fn } = mockFetch(url => {
+      if (url.pathname.includes("/claim/")) return new Response(ACCESS_URL, { status: 200 });
+      const start = Number(url.searchParams.get("start-date"));
+      const end = url.searchParams.has("end-date") ? Number(url.searchParams.get("end-date")) : null;
+      windows.push([start, end]);
+      const body = simplefinBody();
+      if (end === null) return json(body);
+      // The first older window has one old charge; the one after it is empty, so the walk stops.
+      body.accounts[0]!.balance = "1.00";
+      body.accounts[0]!.transactions = (windows.length === 2
+        ? [{ id: "TRN-OLD", posted: end - 30 * DAY, amount: "-9.99", description: "INVENTED OLD CHARGE" }]
+        : []) as never;
+      return json({ ...body, errors: [] });
+    });
+    const app = buildAppAs(board(companyId), fn);
+    expect((await request(app).put(`/api/companies/${companyId}/finance/simplefin`).send({ setupToken: SETUP_TOKEN })).status).toBe(200);
+
+    expect(windows).toEqual([
+      [nowSec - 89 * DAY, null],
+      [nowSec - 178 * DAY, nowSec - 89 * DAY],
+      [nowSec - 267 * DAY, nowSec - 178 * DAY],
+    ]);
+    const txns = await db.select().from(bankTransactions);
+    expect(txns.map(t => t.providerTransactionId).sort()).toEqual(["TRN-1", "TRN-2", "TRN-3", "TRN-OLD"]);
+    const accounts = await request(app).get(`/api/companies/${companyId}/finance/accounts`);
+    expect(accounts.body.accounts[0].balance).toBe("2500.10");
+
+    // Older history is stored now, so a later sync, even from a fresh service, makes one request.
+    clock = new Date(clock.getTime() + 6 * 3_600_000);
+    const [row] = await db.select().from(bankConnections).where(eq(bankConnections.companyId, companyId));
+    await financeService(db, { fetchImpl: fn, now: () => clock }).syncConnection(row!);
+    expect(windows).toHaveLength(4);
+    expect(windows[3]![1]).toBeNull();
   });
 
   it("connects Mercury, refuses Sync now inside the cooldown, and forgets everything on disconnect", async () => {
