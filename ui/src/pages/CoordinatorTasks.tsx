@@ -44,6 +44,15 @@ export function coordinatorTaskReadStateFilters(view: TaskListView): { includeRe
   return view === "unread" ? { includeReadState: true, unreadForUserId: "me" } : { includeReadState: true };
 }
 
+export function coordinatorAttentionTaskFilters({ ids, q, participantAgentId, originKind, includeBlockedBy }: {
+  ids: string[]; q?: string; participantAgentId?: string; originKind?: string; includeBlockedBy?: boolean;
+}) {
+  return {
+    ids, projection: "index" as const, limit: 100, q, participantAgentId, originKind, includeBlockedBy,
+    includeAgentCreatedTasks: true, includeRoutineExecutions: true, ...coordinatorTaskReadStateFilters("blocked"),
+  };
+}
+
 /** Coordinator's existing IA and attention feed, rendered with the production
  * components reviewed in Design proposals / Pages / Tasks. */
 export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = {}) {
@@ -154,10 +163,9 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const attentionTasks = useQueries({ queries: attentionBatches.map(ids => ({
     queryKey: [...queryKeys.issues.list(companyId!), "coordinator-attention-index", userId, participantAgentId, deferredQuery, originKind, includeBlockedBy, ids],
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
-      const rows = await issuesApi.listCompact(companyId!, {
-        ids, projection: "index", limit: 100, q: deferredQuery || undefined, participantAgentId, originKind, includeBlockedBy: includeBlockedBy || undefined,
-        includeAgentCreatedTasks: true, includeRoutineExecutions: true,
-      }, { signal });
+      const rows = await issuesApi.listCompact(companyId!, coordinatorAttentionTaskFilters({
+        ids, q: deferredQuery || undefined, participantAgentId, originKind, includeBlockedBy: includeBlockedBy || undefined,
+      }), { signal });
       if (!deferredQuery && !participantAgentId && !originKind && ids.some(id => !rows.some(row => row.id === id))) {
         throw new Error("Some tasks with pending decisions couldn’t load.");
       }
