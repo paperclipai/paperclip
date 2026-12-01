@@ -3,6 +3,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -20,6 +21,11 @@ import { DashboardOutlineV2 } from "./DashboardOutlineV2";
 
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1", selectedCompany: { id: "company-1", issuePrefix: "PAP" } }),
+}));
+
+const updateArea = vi.hoisted(() => vi.fn());
+vi.mock("@/api/responsibilities", () => ({
+  responsibilityAreasApi: { update: updateArea },
 }));
 
 vi.mock("./DashboardEditModule", () => ({
@@ -85,7 +91,7 @@ describe("DashboardOutlineV2", () => {
     const agentsById = new Map(agents.map((agent) => [agent.id, agent]));
     act(() => {
       root.render(
-        <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}><MemoryRouter>
           <DashboardOutlineV2
             companyId="company-1"
             overview={overview}
@@ -107,7 +113,7 @@ describe("DashboardOutlineV2", () => {
             }}
             {...props}
           />
-        </MemoryRouter>,
+        </MemoryRouter></QueryClientProvider>,
       );
     });
   }
@@ -229,5 +235,35 @@ describe("DashboardOutlineV2", () => {
     expect(clearButton?.textContent).toBe("Clear filter");
     act(() => clearButton?.click());
     expect(onClearFilter).toHaveBeenCalledTimes(1);
+  });
+
+  it("renames an area in place: click the name, Enter saves, Escape cancels", async () => {
+    updateArea.mockReset().mockResolvedValue({ ...areaPortfolio, title: "Portfolio support" });
+    renderOutline();
+    const nameButton = () => container.querySelector<HTMLButtonElement>(`button[aria-label="Rename ${areaPortfolio.title}"]`);
+    const input = () => container.querySelector<HTMLInputElement>('input[aria-label="Area name"]');
+    const type = (value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      act(() => {
+        setter.call(input()!, value);
+        input()!.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    const press = (key: string) => act(() => {
+      input()!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    });
+
+    act(() => nameButton()!.click());
+    expect(input()?.value).toBe(areaPortfolio.title);
+    type("Something else");
+    press("Escape");
+    expect(input()).toBeNull();
+    expect(updateArea).not.toHaveBeenCalled();
+
+    act(() => nameButton()!.click());
+    type("  Portfolio support ");
+    press("Enter");
+    await act(async () => { await Promise.resolve(); });
+    expect(updateArea).toHaveBeenCalledWith(areaPortfolio.id, { title: "Portfolio support" });
   });
 });

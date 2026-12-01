@@ -95,6 +95,8 @@ export interface TaskChatQueuedMessagesProps {
   editingCommentId?: string | null;
   /** Steer eligible queued messages automatically after this delay; null keeps every message queued. */
   autoSteerDelayMs?: number | null;
+  /** Sends made with Cmd/Ctrl+Enter, by client request id: they wait in the queue. */
+  heldClientRequestIds?: ReadonlySet<string>;
 }
 
 function SortableQueuedMessage({
@@ -297,6 +299,7 @@ export function TaskChatQueuedMessages({
   onDiscard,
   editingCommentId = null,
   autoSteerDelayMs = null,
+  heldClientRequestIds,
 }: TaskChatQueuedMessagesProps) {
   const [entries, setEntries] = useState(queue.entries);
   // Automatic steering: Cancel keeps a message queued for this view; each
@@ -358,8 +361,13 @@ export function TaskChatQueuedMessages({
   const autoSteerDeadlines = useMemo(() => {
     const deadlines = new Map<string, number>();
     if (autoSteerDelayMs === null) return deadlines;
+    // A Cmd/Ctrl+Enter send counts as already cancelled: it stays queued.
+    const held = heldClientRequestIds?.size
+      ? autoSteerEntries.filter(entry => entry.comment.clientRequestId && heldClientRequestIds.has(entry.comment.clientRequestId))
+      : [];
+    const cancelledIds = held.length ? new Set([...cancelledAutoSteer, ...held.map(entry => entry.comment.id)]) : cancelledAutoSteer;
     for (const entry of autoSteerEntries) {
-      if (queuedMessageAutoSteerEligible({ queue, entry, cancelledIds: cancelledAutoSteer,
+      if (queuedMessageAutoSteerEligible({ queue, entry, cancelledIds,
         attemptedKeys: attemptedAutoSteer.current, editingCommentId })) {
         const key = queuedMessageAutoSteerKey(entry);
         if (!firstEligibleAt.current.has(key)) firstEligibleAt.current.set(key, Date.now());
@@ -367,7 +375,7 @@ export function TaskChatQueuedMessages({
       }
     }
     return deadlines;
-  }, [autoSteerEntries, queue, cancelledAutoSteer, editingCommentId, autoSteerDelayMs, autoSteerAttempts]);
+  }, [autoSteerEntries, queue, cancelledAutoSteer, editingCommentId, autoSteerDelayMs, autoSteerAttempts, heldClientRequestIds]);
 
   // Announce a new countdown once; the ticking text itself is not a live region.
   const announcedCountdowns = useRef(new Set<string>());

@@ -104,6 +104,13 @@ export function useKeyboardShortcuts({
 
       if (chordEnabled && handleGoChord(e)) return;
 
+      // ⌘\ (Ctrl+\ elsewhere) → Collapse or expand the sidebar, even while typing
+      if (e.key === "\\" && (e.metaKey || e.ctrlKey) && !e.altKey && !hasBlockingShortcutDialog()) {
+        e.preventDefault();
+        onToggleSidebar?.();
+        return;
+      }
+
       // Don't fire shortcuts when typing in inputs
       if (isKeyboardShortcutTextInputTarget(e.target)) {
         return;

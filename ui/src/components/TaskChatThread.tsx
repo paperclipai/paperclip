@@ -2926,6 +2926,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   );
   const runtimeComposerDisabledReason = composerDisabledReason ?? undefined;
   const hasAgentAssignee = Boolean(submissionAgentId ?? issueAssigneeAgentId);
+  // Cmd/Ctrl+Enter sends wait in the queue; plain Enter sends steer the live run.
+  const [heldClientRequestIds, setHeldClientRequestIds] = useState<ReadonlySet<string>>(() => new Set());
+  const holdInQueue = useCallback((clientRequestId: string) => {
+    setHeldClientRequestIds(previous => new Set(previous).add(clientRequestId));
+  }, []);
   const handleThreadAdd = useCallback(
     async (...args: Parameters<typeof onAdd>) => {
       args[4] ??= crypto.randomUUID();
@@ -3682,6 +3687,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onEdit={beginQueuedEdit}
                           editingCommentId={queuedEdit?.commentId ?? null}
                           autoSteerDelayMs={queuedMessageAutoSteerDelayMs}
+                          heldClientRequestIds={heldClientRequestIds}
                           onReorder={async (orderedCommentIds, revision) => {
                             if (!onReorderQueuedComments)
                               throw new Error("Queue reordering is unavailable.");
@@ -3727,6 +3733,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             !("clientStatus" in comment && comment.clientStatus)
                           ).map((comment) => comment.clientRequestId!))}
                           onStop={liveRun ? onCancelRun : undefined}
+                          onHoldInQueue={holdInQueue}
                           confirmedStoppedRunIds={confirmedStoppedRunIds}
                           stopPending={stopPending}
                           stopScope={stopScope}

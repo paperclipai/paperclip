@@ -80,7 +80,11 @@ export function modKeyLabel(): string {
 
 /** Bare-key shortcuts shown on buttons. */
 export const NEW_TASK_KEYS = ["N"] as const;
-export const SIDEBAR_TOGGLE_KEYS = ["["] as const;
+
+/** Folds the sidebar to its icon rail and back. Bare [ still works too. */
+export function sidebarToggleKeys(): string[] {
+  return [modKeyLabel(), "\\"];
+}
 
 export function commandMenuKeys(): string[] {
   return [modKeyLabel(), "K"];
