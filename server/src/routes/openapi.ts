@@ -111,6 +111,9 @@ import {
   restoreIssueDocumentRevisionSchema,
   upsertIssueFeedbackVoteSchema,
   upsertIssueWatchdogSchema,
+  upsertTaskContractSchema,
+  submitCompletionReceiptSchema,
+  reviewCompletionReceiptSchema,
   runnerGoalActionRequestSchema,
   selectTaskWorkspaceSchema,
   prepareWorkspaceRepositorySchema,
@@ -4880,6 +4883,45 @@ registry.registerPath({
     403: r.forbidden,
     404: r.notFound,
   },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/contract",
+  tags: ["issues"],
+  summary: "Get the task contract, its latest completion receipt and whether an agent may mark the task done",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/issues/{id}/contract",
+  tags: ["issues"],
+  summary: "Create or replace the task contract (owner, definition of done, acceptance check, deadline, retry allowance)",
+  request: { params: z.object({ id: z.string() }), body: jsonBody(upsertTaskContractSchema) },
+  responses: { 200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/completion-receipts",
+  tags: ["issues"],
+  summary: "Submit proof of done; the server checks it against the contract and records what it saw",
+  request: { params: z.object({ id: z.string() }), body: jsonBody(submitCompletionReceiptSchema) },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/completion-receipts/{receiptId}/review",
+  tags: ["issues"],
+  summary: "Approve or reject a receipt that waits for an independent reviewer",
+  request: {
+    params: z.object({ id: z.string(), receiptId: z.string().uuid() }),
+    body: jsonBody(reviewCompletionReceiptSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
 registry.registerPath({

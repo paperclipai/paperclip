@@ -31,6 +31,7 @@ import {
 } from "../recovery/ownership-invariant-report.js";
 import { deferredWorkIntentWait, promoteDeferredWorkIntents, saveUndeliveredUserComments } from "../work-intent-outbox.js";
 import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
+import { createStuckQueuedRunRecovery, type RecoveryPassResult, type StuckQueuedRun } from "../../modules/run-recovery/index.js";
 import { QUEUED_RUN_NOT_DISPATCHED } from "../queued-run-dispatch-liveness.js";
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, not, notInArray, or, sql, type SQL } from "drizzle-orm";
@@ -849,7 +850,8 @@ export const OWNERSHIP_REPORT_INTERVAL_MS = 30_000;
 /** Section E backstop: a deferred intent whose hold cleared without a
  * release event is promoted through the one promotion function. Promotion
  * re-runs normal admission, so a wrong report never bypasses a gate. */
-export async function applyOwnershipReportBackstops(db: Db, report: OwnershipReport): Promise<{ retryNeeded: boolean }> {
+export async function applyOwnershipReportBackstops(db: Db, report: OwnershipReport,
+  recovery?: (runs: StuckQueuedRun[]) => Promise<RecoveryPassResult>): Promise<{ retryNeeded: boolean; nextDueAt: Date | null }> {
   let retryNeeded = false;
   // Rules: an undelivered user comment newer than the task's last run gets a
   // wake, and a comment a stale continuation dropped reopens its done task.
@@ -886,7 +888,25 @@ export async function applyOwnershipReportBackstops(db: Db, report: OwnershipRep
     await db.transaction(tx => notifyQueuedRunDispatch(tx, { companyId }))
       .catch(error => { retryNeeded = true; logger.warn({ err: error, companyId }, "queued run dispatch backstop failed"); });
   }
-  return { retryNeeded };
+  // A nudge cannot start a run that admission refuses. Every queued run still
+  // past its grace window is diagnosed on every pass: a dead assignment is
+  // fenced, a real wait gets a re-check at its wake-up time, and a run that
+  // nothing will wake is escalated once.
+  let nextDueAt: Date | null = null;
+  if (recovery) {
+    const stuck: StuckQueuedRun[] = report.violations
+      .filter(violation => violation.kind === "queued_run" && violation.reason === QUEUED_RUN_NOT_DISPATCHED && violation.companyId)
+      .map(violation => ({ companyId: violation.companyId!, runId: violation.recordId, issueId: violation.issueId }));
+    if (stuck.length > 0) {
+      const result = await recovery(stuck);
+      if (result.retryNeeded) retryNeeded = true;
+      nextDueAt = result.nextDueAt;
+      const escalated = result.outcomes.filter(outcome => outcome.step === "escalate").length;
+      const repaired = result.outcomes.filter(outcome => outcome.step === "repair").length;
+      if (escalated || repaired) logger.warn({ escalated, repaired, stuck: stuck.length }, "stuck queued run recovery acted");
+    }
+  }
+  return { retryNeeded, nextDueAt };
 }
 
 export function registerOwnershipReconciliationWork(
@@ -900,6 +920,9 @@ export function registerOwnershipReconciliationWork(
   } = {},
 ) {
   const state = createOwnershipReportState();
+  const recovery = createStuckQueuedRunRecovery(db, {
+    onError: error => logger.warn({ err: error }, "stuck queued run recovery failed; a later pass retries"),
+  });
   let nextRunAt: number | null = null;
   let lastFingerprint: string | null = null;
   let lastReport: OwnershipReport | null = null;
@@ -951,7 +974,7 @@ export function registerOwnershipReconciliationWork(
       lastPassAt = Date.now();
       pendingWake = false;
       const report = await runOwnershipReconciliationPass(db, { state });
-      const backstop = await applyOwnershipReportBackstops(db, report);
+      const backstop = await applyOwnershipReportBackstops(db, report, recovery);
       const fingerprint = ownershipReportFingerprint(report);
       const changing = report.inProgress > 0 && fingerprint !== lastFingerprint;
       // A settling kind's live owner can die without writing a signal, so
@@ -962,7 +985,10 @@ export function registerOwnershipReconciliationWork(
       const followUp = fullPassDue || report.settleWatch > 0
         ? Date.now() + OWNERSHIP_REPORT_INTERVAL_MS : null;
       // A record inside a grace window (rule I7) is a real future obligation.
-      const graceDue = report.nextDueAt?.getTime() ?? null;
+      const reportDue = report.nextDueAt?.getTime() ?? null;
+      const recoveryDue = backstop.nextDueAt?.getTime() ?? null;
+      // A diagnosed wait is re-checked at its wake-up time even when nothing else writes.
+      const graceDue = reportDue === null ? recoveryDue : recoveryDue === null ? reportDue : Math.min(reportDue, recoveryDue);
       graceDueAt = graceDue;
       nextRunAt = followUp === null ? graceDue : graceDue === null ? followUp : Math.min(followUp, graceDue);
       if (fingerprint !== lastFingerprint) {

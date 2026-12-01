@@ -179,6 +179,7 @@ import {
   normalizeIssueIdentifier as normalizeIssueReferenceIdentifier,
 } from "@paperclipai/shared";
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
+import { checkTaskCompletion } from "../modules/task-contracts/index.js";
 import { isForeignKeyViolation } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";
 import { parseObject } from "../adapters/utils.js";
@@ -12281,6 +12282,21 @@ export function issueService(db: Db) {
         if (actorAgentId && patch.status === "done") {
           const [review] = await tx.select({ id: toolActionRequests.id }).from(toolActionRequests).where(and(eq(toolActionRequests.companyId, existing.companyId), eq(toolActionRequests.issueId, id), inArray(toolActionRequests.status, ["pending", "approved", "executing"]))).limit(1);
           if (review) throw conflict("This task is waiting for a connection review. Finish unrelated work, then yield in_review without retrying the governed call.", { code: "tool_review_pending", actionRequestId: review.id });
+        }
+        if (patch.status === "done" && existing.status !== "done") {
+          // Done means checked: a task with a contract needs a verified
+          // completion receipt for the current contract revision.
+          const gate = await checkTaskCompletion(tx as unknown as Db, {
+            companyId: existing.companyId,
+            issueId: id,
+            actor: { kind: actorAgentId ? "agent" : "board" },
+          });
+          if (!gate.allowed) {
+            throw unprocessable(
+              "This task has a contract. Submit a completion receipt that verifies (POST /api/issues/{id}/completion-receipts), then mark it done.",
+              { code: gate.code },
+            );
+          }
         }
 
         const [previousLabelsByIssueId, previousRelationSummaries] = await Promise.all([

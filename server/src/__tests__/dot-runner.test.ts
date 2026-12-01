@@ -881,6 +881,40 @@ describe("durable Dot Runner integration", () => {
     await f.events.stop();
   });
 
+  it("lets new work start after a failed Dot run left its assignment open, and fences that assignment", async () => {
+    const f = await fixture();
+    const admit = () => db.transaction(tx => withExternalAdmissionGuard(tx, f.company.id, f.agent.id,
+      () => assertNoExternalOverlap(tx, f.company.id, f.agent.id)));
+    const live = await offeredWork(f);
+    await db.update(dotRunnerAssignments).set({ status: "accepted" }).where(eq(dotRunnerAssignments.id, live.assignment.id));
+    await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, live.run.id));
+    // Work that still carries authority keeps blocking.
+    await expect(admit()).rejects.toThrow("External work is live or unresolved");
+    // The run fails without the Runner retiring the assignment (a blocked restart recovery).
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, live.run.id));
+    await expect(admit()).resolves.toBeUndefined();
+    expect((await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, live.assignment.id)))[0]?.status).toBe("fenced");
+    const notices = await db.select().from(dotMailboxItems).where(and(eq(dotMailboxItems.assignmentId, live.assignment.id), eq(dotMailboxItems.kind, "authority_revoked")));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.references).toMatchObject({ runId: live.run.id, externalStopConfirmed: false });
+    // A second pass changes nothing.
+    await expect(admit()).resolves.toBeUndefined();
+    expect(await db.select().from(dotMailboxItems).where(and(eq(dotMailboxItems.assignmentId, live.assignment.id), eq(dotMailboxItems.kind, "authority_revoked")))).toHaveLength(1);
+    await f.events.stop();
+  });
+
+  it("does not let an expired Dot assignment block an agent's queue", async () => {
+    const f = await fixture();
+    const stale = await offeredWork(f);
+    await db.update(dotRunnerAssignments).set({ status: "accepted", expiresAt: new Date(Date.now() - 60_000) }).where(eq(dotRunnerAssignments.id, stale.assignment.id));
+    await db.update(heartbeatRuns).set({ status: "queued" }).where(eq(heartbeatRuns.id, stale.run.id));
+    await expect(db.transaction(tx => withExternalAdmissionGuard(tx, f.company.id, f.agent.id,
+      () => assertNoExternalOverlap(tx, f.company.id, f.agent.id)))).resolves.toBeUndefined();
+    expect((await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, stale.assignment.id)))[0]?.status).toBe("fenced");
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, stale.run.id));
+    await f.events.stop();
+  });
+
   it.each(["queued", "running"] as const)("stops a %s Grok run before an external assignment exists", async status => {
     const f = await fixture({ provider: "grok_bot" });
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id, status, invocationSource: "assignment", triggerDetail: "system" }).returning();

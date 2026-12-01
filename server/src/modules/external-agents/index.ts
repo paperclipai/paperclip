@@ -2,6 +2,7 @@ import type { RequestHandler, Router } from "express";
 import { dotPrincipalControlBodyParser, dotPrincipalControlRoutes, isDotPrincipalControlPost } from "./cloud-principal-http.js";
 
 export { museExternalAgents } from "./muse.js";
+export { fenceEndedDotAssignments } from "./dot-terminal-fence.js";
 export { withExternalAdmissionGuard, withExternalExecutionAdmission, assertNoExternalOverlap, type ExternalAdmissionTransaction } from "./admission.js";
 
 export { dotRunnerBroker, createDotRunnerMcpTools, isDotBindingUnavailableReason, type DotBindingUnavailableReason } from "./dot.js";
