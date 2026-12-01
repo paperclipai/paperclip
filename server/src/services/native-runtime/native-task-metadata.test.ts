@@ -15,6 +15,7 @@ import {
   MAX_SCANNED_SCHEMA_MARKDOWN_CHARS,
   MAX_SCHEMA_FENCE_BODY_CHARS,
   normalizeRunnerKvLabelsInput,
+  projectBoundedSchemaBlocks,
   scanFencedSchemaBlocks,
 } from "./native-task-metadata.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
@@ -173,15 +174,25 @@ describe("normalizeRunnerKvLabelsInput & deduplicateSchemaBlocks", () => {
       { schema: "finding", version: 1, data: { severity: "low", title: "Note" } },
     ]);
 
+    const singleFortyKiB = [
+      { schema: "finding", version: 1, data: { severity: "low", title: "40k", notes: "x".repeat(40 * 1024) } },
+    ];
+    expect(projectBoundedSchemaBlocks(singleFortyKiB)).toEqual({ schemaBlocks: singleFortyKiB });
+
     const largeBlocks = Array.from({ length: 24 }, (_, idx) => ({
       schema: "finding",
       version: 1,
       data: { severity: "low", title: `item-${idx}`, notes: "x".repeat(4_096) },
     }));
-    const bounded = boundedReadSchemaBlocks(largeBlocks, { maxBlocks: 16, maxTotalChars: 12_000 });
-    expect(bounded.length).toBeGreaterThan(0);
-    expect(bounded.length).toBeLessThan(largeBlocks.length);
-    expect(JSON.stringify(bounded).length).toBeLessThanOrEqual(12_100);
+    const projected = projectBoundedSchemaBlocks(largeBlocks, { maxBlocks: 16, maxTotalChars: 12_000 });
+    expect(projected.schemaBlocks.length).toBeGreaterThan(0);
+    expect(projected.schemaBlocks.length).toBeLessThan(largeBlocks.length);
+    expect(projected.schemaBlocksTruncated).toBe(true);
+    expect(projected.schemaBlocksOmittedCount).toBe(largeBlocks.length - projected.schemaBlocks.length);
+    expect(projected.schemaBlocksFullReadHint).toContain("call_api");
+    expect(boundedReadSchemaBlocks(largeBlocks, { maxBlocks: 16, maxTotalChars: 12_000 })).toEqual(
+      projected.schemaBlocks,
+    );
   });
 });
 

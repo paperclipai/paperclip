@@ -149,11 +149,11 @@ import { recordChildTaskRead } from "./native-child-completion-delivery.js";
 import { assertSchemaExists } from "../headless-schemas.js";
 import {
   authorizeRunnerTaskChannel,
-  boundedReadSchemaBlocks,
   buildRunnerChannelActor,
   collectAndValidateProgressSchemaBlocks,
   materializeRunnerTaskChannel,
   normalizeRunnerKvLabelsInput,
+  projectBoundedSchemaBlocks,
   resolveAccessibleTaskChannelPaths,
   resolveRunnerTaskSearchFilters,
 } from "./native-task-metadata.js";
@@ -1139,12 +1139,17 @@ export class PaperclipRunnerToolAuthority {
         return { comments: comments.reverse().map(({ updatedAt: _updatedAt, ...comment }) => {
           const redactQuarantined = !isLowTrustQuarantined(readerSourceTrust) && isLowTrustQuarantined(comment.sourceTrust);
           const visible = redactQuarantined ? sanitizeQuarantinedCommentForHigherTrust(comment) : comment;
+          const projectedBlocks = redactQuarantined
+            ? { schemaBlocks: [] }
+            : projectBoundedSchemaBlocks(visible.schemaBlocks, {
+                fullReadHint: `Use call_api with GET /api/issues/${this.binding.issueId}/comments to read all saved schemaBlocks.`,
+              });
           return {
             ...visible,
             body: fastResponseHistoryBody(visible),
             actorProfile: redactQuarantined ? null : (visible.actorProfile ?? null),
             kvLabels: redactQuarantined ? {} : (visible.kvLabels ?? {}),
-            schemaBlocks: redactQuarantined ? [] : boundedReadSchemaBlocks(visible.schemaBlocks),
+            ...projectedBlocks,
           };
         }), ...taskHistoryHandlingGuidance(arrived) };
       }
@@ -3772,6 +3777,8 @@ function redactedTask(
     channelPath,
     kvLabels: task.kvLabels ?? {},
     resultSchemaRef: task.resultSchemaRef ?? null,
-    schemaBlocks: boundedReadSchemaBlocks(task.schemaBlocks),
+    ...projectBoundedSchemaBlocks(task.schemaBlocks, {
+      fullReadHint: `Use call_api with GET /api/issues/${task.id} to read all saved schemaBlocks on this task.`,
+    }),
   };
 }

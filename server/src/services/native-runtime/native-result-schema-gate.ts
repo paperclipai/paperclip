@@ -111,6 +111,9 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       projectId: issues.projectId,
       executionPolicy: issues.executionPolicy,
       sourceTrust: issues.sourceTrust,
+      createdByAgentId: issues.createdByAgentId,
+      createdAt: issues.createdAt,
+      updatedAt: issues.updatedAt,
     })
     .from(issues)
     .where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId)))
@@ -188,7 +191,7 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       schemaBlocks: issueComments.schemaBlocks,
       sourceTrust: issueComments.sourceTrust,
       authorAgentId: issueComments.authorAgentId,
-      authorUserId: issueComments.authorUserId,
+      createdByRunId: issueComments.createdByRunId,
     })
     .from(issueComments)
     .where(
@@ -204,10 +207,13 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     : commentQuery);
 
   for (const comment of comments) {
-    const isTrustedAuthor =
-      Boolean(comment.authorAgentId || comment.authorUserId) ||
+    const ownedOrPromoted =
+      comment.createdByRunId === binding.runId ||
+      (Boolean(runRow?.agentId) &&
+        comment.authorAgentId === runRow?.agentId &&
+        Boolean(comment.createdByRunId)) ||
       comment.sourceTrust?.disposition === "promoted";
-    if ((hideQuarantined && isLowTrustQuarantined(comment.sourceTrust)) || !isTrustedAuthor) {
+    if ((hideQuarantined && isLowTrustQuarantined(comment.sourceTrust)) || !ownedOrPromoted) {
       if (
         evaluateStructuredBlocksForRef(comment.schemaBlocks, parsedRef, schemaJson)?.kind === "valid" ||
         evaluateFencedMarkdownForRef(comment.body, parsedRef, schemaJson)?.kind === "valid"
@@ -228,7 +234,10 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     }
   }
 
-  // 3. Task's own persisted schemaBlocks or fenced blocks in description.
+  // 3. Task's own structured schemaBlocks (or description only when modified after creation / promoted).
+  const descriptionEligible =
+    Boolean(issueRow.createdByAgentId && issueRow.createdByAgentId === runRow?.agentId) ||
+    issueRow.sourceTrust?.disposition === "promoted";
   if (hideQuarantined && isLowTrustQuarantined(issueRow.sourceTrust)) {
     if (
       evaluateStructuredBlocksForRef(issueRow.schemaBlocks, parsedRef, schemaJson)?.kind === "valid" ||
@@ -245,6 +254,7 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       return;
     }
     if (
+      descriptionEligible &&
       recordOutcome(
         evaluateFencedMarkdownForRef(issueRow.description, parsedRef, schemaJson),
       )

@@ -20,7 +20,7 @@ export const MAX_CANDIDATE_SCHEMA_FENCES = 64;
 export const MAX_KV_LABELS_ENTRIES = 64;
 export const MAX_SCHEMA_BLOCKS_ENTRIES = 64;
 export const MAX_READ_SCHEMA_BLOCKS_PER_ITEM = 16;
-export const MAX_READ_SCHEMA_BLOCKS_CHARS = 32 * 1024;
+export const MAX_READ_SCHEMA_BLOCKS_CHARS = 128 * 1024;
 
 export interface ScannedFencedSchemaBlock {
   rawSchemaRef: string;
@@ -210,16 +210,30 @@ export function deduplicateSchemaBlocks(blocks: SchemaBlock[]): SchemaBlock[] {
   return deduped;
 }
 
+export interface BoundedSchemaBlocksProjection {
+  schemaBlocks: SchemaBlock[];
+  schemaBlocksTruncated?: true;
+  schemaBlocksOmittedCount?: number;
+  schemaBlocksFullReadHint?: string;
+}
+
 /**
  * Caps `schemaBlocks` returned in tool read responses (`get_task_history`,
- * `get_task_context`, `search_tasks`) so large multi-block payloads cannot
- * amplify tool outputs into multi-megabyte responses.
+ * `get_task_context`, `search_tasks`) while guaranteeing any single valid block
+ * up to the 64 KiB write limit fits, and surfaces explicit truncation metadata
+ * plus a `call_api` recovery hint whenever additional blocks are omitted.
  */
-export function boundedReadSchemaBlocks(
+export function projectBoundedSchemaBlocks(
   blocks: SchemaBlock[] | null | undefined,
-  options?: { maxBlocks?: number; maxTotalChars?: number },
-): SchemaBlock[] {
-  if (!Array.isArray(blocks) || blocks.length === 0) return [];
+  options?: {
+    maxBlocks?: number;
+    maxTotalChars?: number;
+    fullReadHint?: string;
+  },
+): BoundedSchemaBlocksProjection {
+  if (!Array.isArray(blocks) || blocks.length === 0) {
+    return { schemaBlocks: [] };
+  }
   const maxBlocks = options?.maxBlocks ?? MAX_READ_SCHEMA_BLOCKS_PER_ITEM;
   const maxTotalChars = options?.maxTotalChars ?? MAX_READ_SCHEMA_BLOCKS_CHARS;
   const out: SchemaBlock[] = [];
@@ -227,11 +241,32 @@ export function boundedReadSchemaBlocks(
   for (const block of blocks) {
     if (out.length >= maxBlocks) break;
     const serializedLen = JSON.stringify(block)?.length ?? 0;
-    if (usedChars + serializedLen > maxTotalChars) break;
+    if (out.length > 0 && usedChars + serializedLen > maxTotalChars) break;
+    if (out.length === 0 && serializedLen > Math.max(maxTotalChars, MAX_SCHEMA_FENCE_BODY_CHARS * 2)) {
+      break;
+    }
     out.push(block);
     usedChars += serializedLen;
   }
-  return out;
+  const omittedCount = blocks.length - out.length;
+  if (omittedCount <= 0) {
+    return { schemaBlocks: out };
+  }
+  return {
+    schemaBlocks: out,
+    schemaBlocksTruncated: true,
+    schemaBlocksOmittedCount: omittedCount,
+    schemaBlocksFullReadHint:
+      options?.fullReadHint ??
+      "Use call_api with GET /api/issues/{id} or GET /api/issues/{id}/comments to read all saved schemaBlocks.",
+  };
+}
+
+export function boundedReadSchemaBlocks(
+  blocks: SchemaBlock[] | null | undefined,
+  options?: { maxBlocks?: number; maxTotalChars?: number },
+): SchemaBlock[] {
+  return projectBoundedSchemaBlocks(blocks, options).schemaBlocks;
 }
 
 export function normalizeRunnerKvLabelsInput(raw: unknown): Record<string, string> {
