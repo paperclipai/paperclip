@@ -1,8 +1,7 @@
 import { useEffect, useState } from "react";
-import { Bell } from "lucide-react";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
-import { Card } from "@/components/ui/card";
+import { SettingsGroup, SettingsPage, SettingsPageHeader, SettingsRow } from "@/components/settings/SettingsGroup";
 import { Button } from "@/components/ui/button";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { ConnectedSources } from "@/components/ConnectedSources";
@@ -65,39 +64,27 @@ export function NotificationSettings() {
         : "Alerts while Paperclip is open but not in front. Each one opens what it's about.";
 
   return (
-    <div className="min-w-0 max-w-3xl space-y-6">
-      <div className="space-y-2">
-        <div className="flex items-center gap-2">
-          <Bell className="h-5 w-5 text-muted-foreground" />
-          <h1 className="text-lg font-semibold">Notifications</h1>
-        </div>
-        <p className="text-sm text-muted-foreground">
-          Anything that needs a decision goes to your Inbox. Everything else goes to Notifications, under the bell.
-          Choose what shows there and what also reaches you as a desktop alert.
-        </p>
-      </div>
+    <SettingsPage className="min-w-0">
+      <SettingsPageHeader
+        title="Notifications"
+        description="Anything that needs a decision goes to your Inbox. Everything else goes to Notifications, under the bell. Choose what shows there and what also reaches you as a desktop alert."
+      />
 
       {selectedCompanyId ? <ConnectedSources companyId={selectedCompanyId} /> : null}
 
-      <Card className="block rounded-xl border-border/70 p-0">
-        <div className="flex items-center gap-4 px-5 py-4">
-          <div className="min-w-0 flex-1 space-y-1">
-            <p className="text-sm font-medium text-foreground">Desktop notifications</p>
-            <p className="text-sm text-muted-foreground">{desktopNote}</p>
-          </div>
+      <SettingsGroup title="Desktop">
+        <SettingsRow label="Desktop notifications" description={desktopNote}>
           <ToggleSwitch
             aria-label="Desktop notifications"
             checked={desktopOn}
             disabled={permission === "unsupported" || permission === "denied"}
             onCheckedChange={(on) => void setDesktop(on)}
           />
-        </div>
-      </Card>
+        </SettingsRow>
+      </SettingsGroup>
 
       {NOTIFICATION_GROUPS.map((group) => (
-        <section key={group.label} className="space-y-2">
-          <h2 className="px-1 text-xs font-medium text-muted-foreground">{group.label}</h2>
-          <Card className="block overflow-hidden rounded-xl border-border/70 p-0">
+        <SettingsGroup key={group.label} title={group.label}>
             <div className="flex items-center gap-2 border-b border-border px-5 py-2.5 text-xs text-muted-foreground">
               <span className="flex-1">Activity</span>
               {CHANNELS.map((c) => (
@@ -123,8 +110,7 @@ export function NotificationSettings() {
                 ))}
               </div>
             ))}
-          </Card>
-        </section>
+        </SettingsGroup>
       ))}
 
       <div className="flex items-center gap-3">
@@ -140,6 +126,6 @@ export function NotificationSettings() {
           Kept on this computer. The latest 100 are saved.
         </span>
       </div>
-    </div>
+    </SettingsPage>
   );
 }
