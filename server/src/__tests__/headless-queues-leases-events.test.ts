@@ -29,6 +29,7 @@ import {
   issueTreeHolds,
   issueWorkProducts,
   projectAccessMembers,
+  projectWorkspaces,
   projects,
   reconcileDatabaseWork,
   scheduledBoardPosts,
@@ -1561,5 +1562,56 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     expect(wokenClaimRes.status).toBe(200);
     const wokenClaim = (await wokenClaimRes.json()) as TaskClaimView;
     expect(wokenClaim.issue.id).toBe(poolDep.id);
+  });
+
+  it("11. blocks claim/complete on a workspace_delivery issue until a delivery attestation exists", async () => {
+    const { company, channel } = await seedCompanyAndChannel("delivery-gate");
+    const [project] = await db
+      .insert(projects)
+      .values({ companyId: company.id, name: "Delivery Project", visibility: "open" })
+      .returning();
+    const [workspace] = await db
+      .insert(projectWorkspaces)
+      .values({
+        companyId: company.id,
+        projectId: project!.id,
+        name: "Repo",
+        repoUrl: "https://example.test/org/repo.git",
+        repoRef: "main",
+      })
+      .returning();
+    const task = await seedTask(company.id, company.issuePrefix, {
+      title: "Delivery gated task",
+      channelId: channel.id,
+      projectId: project!.id,
+    });
+    await db
+      .update(issues)
+      .set({
+        projectWorkspaceId: workspace!.id,
+        completionRequirement: "workspace_delivery",
+        completionRequirementRevision: 1,
+      })
+      .where(eq(issues.id, task.id));
+    const claimRes = await fetch(`${baseUrl}/api/companies/${company.id}/tasks/claim`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ issueId: task.id }),
+    });
+    expect(claimRes.status).toBe(200);
+    const claim = (await claimRes.json()) as TaskClaimView;
+    const blocked = await fetch(`${baseUrl}/api/issues/${task.id}/claim/complete`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-paperclip-claim-token": claim.claimToken,
+      },
+      body: JSON.stringify({ claimEpoch: claim.claimEpoch }),
+    });
+    expect(blocked.status).toBe(422);
+    expect(((await blocked.json()) as { code: string }).code).toBe("delivery_attestation_required");
+    const [after] = await db.select().from(issues).where(eq(issues.id, task.id));
+    expect(after!.status).not.toBe("done");
+    expect(after!.completedAt).toBeNull();
   });
 });
