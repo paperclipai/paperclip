@@ -282,30 +282,37 @@ export async function holdIssueForCloudTrialWorkGate(
   const gateReason: CloudTrialGateReason =
     cached?.status === "exhausted" ? "exhausted" : "work_requires_model";
 
+  // Record the in-memory hold FIRST so the gate and OpenRouter proxy fail
+  // closed immediately even if durable marker persistence hits a transient DB error.
+  const { heldIssues, newlyHeld } = keyStore.holdIssue(companyId, issue);
+  const heldIssueIds = heldIssues.map((h) => h.id);
+
   const markerKey = `${companyId}:${issue.id}`;
   if (
     !persistedHeldMarkerIds.has(markerKey) &&
     typeof (db as { insert?: unknown }).insert === "function"
   ) {
-    // Persist the explicit held marker before marking in-memory so a failed DB
-    // write is never silently swallowed or lost across restarts.
-    await db.insert(activityLog).values({
-      companyId,
-      actorType: "system",
-      actorId: "cloud_trial_work_gate",
-      action: CLOUD_TRIAL_ISSUE_HELD_ACTIVITY_ACTION,
-      entityType: "issue",
-      entityId: issue.id,
-      details: {
-        gateReason,
-        assigneeAgentId: issue.assigneeAgentId,
-      },
-    });
-    persistedHeldMarkerIds.add(markerKey);
+    try {
+      await db.insert(activityLog).values({
+        companyId,
+        actorType: "system",
+        actorId: "cloud_trial_work_gate",
+        action: CLOUD_TRIAL_ISSUE_HELD_ACTIVITY_ACTION,
+        entityType: "issue",
+        entityId: issue.id,
+        details: {
+          gateReason,
+          assigneeAgentId: issue.assigneeAgentId,
+        },
+      });
+      persistedHeldMarkerIds.add(markerKey);
+    } catch (err) {
+      logger.warn(
+        { err, companyId, issueId: issue.id },
+        "Failed to persist cloud_trial.issue_held marker; keeping fail-closed in-memory hold for retry",
+      );
+    }
   }
-
-  const { heldIssues, newlyHeld } = keyStore.holdIssue(companyId, issue);
-  const heldIssueIds = heldIssues.map((h) => h.id);
 
   // Keep the broadcast payload content-free (no private issue titles/ids);
   // clients refetch `/api/companies/:companyId/cloud-inference/status` which
@@ -469,6 +476,31 @@ export async function resolveHeldTrialIssues(
       for (const item of inMemory) {
         if (!openIds.has(item.id)) {
           keyStore.removeHeldIssue(companyId, item.id);
+          continue;
+        }
+        // Self-heal durability if an earlier marker insert failed transiently.
+        const markerKey = `${companyId}:${item.id}`;
+        if (
+          !persistedHeldMarkerIds.has(markerKey) &&
+          typeof (db as { insert?: unknown }).insert === "function"
+        ) {
+          try {
+            await db.insert(activityLog).values({
+              companyId,
+              actorType: "system",
+              actorId: "cloud_trial_work_gate",
+              action: CLOUD_TRIAL_ISSUE_HELD_ACTIVITY_ACTION,
+              entityType: "issue",
+              entityId: item.id,
+              details: {
+                gateReason: "work_requires_model",
+                assigneeAgentId: item.assigneeAgentId,
+              },
+            });
+            persistedHeldMarkerIds.add(markerKey);
+          } catch {
+            // Keep in-memory hold and retry again on next status/gate check.
+          }
         }
       }
       return keyStore.getHeldIssues(companyId);
