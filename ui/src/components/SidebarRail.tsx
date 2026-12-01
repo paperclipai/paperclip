@@ -30,6 +30,7 @@ import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { cn } from "../lib/utils";
 import { HotkeyTooltip } from "./HotkeyTooltip";
 import { NewTaskPlusButton } from "./NewTaskPlusButton";
+import { NotificationsBell } from "./NotificationsBell";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { primarySidebarStyles } from "./primary-sidebar-styles";
@@ -158,7 +159,8 @@ export function SidebarRail() {
         <SidebarNavItem compact to="/agents" label="Agents" icon={Users} shortcut={navShortcutKeys("agents")} />
       </nav>
 
-      <div className="flex shrink-0 flex-col items-center pb-2">
+      <div className="flex shrink-0 flex-col items-center gap-1 pb-2">
+        <NotificationsBell placement="beside" className="size-10" />
         <SidebarCollapseToggle />
       </div>
     </aside>
