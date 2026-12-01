@@ -290,6 +290,32 @@ fn fresh_acpx_observers_create_a_private_runtime_directory() {
     }
 }
 
+#[test]
+fn acpx_observers_watch_the_home_in_the_harness_state_directory() {
+    let f = Fixture::new("codex", &codex("seed"));
+    let state_dir = f.root.join("observer");
+    fs::create_dir(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let harness = f.root.join("harness-state");
+    fs::create_dir(&harness).unwrap();
+    let mut observer = CredentialObserver::new(&state_dir, "session");
+    observer
+        .configure(&json!({"observeCredentials":true,"provider":{
+            "kind":"acpx", "agent":"codex", "runtimeDirectory":state_dir.join("runtime"),
+            "harnessStateDirectory":harness, "normalizedSessionId":"session"
+        }}))
+        .unwrap();
+    assert_eq!(
+        observer.state.as_ref().unwrap().path,
+        fs::canonicalize(&harness)
+            .unwrap()
+            .join("acpx")
+            .join(acpx_session_directory("session"))
+            .join("codex-home")
+            .join("auth.json")
+    );
+}
+
 fn codex_at(marker: &str, last_refresh: &str) -> Value {
     let mut value = codex(marker);
     value["last_refresh"] = json!(last_refresh);
