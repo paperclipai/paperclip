@@ -738,6 +738,11 @@ export const queryKeys = {
   financeConnections: (companyId: string) => ["finance", companyId, "connections"] as const,
   financeAccounts: (companyId: string) => ["finance", companyId, "accounts"] as const,
   financeCreditScores: (companyId: string) => ["finance", companyId, "credit-scores"] as const,
+  linearBridge: {
+    link: (companyId: string, projectId: string) => ["linear-bridge", companyId, "project", projectId] as const,
+    linearProjects: (companyId: string) => ["linear-bridge", companyId, "linear-projects"] as const,
+    issueRef: (companyId: string, issueId: string) => ["linear-bridge", companyId, "issue", issueId] as const,
+  },
   decisions: {
     list: (companyId: string, status?: string) =>
       ["decisions", companyId, status ?? "__all-statuses__"] as const,

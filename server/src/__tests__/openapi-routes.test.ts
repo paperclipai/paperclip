@@ -78,6 +78,7 @@ const apiPrefixes: Record<string, string> = {
   "inbox-dismissals.ts": "/api",
   "ideas.ts": "/api",
   "agent-rooms.ts": "/api",
+  "linear-bridge.ts": "/api",
   "company-instructions.ts": "/api",
   "external-inbox.ts": "/api",
   "external-inbox-sms.ts": "/api",

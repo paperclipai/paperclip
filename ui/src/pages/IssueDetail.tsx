@@ -2,6 +2,7 @@ import { createUuid } from "@/lib/uuid";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
+import { LinearIssueChipForIssue } from "../components/LinearBridge";
 import { useIssueIdBatches } from "@/hooks/useIssueIdBatches";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import { useConversationHistoryPages, type ConversationHistoryPage } from "@/hooks/useConversationHistoryPages";
@@ -7928,6 +7929,10 @@ export function TaskDetailSurface({ conversation, tasksTab, issueRef }: { tasksT
             Live
           </Badge>
         )}
+
+        {issue.projectId ? (
+          <LinearIssueChipForIssue companyId={issue.companyId} issueId={issue.id} />
+        ) : null}
 
         {issue.originKind === "routine_execution" && issue.originId && (
           <Link

@@ -151,6 +151,7 @@ import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
 import { startExternalInboxSync } from "./services/external-inbox/scheduler.js";
 import { startFinanceSync } from "./services/finance-sources/scheduler.js";
+import { startLinearBridgeSync } from "./services/linear-bridge/scheduler.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
@@ -1592,6 +1593,11 @@ async function startServerWithDatabaseTeardown(
     isPaused: () => isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped,
   });
   server.on("close", stopFinanceSync);
+  // Linked Linear projects poll every few minutes; nothing runs until a project is linked by hand.
+  const stopLinearBridgeSync = startLinearBridgeSync(db as any, {
+    isPaused: () => isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped,
+  });
+  server.on("close", stopLinearBridgeSync);
   // Channel threads wake only the agents people @mention, on the same comment and run events.
   const stopChannelThreadEngine = startChannelThreadEngine(db as any, accountingHeartbeat, {
     isPaused: () => isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped,
