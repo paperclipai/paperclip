@@ -1,5 +1,5 @@
 import { isOpenRouterUrl, OPENROUTER_ATTRIBUTION_HEADERS } from "../openrouter-attribution.js";
-import { ensurePrivateDirectory, isInside, prepareHarnessStateSessionRoot, resolveHarnessStateDirectory } from "../harness-state-directory.js";
+import { ensurePrivateDirectory, harnessStateSessionDirectoryName, isInside, prepareHarnessStateSessionRoot, resolveHarnessStateDirectory } from "../harness-state-directory.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { resolveCompletionContinuation } from "../completion-continuation.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -66,6 +66,7 @@ import type {
 import {
   PAPERCLIP_QUESTION_SET_SCHEMA,
   PAPERCLIP_RUNTIME_REQUEST_SCHEMA_V2,
+  PROVIDER_ATTACH_REFUSED,
   harnessRuntimeInputExpiredOutcome,
   harnessRuntimeRequestOutcome,
   parseHarnessRuntimeRequestResolution,
@@ -352,6 +353,14 @@ export class OpenCodeServerDriver implements HarnessDriver {
         recovered: false,
         reason: "persisted OpenCode session identity is incomplete",
       };
+    // The store lives where the session was opened. Reading another location
+    // would report a missing session while the conversation survives elsewhere.
+    if (snapshot.harnessStateDirectory !== this.#options.harnessStateDirectory)
+      return {
+        recovered: false,
+        reason: "persisted OpenCode session keeps its state in a different harness state directory",
+        failureClass: PROVIDER_ATTACH_REFUSED,
+      };
     try {
       const session = await this.#open(
         {
@@ -381,7 +390,7 @@ export class OpenCodeServerDriver implements HarnessDriver {
       : join(
         await resolveHarnessStateDirectory(this.#options.harnessStateDirectory),
         "opencode",
-        opencodeRuntimeSessionDirectoryName(normalizedSessionId),
+        harnessStateSessionDirectoryName(normalizedSessionId),
       );
     const raw = await readFile(join(root, "workspace"), "utf8");
     return raw.trim();
@@ -462,6 +471,9 @@ export class OpenCodeServerDriver implements HarnessDriver {
           normalizedSessionId: input.normalizedSessionId,
           providerSessionId,
           workingDirectory: cwd,
+          ...(this.#options.harnessStateDirectory === undefined
+            ? {}
+            : { harnessStateDirectory: this.#options.harnessStateDirectory }),
           runnerInstanceId:
             this.#options.runnerInstanceId ??
             `paperclip-opencode-${input.runId}`,
@@ -511,6 +523,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   readonly #normalizedSessionId: string;
   readonly #providerSessionId: string;
   readonly #workingDirectory: string;
+  readonly #harnessStateDirectory: string | undefined;
   readonly #runnerInstanceId: string;
   readonly #model: string;
   #taskEnvelope: CodexTaskEnvelope;
@@ -603,6 +616,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     normalizedSessionId: string;
     providerSessionId: string;
     workingDirectory: string;
+    harnessStateDirectory?: string;
     runnerInstanceId: string;
     model: string;
     conversationMode?: "task" | "prepared";
@@ -628,6 +642,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#normalizedSessionId = input.normalizedSessionId;
     this.#providerSessionId = input.providerSessionId;
     this.#workingDirectory = input.workingDirectory;
+    this.#harnessStateDirectory = input.harnessStateDirectory;
     this.#runnerInstanceId = input.runnerInstanceId;
     this.#model = input.model;
     this.#conversationMode = input.conversationMode ?? "task";
@@ -1172,6 +1187,9 @@ class OpenCodeHarnessSession implements HarnessSession {
       providerSessionId: this.#providerSessionId,
       runId: this.#runId,
       normalizedSessionId: this.#normalizedSessionId,
+      ...(this.#harnessStateDirectory === undefined
+        ? {}
+        : { harnessStateDirectory: this.#harnessStateDirectory }),
       activeTurnId: this.#activeTurnId,
       semanticResult:
         this.#result && this.#resultFingerprint && this.#resultTurnId
@@ -3453,7 +3471,7 @@ async function prepareOpenCodeHarnessState(
   const { root } = await prepareHarnessStateSessionRoot(
     directory,
     "opencode",
-    opencodeRuntimeSessionDirectoryName(normalizedSessionId),
+    harnessStateSessionDirectoryName(normalizedSessionId),
   );
   return { root, dataHome: await ensurePrivateDirectory(join(root, "data"), root, "Harness state") };
 }

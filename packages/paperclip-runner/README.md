@@ -1057,7 +1057,9 @@ runtime directory. A host that keeps that directory on storage that does not
 outlive the session can name a separate harness state directory with
 `harnessStateDirectory` (native backend factory, runnerd transport, and
 `createRunnerProviderLaunch` options). The Runner then keeps only the state a
-later process needs to continue a session there, using the same namespacing:
+later process needs to continue a session there. `<session>` is a readable form
+of the session id followed by a digest of the whole id, so two sessions never
+share a directory:
 
 | Location | Contents |
 | --- | --- |
@@ -1074,7 +1076,12 @@ it must not overlap the task workspace. The Runner creates private (`0700`)
 children below it and protects it from tools like the runtime directory. The
 OpenCode proxy reads it from `PAPERCLIP_RUNNER_HARNESS_STATE_DIR`, which a host
 that launches runnerd itself sets in the Runner's environment. Changing the
-directory for an existing session is refused as a changed provider contract.
+directory for an existing session is refused as a changed provider contract:
+an OpenCode session records the directory in its saved snapshot, and recovery
+with a different, cleared or newly set directory fails with
+`provider_attach_refused` and leaves the saved state in place. A runnerd-launched
+OpenCode session has no saved snapshot of its own and reads the directory runnerd
+launches it with.
 
 ## Preconfigured home
 

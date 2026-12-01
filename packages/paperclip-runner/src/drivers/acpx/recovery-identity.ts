@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import type { NativeAcpxPermissionMode } from "../../contracts/native-execution.js";
 import type { AcpxExpectedSessionIdentity } from "./sidecar-protocol.js";
 import type { QualifiedAcpxProfile } from "./qualified-profiles.js";
-import { resolveHarnessStateDirectory } from "../harness-state-directory.js";
+import { harnessStateSessionDirectoryName, resolveHarnessStateDirectory } from "../harness-state-directory.js";
 
 export const ACPX_IDENTITY_RECORD_SCHEMA =
   "paperclip.runner.acpx-identity.v2" as const;
@@ -421,15 +421,7 @@ export async function resolveAcpxHarnessStateRoot(
  * ACPX session below the runtime's `acpx` namespace.
  */
 export function acpxRuntimeSessionDirectoryName(sessionId: string): string {
-  const readable = sessionId
-    .replace(/[^a-zA-Z0-9._-]/g, "_")
-    .replace(/^\.+$/, "session")
-    .slice(0, 80);
-  const suffix = createHash("sha256")
-    .update(sessionId)
-    .digest("hex")
-    .slice(0, 16);
-  return `${readable || "session"}-${suffix}`;
+  return harnessStateSessionDirectoryName(sessionId);
 }
 
 function validateIdentity(

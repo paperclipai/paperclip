@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import { lstat, mkdir, open, realpath, type FileHandle } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -21,6 +22,20 @@ export async function resolveHarnessStateDirectory(value: string): Promise<strin
     throw new Error("Harness state directory must be a real directory named by its physical path");
   }
   return value;
+}
+
+/**
+ * The directory name for one session below a harness namespace: a readable
+ * prefix plus a digest of the full session id, so ids that differ only in
+ * replaced or truncated characters never share a directory.
+ */
+export function harnessStateSessionDirectoryName(sessionId: string): string {
+  const readable = sessionId
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .replace(/^\.+$/, "session")
+    .slice(0, 80);
+  const suffix = createHash("sha256").update(sessionId).digest("hex").slice(0, 16);
+  return `${readable || "session"}-${suffix}`;
 }
 
 export async function prepareHarnessStateSessionRoot(
