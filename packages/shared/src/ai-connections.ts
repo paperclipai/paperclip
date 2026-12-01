@@ -82,6 +82,23 @@ export function aiConnectionSourceSlug(
   return metadata.success ? aiConnectionCatalogSlug(metadata.data.provider, metadata.data.routing) : null;
 }
 
+/** OpenCode provider -> environment variable keys (ordered by precedence). */
+export const OPENCODE_PROVIDER_CREDENTIAL_ENV_KEYS = {
+  openrouter: ["OPENROUTER_API_KEY"],
+  google: ["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"],
+  anthropic: ["ANTHROPIC_API_KEY"],
+  openai: ["OPENAI_API_KEY"],
+  xai: ["XAI_API_KEY"],
+  groq: ["GROQ_API_KEY"],
+  opencode: ["OPENCODE_API_KEY"],
+} as const satisfies Readonly<Record<string, readonly string[]>>;
+
+export type OpenCodeCredentialProvider = keyof typeof OPENCODE_PROVIDER_CREDENTIAL_ENV_KEYS;
+
+export const OPENCODE_CREDENTIAL_ENV_KEYS: readonly string[] = Object.values(
+  OPENCODE_PROVIDER_CREDENTIAL_ENV_KEYS,
+).flat();
+
 /** Existing integrations only. This table describes compatibility, never routing. */
 export const AI_CONNECTION_CAPABILITIES: Record<
   AiProvider,

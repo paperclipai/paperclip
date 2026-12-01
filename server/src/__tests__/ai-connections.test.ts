@@ -166,6 +166,27 @@ describe("managed AI connections", () => {
     expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_GENERATIVE_AI_API_KEY: "explicit" } }, manager)).toBeUndefined();
     expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { PAPERCLIP_OPENCODE_PROVIDERS: "{}" } }, router)).toBeUndefined();
     expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { OPENCODE_AUTH_JSON: "{}" } }, router)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "groq/llama-3.3-70b-versatile", env: { GROQ_API_KEY: "explicit" } }, router)).toBeUndefined();
+
+    // Non-OpenCode provider config keys and blank values must not drop inherited OpenCode connections.
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_GEMINI_BASE_URL: "https://generativelanguage.example.test" } }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_API_KEY: "bare-google-key" } }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: "", GOOGLE_GENERATIVE_AI_API_KEY: { type: "plain", value: "   " } } }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { ANTHROPIC_BASE_URL: "https://proxy.example.test", CLAUDE_CONFIG_DIR: "/tmp/claude" } }, router)).toEqual(router);
+    expect(defaultAiConnectionForHire("opencode_local", { model: "openai/gpt-5", env: { OPENAI_BASE_URL: "https://proxy.example.test", CODEX_HOME: "/tmp/codex" } }, router)).toEqual(router);
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_API_KEY: "bare-google-key", GOOGLE_GEMINI_BASE_URL: "https://proxy.example.test" } }, router)).toEqual(router);
   });
 
   it.each([200, 401])("reverifies native Pi OpenRouter keys without requiring the Legacy Pi CLI (HTTP %s)", async status => {

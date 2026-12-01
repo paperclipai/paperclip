@@ -40,6 +40,8 @@ import { listOpenRouterModels } from "../services/openrouter-models.js";
 import { withManagedAiProbe, stripAiAuthBindings } from "../services/ai-connection-runtime.js";
 import {
   ADAPTER_AUTH_MISSING_CHECK_CODE,
+  OPENCODE_CREDENTIAL_ENV_KEYS,
+  OPENCODE_PROVIDER_CREDENTIAL_ENV_KEYS,
   aiConnectionBindingSchema,
   aiConnectionMetadataSchema,
   aiRoutingModel,
@@ -2373,30 +2375,7 @@ export function agentRoutes(
     codex_local: ["OPENAI_API_KEY", "CODEX_API_KEY"],
     grok_local: ["XAI_API_KEY"],
     // OpenCode reaches its models through provider API keys configured as env vars.
-    opencode_local: [
-      "OPENROUTER_API_KEY",
-      "OPENAI_API_KEY",
-      "ANTHROPIC_API_KEY",
-      "GEMINI_API_KEY",
-      "GOOGLE_GENERATIVE_AI_API_KEY",
-      "XAI_API_KEY",
-      "GROQ_API_KEY",
-      "OPENCODE_API_KEY",
-    ],
-  };
-
-  // Group OpenCode inheritable keys by provider so Google alias keys
-  // (GEMINI_API_KEY / GOOGLE_GENERATIVE_AI_API_KEY) behave as one credential
-  // and hire inheritance never mixes multiple provider keys (which fails closed
-  // under Plugin Runner single-provider credential-set validation).
-  const OPENCODE_INHERITABLE_PROVIDER_CREDENTIAL_GROUPS: Readonly<Record<string, readonly string[]>> = {
-    openrouter: ["OPENROUTER_API_KEY"],
-    openai: ["OPENAI_API_KEY"],
-    anthropic: ["ANTHROPIC_API_KEY"],
-    google: ["GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"],
-    xai: ["XAI_API_KEY"],
-    groq: ["GROQ_API_KEY"],
-    opencode: ["OPENCODE_API_KEY"],
+    opencode_local: OPENCODE_CREDENTIAL_ENV_KEYS,
   };
 
   function isInheritableCredentialReference(value: unknown): value is Record<string, unknown> {
@@ -2458,7 +2437,7 @@ export function agentRoutes(
         credentialKeys.some((key) => existingEnv[key] !== undefined);
       if (childHasOpenCodeCredential) return noInheritance;
 
-      const parentProviderGroups = Object.entries(OPENCODE_INHERITABLE_PROVIDER_CREDENTIAL_GROUPS)
+      const parentProviderGroups = Object.entries(OPENCODE_PROVIDER_CREDENTIAL_ENV_KEYS)
         .filter(([, keys]) => keys.some((key) => isInheritableCredentialReference(parentEnv[key])));
       if (parentProviderGroups.length === 0) return noInheritance;
 

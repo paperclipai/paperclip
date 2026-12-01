@@ -112,6 +112,7 @@ it("keeps the selected key while removing conflicting explicitly projected Googl
     CLOUDSDK_CONFIG: "/foreign/cloud", AGY_ACP_FORCE_FILE_STORAGE: "0", TASK_INPUT: "retained",
   });
   expect(projected.GEMINI_API_KEY).toBeUndefined();
+  expect(projected.GOOGLE_API_KEY).toBeUndefined();
   const source = { ...projected, GEMINI_API_KEY: "selected-key" };
   const env = createSanitizedAcpxSpawnInput(source, "antigravity").env;
   expect(env.GEMINI_API_KEY).toBe("selected-key");

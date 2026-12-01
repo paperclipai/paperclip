@@ -17,16 +17,6 @@ import { redactOpenCodeModelRequest } from "./output-custody.js";
 import { attributeUnsupportedToolMedia } from "./tool-media-attribution.js";
 import { createUpstreamServedTap, type UpstreamServed } from "./upstream-served.js";
 
-export const OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS = [
-  "GOOGLE_GENERATIVE_AI_API_KEY",
-  "GEMINI_API_KEY",
-  "OPENAI_API_KEY",
-  "ANTHROPIC_API_KEY",
-  "XAI_API_KEY",
-  "GROQ_API_KEY",
-  "OPENCODE_API_KEY",
-] as const;
-
 export type OpenCodeProviderProtocol =
   | "openai_compatible_gateway"
   | "google"
@@ -93,6 +83,10 @@ const DIRECT_PROVIDER_DEFAULTS: Readonly<
     envKeys: ["OPENCODE_API_KEY"],
   },
 };
+
+export const OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS: readonly string[] = Object.values(
+  DIRECT_PROVIDER_DEFAULTS,
+).flatMap((spec) => spec.envKeys);
 
 export function resolveOpenCodeProviderRoute(
   modelProvider: string | undefined,
