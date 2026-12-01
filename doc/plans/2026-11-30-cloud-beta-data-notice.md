@@ -58,7 +58,6 @@ from a self-hosted installation can reach Paperclip.
 | Teammate invite email | Invited users | `paperclip-cloud` | One paragraph |
 | Notice in the product | Hosted users | None (announcement feed) | One announcement card |
 | Email | Existing users | None (email tool) | One email, sent before the switch |
-| Organization settings | Everyone | `paperclip-cloud` | "Data and privacy" card |
 | Privacy Policy and Terms | Everyone | `paperclip-website` | Beta section and related edits |
 | README, Telemetry section | Self-hosted users | `paperclip` | One paragraph |
 
@@ -105,16 +104,17 @@ first.
 | 2 | `paperclip-website` | Privacy Policy and Terms: beta section, connected-account rule, retention, no sale and no training for beta data, self-hosted wording | Medium | Legal advisor |
 | 3 | `paperclip-cloud` | Sign-up line and teammate invite email | Small, copy only | Final wording |
 | 4 | Announcement feed and fleet setting | The notice in the product: publish a hosted-only manifest and set `PAPERCLIP_ANNOUNCEMENTS_FEED_URL` on hosted stacks | Small, no pull request | Final wording |
-| 5 | `paperclip-cloud` | "Data and privacy" card in organization settings | Small | Final wording |
-| 6 | `paperclip` | README Telemetry paragraph and `doc/cloud-browser-analytics.md` | Small, docs only | None |
+| 5 | `paperclip` | README Telemetry paragraph and `doc/cloud-browser-analytics.md` | Small, docs only | None |
 
-Count: three repositories and five pull requests (one already open).
+Count: three repositories and four pull requests (one already open).
 
 Later, not needed for the switch:
 
-- A label in the settings card that says whether this organization's content
-  is shown in replays. It needs the workspace to report its state to the Cloud
-  app, so it touches two repositories.
+- A "Data and privacy" card in organization settings (`paperclip-cloud`). It
+  was cut from this plan on 2026-11-30: no promise in the policies, the email
+  or the sign-up line depends on it. Without it, the Privacy Policy is the one
+  lasting place for this information. A single Privacy Policy link in
+  organization settings would keep it findable from inside the product.
 - A lasting per-stack opt-out, if a fleet-wide setting can overwrite a setting
   made for one stack (see "Open questions").
 
@@ -140,13 +140,13 @@ Later, not needed for the switch:
 
 1. **Gates, before any merge to a public surface.** Legal advisor review of
    the policy changes. The switch date is set.
-2. **Build in parallel.** Priorities 2, 3, 5 and 6. Merge #22820 with the
+2. **Build in parallel.** Priorities 2, 3 and 5. Merge #22820 with the
    switch off.
 3. **Release.** #22820 must be in a release that every hosted stack runs.
    Production can lag `master` by days, so this sets the earliest switch date.
 4. **Notice period, at least 7 days before the switch (recommended).** Publish
-   the policies. Deploy the sign-up line, the invite email and the settings
-   card. Send the email. Publish the notice in the product.
+   the policies. Deploy the sign-up line and the invite email. Send the email.
+   Publish the notice in the product.
 5. **The switch.** Set it on staging. Check one ordinary company and one with
    a Google or Slack connection in a real replay. Then set it for production.
 6. **After.** Handle objections and deletion requests. Keep the daily check
