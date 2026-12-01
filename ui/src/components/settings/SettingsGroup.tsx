@@ -140,7 +140,7 @@ export function SettingsRow({
         className,
       )}
     >
-      <span className="flex min-w-0 flex-1 basis-60 flex-col gap-1">
+      <span className={cn("flex min-w-0 flex-col gap-1", !stacked && "flex-1 basis-60")}>
         {htmlFor ? (
           <label htmlFor={htmlFor} className="text-sm text-foreground">
             {label}
