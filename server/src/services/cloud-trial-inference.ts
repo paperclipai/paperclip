@@ -23,6 +23,7 @@ import {
   assertCompanyTrialLlmNotBlocked,
   getCompanyCloudTrialStatus,
   holdIssueForCloudTrialWorkGate,
+  isCloudTrialWorkGateExecutableStatus,
   isCloudTrialWorkGateExemptOriginKind,
   isCompanyOnTrialOnlyInference,
   resolveEffectiveOnboardingConfig,
@@ -34,6 +35,7 @@ export {
   isCloudTrialExhaustedError,
   isCloudTrialWorkRequiresModelError,
   isCloudTrialGateError,
+  isCloudTrialWorkGateExecutableStatus,
   isCloudTrialWorkGateExemptOriginKind,
   type PreparedCloudTrialRuntime,
 };

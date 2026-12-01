@@ -328,6 +328,7 @@ import { retainBacklogHumanAssignment } from "../services/human-directed-work.js
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
 import {
   getDefaultCloudTrialInferenceController,
+  isCloudTrialWorkGateExecutableStatus,
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
 import { shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
@@ -13865,7 +13866,7 @@ export function issueRoutes(
       const cloudTrialWorkHeld =
         !isOnboardingFirstTask &&
         !issue.conversationAgentId &&
-        !isClosedIssueStatus(issue.status) &&
+        isCloudTrialWorkGateExecutableStatus(issue.status) &&
         !isCloudTrialWorkGateExemptOriginKind(issue.originKind)
           ? (
               await getDefaultCloudTrialInferenceController()
@@ -18742,7 +18743,7 @@ export function issueRoutes(
       }
 
       for (const createdIssue of createdIssues) {
-        const heldByTrialGate = !isClosedIssueStatus(createdIssue.status)
+        const heldByTrialGate = isCloudTrialWorkGateExecutableStatus(createdIssue.status)
           ? (
               await getDefaultCloudTrialInferenceController()
                 .holdIssueForWorkGate(db, issue.companyId, {

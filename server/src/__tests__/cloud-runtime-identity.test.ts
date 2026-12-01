@@ -225,10 +225,6 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
           primary_host: "gonzo.staging.paperclip.app",
           environment: "staging",
         },
-        $group_set_once: {
-          initial_onboarding_variant: "baseline",
-          onboarding_variant: "baseline",
-        },
       });
       expect(flush).toHaveBeenCalledTimes(2);
 

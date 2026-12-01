@@ -104,6 +104,20 @@ export function resolveCloudTrialInferenceEnabled(env: CloudInstanceEnv = proces
   return false;
 }
 
+export function isOnboardingVariantExplicitlyResolved(env: CloudInstanceEnv = process.env): boolean {
+  if (env === process.env && getResolvedOnboardingVariant() !== null) return true;
+  if (env.PAPERCLIP_ONBOARDING_VARIANT?.trim()) return true;
+  const parsed = parseManagedConfigObject(env);
+  const features =
+    parsed?.features && typeof parsed.features === "object" && !Array.isArray(parsed.features)
+      ? (parsed.features as Record<string, unknown>)
+      : null;
+  if (typeof parsed?.onboardingVariant === "string" && parsed.onboardingVariant.trim()) return true;
+  if (typeof features?.onboardingVariant === "string" && features.onboardingVariant.trim()) return true;
+  if (features?.enableCloudTrialInference === true) return true;
+  return false;
+}
+
 /**
  * PostHog settings for a Paperclip Cloud stack. Present only on a
  * Cloud-managed instance that has a project token and a stack id; every
@@ -120,6 +134,8 @@ export type CloudPostHogConfig = {
   replayWorkContentEnabled: boolean;
   cloudTrialInferenceEnabled: boolean; // PAPERCLIP_MANAGED_CONFIG.features.enableCloudTrialInference
   onboardingVariant?: OnboardingVariant; // "baseline", "free_inference_1", etc.
+  /** True only when the variant came from an explicit source (Cloud config, env, or managed config), not an unresolved warm-pool boot default. */
+  onboardingVariantResolved?: boolean;
 };
 
 export const DEFAULT_CLOUD_POSTHOG_HOST = "https://us.i.posthog.com";
@@ -140,6 +156,7 @@ export function resolveCloudPostHogConfig(
   const browserEnabled = readEnv(env, "PAPERCLIP_POSTHOG_BROWSER_ENABLED") === "1";
   const replayEnabled = browserEnabled && readEnv(env, "PAPERCLIP_POSTHOG_REPLAY_ENABLED") !== "0";
   const onboardingVariant = resolveOnboardingVariant(env);
+  const onboardingVariantResolved = isOnboardingVariantExplicitlyResolved(env);
   return {
     token,
     host: (readEnv(env, "PAPERCLIP_POSTHOG_HOST") ?? DEFAULT_CLOUD_POSTHOG_HOST).replace(/\/+$/, ""),
@@ -151,6 +168,7 @@ export function resolveCloudPostHogConfig(
     replayWorkContentEnabled: replayEnabled && readEnv(env, "PAPERCLIP_POSTHOG_REPLAY_WORK_CONTENT_ENABLED") === "1",
     cloudTrialInferenceEnabled: resolveCloudTrialInferenceEnabled(env),
     onboardingVariant,
+    ...(onboardingVariantResolved ? { onboardingVariantResolved: true } : {}),
   };
 }
 
