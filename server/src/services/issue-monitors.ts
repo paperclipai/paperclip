@@ -1,6 +1,6 @@
 import { issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import { agentWakeupRequests, issues, type Db } from "@paperclipai/db";
-import { and, eq, notInArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { forbidden, unprocessable } from "../errors.js";
 import type { accessService } from "./access.js";
@@ -227,6 +227,13 @@ export async function verifyIssueMonitorWake(
   const [wake] = await db
     .select({ id: agentWakeupRequests.id })
     .from(agentWakeupRequests)
+    .innerJoin(issues, and(
+      eq(issues.id, input.issueId),
+      eq(issues.companyId, input.companyId),
+      eq(issues.assigneeAgentId, input.agentId),
+      isNull(issues.assigneeUserId),
+      inArray(issues.status, ["in_progress", "in_review"]),
+    ))
     .where(and(
       eq(agentWakeupRequests.companyId, input.companyId),
       eq(agentWakeupRequests.agentId, input.agentId),

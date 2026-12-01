@@ -868,4 +868,44 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(run).toBeNull();
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(0);
   });
+
+  it("cancels a queued monitor run if the dependency-blocked task moves to blocked before claim", async () => {
+    const { issueId, agentId, companyId, nextCheckAt } = await seedFixture();
+    await db.update(companies).set({ defaultResponsibleUserId: "local-board" }).where(eq(companies.id, companyId));
+    const [blocker] = await db.insert(issues).values({ companyId, title: "Unfinished dependency", status: "todo" }).returning();
+    await db.insert(issueRelations).values({ companyId, issueId: blocker.id, relatedIssueId: issueId, type: "blocks" });
+    const nextCheckAtIso = nextCheckAt.toISOString();
+    const wakeupId = randomUUID();
+    const queuedRunId = randomUUID();
+    await db.update(issues).set({ status: "blocked", monitorNextCheckAt: null, monitorWakeRequestedAt: null }).where(eq(issues.id, issueId));
+    await db.insert(agentWakeupRequests).values({
+      id: wakeupId,
+      companyId,
+      agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_monitor_due",
+      idempotencyKey: `issue-monitor:${issueId}:${nextCheckAtIso}`,
+      payload: { issueId, nextCheckAt: nextCheckAtIso },
+      status: "queued",
+      runId: queuedRunId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: queuedRunId,
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "queued",
+      wakeupRequestId: wakeupId,
+      contextSnapshot: { issueId, source: "issue.monitor", wakeReason: "issue_monitor_due", nextCheckAt: nextCheckAtIso },
+    });
+
+    await heartbeatService(db).resumeQueuedRuns();
+    await waitForHeartbeatIdle();
+
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queuedRunId));
+    expect(run?.status).toBe("cancelled");
+    expect(run?.startedAt).toBeNull();
+  });
 });
