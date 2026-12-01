@@ -62,7 +62,7 @@ async function fixture(behavior: "accept" | "missing" | "mismatch" | "question" 
         ]:null;
         readline.createInterface({input:process.stdin}).on('line',line=>{
           const m=JSON.parse(line);
-          if(m.method==='initialize') send({id:m.id,result:{protocolVersion:1,agentInfo:{name:'antigravity-acp',version:'1.5.2'},
+          if(m.method==='initialize') send({id:m.id,result:{protocolVersion:1,agentInfo:{name:'antigravity-acp',version:'1.5.19'},
             agentCapabilities:{loadSession:true,_meta:{antigravity:{paperclipAdmission:1}}},authMethods:[]}});
           else if(${JSON.stringify(behavior)}==='reload-refused'&&m.method==='session/load') send({id:m.id,error:{code:-32602,
             message:'Paperclip admission: managed reload requires a fresh exact content acknowledgment',data:{paperclipAdmission:'refused'}}});

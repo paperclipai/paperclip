@@ -122,6 +122,17 @@ export const OneLineConfirmSchema = z
 
 export type OneLineConfirmInput = z.input<typeof OneLineConfirmSchema>;
 
+export const ResolveInteractionInputSchema = z
+  .object({
+    note: z.string().optional(),
+    reason: z.string().optional(),
+    answer: z.string().optional(),
+    interactionId: z.string().uuid().optional(),
+  })
+  .strict();
+
+export type ResolveInteractionInput = z.input<typeof ResolveInteractionInputSchema>;
+
 export const SchedulePostSchema = z
   .object({
     target: z.string().min(1),

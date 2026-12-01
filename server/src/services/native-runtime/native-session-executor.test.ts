@@ -4296,7 +4296,7 @@ describe("remote provider pack manifest", () => {
     // candidateProviders while pending, under providers after the flip, never both.
     const antigravityPath = "provider-assets/antigravity/linux-x64";
     await mkdir(join(root, antigravityPath), { recursive: true });
-    await writeFile(join(root, antigravityPath, "agy_acp_server.par"), "patched Antigravity runtime");
+    await writeFile(join(root, antigravityPath, "agy"), "pinned Antigravity runtime");
     const antigravity = { version: QUALIFIED_ACPX_PROFILES.antigravity.agentServerVersion,
       profileDigest: QUALIFIED_ACPX_PROFILES.antigravity.commandDigest,
       closureDigest: `sha256:${antigravityPack.linuxClosure}`, qualification: "pending", path: antigravityPath,
@@ -4320,7 +4320,7 @@ describe("remote provider pack manifest", () => {
         Object.assign(payload, { providers: { cursor, kimi, antigravity }, candidateProviders: { antigravity } });
         await writeKimiManifest();
         expect(() => readRemoteProviderPackManifest(root)).toThrow("runner_remote_provider_artifact_incompatible");
-        for (const closureDigest of [`sha256:${distributions.platforms["darwin-arm64"].vendorClosureSha256}`,
+        for (const closureDigest of [digest("stale-closure"),
           `sha256:${distributions.platforms["darwin-arm64"].closureSha256}`, digest("other-closure")]) {
           Object.assign(payload, { providers: { cursor, kimi }, candidateProviders: {} });
           Object.assign(inventories[admitted], { antigravity: { ...antigravity, closureDigest } });
@@ -4334,9 +4334,9 @@ describe("remote provider pack manifest", () => {
         Object.assign(payload, { providers: { cursor, kimi }, candidateProviders: {} });
         Object.assign(inventories[admitted], { antigravity });
         await writeKimiManifest();
-        await writeFile(join(root, antigravityPath, "agy_acp_server.par"), "vendor Antigravity runtime");
+        await writeFile(join(root, antigravityPath, "agy"), "tampered Antigravity runtime");
         expect(() => readRemoteProviderPackManifest(root)).toThrow("runner_remote_provider_artifact_incompatible: candidate asset tree digest mismatch");
-        await writeFile(join(root, antigravityPath, "agy_acp_server.par"), "patched Antigravity runtime");
+        await writeFile(join(root, antigravityPath, "agy"), "pinned Antigravity runtime");
       }
       // Until the Linux runtime is pinned, no Antigravity image pack verifies.
       antigravityPack.linuxClosure = "";

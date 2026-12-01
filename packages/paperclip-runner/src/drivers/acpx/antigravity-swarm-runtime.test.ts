@@ -145,7 +145,7 @@ describe("Antigravity CLI swarm runtime", () => {
       "Started helper writer-a: Write a.txt containing exactly 'A' in the current workspace directory",
       "Checked on the helpers", "Files changed in the task folder: a.txt, b.txt",
     ]));
-    expect(run.titles).toContainEqual(expect.stringMatching(/^Swarm started in the task folder with Gemini 3\.8 Flash \(Low\) on Google's default channel \(Antigravity CLI 1\.5\.15\)\. /));
+    expect(run.titles).toContainEqual(expect.stringMatching(/^Swarm started in the task folder with Gemini 3\.8 Flash \(Low\) on Google's default channel \(Antigravity CLI 1\.5\.19\)\. /));
     expect(run.titles.some(title => /approved automatically/.test(title))).toBe(true);
     // The CLI streams its terminal hint in pieces (live run7); none of it, nor its period, reaches the thread.
     expect(run.text).not.toMatch(/swarm board|shortcut|live board/);
@@ -413,10 +413,10 @@ describe("Antigravity CLI swarm runtime", () => {
     const notice = activity.usageNotice?.({}, run.status, "run-1:turn-1", "turn-1");
     expect(notice).toMatchObject({ eventType: "provider.notice.recorded", itemId: "turn-1:antigravity-swarm-receipt", payload: {
       schema: "paperclip.provider.notice.v1", category: "antigravity_swarm_receipt", severity: "info", scope: "turn",
-      summary: "Swarm ran with Gemini 3.8 Flash (Low) on Google's default channel (Antigravity CLI 1.5.15).",
+      summary: "Swarm ran with Gemini 3.8 Flash (Low) on Google's default channel (Antigravity CLI 1.5.19).",
       details: [{ name: "Requested model", value: "gemini-3.8-flash-low" }, { name: "Confirmed model", value: "Gemini 3.8 Flash (Low)" },
         { name: "Thinking level", value: "low" }, { name: "Mode", value: "auto" }, { name: "Channel", value: "provider_default" },
-        { name: "Antigravity CLI version", value: "1.5.15" }, { name: "CLI account matches connection", value: "unknown" },
+        { name: "Antigravity CLI version", value: "1.5.19" }, { name: "CLI account matches connection", value: "unknown" },
         { name: "Account unknown reason", value: "no_connection_account" }] } });
     expect(JSON.stringify(notice)).not.toContain(run.cwd);
     expect(JSON.stringify(notice)).not.toContain("e6536314");

@@ -113,7 +113,7 @@ function SubscriptionConnectionStep({ defaultAccountDialog, onOtherModels, advan
       adapterType={provider === "google" ? "antigravity_runtime" : provider === "anthropic" ? "claude_local" : provider === "xai" ? "grok_local" : "codex_local"}
       environmentId={environmentId}
       canLogin={!loading && canLogin}
-      requiresAgent={environmentLoginRequiresAgent(environment)}
+      requiresAgent={environmentLoginRequiresAgent(environment, caps.data)}
       agentId={environmentId === (suppliedEnvironmentId ?? settings.data?.defaultEnvironmentId) ? loginAgentId : undefined}
       localEnvironment={!loading && environment?.driver === "local"}
       onBack={onCancel}

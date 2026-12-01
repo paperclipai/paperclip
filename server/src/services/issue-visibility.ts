@@ -1,9 +1,81 @@
 import { nonIdleSlackIssueCondition } from "./slack-conversation-state.js";
-import { and, eq, inArray, isNull, isNotNull, ne, or, type SQL } from "drizzle-orm";
-import { issues } from "@paperclipai/db";
-import { ISSUE_SCOPES, type IssueScope } from "@paperclipai/shared";
-import { unprocessable } from "../errors.js";
+import { and, eq, inArray, isNull, isNotNull, ne, or, sql, type SQL } from "drizzle-orm";
+import { issueLabels, issues, labels } from "@paperclipai/db";
+import {
+  ISSUE_SCOPES,
+  isReservedKvLabelKey,
+  isValidKvLabelKey,
+  isValidKvLabelValue,
+  MAX_ISSUE_KV_LABELS,
+  type IssueScope,
+  type LabelFilterExpr,
+} from "@paperclipai/shared";
+import { badRequest, unprocessable } from "../errors.js";
 import { pendingUserRequestCondition } from "./issue-participation.js";
+
+export function issueKvLabelFilterCondition(expr: LabelFilterExpr): SQL<boolean> {
+  switch (expr.kind) {
+    case "equals":
+      return sql<boolean>`${issues.kvLabels}->>${expr.key} = ${expr.value}`;
+    case "in":
+      return sql<boolean>`${issues.kvLabels}->>${expr.key} IN (${sql.join(
+        expr.values.map((v) => sql`${v}`),
+        sql`, `,
+      )})`;
+    case "exists":
+      return sql<boolean>`(jsonb_exists(${issues.kvLabels}, ${expr.key}) OR EXISTS (
+        SELECT 1
+        FROM ${issueLabels} il
+        INNER JOIN ${labels} l ON l.id = il.label_id
+        WHERE il.issue_id = ${issues.id} AND l.name = ${expr.key}
+      ))`;
+  }
+}
+
+export function mergeIssueKvLabelsOrThrow(
+  current: Record<string, string> | null | undefined,
+  patch: Record<string, string | null>,
+): Record<string, string> {
+  const next: Record<string, string> = { ...(current ?? {}) };
+
+  for (const [key, value] of Object.entries(patch)) {
+    if (isReservedKvLabelKey(key)) {
+      throw badRequest("Label keys starting with 'paperclip.' are reserved", {
+        error: "reserved_label",
+        code: "reserved_label",
+        key,
+      });
+    }
+    if (!isValidKvLabelKey(key)) {
+      throw badRequest(`Invalid label key '${key}'`, {
+        error: "validation_error",
+        code: "validation_error",
+        key,
+      });
+    }
+    if (value === null) {
+      delete next[key];
+      continue;
+    }
+    if (!isValidKvLabelValue(value)) {
+      throw badRequest(`Invalid label value for key '${key}'`, {
+        error: "validation_error",
+        code: "validation_error",
+        key,
+      });
+    }
+    next[key] = value;
+  }
+
+  if (Object.keys(next).length > MAX_ISSUE_KV_LABELS) {
+    throw badRequest(`kvLabels may contain at most ${MAX_ISSUE_KV_LABELS} entries`, {
+      error: "validation_error",
+      code: "validation_error",
+    });
+  }
+
+  return next;
+}
 
 export function visibleIssueCondition(): SQL {
   return and(isNull(issues.hiddenAt), isNull(issues.harnessKind))!;
@@ -73,6 +145,8 @@ export function surfaceScopeCondition(filters?: {
   scope?: IssueScope | string | readonly IssueScope[];
   q?: string;
   issueIds?: string[];
+  channelIds?: string[];
+  kvLabelFilters?: readonly unknown[];
   assigneeUserId?: string;
   touchedByUserId?: string;
   unreadForUserId?: string;
@@ -82,6 +156,12 @@ export function surfaceScopeCondition(filters?: {
     return {
       scopes,
       condition: scopes.length === 1 ? eq(issues.scope, scopes[0]!) : inArray(issues.scope, scopes),
+    };
+  }
+  if (filters?.channelIds !== undefined || (filters?.kvLabelFilters?.length ?? 0) > 0) {
+    return {
+      scopes,
+      condition: and(ne(issues.scope, "chat"), isNull(issues.conversationAgentId))!,
     };
   }
   if (!filters?.q?.trim() && !filters?.issueIds) {

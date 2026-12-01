@@ -8,9 +8,23 @@ const fixtures = vi.hoisted(() => ({ environment: { id: "environment", driver: "
 vi.mock("./environments.js", () => ({ environmentService: () => ({ getById: async () => fixtures.environment, listBoundCompanyIds: async () => fixtures.companies }) }));
 vi.mock("./instance-settings.js", () => ({ instanceSettingsService: () => ({ get: async () => ({ defaultEnvironmentId: fixtures.instanceDefault }) }) }));
 vi.mock("./environment-selection.js", () => ({ assertEnvironmentSelectionForCompany: vi.fn(async () => {}) }));
+const { getByKey } = vi.hoisted(() => ({ getByKey: vi.fn() }));
+vi.mock("./plugin-registry.js", () => ({ pluginRegistryService: () => ({ getByKey }) }));
 const db = { select: () => ({ from: () => ({ where: () => ({ limit: async () => fixtures.agent ? [fixtures.agent] : [] }) }) }) } as unknown as Db;
 beforeEach(() => { fixtures.instanceDefault = "environment"; fixtures.environment = { id: "environment", driver: "plugin" }; fixtures.companies = ["company"]; fixtures.agent = { id: "agent", companyId: "company", adapterType: "paperclip_runner", lifecycleState: "verifying", defaultEnvironmentId: "environment" }; });
 describe("login environment transport target", () => {
+  it("acquires an opted-in plugin login without selecting an agent", async () => {
+    Object.assign(fixtures.environment, { config: { pluginKey: "computers", driverKey: "temporary" } });
+    getByKey.mockResolvedValue({ status: "ready", manifestJson: { environmentDrivers: [
+      { kind: "environment_driver", driverKey: "temporary", supportsLoginPty: true, supportsAgentlessLogin: true },
+    ] } });
+    fixtures.agent = undefined;
+    const input = { companyId: "company", environmentId: "environment", adapterType: "codex_local" };
+    await expect(resolveLoginEnvironmentTarget(db, { ...input, selectComputer: true })).resolves.toEqual({ environment: fixtures.environment, agentId: undefined });
+    await expect(assertLoginEnvironmentTarget(db, input)).resolves.toEqual(fixtures.environment);
+    Object.assign(fixtures.environment, { config: { pluginKey: "computers", driverKey: "persistent" } });
+    await expect(assertLoginEnvironmentTarget(db, input)).rejects.toMatchObject({ status: 400 });
+  });
   it("permits a verifying saved agent on its own computer", async () => { await expect(assertLoginEnvironmentTarget(db, { companyId: "company", environmentId: "environment", agentId: "agent" })).resolves.toEqual(fixtures.environment); });
   it("leaves which adapters a computer signs in to its driver's declared support", async () => { await expect(assertLoginEnvironmentTarget(db, { companyId: "company", environmentId: "environment", agentId: "agent", adapterType: "grok_local" })).resolves.toEqual(fixtures.environment); });
   it("rejects an adapter that has no Paperclip sign-in", async () => { await expect(assertLoginEnvironmentTarget(db, { companyId: "company", environmentId: "environment", agentId: "agent", adapterType: "copilot_runtime" })).rejects.toMatchObject({ status: 400 }); });
