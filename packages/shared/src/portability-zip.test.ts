@@ -31,6 +31,7 @@ interface ZipInput {
   path: string;
   bytes: Uint8Array;
   method?: 0 | 8;
+  crcOverride?: number;
 }
 
 function buildZip(entries: ZipInput[], rootPath: string): Uint8Array {
@@ -42,7 +43,7 @@ function buildZip(entries: ZipInput[], rootPath: string): Uint8Array {
   for (const entry of entries) {
     const method = entry.method ?? 0;
     const fileName = encoder.encode(`${rootPath}/${entry.path}`);
-    const checksum = crc32(entry.bytes);
+    const checksum = entry.crcOverride ?? crc32(entry.bytes);
     const body = method === 8 ? deflateRawSync(Buffer.from(entry.bytes)) : Buffer.from(entry.bytes);
 
     const localHeader = Buffer.alloc(30 + fileName.length);
@@ -305,15 +306,13 @@ describe("readZipArchive", () => {
   it("rejects a deflated entry whose decompressed contents fail the recorded CRC-32 checksum", async () => {
     const original = new TextEncoder().encode("name: Demo\n");
     const replacement = new TextEncoder().encode("name: Xemo\n");
-    const archive = buildZip([{ path: "COMPANY.md", bytes: original, method: 8 }], "paperclip-demo");
-    const corrupted = new Uint8Array(archive);
     const badCrc = (crc32(replacement) ^ 0x1) >>> 0;
-    corrupted[14] = badCrc & 0xff;
-    corrupted[15] = (badCrc >>> 8) & 0xff;
-    corrupted[16] = (badCrc >>> 16) & 0xff;
-    corrupted[17] = (badCrc >>> 24) & 0xff;
+    const archive = buildZip(
+      [{ path: "COMPANY.md", bytes: original, method: 8, crcOverride: badCrc }],
+      "paperclip-demo",
+    );
 
-    await expect(readZipArchive(corrupted)).rejects.toThrow(/CRC-32/i);
+    await expect(readZipArchive(archive)).rejects.toThrow(/CRC-32 mismatch for/i);
   });
 
   it("rejects an archive when the local header CRC-32 and central directory CRC-32 disagree", async () => {
