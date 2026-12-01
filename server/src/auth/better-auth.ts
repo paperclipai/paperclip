@@ -379,7 +379,55 @@ export function createBetterAuthHandler(auth: BetterAuthHandlerTarget): RequestH
   };
 }
 
+const SESSION_TOKEN_COOKIE_SUFFIX = ".session_token";
+
+function cookieName(part: string): string {
+  const eq = part.indexOf("=");
+  return (eq === -1 ? part : part.slice(0, eq)).trim();
+}
+
+/**
+ * A browser can hold two cookies with the same session-token name (for example
+ * a stale one scoped to a parent domain or set before a config change next to
+ * a fresh host-only one). It sends the older one first and Better Auth only
+ * reads the first, so every new sign-in looks signed out. Build one header set
+ * per later duplicate so each can be tried on its own.
+ */
+export function duplicateSessionCookieCandidates(headers: Headers): Headers[] {
+  const cookie = headers.get("cookie");
+  if (!cookie) return [];
+  const parts = cookie.split(";").map((part) => part.trim()).filter(Boolean);
+  const tokenIndexes = parts
+    .map((part, index) => ({ name: cookieName(part), index }))
+    .filter((entry) => entry.name.endsWith(SESSION_TOKEN_COOKIE_SUFFIX))
+    .map((entry) => entry.index);
+  if (tokenIndexes.length < 2) return [];
+  return tokenIndexes.slice(1).map((keep) => {
+    const next = new Headers(headers);
+    next.set(
+      "cookie",
+      parts
+        .filter((part, index) => index === keep || !cookieName(part).endsWith(SESSION_TOKEN_COOKIE_SUFFIX))
+        .join("; "),
+    );
+    return next;
+  });
+}
+
 export async function resolveBetterAuthSessionFromHeaders(
+  auth: BetterAuthSessionResolver,
+  headers: Headers,
+): Promise<BetterAuthSessionResult | null> {
+  const first = await resolveBetterAuthSessionFromExactHeaders(auth, headers);
+  if (first) return first;
+  for (const candidate of duplicateSessionCookieCandidates(headers)) {
+    const resolved = await resolveBetterAuthSessionFromExactHeaders(auth, candidate);
+    if (resolved) return resolved;
+  }
+  return null;
+}
+
+async function resolveBetterAuthSessionFromExactHeaders(
   auth: BetterAuthSessionResolver,
   headers: Headers,
 ): Promise<BetterAuthSessionResult | null> {

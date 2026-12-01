@@ -48,6 +48,13 @@ export function authRoutes(db: Db) {
 
   router.get("/get-session", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
+      // Names only, never values: says whether the browser sent a session
+      // cookie at all, or several with the same name.
+      const cookieNames = (req.header("cookie") ?? "")
+        .split(";")
+        .map((part) => part.split("=")[0]?.trim() ?? "")
+        .filter((name) => name.includes("session"));
+      logger.warn({ sessionCookieNames: cookieNames }, "get-session without a board session");
       throw unauthorized("Board authentication required");
     }
 
