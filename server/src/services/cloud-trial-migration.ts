@@ -295,9 +295,9 @@ export async function migrateCloudTrialAgents(
         });
         if (woke?.id) {
           resumedRunIds.push(woke.id);
+          resumedIssueIds.push(held.id);
+          resumedIssueId ??= held.id;
         }
-        resumedIssueIds.push(held.id);
-        resumedIssueId ??= held.id;
       } catch (err) {
         logger.warn(
           { err, companyId, agentId: targetAgentId, issueId: held.id },
@@ -308,7 +308,6 @@ export async function migrateCloudTrialAgents(
 
     const blocked = await findLatestExhaustedTrialRun(db, companyId, migratedAgentIds);
     if (blocked && (!blocked.issueId || !resumedIssueIds.includes(blocked.issueId))) {
-      resumedIssueId ??= blocked.issueId;
       try {
         const woke = await heartbeatService(db).wakeup(blocked.agentId, {
           source: "on_demand",
@@ -325,9 +324,10 @@ export async function migrateCloudTrialAgents(
         });
         if (woke?.id) {
           resumedRunIds.push(woke.id);
-        }
-        if (blocked.issueId) {
-          resumedIssueIds.push(blocked.issueId);
+          if (blocked.issueId) {
+            resumedIssueIds.push(blocked.issueId);
+            resumedIssueId ??= blocked.issueId;
+          }
         }
       } catch (err) {
         logger.warn(
@@ -345,13 +345,8 @@ export async function migrateCloudTrialAgents(
       status: "migrated",
       gateReason: null,
       llmBlocked: false,
-      heldIssueIds: [],
-      heldIssues: [],
+      heldIssueCount: 0,
       migratedCount: migrated.length,
-      provider: input.provider,
-      resumedRunIds,
-      resumedIssueId,
-      resumedIssueIds,
     },
   });
 

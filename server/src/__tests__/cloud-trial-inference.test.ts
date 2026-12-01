@@ -477,20 +477,34 @@ describe("cloud-trial-inference", () => {
       pauseReason: null,
     };
 
+    const heldActivityIds: string[] = [];
     const fakeDb = {
+      insert: () => ({
+        values: async (val: { entityId?: string }) => {
+          if (val.entityId) heldActivityIds.push(val.entityId);
+        },
+      }),
       select: (selection?: Record<string, unknown>) => ({
         from: () => ({
           where: () => {
             const rows =
               selection && "runtimeConfig" in selection
                 ? [trialAgentRow]
-                : selection && "identifier" in selection && "assigneeAgentId" in selection
-                  ? []
-                  : selection && "errorCode" in selection
-                    ? []
-                    : selection && "id" in selection && Object.keys(selection).length === 1
-                      ? (hasAiConnection ? [{ id: "conn-1" }] : [])
-                      : [settingsRow];
+                : selection && "entityId" in selection
+                  ? heldActivityIds.map((entityId) => ({ entityId }))
+                  : selection && "identifier" in selection && "assigneeAgentId" in selection
+                    ? heldActivityIds.map((id) => ({
+                        id,
+                        identifier: "PAP-1",
+                        title: "Build landing page",
+                        assigneeAgentId: agentId,
+                        createdAt: new Date("2026-01-01T00:00:00.000Z"),
+                      }))
+                    : selection && "errorCode" in selection
+                      ? []
+                      : selection && "id" in selection && Object.keys(selection).length === 1
+                        ? (hasAiConnection ? [{ id: "conn-1" }] : [])
+                        : [settingsRow];
             const result = Promise.resolve(rows) as Promise<unknown[]> & {
               limit: () => Promise<unknown[]>;
               orderBy: () => { limit: () => Promise<unknown[]> };
@@ -541,10 +555,13 @@ describe("cloud-trial-inference", () => {
         payload: expect.objectContaining({
           gateReason: "work_requires_model",
           llmBlocked: true,
-          heldIssueIds: [issueId],
+          heldIssueCount: 1,
         }),
       }),
     );
+    // Live event payload must remain content-free (no private issue titles/ids).
+    expect(liveEvents[0]?.payload).not.toHaveProperty("heldIssues");
+    expect(liveEvents[0]?.payload).not.toHaveProperty("issueId");
 
     const gated = await controller.getCompanyStatus(fakeDb, companyId);
     expect(gated.gateReason).toBe("work_requires_model");
@@ -624,13 +641,15 @@ describe("cloud-trial-inference", () => {
             const rows =
               selection && "runtimeConfig" in selection
                 ? [trialAgentRow]
-                : selection && "identifier" in selection && "assigneeAgentId" in selection
-                  ? [dbHeldIssueRow]
-                  : selection && "errorCode" in selection
-                    ? []
-                    : selection && "id" in selection && Object.keys(selection).length === 1
+                : selection && "entityId" in selection
+                  ? [{ entityId: heldIssueId }]
+                  : selection && "identifier" in selection && "assigneeAgentId" in selection
+                    ? [dbHeldIssueRow]
+                    : selection && "errorCode" in selection
                       ? []
-                      : [settingsRow];
+                      : selection && "id" in selection && Object.keys(selection).length === 1
+                        ? []
+                        : [settingsRow];
             const result = Promise.resolve(rows) as Promise<unknown[]> & {
               limit: () => Promise<unknown[]>;
               orderBy: () => { limit: () => Promise<unknown[]> };

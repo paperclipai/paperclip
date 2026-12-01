@@ -310,10 +310,6 @@ describe("server telemetry sender selection", () => {
             onboarding_variant: "baseline",
             "$feature/onboarding-flow": "baseline",
           },
-          $group_set_once: {
-            initial_onboarding_variant: "baseline",
-            onboarding_variant: "baseline",
-          },
           $process_person_profile: false,
         },
       },

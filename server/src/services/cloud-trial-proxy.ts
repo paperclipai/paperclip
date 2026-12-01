@@ -4,7 +4,10 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import type { Db } from "@paperclipai/db";
-import { CLOUD_TRIAL_EXHAUSTED_ERROR_CODE } from "@paperclipai/shared";
+import {
+  CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
+  CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
+} from "@paperclipai/shared";
 import { OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/shared/openrouter-attribution";
 import { unprocessable } from "../errors.js";
 import {
@@ -198,6 +201,21 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
               code === "proxy_token_not_found_on_instance"
                 ? "Trial proxy token is no longer active on this server instance"
                 : "Invalid or expired trial proxy token",
+          },
+        }),
+      );
+      return;
+    }
+
+    if (keyStore.getGateReason(tokenRecord.companyId) === "work_requires_model") {
+      activeRunTokens.delete(tokenRecord.token);
+      res.statusCode = 402;
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          error: {
+            code: CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
+            message: "Connect a model provider to run tasks and continue chatting.",
           },
         }),
       );

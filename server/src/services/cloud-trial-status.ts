@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, inArray, isNull, ne, notInArray } from "drizzle-orm";
 import {
+  activityLog,
   agents,
   heartbeatRuns,
   issues,
@@ -45,6 +46,23 @@ const EXHAUSTION_ERROR_CODES = new Set([
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   "native_provider_usage_limit",
 ]);
+
+export const CLOUD_TRIAL_WORK_GATE_NON_EXECUTABLE_STATUSES = [
+  "backlog",
+  "in_review",
+  "done",
+  "cancelled",
+] as const;
+
+const CLOUD_TRIAL_WORK_GATE_NON_EXECUTABLE_STATUS_SET = new Set<string>(
+  CLOUD_TRIAL_WORK_GATE_NON_EXECUTABLE_STATUSES,
+);
+
+export function isCloudTrialWorkGateExecutableStatus(status?: string | null): boolean {
+  return Boolean(status && !CLOUD_TRIAL_WORK_GATE_NON_EXECUTABLE_STATUS_SET.has(status));
+}
+
+export const CLOUD_TRIAL_ISSUE_HELD_ACTIVITY_ACTION = "cloud_trial.issue_held" as const;
 
 export const CLOUD_TRIAL_WORK_GATE_EXEMPT_ORIGIN_KINDS = [
   "onboarding_first_task",
@@ -264,6 +282,30 @@ export async function holdIssueForCloudTrialWorkGate(
   const gateReason: CloudTrialGateReason =
     cached?.status === "exhausted" ? "exhausted" : "work_requires_model";
 
+  if (newlyHeld) {
+    // Persist an explicit held marker in activityLog so DB hydration only
+    // reconstructs genuinely held issues (never arbitrary open legacy issues).
+    try {
+      await db.insert(activityLog).values({
+        companyId,
+        actorType: "system",
+        actorId: "cloud_trial_work_gate",
+        action: CLOUD_TRIAL_ISSUE_HELD_ACTIVITY_ACTION,
+        entityType: "issue",
+        entityId: issue.id,
+        details: {
+          gateReason,
+          assigneeAgentId: issue.assigneeAgentId,
+        },
+      });
+    } catch {
+      // Best-effort persistence for minimal mock DBs in unit tests.
+    }
+  }
+
+  // Keep the broadcast payload content-free (no private issue titles/ids);
+  // clients refetch `/api/companies/:companyId/cloud-inference/status` which
+  // enforces per-actor issue readability.
   publishLiveEvent({
     companyId,
     type: "cloud_trial.status.updated",
@@ -271,9 +313,7 @@ export async function holdIssueForCloudTrialWorkGate(
       status: cached?.status ?? "active",
       gateReason,
       llmBlocked: true,
-      heldIssueIds,
-      heldIssues,
-      issueId: issue.id,
+      heldIssueCount: heldIssueIds.length,
     },
   });
 
@@ -293,14 +333,32 @@ export async function holdIssueForCloudTrialWorkGate(
 }
 
 /**
- * Queries open, non-chat, non-onboarding, non-system issues for a company so
- * held subtasks survive Cloud stack sleep/wake or process restarts without
- * requiring a separate schema migration.
+ * Queries open, executable issues that carry an explicit `cloud_trial.issue_held`
+ * marker in `activityLog` so held subtasks survive Cloud stack sleep/wake or
+ * process restarts without matching arbitrary open legacy issues or parked/closed
+ * tasks (`backlog`, `in_review`, `done`, `cancelled`).
  */
 export async function findHeldTrialIssuesFromDb(
   db: Db,
   companyId: string,
 ): Promise<CloudTrialHeldIssueSummary[]> {
+  const heldActivityRows = await db
+    .select({
+      entityId: activityLog.entityId,
+    })
+    .from(activityLog)
+    .where(
+      and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        eq(activityLog.action, CLOUD_TRIAL_ISSUE_HELD_ACTIVITY_ACTION),
+      ),
+    )
+    .limit(200);
+
+  const heldIds = Array.from(new Set(heldActivityRows.map((row) => row.entityId)));
+  if (heldIds.length === 0) return [];
+
   const rows = await db
     .select({
       id: issues.id,
@@ -313,9 +371,10 @@ export async function findHeldTrialIssuesFromDb(
     .where(
       and(
         eq(issues.companyId, companyId),
+        inArray(issues.id, heldIds),
         isNull(issues.conversationAgentId),
         isNull(issues.hiddenAt),
-        notInArray(issues.status, ["done", "cancelled"]),
+        notInArray(issues.status, [...CLOUD_TRIAL_WORK_GATE_NON_EXECUTABLE_STATUSES]),
         notInArray(issues.originKind, [...CLOUD_TRIAL_WORK_GATE_EXEMPT_ORIGIN_KINDS]),
       ),
     )
@@ -333,8 +392,8 @@ export async function findHeldTrialIssuesFromDb(
 
 /**
  * Resolves the active held issues for a company, hydrating from Postgres when
- * the company is on trial-only inference so the `work_requires_model` gate and
- * post-connect auto-resume survive Cloud stack sleep/wake restarts.
+ * the company is on trial-only inference and pruning any stale in-memory holds
+ * whose issues have moved to a non-executable/terminal status in DB.
  */
 export async function resolveHeldTrialIssues(
   db: Db,
@@ -362,6 +421,7 @@ export async function resolveHeldTrialIssues(
     existingAiConnection = undefined;
   }
   if (existingAiConnection) {
+    keyStore.clearHeldIssues(companyId);
     return [];
   }
 
@@ -376,17 +436,105 @@ export async function resolveHeldTrialIssues(
     return inMemory;
   }
 
-  const merged = new Map<string, CloudTrialHeldIssueSummary>();
-  for (const item of fromDb) {
-    merged.set(item.id, item);
-    keyStore.holdIssue(companyId, item);
+  // If DB returned authoritative held issues (or confirmed in-memory entries
+  // were closed/parked), sync keyStore with DB. When `fromDb` is empty but
+  // `inMemory` is non-empty, verify whether those in-memory IDs are still open
+  // executable issues in DB (handles unit tests where activityLog insert is mocked).
+  if (fromDb.length > 0) {
+    const dbIds = new Set(fromDb.map((item) => item.id));
+    for (const stale of inMemory) {
+      if (!dbIds.has(stale.id)) {
+        keyStore.removeHeldIssue(companyId, stale.id);
+      }
+    }
+    for (const item of fromDb) {
+      keyStore.holdIssue(companyId, item);
+    }
+    return fromDb;
   }
-  for (const item of inMemory) {
-    if (!merged.has(item.id)) {
-      merged.set(item.id, item);
+
+  if (inMemory.length > 0) {
+    try {
+      const stillOpen = await db
+        .select({ id: issues.id })
+        .from(issues)
+        .where(
+          and(
+            eq(issues.companyId, companyId),
+            inArray(issues.id, inMemory.map((item) => item.id)),
+            isNull(issues.hiddenAt),
+            notInArray(issues.status, [...CLOUD_TRIAL_WORK_GATE_NON_EXECUTABLE_STATUSES]),
+          ),
+        );
+      const openIds = new Set(stillOpen.map((row) => row.id));
+      for (const item of inMemory) {
+        if (!openIds.has(item.id)) {
+          keyStore.removeHeldIssue(companyId, item.id);
+        }
+      }
+      return keyStore.getHeldIssues(companyId);
+    } catch {
+      return inMemory;
     }
   }
-  return Array.from(merged.values());
+
+  return [];
+}
+
+/**
+ * Filters held issue summaries to only those readable by `actor` (fail-closed)
+ * so private task titles and identifiers never leak to other company members,
+ * while preserving the company-wide `gateReason` and `llmBlocked` state.
+ */
+async function filterReadableHeldIssues(
+  db: Db,
+  companyId: string,
+  heldIssues: CloudTrialHeldIssueSummary[],
+  actor?: AuthorizationActor,
+): Promise<CloudTrialHeldIssueSummary[]> {
+  if (heldIssues.length === 0 || !actor || actor.isInstanceAdmin) {
+    return heldIssues;
+  }
+  try {
+    const rows = await db
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        projectId: issues.projectId,
+        parentId: issues.parentId,
+        assigneeAgentId: issues.assigneeAgentId,
+        assigneeUserId: issues.assigneeUserId,
+        status: issues.status,
+      })
+      .from(issues)
+      .where(
+        and(
+          eq(issues.companyId, companyId),
+          inArray(issues.id, heldIssues.map((h) => h.id)),
+        ),
+      );
+    if (rows.length === 0) return [];
+    const decisions = await accessService(db).decideReads(
+      actor,
+      rows.map((row) => ({
+        type: "issue" as const,
+        companyId: row.companyId,
+        issueId: row.id,
+        projectId: row.projectId,
+        parentIssueId: row.parentId,
+        assigneeAgentId: row.assigneeAgentId,
+        assigneeUserId: row.assigneeUserId,
+        status: row.status,
+      })),
+    );
+    const readableIds = new Set<string>();
+    rows.forEach((row, index) => {
+      if (decisions[index]?.allowed) readableIds.add(row.id);
+    });
+    return heldIssues.filter((item) => readableIds.has(item.id));
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -579,7 +727,8 @@ export async function getCompanyCloudTrialStatus(
   }
 
   const blockedRun = await findLatestExhaustedTrialRun(db, companyId, trialAgentIds);
-  const heldIssues = await resolveHeldTrialIssues(db, companyId, keyStore, trialAgentIds.length > 0);
+  const allHeldIssues = await resolveHeldTrialIssues(db, companyId, keyStore, trialAgentIds.length > 0);
+  const heldIssues = await filterReadableHeldIssues(db, companyId, allHeldIssues, options.actor);
   const heldIssueIds = heldIssues.map((h) => h.id);
 
   if (!enabled) {
@@ -641,7 +790,7 @@ export async function getCompanyCloudTrialStatus(
       ? null
       : effectiveStatus === "exhausted"
         ? "exhausted"
-        : heldIssues.length > 0
+        : allHeldIssues.length > 0
           ? "work_requires_model"
           : null;
 
