@@ -1,10 +1,15 @@
 import { DEFAULT_JSON_BODY_LIMIT } from "../http/body-limits.js";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { entityKind } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+import {
+  getResolvedCloudTrialInferenceEnabled,
+  resetResolvedCloudTrialInferenceEnabledForTests,
+} from "../services/cloud-posthog-cohort.js";
 
 const mockAssertAgentsReadyForEnvironmentChange = vi.hoisted(() => vi.fn(async () => {}));
 const mockInstanceSettingsService = vi.hoisted(() => ({
@@ -319,52 +324,63 @@ describe("instance settings routes", () => {
   });
 
   it("commits no experimental settings or audit publications when a company's audit write fails", async () => {
+    resetResolvedCloudTrialInferenceEnabledForTests();
     const { instanceSettingsService } = await vi.importActual<typeof import("../services/instance-settings.js")>(
       "../services/instance-settings.js",
     );
-    let committedExperimental = { enableStatusCards: false };
+    let committedExperimental: { enableStatusCards: boolean; enableCloudTrialInference?: boolean } = { enableStatusCards: false };
     let committedAuditCompanies: string[] = [];
     const buildRunner = (
-      state: () => { experimental: { enableStatusCards: boolean }; auditCompanies: string[] },
-      writeState: (next: { experimental: { enableStatusCards: boolean } }) => void,
-    ) => ({
-      select: () => ({
-        from: (table: unknown) => {
-          const isCompanies = table && typeof table === "object" && "issuePrefix" in table;
-          if (isCompanies) {
-            return Promise.resolve([{ id: "company-1" }, { id: "company-2" }]);
-          }
-          return {
-            where: async () => [{ id: "instance-settings-1", experimental: state().experimental }],
-          };
-        },
-      }),
-      update: () => ({
-        set: (values: { experimental: { enableStatusCards: boolean } }) => ({
-          where: () => ({
-            returning: async () => {
-              writeState({ experimental: { ...values.experimental } });
-              return [{
-                id: "instance-settings-1",
-                defaultEnvironmentId: null,
-                general: {},
-                experimental: { ...values.experimental },
-                createdAt: new Date("2026-06-20T00:00:00.000Z"),
-                updatedAt: new Date("2026-06-20T01:00:00.000Z"),
-              }];
-            },
+      state: () => { experimental: { enableStatusCards: boolean; enableCloudTrialInference?: boolean }; auditCompanies: string[] },
+      writeState: (next: { experimental: { enableStatusCards: boolean; enableCloudTrialInference?: boolean } }) => void,
+      asTransaction = false,
+    ) => {
+      const runner = {
+        select: () => ({
+          from: (table: unknown) => {
+            const isCompanies = table && typeof table === "object" && "issuePrefix" in table;
+            if (isCompanies) {
+              return Promise.resolve([{ id: "company-1" }, { id: "company-2" }]);
+            }
+            return {
+              where: async () => [{ id: "instance-settings-1", experimental: state().experimental }],
+            };
+          },
+        }),
+        update: () => ({
+          set: (values: { experimental: { enableStatusCards: boolean; enableCloudTrialInference?: boolean } }) => ({
+            where: () => ({
+              returning: async () => {
+                writeState({ experimental: { ...values.experimental } });
+                return [{
+                  id: "instance-settings-1",
+                  defaultEnvironmentId: null,
+                  general: {},
+                  experimental: { ...values.experimental },
+                  createdAt: new Date("2026-06-20T00:00:00.000Z"),
+                  updatedAt: new Date("2026-06-20T01:00:00.000Z"),
+                }];
+              },
+            }),
           }),
         }),
-      }),
-      insert: () => ({
-        values: () => ({
-          onConflictDoUpdate: () => ({
-            returning: async () => [],
+        insert: () => ({
+          values: () => ({
+            onConflictDoUpdate: () => ({
+              returning: async () => [],
+            }),
           }),
         }),
-      }),
-      transaction: async (fn: (innerTx: unknown) => Promise<unknown>) => fn(buildRunner(state, writeState)),
-    });
+        transaction: async (fn: (innerTx: unknown) => Promise<unknown>) => fn(buildRunner(state, writeState, true)),
+      };
+      if (asTransaction) {
+        class FakePgTransaction {
+          static [entityKind] = "PgTransaction";
+        }
+        Object.setPrototypeOf(runner, FakePgTransaction.prototype);
+      }
+      return runner;
+    };
     const rootRunner = buildRunner(
       () => ({ experimental: committedExperimental, auditCompanies: committedAuditCompanies }),
       (next) => {
@@ -375,7 +391,7 @@ describe("instance settings routes", () => {
     (mockDb as Record<string, unknown>).update = rootRunner.update;
     (mockDb as Record<string, unknown>).insert = rootRunner.insert;
     let currentTx: unknown = null;
-    let activeStaging: { experimental: { enableStatusCards: boolean }; auditCompanies: string[] } | null = null;
+    let activeStaging: { experimental: { enableStatusCards: boolean; enableCloudTrialInference?: boolean }; auditCompanies: string[] } | null = null;
     mockDb.transaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => {
       const staging = {
         experimental: { ...committedExperimental },
@@ -387,6 +403,7 @@ describe("instance settings routes", () => {
         (next) => {
           staging.experimental = { ...next.experimental };
         },
+        true,
       );
       currentTx = txRunner;
       try {
@@ -418,13 +435,14 @@ describe("instance settings routes", () => {
       const app = await createApp(localAdminActor());
       const res = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableStatusCards: true });
+        .send({ enableStatusCards: true, enableCloudTrialInference: true });
 
       expect(res.status).toBeGreaterThanOrEqual(500);
       expect(mockDb.transaction).toHaveBeenCalledTimes(1);
       expect(currentTx).not.toBeNull();
       expect(committedExperimental.enableStatusCards).toBe(false);
       expect(committedAuditCompanies).toEqual([]);
+      expect(getResolvedCloudTrialInferenceEnabled()).toBeNull();
       expect(mockPublishActivity).not.toHaveBeenCalled();
     } finally {
       delete (mockDb as Record<string, unknown>).update;
