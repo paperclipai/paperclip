@@ -72,8 +72,15 @@ export async function workspaceArchive(input: {
         GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined, GIT_CONFIG_PARAMETERS: undefined, GIT_CONFIG_COUNT: "0", GIT_TEMPLATE_DIR: undefined,
         GIT_AUTHOR_NAME: "Paperclip", GIT_COMMITTER_NAME: "Paperclip", GIT_AUTHOR_EMAIL: "workspace@paperclip.invalid", GIT_COMMITTER_EMAIL: "workspace@paperclip.invalid",
         GIT_AUTHOR_DATE: "@0 +0000", GIT_COMMITTER_DATE: "@0 +0000", GIT_NO_LAZY_FETCH: "1" },
-    }, (error, stdout) => error ? reject(error) : resolve(stdout));
-    if (stdin !== undefined) command.stdin?.end(stdin);
+    }, (error, stdout) => error ? reject(error) : inputError ? reject(inputError) : resolve(stdout));
+    // Git can exit before it reads all of its input, for example when it
+    // rejects a ref update. The write then fails with EPIPE. Report git's own
+    // failure; the input error matters only if git claims success.
+    let inputError: Error | undefined;
+    if (stdin !== undefined) {
+      command.stdin?.on("error", error => { inputError = error; });
+      command.stdin?.end(stdin);
+    }
   });
   const portableRemoteUrl = (value: string) => {
     if (!value || /[\u0000-\x20\u007f\\]/u.test(value)) return false;
