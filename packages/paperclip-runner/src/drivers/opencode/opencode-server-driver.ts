@@ -28,6 +28,12 @@ import { parseOpenCodeReasoningMode, type OpenCodeReasoningMode } from "./reason
 import { attributeUnsupportedToolMedia } from "./tool-media-attribution.js";
 import { createUpstreamServedTap, type UpstreamServed } from "./upstream-served.js";
 import { openCodeProviderFailure } from "./provider-failure.js";
+import {
+  startOpenCodeMemoryKillProbe,
+  type OpenCodeMemoryKillEvidence,
+  type OpenCodeMemoryKillProbe,
+  type OpenCodeMemoryKillProbePaths,
+} from "./memory-kill-evidence.js";
 import { createOpenCodeCompanyObservability } from "./company-observability.js";
 import { startOpenCodePerformanceDiagnostics } from "./performance-diagnostics.js";
 import { PROVIDER_PERFORMANCE_ENV } from "../../contracts/provider-performance.js";
@@ -227,6 +233,11 @@ export interface OpenCodeServerDriverOptions {
   }) => Promise<void>;
   /** Keep false when an outer supervisor already owns the process group. */
   isolateProcessGroup?: boolean;
+  /**
+   * Where to read kernel OOM evidence for a killed OpenCode server. Defaults
+   * to the host's cgroup v2 and proc mounts on Linux; false disables it.
+   */
+  memoryKillProbe?: OpenCodeMemoryKillProbePaths | false;
   onDiagnostic?: (message: string) => void;
   fetch?: typeof globalThis.fetch;
   now?: () => Date;
@@ -238,6 +249,7 @@ interface OpenCodeRuntime {
   version: string;
   permissionMode: "allow" | "ask" | "deny";
   process: ChildProcess;
+  memoryKillProbe: OpenCodeMemoryKillProbe | null;
   bridge: OpenCodeMcpBridge;
   trace: ProviderTraceFileSink | null;
   sensitiveValues: readonly string[];
@@ -379,6 +391,7 @@ export class OpenCodeServerDriver implements HarnessDriver {
         reason: redact(String(error), [
           this.#options.environment?.OPENROUTER_API_KEY,
           this.#options.environment?.PAPERCLIP_AI_PROVIDER_KEY,
+          this.#options.environment?.PAPERCLIP_OPENROUTER_PROXY_TOKEN,
         ]),
       };
     }
@@ -1739,7 +1752,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         if (attempts > 3) {
           await this.#completionSettlement;
           if (this.#closed) return;
-          const failure = await openCodeEventStreamFailure(error, this.#runtime.process);
+          const failure = await openCodeEventStreamFailure(error, this.#runtime.process, this.#runtime.memoryKillProbe);
           if (this.#closed) return;
           this.#emit("harness.diagnostic", {
             code: "opencode_sse_failed",
@@ -2739,6 +2752,7 @@ async function startRuntime(input: {
     bridge.secret,
     providerEnvironment.OPENROUTER_API_KEY,
     providerEnvironment.PAPERCLIP_AI_PROVIDER_KEY,
+    providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN,
   ].filter((value): value is string => Boolean(value));
   input.trace?.addSensitiveValues(sensitiveValues);
   // Configured secrets must never reach OpenCode's captured tool output, its
@@ -2770,7 +2784,12 @@ async function startRuntime(input: {
   const [modelProvider, ...modelIdParts] = input.options.model.split("/");
   const providerModelId = modelIdParts.join("/");
   const providerRoute = modelProvider === "openrouter"
-    ? { baseUrl: "https://openrouter.ai/api/v1", key: providerEnvironment.OPENROUTER_API_KEY ?? "" }
+    ? providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL
+      ? {
+          baseUrl: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL,
+          key: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN ?? "",
+        }
+      : { baseUrl: "https://openrouter.ai/api/v1", key: providerEnvironment.OPENROUTER_API_KEY ?? "" }
     : modelProvider === "paperclip" && input.options.environment?.PAPERCLIP_AI_PROVIDER_URL
       ? { baseUrl: input.options.environment.PAPERCLIP_AI_PROVIDER_URL, key: input.options.environment.PAPERCLIP_AI_PROVIDER_KEY ?? "" }
       : null;
@@ -2959,6 +2978,13 @@ async function startRuntime(input: {
             : child.pid,
         startedAt: new Date().toISOString(),
       });
+    // Record the cgroup's OOM kill count before OpenCode can do any work, so a
+    // later SIGKILL can be attributed to the kernel's memory limit or not.
+    const memoryKillPaths = input.options.memoryKillProbe;
+    const memoryKillProbe = child.pid && memoryKillPaths !== false
+      && (memoryKillPaths !== undefined || globalThis.process.platform === "linux")
+      ? startOpenCodeMemoryKillProbe(child.pid, memoryKillPaths)
+      : null;
     const baseUrl = `http://127.0.0.1:${port}`;
     const health = await waitForHealth(
       baseUrl,
@@ -2986,6 +3012,7 @@ async function startRuntime(input: {
       version,
       permissionMode: input.options.permissionMode ?? "allow",
       process: child,
+      memoryKillProbe,
       bridge,
       trace: input.trace,
       sensitiveValues,
@@ -3597,7 +3624,7 @@ async function waitForExit(
 }
 
 /** Closed vocabulary for a lost OpenCode event stream. Never provider text. */
-export interface OpenCodeEventStreamFailure {
+export interface OpenCodeEventStreamFailure extends Partial<OpenCodeMemoryKillEvidence> {
   kind: "server_exited" | "connection_failed" | "http_error" | "stream_closed" | "stream_error";
   exitCode?: number;
   signal?: string;
@@ -3623,6 +3650,7 @@ function connectionErrorCode(error: unknown): string | undefined {
 async function openCodeEventStreamFailure(
   error: unknown,
   process: ChildProcess,
+  memoryKillProbe: OpenCodeMemoryKillProbe | null = null,
 ): Promise<OpenCodeEventStreamFailure> {
   const connectionError = connectionErrorCode(error);
   // A refused or reset connection usually means `opencode serve` has died.
@@ -3634,6 +3662,8 @@ async function openCodeEventStreamFailure(
       ...(process.exitCode !== null ? { exitCode: process.exitCode } : {}),
       ...(process.signalCode !== null && process.signalCode in osConstants.signals ? { signal: process.signalCode } : {}),
       ...(connectionError ? { connectionError } : {}),
+      // Only a signal death can be a kernel OOM kill; say whether it was one.
+      ...(process.signalCode !== null ? memoryKillProbe?.evidence() ?? {} : {}),
     };
   }
   const httpStatus = record(error).httpStatus;

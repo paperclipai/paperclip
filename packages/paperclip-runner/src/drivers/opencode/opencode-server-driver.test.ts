@@ -3742,13 +3742,25 @@ describe("OpenCodeServerDriver", () => {
     const opened = new Promise<void>(resolve => { streamOpened = resolve; });
     let serverPid: number | undefined;
     let eventRequests = 0;
+    // A fake cgroup v2 tree: the kernel records the kill as a new oom_kill.
+    const procRoot = join(root, "proc");
+    const cgroupRoot = join(root, "cgroup");
+    const memoryEvents = (oomKills: number) => `oom 0\noom_kill ${oomKills}\n`;
     const refused = () => new TypeError("fetch failed", {
       cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1"), { code: "ECONNREFUSED" }),
     });
     const driver = new OpenCodeServerDriver({
       model: "openrouter/deepseek/deepseek-v4-flash-0731", runtimeDirectory: root, command: fixture,
       environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" },
-      onSpawn: async ({ pid }) => { serverPid = pid; },
+      memoryKillProbe: { procRoot, cgroupRoot },
+      onSpawn: async ({ pid }) => {
+        serverPid = pid;
+        await mkdir(join(procRoot, String(pid)), { recursive: true });
+        await mkdir(join(cgroupRoot, "init.scope"), { recursive: true });
+        await writeFile(join(procRoot, String(pid), "cgroup"), "0::/init.scope\n");
+        await writeFile(join(cgroupRoot, "memory.max"), "8589934592\n");
+        await writeFile(join(cgroupRoot, "init.scope", "memory.events"), memoryEvents(0));
+      },
       // Own the event stream so the fixture cannot finish the turn on its own,
       // then report the refused reconnects a dead server produces.
       fetch: async (input, init) => {
@@ -3764,6 +3776,7 @@ describe("OpenCodeServerDriver", () => {
       const events = collectTurnEvents(session.events());
       const turn = await session.startTurn({ message: { role: "user", text: "install dependencies" } });
       await opened;
+      await writeFile(join(cgroupRoot, "init.scope", "memory.events"), memoryEvents(1));
       process.kill(serverPid!, "SIGKILL");
       stream.error(refused());
       const observed = await events;
@@ -3776,12 +3789,15 @@ describe("OpenCodeServerDriver", () => {
           providerTerminalObserved: false,
           error: {
             code: "opencode_server_exited",
-            opencodeFailure: { kind: "server_exited", signal: "SIGKILL", connectionError: "ECONNREFUSED" },
+            opencodeFailure: { kind: "server_exited", signal: "SIGKILL", connectionError: "ECONNREFUSED", memoryKill: "observed" },
           },
         },
       });
       const diagnostic = observed.find(event => event.eventType === "harness.diagnostic" && event.payload.code === "opencode_sse_failed");
-      expect(diagnostic?.payload.failure).toEqual({ kind: "server_exited", signal: "SIGKILL", connectionError: "ECONNREFUSED" });
+      expect(diagnostic?.payload.failure).toEqual({
+        kind: "server_exited", signal: "SIGKILL", connectionError: "ECONNREFUSED",
+        memoryKill: "observed", memoryLimitBytes: 8_589_934_592,
+      });
       expect(eventRequests).toBe(4);
     } finally {
       await session.close({ reason: "test complete" });
