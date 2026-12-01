@@ -248,8 +248,11 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
 
   // 3. Task-level schemaBlocks or description ONLY when explicitly written by this run (or promoted),
   //    never from requester-seeded prompt examples or pre-existing task fields.
-  const runIssueUpdates = await db
-    .select({ details: activityLog.details })
+  const [runFieldEdits] = await db
+    .select({
+      updatedSchemaBlocks: sql<boolean>`coalesce(bool_or(jsonb_typeof(${activityLog.details}) = 'object' and ((${activityLog.details} ? 'schemaBlocks') or (jsonb_typeof(${activityLog.details}->'changes') = 'object' and (${activityLog.details}->'changes' ? 'schemaBlocks')))), false)`,
+      updatedDescription: sql<boolean>`coalesce(bool_or(jsonb_typeof(${activityLog.details}) = 'object' and ((${activityLog.details} ? 'description') or (jsonb_typeof(${activityLog.details}->'changes') = 'object' and (${activityLog.details}->'changes' ? 'description')))), false)`,
+    })
     .from(activityLog)
     .where(
       and(
@@ -259,14 +262,9 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
         eq(activityLog.action, "issue.updated"),
         eq(activityLog.runId, binding.runId),
       ),
-    )
-    .limit(20);
-  const runUpdatedSchemaBlocks = runIssueUpdates.some(
-    (entry) => isPlainRecord(entry.details) && "schemaBlocks" in entry.details,
-  );
-  const runUpdatedDescription = runIssueUpdates.some(
-    (entry) => isPlainRecord(entry.details) && "description" in entry.details,
-  );
+    );
+  const runUpdatedSchemaBlocks = Boolean(runFieldEdits?.updatedSchemaBlocks);
+  const runUpdatedDescription = Boolean(runFieldEdits?.updatedDescription);
   const issuePromoted = issueRow.sourceTrust?.disposition === "promoted";
   if (hideQuarantined && isLowTrustQuarantined(issueRow.sourceTrust)) {
     if (

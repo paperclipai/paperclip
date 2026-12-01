@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, approvals, companies, companySchemas, createDb, documentRevisions, executionWorkspaces, executionWorkspaceRepositories, heartbeatRunEvents, heartbeatRuns, issueComments, issueExecutionDecisions, issues, issueApprovals, issueThreadInteractions, issueTreeHolds, issueDocuments, issueWorkProducts } from "@paperclipai/db";
+import { activityLog, agents, approvals, companies, companySchemas, createDb, documentRevisions, executionWorkspaces, executionWorkspaceRepositories, heartbeatRunEvents, heartbeatRuns, issueComments, issueExecutionDecisions, issues, issueApprovals, issueThreadInteractions, issueTreeHolds, issueDocuments, issueWorkProducts } from "@paperclipai/db";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import type { PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
 import { documentService } from "../documents.js";
@@ -684,6 +684,35 @@ describe("native final-response feedback", () => {
     await expect(nativeCompletionFeedback(db, value.runId, done)).rejects.toThrow(
       /deploy-summary@1[\s\S]*report_progress/,
     );
+    // When this run actually records an issue.updated description edit (even alongside >20 other updates), it counts
+    await db.insert(activityLog).values([
+      {
+        companyId: value.companyId,
+        actorType: "agent",
+        actorId: value.agentId,
+        agentId: value.agentId,
+        runId: value.runId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: value.issueId,
+        details: { description: "updated by run" },
+      },
+      ...Array.from({ length: 25 }, (_, idx) => ({
+        companyId: value.companyId,
+        actorType: "agent" as const,
+        actorId: value.agentId,
+        agentId: value.agentId,
+        runId: value.runId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: value.issueId,
+        details: { priority: idx % 2 === 0 ? "high" : "medium" },
+      })),
+    ]);
+    await expect(nativeCompletionFeedback(db, value.runId, done)).resolves.toContain(
+      "Completion report accepted",
+    );
+    await db.delete(activityLog).where(eq(activityLog.entityId, value.issueId));
     await db.update(issues).set({ description: null }).where(eq(issues.id, value.issueId));
 
     const priorRunId = randomUUID();
