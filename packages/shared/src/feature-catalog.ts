@@ -308,6 +308,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableSliteIntegration: {
+    title: "Slite integration",
+    description: "Allow direct Slite calls and Slite actions in Composio tool batches.",
+    tier: "preference",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableBetaSkills: {
     title: "Beta skills",
     description: "Allow agents to pin beta releases of the Paperclip core skill.",
