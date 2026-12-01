@@ -63,6 +63,55 @@ describe("startBrowserTracingController", () => {
     }));
   }
 
+  it("measures hard and client loads for warnings without loading the tracing SDK", async () => {
+    setVisibility("visible");
+    window.history.replaceState(null, "", "/PAP/issues");
+    const onMeasurement = vi.fn();
+    const loadSdk = recordingSdk([]);
+    const now = vi.spyOn(performance, "now").mockReturnValue(5_000);
+    const controller = startBrowserTracingController(null, {
+      queryClient: new QueryClient(),
+      initialPathname: "/PAP/issues",
+      initialRouteTemplate: "/:companyPrefix/issues",
+      onMeasurement,
+      loadSdk,
+    })!;
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(onMeasurement).toHaveBeenNthCalledWith(1, expect.objectContaining({
+        loadType: "hard", startTime: 0, endTime: 5_000, outcome: "ready",
+      }));
+      now.mockReturnValue(6_000);
+      window.history.pushState(null, "", "/PAP/issues/PAP-1");
+      now.mockReturnValue(11_000);
+      controller.onLocationCommitted("/PAP/issues/PAP-1", "PUSH", "/:companyPrefix/issues/:id");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(onMeasurement).toHaveBeenNthCalledWith(2, expect.objectContaining({
+        loadType: "client", startTime: 6_000, endTime: 11_000, outcome: "ready", routeTemplate: "/:companyPrefix/issues/:id",
+      }));
+      expect(loadSdk).not.toHaveBeenCalled();
+    } finally {
+      controller.stop();
+      window.history.replaceState(null, "", "/");
+    }
+  });
+
+  it("reports a foreground hard load that already passed its deadline at activation", () => {
+    setVisibility("visible");
+    vi.spyOn(performance, "now").mockReturnValue(40_000);
+    const onMeasurement = vi.fn();
+    const controller = startBrowserTracingController(null, {
+      queryClient: hangingQueryClient(),
+      initialPathname: "/PAP/issues",
+      initialRouteTemplate: "/:companyPrefix/issues",
+      onMeasurement,
+    });
+    expect(onMeasurement).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      loadType: "hard", startTime: 0, endTime: 30_000, suspended: false, outcome: "timeout",
+    }));
+    controller?.stop();
+  });
+
   it("ends a hard load in a background tab as hidden instead of a 30 s timeout", async () => {
     setVisibility("hidden");
     const ended: PageLoadMeasurement[] = [];

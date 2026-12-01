@@ -1,9 +1,9 @@
 // Measures how long each page takes to load, for hard loads and client-side
-// navigations, and hands finished measurements to the tracing SDK once it has
-// loaded. The definitions live in doc/browser-performance-tracing.md.
+// navigations, and hands finished measurements to enabled reporters.
+// The definitions live in doc/browser-performance-tracing.md.
 //
 // This module is in the main bundle and imports no OpenTelemetry code. It runs
-// only when browser tracing is active for this page session.
+// only when performance tracing or slow page warnings are enabled.
 //
 // A measurement ends at the first animation frame, observed on
 // `stableFrames` consecutive frames, in which:
@@ -75,6 +75,7 @@ export interface PageLoadRecorderOptions {
   stableFrames?: number;
   /** Finished measurements kept while no sink is attached. */
   bufferLimit?: number;
+  onMeasurement?: (measurement: PageLoadMeasurement) => void;
 }
 
 export interface PageLoadRecorder {
@@ -157,6 +158,7 @@ export function createPageLoadRecorder(
     measurement.endTime = Math.max(measurement.startTime, endTime);
     lastEnded = measurement;
     if (measurement.loadType === "hard") hardLoadRoute = measurement.routeTemplate;
+    options.onMeasurement?.(measurement);
     if (sink) {
       sink.end(measurement);
       return;
@@ -206,8 +208,14 @@ export function createPageLoadRecorder(
   function schedule(measurement: PageLoadMeasurement) {
     streak = 0;
     lastFrameAt = null;
+    const deadline = measurement.startTime + timeoutMs;
+    const remaining = deadline - deps.now();
+    if (remaining <= 0) {
+      // A hard load can cross the deadline before the session enables tracking.
+      finish(measurement, "timeout", deadline, null);
+      return;
+    }
     frame = deps.requestFrame(tick);
-    const remaining = Math.max(0, measurement.startTime + timeoutMs - deps.now());
     timer = deps.setTimer(() => {
       timer = null;
       if (current === measurement) finish(measurement, "timeout", deps.now(), null);

@@ -75,6 +75,11 @@ export function modKeyLabel(): string {
   return isApplePlatform() ? "⌘" : "Ctrl";
 }
 
+export const HISTORY_SHORTCUTS = [
+  { key: "[", delta: -1, label: "Go back" },
+  { key: "]", delta: 1, label: "Go forward" },
+] as const;
+
 /** Bare-key shortcuts shown on buttons. N, C and Q all open the quick add. */
 export const NEW_TASK_KEYS = ["N"] as const;
 
