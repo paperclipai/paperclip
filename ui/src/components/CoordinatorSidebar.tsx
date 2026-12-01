@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Inbox, Boxes, CircleCheck, Compass, Folder, History, LayoutDashboard, MessageCircle, MoreHorizontal, Network, Plus, Repeat, Search, Settings, SquarePen, Unplug, UsersRound, type LucideIcon } from "lucide-react";
+import { Inbox, Boxes, CircleCheck, Compass, Folder, History, LayoutDashboard, MessageCircle, MessagesSquare, MoreHorizontal, Network, Plus, Repeat, Search, Settings, SquarePen, Unplug, UsersRound, type LucideIcon } from "lucide-react";
 import type { Agent, IssueSummary, Project } from "@paperclipai/shared";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { instanceSettingsApi } from "@/api/instanceSettings";
@@ -44,7 +44,7 @@ const moreDestinations = [
   { label: "Rooms", to: "/rooms", icon: UsersRound },
   { label: "Loops", to: "/routines", icon: Repeat },
   { label: "Files", to: "/artifacts", icon: Boxes },
-  { label: "Agents", to: "/agents/all", icon: Network },
+  { label: "All agents", to: "/agents/all", icon: Network },
   { label: "Skills", to: "/skills", icon: Boxes },
   { label: "Plugins", to: "/apps", icon: Unplug },
   { label: "Audit", to: "/activity", icon: History },
@@ -194,7 +194,8 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
         {newTaskButton}
         <div className="design-sidebar-primary my-2">
           {responsibilitiesHome && <SidebarNavItem className="design-sidebar-item" to="/responsibilities" label="Dashboard" icon={Compass} />}
-          <SidebarNavItem className="design-sidebar-item" to="/chats" label="Chat" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" />
+          <SidebarNavItem className="design-sidebar-item" to="/chats" label="Agents" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" />
+          <SidebarNavItem className="design-sidebar-item" to="/sessions" label="Sessions" icon={MessagesSquare} />
           <div className="group/coordinator-new relative">
             <SidebarNavItem to="/issues" label="Tasks" icon={CircleCheck} className="design-sidebar-item pr-9" />
             <button type="button" aria-label="New task" title="New task" onClick={() => openNewIssue()}

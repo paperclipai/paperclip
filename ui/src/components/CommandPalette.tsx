@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
 import {
+  MessagesSquare,
   ArrowRight,
   Bot,
   ChartNoAxesColumn,
@@ -538,13 +539,14 @@ export function CommandPalette() {
     if (combinedInboxTasksEnabled) {
       page("my-work", "My work", "/issues?view=mine", Inbox, { keywords: ["assigned to me", "mine"] });
     }
-    page("chat", "Chat", "/chats", MessageCircle, { keywords: ["messages", "conversations", "dm", "talk"], keys: navShortcutKeys("chats") });
+    page("chat", "Agents", "/chats", MessageCircle, { keywords: ["chat", "messages", "conversations", "dm", "talk"], keys: navShortcutKeys("chats") });
+    page("sessions", "Sessions", "/sessions", MessagesSquare, { keywords: ["threads", "work", "conversations", "craft"], keys: navShortcutKeys("sessions") });
     page("rooms", "Rooms", "/rooms", UsersRound, { keywords: ["group chat", "multi-agent", "channels"], searchOnly: true });
     page("tasks", "Tasks", "/issues", CircleCheck, { keywords: ["issues", "tickets", "todo", "board"], keys: navShortcutKeys("tasks") });
     page("projects", "Projects", "/projects", Hexagon, { keywords: ["bets", "cycles"], keys: navShortcutKeys("projects") });
     page("overview", "Overview", resolveNavShortcutPath("overview"), ChartNoAxesColumn, { keywords: ["summary", "status", "health"], keys: navShortcutKeys("overview") });
     page("goals", "Goals", "/goals", Target, { keywords: ["objectives", "okrs"], searchOnly: true });
-    page("agents", "Agents", "/agents/all", Bot, { keywords: ["team", "org chart", "employees", "bots"], keys: navShortcutKeys("agents") });
+    page("agents", "All agents", "/agents/all", Bot, { keywords: ["team", "org chart", "employees", "bots"], keys: navShortcutKeys("agents") });
     page("routines", "Loops", "/routines", Repeat, { keywords: ["routines", "schedules", "recurring", "cron"], keys: navShortcutKeys("loops") });
     page("artifacts", "Files", "/artifacts", Package, { keywords: ["artifacts", "documents", "outputs", "deliverables"], keys: navShortcutKeys("files") });
     page("skills", "Skills", "/skills", Library, { keywords: ["abilities", "playbooks"], searchOnly: true });

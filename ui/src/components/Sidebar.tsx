@@ -139,7 +139,9 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   // Work. Hidden until the flag is known (no-flash, same as above).
   const { enabled: responsibilitiesHome } = useResponsibilitiesEnabled();
 
-  const chatItem = <SidebarNavItem to="/chats" label="Chat" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" shortcut={navShortcutKeys("chats")} />;
+  const chatItem = <SidebarNavItem to="/chats" label="Agents" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" shortcut={navShortcutKeys("chats")} />;
+  // Sessions: work threads with agents (tasks with an agent), Craft-style.
+  const sessionsItem = <SidebarNavItem to="/sessions" label="Sessions" icon={MessagesSquare} shortcut={navShortcutKeys("sessions")} />;
   // Combined Inbox + Task List: Inbox is a view inside Tasks, so the
   // unread/failed-run badge rides on Tasks.
   const tasksItem = combinedInboxTasks ? (
@@ -228,6 +230,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
               <SidebarNavItem to="/responsibilities" label="Dashboard" icon={Compass} shortcut={navShortcutKeys("home")} />
               {overviewItem}
               {agentChatEnabled ? chatItem : null}
+              {sessionsItem}
               {tasksItem}
               {inboxItem}
             </>
@@ -237,6 +240,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
               {overviewItem}
               {inboxItem}
               {agentChatEnabled && !chatRail ? chatItem : null}
+              {sessionsItem}
             </>
           )}
           {showDecisions ? (
@@ -312,7 +316,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
             label="Org"
             collapsible={{ open: organizationOpen, onOpenChange: setOrganizationOpen }}
           >
-            <SidebarNavItem to="/agents" label="Agents" icon={Users} shortcut={navShortcutKeys("agents")} />
+            <SidebarNavItem to="/agents" label="All agents" icon={Users} shortcut={navShortcutKeys("agents")} />
             <SidebarNavItem to="/skills" label="Skills" icon={Boxes} />
             <SidebarNavItem to="/apps" label="Plugins" icon={Unplug} />
             <SidebarNavItem to="/activity" label="Audit" icon={History} />

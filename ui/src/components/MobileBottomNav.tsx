@@ -66,7 +66,7 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
       ...(responsibilitiesHome
         ? [{ type: "link", to: homePath, label: "Home", icon: House } as MobileNavItem]
         : []),
-      { type: "link", to: "/chats", label: "Chat", icon: MessageCircle },
+      { type: "link", to: "/chats", label: "Agents", icon: MessageCircle },
       { type: "link", to: "/issues", label: "Tasks", icon: CircleCheck },
       { type: "link", to: "/decisions", label: "Inbox", icon: Inbox, badge: attentionCount },
       { type: "action", label: "New task", icon: SquarePen, onClick: () => openNewIssue() },
@@ -85,7 +85,7 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
     ] : [
       { type: "link", to: homePath, label: "Home", icon: House },
       ...(agentChatEnabled
-        ? [{ type: "link", to: "/chats", label: "Chat", icon: MessageCircle } as MobileNavItem]
+        ? [{ type: "link", to: "/chats", label: "Agents", icon: MessageCircle } as MobileNavItem]
         : []),
       { type: "action", label: "New Task", icon: SquarePen, onClick: () => openNewIssue() },
       {
