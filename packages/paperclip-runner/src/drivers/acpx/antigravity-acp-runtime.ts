@@ -489,6 +489,7 @@ export async function openAntigravityAcpRuntime(
     };
 
     const dispatch = input.dispatchJournal?.markReceived() ? input.dispatchJournal : null;
+    let retireFailure: unknown;
     try {
       if (modeDriftError) throw modeDriftError;
       dispatch?.markDispatched();
@@ -505,7 +506,15 @@ export async function openAntigravityAcpRuntime(
           new Promise<null>(resolve => setTimeout(() => resolve(null), grace)),
         ]);
         keepUsage(settled?.reply?.usage);
-        if (!settled) await retire().catch(() => undefined);
+        if (!settled) {
+          try {
+            await retire();
+          } catch (error) {
+            retireFailure = error;
+            closed = true;
+            throw error;
+          }
+        }
         return { status: "cancelled", stopReason: "cancelled" };
       }
       keepUsage(outcome.usage);
@@ -522,6 +531,7 @@ export async function openAntigravityAcpRuntime(
       }
       return { status: "completed", stopReason };
     } catch (error) {
+      if (retireFailure !== undefined) throw retireFailure;
       keepUsage(undefined);
       if (modeDriftError) {
         return { status: "failed", error: { code: modeDriftError.code, message: modeDriftError.message, retryable: false } };
@@ -609,7 +619,10 @@ export async function openAntigravityAcpRuntime(
       const turn = active;
       if (turn) {
         await turn.cancel();
-        await Promise.race([turn.result, new Promise(resolve => setTimeout(resolve, dependencies.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS))]);
+        await Promise.race([
+          turn.result.catch(() => undefined),
+          new Promise(resolve => setTimeout(resolve, dependencies.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS)),
+        ]);
       }
       await retire();
     },

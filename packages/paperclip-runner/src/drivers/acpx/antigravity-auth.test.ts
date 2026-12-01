@@ -585,4 +585,125 @@ rl.on('line', line => {
     expect(login.error).not.toContain("sensitive-fixture-body");
     await login.abort();
   });
+
+  it("carries a rotated CLI refresh token into the agy fallback instead of overwriting it with stale acp_token.json", async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), "paperclip-antigravity-carry-rotated-")));
+    roots.push(home);
+    await mkdir(join(home, "antigravity-acp"), { mode: 0o700 });
+    await mkdir(join(home, ANTIGRAVITY_CLI_TOKEN_DIR), { mode: 0o700 });
+    const token = join(home, "antigravity-acp", "acp_token.json");
+    const cliToken = join(home, ANTIGRAVITY_CLI_TOKEN_DIR, ANTIGRAVITY_CLI_TOKEN_FILE);
+    // Stale canonical credential still holds the old refresh token, while a leftover CLI file holds a newer rotated one with an expired access token.
+    await writeFile(token, JSON.stringify({ ...CONSUMER_CREDENTIAL, refresh_token: "stale-old-refresh" }), { mode: 0o600 });
+    await writeFile(cliToken, JSON.stringify({
+      token: { access_token: "expired", token_type: "Bearer", refresh_token: "newer-rotated-refresh", expiry: "2000-01-01T00:00:00Z" },
+      auth_method: "consumer",
+    }), { mode: 0o600 });
+
+    const peer = join(home, "carry-peer.cjs");
+    await writeFile(peer, `
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const home = process.argv[2];
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: ${JSON.stringify(ANTIGRAVITY_RUNTIME_VERSION)} } } }) + '\\n');
+    return;
+  }
+  if (msg.method === 'session/new') {
+    const cliPath = path.join(home, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_DIR)}, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_FILE)});
+    const staged = JSON.parse(fs.readFileSync(cliPath, 'utf8'));
+    // Must receive the newer rotated refresh token, never the stale canonical token.
+    if (staged.token.refresh_token !== 'newer-rotated-refresh') process.exit(3);
+    fs.writeFileSync(cliPath, JSON.stringify({
+      token: { access_token: 'fresh-access-after-carry', token_type: 'Bearer', refresh_token: 'newer-rotated-refresh', expiry: '2099-01-01T00:00:00Z' },
+      auth_method: 'consumer',
+    }), { mode: 0o600 });
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-carry' } }) + '\\n');
+  }
+});
+`);
+    setup.verify.mockResolvedValue({ openCommand: async () => ({ spawn: setup.spawn, close: setup.close }) });
+    setup.spawn.mockImplementation((_args, options) => {
+      const child = spawn(process.execPath, [peer, home], { ...options, detached: true });
+      children.push(child);
+      return child;
+    });
+    vi.stubGlobal("fetch", googleUserinfo(true, "fresh-access-after-carry"));
+
+    const verified = await verifyAntigravityCredential(home);
+    expect(verified.accountEmail).toBe("person@example.test");
+    expect(JSON.parse(verified.credential).refresh_token).toBe("newer-rotated-refresh");
+    expect(JSON.parse(await readFile(token, "utf8")).refresh_token).toBe("newer-rotated-refresh");
+  });
+
+  it("retains consumer refresh process ownership and prevents overlapping verifications until shutdown is confirmed", async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), "paperclip-antigravity-retain-refresh-")));
+    roots.push(home);
+    await mkdir(join(home, "antigravity-acp"), { mode: 0o700 });
+    await writeFile(join(home, "antigravity-acp", "acp_token.json"), JSON.stringify(CONSUMER_CREDENTIAL), { mode: 0o600 });
+
+    const peer = join(home, "stubborn-refresh-peer.cjs");
+    await writeFile(peer, `
+const readline = require('node:readline');
+process.on('SIGTERM', () => {});
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: ${JSON.stringify(ANTIGRAVITY_RUNTIME_VERSION)} } } }) + '\\n');
+    return;
+  }
+  if (msg.method === 'session/new') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-stubborn' } }) + '\\n');
+  }
+});
+setInterval(() => {}, 1000);
+`);
+    setup.verify.mockResolvedValue({ openCommand: async () => ({ spawn: setup.spawn, close: setup.close }) });
+    setup.spawn.mockImplementation((_args, options) => {
+      const child = spawn(process.execPath, [peer, home], { ...options, detached: true });
+      children.push(child);
+      return child;
+    });
+    vi.stubGlobal("fetch", googleUserinfo(true));
+
+    const realKill = process.kill.bind(process);
+    let blockProof = true;
+    const killSpy = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      const child = children[0];
+      if (blockProof && child?.pid && pid === -child.pid && signal === 0) {
+        throw Object.assign(new Error("controlled process-state uncertainty"), { code: "EACCES" });
+      }
+      return realKill(pid, signal);
+    });
+    try {
+      await expect(verifyAntigravityCredential(home)).rejects.toThrow();
+      expect(setup.spawn).toHaveBeenCalledTimes(1);
+      // Command lease MUST stay open while child retirement is unconfirmed.
+      expect(setup.close).not.toHaveBeenCalled();
+
+      // An overlapping retry must wait on retained cleanup rather than spawning a second CLI.
+      const retryAbort = new AbortController();
+      setTimeout(() => retryAbort.abort(new Error("retry-aborted")), 150);
+      await expect(verifyAntigravityCredential(home, { signal: retryAbort.signal })).rejects.toThrow("retry-aborted");
+      expect(setup.spawn).toHaveBeenCalledTimes(1);
+
+      // Once retirement can be confirmed, retained cleanup finishes and closes the lease.
+      blockProof = false;
+      realKill(-children[0]!.pid!, "SIGKILL");
+      await vi.waitFor(() => expect(setup.close).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+    } finally {
+      blockProof = false;
+      if (children[0]?.pid) {
+        try { realKill(-children[0].pid, "SIGKILL"); } catch {}
+      }
+      killSpy.mockRestore();
+    }
+  }, 15_000);
 });

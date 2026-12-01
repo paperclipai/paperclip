@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,7 @@ import { AntigravityAcpError, openAntigravityAcpRuntime } from "./antigravity-ac
 import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
 import { QUALIFIED_ACPX_PROFILES } from "./qualified-profiles.js";
 import type { AcpxRuntimePortOpenOptions } from "./runtime-host.js";
+import { withAcpxTurnCancellation } from "./turn-cancellation.js";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -159,6 +160,11 @@ rl.on('line', line => {
     }
     if (scenario === 'cancel') {
       cancelPrompt = () => write({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } } });
+      return;
+    }
+    if (scenario === 'cancel-hang') {
+      process.on('SIGTERM', () => {});
+      setInterval(() => {}, 1000);
       return;
     }
     if (scenario === 'quota') {
@@ -477,4 +483,47 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     const after = JSON.parse(await readFile(join(stateDirectory, "antigravity-session.json"), "utf8"));
     expect(after).toEqual(saved);
   });
+
+  it("propagates retirement failure instead of reporting cancelled when Stop cannot confirm shutdown", async () => {
+    const { openOptions } = await makeFixture("cancel-hang");
+    let spawnedChild: ChildProcess | undefined;
+    const base = openOptions();
+    const wrappedCommand = {
+      ...base.command,
+      spawn: (...args: Parameters<typeof base.command.spawn>) => {
+        const child = base.command.spawn(...args);
+        spawnedChild = child;
+        return child;
+      },
+    };
+    const runtime = await openAntigravityAcpRuntime(
+      { ...base, command: wrappedCommand },
+      { awaitProviderOwnership: async () => undefined, cancelGraceMs: 50 },
+    );
+    const realKill = process.kill.bind(process);
+    let blockProof = true;
+    const killSpy = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (blockProof && spawnedChild?.pid && pid === -spawnedChild.pid && signal === 0) {
+        throw Object.assign(new Error("controlled process-state uncertainty"), { code: "EACCES" });
+      }
+      return realKill(pid, signal);
+    });
+    try {
+      const managed = withAcpxTurnCancellation(
+        runtime.startTurn({ requestId: "req-unretired", text: "hang forever" }),
+        reason => runtime.close({ reason }),
+        500,
+      );
+      await managed.promptStarted;
+      await expect(managed.cancel({ reason: "stop" })).rejects.toThrow();
+      await expect(managed.result).rejects.toThrow();
+    } finally {
+      blockProof = false;
+      if (spawnedChild?.pid) {
+        try { realKill(-spawnedChild.pid, "SIGKILL"); } catch {}
+      }
+      killSpy.mockRestore();
+      await runtime.close({ reason: "cleanup" }).catch(() => undefined);
+    }
+  }, 15_000);
 });
