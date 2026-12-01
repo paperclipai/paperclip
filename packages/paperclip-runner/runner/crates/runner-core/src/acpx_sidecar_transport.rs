@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::credential_write_back::ACPX_AUTH_JSON_FILE_ENV;
 use crate::generated_acpx_sidecar_contract::{
     GeneratedAcpxSidecarCommand, GeneratedAcpxSidecarEventType,
     GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
@@ -399,6 +400,30 @@ impl AcpxSidecarTransport {
         if agent == "claude" && std::env::var_os("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME").is_some()
         {
             keys.push("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME");
+        }
+        if std::env::var_os(ACPX_AUTH_JSON_FILE_ENV).is_some_and(|value| !value.is_empty()) {
+            let conflicting: &[&str] = match agent {
+                "codex" => &[
+                    "PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET",
+                    "OPENAI_API_KEY",
+                    "CODEX_API_KEY",
+                ],
+                "grok" => &["PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET", "XAI_API_KEY"],
+                _ => {
+                    return Err(LocalRunnerError::invalid(
+                        "Managed credential files require the Codex or Grok ACPX profile",
+                    ))
+                }
+            };
+            if conflicting
+                .iter()
+                .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+            {
+                return Err(LocalRunnerError::invalid(
+                    "Managed credential file source is ambiguous",
+                ));
+            }
+            keys.push(ACPX_AUTH_JSON_FILE_ENV);
         }
         keys.extend_from_slice(credential_keys);
         // Pi owns a native distribution copy, including a pending refresh at

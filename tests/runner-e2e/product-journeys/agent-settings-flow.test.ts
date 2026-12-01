@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { JourneyContext, JourneyEvidence, TargetSession } from "./types.js";
 import { settingsEvidenceFixture } from "./agent-settings-test-fixture.js";
 import { settingsTaskPrompt } from "./agent-settings-evidence.js";
+import { ConnectionFailure } from "../connection-config.js";
 
 const controls = vi.hoisted(() => ({ createTask: vi.fn(), openDocument: vi.fn() }));
 vi.mock("../user-actions.js", () => ({ createTaskThroughUi: controls.createTask }));
@@ -113,7 +114,7 @@ async function fixture(nativeFailure = false, unscopedActivity = false, delayedR
   const session = { async own(resource: any) { owns.push(resource); } } as TargetSession;
   const evidence: JourneyEvidence = { outcome: "passed", startingState: "recipe", phases: [], checks: [], resourceDisposition: "retained", privacy: "private" };
   const directory = await mkdtemp(path.join(os.tmpdir(), "qa-settings-flow-")); directories.push(directory);
-  return { context, session, evidence, directory, saves, savedPaths, selectedPaths, availablePaths, owns, apiWrites, activityReads, unrelatedActivity, original: f.original,
+  return { context, session, evidence, directory, api, saves, savedPaths, selectedPaths, availablePaths, owns, apiWrites, activityReads, unrelatedActivity, original: f.original,
     currentContent: () => content, options: { directory, deadlineAt: Date.now() + 30000 } };
 }
 
@@ -146,6 +147,8 @@ describe("agent settings production-surface orchestration", () => {
     expect(artifact).not.toContain(f.original); expect(artifact).not.toContain("adapterConfig");
     expect(artifact).not.toContain("must-not-be-retained");
     const saved = JSON.parse(artifact); expect(saved.checks.every((row: any) => row.passed)).toBe(true);
+    expect(saved.taskObservation).toEqual({ issueId: "task", runIds: ["run"],
+      runs: [{ id: "run", status: "succeeded", nativePhase: "committed" }] });
     expect(saved.checkpoints.original.contentHash).toBe(saved.checkpoints.restored.contentHash);
     expect(saved.saveAudits).toEqual({ saved: { id: "save", companyId: "company", actorType: "user", actorId: "user",
       agentId: null, runId: null, action: "agent.files_updated", entityType: "agent", entityId: "agent", path: "AGENTS.md",
@@ -174,7 +177,48 @@ describe("agent settings production-surface orchestration", () => {
     const f = await fixture(true);
     await expect(runAgentSettings(f.context, f.session, "campaign-1", f.evidence, f.options)).rejects.toThrow("agent_settings_native_run_failed");
     expect(f.saves).toHaveLength(1); expect(f.currentContent()).not.toBe(f.original);
-    expect(JSON.parse(await readFile(path.join(f.directory, "agent-settings-observations.json"), "utf8")).checks.every((row: any) => row.passed)).toBe(false);
+    const artifact = await readFile(path.join(f.directory, "agent-settings-observations.json"), "utf8");
+    const saved = JSON.parse(artifact);
+    expect(saved.issueId).toBe("task");
+    expect(saved.runIds).toEqual(["run"]);
+    expect(saved.taskObservation).toMatchObject({ issueId: "task", runs: [{ id: "run", status: "failed", nativePhase: "committed" }] });
+    expect(saved.documentId).toBeNull();
+    expect(saved.checks.every((row: any) => row.passed)).toBe(false);
+    expect(artifact).not.toContain(f.original);
+    expect(artifact).not.toContain("runnerProfileJson");
+    expect(artifact).not.toContain("resultJson");
     expect(f.apiWrites).toEqual([]);
+  });
+  it("retains the requested run identity if its detail read fails without claiming a completed task", async () => {
+    const f = await fixture();
+    const get = f.api.get.bind(f.api);
+    f.api.get = async route => {
+      if (route === "/api/heartbeat-runs/run") throw new ConnectionFailure("api_status_403");
+      return get(route);
+    };
+    await expect(runAgentSettings(f.context, f.session, "campaign-1", f.evidence, f.options)).rejects.toThrow("api_status_403");
+    const saved = JSON.parse(await readFile(path.join(f.directory, "agent-settings-observations.json"), "utf8"));
+    expect(saved.taskObservation).toEqual({ issueId: "task", runIds: ["run"], runs: [] });
+    expect(saved.issueId).toBe("task"); expect(saved.runIds).toEqual(["run"]);
+    expect(saved.documentId).toBeNull(); expect(saved.documentRevisionId).toBeNull();
+    expect(saved.checks.filter((row: any) => row.passed).map((row: any) => row.id))
+      .toEqual(["agent-settings-browser-save", "agent-settings-reload-persisted"]);
+    expect(f.saves).toHaveLength(1); expect(f.apiWrites).toEqual([]);
+  });
+  it("keeps failure identity while excluding raw run data from the retained file", async () => {
+    const f = await fixture(true);
+    const get = f.api.get.bind(f.api);
+    f.api.get = async route => {
+      const value = await get(route);
+      return route === "/api/heartbeat-runs/run" ? { ...value, error: "private-error-marker",
+        stdoutExcerpt: "private-output-marker", contextSnapshot: { instructions: "private-instructions-marker" },
+        resultJson: { privatePayload: "private-result-marker" } } : value;
+    };
+    await expect(runAgentSettings(f.context, f.session, "campaign-1", f.evidence, f.options)).rejects.toThrow("agent_settings_native_run_failed");
+    const artifact = await readFile(path.join(f.directory, "agent-settings-observations.json"), "utf8");
+    for (const marker of ["private-error-marker", "private-output-marker", "private-instructions-marker", "private-result-marker"])
+      expect(artifact).not.toContain(marker);
+    expect(JSON.parse(artifact).taskObservation.runs).toEqual([{ id: "run", status: "failed", nativePhase: "committed" }]);
+    expect(f.saves).toHaveLength(1); expect(f.apiWrites).toEqual([]);
   });
 });

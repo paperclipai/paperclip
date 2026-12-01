@@ -264,7 +264,8 @@ export async function runSetupTokenLogin(
     }
     if (controller.signal.aborted) return;
     const separator = code.indexOf("#");
-    if (separator !== -1 && code.slice(separator + 1) !== new URL(prompt.url).searchParams.get("state")) {
+    const expectedState = new URL(prompt.url).searchParams.get("state");
+    if (separator !== -1 && expectedState !== null && code.slice(separator + 1) !== expectedState) {
       failureReason = "code_state_mismatch";
       controller.abort();
       return;
