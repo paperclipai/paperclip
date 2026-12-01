@@ -99,13 +99,18 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     let principal;
     try { if (!token) throw new Error(); principal = await oauth.authenticate(token); }
     catch {
-      res.setHeader("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadata}", scope="${agentConnection ? "paperclip:agent" : "paperclip:read paperclip:write paperclip:configure"}", error="invalid_token"`);
+      res.setHeader("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadata}", scope="${agentConnection ? "paperclip:agent" : scopes.join(" ")}", error="invalid_token"`);
       res.status(401).json({ error: "invalid_token" }); return;
     }
     if (req.method !== "POST") { res.setHeader("Allow", "POST"); res.status(405).end(); return; }
     const listTools = async () => ({
       tools: [...(agentConnection ? [] : publicMcpCapabilities).map((c) => ({
         name: c.name, description: c.description, inputSchema: z.toJSONSchema(c.schema) as { type: "object"; properties: Record<string, unknown> },
+        ...(c.outputSchema ? { outputSchema: z.toJSONSchema(c.outputSchema) as { type: "object"; properties: Record<string, unknown> } } : {}),
+        ...(c.profile ? {
+          _meta: { "openai/profile": true },
+          securitySchemes: [{ type: "oauth2", scopes: ["paperclip:read"] }],
+        } : {}),
         annotations: { readOnlyHint: !c.write && !c.configure, destructiveHint: !!c.destructive, idempotentHint: true, openWorldHint: !!c.write || !!c.configure },
       })), ...await extension?.listTools(principal!) ?? []],
     });

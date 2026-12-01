@@ -99,6 +99,22 @@ authenticated browser/Cloud users, including while disabled. It cannot grant
 access, accepts no destination URL, never reflects forwarded hosts, and is not
 available to agent keys, MCP bearer tokens, or implicit local authority.
 
+### Multiple ChatGPT accounts
+
+When ChatGPT offers **Add account** in the app settings, use it to authorize
+another Paperclip organization for the same MCP server. The read-only
+`paperclip_profile` tool lets ChatGPT distinguish connections by organization name.
+Paperclip returns the same opaque profile ID for the same user and organization
+after consent, token rotation, or an organization rename.
+
+Request `offline_access` during OAuth consent to receive a rotating refresh
+token. Paperclip advertises that scope in discovery and the authentication
+challenge. Existing grants and event subscriptions remain valid under their
+original scopes and expiry. To verify the setup, connect two organizations in
+ChatGPT, check the selected organization in each conversation with
+`paperclip_connection`, and repeat the check after the access token expires.
+Refresh keeps the same grant and the subscriptions that use it.
+
 ## Connect an assistant directly
 
 After the instance is enabled and reachable, an existing team member can connect

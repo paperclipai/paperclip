@@ -988,7 +988,9 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     app.use((req, _res, next) => { req.actor = f.actor; next(); }); app.use("/api", publicMcpManagementRoutes(oauth));
     const discovery = await request(app).get("/.well-known/oauth-authorization-server");
     expect(discovery.body.code_challenge_methods_supported).toEqual(["S256"]);
-    expect((await request(app).post("/mcp/paperclip").send({})).status).toBe(401);
+    const authChallenge = await request(app).post("/mcp/paperclip").send({});
+    expect(authChallenge.status).toBe(401);
+    expect(authChallenge.headers["www-authenticate"]).toMatch(/scope="[^"]*\boffline_access\b/);
     const rpc = (method: string, params?: unknown) => request(app).post("/mcp/paperclip").timeout({ response: 5000, deadline: 7000 }).set("Authorization", `Bearer ${f.tokens.access_token}`).set("Accept", "application/json, text/event-stream").send({ jsonrpc: "2.0", id: 1, method, ...(params ? { params } : {}) });
     expect((await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } })).body.result.serverInfo.name).toBe("paperclip");
     const catalog = await rpc("tools/list");
@@ -1017,6 +1019,72 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     expect((await request(app).delete(`/api/mcp/connections/${connection.id}`)).status).toBe(403);
     expect((await request(app).delete(`/api/mcp/connections/${connection.id}`).set("Origin", config.origin)).status).toBe(204);
     expect((await db.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.id, connection.id)))[0]?.revokedAt).not.toBeNull();
+  });
+
+  it("keeps authenticated organization profiles distinct across consent and refresh", async () => {
+    const f = await fixture();
+    await db.update(companies).set({ name: "Congo Brazza Quiz" }).where(eq(companies.id, f.company.id));
+    const app = express();
+    app.use(express.json());
+    const dispatch = vi.fn();
+    app.use(publicMcpIngressRoutes(oauth, createPublicMcpExecutor(db, oauth, dispatch)));
+    const rpc = (token: string, method: string, params?: unknown) => request(app).post("/mcp/paperclip")
+      .set("Authorization", `Bearer ${token}`).set("Accept", "application/json, text/event-stream")
+      .send({ jsonrpc: "2.0", id: 1, method, params });
+    const profileCall = (token: string, args = {}) => rpc(token, "tools/call", {
+      name: "paperclip_profile", arguments: args,
+    });
+    const profile = async (token: string) => {
+      const { body } = await profileCall(token);
+      expect(body.result.isError).toBe(false);
+      expect(JSON.parse(body.result.content[0].text)).toEqual(body.result.structuredContent);
+      return body.result.structuredContent;
+    };
+    const connect = async (companyId: string, scope: string) => {
+      const url = await oauth.authorize({ client_id: f.client.client_id, redirect_uri: redirectUri,
+        resource: config.resource, scope, response_type: "code", code_challenge: challenge,
+        code_challenge_method: "S256" });
+      const consent = await oauth.consent(url.split("/").at(-1)!, f.actor, {
+        decision: "approve", companyId, allowWrites: false, allowConfiguration: false,
+      });
+      const code = new URL(consent.redirectUrl).searchParams.get("code")!;
+      return oauth.token({ ...f.exchange, code });
+    };
+
+    const catalog = (await rpc(f.tokens.access_token, "tools/list")).body.result.tools;
+    expect(catalog.find((tool: { name: string }) => tool.name === "paperclip_profile")).toMatchObject({
+      _meta: { "openai/profile": true },
+      annotations: { readOnlyHint: true, destructiveHint: false },
+      securitySchemes: [{ type: "oauth2", scopes: ["paperclip:read"] }],
+      outputSchema: { type: "object", required: ["id", "nickname"], additionalProperties: false },
+    });
+    const first = await profile(f.tokens.access_token);
+    expect(first).toEqual({ id: expect.stringMatching(/^prf_[a-f0-9]{64}$/), nickname: "Congo Brazza Quiz" });
+    expect(first.id).not.toContain(f.company.id);
+    const profiles = [first.id];
+    for (const name of ["MemeQuant", "Konektag"]) {
+      const [company] = await db.insert(companies).values({ name, issuePrefix: "M" + randomBytes(4).toString("hex") }).returning();
+      await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user",
+        principalId: f.actor.userId!, membershipRole: "member", status: "active" });
+      const other = await connect(company!.id, "paperclip:read");
+      expect(other.refresh_token).toBeUndefined();
+      const current = await profile(other.access_token);
+      expect(current.nickname).toBe(name);
+      expect(profiles).not.toContain(current.id);
+      profiles.push(current.id);
+      const spoofed = await profileCall(other.access_token, { companyId: f.company.id });
+      expect(spoofed.body.result.isError).toBe(true);
+    }
+
+    const reconnected = await connect(f.company.id, "paperclip:read offline_access");
+    expect(reconnected.scope.split(" ")).toContain("offline_access");
+    expect(reconnected.refresh_token).toBeTruthy();
+    const rotated = await oauth.token({ grant_type: "refresh_token", client_id: f.client.client_id,
+      resource: config.resource, refresh_token: reconnected.refresh_token });
+    expect(rotated.refresh_token).not.toBe(reconnected.refresh_token);
+    expect(await profile(rotated.access_token)).toEqual(first);
+    expect(await profile(f.tokens.access_token)).toEqual(first);
+    expect(dispatch).not.toHaveBeenCalled();
   });
   it("shares registration quotas across replicas and preserves consented clients during retention", async () => {
     const f = await fixture();

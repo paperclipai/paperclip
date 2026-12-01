@@ -55,6 +55,18 @@ export function createMcpApiDispatch(api: Router): ApiDispatch {
 
 export const publicMcpCapabilities: Capability[] = [
   {
+    name: "paperclip_profile",
+    description: "Identify the Paperclip organization associated with this authenticated connection.",
+    schema: z.object({}).strict(),
+    outputSchema: z.object({ id: z.string().min(1), nickname: z.string().min(1) }).strict(),
+    profile: true,
+    run: async ({ grant, company }) => ({
+      // Use immutable identifiers so consent, token rotation, and renames preserve the profile.
+      id: "prf_" + hashMcpSecret(JSON.stringify(["paperclip-profile-v1", grant.userId, grant.companyId])),
+      nickname: company.name,
+    }),
+  },
+  {
     name: "paperclip_connection", description: "Identify the connected person, explicitly authorized company and permissions. This connection acts as the person; assigning a task never impersonates its agent.",
     schema: z.object({}).strict(),
     run: async (p, _a, _api, origin) => ({
