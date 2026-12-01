@@ -190,6 +190,9 @@ export async function assignTask(
     if (clearingLease) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
     }
+    if (resolvedAgentId === null && nextStatus === "todo" && issue.channelId) {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, issue.channelId);
+    }
 
     const [updated] = await tx
       .update(issues)
@@ -458,6 +461,21 @@ export async function handoffTask(
     if (hadActiveLease) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
     }
+    if (issue.channelId) {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, issue.channelId);
+    }
+    if (
+      nextStatus === "todo" &&
+      nextAssigneeAgentId === null &&
+      nextAssigneeUserId === null &&
+      (finalChannel?.id ?? issue.channelId)
+    ) {
+      await notifyDeliveryWork(
+        tx,
+        DELIVERY_QUEUES.managedChannelPools,
+        (finalChannel?.id ?? issue.channelId)!,
+      );
+    }
 
     const nextEpoch = hadActiveLease
       ? Number(issue.claimEpoch ?? 0) + 1
@@ -661,6 +679,9 @@ export async function cancelTask(
     if (hadActiveLease) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
     }
+    if (issue.channelId) {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, issue.channelId);
+    }
 
     const [updated] = await tx
       .update(issues)
@@ -798,6 +819,9 @@ export async function reopenTask(
     }
 
     const now = new Date();
+    if (targetStatus === "todo" && !issue.assigneeAgentId && !issue.assigneeUserId && issue.channelId) {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, issue.channelId);
+    }
     const [updated] = await tx
       .update(issues)
       .set({

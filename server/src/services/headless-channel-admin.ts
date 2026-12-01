@@ -234,15 +234,19 @@ export async function updateChannel(
     }
     updates.updatedAt = now;
 
+    const effectiveQueueConfig =
+      (updates.queueConfig as ChannelQueueConfig | undefined) ?? existing.queueConfig;
+    const effectiveArchivedAt =
+      updates.archivedAt !== undefined ? updates.archivedAt : existing.archivedAt;
+    if (effectiveQueueConfig?.managedPool && !effectiveArchivedAt) {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, existing.id);
+    }
+
     const [updated] = await tx
       .update(channels)
       .set(updates)
       .where(eq(channels.id, existing.id))
       .returning();
-
-    if (updated!.queueConfig?.managedPool && !updated!.archivedAt) {
-      await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, updated!.id);
-    }
 
     await logActivity(
       tx as unknown as Db,
@@ -907,17 +911,58 @@ export function createManagedChannelPoolWorker(
               sql`jsonb_exists(${channels.queueConfig}, 'managedPool')`,
               sql`EXISTS (
                 SELECT 1
-                FROM issues i
-                WHERE i.company_id = ${channels.companyId}
-                  AND i.channel_id = ${channels.id}
-                  AND i.status = 'todo'
-                  AND i.hidden_at IS NULL
-                  AND i.execution_run_id IS NULL
-                  AND i.checkout_run_id IS NULL
-                  AND (
-                    (i.assignee_agent_id IS NULL AND i.assignee_user_id IS NULL AND i.claim_token_hash IS NULL)
-                    OR i.assignee_agent_id = (${channels.queueConfig}->'managedPool'->>'agentId')::uuid
+                FROM agents a
+                WHERE a.id = (${channels.queueConfig}->'managedPool'->>'agentId')::uuid
+                  AND a.company_id = ${channels.companyId}
+                  AND a.status NOT IN ('terminated', 'paused')
+              )`,
+              sql`(
+                EXISTS (
+                  SELECT 1
+                  FROM issues i
+                  WHERE i.company_id = ${channels.companyId}
+                    AND i.channel_id = ${channels.id}
+                    AND i.status = 'todo'
+                    AND i.hidden_at IS NULL
+                    AND i.execution_run_id IS NULL
+                    AND i.checkout_run_id IS NULL
+                    AND i.assignee_agent_id = (${channels.queueConfig}->'managedPool'->>'agentId')::uuid
+                )
+                OR (
+                  (
+                    SELECT count(*)::int
+                    FROM issues active_i
+                    WHERE active_i.company_id = ${channels.companyId}
+                      AND active_i.channel_id = ${channels.id}
+                      AND active_i.assignee_agent_id = (${channels.queueConfig}->'managedPool'->>'agentId')::uuid
+                      AND active_i.status IN ('todo', 'in_progress')
+                      AND active_i.hidden_at IS NULL
+                  ) < COALESCE((${channels.queueConfig}->'managedPool'->>'maxConcurrency')::int, 1)
+                  AND EXISTS (
+                    SELECT 1
+                    FROM issues i
+                    WHERE i.company_id = ${channels.companyId}
+                      AND i.channel_id = ${channels.id}
+                      AND i.status = 'todo'
+                      AND i.hidden_at IS NULL
+                      AND i.assignee_agent_id IS NULL
+                      AND i.assignee_user_id IS NULL
+                      AND i.claim_token_hash IS NULL
+                      AND i.claim_lease_expires_at IS NULL
+                      AND i.checkout_run_id IS NULL
+                      AND i.execution_run_id IS NULL
+                      AND i.conversation_agent_id IS NULL
+                      AND NOT EXISTS (
+                        SELECT 1
+                        FROM issue_relations ir
+                        INNER JOIN issues bi ON bi.id = ir.issue_id
+                        WHERE ir.company_id = i.company_id
+                          AND ir.related_issue_id = i.id
+                          AND ir.type = 'blocks'
+                          AND bi.status <> 'done'
+                      )
                   )
+                )
               )`,
             ),
           )

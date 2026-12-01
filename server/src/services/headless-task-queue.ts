@@ -1044,6 +1044,13 @@ export async function releaseTaskClaim(
 
     const nextStatus = input.status ?? "todo";
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
+    if (nextStatus === "todo" && (finalChannel?.id ?? issue.channelId)) {
+      await notifyDeliveryWork(
+        tx,
+        DELIVERY_QUEUES.managedChannelPools,
+        (finalChannel?.id ?? issue.channelId)!,
+      );
+    }
 
     const nextEpoch = Number(issue.claimEpoch ?? 0) + 1;
     const [updated] = await tx
@@ -1337,6 +1344,9 @@ export async function completeTaskClaim(
     const now = new Date();
     if (issue.claimTokenHash !== null) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
+    }
+    if (issue.channelId) {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, issue.channelId);
     }
 
     const [updated] = await tx
@@ -1911,6 +1921,10 @@ export function createClaimLeaseExpiryWorker(db: Db) {
           const shouldRequeue = attemptCount < maxAttempts;
           const nextEpoch = Number(row.claimEpoch ?? 0) + 1;
 
+          if (shouldRequeue && row.channelId) {
+            await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, row.channelId);
+          }
+
           await tx
             .update(issues)
             .set({
@@ -1928,9 +1942,6 @@ export function createClaimLeaseExpiryWorker(db: Db) {
             .where(eq(issues.id, row.id));
 
           if (shouldRequeue) {
-            if (row.channelId) {
-              await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, row.channelId);
-            }
             events.push(
               await appendBoardEvent(tx, {
                 companyId: row.companyId,

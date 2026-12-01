@@ -345,6 +345,9 @@ export async function mutateTaskDependencies(
     }
 
     if (removeIds.length > 0) {
+      if (issue.channelId) {
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, issue.channelId);
+      }
       await tx
         .delete(issueRelations)
         .where(
