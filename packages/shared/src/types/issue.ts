@@ -31,6 +31,7 @@ import type {
   IssueRecoveryActionOwnerType,
   IssueBlockerStallRelation,
   IssueRecoveryActionStatus,
+  IssueScope,
   IssueWorkMode,
   IssueThreadInteractionContinuationPolicy,
   IssueThreadInteractionCanonicalResolverPolicy,
@@ -957,6 +958,7 @@ export interface Issue {
   description: string | null;
   descriptionTruncated?: boolean;
   status: IssueStatus;
+  scope?: IssueScope;
   workMode: IssueWorkMode;
   priority: IssuePriority;
   reviewPolicy: IssueReviewPolicy | null;
@@ -1065,6 +1067,7 @@ export type CompactIssue = Pick<
   | "description"
   | "displayStatus"
   | "status"
+  | "scope"
   | "workMode"
   | "priority"
   | "reviewPolicy"

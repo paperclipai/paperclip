@@ -5740,6 +5740,7 @@ export function issueThreadInteractionService(
               conversationId: sourceConversation.id,
               sessionGeneration: sourceConversation.conversationSessionGeneration,
             } } : {}),
+            ...(sourceConversation && !parentIssueId ? { scope: "board" as const, isExplicitBoardHandoff: true } : {}),
           } satisfies Parameters<ReturnType<typeof issueService>["createChild"]>[1];
           const service = issueService(tx as unknown as Db);
           // A nested suggestion may be placed beside its suggested parent, under
