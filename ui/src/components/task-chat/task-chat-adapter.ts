@@ -10,11 +10,15 @@
 import type { Agent } from "@paperclipai/shared";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
 import { resolveCommentAttribution } from "@/lib/comment-attribution";
+import { resolveIssueChatHumanAuthor } from "@/lib/issue-chat-human-author";
+import { resolveActorProfileAttribution } from "../CommentStructuredMeta";
+import type { CompanyUserProfile } from "@/lib/company-members";
 import type { TaskChatAuthorKind, TaskChatItem, TaskChatMessageItem } from "./task-chat-model";
 
 export interface TaskChatAdapterContext {
   agentMap?: Map<string, Agent>;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   currentUserId?: string | null;
   /**
    * Task's current assignee. Agent comments from anyone else are cross-issue
@@ -78,6 +82,21 @@ export function commentsToTaskChatItems(
     let authorName: string | undefined;
     let agentIcon: string | null | undefined;
     let onBehalfOfUserName: string | undefined;
+    const humanAuthor = kind === "human" ? resolveIssueChatHumanAuthor({
+      authorUserId: comment.authorUserId,
+      authorName: comment.authorUserId ? ctx.userLabelMap?.get(comment.authorUserId) : null,
+      actorProfile: comment.actorProfile,
+      currentUserId: ctx.currentUserId,
+      userProfileMap: ctx.userProfileMap,
+    }) : undefined;
+    const actorProfileAttribution = kind === "human"
+      ? resolveActorProfileAttribution({
+          actorProfile: comment.actorProfile,
+          authorUserId: comment.authorUserId,
+          userLabelMap: ctx.userLabelMap,
+          userProfileMap: ctx.userProfileMap,
+        })
+      : null;
     if (kind === "agent") {
       const agentId = effectiveAgentId(comment);
       authorName = (agentId && ctx.agentMap?.get(agentId)?.name) || "Agent";
@@ -89,8 +108,7 @@ export function commentsToTaskChatItems(
         resolveUserLabel: (userId) => ctx.userLabelMap?.get(userId),
       })?.userName;
     } else if (kind === "human") {
-      authorName =
-        (comment.authorUserId && ctx.userLabelMap?.get(comment.authorUserId)) || undefined;
+      authorName = humanAuthor!.authorName;
     }
     const queued = comment.queueState === "queued" || comment.clientStatus === "queued";
     const optimistic =
@@ -120,9 +138,20 @@ export function commentsToTaskChatItems(
       kind: "message",
       author: kind,
       authorName,
+      ...(humanAuthor ? {
+        authorUserId: comment.authorUserId,
+        authorAvatarUrl: humanAuthor.avatarUrl,
+        isCurrentUser: humanAuthor.isCurrentUser,
+      } : {}),
+      ...(actorProfileAttribution ? { actorProfileAttribution } : {}),
+      ...(comment.kvLabels && Object.keys(comment.kvLabels).length > 0 ? { kvLabels: comment.kvLabels } : {}),
+      ...(comment.schemaBlocks && comment.schemaBlocks.length > 0 ? { schemaBlocks: comment.schemaBlocks } : {}),
       agent: effectiveAgentId(comment) ? ctx.agentMap?.get(effectiveAgentId(comment)!) ?? { id: effectiveAgentId(comment)! } : undefined,
       text: comment.body,
+      origin: comment.origin ?? "comment",
+      chatMessage: comment.metadata?.chatMessage,
       sourceChannel: kind === "human" ? comment.metadata?.sourceChannel : undefined,
+      ...(kind === "human" && comment.nativeCommand === "swarm" ? { nativeCommand: "swarm" as const } : {}),
       timestamp: formatTaskChatCommentTimestamp(comment, kind),
       optimistic,
       queueTargetRunId: queued ? comment.queueTargetRunId ?? null : null,
@@ -131,12 +160,13 @@ export function commentsToTaskChatItems(
         : undefined,
       agentIcon,
       onBehalfOfUserName,
+      ...(kind === "agent" && sourceRunId ? { sourceRunId } : {}),
       // System notices carry their structured hints through to the render
       // layer (PAP-443); other authors keep the item lean.
       presentation: kind === "system" ? comment.presentation ?? null : undefined,
       metadata: kind === "system" ? comment.metadata ?? null : undefined,
       runAgentId: kind === "system" ? comment.runAgentId ?? null : undefined,
-      createdAtIso: kind === "system" ? createdAtIso : undefined,
+      createdAtIso,
     });
   }
   return items;
