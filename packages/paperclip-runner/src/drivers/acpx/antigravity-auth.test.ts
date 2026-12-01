@@ -145,7 +145,8 @@ reader.on('line', line => {
     process.exit(1);
   }
   if (mode === 'blocked' || mode === 'bad-url' || mode === 'stubborn' || mode === 'retained') return;
-  fs.mkdirSync(path.join(home, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_DIR)}), { mode: 0o700, recursive: true });
+  const dirMode = mode === 'agy-0755-dir' ? 0o755 : 0o700;
+  fs.mkdirSync(path.join(home, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_DIR)}), { mode: dirMode, recursive: true });
   fs.writeFileSync(path.join(home, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_DIR)}, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_FILE)}), ${JSON.stringify(JSON.stringify(CLI_TOKEN_DOC))}, { mode: 0o600 });
   process.stdout.write('Logged in successfully.\\n');
   process.exit(0);
@@ -312,6 +313,21 @@ rl.on('line', line => {
     await login.submitRedirect!(rawCode);
     await vi.waitFor(() => expect(login.outcome).toBe("success"), { timeout: 5_000 });
     expect(await readFile(join(home, "received-stdin.txt"), "utf8")).toBe(rawCode);
+    await login.abort();
+  }, 15_000);
+
+  it("pre-creates antigravity-cli with 0700 so agy's 0755 os.MkdirAll default cannot break token readback", async () => {
+    const stateToken = `dirmode_state_${Date.now()}`;
+    const home = await fixture("agy-0755-dir", stateToken);
+    vi.stubGlobal("fetch", googleUserinfo(true));
+
+    const login = startAntigravityBrowserLogin(home);
+    await vi.waitFor(() => expect(login.submitRedirect).toBeTypeOf("function"), { timeout: 5_000 });
+    const rawCode = `4/0dirmode-code-${Date.now()}`;
+    await login.submitRedirect!(rawCode);
+    await vi.waitFor(() => expect(login.outcome).toBe("success"), { timeout: 5_000 });
+    const canonical = JSON.parse(await readFile(join(home, "antigravity-acp", "acp_token.json"), "utf8"));
+    expect(canonical).toEqual(CONSUMER_CREDENTIAL);
     await login.abort();
   }, 15_000);
 

@@ -343,6 +343,33 @@ describe("session replay", () => {
     expect(submitCode).toHaveBeenCalledWith("http://127.0.0.1:41234/?state=good&code=xyz");
   });
 
+  it("prompts for an authorization code with a Submit code button for antigravity.google/oauth-callback", async () => {
+    const submitCode = vi.fn().mockResolvedValueOnce(undefined);
+    const container = await render(
+      <LocalProviderLoginInstructions
+        adapterType="antigravity_runtime"
+        hostedRedirect
+        login={{
+          ...login,
+          authorizationUrl: "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=test-state",
+          submitCode,
+        }}
+      />,
+    );
+    expect(container.textContent).toContain("then paste the authorization code below");
+    expect(container.textContent).toContain("copy the authorization code shown on the page");
+    const input = container.querySelector('input[aria-label="Antigravity authorization code"]') as HTMLInputElement | null;
+    expect(input).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "4/0code-value");
+      input!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit code") as HTMLButtonElement | undefined;
+    expect(submitButton).toBeDefined();
+    await act(async () => { submitButton!.click(); });
+    expect(submitCode).toHaveBeenCalledWith("4/0code-value");
+  });
+
   it("keeps the direct local Antigravity prompt without a paste field when hostedRedirect is false", async () => {
     const container = await render(
       <LocalProviderLoginInstructions

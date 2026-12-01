@@ -468,6 +468,12 @@ export function startAntigravityBrowserLogin(home: string, options: { onFailure?
     let pendingReason: AntigravityBrowserLoginFailureReason = "start_failed";
     try {
       await checkAntigravityPrivateHome(home);
+      const cliDir = join(home, ANTIGRAVITY_CLI_TOKEN_DIR);
+      await mkdir(cliDir, { recursive: true, mode: 0o700 });
+      const cliDirStat = await lstat(cliDir);
+      if (!cliDirStat.isDirectory() || cliDirStat.isSymbolicLink() || cliDirStat.uid !== process.getuid?.() || (cliDirStat.mode & 0o777) !== 0o700) {
+        throw new Error("Invalid Antigravity private home");
+      }
       const installation = await Promise.resolve().then(() =>
         verifyNativeAcpxInstallation(antigravityNativeDistributionSpec(process.platform, process.arch, ["--login", "--gemini-dir", home, "--disable-telemetry"])),
       ).catch(() => { throw new AntigravityRuntimeUnavailableError(); });
