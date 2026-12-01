@@ -3,8 +3,20 @@
  * and Mercury (the business account). Nothing in Paperclip can move money,
  * pay, transfer or change anything at an institution.
  */
-export const FINANCE_PROVIDERS = ["simplefin", "mercury"] as const;
+export const FINANCE_PROVIDERS = ["simplefin", "mercury", "mercury_personal"] as const;
 export type FinanceProvider = (typeof FINANCE_PROVIDERS)[number];
+
+/** Which Mercury token: "mercury" is the Work one, "mercury_personal" the Personal one. */
+export const MERCURY_KINDS = ["work", "personal"] as const;
+export type MercuryKind = (typeof MERCURY_KINDS)[number];
+
+export function mercuryProvider(kind: MercuryKind = "work"): FinanceProvider {
+  return kind === "personal" ? "mercury_personal" : "mercury";
+}
+
+export function isMercuryProvider(provider: string): provider is "mercury" | "mercury_personal" {
+  return provider === "mercury" || provider === "mercury_personal";
+}
 
 export interface FinanceInstitutionError {
   /** The institution the error is about, when it could be told. */
