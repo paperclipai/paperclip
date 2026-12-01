@@ -8,7 +8,7 @@ import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualif
 import { blocksAgentCreate, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
 import { normalizeApiKeyInput } from "../lib/onboarding-login-helpers";
 import { OnboardingApiKeyField } from "./onboarding/OnboardingApiKeyField";
-import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin } from "../lib/agent-computer-login";
+import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin, useLoginAttemptHost } from "../lib/agent-computer-login";
 import { agentHarnessType, agentRunner } from "@paperclipai/shared";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
 import { healthApi } from "@/api/health";
@@ -1265,10 +1265,10 @@ function OnboardingWizardInner({
   const loginAgentSettled = Boolean(loginAgent && agentSettledOnChoice(loginAgent));
   const ownLoginComputerReady = loginAgent && loginAgentSettled &&
     agentComputerHostsLogin(loginAgent, resolvedLoginEnvironmentId, instanceSettingsForLogin?.defaultEnvironmentId ?? null);
-  const loginHostId = preferredLoginEnvironmentId(resolvedLoginEnvironment, adapterType, loginEnvironmentCapabilities?.pluginLoginTargets,
+  const candidateHostId = preferredLoginEnvironmentId(resolvedLoginEnvironment, adapterType, loginEnvironmentCapabilities?.pluginLoginTargets,
     { ownEnvironmentId: ownLoginComputerReady ? resolvedLoginEnvironmentId : null });
-  const loginHost = loginEnvironmentList.find(env => env.id === loginHostId);
-  const loginProviderSupportsPty = environmentSupportsLoginPty(
+  const loginHost = loginEnvironmentList.find(env => env.id === candidateHostId);
+  const candidateSupportsPty = environmentSupportsLoginPty(
     loginHost,
     loginEnvironmentCapabilities,
     adapterType,
@@ -1307,23 +1307,32 @@ function OnboardingWizardInner({
     return () => { connectAttemptRef.current++; };
   }, [effectiveOnboardingOpen, createdCompanyId, adapterType, credentialMode, step]);
 
-  const canShowAdapterLogin = Boolean(
-    adapterCaps.login != null &&
-      resolvedLoginEnvironmentId &&
-      createdCompanyId &&
-      loginProviderSupportsPty,
-  );
-  const loginRequiresAgent = canShowAdapterLogin && environmentLoginRequiresAgent(loginHost, loginEnvironmentCapabilities);
+  const candidateRequiresAgent = environmentLoginRequiresAgent(loginHost, loginEnvironmentCapabilities);
   const loginComputer = useAgentComputerLogin({
-    required: loginRequiresAgent && loginHostId === resolvedLoginEnvironmentId,
+    required: candidateRequiresAgent && candidateHostId === resolvedLoginEnvironmentId,
     agent: loginAgent,
-    environmentId: loginHostId,
+    environmentId: candidateHostId,
     instanceDefaultEnvironmentId: instanceSettingsForLogin?.defaultEnvironmentId ?? null,
     settled: loginAgentSettled,
     holdKey: adapterType,
   });
-  const loginComputerReady = loginComputer.ready;
-  const loginOnOwnComputer = loginRequiresAgent && loginComputer.ownComputer;
+  const inLoginStep = effectiveOnboardingOpen && step === 4 && credentialMode !== "api" && connectPhase !== "idle";
+  const host = useLoginAttemptHost(
+    JSON.stringify([createdCompanyId, adapterType, model, runner, resolvedLoginEnvironmentId]),
+    inLoginStep,
+    connectPhase !== "collapsing" && !connectPhase.startsWith("unwind"),
+    {
+      environmentId: candidateHostId,
+      requiresAgent: candidateRequiresAgent,
+      ready: loginComputer.ready,
+      canLogin: candidateSupportsPty,
+      agentId: loginComputer.ownComputer ? loginAgentId ?? undefined : undefined,
+    },
+  );
+  const loginHostId = host.environmentId;
+  const loginComputerReady = host.ready;
+  const loginRequiresAgent = host.requiresAgent;
+  const canShowAdapterLogin = Boolean(adapterCaps.login && createdCompanyId && loginHostId && host.canLogin);
   const loginComputerReadFailed = loginRequiresAgent && !loginComputerReady && loginAgentQuery.isError;
   const loginComputerError = !loginRequiresAgent || loginComputerReady ? null
     : loginComputerReadFailed ? "Could not check your agent's computer." : loginAgent?.lifecycleError ?? null;
@@ -3801,12 +3810,12 @@ function OnboardingWizardInner({
                          No "Use saved login" control: the hire step already
                          applies a stored login on its own. */
                       <AdapterLoginPanel
-                        key={`${adapterType}:${loginHostId}:${loginOnOwnComputer ? loginAgentId : ""}`}
+                        key={`${adapterType}:${loginHostId}:${host.agentId ?? ""}`}
                         companyId={createdCompanyId}
                         adapterType={adapterType}
                         environmentId={loginHostId}
                         requiresAgent={loginRequiresAgent}
-                        agentId={loginOnOwnComputer ? loginAgentId ?? undefined : undefined}
+                        agentId={host.agentId}
                         chrome="onboarding"
                         aiConnection={managedSubscriptionIntent}
                         autoStart

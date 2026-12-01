@@ -1077,7 +1077,7 @@ function Setup({
                       />
                     </div>
                     {connectionSettingsReady ? <fieldset disabled={!ready} className="contents"><AgentProviderConnection
-                      key={loginHostId ?? "local"}
+                      key={JSON.stringify([companyId, connectionAdapter, environmentId])}
                       companyId={companyId}
                       adapterType={connectionAdapter}
                       environmentId={loginHostId}
