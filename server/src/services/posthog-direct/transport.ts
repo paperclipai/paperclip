@@ -11,6 +11,7 @@ import {
   getResolvedCloudTrialInferenceEnabled,
   onCloudTrialInferenceCohortChange,
 } from "../cloud-posthog-cohort.js";
+import { onCloudRuntimeIdentityChange } from "../cloud-runtime-identity.js";
 import {
   buildCloudDirectEvent,
   buildPostHogDirectEvent,
@@ -103,6 +104,7 @@ export function createPostHogDirectTransport(
   let clientPromise: Promise<PostHogNodeClient> | null = null;
   let pendingAnnouncement: { startup: WorkspaceStartup; occurredAt: string } | null = null;
   let announcedCohort: boolean | null = null;
+  let announcedIdentity: { stackSlug: string | null; primaryHost: string | null } | null = null;
   let explicitCloudTrialInferenceEnabled: boolean | null = null;
 
   const effectiveCloudTrialInferenceEnabled = (): boolean =>
@@ -134,6 +136,59 @@ export function createPostHogDirectTransport(
   const unsubscribeCohortChange = onCloudTrialInferenceCohortChange((enabled) => {
     if (explicitCloudTrialInferenceEnabled !== null) return;
     syncWorkspaceGroupCohort(enabled);
+  });
+
+  const syncWorkspaceGroupIdentity = (stackId: string, stackSlug: string, primaryHost: string) => {
+    if (stackId !== config.stackId) return;
+    if (pendingAnnouncement) {
+      pendingAnnouncement = {
+        ...pendingAnnouncement,
+        startup: {
+          ...pendingAnnouncement.startup,
+          stackSlug,
+          primaryHost,
+        },
+      };
+      return;
+    }
+    if (
+      !announcedIdentity ||
+      (announcedIdentity.stackSlug === stackSlug && announcedIdentity.primaryHost === primaryHost) ||
+      !clientPromise
+    ) {
+      return;
+    }
+    announcedIdentity = { stackSlug, primaryHost };
+    const activeConfig = currentConfig();
+    void clientPromise
+      .then(async (client) => {
+        client.groupIdentify({
+          groupType: POSTHOG_WORKSPACE_GROUP_TYPE,
+          groupKey: activeConfig.stackId,
+          disableGeoip: true,
+          properties: {
+            stack_slug: stackSlug,
+            primary_host: primaryHost,
+            environment: activeConfig.environment,
+            cloud_trial_inference_enabled: activeConfig.cloudTrialInferenceEnabled,
+            cloud_trial_inference_cohort: cloudTrialInferenceCohort(activeConfig.cloudTrialInferenceEnabled),
+          },
+        });
+        await client.flush();
+      })
+      .catch(() => {
+        // Best-effort analytics must never interrupt Cloud runtime identity claims.
+      });
+  };
+
+  const unsubscribeIdentityChange = onCloudRuntimeIdentityChange((identity) => {
+    let primaryHost: string;
+    try {
+      primaryHost = new URL(identity.canonicalOrigin).hostname;
+    } catch {
+      return;
+    }
+    syncWorkspaceGroupIdentity(identity.stackId, identity.stackSlug, primaryHost);
   });
 
   const currentConfig = (): CloudPostHogConfig => {
@@ -176,6 +231,10 @@ export function createPostHogDirectTransport(
   ) {
     const activeConfig = currentConfig();
     announcedCohort = activeConfig.cloudTrialInferenceEnabled;
+    announcedIdentity = {
+      stackSlug: startup.stackSlug,
+      primaryHost: startup.primaryHost,
+    };
     client.groupIdentify({
       groupType: POSTHOG_WORKSPACE_GROUP_TYPE,
       groupKey: activeConfig.stackId,
@@ -312,6 +371,7 @@ export function createPostHogDirectTransport(
 
     async shutdown(): Promise<void> {
       unsubscribeCohortChange();
+      unsubscribeIdentityChange();
       if (!clientPromise) return;
       const client = await clientPromise.catch(() => null);
       if (!client) return;
