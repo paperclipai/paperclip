@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, gt, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentRoomMembers,
@@ -35,6 +35,8 @@ type Wakeup = Pick<ReturnType<typeof heartbeatService>, "wakeup">;
 
 const TERMINAL_RUN_STATUSES = ["succeeded", "failed", "timed_out", "cancelled"];
 const LIVE_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed"];
+/** Slack between this process's clock and Postgres' when matching runs to the turn that started them. */
+const TURN_CLOCK_SLACK_MS = 2_000;
 const ROOM_ACTOR_ID = "agent_room";
 const MESSAGE_PAGE = 200;
 
@@ -337,7 +339,12 @@ export function startAgentRoomEngine(db: Db, heartbeat: Wakeup, opts: { isPaused
     });
   }
 
-  async function hasLiveWork(agentId: string, issueId: string) {
+  /**
+   * Whether the agent's turn on the room issue is still going. A live run holds the turn.
+   * Once a run that started on this turn has ended, the turn is over, even if a retry or
+   * follow-up wake is parked on the issue; otherwise a pending wake holds it.
+   */
+  async function hasLiveWork(agentId: string, issueId: string, turnStartedAt?: Date | null) {
     const [run] = await db
       .select({ id: heartbeatRuns.id })
       .from(heartbeatRuns)
@@ -348,6 +355,20 @@ export function startAgentRoomEngine(db: Db, heartbeat: Wakeup, opts: { isPaused
       ))
       .limit(1);
     if (run) return true;
+    if (turnStartedAt) {
+      const since = new Date(turnStartedAt.getTime() - TURN_CLOCK_SLACK_MS);
+      const [ended] = await db
+        .select({ id: heartbeatRuns.id })
+        .from(heartbeatRuns)
+        .where(and(
+          eq(heartbeatRuns.agentId, agentId),
+          eq(heartbeatRuns.issueId, issueId),
+          inArray(heartbeatRuns.status, TERMINAL_RUN_STATUSES),
+          gte(heartbeatRuns.createdAt, since),
+        ))
+        .limit(1);
+      if (ended) return false;
+    }
     const [wake] = await db
       .select({ id: agentWakeupRequests.id })
       .from(agentWakeupRequests)
@@ -372,11 +393,10 @@ export function startAgentRoomEngine(db: Db, heartbeat: Wakeup, opts: { isPaused
     const members = memberRows.map((m) => ({ id: m.id, name: m.name }));
     const available = new Set(memberRows.filter((m) => m.status !== "terminated").map((m) => m.id));
 
-    const cursorFilter = room.cursorCommentAt
-      ? or(
-          gt(issueComments.createdAt, room.cursorCommentAt),
-          and(eq(issueComments.createdAt, room.cursorCommentAt), gt(issueComments.id, room.cursorCommentId ?? "00000000-0000-0000-0000-000000000000")),
-        )
+    // Compare against the cursor comment's own stored timestamp: Postgres keeps microseconds,
+    // a JS Date only milliseconds, so comparing with room.cursorCommentAt re-reads the last comment.
+    const cursorFilter = room.cursorCommentId
+      ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (coalesce((select c.created_at from issue_comments c where c.id = ${room.cursorCommentId}::uuid), ${(room.cursorCommentAt ?? new Date(0)).toISOString()}::timestamptz), ${room.cursorCommentId}::uuid)`
       : undefined;
     const comments = await db
       .select({
@@ -409,7 +429,7 @@ export function startAgentRoomEngine(db: Db, heartbeat: Wakeup, opts: { isPaused
     let activeAgentId = room.activeAgentId;
     let activeRunId = room.activeRunId;
     let activeSince = room.activeSince;
-    if (activeAgentId && !(await hasLiveWork(activeAgentId, room.issueId))) {
+    if (activeAgentId && !(await hasLiveWork(activeAgentId, room.issueId, activeSince))) {
       activeAgentId = null;
       activeRunId = null;
       activeSince = null;
@@ -418,6 +438,7 @@ export function startAgentRoomEngine(db: Db, heartbeat: Wakeup, opts: { isPaused
     const queue = state.turnQueue.filter((id) => available.has(id));
     while (!activeAgentId && queue.length > 0) {
       const next = queue.shift()!;
+      const dispatchedAt = new Date();
       await issuesSvc.update(room.issueId, { assigneeAgentId: next, status: "todo" });
       await logActivity(db, {
         companyId: room.companyId,
@@ -443,10 +464,10 @@ export function startAgentRoomEngine(db: Db, heartbeat: Wakeup, opts: { isPaused
           wakeReason: "issue_commented",
         },
       });
-      if (run || (await hasLiveWork(next, room.issueId))) {
+      if (run || (await hasLiveWork(next, room.issueId, dispatchedAt))) {
         activeAgentId = next;
         activeRunId = run?.id ?? null;
-        activeSince = new Date();
+        activeSince = dispatchedAt;
       } else {
         logger.info({ roomId, agentId: next }, "agent room skipped a member whose wake was not accepted");
       }
