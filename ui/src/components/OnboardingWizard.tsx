@@ -1165,7 +1165,7 @@ function OnboardingWizardInner({
       createdCompanyId &&
       loginProviderSupportsPty,
   );
-  const loginRequiresAgent = canShowAdapterLogin && environmentLoginRequiresAgent(resolvedLoginEnvironment);
+  const loginRequiresAgent = canShowAdapterLogin && environmentLoginRequiresAgent(resolvedLoginEnvironment, loginEnvironmentCapabilities);
   const agentSettledOnChoice = (agent: Pick<Agent, "adapterType" | "adapterConfig">) =>
     agentHarnessType(agent.adapterType, agent.adapterConfig) === adapterType
     && (!model.trim() || agent.adapterConfig?.model === model.trim());
