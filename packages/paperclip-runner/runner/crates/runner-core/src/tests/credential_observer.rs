@@ -24,6 +24,7 @@ impl Fixture {
             armed: false,
             pending: None,
             host_file: None,
+            write_intent: None,
             silent: false,
         });
         observer.save(observer.state.as_ref().unwrap()).unwrap();
@@ -647,9 +648,28 @@ fn antigravity_reports_only_refresh_rotation_for_both_native_formats() {
             .restore_with_host_file(|| Ok(Some(host.clone())))
             .unwrap();
         resumed.acknowledge(1).unwrap();
+        // Simulate a crash after replacing the host file but before saving its event.
+        let mut interrupted = resumed.state.clone().unwrap();
+        interrupted.write_intent = Some(antigravity_snapshot("intermediate").fingerprint);
+        resumed.save(&interrupted).unwrap();
+        f.write(
+            "host.json",
+            &json!({"client_id":"selected-client","refresh_token":"intermediate"}),
+        );
+        let mut resumed = CredentialObserver::new(&state_dir, "session");
+        resumed
+            .restore_with_host_file(|| Ok(Some(host.clone())))
+            .unwrap();
         write("rotated-again", "other-access");
         resumed.poll(true).unwrap();
         assert_eq!(resumed.pending(), Some(update_event("antigravity", 2)));
+        resumed.acknowledge(1).unwrap();
+        resumed.poll(true).unwrap();
+        assert_eq!(resumed.pending(), Some(update_event("antigravity", 3)));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&host).unwrap()).unwrap()["refresh_token"],
+            "rotated-again"
+        );
         resumed.acknowledge(1).unwrap();
         f.write("host.json", &json!({"refresh_token":"reconnected"}));
         write("stale-run", "access");
