@@ -270,6 +270,7 @@ import {
 } from "./recovery/issue-graph-liveness.js";
 import {
   nonChatAndChannelIssueCondition,
+  nonChatAndPassiveChannelCondition,
   parseScopeFilter,
   surfaceScopeCondition,
   visibleIssueCondition,
@@ -2781,7 +2782,7 @@ export async function runWorkspaceIsFinalized(
   return heartbeatRunIsTerminalOrMissing(dbOrTx, runId);
 }
 
-async function listIssueDependencyReadinessMap(
+export async function listIssueDependencyReadinessMap(
   dbOrTx: Pick<Db, "select">,
   companyId: string,
   issueIds: string[],
@@ -3435,6 +3436,7 @@ async function withIssueLabels(
     const issueLabels = labelsByIssueId.get(row.id) ?? [];
     return {
       ...row,
+      ...("claimTokenHash" in row ? { claimTokenHash: null } : {}),
       labels: issueLabels,
       labelIds: issueLabels.map((label) => label.id),
       watchdog: watchdogByIssueId.get(row.id) ?? null,
@@ -5319,6 +5321,7 @@ const issueListSelect = {
   id: issues.id,
   companyId: issues.companyId,
   projectId: issues.projectId,
+  channelId: issues.channelId,
   projectWorkspaceId: issues.projectWorkspaceId,
   goalId: issues.goalId,
   parentId: issues.parentId,
@@ -5362,7 +5365,19 @@ const issueListSelect = {
   executionLockedAt: issues.executionLockedAt,
   createdByAgentId: issues.createdByAgentId,
   createdByUserId: issues.createdByUserId,
+  createdByProfile: issues.createdByProfile,
   responsibleUserId: issues.responsibleUserId,
+  kvLabels: issues.kvLabels,
+  schemaBlocks: issues.schemaBlocks,
+  resultSchemaRef: issues.resultSchemaRef,
+  claimEpoch: issues.claimEpoch,
+  claimTokenHash: sql<null>`null`,
+  claimHolderAgentId: issues.claimHolderAgentId,
+  claimHolderUserId: issues.claimHolderUserId,
+  claimHolderProfile: issues.claimHolderProfile,
+  claimLeasedAt: issues.claimLeasedAt,
+  claimLeaseExpiresAt: issues.claimLeaseExpiresAt,
+  claimAttemptCount: issues.claimAttemptCount,
   issueNumber: issues.issueNumber,
   identifier: issues.identifier,
   originKind: issues.originKind,
@@ -7242,7 +7257,7 @@ export function issueService(db: Db) {
 
   async function getIssueByUuid(id: string) {
     const row = await retryIdempotentDatabaseOperation(() => db
-      .select({ ...getTableColumns(issues), displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
+      .select({ ...getTableColumns(issues), claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
       .from(issues)
       .where(eq(issues.id, id))
       .then((rows) => rows[0] ?? null));
@@ -7253,7 +7268,7 @@ export function issueService(db: Db) {
 
   async function getIssueByIdentifier(identifier: string) {
     const row = await retryIdempotentDatabaseOperation(() => db
-      .select({ ...getTableColumns(issues), displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
+      .select({ ...getTableColumns(issues), claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
       .from(issues)
       .where(eq(issues.identifier, identifier.toUpperCase()))
       .then((rows) => rows[0] ?? null));
@@ -8581,7 +8596,7 @@ export function issueService(db: Db) {
         .from(participated).innerJoin(issues, eq(issues.id, sql`"mine_participants"."id"`)).where(and(
         eq(issues.companyId, companyId),
         visibleIssueCondition(),
-        nonChatAndChannelIssueCondition(),
+        nonChatAndPassiveChannelCondition(companyId, userId),
         nonPluginOperationIssueCondition(),
         ne(issues.status, "cancelled"),
         inboxVisibleForUserCondition(companyId, userId),
@@ -8639,7 +8654,7 @@ export function issueService(db: Db) {
         ? sql<boolean>`NOT (${inboxVisibleForUserCondition(companyId, inboxArchive.userId)})`
         : undefined;
       if (inboxArchive?.mode === "archived" && archivedCondition) conditions.push(archivedCondition);
-      const { scopes, condition: scopeCondition } = surfaceScopeCondition(filters);
+      const { scopes, condition: scopeCondition } = surfaceScopeCondition({ ...filters, companyId });
       if (scopeCondition) conditions.push(scopeCondition);
       // Explicit child navigation includes waiting chat tasks, just like
       // readable-child counts. Ambient lists still omit idle conversations.
@@ -9047,7 +9062,7 @@ export function issueService(db: Db) {
       if (filters?.readCondition) conditions.push(filters.readCondition);
       const creationCondition = creationVisibilityCondition(companyId, filters);
       if (creationCondition) conditions.push(creationCondition);
-      const { scopes, condition: scopeCondition } = surfaceScopeCondition(filters);
+      const { scopes, condition: scopeCondition } = surfaceScopeCondition({ ...filters, companyId });
       if (scopeCondition) conditions.push(scopeCondition);
       if (!filters?.q?.trim() && !filters?.issueIds && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
         conditions.push(nonIdleSlackIssueCondition());
