@@ -36,6 +36,8 @@ export const HTTP_LOG_REDACT_PATHS = [
   // names can cover them. Redact the whole envelope instead.
   "reqBody.credentialValues",
   "reqBody.browserCode",
+  // Linear key pasted in Settings → Connected sources.
+  "reqBody.apiKey",
   "reqBody.redirectUrl",
   "errorContext.details.credentials",
 ] as const;

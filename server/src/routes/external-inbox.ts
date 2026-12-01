@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { EXTERNAL_INBOX_ACTION_KINDS } from "@paperclipai/shared";
 import { badRequest, forbidden } from "../errors.js";
+import { storeLinearKey } from "../services/external-inbox/linear.js";
 import { externalInboxService, SYNCABLE_SOURCES } from "../services/external-inbox/service.js";
 import { assertBoard, assertCompanyAccess, assertInstanceAdmin } from "./authz.js";
 
@@ -33,7 +34,10 @@ export function externalInboxRoutes(db: Db) {
     source: z.enum(SYNCABLE_SOURCES),
     account: z.string().trim().min(1).max(320),
     enabled: z.boolean(),
-  }).strict();
+    // Linear only: a pasted personal API key, saved to this Mac's Keychain and
+    // never stored, logged or echoed back.
+    apiKey: z.string().trim().min(1).max(500).optional(),
+  }).strict().refine(body => body.apiKey === undefined || body.source === "linear", { path: ["apiKey"] });
 
   // Connecting an account reads that person's mail or issues with credentials
   // on this machine, so only the instance admin (the machine's owner) may do it.
@@ -42,7 +46,9 @@ export function externalInboxRoutes(db: Db) {
     assertInstanceAdmin(req);
     const parsed = sourceSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest("Invalid source");
-    res.json(await svc.setSource({ companyId, userId, ...parsed.data }));
+    const { apiKey, ...input } = parsed.data;
+    if (apiKey) await storeLinearKey(input.account, apiKey);
+    res.json(await svc.setSource({ companyId, userId, ...input }));
   });
 
   router.post("/companies/:companyId/external-inbox/sync", async (req, res) => {
