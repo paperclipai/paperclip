@@ -864,8 +864,11 @@ export function ApprovalResolver({ item, companyId, toggle, onResolved, shareDra
 
   // Verb order matches the collapsed row exactly (revise → reject → approve),
   // so expanding never moves the button the operator was already aiming at.
+  // A config change always shows what it changes before the verbs.
+  const configChange = item.subject.metadata?.type === "config_change";
   return (
     <>
+      {configChange ? <ApprovalCardPanel item={item} companyId={companyId} /> : null}
       {actionError ? <p role="alert" className="text-sm text-destructive">{actionError}</p> : null}
       <Textarea
         value={note}
@@ -875,10 +878,13 @@ export function ApprovalResolver({ item, companyId, toggle, onResolved, shareDra
         disabled={pending}
       />
       <ResolverFooter toggle={toggle}>
-        <Button size="sm" variant="outline" onClick={() => revise.mutate()} disabled={pending}>
-          {working === "revise" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-          Request revision
-        </Button>
+        {/* A config change is decided as proposed: reject with a note and the agent proposes again. */}
+        {configChange ? null : (
+          <Button size="sm" variant="outline" onClick={() => revise.mutate()} disabled={pending}>
+            {working === "revise" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            Request revision
+          </Button>
+        )}
         <Button size="sm" variant="destructive" onClick={() => reject.mutate()} disabled={pending}>
           {working === "reject" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           Reject

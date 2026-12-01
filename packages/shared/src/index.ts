@@ -4,6 +4,7 @@ export * from "./slack-app-manifest.js";
 export * from "./analytics-consent.js";
 export * from "./routine-suggestions.js";
 export * from "./ideas.js";
+export * from "./config-change-requests.js";
 export * from "./task-contracts.js";
 export * from "./responsibility-automation.js";
 export * from "./standing-checks.js";

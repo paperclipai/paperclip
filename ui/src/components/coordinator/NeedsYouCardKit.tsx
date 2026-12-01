@@ -34,6 +34,7 @@ const APPROVAL_LABELS: Record<string, string> = {
   hire_agent: "Approve an agent hire",
   approve_ceo_strategy: "Approve a strategy",
   budget_override_required: "Approve a budget override",
+  config_change: "Approve a config change",
 };
 
 /** The card's type, said as what to do ("Review a plan"). */

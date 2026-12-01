@@ -1,13 +1,14 @@
 import type { ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { FileText, UserRound } from "lucide-react";
-import { AGENT_ROLE_LABELS, type AgentRole, type AttentionItem } from "@paperclipai/shared";
+import { AGENT_ROLE_LABELS, isConfigChangeApprovalPayload, type AgentRole, type AttentionItem } from "@paperclipai/shared";
 import { agentsApi } from "../api/agents";
 import { approvalsApi } from "../api/approvals";
 import { getAdapterLabel } from "../adapters/adapter-display-registry";
 import { queryKeys } from "../lib/queryKeys";
 import { formatCents } from "../lib/utils";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./coordinator/NeedsYouCardKit";
+import { ConfigChangeRequestBody } from "./ConfigChangePayload";
 
 function payloadString(payload: Record<string, unknown> | undefined, key: string): string | null {
   const value = payload?.[key];
@@ -18,6 +19,7 @@ const APPROVAL_KIND_LABELS: Record<string, string> = {
   request_board_approval: "Board approval request",
   approve_ceo_strategy: "Strategy approval",
   budget_override_required: "Budget override request",
+  config_change: "Config change request",
 };
 
 const wholeDollars =(cents: number) => formatCents(cents).replace(/\.00$/, "");
@@ -39,6 +41,11 @@ export function ApprovalCardPanel({ item, companyId, artifactRow, onViewDetails 
   const reportsTo = payloadString(payload, "reportsTo");
   const agents = useQuery({ queryKey: queryKeys.agents.list(companyId), queryFn: () => agentsApi.list(companyId), enabled: hire && !!reportsTo });
   if (artifactRow) return <NeedsYouPanel>{artifactRow}</NeedsYouPanel>;
+  // A config change shows exactly what changes: summary, before/after diff, why.
+  if (item.subject.metadata?.type === "config_change") {
+    if (isConfigChangeApprovalPayload(payload)) return <NeedsYouPanel><ConfigChangeRequestBody payload={payload} /></NeedsYouPanel>;
+    return <NeedsYouPanel><NeedsYouPanelNote>{approval.isError ? "Couldn't load the change." : "Loading the change…"}</NeedsYouPanelNote></NeedsYouPanel>;
+  }
   if (hire) {
     const budget = typeof payload?.budgetMonthlyCents === "number" && payload.budgetMonthlyCents > 0 ? payload.budgetMonthlyCents : null;
     const name = payloadString(payload, "name") ?? item.subject.title ?? "New agent";

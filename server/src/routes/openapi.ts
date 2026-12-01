@@ -168,6 +168,7 @@ import {
   updateUserSecretValueSchema,
   // Approval
   createApprovalSchema,
+  proposeConfigChangeSchema,
   resolveApprovalSchema,
   requestApprovalRevisionSchema,
   cancelApprovalSchema,
@@ -6245,6 +6246,19 @@ registry.registerPath({
     body: jsonBody(createApprovalSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/config-change-requests",
+  tags: ["approvals"],
+  summary: "Propose a config change for the owner to approve",
+  description: "Proposes one exact change: an agent's instructions file, its skills (add/remove/replace), connecting a tool by link and turning it on for agents, the company instructions, or safe runtime settings (model, effort, max turns, timeout). An agent may target itself or agents that report to it. The server snapshots the current state and creates a pending `config_change` approval that the owner sees as one Inbox card with a before/after diff. On approval the server applies exactly the stored change, or marks the request `stale` if the target changed meanwhile (re-read and propose again). Secrets, spending, outside messages and deletes are refused. Wakes the requester with PAPERCLIP_APPROVAL_ID/PAPERCLIP_APPROVAL_STATUS when decided.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: jsonBody(proposeConfigChangeSchema),
+  },
+  responses: { 201: r.ok(), 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable },
 });
 
 registry.registerPath({
