@@ -39,8 +39,8 @@ export const QUALIFIED_ACPX_PROFILE_DATA = {
     "agentServerPackage": "pi-acp",
     "agentServerVersion": "0.0.33",
     "agentRuntimePackage": "@earendil-works/pi-coding-agent",
-    "agentRuntimeVersion": "1.0.0",
-    "commandDigest": "sha256:42e186b921f36accf3087cf64986a88346dcdb0bdf78c2ef44a2c4f8abd3453a",
+    "agentRuntimeVersion": "1.7.0",
+    "commandDigest": "sha256:5f798272e3b1efa448007e93b1fcdd0d44b827d7e73d550288e821323be7c1a0",
     "permissionPolicy": "interactive"
   },
   "cursor": {
