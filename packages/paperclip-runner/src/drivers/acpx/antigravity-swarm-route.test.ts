@@ -96,6 +96,24 @@ describe("Antigravity swarm route selection", () => {
     expect(await runtime.identity()).toMatchObject({ mode: "swarm" });
     await runtime.close({ reason: "done" });
   });
+
+  it("routes an ordinary Antigravity turn to the direct CLI runtime instead of ACPX", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "agy-ordinary-route-")));
+    roots.push(root);
+    const cwd = join(root, "workspace");
+    mkdirSync(cwd);
+    const runtime = await openQualifiedAcpxRuntime({
+      command: { spawn: () => spawn(process.execPath, [FIXTURE], { cwd, detached: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, FAKE_AGY_SCENARIO: "success" } }), close: async () => {} },
+      profile: { agent: "antigravity", reportedModelId: "gemini-3.8-flash-low", qualificationModel: "gemini-3.8-flash-low" },
+      cwd, stateDirectory: root, providerSessionKey: "key", permissionMode: "approve-reads",
+      permissionPolicy: {}, launchEnvironment: {}, credentialFenceFds: null, activateCredentialFenceOwner: null, systemInstructions: "x",
+      mcpServers: [{ name: "paperclip", url: "http://127.0.0.1:9/mcp", bearerToken: "t", runnerOwned: true }], retainFailedAdmissionCleanup: () => {},
+    } as unknown as AcpxRuntimePortOpenOptions, {
+      createRuntime: () => { throw new Error("ordinary Antigravity turns must not enter ACPX"); },
+    });
+    expect(await runtime.identity()).toMatchObject({ mode: "persistent" });
+    await runtime.close({ reason: "done" });
+  });
 });
 
 describe("swarm hand-in instructions", () => {

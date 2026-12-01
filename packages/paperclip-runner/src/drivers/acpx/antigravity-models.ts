@@ -47,12 +47,10 @@ function retainCatalogCleanup(
   let leaseClosed = !lease;
   void closed?.then(() => { observedClose = true; });
   return (async () => {
-    while (true) {
+    while (!retired || !leaseClosed) {
       try {
         if (!retired) { await retireAntigravityProcess(child!, closed!); retired = true; }
         if (!leaseClosed) { await lease!.close(); leaseClosed = true; }
-        await syncAndCleanCliToken(home, staged);
-        return;
       } catch {
         let timer: ReturnType<typeof setTimeout> | undefined;
         const retry = new Promise<void>(resolve => { timer = setTimeout(resolve, 1_000); });
@@ -60,6 +58,7 @@ function retainCatalogCleanup(
         finally { if (timer) clearTimeout(timer); }
       }
     }
+    try { await syncAndCleanCliToken(home, staged); } catch { /* best-effort after retirement */ }
   })();
 }
 
