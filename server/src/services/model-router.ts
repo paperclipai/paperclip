@@ -1,10 +1,11 @@
 import { and, desc, eq, sql } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { documents, heartbeatRuns, type Db } from "@paperclipai/db";
 import {
   candidateKey,
   extractModelRouterFeatures,
   heuristicModelRouterDecision,
   modelRouterBucket,
+  modelRouterDecisionRequest,
   type ModelRouterCandidate,
   type ModelRouterDecisionRecord,
   type ModelRouterFeatures,
@@ -152,8 +153,20 @@ type Decider = (input: {
   task: ModelRouterTaskInput;
   features: ModelRouterFeatures;
   candidates: ModelRouterCandidate[];
+  baseline: ModelRouterCandidate;
   heuristic: ModelRouterCandidate;
+  guidance?: string | null;
 }) => Promise<{ candidate: ModelRouterCandidate; invocationId?: string; reason: string } | null>;
+
+export interface ModelRouterGuidance {
+  documentId: string;
+  revision: number;
+  body: string;
+}
+type GuidanceLoader = (companyId: string, documentId: string) => Promise<ModelRouterGuidance | null>;
+
+/** Guidance is read at decision time; a short cache keeps a burst of runs from re-reading it. */
+const GUIDANCE_CACHE_MS = 60_000;
 
 export interface ModelRouterTaskHistory {
   record?: ModelRouterDecisionRecord;
@@ -166,33 +179,30 @@ export function modelRouterService(db: Db, deps: {
   decisionModel?: Decider;
   now?: () => Date;
   history?: (companyId: string, agentId: string, taskKey: string) => Promise<ModelRouterTaskHistory>;
+  guidance?: GuidanceLoader;
 } = {}) {
   const now = deps.now ?? (() => new Date());
+  const guidanceCache = new Map<string, { at: number; value: ModelRouterGuidance | null }>();
+  const loadGuidance: GuidanceLoader = deps.guidance ?? (async (companyId, documentId) => {
+    const cacheKey = `${companyId}:${documentId}`;
+    const cached = guidanceCache.get(cacheKey);
+    if (cached && now().getTime() - cached.at < GUIDANCE_CACHE_MS) return cached.value;
+    const [row] = await db
+      .select({ body: documents.latestBody, revision: documents.latestRevisionNumber })
+      .from(documents)
+      .where(and(eq(documents.id, documentId), eq(documents.companyId, companyId)))
+      .limit(1);
+    const value = row && row.body.trim() ? { documentId, revision: row.revision, body: row.body } : null;
+    guidanceCache.set(cacheKey, { at: now().getTime(), value });
+    return value;
+  });
   const decisionModel: Decider = deps.decisionModel ?? (async (input) => {
     const service = decisionModelService(db);
-    const criteria = Object.fromEntries(input.candidates.slice(0, 20).map((candidate) => [
-      candidateKey(candidate),
-      `Relative cost ${candidate.costRank}; suited to work of difficulty up to ${candidate.capability.toFixed(2)} on a 0-1 scale.`,
-    ]));
-    if (Object.keys(criteria).length < 2) return null;
+    const request = modelRouterDecisionRequest(input);
+    if (!request) return null;
     const result = await service.decide(
       { companyId: input.companyId, feature: modelRouterDecisionFeature, actor: { type: "system" }, ...(input.issueId ? { issueId: input.issueId } : {}) },
-      {
-        state: {
-          title: input.task.title ?? "",
-          description: (input.task.description ?? "").slice(0, 4000),
-          family: input.features.family,
-          heuristicDifficulty: input.features.difficulty,
-          heuristicChoice: candidateKey(input.heuristic),
-        },
-        questions: {
-          model: {
-            type: "choice",
-            instructions: "An autonomous coding agent will work on this task. Pick the cheapest model and reasoning effort that will still finish it correctly on the first try. Prefer cheaper options for routine, well-specified work and stronger ones for ambiguous, risky or multi-step work.",
-            criteria,
-          },
-        },
-      },
+      request,
       AbortSignal.timeout(8000),
     );
     if (result.status !== "succeeded") return null;
@@ -200,7 +210,11 @@ export function modelRouterService(db: Db, deps: {
     if (answer?.type !== "choice") return null;
     const chosen = input.candidates.find((candidate) => candidateKey(candidate) === answer.choice);
     if (!chosen) return null;
-    return { candidate: chosen, invocationId: result.invocationId, reason: `decision model chose ${answer.choice}` };
+    return {
+      candidate: chosen,
+      invocationId: result.invocationId,
+      reason: input.guidance ? `decision model chose ${answer.choice} following your guidance` : `decision model chose ${answer.choice}`,
+    };
   });
 
   /** The latest decision for this task, and whether the run that used it failed. */
@@ -242,6 +256,7 @@ export function modelRouterService(db: Db, deps: {
     let reason: string;
     let decisionInvocationId: string | undefined;
     let pinnedFromRunId: string | undefined;
+    let guidanceUsed: ModelRouterDecisionRecord["guidance"];
     let scoredFeatures: Pick<ModelRouterFeatures, "difficulty" | "signals"> = features;
     const reuse = previous.record && !previous.latestFailed && previous.record.mode === input.policy.mode
       ? candidates.find((candidate) => candidate.model === previous.record!.recommended.model && candidate.effort === previous.record!.recommended.effort)
@@ -261,15 +276,32 @@ export function modelRouterService(db: Db, deps: {
       recommended = heuristic.candidate;
       decider = "heuristic";
       reason = heuristic.reason;
-      if (input.policy.decider === "decision_model") {
-        const allowed = candidates.filter((candidate) => input.policy.allowAboveBaseline || candidate.costRank <= baseline.costRank);
+      let guidance: ModelRouterGuidance | null = null;
+      if (input.policy.guidanceDocumentId) {
         try {
-          const modelChoice = await decisionModel({ companyId: input.companyId, issueId: input.issueId, task: taskWithHistory, features: scored, candidates: allowed, heuristic: heuristic.candidate });
+          guidance = await loadGuidance(input.companyId, input.policy.guidanceDocumentId);
+        } catch {
+          guidance = null;
+        }
+        if (!guidance) reason = `${reason} (guidance document not found or empty)`;
+      }
+      // Written guidance always goes through the decision model, which is what reads it.
+      if (input.policy.decider === "decision_model" || guidance) {
+        // The guidance can steer within these, never past them: above-baseline
+        // options are only offered when the policy allows them.
+        const allowed = candidates.filter((candidate) => input.policy.allowAboveBaseline || candidate.costRank <= baseline.costRank);
+        if (guidance) guidanceUsed = { documentId: guidance.documentId, revision: guidance.revision, followed: false };
+        try {
+          const modelChoice = await decisionModel({
+            companyId: input.companyId, issueId: input.issueId, task: taskWithHistory, features: scored,
+            candidates: allowed, baseline, heuristic: heuristic.candidate, guidance: guidance?.body ?? null,
+          });
           if (modelChoice) {
             recommended = modelChoice.candidate;
             decider = "decision_model";
             reason = modelChoice.reason;
             decisionInvocationId = modelChoice.invocationId;
+            if (guidanceUsed) guidanceUsed.followed = true;
           } else reason = `${reason} (decision model unavailable; used the local rules)`;
         } catch {
           reason = `${reason} (decision model failed; used the local rules)`;
@@ -304,6 +336,7 @@ export function modelRouterService(db: Db, deps: {
       signals: scoredFeatures.signals,
       decider,
       ...(decisionInvocationId ? { decisionInvocationId } : {}),
+      ...(guidanceUsed ? { guidance: guidanceUsed } : {}),
       reason: held === "human_override" ? `${reason}; a model set on the task takes precedence`
         : held === "session_before_routing" ? `${reason}; the task's session started before routing, so its model is kept`
         : reason,

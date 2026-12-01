@@ -159,3 +159,69 @@ describe("model router decisions", () => {
     expect(roundTrip.taskKey).toBe(routedKey);
   });
 });
+
+describe("written guidance", () => {
+  const guidanceId = "8f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b";
+  const guidancePolicy = (extra: Record<string, unknown> = {}) =>
+    parseModelRouterPolicy({ mode: "shadow", baseline: { model: "gpt-6-sol", effort: "high" }, guidanceDocumentId: guidanceId, ...extra })!;
+  const withGuidance = (
+    guidance: Parameters<typeof modelRouterService>[1]["guidance"],
+    decisionModel: Parameters<typeof modelRouterService>[1]["decisionModel"],
+  ) => modelRouterService({} as Db, { history: noHistory, guidance, decisionModel, now: () => new Date("2026-12-01T00:00:00Z") });
+
+  it("hands the guidance to the decision model even when the policy's decider is the local rules", async () => {
+    const seen: Array<string | null | undefined> = [];
+    const router = withGuidance(
+      async () => ({ documentId: guidanceId, revision: 3, body: "Use the light model at low effort for README edits." }),
+      async (call) => {
+        seen.push(call.guidance);
+        return { candidate: call.candidates.find((candidate) => candidate.model === "gpt-6-luna" && candidate.effort === "low")!, reason: "followed guidance" };
+      },
+    );
+    const outcome = await router.decide(input({ policy: guidancePolicy() }));
+    expect(seen).toEqual(["Use the light model at low effort for README edits."]);
+    expect(outcome.status).toBe("decided");
+    if (outcome.status !== "decided") return;
+    expect(outcome.record.recommended).toEqual({ model: "gpt-6-luna", effort: "low" });
+    expect(outcome.record.decider).toBe("decision_model");
+    expect(outcome.record.guidance).toEqual({ documentId: guidanceId, revision: 3, followed: true });
+    // Shadow mode still changes nothing about the run.
+    expect(outcome.overrides).toEqual({});
+  });
+
+  it("never offers the guidance anything above the agent's own model and effort", async () => {
+    let offered: string[] = [];
+    const router = withGuidance(
+      async () => ({ documentId: guidanceId, revision: 1, body: "Always use the strongest model at the highest effort." }),
+      async (call) => {
+        offered = call.candidates.map((candidate) => `${candidate.model}@${candidate.effort}`);
+        return null;
+      },
+    );
+    await router.decide(input({ policy: guidancePolicy({ candidates: [{ model: "gpt-6-sol", effort: "xhigh" }, { model: "gpt-6-luna", effort: "low" }] }) }));
+    expect(offered).toContain("gpt-6-sol@high");
+    expect(offered).not.toContain("gpt-6-sol@xhigh");
+  });
+
+  it("falls back to the local rules, and says so, when the guidance is missing", async () => {
+    let called = false;
+    const router = withGuidance(async () => null, async () => { called = true; return null; });
+    const outcome = await router.decide(input({ policy: guidancePolicy() }));
+    expect(called).toBe(false);
+    if (outcome.status !== "decided") throw new Error("expected a decision");
+    expect(outcome.record.decider).toBe("heuristic");
+    expect(outcome.record.reason).toContain("guidance document not found or empty");
+    expect(outcome.record.guidance).toBeUndefined();
+  });
+
+  it("records that the guidance was read but not followed when the decision model fails", async () => {
+    const router = withGuidance(
+      async () => ({ documentId: guidanceId, revision: 2, body: "Low effort for triage." }),
+      async () => { throw new Error("timeout"); },
+    );
+    const outcome = await router.decide(input({ policy: guidancePolicy() }));
+    if (outcome.status !== "decided") throw new Error("expected a decision");
+    expect(outcome.record.decider).toBe("heuristic");
+    expect(outcome.record.guidance).toEqual({ documentId: guidanceId, revision: 2, followed: false });
+  });
+});
