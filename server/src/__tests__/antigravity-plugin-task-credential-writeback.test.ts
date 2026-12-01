@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agents, companies, companyMemberships, connectionGrants, createDb, environmentLeases, environments, heartbeatRuns, plugins, toolConnections,
@@ -131,6 +131,26 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     await secretService(db).rotate(f.managed.credentialWriteback!.secretId, { value: signIn("fixture-reconnected") }, { userId: f.owner });
     expect(await sync("fixture-other")).toBe("binding_changed");
     expect(await f.credential()).toBe(signIn("fixture-reconnected"));
+  });
+
+  it("keeps a live export that overlaps task stop from consuming the final generation", async () => {
+    const f = await fixture(undefined, true);
+    const file = (token: string) => ({ type: "auth-file" as const, provider: "antigravity" as const, content: signIn(token) });
+    const live = syncPluginTaskCredentialHandoff(db, f, async () => {
+      // The live export started before stop, but its reply arrives after the stop is durable.
+      await db.update(environmentLeases).set({
+        metadata: sql`${environmentLeases.metadata} || '{"runnerTaskExecutionStopped":true}'::jsonb`,
+      }).where(eq(environmentLeases.id, f.leaseId));
+      return file("fixture-refreshed");
+    });
+    await expect(live).rejects.toThrow("authority changed");
+    const exportAfterStop = vi.fn(async () => file("fixture-refreshed"));
+    await syncPluginTaskCredentialHandoff(db, f, exportAfterStop);
+    expect(exportAfterStop).not.toHaveBeenCalled();
+    f.exportCredential(file("fixture-rotated"));
+    expect(await f.settle()).toBe("completed");
+    expect(await f.credential()).toBe(signIn("fixture-rotated", { project_id: "fixture-project" }));
+    expect((await f.lease()).metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: "rotated" });
   });
 
   it("saves a rotated refresh token for the same Google account and records it without the token", async () => {

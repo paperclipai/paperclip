@@ -65,6 +65,7 @@ export async function syncPluginTaskCredentialHandoff(
   if (!lease.metadata?.[key]) return;
   const handoff = handoffSchema.parse(lease.metadata[key]);
   if (handoff.state === "complete") return;
+  if (handoff.provider === "antigravity" && lease.metadata.runnerTaskExecutionStopped === true) return;
   const outcome = await writeBackCredentials(db, scope, lease.metadata, handoff, fetchCredential);
   if (outcome === "no_credentials") throw new Error("Plugin task credential snapshot unavailable");
   return outcome;
@@ -96,6 +97,8 @@ async function writeBackCredentials(
         }).where(and(
           eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, scope.leaseId),
           sql`${environmentLeases.metadata}->${key} = ${JSON.stringify(handoff)}::jsonb`,
+          // Once stop is recorded, only the final export can advance the saved token.
+          sql`coalesce(${environmentLeases.metadata}->>'runnerTaskExecutionStopped', 'false') = ${metadata.runnerTaskExecutionStopped === true ? "true" : "false"}`,
           sql`${environmentLeases.metadata}->>'runnerTaskGoogleCredentialHash' is not distinct from ${previous ?? null}`,
         )).returning({ id: environmentLeases.id });
         if (!updated.length) throw new Error("Plugin task Google credential authority changed");
