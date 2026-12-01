@@ -714,11 +714,37 @@ export async function assertChannelAccess(
 export function allowsUnchanneledScope(
   actor: Pick<HeadlessActorContext, "scopes">,
 ): boolean {
-  if (!actor.scopes?.channels) return true;
-  return actor.scopes.channels.some((pattern) => {
+  const channelScopes = actor.scopes?.channels;
+  if (!channelScopes || channelScopes.length === 0) return true;
+  return channelScopes.some((pattern) => {
     const t = pattern.trim().toLowerCase();
     return t === "*" || t === "**";
   });
+}
+
+export async function assertIssueChannelScopeAccess(
+  dbOrTx: DbOrTx,
+  issue: { channelId: string | null },
+  actor: HeadlessActorContext,
+): Promise<{ channel: typeof channels.$inferSelect | null; channelPath: string | null }> {
+  if (issue.channelId) {
+    const [ch] = await dbOrTx
+      .select()
+      .from(channels)
+      .where(eq(channels.id, issue.channelId))
+      .limit(1);
+    if (ch) {
+      await assertChannelAccess(dbOrTx, ch, actor);
+      return { channel: ch, channelPath: ch.path };
+    }
+    return { channel: null, channelPath: null };
+  }
+  if (!allowsUnchanneledScope(actor)) {
+    throw forbidden("Caller scopes do not allow accessing unchanneled issues", {
+      code: "scope_denied",
+    });
+  }
+  return { channel: null, channelPath: null };
 }
 
 export function buildSqlIssueLabelFilterCondition(expr: LabelFilterExpr): SQL<boolean> {

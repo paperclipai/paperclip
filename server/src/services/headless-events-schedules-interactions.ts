@@ -57,6 +57,7 @@ import {
   allowsUnchanneledScope,
   appendBoardEvent,
   assertChannelAccess,
+  assertIssueChannelScopeAccess,
   buildAuthActorFromHeadless,
   canAccessChannel,
   enforceHeadlessScopes,
@@ -264,17 +265,11 @@ export async function askOnIssue(
       throw notFound("Issue not found");
     }
 
-    let targetChannel: typeof channels.$inferSelect | null = null;
-    if (issue.channelId) {
-      const [ch] = await tx
-        .select()
-        .from(channels)
-        .where(eq(channels.id, issue.channelId));
-      if (ch) {
-        targetChannel = ch;
-        await assertChannelAccess(tx, ch, actor);
-      }
-    }
+    const { channel: targetChannel } = await assertIssueChannelScopeAccess(
+      tx,
+      issue,
+      actor,
+    );
 
     if (input.idempotencyKey) {
       const [existing] = await tx
@@ -509,17 +504,11 @@ export async function confirmOnIssue(
       throw notFound("Issue not found");
     }
 
-    let targetChannel: typeof channels.$inferSelect | null = null;
-    if (issue.channelId) {
-      const [ch] = await tx
-        .select()
-        .from(channels)
-        .where(eq(channels.id, issue.channelId));
-      if (ch) {
-        targetChannel = ch;
-        await assertChannelAccess(tx, ch, actor);
-      }
-    }
+    const { channel: targetChannel } = await assertIssueChannelScopeAccess(
+      tx,
+      issue,
+      actor,
+    );
 
     if (input.idempotencyKey) {
       const [existing] = await tx
@@ -752,17 +741,11 @@ async function resolveInteractionOnIssue(
       throw notFound("Issue not found");
     }
 
-    let targetChannel: typeof channels.$inferSelect | null = null;
-    if (issue.channelId) {
-      const [ch] = await tx
-        .select()
-        .from(channels)
-        .where(eq(channels.id, issue.channelId));
-      if (ch) {
-        targetChannel = ch;
-        await assertChannelAccess(tx, ch, actor);
-      }
-    }
+    const { channel: targetChannel } = await assertIssueChannelScopeAccess(
+      tx,
+      issue,
+      actor,
+    );
 
     let interaction: typeof issueThreadInteractions.$inferSelect | undefined;
     if (input.interactionId) {
@@ -1770,15 +1753,7 @@ export async function createSchedule(
       if (!readable) {
         throw notFound(`Issue '${input.target}' not found`);
       }
-      if (issue.channelId) {
-        const [ch] = await tx
-          .select()
-          .from(channels)
-          .where(eq(channels.id, issue.channelId));
-        if (ch) {
-          await assertChannelAccess(tx, ch, actor);
-        }
-      }
+      await assertIssueChannelScopeAccess(tx, issue, actor);
       targetIssueId = issue.id;
       normalizedTarget = issue.identifier ?? issue.id;
     } else {

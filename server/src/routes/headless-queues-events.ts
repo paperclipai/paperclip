@@ -1,6 +1,5 @@
 import { Router, type Request, type Response } from "express";
-import { eq } from "drizzle-orm";
-import { channels, type Db } from "@paperclipai/db";
+import { type Db } from "@paperclipai/db";
 import {
   parseDurationMs,
   type BoardEventType,
@@ -11,7 +10,7 @@ import { badRequest, notFound, unauthorized } from "../errors.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import {
   assertCanonicalIssueAccess,
-  assertChannelAccess,
+  assertIssueChannelScopeAccess,
   resolveHeadlessActor,
   resolveHeadlessIssueReadCondition,
   resolveIssueByIdOrIdentifier,
@@ -156,16 +155,7 @@ async function resolveIssueAndActor(
   });
 
   await assertCanonicalIssueAccess(db, req, issue, canonicalAction);
-  if (issue.channelId) {
-    const [ch] = await db
-      .select()
-      .from(channels)
-      .where(eq(channels.id, issue.channelId))
-      .limit(1);
-    if (ch) {
-      await assertChannelAccess(db, ch, actor);
-    }
-  }
+  await assertIssueChannelScopeAccess(db, issue, actor);
 
   return { issue, actor };
 }

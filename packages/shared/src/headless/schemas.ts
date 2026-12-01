@@ -68,7 +68,7 @@ function isDisjointLiteralAlternation(groupContent: string): boolean {
   if (parts.length < 2) return false;
   const firstChars = new Set<string>();
   for (const part of parts) {
-    if (!part || !/^[A-Za-z0-9_.:/@ -]+$/.test(part)) {
+    if (!part || !/^[A-Za-z0-9_-]+$/.test(part)) {
       return false;
     }
     const ch = part[0]!;

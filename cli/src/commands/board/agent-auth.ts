@@ -231,6 +231,29 @@ export async function handleBoardWhoami(opts: BoardCommonOptions): Promise<void>
   }
 }
 
+function buildSafeAgentLoginJson(connected: {
+  profile: string;
+  profilePath: string;
+  agentId: string;
+  agentName: string;
+  companyId: string;
+  apiBase: string;
+  keyId?: string | null;
+  expiresAt?: string | null;
+}) {
+  return {
+    ok: true,
+    profile: connected.profile,
+    profilePath: connected.profilePath,
+    agentId: connected.agentId,
+    agentName: connected.agentName,
+    companyId: connected.companyId,
+    apiBase: connected.apiBase,
+    ...(connected.keyId !== undefined ? { keyId: connected.keyId } : {}),
+    ...(connected.expiresAt !== undefined ? { expiresAt: connected.expiresAt } : {}),
+  };
+}
+
 export function registerBoardAgentAuthCommands(agentCmd: Command): void {
   addBoardClientOptions(
     agentCmd
@@ -364,7 +387,7 @@ export function registerBoardAgentAuthCommands(agentCmd: Command): void {
               saveProfile: profileName,
             });
             if (resolved.json) {
-              console.log(JSON.stringify({ ok: true, ...connected }, null, 2));
+              console.log(JSON.stringify(buildSafeAgentLoginJson(connected), null, 2));
               return;
             }
             console.log(
@@ -439,7 +462,7 @@ export function registerBoardAgentAuthCommands(agentCmd: Command): void {
                 saveProfile: profileName,
               });
               if (resolved.json) {
-                console.log(JSON.stringify({ ok: true, ...connected }, null, 2));
+                console.log(JSON.stringify(buildSafeAgentLoginJson(connected), null, 2));
               } else {
                 console.log(
                   pc.green(`Approved agent '${connected.agentName}' and saved profile '${connected.profile}' to ${connected.profilePath}`),

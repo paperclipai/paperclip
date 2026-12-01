@@ -40,8 +40,10 @@ import {
   validateSchemaBlocks,
 } from "./headless-schemas.js";
 import {
+  allowsUnchanneledScope,
   appendBoardEvent,
   assertChannelAccess,
+  assertIssueChannelScopeAccess,
   canAccessChannel,
   enforceHeadlessScopes,
   loadHeadlessIssueView,
@@ -117,15 +119,6 @@ function isChannelAllowedByScopes(
   } catch {
     return false;
   }
-}
-
-function allowsUnchanneledScope(actor: HeadlessActorContext): boolean {
-  const channelScopes = actor.scopes?.channels;
-  if (!channelScopes || channelScopes.length === 0) return true;
-  return channelScopes.some((p) => {
-    const trimmed = p.trim();
-    return trimmed === "*" || trimmed === "**";
-  });
 }
 
 function checkChannelQueueEligibility(
@@ -771,17 +764,11 @@ export async function renewTaskClaim(
       throw conflict("claim_lost", { code: "claim_lost", currentEpoch: 0 });
     }
 
-    let targetChannel: typeof channels.$inferSelect | null = null;
-    if (issue.channelId) {
-      const [ch] = await tx
-        .select()
-        .from(channels)
-        .where(eq(channels.id, issue.channelId));
-      if (ch) {
-        targetChannel = ch;
-        await assertChannelAccess(tx, ch, actor);
-      }
-    }
+    const { channel: targetChannel } = await assertIssueChannelScopeAccess(
+      tx,
+      issue,
+      actor,
+    );
 
     const epochMatches =
       input.claimEpoch === undefined || Number(issue.claimEpoch ?? 0) === input.claimEpoch;
@@ -871,17 +858,11 @@ export async function releaseTaskClaim(
       throw conflict("claim_lost", { code: "claim_lost", currentEpoch: 0 });
     }
 
-    let targetChannel: typeof channels.$inferSelect | null = null;
-    if (issue.channelId) {
-      const [ch] = await tx
-        .select()
-        .from(channels)
-        .where(eq(channels.id, issue.channelId));
-      if (ch) {
-        targetChannel = ch;
-        await assertChannelAccess(tx, ch, actor);
-      }
-    }
+    const { channel: targetChannel } = await assertIssueChannelScopeAccess(
+      tx,
+      issue,
+      actor,
+    );
 
     const epochMatches =
       input.claimEpoch === undefined || Number(issue.claimEpoch ?? 0) === input.claimEpoch;
@@ -999,17 +980,11 @@ export async function completeTaskClaim(
       throw conflict("claim_lost", { code: "claim_lost", currentEpoch: 0 });
     }
 
-    let targetChannel: typeof channels.$inferSelect | null = null;
-    if (issue.channelId) {
-      const [ch] = await tx
-        .select()
-        .from(channels)
-        .where(eq(channels.id, issue.channelId));
-      if (ch) {
-        targetChannel = ch;
-        await assertChannelAccess(tx, ch, actor);
-      }
-    }
+    const { channel: targetChannel } = await assertIssueChannelScopeAccess(
+      tx,
+      issue,
+      actor,
+    );
 
     const epochMatches =
       input.claimEpoch === undefined || Number(issue.claimEpoch ?? 0) === input.claimEpoch;
@@ -1358,17 +1333,11 @@ export async function failTaskClaim(
       throw conflict("claim_lost", { code: "claim_lost", currentEpoch: 0 });
     }
 
-    let targetChannel: typeof channels.$inferSelect | null = null;
-    if (issue.channelId) {
-      const [ch] = await tx
-        .select()
-        .from(channels)
-        .where(eq(channels.id, issue.channelId));
-      if (ch) {
-        targetChannel = ch;
-        await assertChannelAccess(tx, ch, actor);
-      }
-    }
+    const { channel: targetChannel } = await assertIssueChannelScopeAccess(
+      tx,
+      issue,
+      actor,
+    );
 
     const epochMatches =
       input.claimEpoch === undefined || Number(issue.claimEpoch ?? 0) === input.claimEpoch;

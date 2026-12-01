@@ -69,6 +69,7 @@ import {
   appendBoardEvent,
   assertCanonicalIssueAccess,
   assertChannelAccess,
+  assertIssueChannelScopeAccess,
   buildSqlIssueLabelFilterCondition,
   canAccessChannel,
   channelSubtreeCondition,
@@ -178,6 +179,17 @@ function mapInteractionRowToView(
     createdAt: row.createdAt.toISOString(),
     resolvedAt: row.resolvedAt ? row.resolvedAt.toISOString() : null,
   };
+}
+
+function isRestrictedBoardKeyRequest(req: Request): boolean {
+  return (
+    req.actor.source === "board_key" &&
+    Boolean(
+      req.actor.keyScopes?.channels ||
+        (req.actor.keyScopes?.actions &&
+          !req.actor.keyScopes.actions.some((a) => a.trim() === "*")),
+    )
+  );
 }
 
 export function headlessChannelsSchemasRoutes(
@@ -305,16 +317,7 @@ export function headlessChannelsSchemasRoutes(
       requiredAction: "label",
     });
     await assertCanonicalIssueAccess(db, req, issue, "issue:mutate");
-    if (issue.channelId) {
-      const [ch] = await db
-        .select()
-        .from(channels)
-        .where(eq(channels.id, issue.channelId))
-        .limit(1);
-      if (ch) {
-        await assertChannelAccess(db, ch, actor);
-      }
-    }
+    await assertIssueChannelScopeAccess(db, issue, actor);
     const updated = await mutateIssueKvLabels(
       db,
       issue.id,
@@ -422,7 +425,8 @@ export function headlessChannelsSchemasRoutes(
 
       const isHeadless =
         hasHeadlessBody || hasProfileHeader || targetIssue.channelId !== null;
-      if (!isHeadless) {
+      const isRestrictedKey = isRestrictedBoardKeyRequest(req);
+      if (!isHeadless && !isRestrictedKey) {
         next();
         return;
       }
@@ -433,17 +437,14 @@ export function headlessChannelsSchemasRoutes(
       });
       await assertCanonicalIssueAccess(db, req, targetIssue, "issue:comment");
 
-      let channelPath: string | null = null;
-      if (targetIssue.channelId) {
-        const [ch] = await db
-          .select()
-          .from(channels)
-          .where(eq(channels.id, targetIssue.channelId))
-          .limit(1);
-        if (ch) {
-          await assertChannelAccess(db, ch, actor);
-          channelPath = ch.path;
-        }
+      const { channelPath } = await assertIssueChannelScopeAccess(
+        db,
+        targetIssue,
+        actor,
+      );
+      if (!isHeadless) {
+        next();
+        return;
       }
 
       const mergedKvLabels = validateWritableKvLabelsOrThrow({
@@ -693,33 +694,37 @@ export function headlessChannelsSchemasRoutes(
         b.for !== undefined ||
         b.resultSchema !== undefined ||
         Boolean(req.header("x-paperclip-actor-profile"));
+      const isRestrictedKey = isRestrictedBoardKeyRequest(req);
 
-      if (!isHeadless) {
+      if (!isHeadless && !isRestrictedKey) {
         next();
         return;
       }
 
-      const targetIssue = await resolveIssueByIdOrIdentifier(
-        db,
-        req.params.id as string,
-      );
+      let targetIssue: typeof issues.$inferSelect;
+      try {
+        targetIssue = await resolveIssueByIdOrIdentifier(
+          db,
+          req.params.id as string,
+        );
+      } catch {
+        next();
+        return;
+      }
       const actor = await resolveHeadlessActor(db, req, targetIssue.companyId, {
         deploymentMode,
-        requiredAction: "tasks.create",
+        requiredAction: isHeadless ? "tasks.create" : "write",
       });
       await assertCanonicalIssueAccess(db, req, targetIssue, "issue:mutate");
 
-      let channelPath: string | null = null;
-      if (targetIssue.channelId) {
-        const [ch] = await db
-          .select()
-          .from(channels)
-          .where(eq(channels.id, targetIssue.channelId))
-          .limit(1);
-        if (ch) {
-          await assertChannelAccess(db, ch, actor);
-          channelPath = ch.path;
-        }
+      const { channelPath } = await assertIssueChannelScopeAccess(
+        db,
+        targetIssue,
+        actor,
+      );
+      if (!isHeadless) {
+        next();
+        return;
       }
 
       let labelPatch: Record<string, string> | undefined;
@@ -1351,13 +1356,7 @@ export function headlessChannelsSchemasRoutes(
         return;
       }
 
-      const isRestrictedBoardKey =
-        req.actor.source === "board_key" &&
-        Boolean(
-          req.actor.keyScopes?.channels ||
-            (req.actor.keyScopes?.actions &&
-              !req.actor.keyScopes.actions.some((a) => a.trim() === "*")),
-        );
+      const isRestrictedBoardKey = isRestrictedBoardKeyRequest(req);
 
       if (!explicitThreadView && !isRestrictedBoardKey && targetIssue.channelId === null) {
         next();
@@ -1369,21 +1368,7 @@ export function headlessChannelsSchemasRoutes(
         requiredAction: "read",
       });
       await assertCanonicalIssueAccess(db, req, targetIssue, "issue:read");
-
-      if (targetIssue.channelId) {
-        const [ch] = await db
-          .select()
-          .from(channels)
-          .where(eq(channels.id, targetIssue.channelId))
-          .limit(1);
-        if (ch) {
-          await assertChannelAccess(db, ch, actor);
-        }
-      } else if (actor.scopes?.channels) {
-        throw forbidden("Caller scopes do not allow reading non-channel issues", {
-          code: "scope_denied",
-        });
-      }
+      await assertIssueChannelScopeAccess(db, targetIssue, actor);
 
       if (!explicitThreadView && isBrowserRequest) {
         next();

@@ -31,7 +31,7 @@ import {
 } from "./headless-channels.js";
 import {
   appendBoardEvent,
-  assertChannelAccess,
+  assertIssueChannelScopeAccess,
   assertProjectReadAccess,
   enforceHeadlessScopes,
   loadHeadlessIssueView,
@@ -135,18 +135,8 @@ export async function mutateIssueKvLabels(
       throw conflict("Issue disappeared during transaction");
     }
 
-    let channelPath: string | null = null;
-    if (locked.channelId) {
-      const [ch] = await tx
-        .select()
-        .from(channels)
-        .where(eq(channels.id, locked.channelId))
-        .limit(1);
-      if (ch) {
-        await assertChannelAccess(tx, ch, actor);
-        channelPath = ch.path;
-      }
-    } else {
+    const { channelPath } = await assertIssueChannelScopeAccess(tx, locked, actor);
+    if (!locked.channelId) {
       enforceHeadlessScopes(actor, { action: "label" });
     }
 
@@ -310,16 +300,7 @@ export async function createBatchIssuesPlan(
             extRef,
             companyId,
           );
-          if (extIssue.channelId) {
-            const [extChannel] = await tx
-              .select()
-              .from(channels)
-              .where(eq(channels.id, extIssue.channelId))
-              .limit(1);
-            if (extChannel) {
-              await assertChannelAccess(tx, extChannel, actor);
-            }
-          }
+          await assertIssueChannelScopeAccess(tx, extIssue, actor);
           externalIssueByRef.set(extRef, extIssue);
         }
       }

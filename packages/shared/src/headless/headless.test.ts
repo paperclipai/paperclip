@@ -307,6 +307,7 @@ describe("headless contracts", () => {
     expect(() => assertSafeRegexPattern("^(red|blue)+$")).not.toThrow();
     expect(() => assertSafeRegexPattern("(?<kind>foo|bar)*")).not.toThrow();
     expect(() => assertSafeRegexPattern("^(a+)+$")).toThrow();
+    expect(() => assertSafeRegexPattern("^(a.|.a)+$")).toThrow();
     expect(() => assertSafeRegexPattern("(a|a)+")).toThrow();
     expect(() => assertSafeRegexPattern("(ab|ac)+")).toThrow();
     expect(() => assertSafeRegexPattern("(|a)+")).toThrow();

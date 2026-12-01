@@ -25,7 +25,9 @@ import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { accessRoutes } from "../routes/access.js";
 import { assertCompanyAccess } from "../routes/authz.js";
+import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { headlessIdentityRoutes } from "../routes/headless-identity.js";
+import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
 import { issueRoutes } from "../routes/issues.js";
 import { authorizationService, issueReadSqlCondition } from "../services/authorization.js";
 import { enforceHeadlessScopes, resolveHeadlessActor } from "../services/headless-common.js";
@@ -93,7 +95,10 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
     return app;
   }
 
-  function buildAuthenticatedApp(validUserIds: Set<string>) {
+  function buildAuthenticatedApp(
+    validUserIds: Set<string>,
+    extraRoutes: express.Router[] = [],
+  ) {
     const app = express();
     app.use(express.json());
     app.use(
@@ -114,6 +119,9 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
       }),
     );
     app.use("/api", headlessIdentityRoutes(db, { deploymentMode: "authenticated" }));
+    for (const router of extraRoutes) {
+      app.use("/api", router);
+    }
     app.use(
       "/api",
       accessRoutes(db, {
@@ -739,5 +747,116 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
       ignoreInstanceAdmin: true,
       readable: false,
     });
+  });
+
+  it("blocks channel-scoped board_api_key (scopes.channels=['build/*']) from reading or mutating unchanneled board issues", async () => {
+    const ownerId = randomUUID();
+    const companyId = randomUUID();
+    const now = new Date();
+    await db.insert(authUsers).values({
+      id: ownerId,
+      name: "Scope Owner",
+      email: `${ownerId}@example.invalid`,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Scoped Key Org",
+      issuePrefix: "SKO",
+      agentIdentityPolicy: "delegated_profiles",
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: ownerId,
+      status: "active",
+      membershipRole: "owner",
+    });
+
+    const [unchanneledIssue] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        channelId: null,
+        title: "Board-level confidential task",
+        status: "todo",
+        scope: "board",
+        priority: "medium",
+        issueNumber: 1,
+        identifier: "SKO-1",
+        createdByUserId: ownerId,
+        responsibleUserId: ownerId,
+      })
+      .returning();
+
+    const app = buildAuthenticatedApp(new Set([ownerId]), [
+      headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }),
+      headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated" }),
+      issueRoutes(db, { deploymentMode: "authenticated" } as any),
+    ]);
+    const scopedKeyRes = await request(app)
+      .post("/api/board-api-keys")
+      .set("X-Test-Session", ownerId)
+      .send({
+        name: "Build Channel Only",
+        companyId,
+        scopes: { channels: ["build/*"] },
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      })
+      .expect(201);
+    const scopedToken = scopedKeyRes.body.token as string;
+
+    // Seed one issue in #build/ci and verify matching channel succeeds while unchanneled SKO-1 is denied across every headless handler
+    await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .set("Authorization", `Bearer ${scopedToken}`)
+      .send({ channel: "build/ci", text: "In-scope post" })
+      .expect(201);
+
+    await request(app)
+      .get(`/api/issues/${unchanneledIssue!.identifier}?view=thread`)
+      .set("Authorization", `Bearer ${scopedToken}`)
+      .expect(403);
+    await request(app)
+      .post(`/api/issues/${unchanneledIssue!.identifier}/comments`)
+      .set("Authorization", `Bearer ${scopedToken}`)
+      .send({ body: "Out of scope comment" })
+      .expect(403);
+    await request(app)
+      .patch(`/api/issues/${unchanneledIssue!.identifier}/kv-labels`)
+      .set("Authorization", `Bearer ${scopedToken}`)
+      .send({ set: { hijacked: "1" } })
+      .expect(403);
+    await request(app)
+      .patch(`/api/issues/${unchanneledIssue!.identifier}`)
+      .set("Authorization", `Bearer ${scopedToken}`)
+      .send({ status: "done" })
+      .expect(403);
+    await request(app)
+      .patch(`/api/issues/${unchanneledIssue!.identifier}`)
+      .set("Authorization", `Bearer ${scopedToken}`)
+      .send({ status: "done", labels: { hijacked: "1" } })
+      .expect(403);
+    await request(app)
+      .post(`/api/issues/${unchanneledIssue!.identifier}/claim/complete`)
+      .set("Authorization", `Bearer ${scopedToken}`)
+      .send({ text: "Hijacked completion" })
+      .expect(403);
+    await request(app)
+      .post(`/api/issues/${unchanneledIssue!.identifier}/ask`)
+      .set("Authorization", `Bearer ${scopedToken}`)
+      .send({ question: "Block?", choices: ["yes", "no"] })
+      .expect(403);
+    await request(app)
+      .post(`/api/issues/${unchanneledIssue!.identifier}/approve`)
+      .set("Authorization", `Bearer ${scopedToken}`)
+      .send({ note: "Hijacked approval" })
+      .expect(403);
+    await request(app)
+      .post(`/api/companies/${companyId}/schedules`)
+      .set("Authorization", `Bearer ${scopedToken}`)
+      .send({ target: unchanneledIssue!.identifier, message: "Ping", in: "5m" })
+      .expect(403);
   });
 });
