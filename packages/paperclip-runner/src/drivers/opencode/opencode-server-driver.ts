@@ -1,4 +1,5 @@
 import { isOpenRouterUrl, OPENROUTER_ATTRIBUTION_HEADERS } from "../openrouter-attribution.js";
+import { ensurePrivateDirectory, harnessStateSessionDirectoryName, isInside, prepareHarnessStateSessionRoot, resolveHarnessStateDirectory } from "../harness-state-directory.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { resolveCompletionContinuation } from "../completion-continuation.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -27,6 +28,12 @@ import { parseOpenCodeReasoningMode, type OpenCodeReasoningMode } from "./reason
 import { attributeUnsupportedToolMedia } from "./tool-media-attribution.js";
 import { createUpstreamServedTap, type UpstreamServed } from "./upstream-served.js";
 import { openCodeProviderFailure } from "./provider-failure.js";
+import {
+  startOpenCodeMemoryKillProbe,
+  type OpenCodeMemoryKillEvidence,
+  type OpenCodeMemoryKillProbe,
+  type OpenCodeMemoryKillProbePaths,
+} from "./memory-kill-evidence.js";
 import { createOpenCodeCompanyObservability } from "./company-observability.js";
 import { startOpenCodePerformanceDiagnostics } from "./performance-diagnostics.js";
 import { PROVIDER_PERFORMANCE_ENV } from "../../contracts/provider-performance.js";
@@ -44,6 +51,7 @@ import {
 import {
   PRP_BLOCK_TOOL_NAME,
   PRP_COMPLETION_TOOL_NAME,
+  prpSemanticResultConflictMessage,
 } from "../../contracts/completion-result.js";
 import type {
   HarnessDriver,
@@ -64,6 +72,7 @@ import type {
 import {
   PAPERCLIP_QUESTION_SET_SCHEMA,
   PAPERCLIP_RUNTIME_REQUEST_SCHEMA_V2,
+  PROVIDER_ATTACH_REFUSED,
   harnessRuntimeInputExpiredOutcome,
   harnessRuntimeRequestOutcome,
   parseHarnessRuntimeRequestResolution,
@@ -95,7 +104,7 @@ import {
   type OpenCodeMcpBridge,
   type OpenCodeMcpBridgeOptions,
 } from "./mcp-bridge.js";
-import { toolCallMarkupStart, visibleBeforeToolCallMarkup } from "./tool-call-markup.js";
+import { controlTokenStart, toolCallMarkupStart, visibleBeforeModelScaffolding } from "./tool-call-markup.js";
 import {
   materializeNativeRuntimeSkills,
   releaseMaterializedNativeRuntimeSkills,
@@ -208,6 +217,7 @@ export interface OpenCodeServerDriverOptions {
     afterExit?(): void;
   };
   runtimeDirectory: string;
+  harnessStateDirectory?: string;
   systemInstructions?: string;
   runtimeContext?: NativeRuntimeContextSnapshot | null;
   environment?: NodeJS.ProcessEnv;
@@ -223,6 +233,11 @@ export interface OpenCodeServerDriverOptions {
   }) => Promise<void>;
   /** Keep false when an outer supervisor already owns the process group. */
   isolateProcessGroup?: boolean;
+  /**
+   * Where to read kernel OOM evidence for a killed OpenCode server. Defaults
+   * to the host's cgroup v2 and proc mounts on Linux; false disables it.
+   */
+  memoryKillProbe?: OpenCodeMemoryKillProbePaths | false;
   onDiagnostic?: (message: string) => void;
   fetch?: typeof globalThis.fetch;
   now?: () => Date;
@@ -234,6 +249,7 @@ interface OpenCodeRuntime {
   version: string;
   permissionMode: "allow" | "ask" | "deny";
   process: ChildProcess;
+  memoryKillProbe: OpenCodeMemoryKillProbe | null;
   bridge: OpenCodeMcpBridge;
   trace: ProviderTraceFileSink | null;
   sensitiveValues: readonly string[];
@@ -349,6 +365,14 @@ export class OpenCodeServerDriver implements HarnessDriver {
         recovered: false,
         reason: "persisted OpenCode session identity is incomplete",
       };
+    // The store lives where the session was opened. Reading another location
+    // would report a missing session while the conversation survives elsewhere.
+    if (snapshot.harnessStateDirectory !== this.#options.harnessStateDirectory)
+      return {
+        recovered: false,
+        reason: "persisted OpenCode session keeps its state in a different harness state directory",
+        failureClass: PROVIDER_ATTACH_REFUSED,
+      };
     try {
       const session = await this.#open(
         {
@@ -367,19 +391,21 @@ export class OpenCodeServerDriver implements HarnessDriver {
         reason: redact(String(error), [
           this.#options.environment?.OPENROUTER_API_KEY,
           this.#options.environment?.PAPERCLIP_AI_PROVIDER_KEY,
+          this.#options.environment?.PAPERCLIP_OPENROUTER_PROXY_TOKEN,
         ]),
       };
     }
   }
 
   async #readWorkspace(normalizedSessionId: string): Promise<string> {
-    const raw = await readFile(
-      join(
-        sessionRoot(this.#options.runtimeDirectory, normalizedSessionId),
-        "workspace",
-      ),
-      "utf8",
-    );
+    const root = this.#options.harnessStateDirectory === undefined
+      ? sessionRoot(this.#options.runtimeDirectory, normalizedSessionId)
+      : join(
+        await resolveHarnessStateDirectory(this.#options.harnessStateDirectory),
+        "opencode",
+        harnessStateSessionDirectoryName(normalizedSessionId),
+      );
+    const raw = await readFile(join(root, "workspace"), "utf8");
     return raw.trim();
   }
 
@@ -393,8 +419,12 @@ export class OpenCodeServerDriver implements HarnessDriver {
       input.normalizedSessionId,
     );
     await mkdir(root, { recursive: true, mode: 0o700 });
-    await writeFile(join(root, "workspace"), `${cwd}\n`, { mode: 0o600 });
+    const harnessState = this.#options.harnessStateDirectory === undefined
+      ? undefined
+      : await prepareOpenCodeHarnessState(this.#options.harnessStateDirectory, input.normalizedSessionId, cwd);
+    await writeFile(join(harnessState?.root ?? root, "workspace"), `${cwd}\n`, { mode: 0o600 });
     await removeLegacyIsolatedHomes(root);
+    const dataHome = harnessState?.dataHome;
     const trace = await createProviderTraceFileSink({
       path: this.#options.environment?.PAPERCLIP_PROVIDER_TRACE_PATH,
       provider: "opencode",
@@ -409,6 +439,7 @@ export class OpenCodeServerDriver implements HarnessDriver {
         runtime = await startRuntime({
           options: this.#options,
           root,
+          ...(dataHome === undefined ? {} : { dataHome }),
           cwd,
           trace,
           onRejectedCall: (call, error) => session?.observeRejectedToolCall(call, error),
@@ -453,6 +484,9 @@ export class OpenCodeServerDriver implements HarnessDriver {
           normalizedSessionId: input.normalizedSessionId,
           providerSessionId,
           workingDirectory: cwd,
+          ...(this.#options.harnessStateDirectory === undefined
+            ? {}
+            : { harnessStateDirectory: this.#options.harnessStateDirectory }),
           runnerInstanceId:
             this.#options.runnerInstanceId ??
             `paperclip-opencode-${input.runId}`,
@@ -502,6 +536,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   readonly #normalizedSessionId: string;
   readonly #providerSessionId: string;
   readonly #workingDirectory: string;
+  readonly #harnessStateDirectory: string | undefined;
   readonly #runnerInstanceId: string;
   readonly #model: string;
   #taskEnvelope: CodexTaskEnvelope;
@@ -568,6 +603,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   #semanticResultProviderMessageId: string | null = null;
   #lastNonTerminalToolSourceSeq = 0;
   #lastToolCallMarkupSourceSeq = 0;
+  #lastControlTokenReplySourceSeq = 0;
   #usage: Record<string, unknown> | null = null;
   #upstreamServed: UpstreamServed | null = null;
   readonly #conversationMode: "task" | "prepared";
@@ -593,6 +629,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     normalizedSessionId: string;
     providerSessionId: string;
     workingDirectory: string;
+    harnessStateDirectory?: string;
     runnerInstanceId: string;
     model: string;
     conversationMode?: "task" | "prepared";
@@ -618,6 +655,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#normalizedSessionId = input.normalizedSessionId;
     this.#providerSessionId = input.providerSessionId;
     this.#workingDirectory = input.workingDirectory;
+    this.#harnessStateDirectory = input.harnessStateDirectory;
     this.#runnerInstanceId = input.runnerInstanceId;
     this.#model = input.model;
     this.#conversationMode = input.conversationMode ?? "task";
@@ -707,6 +745,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#semanticResultProviderMessageId = null;
     this.#lastNonTerminalToolSourceSeq = 0;
     this.#lastToolCallMarkupSourceSeq = 0;
+    this.#lastControlTokenReplySourceSeq = 0;
     this.#completedTextPartIds.clear();
     this.#completedReasoningPartIds.clear();
     this.#reasoningTexts.clear();
@@ -920,7 +959,9 @@ class OpenCodeHarnessSession implements HarnessSession {
       ? "Your previous response reached the output limit and was discarded as incomplete."
       : this.#lastToolCallMarkupSourceSeq > this.#turnStartSourceSeq
         ? "Your previous response wrote a tool call as plain text, so the tool did not run. Call tools only through the tool-calling interface, never as text."
-        : "Your response ended without a user-visible final answer or an accepted completion report.";
+        : this.#lastControlTokenReplySourceSeq > this.#turnStartSourceSeq
+          ? "Your previous response contained raw model control tokens instead of an answer, so it was discarded."
+          : "Your response ended without a user-visible final answer or an accepted completion report.";
     const prompt = attempt === 1
       ? `${opening} Continue this same request from the work already done. Give the user a concise final answer and submit paperclip_finish (or paperclip_block when blocked) with the current completion contract. Do not repeat completed actions.`
       : "Your last response was empty again. Start this response with a short plain-text final answer for the user that says what you did and what, if anything, is left. After that text, submit paperclip_finish (or paperclip_block when blocked) with the current completion contract. Do not repeat completed actions.";
@@ -946,6 +987,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       this.#runtime,
       `/session/${encodeURIComponent(this.#providerSessionId)}/abort`,
       { method: "POST" },
+      5_000,
     );
   }
 
@@ -1159,6 +1201,9 @@ class OpenCodeHarnessSession implements HarnessSession {
       providerSessionId: this.#providerSessionId,
       runId: this.#runId,
       normalizedSessionId: this.#normalizedSessionId,
+      ...(this.#harnessStateDirectory === undefined
+        ? {}
+        : { harnessStateDirectory: this.#harnessStateDirectory }),
       activeTurnId: this.#activeTurnId,
       semanticResult:
         this.#result && this.#resultFingerprint && this.#resultTurnId
@@ -1321,7 +1366,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         }
         const fingerprint = canonicalJson(validation.result);
         if (this.#resultFingerprint && this.#resultFingerprint !== fingerprint)
-          throw new Error("A different semantic result was already committed");
+          throw new Error(prpSemanticResultConflictMessage(this.#result));
         // Wait for the bound controller before committing or resolving the
         // provider call. A rejection remains repairable in this same turn.
         const feedback = this.#completionFeedback
@@ -1333,7 +1378,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         if (typeof feedback !== "string" || !feedback.trim())
           throw new Error("Completion feedback omitted its response text");
         if (this.#resultFingerprint && this.#resultFingerprint !== fingerprint)
-          throw new Error("A different semantic result was already committed");
+          throw new Error(prpSemanticResultConflictMessage(this.#result));
         if (!this.#resultFingerprint) {
           this.#result = structuredClone(validation.result);
           this.#resultFingerprint = fingerprint;
@@ -1708,7 +1753,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         if (attempts > 3) {
           await this.#completionSettlement;
           if (this.#closed) return;
-          const failure = await openCodeEventStreamFailure(error, this.#runtime.process);
+          const failure = await openCodeEventStreamFailure(error, this.#runtime.process, this.#runtime.memoryKillProbe);
           if (this.#closed) return;
           this.#emit("harness.diagnostic", {
             code: "opencode_sse_failed",
@@ -2210,12 +2255,16 @@ class OpenCodeHarnessSession implements HarnessSession {
     // the start of a completed reasoning part, and release it once it differs.
     if (partType === "reasoning" && content.trim()) this.#reasoningTexts.set(partId, content.trim());
     const reasoningEcho = partType === "text" && this.#echoesReasoning(content, completed);
+    // Tool-call markup and model control tokens are never prose: hide them
+    // from progress as they stream, and keep them out of the reply.
     const markupStart = partType === "text" && completed ? toolCallMarkupStart(content) : -1;
+    const controlStart = partType === "text" && completed ? controlTokenStart(content) : -1;
+    const cut = Math.min(...[markupStart, controlStart].filter(start => start >= 0), content.length);
     const visible = partType !== "text"
       ? content
       : completed
-        ? markupStart < 0 ? content : content.slice(0, markupStart)
-        : visibleBeforeToolCallMarkup(content);
+        ? content.slice(0, cut)
+        : visibleBeforeModelScaffolding(content);
     if (!reasoningEcho) this.#partText.set(partId, visible);
     if (partType === "text" && visible.length > 0 && !reasoningEcho) {
       for (const reference of paperclipWorkspaceFileReferencesFromText(
@@ -2330,15 +2379,30 @@ class OpenCodeHarnessSession implements HarnessSession {
         );
         return;
       }
+      // Prose before a control token is the answer (a trailing end-of-turn
+      // token, say). With no prose before it, the part is degenerate output,
+      // so the empty-response correction asks for the real answer. Unlike
+      // tool-call markup it says nothing about earlier prose, which stays
+      // eligible as the reply.
+      const answer = controlStart < 0 ? content : content.slice(0, controlStart).trimEnd();
+      if (!answer.trim()) {
+        this.#lastControlTokenReplySourceSeq = this.#sourceSequence;
+        this.#emit(
+          "harness.diagnostic",
+          { code: "opencode_control_token_reply_discarded", message: "OpenCode returned model control tokens instead of an answer; the text was not used as a response." },
+          { turnId },
+        );
+        return;
+      }
       this.#completedTextParts.push({
         partId,
         messageId,
-        text: content,
+        text: answer,
         item: bounded({
           ...part,
           type: "agentMessage",
           phase: "final_answer",
-          text: content,
+          text: answer,
         }),
         observedSourceSeq: this.#sourceSequence,
       });
@@ -2625,6 +2689,7 @@ async function startOpenCodeProviderProxy(baseUrl: string, key: string, model: s
 async function startRuntime(input: {
   options: OpenCodeServerDriverOptions;
   root: string;
+  dataHome?: string;
   cwd: string;
   trace: ProviderTraceFileSink | null;
   onRejectedCall?: OpenCodeMcpBridgeOptions["onRejectedCall"];
@@ -2642,7 +2707,7 @@ async function startRuntime(input: {
   const username = "paperclip";
   const authHeader = `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
   const configHome = join(input.root, "config");
-  const dataHome = join(input.root, "data");
+  const dataHome = input.dataHome ?? join(input.root, "data");
   const cacheHome = join(input.root, "cache");
   await Promise.all([
     mkdir(join(configHome, "opencode"), { recursive: true, mode: 0o700 }),
@@ -2688,6 +2753,7 @@ async function startRuntime(input: {
     bridge.secret,
     providerEnvironment.OPENROUTER_API_KEY,
     providerEnvironment.PAPERCLIP_AI_PROVIDER_KEY,
+    providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN,
   ].filter((value): value is string => Boolean(value));
   input.trace?.addSensitiveValues(sensitiveValues);
   // Configured secrets must never reach OpenCode's captured tool output, its
@@ -2719,7 +2785,12 @@ async function startRuntime(input: {
   const [modelProvider, ...modelIdParts] = input.options.model.split("/");
   const providerModelId = modelIdParts.join("/");
   const providerRoute = modelProvider === "openrouter"
-    ? { baseUrl: "https://openrouter.ai/api/v1", key: providerEnvironment.OPENROUTER_API_KEY ?? "" }
+    ? providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL
+      ? {
+          baseUrl: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL,
+          key: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN ?? "",
+        }
+      : { baseUrl: "https://openrouter.ai/api/v1", key: providerEnvironment.OPENROUTER_API_KEY ?? "" }
     : modelProvider === "paperclip" && input.options.environment?.PAPERCLIP_AI_PROVIDER_URL
       ? { baseUrl: input.options.environment.PAPERCLIP_AI_PROVIDER_URL, key: input.options.environment.PAPERCLIP_AI_PROVIDER_KEY ?? "" }
       : null;
@@ -2908,6 +2979,15 @@ async function startRuntime(input: {
             : child.pid,
         startedAt: new Date().toISOString(),
       });
+    // Record the cgroup's OOM kill count before OpenCode can do any work, so a
+    // later SIGKILL can be attributed to the kernel's memory limit or not.
+    const memoryKillPaths = input.options.memoryKillProbe;
+    const memoryKillProbe = child.pid && memoryKillPaths !== false
+      && (memoryKillPaths !== undefined || globalThis.process.platform === "linux")
+      ? startOpenCodeMemoryKillProbe(child.pid, memoryKillPaths)
+      : null;
+    // The probe samples memory while OpenCode runs and keeps the last sample.
+    if (memoryKillProbe) child.once("exit", () => memoryKillProbe.stop());
     const baseUrl = `http://127.0.0.1:${port}`;
     const health = await waitForHealth(
       baseUrl,
@@ -2935,6 +3015,7 @@ async function startRuntime(input: {
       version,
       permissionMode: input.options.permissionMode ?? "allow",
       process: child,
+      memoryKillProbe,
       bridge,
       trace: input.trace,
       sensitiveValues,
@@ -3096,8 +3177,9 @@ async function api(
   runtime: OpenCodeRuntime,
   path: string,
   init: RequestInit = {},
+  timeoutMs = 20_000,
 ): Promise<unknown> {
-  const timeout = AbortSignal.timeout(20_000);
+  const timeout = AbortSignal.timeout(timeoutMs);
   const signal = init.signal
     ? AbortSignal.any([init.signal, timeout])
     : timeout;
@@ -3407,6 +3489,24 @@ export function opencodeRuntimeSessionDirectoryName(
   return safe;
 }
 
+async function prepareOpenCodeHarnessState(
+  harnessStateDirectory: string,
+  normalizedSessionId: string,
+  cwd: string,
+): Promise<{ root: string; dataHome: string }> {
+  const directory = await resolveHarnessStateDirectory(harnessStateDirectory);
+  const workspace = await realpath(cwd);
+  if (directory === workspace || isInside(directory, workspace) || isInside(workspace, directory)) {
+    throw new Error("Harness state directory must not overlap the OpenCode workspace");
+  }
+  const { root } = await prepareHarnessStateSessionRoot(
+    directory,
+    "opencode",
+    harnessStateSessionDirectoryName(normalizedSessionId),
+  );
+  return { root, dataHome: await ensurePrivateDirectory(join(root, "data"), root, "Harness state") };
+}
+
 function sessionRoot(
   runtimeDirectory: string,
   normalizedSessionId: string,
@@ -3528,7 +3628,7 @@ async function waitForExit(
 }
 
 /** Closed vocabulary for a lost OpenCode event stream. Never provider text. */
-export interface OpenCodeEventStreamFailure {
+export interface OpenCodeEventStreamFailure extends Partial<OpenCodeMemoryKillEvidence> {
   kind: "server_exited" | "connection_failed" | "http_error" | "stream_closed" | "stream_error";
   exitCode?: number;
   signal?: string;
@@ -3554,6 +3654,7 @@ function connectionErrorCode(error: unknown): string | undefined {
 async function openCodeEventStreamFailure(
   error: unknown,
   process: ChildProcess,
+  memoryKillProbe: OpenCodeMemoryKillProbe | null = null,
 ): Promise<OpenCodeEventStreamFailure> {
   const connectionError = connectionErrorCode(error);
   // A refused or reset connection usually means `opencode serve` has died.
@@ -3565,6 +3666,8 @@ async function openCodeEventStreamFailure(
       ...(process.exitCode !== null ? { exitCode: process.exitCode } : {}),
       ...(process.signalCode !== null && process.signalCode in osConstants.signals ? { signal: process.signalCode } : {}),
       ...(connectionError ? { connectionError } : {}),
+      // Only a signal death can be a kernel OOM kill; say whether it was one.
+      ...(process.signalCode !== null ? memoryKillProbe?.evidence() ?? {} : {}),
     };
   }
   const httpStatus = record(error).httpStatus;

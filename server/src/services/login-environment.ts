@@ -1,8 +1,10 @@
 import { agents, environmentLeases, type Db } from "@paperclipai/db";
+import { adapterLoginCommandKey } from "@paperclipai/shared";
 import { and, asc, eq, isNull, notExists, notInArray, or, sql } from "drizzle-orm";
 import { badRequest, forbidden, notFound } from "../errors.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import { environmentService } from "./environments.js";
+import { pluginRegistryService } from "./plugin-registry.js";
 import { instanceSettingsService } from "./instance-settings.js";
 
 type LoginEnvironmentTarget = { companyId: string; environmentId: string; agentId?: string; adapterType?: string };
@@ -28,8 +30,16 @@ export async function resolveLoginEnvironmentTarget(
     if (input.agentId) throw badRequest("A temporary sandbox login does not take an agent computer target.");
     return { environment, agentId: undefined };
   }
-  if (input.adapterType && !["codex_local", "claude_local"].includes(input.adapterType)) throw badRequest("This provider login is not supported on agent computers.", { code: "login_adapter_unsupported" });
+  if (input.adapterType && !adapterLoginCommandKey(input.adapterType)) throw badRequest("This provider login is not supported on agent computers.", { code: "login_adapter_unsupported" });
   if (!input.agentId) {
+    const config = environment.config;
+    if (typeof config?.pluginKey === "string" && typeof config.driverKey === "string") {
+      const plugin = await pluginRegistryService(db).getByKey(config.pluginKey);
+      const driver = plugin?.manifestJson.environmentDrivers?.find(item => item.driverKey === config.driverKey);
+      if (plugin?.status === "ready" && driver?.kind !== "sandbox_provider" && driver?.supportsLoginPty && driver.supportsAgentlessLogin) {
+        return { environment, agentId: undefined };
+      }
+    }
     if (!input.selectComputer) throw badRequest("Select an agent computer for sign-in.", { code: "login_agent_required" });
     const settings = await instanceSettingsService(db).get();
     const matchesEnvironment = eq(agents.defaultEnvironmentId, environment.id);

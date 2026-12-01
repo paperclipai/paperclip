@@ -2,8 +2,9 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { newCustomHeaderRow } from "@/pages/apps/generic-mcp-connect";
+import { genericConnectGuidance, newCustomHeaderRow } from "@/pages/apps/generic-mcp-connect";
 import { GenericMcpConnectStep } from "./GenericMcpConnectStep";
+import { isBlockedFromReplay } from "@/lib/analytics/replay-recording.test-utils";
 
 vi.mock("@/api/tools", () => ({ toolsApi: {} }));
 vi.mock("@/pages/apps/AppLogo", () => ({ AppLogo: () => null }));
@@ -65,5 +66,68 @@ describe("Machine sign-in in the custom server step", () => {
   it("is not offered for personal connections", async () => {
     await render(null);
     expect(container.textContent).not.toContain("Machine sign-in");
+  });
+});
+
+describe("Browser sign-in callback URL and client fields in the custom server step", () => {
+  let root: Root;
+  let container: HTMLDivElement;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it("opens the callback URL and client fields when automatic sign-in registration fails", async () => {
+    const callbackUrl = "https://paperclip.example.test/api/tools/oauth/callback";
+    const guidance = genericConnectGuidance(
+      "oauth_dynamic_client_registration_failed",
+      "The authorization server rejected Paperclip's callback URL.",
+      { providerError: "invalid_redirect_uri", upstreamStatus: 400 },
+    );
+    await act(async () => {
+      root.render(
+        <GenericMcpConnectStep
+          link="https://mcp.example/mcp" name="" needsKey={false} keyValue="" onKeyChange={() => undefined}
+          authMode="oauth" onAuthModeChange={() => undefined} headers={[newCustomHeaderRow()]} onHeadersChange={() => undefined}
+          oauthClientId="" onOAuthClientIdChange={() => undefined} oauthClientSecret="" onOAuthClientSecretChange={() => undefined}
+          callbackUrl={callbackUrl}
+          advancedOpen onAdvancedOpenChange={() => undefined} guidance={guidance} submitting={false}
+          onBack={() => undefined} onConnect={() => undefined} machineSignIn={null}
+        />,
+      );
+    });
+    expect(container.textContent).toContain("Paperclip callback URL");
+    expect(container.textContent).toContain(callbackUrl);
+    expect(container.querySelector('button[aria-label="Copy callback URL"]')).not.toBeNull();
+    expect(container.querySelector("#generic-mcp-client-id")).not.toBeNull();
+    expect(container.querySelector("#generic-mcp-client-secret")).not.toBeNull();
+  });
+});
+
+describe("Session replay in the custom server step", () => {
+  it("blocks the server link, which can carry an API key, from session replay", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <GenericMcpConnectStep
+          link="https://mcp.example/mcp?api_key=mcpk_Zt4wR8pLq2" name="" needsKey={false} keyValue="" onKeyChange={() => undefined}
+          authMode="auto" onAuthModeChange={() => undefined} headers={[newCustomHeaderRow()]} onHeadersChange={() => undefined}
+          oauthClientId="" onOAuthClientIdChange={() => undefined} oauthClientSecret="" onOAuthClientSecretChange={() => undefined}
+          advancedOpen={false} onAdvancedOpenChange={() => undefined} guidance={null} submitting={false}
+          onBack={() => undefined} onConnect={() => undefined} machineSignIn={null}
+        />,
+      );
+    });
+    expect(isBlockedFromReplay("mcpk_Zt4wR8pLq2", container)).toBe(true);
+    act(() => root.unmount());
+    container.remove();
   });
 });

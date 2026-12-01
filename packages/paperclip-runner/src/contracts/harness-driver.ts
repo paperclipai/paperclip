@@ -500,6 +500,9 @@ export interface PersistedHarnessSession {
   lastSourceSequence?: number;
   /** Tagged provider identity used to reject cross-profile recovery. */
   providerIdentity?: PersistedHarnessProviderIdentity;
+  /** Harness state directory the driver kept this session's durable state in;
+   * absent when it kept that state in its runtime directory. */
+  harnessStateDirectory?: string;
   /** Narrow escape hatch for a durable response-wake when a provider cannot reload its prior native session. */
   providerRecoveryPolicy?:
     | "same_session_only"
@@ -669,8 +672,10 @@ export interface HarnessSession {
   usage?(): Promise<Record<string, unknown> | null>;
   transcript?(): Promise<HarnessTranscriptSnapshot>;
   snapshot(): Promise<PersistedHarnessSession>;
+  boundarySnapshot?(sourceSeq: number): PersistedHarnessSession | null;
   /** Return the confirmed released source, or false when active use was not released. */
   release?(): Promise<DurableRecoveryIdentity | false>;
+  retireReleasedController?(): Promise<{ source: DurableRecoveryIdentity; runner: { version: string; digest: string } } | null>;
   /** Relinquish controller authority without semantically closing the session. */
   detachControllerForRestart?(): Promise<void>;
   close(input: { reason: string; force?: boolean; retainUnsettledRemoteRunner?: boolean }): Promise<void>;

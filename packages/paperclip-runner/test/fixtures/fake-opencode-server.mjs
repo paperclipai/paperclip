@@ -311,6 +311,29 @@ async function callTerminalTool(promptBody, signal) {
     arguments: result,
   }, signal);
   const first = await call();
+  if (blocked && String(prompt.message ?? "").includes("finish-after-block")) {
+    const done = structuredClone(result);
+    done.reportedWorkDisposition = "done";
+    done.summary = "Fake provider recovered and completed the task.";
+    done.completionClaim.objectiveSatisfied = true;
+    done.completionClaim.criteria = done.completionClaim.criteria.map(criterion => ({ ...criterion, status: "satisfied" }));
+    done.completionClaim.remainingWork = [];
+    done.attentionRequests = [];
+    delete done.blocker;
+    const rejected = await mcpRequest("tools/call", { name: "paperclip_finish", arguments: done });
+    await writeFile(join(process.env.XDG_DATA_HOME, "fake-finish-after-block.json"), JSON.stringify(rejected));
+  }
+  if (!blocked && String(prompt.message ?? "").includes("finish-after-finish")) {
+    const repeated = await mcpRequest("tools/call", { name: "paperclip_finish", arguments: result });
+    const changed = structuredClone(result);
+    changed.summary = "Fake provider completed the task and adds a late note.";
+    const rejected = await mcpRequest("tools/call", { name: "paperclip_finish", arguments: changed });
+    const blockedLate = structuredClone(result);
+    blockedLate.reportedWorkDisposition = "blocked";
+    blockedLate.blocker = { reasonCode: "test_dependency", owner: { kind: "external", name: "fixture" }, unblockAction: "Release the fixture dependency.", scope: "current_track" };
+    const rejectedBlock = await mcpRequest("tools/call", { name: "paperclip_block", arguments: blockedLate });
+    await writeFile(join(process.env.XDG_DATA_HOME, "fake-finish-after-finish.json"), JSON.stringify({ first, repeated, rejected, rejectedBlock }));
+  }
   if (String(prompt.message ?? prompt.task?.prompt ?? "").includes("completion-feedback")) {
     const outcomes = [first];
     if (first.result?.isError && String(prompt.message ?? prompt.task?.prompt ?? "").includes("current-wake-completion-feedback")) {
@@ -363,10 +386,14 @@ const server = createServer(async (request, response) => {
     await connectPaperclipMcp();
     return json(response, 200, true);
   }
-  if (request.method === "POST" && request.url === "/session")
+  if (request.method === "POST" && request.url === "/session") {
+    await writeFile(join(process.env.XDG_DATA_HOME, "fake-session.json"), JSON.stringify(session));
     return json(response, 200, session);
-  if (request.method === "GET" && request.url === `/session/${session.id}`)
-    return json(response, 200, session);
+  }
+  if (request.method === "GET" && request.url === `/session/${session.id}`) {
+    const stored = await readFile(join(process.env.XDG_DATA_HOME, "fake-session.json"), "utf8").catch(() => null);
+    return stored === null ? json(response, 404, { error: "session not found" }) : json(response, 200, JSON.parse(stored));
+  }
   if (
     request.method === "GET" &&
     request.url === `/session/${session.id}/message`
