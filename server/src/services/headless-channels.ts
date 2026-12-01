@@ -306,6 +306,72 @@ export interface EnsureChannelInput {
   queueConfig?: ChannelQueueConfig;
 }
 
+export async function assertChannelPathWritePreconditions(
+  dbOrTx: DbOrTx,
+  companyId: string,
+  actor: HeadlessActorContext,
+  rawPath: string,
+): Promise<{
+  normalizedPath: string;
+  existingChannel: typeof channels.$inferSelect | null;
+  hasPrivateAncestor: boolean;
+}> {
+  const normalized = normalizeChannelPathOrThrow(rawPath, {
+    allowSubtreePrefix: false,
+  });
+  enforceHeadlessScopes(actor, { channelPath: normalized.path });
+
+  let hasPrivateAncestor = false;
+  const parts = normalized.path.split("/");
+  if (parts.length > 1) {
+    const ancestorPaths: string[] = [];
+    for (let i = 1; i < parts.length; i += 1) {
+      ancestorPaths.push(parts.slice(0, i).join("/"));
+    }
+    const ancestors = await dbOrTx
+      .select()
+      .from(channels)
+      .where(
+        and(
+          eq(channels.companyId, companyId),
+          inArray(channels.path, ancestorPaths),
+          isNull(channels.archivedAt),
+        ),
+      );
+    for (const anc of ancestors) {
+      if (anc.visibility === "private") {
+        await assertChannelAccess(dbOrTx, anc, actor);
+        hasPrivateAncestor = true;
+      }
+    }
+  }
+
+  const [existing] = await dbOrTx
+    .select()
+    .from(channels)
+    .where(and(eq(channels.companyId, companyId), eq(channels.path, normalized.path)))
+    .limit(1);
+  if (existing) {
+    if (existing.archivedAt !== null) {
+      throw notFound(`Channel '${normalized.path}' not found`);
+    }
+    if (existing.visibility === "private") {
+      await assertChannelAccess(dbOrTx, existing, actor);
+    }
+    return {
+      normalizedPath: normalized.path,
+      existingChannel: existing,
+      hasPrivateAncestor,
+    };
+  }
+
+  return {
+    normalizedPath: normalized.path,
+    existingChannel: null,
+    hasPrivateAncestor,
+  };
+}
+
 export async function ensureChannel(
   dbOrTx: DbOrTx,
   companyId: string,
@@ -313,10 +379,9 @@ export async function ensureChannel(
   input: EnsureChannelInput | CreateChannelInput,
   opts: { allowUpdateExisting?: boolean; publications?: ActivityPublication[] } = {},
 ): Promise<typeof channels.$inferSelect> {
-  const normalized = normalizeChannelPathOrThrow(input.path, {
-    allowSubtreePrefix: false,
-  });
-  enforceHeadlessScopes(actor, { channelPath: normalized.path });
+  const { normalizedPath, hasPrivateAncestor } =
+    await assertChannelPathWritePreconditions(dbOrTx, companyId, actor, input.path);
+  const normalized = { path: normalizedPath };
 
   let resolvedDefaultProjectId: string | null | undefined;
   if (input.defaultProjectId !== undefined) {
@@ -352,31 +417,6 @@ export async function ensureChannel(
     });
   }
 
-  // Always check ancestor privacy and access so private parents cannot spawn open children
-  let hasPrivateAncestor = false;
-  const parts = normalized.path.split("/");
-  if (parts.length > 1) {
-    const ancestorPaths: string[] = [];
-    for (let i = 1; i < parts.length; i += 1) {
-      ancestorPaths.push(parts.slice(0, i).join("/"));
-    }
-    const ancestors = await dbOrTx
-      .select()
-      .from(channels)
-      .where(
-        and(
-          eq(channels.companyId, companyId),
-          inArray(channels.path, ancestorPaths),
-          isNull(channels.archivedAt),
-        ),
-      );
-    for (const anc of ancestors) {
-      if (anc.visibility === "private") {
-        await assertChannelAccess(dbOrTx, anc, actor);
-        hasPrivateAncestor = true;
-      }
-    }
-  }
   if (hasPrivateAncestor) {
     if (visibility === "open") {
       throw forbidden("Cannot create or expose an open channel under a private ancestor", {

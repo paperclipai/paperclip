@@ -598,7 +598,8 @@ export function ProviderSubscriptionCard({
           >
             Sign in to {providerName}
           </a>
-          {mode === "hosted_redirect" ? " then paste the redirect URL below"
+          {mode === "hosted_redirect"
+            ? (isHostedAntigravityCodeCallback(authorizationUrl) ? " then paste the authorization code below" : " then paste the redirect URL below")
             : mode === "browser_redirect" ? " then return here"
             : mode === "submitted_code"
             ? " then come back and enter authorization code"
@@ -637,6 +638,15 @@ function isHttpAuthorizationUrl(url: string | null | undefined): url is string {
   try {
     const parsed = new URL(url);
     return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+function isHostedAntigravityCodeCallback(url: string | null | undefined): boolean {
+  if (!url) return false;
+  try {
+    return new URL(url).searchParams.get("redirect_uri") === "https://antigravity.google/oauth-callback";
   } catch {
     return false;
   }
@@ -870,11 +880,13 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
         <p className="px-2 text-xs text-muted-foreground">
           {optionalHostedGoogleRedirect
             ? <>Finish signing in in the Antigravity browser window, then return here. If your browser is on another machine and the <code className="font-mono">127.0.0.1</code> redirect page won’t load, copy the full URL from your address bar and paste it below.</>
-            : <>After signing in to Antigravity, your browser will redirect to a <code className="font-mono">127.0.0.1</code> page that won’t load. Copy the full URL from your browser’s address bar and paste it below.</>}
+            : isHostedAntigravityCodeCallback(safeAuthorizationUrl)
+              ? <>After signing in to Antigravity, copy the authorization code shown on the page and paste it below.</>
+              : <>After signing in to Antigravity, copy the authorization code or full callback URL from your browser and paste it below.</>}
         </p>
         <OnboardingCardField
-          label="Antigravity redirect URL"
-          placeholder="Paste http://127.0.0.1:... URL here"
+          label={isHostedAntigravityCodeCallback(safeAuthorizationUrl) ? "Antigravity authorization code" : "Antigravity authorization code or callback URL"}
+          placeholder={isHostedAntigravityCodeCallback(safeAuthorizationUrl) ? "Paste authorization code here" : "Paste authorization code or callback URL here"}
           className={cn(ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS)}
           value={browserCode}
           onChange={(value) => {
@@ -885,7 +897,9 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
           onSubmit={() => void submitBrowserCode()}
           disabled={submitting}
         />
-        <Button type="button" disabled={!browserCode.trim() || submitting} onClick={() => void submitBrowserCode()}>Submit redirect URL</Button>
+        <Button type="button" disabled={!browserCode.trim() || submitting} onClick={() => void submitBrowserCode()}>
+          {isHostedAntigravityCodeCallback(safeAuthorizationUrl) ? "Submit code" : "Submit redirect URL"}
+        </Button>
         {submitError && <p role="alert" className="px-2 text-xs text-destructive">{submitError}</p>}
       </div> : adapterType === "antigravity_runtime" ? <p>Finish signing in in the Antigravity browser window, then return here.</p> : <OnboardingLoginCodeRow code={login?.code ?? ""} />}
     </ProviderSubscriptionCard>}

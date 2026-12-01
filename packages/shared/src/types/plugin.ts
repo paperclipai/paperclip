@@ -267,6 +267,8 @@ export interface PluginEnvironmentDriverDeclaration {
    * never starts a login.
    */
   supportsLoginPty?: boolean;
+  /** Browser login can acquire a dedicated environment lease before any agent exists. */
+  supportsAgentlessLogin?: boolean;
   /**
    * Deprecated alias for `supportsLoginPty`. It exists only so an external
    * plugin manifest that declares the old name still loads. The manifest

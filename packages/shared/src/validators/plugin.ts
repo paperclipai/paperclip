@@ -195,6 +195,7 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
   // The neutral transport capability: does the provider host an interactive
   // login on a real pseudo-terminal? Validate a literal boolean only.
   supportsLoginPty: z.boolean().optional(),
+  supportsAgentlessLogin: z.boolean().optional(),
   // Deprecated alias for `supportsLoginPty`. It exists only so an external
   // plugin manifest that declares the old name still loads. Validate a literal
   // boolean only. The transform below canonicalizes it onto `supportsLoginPty`

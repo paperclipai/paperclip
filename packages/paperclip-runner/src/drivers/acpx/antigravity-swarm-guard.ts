@@ -117,7 +117,7 @@ export interface AntigravitySwarmReceipt {
   agentVersion: string;
   sessionId: string;
   workspace: string;
-  mode: typeof ANTIGRAVITY_CLI_SESSION_MODE;
+  mode: typeof ANTIGRAVITY_CLI_SESSION_MODE | "default";
   model: string;
   /** The CLI's own name for the confirmed model, for people. */
   modelName: string;
@@ -133,6 +133,8 @@ export interface AntigravitySwarmGuardOptions {
   channel?: GeneratedAntigravitySwarmChannel;
   instructions: string;
   workspace: string;
+  /** Cloud/sandbox runs launched with `--dangerously-skip-permissions` may run in `default` mode when the OS lacks user namespaces for `auto`. */
+  allowSkipPermissionsDefaultMode?: boolean;
 }
 
 type Json = Record<string, unknown>;
@@ -162,6 +164,7 @@ export function createAntigravitySwarmGuard(options: AntigravitySwarmGuardOption
   const instructionDigest = antigravitySwarmInstructionDigest(options.instructions);
   const state = {
     agentName: "", agentVersion: "", sessionId: "", modeBound: false, modelBound: false,
+    expectedMode: ANTIGRAVITY_CLI_SESSION_MODE as typeof ANTIGRAVITY_CLI_SESSION_MODE | "default",
     selections: new Map<string, string>(), commands: null as string[] | null, mcpServers: [] as string[], modelName: "",
   };
   const assertStable = (next: Map<string, string>) => {
@@ -204,7 +207,12 @@ export function createAntigravitySwarmGuard(options: AntigravitySwarmGuardOption
       const value = record(result);
       if (typeof value.sessionId !== "string" || !value.sessionId || value.sessionId.length > 256) mismatch("the provider did not open a session");
       const modes = record(value.modes).availableModes;
-      if (!Array.isArray(modes) || !modes.some(mode => record(mode).id === ANTIGRAVITY_CLI_SESSION_MODE)) {
+      const modeIds = Array.isArray(modes) ? modes.map(mode => record(mode).id).filter((id): id is string => typeof id === "string") : [];
+      if (modeIds.includes(ANTIGRAVITY_CLI_SESSION_MODE)) {
+        state.expectedMode = ANTIGRAVITY_CLI_SESSION_MODE;
+      } else if (options.allowSkipPermissionsDefaultMode === true && modeIds.includes("default")) {
+        state.expectedMode = "default";
+      } else {
         throw new AntigravitySwarmError("ANTIGRAVITY_SWARM_UNAVAILABLE",
           "Swarm is not available with this Google connection: helpers can only change files in Antigravity's auto mode, which this sign-in does not offer.");
       }
@@ -241,9 +249,12 @@ export function createAntigravitySwarmGuard(options: AntigravitySwarmGuardOption
         state.commands = update.availableCommands.map(command => String(record(command).name));
       }
     },
-    /** After `session/set_mode auto`: the read-back must say `auto`. */
+    targetMode(): typeof ANTIGRAVITY_CLI_SESSION_MODE | "default" {
+      return state.expectedMode;
+    },
+    /** After `session/set_mode`: the read-back must match the expected mode (`auto`, or `default` under `--dangerously-skip-permissions`). */
     bindMode(): void {
-      if (state.selections.get("mode") !== ANTIGRAVITY_CLI_SESSION_MODE) mismatch("the provider did not confirm auto mode");
+      if (state.selections.get("mode") !== state.expectedMode) mismatch(`the provider did not confirm ${state.expectedMode} mode`);
       state.modeBound = true;
     },
     /** After `session/set_model <concrete>`: family plus thinking level must read back as that model. */
@@ -264,7 +275,7 @@ export function createAntigravitySwarmGuard(options: AntigravitySwarmGuardOption
       const family = state.selections.get("model")!;
       return {
         agentName: state.agentName, agentVersion: state.agentVersion, sessionId: state.sessionId,
-        workspace: options.workspace, mode: ANTIGRAVITY_CLI_SESSION_MODE, model, modelName: state.modelName, modelFamily: family,
+        workspace: options.workspace, mode: state.expectedMode, model, modelName: state.modelName, modelFamily: family,
         thoughtLevel: family === model ? null : state.selections.get("thought_level") ?? null,
         instructionDigest, mcpServers: [...state.mcpServers],
       };
