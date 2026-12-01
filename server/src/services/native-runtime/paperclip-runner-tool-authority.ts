@@ -151,11 +151,13 @@ import {
   authorizeRunnerTaskChannel,
   buildRunnerChannelActor,
   collectAndValidateProgressSchemaBlocks,
+  createSchemaBlocksResponseBudget,
   materializeRunnerTaskChannel,
   normalizeRunnerKvLabelsInput,
   projectBoundedSchemaBlocks,
   resolveAccessibleTaskChannelPaths,
   resolveRunnerTaskSearchFilters,
+  type SchemaBlocksResponseBudget,
 } from "./native-task-metadata.js";
 import { logger } from "../../middleware/logger.js";
 
@@ -1033,13 +1035,14 @@ export class PaperclipRunnerToolAuthority {
       }
       case "get_task_context": {
         const channelActor = this.#channelActor(context);
+        const contextBlocksBudget = createSchemaBlocksResponseBudget();
         if (this.#apiScope(context).kind === "skill_test") {
           const { accessiblePaths, inaccessibleIds } = await resolveAccessibleTaskChannelPaths(
             this.db, this.binding.companyId, channelActor, [context.issue.channelId],
           );
           return {
             company: { id: this.binding.companyId }, actor: redactedActor(context.actor),
-            activeTask: redactedTask(context.issue, accessiblePaths, inaccessibleIds), childTasks: [], childReviewOutcomes: [],
+            activeTask: redactedTask(context.issue, accessiblePaths, inaccessibleIds, contextBlocksBudget), childTasks: [], childReviewOutcomes: [],
             run: { id: context.run.id, status: context.run.status, invocationSource: context.run.invocationSource },
           };
         }
@@ -1071,13 +1074,14 @@ export class PaperclipRunnerToolAuthority {
         await recordChildTaskRead(this.db, { companyId: this.binding.companyId, agentId: this.binding.agentId,
           runId: this.binding.runId, parentIssueId: this.binding.issueId, children: shownChildren }).catch(error =>
           logger.warn({ err: error, runId: this.binding.runId }, "could not record the child tasks a run read"));
+        const activeTask = redactedTask(context.issue, accessiblePaths, inaccessibleIds, contextBlocksBudget);
         return {
           company: { id: this.binding.companyId },
           actor: redactedActor(context.actor),
           taskQuestionContext: await readTaskQuestionContext(this.db, {
             ...this.binding, conversationMode: isConversation(context.issue),
           }),
-          activeTask: redactedTask(context.issue, accessiblePaths, inaccessibleIds),
+          activeTask,
           completionContinuation: monitorCheckAt ? {
             kind: "monitor",
             summary: "Wait for the saved task monitor.",
@@ -1087,7 +1091,7 @@ export class PaperclipRunnerToolAuthority {
                 runId: this.binding.runId, workspaceId: context.issue.executionWorkspaceId })
               ?? await readPublishedGitHubReviewCompletionContinuation({ db: this.db, binding: this.binding })
             : null,
-          childTasks: shownChildren.map((child) => redactedTask(child, accessiblePaths, inaccessibleIds)),
+          childTasks: shownChildren.map((child) => redactedTask(child, accessiblePaths, inaccessibleIds, contextBlocksBudget)),
           childTasksTruncated: childTasks.length > 100,
           delegationGuidance: "Reuse existing child tasks for delegated work. Inspect a completed child's comments and documents before creating another task for the same deliverable. Use search_tasks if the child task list is truncated.",
           run: {
@@ -1136,12 +1140,17 @@ export class PaperclipRunnerToolAuthority {
           logger.warn({ err: error, runId: this.binding.runId }, "could not record the task history a run read"));
         const arrived = await commentsArrivedDuringRun(this.db, { companyId: this.binding.companyId,
           runId: this.binding.runId, agentId: this.binding.agentId, comments }).catch(() => [] as string[]);
-        return { comments: comments.reverse().map(({ updatedAt: _updatedAt, ...comment }) => {
+        // Allocate the response-wide schemaBlocks byte budget newest-first so
+        // recent comments retain full blocks and older comments report truncation
+        // before reversing into chronological order.
+        const historyBlocksBudget = createSchemaBlocksResponseBudget();
+        const projectedNewestFirst = comments.map(({ updatedAt: _updatedAt, ...comment }) => {
           const redactQuarantined = !isLowTrustQuarantined(readerSourceTrust) && isLowTrustQuarantined(comment.sourceTrust);
           const visible = redactQuarantined ? sanitizeQuarantinedCommentForHigherTrust(comment) : comment;
           const projectedBlocks = redactQuarantined
             ? { schemaBlocks: [] }
             : projectBoundedSchemaBlocks(visible.schemaBlocks, {
+                responseBudget: historyBlocksBudget,
                 fullReadHint: `Use call_api with GET /api/issues/${this.binding.issueId}/comments to read all saved schemaBlocks.`,
               });
           return {
@@ -1151,7 +1160,8 @@ export class PaperclipRunnerToolAuthority {
             kvLabels: redactQuarantined ? {} : (visible.kvLabels ?? {}),
             ...projectedBlocks,
           };
-        }), ...taskHistoryHandlingGuidance(arrived) };
+        });
+        return { comments: projectedNewestFirst.reverse(), ...taskHistoryHandlingGuidance(arrived) };
       }
       case "search_tasks": {
         const channelActor = this.#channelActor(context);
@@ -1194,8 +1204,9 @@ export class PaperclipRunnerToolAuthority {
         ).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
         const page = remaining.slice(0, limit);
         const hasMore = remaining.length > limit;
+        const searchBlocksBudget = createSchemaBlocksResponseBudget();
         return {
-          tasks: page.map((task) => redactedTask(task, accessiblePaths)),
+          tasks: page.map((task) => redactedTask(task, accessiblePaths, inaccessibleIds, searchBlocksBudget)),
           limit,
           returnedCount: page.length,
           hasMore,
@@ -3743,6 +3754,7 @@ function redactedTask(
   task: typeof issues.$inferSelect,
   accessibleChannelPaths?: ReadonlyMap<string, string>,
   inaccessibleChannelIds?: ReadonlySet<string>,
+  responseBudget?: SchemaBlocksResponseBudget,
 ) {
   const channelId =
     task.channelId && inaccessibleChannelIds?.has(task.channelId)
@@ -3778,6 +3790,7 @@ function redactedTask(
     kvLabels: task.kvLabels ?? {},
     resultSchemaRef: task.resultSchemaRef ?? null,
     ...projectBoundedSchemaBlocks(task.schemaBlocks, {
+      responseBudget,
       fullReadHint: `Use call_api with GET /api/issues/${task.id} to read all saved schemaBlocks on this task.`,
     }),
   };

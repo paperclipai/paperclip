@@ -111,7 +111,7 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       projectId: issues.projectId,
       executionPolicy: issues.executionPolicy,
       sourceTrust: issues.sourceTrust,
-      createdByAgentId: issues.createdByAgentId,
+      startedAt: issues.startedAt,
       createdAt: issues.createdAt,
       updatedAt: issues.updatedAt,
     })
@@ -192,6 +192,7 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       sourceTrust: issueComments.sourceTrust,
       authorAgentId: issueComments.authorAgentId,
       createdByRunId: issueComments.createdByRunId,
+      createdAt: issueComments.createdAt,
     })
     .from(issueComments)
     .where(
@@ -207,11 +208,14 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     : commentQuery);
 
   for (const comment of comments) {
+    const inCurrentAttempt =
+      !issueRow.startedAt || comment.createdAt >= issueRow.startedAt;
     const ownedOrPromoted =
       comment.createdByRunId === binding.runId ||
       (Boolean(runRow?.agentId) &&
         comment.authorAgentId === runRow?.agentId &&
-        Boolean(comment.createdByRunId)) ||
+        Boolean(comment.createdByRunId) &&
+        inCurrentAttempt) ||
       comment.sourceTrust?.disposition === "promoted";
     if ((hideQuarantined && isLowTrustQuarantined(comment.sourceTrust)) || !ownedOrPromoted) {
       if (
@@ -234,10 +238,14 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     }
   }
 
-  // 3. Task's own structured schemaBlocks (or description only when modified after creation / promoted).
+  // 3. Task's own structured schemaBlocks, or description only when modified after creation or promoted.
+  const modifiedAfterCreation = Boolean(
+    issueRow.createdAt &&
+      issueRow.updatedAt &&
+      issueRow.updatedAt.getTime() > issueRow.createdAt.getTime(),
+  );
   const descriptionEligible =
-    Boolean(issueRow.createdByAgentId && issueRow.createdByAgentId === runRow?.agentId) ||
-    issueRow.sourceTrust?.disposition === "promoted";
+    modifiedAfterCreation || issueRow.sourceTrust?.disposition === "promoted";
   if (hideQuarantined && isLowTrustQuarantined(issueRow.sourceTrust)) {
     if (
       evaluateStructuredBlocksForRef(issueRow.schemaBlocks, parsedRef, schemaJson)?.kind === "valid" ||

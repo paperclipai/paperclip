@@ -20,7 +20,18 @@ export const MAX_CANDIDATE_SCHEMA_FENCES = 64;
 export const MAX_KV_LABELS_ENTRIES = 64;
 export const MAX_SCHEMA_BLOCKS_ENTRIES = 64;
 export const MAX_READ_SCHEMA_BLOCKS_PER_ITEM = 16;
-export const MAX_READ_SCHEMA_BLOCKS_CHARS = 128 * 1024;
+export const MAX_READ_SCHEMA_BLOCKS_BYTES = 128 * 1024;
+export const MAX_RESPONSE_SCHEMA_BLOCKS_BYTES = 128 * 1024;
+
+export interface SchemaBlocksResponseBudget {
+  remainingBytes: number;
+}
+
+export function createSchemaBlocksResponseBudget(
+  maxBytes = MAX_RESPONSE_SCHEMA_BLOCKS_BYTES,
+): SchemaBlocksResponseBudget {
+  return { remainingBytes: maxBytes };
+}
 
 export interface ScannedFencedSchemaBlock {
   rawSchemaRef: string;
@@ -228,6 +239,8 @@ export function projectBoundedSchemaBlocks(
   options?: {
     maxBlocks?: number;
     maxTotalChars?: number;
+    maxItemBytes?: number;
+    responseBudget?: SchemaBlocksResponseBudget;
     fullReadHint?: string;
   },
 ): BoundedSchemaBlocksProjection {
@@ -235,18 +248,26 @@ export function projectBoundedSchemaBlocks(
     return { schemaBlocks: [] };
   }
   const maxBlocks = options?.maxBlocks ?? MAX_READ_SCHEMA_BLOCKS_PER_ITEM;
-  const maxTotalChars = options?.maxTotalChars ?? MAX_READ_SCHEMA_BLOCKS_CHARS;
+  const maxItemBytes =
+    options?.maxItemBytes ?? options?.maxTotalChars ?? MAX_READ_SCHEMA_BLOCKS_BYTES;
   const out: SchemaBlock[] = [];
-  let usedChars = 0;
+  let usedBytes = 0;
   for (const block of blocks) {
     if (out.length >= maxBlocks) break;
-    const serializedLen = JSON.stringify(block)?.length ?? 0;
-    if (out.length > 0 && usedChars + serializedLen > maxTotalChars) break;
-    if (out.length === 0 && serializedLen > Math.max(maxTotalChars, MAX_SCHEMA_FENCE_BODY_CHARS * 2)) {
+    const serializedBytes = Buffer.byteLength(JSON.stringify(block) ?? "", "utf8");
+    const exceedsItemCap =
+      out.length > 0
+        ? usedBytes + serializedBytes > maxItemBytes
+        : serializedBytes > Math.max(maxItemBytes, MAX_SCHEMA_FENCE_BODY_CHARS * 2);
+    if (exceedsItemCap) break;
+    if (options?.responseBudget && serializedBytes > options.responseBudget.remainingBytes) {
       break;
     }
     out.push(block);
-    usedChars += serializedLen;
+    usedBytes += serializedBytes;
+    if (options?.responseBudget) {
+      options.responseBudget.remainingBytes -= serializedBytes;
+    }
   }
   const omittedCount = blocks.length - out.length;
   if (omittedCount <= 0) {
@@ -264,7 +285,12 @@ export function projectBoundedSchemaBlocks(
 
 export function boundedReadSchemaBlocks(
   blocks: SchemaBlock[] | null | undefined,
-  options?: { maxBlocks?: number; maxTotalChars?: number },
+  options?: {
+    maxBlocks?: number;
+    maxTotalChars?: number;
+    maxItemBytes?: number;
+    responseBudget?: SchemaBlocksResponseBudget;
+  },
 ): SchemaBlock[] {
   return projectBoundedSchemaBlocks(blocks, options).schemaBlocks;
 }

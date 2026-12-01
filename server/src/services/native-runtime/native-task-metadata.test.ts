@@ -9,9 +9,11 @@ import {
 } from "../../vendor/paperclip-runner/index.js";
 import {
   boundedReadSchemaBlocks,
+  createSchemaBlocksResponseBudget,
   deduplicateSchemaBlocks,
   MAX_CANDIDATE_SCHEMA_FENCES,
   MAX_KV_LABELS_ENTRIES,
+  MAX_RESPONSE_SCHEMA_BLOCKS_BYTES,
   MAX_SCANNED_SCHEMA_MARKDOWN_CHARS,
   MAX_SCHEMA_FENCE_BODY_CHARS,
   normalizeRunnerKvLabelsInput,
@@ -192,6 +194,21 @@ describe("normalizeRunnerKvLabelsInput & deduplicateSchemaBlocks", () => {
     expect(projected.schemaBlocksFullReadHint).toContain("call_api");
     expect(boundedReadSchemaBlocks(largeBlocks, { maxBlocks: 16, maxTotalChars: 12_000 })).toEqual(
       projected.schemaBlocks,
+    );
+
+    // Aggregate response budget across 9 comments x ~60 KiB stays <= 128 KiB (well below 500 KB PRP command limit)
+    const sharedBudget = createSchemaBlocksResponseBudget();
+    const nineComments = Array.from({ length: 9 }, (_, idx) => [
+      { schema: "finding", version: 1, data: { severity: "low", title: `c-${idx}`, notes: "y".repeat(60 * 1024) } },
+    ]);
+    const historyProjections = nineComments.map((blocks) =>
+      projectBoundedSchemaBlocks(blocks, { responseBudget: sharedBudget }),
+    );
+    expect(historyProjections[0]?.schemaBlocks).toHaveLength(1);
+    expect(historyProjections[1]?.schemaBlocks).toHaveLength(1);
+    expect(historyProjections.slice(2).every((p) => p.schemaBlocks.length === 0 && p.schemaBlocksTruncated === true && p.schemaBlocksOmittedCount === 1)).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(historyProjections), "utf8")).toBeLessThan(
+      MAX_RESPONSE_SCHEMA_BLOCKS_BYTES + 4_096,
     );
   });
 });
