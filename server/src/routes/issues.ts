@@ -148,6 +148,7 @@ import {
   linkIssueApprovalSchema,
   issueDocumentKeySchema,
   ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
+  ISSUE_SCOPES,
   ISSUE_WATCHDOG_DISCOVERY_KINDS,
   TASK_WATCHDOG_PRODUCT_BUG_ORIGIN_KIND,
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
@@ -244,6 +245,7 @@ import {
   routineService,
   workProductService,
 } from "../services/index.js";
+import { parseScopeFilter } from "../services/issue-visibility.js";
 import {
   runnerGoalService,
   RunnerGoalActionError,
@@ -3071,6 +3073,7 @@ function toCompactIssue(issue: any): CompactIssue {
     title: issue.title,
     description: issue.description,
     status: issue.status,
+    ...(issue.scope !== undefined ? { scope: issue.scope } : {}),
     workMode: issue.workMode,
     priority: issue.priority,
     reviewPolicy: issue.reviewPolicy,
@@ -3443,6 +3446,43 @@ function parseIssueListUuidQueryParams(
     values[name] = trimmed;
   }
   return { ok: true, values };
+}
+
+function parseIssueListScopeQueryParam(
+  raw: unknown,
+): { ok: true; value: string | undefined } | { ok: false; error: string } {
+  if (raw === undefined) return { ok: true, value: undefined };
+  const entries = Array.isArray(raw) ? raw : typeof raw === "string" ? [raw] : null;
+  if (!entries || entries.some((entry) => typeof entry !== "string")) {
+    return { ok: false, error: `scope must be one of ${ISSUE_SCOPES.join(", ")}` };
+  }
+  try {
+    const scopes = parseScopeFilter(entries);
+    return { ok: true, value: scopes.length > 0 ? scopes.join(",") : undefined };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : `scope must be one of ${ISSUE_SCOPES.join(", ")}`,
+    };
+  }
+}
+
+function assertActorMayWriteIssueScope(
+  req: Request,
+  requestedScope: unknown,
+  existingScope?: string | null,
+) {
+  if (
+    req.actor.type === "agent" &&
+    requestedScope === "board" &&
+    existingScope !== "board"
+  ) {
+    throw forbidden(
+      existingScope === undefined
+        ? "Only board users can create issues with scope 'board'"
+        : "Only board users can promote issues to scope 'board'",
+    );
+  }
 }
 
 async function coordinateIssueListGet(input: {
@@ -8862,6 +8902,11 @@ export function issueRoutes(
     let assigneeAgentId: string | null | undefined;
     const rawUpdatedSince = req.query.updatedSince as string | undefined;
     const rawUpdatedBefore = req.query.updatedBefore as string | undefined;
+    const scopeQuery = parseIssueListScopeQueryParam(req.query.scope);
+    if (!scopeQuery.ok) {
+      res.status(400).json({ error: scopeQuery.error });
+      return;
+    }
 
     if (
       assigneeUserFilterRaw === "me" &&
@@ -9010,6 +9055,7 @@ export function issueRoutes(
       attention: attention === "blocked" ? "blocked" : undefined,
       status: req.query.status as string | string[] | undefined,
       displayStatus: req.query.displayStatus as string | string[] | undefined,
+      scope: scopeQuery.value,
       assigneeAgentId,
       participantAgentId: uuidFilters.participantAgentId,
       assigneeUserId,
@@ -9188,12 +9234,18 @@ export function issueRoutes(
       return;
     }
     const countUuidFilters = countUuidQuery.values;
+    const countScopeQuery = parseIssueListScopeQueryParam(req.query.scope);
+    if (!countScopeQuery.ok) {
+      res.status(400).json({ error: countScopeQuery.error });
+      return;
+    }
 
     const blockedCountFilters = {
       readCondition: await issueReadSqlCondition(db, req.actor),
       attention: "blocked",
       status: req.query.status as string | string[] | undefined,
       displayStatus: req.query.displayStatus as string | string[] | undefined,
+      scope: countScopeQuery.value,
       assigneeAgentId: req.query.assigneeAgentId as string | undefined,
       participantAgentId: countUuidFilters.participantAgentId,
       assigneeUserId: req.query.assigneeUserId as string | undefined,
@@ -13461,6 +13513,7 @@ export function issueRoutes(
       );
       let deduplicationReason: "idempotency_key" | "recent_open_title" | null =
         null;
+      assertActorMayWriteIssueScope(req, createBody.scope);
       const createInput = {
         ...createBody,
         workspaceSelectionActor: req.actor,
@@ -13780,6 +13833,7 @@ export function issueRoutes(
           ? { assigneeAgentId: normalizedAssigneeAgentId }
           : {}),
       };
+      assertActorMayWriteIssueScope(req, createBody.scope);
       // Board users nest freely, and watchdog follow-ups are located by parent.
       // Other agents build at most parent → child trees: a child of a child is
       // placed beside it instead (never rejected).
@@ -14054,6 +14108,7 @@ export function issueRoutes(
             ? { assigneeAgentId: normalizedAssigneeAgentId }
             : {}),
         };
+        assertActorMayWriteIssueScope(req, childBody.scope);
         requestedChildren.push(childBody);
         assertNoAgentHostWorkspaceCommandMutation(
           req,
@@ -14875,6 +14930,7 @@ export function issueRoutes(
       // An authorized agent may restrict a task; widening access remains an owner/admin action.
       if (req.body.visibility !== undefined && !(req.actor.type === "agent" && req.body.visibility === "private")
         && !(await resolveManagedIssueForPrivacy(req, res, existing))) return;
+      assertActorMayWriteIssueScope(req, req.body.scope, existing.scope);
       // MCP task changes cannot stop a run or implicitly decide a pending review.
       const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
         ["status", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "parentId", "projectId"].some(key => req.body[key] !== undefined);

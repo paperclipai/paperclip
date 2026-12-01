@@ -567,6 +567,7 @@ interface IssueChatThreadProps {
   hasOlderComments?: boolean;
   comments: IssueChatComment[];
   interactions?: IssueThreadInteraction[];
+  onboardingWelcomeAnimation?: import("@/lib/onboarding-chat").WelcomeAnimation;
   /** App-authoritative resources interleaved by the default task thread. */
   documents?: IssueDocumentSummary[];
   workProducts?: IssueWorkProduct[];

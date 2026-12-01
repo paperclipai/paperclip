@@ -10,7 +10,7 @@ import {
   captureProductAnalyticsEvent,
   resetProductAnalyticsForTest,
   setProductAnalyticsUser,
-  syncProductAnalytics,
+  startProductAnalytics,
   type ProductAnalyticsClient,
 } from "./product-analytics";
 import {
@@ -82,7 +82,8 @@ const schedule = (start: () => void) => {
 };
 
 async function startAnalytics() {
-  syncProductAnalytics(config, "granted", { load, schedule, immediate: true });
+  startProductAnalytics(config, { load, schedule });
+  scheduled?.();
   await flush();
 }
 
@@ -107,17 +108,8 @@ describe("browser product events", () => {
     expect(client.capture).not.toHaveBeenCalled();
   });
 
-  it.each(["denied", "ask"] as const)("captures nothing when consent is %s", async (consent) => {
-    syncProductAnalytics(config, consent, { load, schedule, immediate: true });
-    await flush();
-    captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
-    await flush();
-    expect(client.init).not.toHaveBeenCalled();
-    expect(client.capture).not.toHaveBeenCalled();
-  });
-
   it("holds events from before posthog-js loads and sends them with their own time", async () => {
-    syncProductAnalytics(config, "granted", { load, schedule });
+    startProductAnalytics(config, { load, schedule });
     captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
     expect(client.capture).not.toHaveBeenCalled();
     scheduled!();
@@ -130,19 +122,21 @@ describe("browser product events", () => {
     );
   });
 
-  it("drops held events when consent is withdrawn before posthog-js loads", async () => {
-    syncProductAnalytics(config, "granted", { load, schedule });
-    captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
+  it("bounds the pre-load queue to 50 events", async () => {
+    startProductAnalytics(config, { load, schedule });
+    for (let index = 0; index < 50; index++) {
+      captureProductAnalyticsEvent("onboarding_step_viewed", { step: "create_agent" });
+    }
+    captureProductAnalyticsEvent("onboarding_step_viewed", { step: "review" });
     scheduled!();
-    syncProductAnalytics(config, "denied", { load, schedule });
     await flush();
-    captureProductAnalyticsEvent("onboarding_dismissed", { step: "create_agent" });
-    expect(client.capture).not.toHaveBeenCalled();
+    expect(client.capture).toHaveBeenCalledTimes(50);
+    expect(captured()).not.toContainEqual(["onboarding_step_viewed", { step: "review" }]);
   });
 
-  it("drops held events when the signed-in person changes before posthog-js loads", async () => {
+  it("drops held events on a person change before posthog-js loads", async () => {
     setProductAnalyticsUser({ id: "user-1", email: null, name: null });
-    syncProductAnalytics(config, "granted", { load, schedule });
+    startProductAnalytics(config, { load, schedule });
     captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
     setProductAnalyticsUser(null);
     setProductAnalyticsUser({ id: "user-2", email: null, name: null });
@@ -155,19 +149,12 @@ describe("browser product events", () => {
 
   it("keeps held events when the same person is set again before posthog-js loads", async () => {
     setProductAnalyticsUser({ id: "user-1", email: null, name: null });
-    syncProductAnalytics(config, "granted", { load, schedule });
+    startProductAnalytics(config, { load, schedule });
     captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
     setProductAnalyticsUser({ id: "user-1", email: "jane@example.com", name: null });
     scheduled!();
     await flush();
     expect(captured()).toEqual([["onboarding_opened", { step: "create_agent" }]]);
-  });
-
-  it("stops capturing after consent is withdrawn", async () => {
-    await startAnalytics();
-    syncProductAnalytics(config, "denied", { load, schedule });
-    captureProductAnalyticsEvent("onboarding_opened", {});
-    expect(client.capture).not.toHaveBeenCalled();
   });
 });
 
@@ -256,13 +243,24 @@ describe("onboarding funnel events", () => {
     ]);
   });
 
-  it("captures nothing in the wizard when consent is not granted", async () => {
-    syncProductAnalytics(config, "ask", { load, schedule, immediate: true });
+  it("sends queued wizard events once posthog-js loads without reopening the wizard", async () => {
+    startProductAnalytics(config, { load, schedule });
     const wizard = renderWizard({ open: true, step: 3 });
     act(() => wizard.result.current.opened(3, 3));
     wizard.rerender({ open: true, step: 4, connectOutcome: "subscription" });
     act(() => wizard.result.current.dismissed(4));
     expect(client.capture).not.toHaveBeenCalled();
+    expect(client.init).not.toHaveBeenCalled();
+
+    scheduled!();
+    await flush();
+    expect(captured()).toEqual([
+      ["onboarding_opened", { step: "create_agent" }],
+      ["onboarding_step_viewed", { step: "create_agent" }],
+      ["onboarding_step_completed", { step: "create_agent" }],
+      ["onboarding_step_viewed", { step: "connect_model" }],
+      ["onboarding_dismissed", { step: "connect_model" }],
+    ]);
   });
 
   it("captures structured onboarding failures and drops unsafe provider strings", async () => {

@@ -118,6 +118,7 @@ import {
   interactionReplacesComposerSkip,
   shouldHideInteractionCard,
 } from "@/lib/issue-thread-interactions";
+import { isOnboardingWelcomeChoice, isOverviewVerificationPlaceholder } from "@/lib/onboarding-chat";
 import { TaskChatBubbleActions } from "@/components/task-chat/TaskChatBubbleActions";
 import type {
   FeedbackVoteValue,
@@ -884,6 +885,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     [issueStatus, linkedRuns, liveRuns, activeRun, props.recoveryAction],
   );
 
+  const overviewRunId = useMemo(() => {
+    const card = interactions?.find(interaction =>
+      isOnboardingWelcomeChoice(interaction) && interaction.status === "answered"
+      && interaction.kind === "ask_user_questions" && interaction.result?.answers.some(answer =>
+        answer.questionId === "what_next" && answer.optionIds.includes("show_capabilities")));
+    return card ? comments.find(comment => comment.id === `interaction-response:${card.id}`)?.consumedByRunId : null;
+  }, [comments, interactions]);
+
   const verificationCaveatsByRunId = useMemo(() => {
     const map = new Map<
       string,
@@ -891,10 +900,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     >();
     for (const run of linkedRuns ?? []) {
       const caveats = acceptedSemanticResultVerificationCaveats(run.resultJson);
-      if (caveats.length > 0) map.set(run.runId, caveats);
+      const visible = run.runId === overviewRunId ? caveats.filter(check => !isOverviewVerificationPlaceholder(check)) : caveats;
+      if (visible.length > 0) map.set(run.runId, visible);
     }
     return map;
-  }, [linkedRuns]);
+  }, [linkedRuns, overviewRunId]);
 
   // Historical placeholder comments remain untouched in storage. Projection
   // prefers the accepted semantic result so runs such as DOT-20 recover their
@@ -1092,8 +1102,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (!nativeRuns.some((run) => run.id === id))
         fallbackByRunRef.current.delete(id);
     }
+    const overview = overviewRunId ? next.get(overviewRunId) : undefined;
+    if (overviewRunId && overview) {
+      next.set(overviewRunId, overview.filter(entry => !(entry.kind === "provider_activity"
+        && entry.family === "verification" && entry.payload.status === "not_run"
+        && isOverviewVerificationPlaceholder(entry.payload))));
+    }
     return next;
   }, [
+    overviewRunId,
     logTranscriptByRun,
     nativeRuns,
     nativeTranscriptByRun,
@@ -1369,7 +1386,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ) {
         continue;
       }
-      const createdAtMs = toMs(interaction.createdAt);
+      const welcome = isOnboardingWelcomeChoice(interaction)
+        ? visibleComments.find(comment => comment.id === interaction.sourceCommentId)
+        : undefined;
+      const createdAtMs = welcome
+        ? Math.max(toMs(interaction.createdAt), toMs(welcome.conversationAnchorAt ?? welcome.createdAt))
+        : toMs(interaction.createdAt);
       // A routine offer follows the same run's completion message even when
       // the agent made it before that message was saved.
       const handoffAtMs =
@@ -3454,6 +3476,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       <RunFileCardsContext.Provider value={runFileCards}>
                       <TaskChatThreadView
                         items={threadItems}
+                        historyVisible={historyRevealed}
+                        onboardingWelcomeAnimation={props.onboardingWelcomeAnimation}
                         scrollingHistory={scrollingHistory}
                         attachments={attachments}
                         header={<>{threadHeaderWithBlockers}{!issueBrief ? historyControl : null}<CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} /><CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} /></>}
@@ -3518,6 +3542,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       agent={tailAgent ?? (tailAgentId ? { id: tailAgentId } : undefined)}
                                       items={tailItems}
                                       preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
+                                      startupStage={liveRun?.id === tailRunId ? liveRun.startupStage : null}
+                                      startupSessionResumed={liveRun?.id === tailRunId && liveRun.startupSessionResumed === true}
                                       allowSummaryFallback={!paperclipRunnerTail ||
                                         terminalHydratedRunIds.has(tailRunId ?? "") ||
                                         tailEntries.some((entry) => entry.kind === "run_terminal")}
@@ -3696,6 +3722,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onCancelQueuedEdit={() => setQueuedEdit(null)}
                           pause={composerPause}
                           takeover={composerTakeover}
+                          onWelcomeChoicesRevealed={historyRevealed && selectedPendingInput?.kind === "durable"
+                            && isOnboardingWelcomeChoice(selectedPendingInput.interaction)
+                            && props.onboardingWelcomeAnimation?.phase === "choices"
+                            ? props.onboardingWelcomeAnimation.onComplete : undefined}
                           runnerGoalCapability={runnerGoal.data?.capability ?? null}
                           onRunnerGoalCommand={runnerGoal.executeComposerCommand}
                           onRunnerGoalReassign={reassignForRunnerGoal}
