@@ -1149,4 +1149,182 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
       })
       .expect(400);
   });
+
+  it("9. exposes headless issue and comment fields on canonical /api/issues routes, gates channelPath on canAccessChannel, and never serializes claimTokenHash", async () => {
+    const app = express();
+    app.use(express.json());
+    app.use(
+      actorMiddleware(db, {
+        deploymentMode: "authenticated",
+        resolveSession: async (req) => {
+          const uid = req.header("x-test-user-id");
+          if (!uid) return null;
+          return {
+            session: { id: `sess-${uid}`, userId: uid },
+            user: { id: uid, name: uid, email: `${uid}@example.test` },
+          };
+        },
+      }),
+    );
+    app.use(
+      "/api",
+      headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }),
+    );
+    app.use("/api", issueRoutes(db, { deploymentMode: "authenticated" } as any));
+    app.use(errorHandler);
+
+    const createdTask = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .set("x-test-user-id", ownerUserId)
+      .set("x-paperclip-actor-profile", "lead")
+      .send({
+        channel: "build/auth",
+        kind: "task",
+        text: "Verify SameSite=Lax refresh cookies",
+        labels: { role: "worker", env: "staging" },
+        resultSchema: "test-report@1",
+      })
+      .expect(201);
+
+    const leaseExpiresAt = new Date("2099-01-01T00:15:00.000Z");
+    await db
+      .update(issues)
+      .set({
+        status: "in_progress",
+        claimEpoch: 2,
+        claimAttemptCount: 1,
+        claimTokenHash: "sha256:super-secret-claim-token-hash",
+        claimHolderProfile: "worker-1",
+        claimLeasedAt: new Date("2099-01-01T00:00:00.000Z"),
+        claimLeaseExpiresAt: leaseExpiresAt,
+      })
+      .where(eq(issues.id, createdTask.body.id));
+
+    await request(app)
+      .post(`/api/issues/${createdTask.body.identifier}/comments`)
+      .set("x-test-user-id", ownerUserId)
+      .set("x-paperclip-actor-profile", "ci-bot")
+      .send({
+        body: "All auth cookie checks passed.",
+        kvLabels: { status: "fixed" },
+        blocks: [
+          {
+            schema: "test-report",
+            version: 1,
+            data: { passed: true, total: 12, failed: 0 },
+          },
+        ],
+      })
+      .expect(201);
+
+    const detailRes = await request(app)
+      .get(`/api/issues/${createdTask.body.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .set("sec-fetch-mode", "cors")
+      .expect(200);
+
+    expect("claimTokenHash" in detailRes.body).toBe(false);
+    expect(JSON.stringify(detailRes.body)).not.toContain("super-secret-claim-token-hash");
+    expect(detailRes.body.channelPath).toBe("build/auth");
+    expect(detailRes.body.createdByProfile).toBe("lead");
+    expect(detailRes.body.kvLabels).toEqual({ role: "worker", env: "staging" });
+    expect(detailRes.body.resultSchemaRef).toBe("test-report@1");
+    expect(detailRes.body.claimEpoch).toBe(2);
+    expect(detailRes.body.claimHolderProfile).toBe("worker-1");
+    expect(detailRes.body.claimAttemptCount).toBe(1);
+
+    // Direct canonical issueRoutes also gates channelPath on canAccessChannel and actor scopes
+    const canonicalOnlyApp = express();
+    canonicalOnlyApp.use(express.json());
+    canonicalOnlyApp.use(
+      actorMiddleware(db, {
+        deploymentMode: "authenticated",
+        resolveSession: async (req) => {
+          const uid = req.header("x-test-user-id");
+          if (!uid) return null;
+          return {
+            session: { id: `sess-${uid}`, userId: uid },
+            user: { id: uid, name: uid, email: `${uid}@example.test` },
+          };
+        },
+      }),
+    );
+    canonicalOnlyApp.use("/api", issueRoutes(db, { deploymentMode: "authenticated" } as any));
+    canonicalOnlyApp.use(errorHandler);
+
+    const scopedDetailRes = await request(canonicalOnlyApp)
+      .get(`/api/issues/${createdTask.body.id}`)
+      .set("x-test-user-id", peerUserId)
+      .set("x-paperclip-actor-scopes", JSON.stringify({ channels: ["ops/*"] }))
+      .expect(200);
+    expect(scopedDetailRes.body.channelPath).toBeNull();
+    expect("claimTokenHash" in scopedDetailRes.body).toBe(false);
+
+    // Private channel attached to an open issue resolves channelPath: null for non-member peer
+    const privChannelRes = await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "sec/internal", visibility: "private" })
+      .expect(201);
+    const [crossLinkedIssue] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        channelId: privChannelRes.body.id,
+        visibility: "open",
+        scope: "board",
+        title: "Board task referencing restricted channel",
+        status: "todo",
+        claimTokenHash: "sha256:another-secret-hash",
+        createdByUserId: ownerUserId,
+      })
+      .returning();
+
+    // Non-member peer cannot read private-channel issue (404), while channel owner resolves channelPath cleanly
+    await request(canonicalOnlyApp)
+      .get(`/api/issues/${crossLinkedIssue!.id}`)
+      .set("x-test-user-id", peerUserId)
+      .expect(404);
+
+    const ownerCrossRead = await request(app)
+      .get(`/api/issues/${crossLinkedIssue!.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .set("sec-fetch-mode", "cors")
+      .expect(200);
+    expect(ownerCrossRead.body.channelPath).toBe("sec/internal");
+    expect("claimTokenHash" in ownerCrossRead.body).toBe(false);
+
+    // PATCH /api/issues/:id and GET /api/companies/:companyId/issues never serialize claimTokenHash
+    const patchRes = await request(app)
+      .patch(`/api/issues/${crossLinkedIssue!.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ priority: "high" })
+      .expect(200);
+    expect("claimTokenHash" in patchRes.body).toBe(false);
+    expect(patchRes.body.channelPath).toBe("sec/internal");
+
+    const fullListRes = await request(app)
+      .get(`/api/companies/${companyId}/issues`)
+      .set("x-test-user-id", peerUserId)
+      .expect(200);
+    for (const row of fullListRes.body) {
+      expect("claimTokenHash" in row).toBe(false);
+    }
+
+    // GET /api/issues/:id/comments returns actorProfile, kvLabels, and schemaBlocks
+    const commentsRes = await request(app)
+      .get(`/api/issues/${createdTask.body.id}/comments?order=asc`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(commentsRes.body).toHaveLength(1);
+    expect(commentsRes.body[0].actorProfile).toBe("ci-bot");
+    expect(commentsRes.body[0].kvLabels).toEqual({ status: "fixed" });
+    expect(commentsRes.body[0].schemaBlocks).toEqual([
+      {
+        schema: "test-report",
+        version: 1,
+        data: { passed: true, total: 12, failed: 0 },
+      },
+    ]);
+  });
 });
