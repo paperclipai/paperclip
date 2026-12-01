@@ -92,7 +92,7 @@ export function Approvals() {
           {errors.map(({ label, query }) => (
             <QueryErrorState key={label} error={query.error} action={`load ${label}`} onRetry={() => void query.refetch()} retrying={query.isFetching} />
           ))}
-          <div className="grid gap-3">
+          <div className="grid grid-cols-[minmax(0,1fr)] gap-3">
             {entries.map(({ kind, item, key }) => {
               if (kind === "board") {
                 return <BoardApprovalRow key={key} approval={item} agent={agentMap.get(item.requestedByAgentId ?? "")} />;
@@ -126,7 +126,7 @@ export function Approvals() {
           )}
 
           {tab === "all" && otherBoardRequests.length > 0 && (
-            <section className="grid gap-3" aria-label="Board approval records">
+            <section className="grid grid-cols-[minmax(0,1fr)] gap-3" aria-label="Board approval records">
               <h2 className="text-sm font-medium text-muted-foreground">Board approval records</h2>
               {otherBoardRequests.map((approval) => (
                 <BoardApprovalRow key={approval.id} approval={approval} agent={agentMap.get(approval.requestedByAgentId ?? "")} />
@@ -150,7 +150,7 @@ function BoardApprovalRow({ approval, agent }: { approval: Approval; agent?: Age
     },
   });
   return (
-    <div className="grid gap-2">
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-2">
       <ApprovalCard
         approval={approval}
         requesterAgent={agent ?? null}
