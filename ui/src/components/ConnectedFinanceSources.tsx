@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Loader2, RefreshCw } from "lucide-react";
+import { Eye, EyeOff, Loader2, RefreshCw } from "lucide-react";
 import type {
   CreditScoreEntry,
   CreditScoreSummary,
@@ -20,9 +20,9 @@ import { Input } from "./ui/input";
 /**
  * Connected sources → Finance. Read-only balances and transactions from
  * SimpleFIN Bridge (personal banks) and Mercury (Veto's business account),
- * and credit scores from CreditWise alert emails. Nothing here can move
- * money. After a token is saved it is never shown again: only connected,
- * last sync and errors.
+ * and credit scores from CreditWise, Credit Karma or Experian alert emails.
+ * Nothing here can move money. After a token is saved it is never shown
+ * again: only connected, last sync and errors. Balances start hidden.
  */
 
 export const SIMPLEFIN_STEPS = [
@@ -39,9 +39,8 @@ export const MERCURY_STEPS = [
 ] as const;
 
 export const CREDITWISE_STEPS = [
-  "In the Capital One app or creditwise.capitalone.com, open CreditWise → alert settings.",
-  "Turn on email alerts for TransUnion and Experian score changes.",
-  "Send them to a Gmail account that's on under Connected sources above.",
+  "Sign up for any of these free services with a Gmail account that's on under Connected sources above: Capital One CreditWise (creditwise.capitalone.com, free for anyone, no Capital One account or card needed), Credit Karma (creditkarma.com) or Experian (experian.com, free account).",
+  "In its settings, turn on email alerts for credit score changes.",
   "Paperclip reads new alerts about every 6 hours. An alert that only says the score changed is kept without a number.",
 ] as const;
 
@@ -204,31 +203,57 @@ export function InfisicalLink({ options, disabled, pending, onLink, label = "Mer
   );
 }
 
-function AccountsList({ accounts, tag }: { accounts: FinanceAccount[]; tag?: string }) {
+/** Stands in for an amount while balances are hidden. */
+export const HIDDEN_AMOUNT = "••••••";
+
+/**
+ * Balances start hidden every time the page opens, so they don't show to
+ * anyone looking at the screen. Show balances (or clicking a hidden amount)
+ * reveals them for this list until the page is left; nothing is remembered.
+ */
+export function AccountsList({ accounts, tag }: { accounts: FinanceAccount[]; tag?: string }) {
+  const [shown, setShown] = useState(false);
   if (accounts.length === 0) return <p className="text-xs text-muted-foreground">No accounts yet.</p>;
+  const amount = (value: string | null, currency: string) => (shown ? formatMoney(value, currency) : HIDDEN_AMOUNT);
   return (
-    <ul className="divide-y divide-border rounded-lg border border-border">
-      {accounts.map(account => (
-        <li key={account.id} className="flex items-center gap-3 px-3 py-2">
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-sm text-foreground">
-              {tag ? <span className="mr-1.5 rounded border border-border px-1 py-px text-[10px] uppercase tracking-wide text-muted-foreground" data-finance-account-tag={tag}>{tag}</span> : null}
-              {account.name}
-              {account.mask && !account.name.includes(account.mask) ? <span className="text-muted-foreground"> ···{account.mask}</span> : null}
-            </p>
-            <p className="truncate text-xs text-muted-foreground">
-              {[account.institution, account.type].filter(Boolean).join(" · ") || "—"}
-            </p>
-          </div>
-          <div className="text-right">
-            <p className="text-sm tabular-nums text-foreground">{formatMoney(account.balance, account.currency)}</p>
-            {account.availableBalance !== null && account.availableBalance !== account.balance ? (
-              <p className="text-xs tabular-nums text-muted-foreground">{formatMoney(account.availableBalance, account.currency)} available</p>
-            ) : null}
-          </div>
-        </li>
-      ))}
-    </ul>
+    <div className="space-y-1.5">
+      <div className="flex justify-end">
+        <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" aria-pressed={shown}
+          onClick={() => setShown(value => !value)}>
+          {shown ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+          {shown ? "Hide balances" : "Show balances"}
+        </Button>
+      </div>
+      <ul className="divide-y divide-border rounded-lg border border-border">
+        {accounts.map(account => (
+          <li key={account.id} className="flex items-center gap-3 px-3 py-2">
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm text-foreground">
+                {tag ? <span className="mr-1.5 rounded border border-border px-1 py-px text-[10px] uppercase tracking-wide text-muted-foreground" data-finance-account-tag={tag}>{tag}</span> : null}
+                {account.name}
+                {account.mask && !account.name.includes(account.mask) ? <span className="text-muted-foreground"> ···{account.mask}</span> : null}
+              </p>
+              <p className="truncate text-xs text-muted-foreground">
+                {[account.institution, account.type].filter(Boolean).join(" · ") || "—"}
+              </p>
+            </div>
+            <div className="text-right">
+              {shown ? (
+                <p className="text-sm tabular-nums text-foreground">{amount(account.balance, account.currency)}</p>
+              ) : (
+                <button type="button" className="text-sm tabular-nums text-muted-foreground hover:text-foreground"
+                  aria-label={`Show balances (${account.name})`} title="Show balances" onClick={() => setShown(true)}>
+                  {HIDDEN_AMOUNT}
+                </button>
+              )}
+              {shown && account.availableBalance !== null && account.availableBalance !== account.balance ? (
+                <p className="text-xs tabular-nums text-muted-foreground">{amount(account.availableBalance, account.currency)} available</p>
+              ) : null}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
@@ -322,7 +347,7 @@ export function CreditScoreCard({ summary }: { summary: CreditScoreSummary | und
       <div className="space-y-0.5">
         <p className="text-sm font-medium text-foreground">Credit score</p>
         <p className="text-xs text-muted-foreground">
-          From Capital One CreditWise alert emails in your Gmail. No bureau offers a personal API, so this is only as fresh as the last alert.
+          From score alert emails in your Gmail: CreditWise, Credit Karma or Experian. All three are free, and CreditWise doesn't need a Capital One account. No bureau offers a personal API, so this is only as fresh as the last alert.
         </p>
         {summary?.lastError ? <p className="text-xs text-destructive">Last read failed: {summary.lastError}</p> : null}
       </div>
