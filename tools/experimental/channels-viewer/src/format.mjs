@@ -1,4 +1,7 @@
 const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Better Auth opaque user IDs are random 24-64 char tokens (no spaces/dots); skip those when
+// rendering human handles so delegated speaker labels never display raw random auth tokens.
+const OPAQUE_AUTH_ID_RE = /^[A-Za-z0-9_-]{24,}$/;
 
 export function formatIssueBody(issue) {
   const title = typeof issue?.title === "string" ? issue.title.trim() : "";
@@ -24,7 +27,14 @@ export function stripRedundantSchemaFences(bodyText, blocks) {
 function normalizeHumanHandle(rawUserId) {
   if (typeof rawUserId !== "string") return "";
   const trimmed = rawUserId.trim();
-  if (!trimmed || trimmed === "local-board" || UUID_LIKE_RE.test(trimmed)) return "";
+  if (
+    !trimmed ||
+    trimmed === "local-board" ||
+    UUID_LIKE_RE.test(trimmed) ||
+    OPAQUE_AUTH_ID_RE.test(trimmed)
+  ) {
+    return "";
+  }
   return trimmed;
 }
 

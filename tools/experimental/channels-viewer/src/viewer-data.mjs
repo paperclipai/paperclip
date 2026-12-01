@@ -1,4 +1,5 @@
 import {
+  createPinnedPaperclipClient,
   discoverLocalViewerAuth,
   resolveEffectiveAuthForSnapshot,
   sanitizeProfileInput,
@@ -14,6 +15,25 @@ import {
 import { serializeError } from "./security.mjs";
 
 const MAX_THREAD_CACHE = 200;
+const MAX_COMPANY_CACHE = 32;
+
+function getBoundedLru(map, key) {
+  if (!map.has(key)) return undefined;
+  const value = map.get(key);
+  map.delete(key);
+  map.set(key, value);
+  return value;
+}
+
+function setBoundedLru(map, key, value, maxSize) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
 
 export function normalizeLabelMutationBody(body) {
   const mergedIf =
@@ -52,14 +72,6 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
   const threadCache = new Map();
   const resolvedCompanyIdCache = new Map();
 
-  function pruneThreadCache() {
-    while (threadCache.size > MAX_THREAD_CACHE) {
-      const oldestKey = threadCache.keys().next().value;
-      if (!oldestKey) break;
-      threadCache.delete(oldestKey);
-    }
-  }
-
   function invalidateThreadCache(issueRef) {
     if (!issueRef) {
       threadCache.clear();
@@ -94,43 +106,16 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
       ? sanitizeProfileInput(reqUrl.searchParams.get("as"))
       : activeProfile;
     const queryCompany = reqUrl?.searchParams?.get("company")?.trim() || companyOverride || undefined;
-
-    const effectiveAuth = resolveEffectiveAuthForSnapshot(cachedDiscovery.snapshot, queryAs);
-    if (effectiveAuth.hasUntrustedAmbientCredentials) {
-      const err = new Error(
-        `Refusing to send ambient credentials to untrusted repo-local apiBase '${fixedApiBase}'. Pass --api-base explicitly if you trust this endpoint.`,
-      );
-      err.status = 403;
-      err.code = "untrusted_repo_api_base";
-      throw err;
-    }
-
-    const baseFetch = options.fetchImpl ?? globalThis.fetch;
-    // Pin apiBase to fixedApiBase so later context.json edits cannot redirect requests, while stripping any
-    // ambient Authorization header when fixedApiBase came from an untrusted repo-local .paperclip/context.json.
-    const guardedFetch =
-      fixedApiBaseFromRepoLocal && !options.apiKey && effectiveAuth.authSource !== "profile"
-        ? async (input, init) => {
-            const headers = new Headers(init?.headers);
-            headers.delete("authorization");
-            return baseFetch(input, { ...init, headers });
-          }
-        : options.fetchImpl;
-
-    const client = sdk.paperclip({
+    return createPinnedPaperclipClient({
+      sdk,
+      snapshot: cachedDiscovery.snapshot,
       apiBase: fixedApiBase,
-      ...(options.apiKey ? { apiKey: options.apiKey } : {}),
-      ...(queryCompany ? { company: queryCompany } : {}),
+      explicitApiKey: options.apiKey,
+      company: queryCompany,
       profile: queryAs,
-      ...(guardedFetch ? { fetch: guardedFetch } : {}),
-      ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+      fetchImpl: options.fetchImpl,
+      homeDir: options.homeDir,
     });
-    return {
-      client,
-      profile: queryAs,
-      company: queryCompany ?? null,
-      authSource: effectiveAuth.authSource,
-    };
   }
 
   function updateSession({ profile, company }) {
@@ -145,11 +130,11 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
   }
 
   async function resolveActiveCompanyId(client, scopeKey) {
-    const cached = resolvedCompanyIdCache.get(scopeKey);
+    const cached = getBoundedLru(resolvedCompanyIdCache, scopeKey);
     if (cached) return cached;
     const whoami = await client.whoami();
     if (whoami?.companyId) {
-      resolvedCompanyIdCache.set(scopeKey, whoami.companyId);
+      setBoundedLru(resolvedCompanyIdCache, scopeKey, whoami.companyId, MAX_COMPANY_CACHE);
       return whoami.companyId;
     }
     return null;
@@ -189,9 +174,11 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
       const { client } = buildClient(reqUrl);
       whoami = await client.whoami();
       if (whoami?.companyId) {
-        resolvedCompanyIdCache.set(
+        setBoundedLru(
+          resolvedCompanyIdCache,
           `${queryCompany ?? "default"}:${queryAs ?? "default"}`,
           whoami.companyId,
+          MAX_COMPANY_CACHE,
         );
       }
     } catch (err) {
@@ -212,12 +199,16 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
 
   async function loadThreadCached(client, item, scopeKey) {
     const cacheKey = `${scopeKey}:${item.id}:${item.updatedAt}:${item.replyCount ?? 0}`;
-    const cached = threadCache.get(cacheKey);
+    const cached = getBoundedLru(threadCache, cacheKey);
     if (cached && Date.now() - cached.cachedAt < 15_000) return cached.detail;
     const detail = await client.read(item.identifier || item.id);
     if (detail && detail.kind === "thread") {
-      threadCache.set(cacheKey, { cachedAt: Date.now(), issue: detail.issue, detail });
-      pruneThreadCache();
+      setBoundedLru(
+        threadCache,
+        cacheKey,
+        { cachedAt: Date.now(), issue: detail.issue, detail },
+        MAX_THREAD_CACHE,
+      );
     }
     return detail;
   }
@@ -308,12 +299,7 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
         threadId: item.id,
         identifier: item.identifier,
         channel: item.channel,
-        speaker: resolveSpeakerLabel(
-          item.actorProfile,
-          null,
-          item.assigneeAgentId,
-          item.createdByUserId ?? item.userId,
-        ),
+        speaker: resolveSpeakerLabel(item.actorProfile, null, item.assigneeAgentId),
         title: item.title,
         body: formatIssueBody(item),
         kvLabels: item.kvLabels ?? {},
@@ -401,12 +387,7 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
         .slice(0, limit)
         .map((item) => ({
           ...item,
-          speaker: resolveSpeakerLabel(
-            item.actorProfile,
-            null,
-            item.assigneeAgentId,
-            item.createdByUserId ?? item.userId,
-          ),
+          speaker: resolveSpeakerLabel(item.actorProfile, null, item.assigneeAgentId),
           formattedBody: formatIssueBody(item),
         }));
       const maxSeq = Math.max(
@@ -431,12 +412,7 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
     const listed = await client.tasks.list(filters);
     const items = (listed.items ?? []).map((item) => ({
       ...item,
-      speaker: resolveSpeakerLabel(
-        item.actorProfile,
-        null,
-        item.assigneeAgentId,
-        item.createdByUserId ?? item.userId,
-      ),
+      speaker: resolveSpeakerLabel(item.actorProfile, null, item.assigneeAgentId),
       formattedBody: formatIssueBody(item),
     }));
     return { bucket, items, cursor: listed.cursor };
@@ -448,6 +424,10 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
       apiHost: apiHostLabel,
       activeProfile,
       companyOverride,
+    }),
+    getCacheStats: () => ({
+      resolvedCompanyIdCacheSize: resolvedCompanyIdCache.size,
+      threadCacheSize: threadCache.size,
     }),
     buildClient,
     updateSession,

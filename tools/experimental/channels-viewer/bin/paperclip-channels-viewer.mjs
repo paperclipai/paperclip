@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
   createChannelsViewerServer,
+  createPinnedPaperclipClient,
   discoverLocalViewerAuth,
   loadPaperclipSdk,
 } from "../src/server.mjs";
@@ -128,19 +129,12 @@ export async function runCli(argv = process.argv.slice(2)) {
       "blocked (untrusted repo-local apiBase with ambient credentials; pass --api-base to trust)";
   } else {
     try {
-      const stripAuthFetch =
-        discovery.apiBaseFromRepoLocal && discovery.authSource !== "profile"
-          ? async (input, init) => {
-              const headers = new Headers(init?.headers);
-              headers.delete("authorization");
-              return globalThis.fetch(input, { ...init, headers });
-            }
-          : undefined;
-      const probe = sdk.paperclip({
+      const { client: probe } = createPinnedPaperclipClient({
+        sdk,
+        snapshot: discovery.snapshot,
         apiBase: discovery.apiBase,
-        ...(opts.company ? { company: opts.company } : {}),
+        company: opts.company,
         profile: discovery.profile,
-        ...(stripAuthFetch ? { fetch: stripAuthFetch } : {}),
       });
       const whoami = await probe.whoami();
       companySummary = `${whoami.companyName} [${whoami.companyPrefix}] (${whoami.agentIdentityPolicy})`;

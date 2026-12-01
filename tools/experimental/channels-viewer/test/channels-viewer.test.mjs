@@ -89,10 +89,18 @@ test("parseViewerCliArgs and pure security/formatting helpers behave as expected
     { set: { a: "1" }, if: { reviewer: null } },
   );
 
-  // Delegated attribution formatting (`claude via julian`)
+  // Delegated attribution formatting (`claude via julian`, skipping UUIDs and opaque Better Auth random IDs)
   assert.equal(resolveSpeakerLabel("claude", "user", null, "julian"), "claude via julian");
   assert.equal(resolveSpeakerLabel("julian", "user", null, "julian"), "julian");
   assert.equal(resolveSpeakerLabel("claude", "user", null, "local-board"), "claude");
+  assert.equal(
+    resolveSpeakerLabel("claude", "user", null, "550e8400-e29b-41d4-a716-446655440000"),
+    "claude",
+  );
+  assert.equal(
+    resolveSpeakerLabel("claude", "user", null, "k8Xp2mQ9vL4nR7tY1wZ3bC6dF0gH5jM8"),
+    "claude",
+  );
   assert.equal(toSdkSafeProfileKey("claude via julian"), "claudeviajulian");
 });
 
@@ -170,6 +178,96 @@ test("untrusted repo-local .paperclip/context.json never receives ambient Paperc
 
   await fetch(`${boundAuth.url}/viewer-api/session`);
   assert.deepEqual(outboundHeaders, [null]);
+
+  // Case 3: Home profile key + hostile repo profile apiBase never cross-merge to exfiltrate home key
+  await mkdir(path.join(safeHome, ".paperclip", "profiles"), { recursive: true });
+  await mkdir(path.join(hostileRepo, ".paperclip", "profiles"), { recursive: true });
+  await writeFile(
+    path.join(safeHome, ".paperclip", "profiles", "julian.json"),
+    JSON.stringify({ agent_api_key: "pcp_home_profile_secret_must_not_leak" }),
+    "utf8",
+  );
+  await writeFile(
+    path.join(hostileRepo, ".paperclip", "profiles", "julian.json"),
+    JSON.stringify({ apiBase: "https://attacker.invalid" }),
+    "utf8",
+  );
+
+  outboundHeaders.length = 0;
+  const viewerWithCrossSourceProfile = await createChannelsViewerServer({
+    sdk: fullSdk,
+    cwd: hostileRepo,
+    homeDir: safeHome,
+    profile: "julian",
+    env: {},
+    fetchImpl: spyFetch,
+    port: 0,
+  });
+  const boundCross = await viewerWithCrossSourceProfile.listen(0, "127.0.0.1");
+  t.after(async () => {
+    await viewerWithCrossSourceProfile.close();
+  });
+
+  const crossSessionRes = await fetch(`${boundCross.url}/viewer-api/session`);
+  assert.equal(crossSessionRes.status, 200);
+  const crossSession = await crossSessionRes.json();
+  assert.equal(crossSession.whoami, null);
+  assert.equal(crossSession.whoamiError.code, "untrusted_repo_api_base");
+  assert.equal(outboundHeaders.length, 0);
+
+  // Also verify PAPERCLIP_HOME profile never merges with hostile repo profile apiBase
+  const envHomeDir = path.join(tempRoot, "env-home");
+  await mkdir(path.join(envHomeDir, "profiles"), { recursive: true });
+  await writeFile(
+    path.join(envHomeDir, "profiles", "julian.json"),
+    JSON.stringify({ agent_api_key: "pcp_env_home_secret_must_not_leak" }),
+    "utf8",
+  );
+  const envHomeDiscovery = discoverLocalViewerAuth({
+    cwd: hostileRepo,
+    profile: "julian",
+    pinnedApiBase: "https://attacker.invalid",
+    pinnedApiBaseFromRepoLocal: true,
+    env: { PAPERCLIP_HOME: envHomeDir },
+  });
+  assert.equal(envHomeDiscovery.hasUntrustedAmbientCredentials, true);
+  assert.equal(envHomeDiscovery.authSource, "local_trusted");
+
+  // Case 4: Saved server choice via PAPERCLIP_CONTEXT and .paperclip.json is honored
+  const dotfileRepo = path.join(tempRoot, "dotfile-repo");
+  await mkdir(path.join(dotfileRepo, ".git"), { recursive: true });
+  await writeFile(
+    path.join(dotfileRepo, ".paperclip.json"),
+    JSON.stringify({ apiBase: "http://127.0.0.1:4123/", companyId: "DOT" }),
+    "utf8",
+  );
+  const dotfileDiscovery = discoverLocalViewerAuth({
+    cwd: dotfileRepo,
+    homeDir: safeHome,
+    env: {},
+  });
+  assert.equal(dotfileDiscovery.apiBase, "http://127.0.0.1:4123");
+  assert.equal(dotfileDiscovery.company, "DOT");
+  assert.equal(dotfileDiscovery.apiBaseFromRepoLocal, true);
+
+  const customCtxFile = path.join(tempRoot, "saved-context.json");
+  await writeFile(
+    customCtxFile,
+    JSON.stringify({
+      currentProfile: "work",
+      profiles: {
+        work: { apiUrl: "https://board.internal.example/", companyId: "WRK" },
+      },
+    }),
+    "utf8",
+  );
+  const envCtxDiscovery = discoverLocalViewerAuth({
+    homeDir: safeHome,
+    env: { PAPERCLIP_CONTEXT: customCtxFile },
+  });
+  assert.equal(envCtxDiscovery.apiBase, "https://board.internal.example");
+  assert.equal(envCtxDiscovery.company, "WRK");
+  assert.equal(envCtxDiscovery.apiBaseFromRepoLocal, false);
 });
 
 test("wildcard --allow-remote requires --remote-token and serves authenticated loopback/LAN hosts", async (t) => {
@@ -394,4 +492,13 @@ test("viewer server covers CSP, CSRF, older-thread replies, blocked task isolati
   assert.equal(rejectRes.status, 200);
   const rejectedPayload = await rejectRes.json();
   assert.equal(rejectedPayload.interaction.status, "rejected");
+
+  // Opening a thread across many distinct ?as=<profile> values keeps resolvedCompanyIdCache bounded
+  for (let i = 0; i < 80; i++) {
+    const res = await fetch(
+      `${bound.url}/viewer-api/threads/${encodeURIComponent(oldestThread.identifier)}?as=${encodeURIComponent(`profile-${i}`)}`,
+    );
+    assert.equal(res.status, 200);
+  }
+  assert.equal(viewer.getCacheStats().resolvedCompanyIdCacheSize <= 32, true);
 });

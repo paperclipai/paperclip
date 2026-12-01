@@ -136,7 +136,9 @@ async function apiFetch(urlPath, opts = {}) {
   if (!res.ok) {
     const nextHint =
       Array.isArray(payload.next) && payload.next.length > 0 ? ` (try: ${payload.next[0]})` : "";
-    throw new Error(`${payload.message || `HTTP ${res.status}`}${nextHint}`);
+    const err = new Error(`${payload.message || `HTTP ${res.status}`}${nextHint}`);
+    err.status = res.status;
+    throw err;
   }
   return payload;
 }
@@ -240,8 +242,19 @@ async function reloadSelectedThread() {
     }
     state.threadDetail = detail;
     renderThreadPane(state, el, uiActions);
-  } catch {
-    // Keep existing view on transient reload errors
+  } catch (err) {
+    if (
+      epoch === state.sessionEpoch &&
+      state.threadDetail?.issue?.identifier === identifier &&
+      (err?.status === 401 || err?.status === 403 || err?.status === 404)
+    ) {
+      state.selectedThreadId = null;
+      state.threadDetail = null;
+      renderFeedItems(state, el, uiActions);
+      renderThreadPane(state, el, uiActions);
+      updateComposerButtonStates();
+      showBanner(err.message);
+    }
   }
 }
 
@@ -252,7 +265,7 @@ async function refreshChannels(expectedEpoch = state.sessionEpoch) {
   renderSidebarChannels(state, el, uiActions);
 }
 
-async function refreshMainFeed({ scrollBottom = false } = {}) {
+async function refreshMainFeed({ scrollBottom = false, autoSelectThread = true } = {}) {
   const epoch = state.sessionEpoch;
   const params = new URLSearchParams();
   for (const expr of state.labelFilters) params.append("label", expr);
@@ -287,7 +300,12 @@ async function refreshMainFeed({ scrollBottom = false } = {}) {
     renderFeedItems(state, el, uiActions);
     if (scrollBottom) el.feedScroll.scrollTop = el.feedScroll.scrollHeight;
 
-    if (!state.selectedThreadId && !state.threadClosedByUser && state.feedItems.length > 0) {
+    if (
+      autoSelectThread &&
+      !state.selectedThreadId &&
+      !state.threadClosedByUser &&
+      state.feedItems.length > 0
+    ) {
       const candidate =
         [...state.feedItems].reverse().find((i) => i.kind === "reply" || (i.replyCount || 0) > 0) ||
         state.feedItems[state.feedItems.length - 1];
@@ -374,8 +392,22 @@ function resetCompanyScopedState() {
   updateComposerButtonStates();
 }
 
+function clearSelectedThreadState() {
+  state.selectedThreadId = null;
+  state.threadDetail = null;
+  el.replyBody.value = "";
+  el.replyLabels.value = "";
+  renderFeedItems(state, el, uiActions);
+  renderThreadPane(state, el, uiActions);
+  updateComposerButtonStates();
+}
+
 async function applySessionUpdate(patch) {
   const prevCompanyId = state.session?.whoami?.companyId ?? state.session?.companyOverride ?? null;
+  const prevProfile = state.session?.activeProfile ?? null;
+  const reopenThreadRef = !Object.hasOwn(patch, "company")
+    ? state.threadDetail?.issue?.identifier || state.selectedThreadId
+    : null;
   state.sessionEpoch += 1;
   const epoch = state.sessionEpoch;
   if (state.refreshTimer) {
@@ -384,16 +416,22 @@ async function applySessionUpdate(patch) {
   }
   if (Object.hasOwn(patch, "company")) {
     resetCompanyScopedState();
+  } else if (Object.hasOwn(patch, "profile")) {
+    clearSelectedThreadState();
   }
   try {
     const updated = await apiFetch("/viewer-api/session", { method: "POST", body: patch });
     if (epoch !== state.sessionEpoch) return;
     const nextCompanyId = updated?.whoami?.companyId ?? updated?.companyOverride ?? null;
+    const nextProfile = updated?.activeProfile ?? null;
     const companyChanged = Object.hasOwn(patch, "company") || prevCompanyId !== nextCompanyId;
+    const profileChanged = Object.hasOwn(patch, "profile") || prevProfile !== nextProfile;
     state.session = updated;
     state.csrfToken = updated.csrfToken;
     if (companyChanged) {
       resetCompanyScopedState();
+    } else if (profileChanged) {
+      clearSelectedThreadState();
     }
     if (updated.activeProfile) {
       state.recentProfiles = Array.from(
@@ -403,9 +441,15 @@ async function applySessionUpdate(patch) {
     }
     if (!updated.whoamiError) hideBanner();
     renderSessionChrome(state, el, uiActions);
-    await refreshMainFeed();
+    await refreshMainFeed({ autoSelectThread: !reopenThreadRef || companyChanged });
     if (epoch !== state.sessionEpoch) return;
-    if (!companyChanged && state.threadDetail) await reloadSelectedThread();
+    if (!companyChanged && reopenThreadRef) {
+      if (profileChanged) {
+        await openThread(reopenThreadRef);
+      } else if (state.threadDetail) {
+        await reloadSelectedThread();
+      }
+    }
     if (!el.composerChannel.value) {
       el.composerChannel.value = `#${state.channels[0]?.path || "general"}`;
     }

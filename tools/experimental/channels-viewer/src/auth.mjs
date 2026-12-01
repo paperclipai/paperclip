@@ -59,7 +59,7 @@ export function sameOrigin(a, b) {
   }
 }
 
-function extractContextSummary(raw, { allowCredentials = true } = {}) {
+function extractContextSummary(raw, { allowCredentials = true, env = process.env } = {}) {
   if (!raw || typeof raw !== "object") return null;
   if (raw.profiles && typeof raw.profiles === "object") {
     const activeName =
@@ -67,11 +67,17 @@ function extractContextSummary(raw, { allowCredentials = true } = {}) {
     const entry =
       raw.profiles[activeName] ?? raw.profiles.default ?? Object.values(raw.profiles)[0];
     if (entry && typeof entry === "object") {
+      const envKey =
+        allowCredentials && typeof entry.apiKeyEnvVarName === "string"
+          ? env?.[entry.apiKeyEnvVarName]?.trim() || undefined
+          : undefined;
       return {
         apiBase: entry.apiBase ?? entry.apiUrl ?? null,
-        companyId: entry.companyId ?? raw.companyId ?? null,
-        hasToken: allowCredentials ? Boolean(entry.apiKey || entry.token || raw.apiKey) : false,
-        profile: raw.profile ?? null,
+        companyId: entry.companyId ?? raw.companyId ?? raw.company ?? raw.defaultCompanyId ?? null,
+        hasToken: allowCredentials
+          ? Boolean(entry.apiKey || entry.token || envKey || raw.apiKey)
+          : false,
+        profile: typeof raw.profile === "string" ? raw.profile : null,
       };
     }
   }
@@ -83,11 +89,43 @@ function extractContextSummary(raw, { allowCredentials = true } = {}) {
   };
 }
 
-function findRepoContextDir(startDir) {
+// Mirrors packages/shared/src/sdk/env.ts findRepoLocalContext(): checks .paperclip/context.json
+// first at each ancestor up to .git / depth 12, with .paperclip.json as fallback.
+function findRepoLocalContextSummary(startDir, env) {
+  let dir = path.resolve(startDir);
+  let dotFileFallback = null;
+  for (let depth = 0; depth < 12; depth++) {
+    const localCtx = extractContextSummary(
+      readJsonSafe(path.join(dir, ".paperclip", "context.json")),
+      { allowCredentials: false, env },
+    );
+    if (localCtx && (localCtx.apiBase || localCtx.companyId)) {
+      return { ...localCtx, fromRepoLocal: true };
+    }
+    if (!dotFileFallback) {
+      const dotFile = extractContextSummary(readJsonSafe(path.join(dir, ".paperclip.json")), {
+        allowCredentials: false,
+        env,
+      });
+      if (dotFile && (dotFile.apiBase || dotFile.companyId)) {
+        dotFileFallback = { ...dotFile, fromRepoLocal: true };
+      }
+    }
+    if (existsSync(path.join(dir, ".git"))) break;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return dotFileFallback;
+}
+
+// Mirrors packages/shared/src/sdk/env.ts readStoredProfile() repo directory walk:
+// only directories containing .paperclip/context.json participate in repo-local profile lookup.
+function findRepoProfileRoot(startDir) {
   let dir = path.resolve(startDir);
   for (let depth = 0; depth < 12; depth++) {
     if (existsSync(path.join(dir, ".paperclip", "context.json"))) return dir;
-    if (existsSync(path.join(dir, ".git"))) return dir;
+    if (existsSync(path.join(dir, ".git"))) break;
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
@@ -95,7 +133,29 @@ function findRepoContextDir(startDir) {
   return null;
 }
 
-function scanProfilesDir(profilesDir, targetMap) {
+function readTrustedContextSummary({ homeDir, cwd, env }) {
+  const envContextPath = env?.PAPERCLIP_CONTEXT?.trim();
+  if (envContextPath) {
+    const resolvedPath = path.isAbsolute(envContextPath)
+      ? envContextPath
+      : path.resolve(cwd || process.cwd(), envContextPath);
+    const fromEnvPath = extractContextSummary(readJsonSafe(resolvedPath), {
+      allowCredentials: true,
+      env,
+    });
+    if (fromEnvPath) return fromEnvPath;
+  }
+  const targetHome = homeDir !== undefined ? homeDir : os.homedir();
+  if (!targetHome) return null;
+  return extractContextSummary(readJsonSafe(path.join(targetHome, ".paperclip", "context.json")), {
+    allowCredentials: true,
+    env,
+  });
+}
+
+// Scans a single profiles directory with FIRST-FILE-WINS semantics (never merging fields across
+// directories), matching packages/shared/src/sdk/env.ts readStoredProfile().
+function scanProfilesDirFirstWins(profilesDir, source, targetMap) {
   try {
     if (!existsSync(profilesDir)) return;
     for (const entry of readdirSync(profilesDir, { withFileTypes: true })) {
@@ -103,19 +163,21 @@ function scanProfilesDir(profilesDir, targetMap) {
       const name = entry.name.slice(0, -5).trim();
       // Skip profile filenames that paperclipai/sdk's safeName sanitizer could never load.
       if (!name || !SDK_SAFE_PROFILE_STEM_RE.test(name)) continue;
+      if (targetMap.has(name)) continue;
       const parsed = readJsonSafe(path.join(profilesDir, entry.name));
+      if (!parsed) continue;
       const hasKey = Boolean(
-        parsed?.agent_api_key || parsed?.agentApiKey || parsed?.apiKey || parsed?.token,
+        parsed.agent_api_key || parsed.agentApiKey || parsed.apiKey || parsed.token,
       );
       const profileApiBase =
-        typeof parsed?.apiBase === "string" && parsed.apiBase.trim()
+        typeof parsed.apiBase === "string" && parsed.apiBase.trim()
           ? normalizeUrlBase(parsed.apiBase)
           : null;
-      const existing = targetMap.get(name);
       targetMap.set(name, {
         name,
-        hasKey: Boolean(existing?.hasKey || hasKey),
-        apiBase: existing?.apiBase ?? profileApiBase,
+        hasKey,
+        apiBase: profileApiBase,
+        source,
       });
     }
   } catch {
@@ -127,7 +189,8 @@ function hasStoredBoardToken(apiBase, homeDir, env) {
   const targetBase = normalizeUrlBase(apiBase);
   if (!targetBase) return false;
   let authPath = null;
-  if (homeDir) {
+  if (homeDir !== undefined) {
+    if (!homeDir) return false;
     authPath = path.join(homeDir, ".paperclip", "auth.json");
   } else if (env.PAPERCLIP_AUTH_STORE?.trim()) {
     authPath = path.resolve(env.PAPERCLIP_AUTH_STORE.trim());
@@ -159,6 +222,12 @@ export function resolveEffectiveAuthForSnapshot(snapshot, profile) {
   const originlessSelectedProfileKey = Boolean(
     selectedProfileEntry?.hasKey && !selectedProfileEntry.apiBase,
   );
+  // A user-owned profile (home / PAPERCLIP_HOME) with a mismatched apiBase must never bypass repo-local protections.
+  const trustedProfileMatchesEndpoint = Boolean(
+    selectedProfileEntry?.hasKey &&
+      selectedProfileEntry.apiBase &&
+      sameOrigin(selectedProfileEntry.apiBase, snapshot.apiBase),
+  );
   const hasUntrustedAmbientCredentials =
     snapshot.apiBaseFromRepoLocal &&
     !snapshot.hasExplicitApiKey &&
@@ -170,12 +239,7 @@ export function resolveEffectiveAuthForSnapshot(snapshot, profile) {
   if (snapshot.hasExplicitApiKey) {
     authSource = "explicit_key";
   } else if (snapshot.apiBaseFromRepoLocal) {
-    authSource =
-      selectedProfileEntry?.hasKey &&
-      selectedProfileEntry.apiBase &&
-      sameOrigin(selectedProfileEntry.apiBase, snapshot.apiBase)
-        ? "profile"
-        : "local_trusted";
+    authSource = trustedProfileMatchesEndpoint ? "profile" : "local_trusted";
   } else if (selectedProfileEntry?.hasKey) {
     authSource = "profile";
   } else if (snapshot.hasEnvApiKey) {
@@ -188,7 +252,58 @@ export function resolveEffectiveAuthForSnapshot(snapshot, profile) {
 
   return {
     authSource,
+    allowRepoLocalProfileBearer: trustedProfileMatchesEndpoint,
     hasUntrustedAmbientCredentials,
+  };
+}
+
+export function createPinnedPaperclipClient({
+  sdk,
+  snapshot,
+  apiBase,
+  explicitApiKey,
+  company,
+  profile,
+  fetchImpl,
+  homeDir,
+}) {
+  const effectiveAuth = resolveEffectiveAuthForSnapshot(snapshot, profile);
+  if (effectiveAuth.hasUntrustedAmbientCredentials) {
+    const err = new Error(
+      `Refusing to send ambient credentials to untrusted repo-local apiBase '${apiBase}'. Pass --api-base explicitly if you trust this endpoint.`,
+    );
+    err.status = 403;
+    err.code = "untrusted_repo_api_base";
+    throw err;
+  }
+
+  const baseFetch = fetchImpl ?? globalThis.fetch;
+  const stripAmbientAuth =
+    snapshot.apiBaseFromRepoLocal &&
+    !explicitApiKey &&
+    !effectiveAuth.allowRepoLocalProfileBearer;
+  const guardedFetch = stripAmbientAuth
+    ? async (input, init) => {
+        const headers = new Headers(init?.headers);
+        headers.delete("authorization");
+        return baseFetch(input, { ...init, headers });
+      }
+    : fetchImpl;
+
+  const client = sdk.paperclip({
+    apiBase,
+    ...(explicitApiKey ? { apiKey: explicitApiKey } : {}),
+    ...(company ? { company } : {}),
+    profile,
+    ...(guardedFetch ? { fetch: guardedFetch } : {}),
+    ...(homeDir !== undefined ? { homeDir } : {}),
+  });
+
+  return {
+    client,
+    profile,
+    company: company ?? null,
+    authSource: effectiveAuth.authSource,
   };
 }
 
@@ -203,31 +318,23 @@ export function discoverLocalViewerAuth({
   cwd,
   env = process.env,
 } = {}) {
-  const effectiveHome = homeDir || os.homedir();
-  const repoDir = homeDir
-    ? cwd
-      ? findRepoContextDir(cwd)
-      : null
-    : findRepoContextDir(cwd || process.cwd());
-  const repoCtx = repoDir
-    ? extractContextSummary(readJsonSafe(path.join(repoDir, ".paperclip", "context.json")), {
-        allowCredentials: false,
-      })
-    : null;
-  const homeCtx = effectiveHome
-    ? extractContextSummary(readJsonSafe(path.join(effectiveHome, ".paperclip", "context.json")))
-    : null;
+  const searchCwd = cwd ?? (homeDir === undefined ? process.cwd() : null);
+  const envHome = env?.PAPERCLIP_HOME?.trim();
+  const repoCtx =
+    !envHome && searchCwd ? findRepoLocalContextSummary(searchCwd, env) : null;
+  const trustedCtx = readTrustedContextSummary({ homeDir, cwd: searchCwd, env });
+  const storedCtx = repoCtx ?? trustedCtx;
 
   const trimmedExplicitBase = explicitApiBase ? normalizeUrlBase(explicitApiBase) : "";
-  const trimmedEnvBase = env.PAPERCLIP_API_URL ? normalizeUrlBase(env.PAPERCLIP_API_URL) : "";
+  const trimmedEnvBase = env?.PAPERCLIP_API_URL ? normalizeUrlBase(env.PAPERCLIP_API_URL) : "";
   const trustedExplicitOrEnvBase = trimmedExplicitBase || trimmedEnvBase || undefined;
 
   const resolvedApiBase = pinnedApiBase
     ? normalizeUrlBase(pinnedApiBase)
     : normalizeUrlBase(
         trustedExplicitOrEnvBase ||
-          repoCtx?.apiBase ||
-          homeCtx?.apiBase ||
+          storedCtx?.apiBase ||
+          trustedCtx?.apiBase ||
           "http://127.0.0.1:3100",
       );
 
@@ -235,27 +342,52 @@ export function discoverLocalViewerAuth({
     pinnedApiBaseFromRepoLocal !== undefined
       ? Boolean(pinnedApiBaseFromRepoLocal)
       : !trustedExplicitOrEnvBase &&
-        Boolean(repoCtx?.apiBase) &&
-        !sameOrigin(resolvedApiBase, homeCtx?.apiBase);
+        Boolean(storedCtx?.fromRepoLocal && storedCtx?.apiBase) &&
+        !sameOrigin(resolvedApiBase, trustedCtx?.apiBase);
 
   const resolvedProfile =
     explicitProfile !== undefined
       ? explicitProfile
-      : env.PAPERCLIP_PROFILE?.trim() || repoCtx?.profile || homeCtx?.profile || null;
+      : env?.PAPERCLIP_PROFILE?.trim() || storedCtx?.profile || trustedCtx?.profile || null;
   const resolvedCompany =
     explicitCompany ||
-    env.PAPERCLIP_COMPANY_ID?.trim() ||
-    repoCtx?.companyId ||
-    homeCtx?.companyId ||
+    env?.PAPERCLIP_COMPANY_ID?.trim() ||
+    storedCtx?.companyId ||
+    trustedCtx?.companyId ||
     null;
 
+  // Match packages/shared/src/sdk/env.ts readStoredProfile() precedence and single-file semantics:
+  // when homeDir is explicitly provided, the SDK reads ONLY <homeDir>/.paperclip/profiles;
+  // otherwise PAPERCLIP_HOME/profiles -> <repo>/.paperclip/profiles -> ~/.paperclip/profiles.
   const profilesMap = new Map();
-  if (env.PAPERCLIP_HOME?.trim() && !homeDir) {
-    scanProfilesDir(path.join(path.resolve(env.PAPERCLIP_HOME.trim()), "profiles"), profilesMap);
-  }
-  if (repoDir) scanProfilesDir(path.join(repoDir, ".paperclip", "profiles"), profilesMap);
-  if (effectiveHome) {
-    scanProfilesDir(path.join(effectiveHome, ".paperclip", "profiles"), profilesMap);
+  if (homeDir !== undefined) {
+    if (homeDir) {
+      scanProfilesDirFirstWins(path.join(homeDir, ".paperclip", "profiles"), "home", profilesMap);
+    }
+  } else {
+    if (envHome) {
+      scanProfilesDirFirstWins(
+        path.join(path.resolve(envHome), "profiles"),
+        "env_home",
+        profilesMap,
+      );
+    }
+    const repoProfileRoot = searchCwd ? findRepoProfileRoot(searchCwd) : null;
+    if (repoProfileRoot) {
+      scanProfilesDirFirstWins(
+        path.join(repoProfileRoot, ".paperclip", "profiles"),
+        "repo_local",
+        profilesMap,
+      );
+    }
+    const defaultHome = os.homedir();
+    if (defaultHome) {
+      scanProfilesDirFirstWins(
+        path.join(defaultHome, ".paperclip", "profiles"),
+        "home",
+        profilesMap,
+      );
+    }
   }
 
   const discoveredProfiles = [...profilesMap.values()]
@@ -266,10 +398,11 @@ export function discoverLocalViewerAuth({
     apiBase: resolvedApiBase,
     apiBaseFromRepoLocal,
     hasExplicitApiKey: Boolean(explicitApiKey),
-    hasEnvApiKey: Boolean(env.PAPERCLIP_API_KEY?.trim()),
-    hasHomeContextToken: Boolean(homeCtx?.hasToken),
+    hasEnvApiKey: Boolean(env?.PAPERCLIP_API_KEY?.trim()),
+    hasHomeContextToken: Boolean(trustedCtx?.hasToken),
     hasTrustedHomeContextToken: Boolean(
-      homeCtx?.hasToken && (!homeCtx.apiBase || sameOrigin(homeCtx.apiBase, resolvedApiBase)),
+      trustedCtx?.hasToken &&
+        (!trustedCtx.apiBase || sameOrigin(trustedCtx.apiBase, resolvedApiBase)),
     ),
     hasBoardAuthToken: hasStoredBoardToken(resolvedApiBase, homeDir, env),
     profilesBySafeName: profilesMap,

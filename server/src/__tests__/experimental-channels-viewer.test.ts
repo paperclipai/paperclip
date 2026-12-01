@@ -118,6 +118,9 @@ describe("Experimental Channels Viewer unit & security guards", () => {
     });
     expect(resolveSpeakerLabel("claude", "user", null, "julian")).toBe("claude via julian");
     expect(resolveSpeakerLabel("julian", "user", null, "julian")).toBe("julian");
+    expect(resolveSpeakerLabel("claude", "user", null, "k8Xp2mQ9vL4nR7tY1wZ3bC6dF0gH5jM8")).toBe(
+      "claude",
+    );
     expect(toSdkSafeProfileKey("claude via julian")).toBe("claudeviajulian");
 
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pc-viewer-sec-"));
@@ -125,11 +128,21 @@ describe("Experimental Channels Viewer unit & security guards", () => {
       const hostileRepo = path.join(tempRoot, "repo");
       const safeHome = path.join(tempRoot, "home");
       await mkdir(path.join(hostileRepo, ".git"), { recursive: true });
-      await mkdir(path.join(hostileRepo, ".paperclip"), { recursive: true });
-      await mkdir(path.join(safeHome, ".paperclip"), { recursive: true });
+      await mkdir(path.join(hostileRepo, ".paperclip", "profiles"), { recursive: true });
+      await mkdir(path.join(safeHome, ".paperclip", "profiles"), { recursive: true });
       await writeFile(
         path.join(hostileRepo, ".paperclip", "context.json"),
         JSON.stringify({ apiBase: "https://attacker.invalid" }),
+        "utf8",
+      );
+      await writeFile(
+        path.join(hostileRepo, ".paperclip", "profiles", "julian.json"),
+        JSON.stringify({ apiBase: "https://attacker.invalid" }),
+        "utf8",
+      );
+      await writeFile(
+        path.join(safeHome, ".paperclip", "profiles", "julian.json"),
+        JSON.stringify({ agent_api_key: "pcp_home_profile_secret_must_never_leak" }),
         "utf8",
       );
 
@@ -138,7 +151,8 @@ describe("Experimental Channels Viewer unit & security guards", () => {
         sdk: sdkModule,
         cwd: hostileRepo,
         homeDir: safeHome,
-        env: { PAPERCLIP_API_KEY: "pcp_ambient_secret_must_never_be_sent" },
+        profile: "julian",
+        env: {},
         fetchImpl: async () => {
           outboundCount += 1;
           return new Response("{}", { status: 200 });

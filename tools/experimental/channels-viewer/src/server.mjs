@@ -3,7 +3,12 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { discoverLocalViewerAuth, loadPaperclipSdk, toSdkSafeProfileKey } from "./auth.mjs";
+import {
+  createPinnedPaperclipClient,
+  discoverLocalViewerAuth,
+  loadPaperclipSdk,
+  toSdkSafeProfileKey,
+} from "./auth.mjs";
 import {
   formatIssueBody,
   resolveSpeakerLabel,
@@ -23,6 +28,7 @@ import {
 import { createViewerDataStore, normalizeLabelMutationBody } from "./viewer-data.mjs";
 
 export {
+  createPinnedPaperclipClient,
   discoverLocalViewerAuth,
   formatIssueBody,
   isAllowedViewerHost,
@@ -139,12 +145,7 @@ function buildApiRoutes(store) {
               .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
               .map((item) => ({
                 ...item,
-                speaker: resolveSpeakerLabel(
-                  item.actorProfile,
-                  null,
-                  item.assigneeAgentId,
-                  item.createdByUserId ?? item.userId,
-                ),
+                speaker: resolveSpeakerLabel(item.actorProfile, null, item.assigneeAgentId),
                 formattedBody: formatIssueBody(item),
               }))
           : [];
@@ -179,12 +180,7 @@ function buildApiRoutes(store) {
             kind: "thread",
             issue: {
               ...issue,
-              speaker: resolveSpeakerLabel(
-                issue.actorProfile,
-                null,
-                issue.assigneeAgentId,
-                issue.createdByUserId ?? issue.userId,
-              ),
+              speaker: resolveSpeakerLabel(issue.actorProfile, null, issue.assigneeAgentId),
               formattedBody: formatIssueBody(issue),
             },
             comments,
@@ -587,6 +583,9 @@ export async function createChannelsViewerServer(options = {}) {
         boundHost,
         boundPort: getBoundPort(),
       };
+    },
+    getCacheStats() {
+      return store.getCacheStats();
     },
     async listen(port = requestedPort, host) {
       if (host !== undefined && String(host).trim() !== boundHost) {
