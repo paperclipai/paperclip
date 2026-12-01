@@ -1,12 +1,57 @@
+import { useMemo, type ReactNode } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
+import { useQueryClient } from "@tanstack/react-query";
+import type { AttentionFeed, AttentionItem } from "@paperclipai/shared";
 import { expect, waitFor, within } from "storybook/test";
+import { coordinatorAttentionQueryKey } from "@/lib/coordinator-attention";
+import { storybookAuthSession } from "../../fixtures/paperclipData";
 import { Layout } from "@/components/Layout";
 import { Route, Routes } from "@/lib/router";
 import { Dashboard } from "@/pages/Dashboard";
 import { PluginLauncherProvider } from "@/plugins/launchers";
 
+const companyId = "company-storybook";
+const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+
+function attentionItem(
+  id: string,
+  sourceKind: AttentionItem["sourceKind"],
+  identifier: string,
+  title: string,
+  whyNow: string,
+  minutes: number,
+): AttentionItem {
+  const issue = { kind: "issue", id: `issue-${id}`, companyId, title, identifier, status: "in_review", href: `/PAP/issues/${identifier}` };
+  return {
+    id, companyId, sourceKind, whyNow, severity: "high", rank: 0,
+    subject: sourceKind === "approval" ? { ...issue, kind: "approval", id: `approval-${id}`, title, identifier: null, href: "/PAP/approvals" } : issue,
+    relatedIssue: issue, dismissal: null, obligationKey: null, obligationLeadId: null, detail: null,
+    decisionVerbs: [], inlineResolvable: false, activityAt: minutesAgo(minutes), createdAt: minutesAgo(minutes), updatedAt: minutesAgo(minutes),
+  } as unknown as AttentionItem;
+}
+
+const NEEDS_YOU: AttentionItem[] = [
+  attentionItem("a1", "approval", "PAP-214", "Hire a QA agent for the release train", "Approval requested by CEO.", 12),
+  attentionItem("a2", "failed_run", "PAP-198", "Agent skills installation UX", "Typecheck failed after applying the requested dashboard change.", 40),
+  attentionItem("a3", "issue_thread_interaction", "PAP-205", "Pick the onboarding copy", "CodexCoder asked which of two drafts to ship.", 95),
+];
+
+function PrimeNeedsYou({ children }: { children: ReactNode }) {
+  const queryClient = useQueryClient();
+  useMemo(() => {
+    const feed = {
+      companyId, generatedAt: new Date().toISOString(), totalCount: NEEDS_YOU.length, deskBadgeCount: NEEDS_YOU.length,
+      viewCounts: { mine: NEEDS_YOU.length, unassigned: 0, company: 0, archived: 0, all: NEEDS_YOU.length },
+      nextCursor: null, countsBySourceKind: {} as AttentionFeed["countsBySourceKind"], items: NEEDS_YOU,
+    } as AttentionFeed;
+    queryClient.setQueryData(coordinatorAttentionQueryKey(companyId, storybookAuthSession.user!.id, "mine"), feed);
+  }, [queryClient]);
+  return <>{children}</>;
+}
+
 function RoutedDashboardPage() {
   return (
+    <PrimeNeedsYou>
     <PluginLauncherProvider>
       <Routes>
         <Route path="/:companyPrefix" element={<Layout />}>
@@ -14,6 +59,7 @@ function RoutedDashboardPage() {
         </Route>
       </Routes>
     </PluginLauncherProvider>
+    </PrimeNeedsYou>
   );
 }
 
@@ -27,7 +73,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "Production Dashboard page inside the app shell at mobile (390×844) and desktop viewports. Verifies single-column chart stacking on narrow screens and uniform-height summary metric cards.",
+          "Production Dashboard (home) page inside the app shell at mobile (390×844) and desktop viewports: counters, Working now, Needs you and Recently done.",
       },
     },
     paperclip: {
@@ -36,7 +82,7 @@ const meta = {
       implementation: "production",
       boundary: "fixtures",
       notes:
-        "Mounts Layout with the shipped Dashboard route over Storybook API fixtures. Verifies mobile metric card alignment, single-column chart stacking, and zero horizontal overflow; live WebSocket updates and server aggregation are not verified.",
+        "Mounts Layout with the shipped Dashboard route over Storybook API fixtures, with a seeded For you attention feed. Verifies the home blocks render and zero horizontal overflow on mobile; live WebSocket updates and server aggregation are not verified.",
     },
   },
 } satisfies Meta<typeof RoutedDashboardPage>;
@@ -53,8 +99,8 @@ export const DashboardMobile: Story = {
   },
   play: async () => {
     const page = within(document.body);
-    await expect(await page.findByText("Agents Enabled")).toBeVisible();
-    await expect(await page.findByText("Run Activity")).toBeVisible();
+    await expect(await page.findByText("Working now")).toBeVisible();
+    await expect(await page.findByText("Needs you", { selector: "h2" })).toBeVisible();
     await waitFor(() => expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth));
   },
 };
@@ -66,6 +112,7 @@ export const DashboardDesktop: Story = {
   },
   play: async () => {
     const page = within(document.body);
-    await expect(await page.findByText("Agents Enabled")).toBeVisible();
+    await expect(await page.findByText("Working now")).toBeVisible();
+    await expect(await page.findByText("Recently done")).toBeVisible();
   },
 };
