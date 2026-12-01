@@ -1,7 +1,6 @@
 import { RUNNER_REVISION_WAIT_RETRY_REASON } from "./runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
 import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
-import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT } from "./native-runtime/provider-attempt-outcome.js";
 import { NATIVE_RESUME_REFUSED_CONTINUATION_CODE } from "./native-runtime/native-resume-refused-continuation.js";
 import { AGENT_DIRECTORY_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
 
@@ -13,7 +12,7 @@ import { AGENT_DIRECTORY_BUSY_RETRY_REASON } from "../modules/run-dispatch/index
  * as the native controller-generation cap.
  */
 export const INTERRUPTED_PREPARATION_RETRY_REASON = "interrupted_preparation";
-export const INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS = PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT;
+export const INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS = 3;
 export const AGENT_DIRECTORY_WAIT_RETRY_REASON = AGENT_DIRECTORY_BUSY_RETRY_REASON;
 
 /**
@@ -26,7 +25,7 @@ export const AGENT_DIRECTORY_WAIT_RETRY_REASON = AGENT_DIRECTORY_BUSY_RETRY_REAS
  * long task survives several deploys a day.
  */
 export const SERVER_RESTART_RETRY_REASON = "server_restart";
-export const SERVER_RESTART_RETRY_MAX_ATTEMPTS = 6;
+export const SERVER_RESTART_RETRY_MAX_ATTEMPTS = 3;
 export const SERVER_RESTART_RETRY_WINDOW_MS = 60 * 60_000;
 
 /** Retry lanes that keep their own counter and never spend failures. */

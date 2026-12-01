@@ -29,7 +29,7 @@ import { projectTaskInterruption, taskInterruptionPresentation } from "./task-in
 import * as nativeWorkspaceSync from "./native-runtime/native-workspace-sync.js";
 import { resumeNativeWorkspaceSync } from "./native-runtime/native-workspace-sync.js";
 import { GitShallowMetadataError } from "@paperclipai/adapter-utils/git-workspace-sync";
-import { readSystemRecovery, createSystemRecovery, failSystemRecovery, SystemRecoveryFailure } from "./system-recovery-state.js";
+import { readSystemRecovery, createSystemRecovery, failSystemRecovery, SystemRecoveryFailure, SYSTEM_RECOVERY_MAX_RETRIES } from "./system-recovery-state.js";
 import { updateSystemRecovery } from "./system-recovery.js";
 import { getStorageService } from "../storage/index.js";
 import { attachPreservedWorkspaceSnapshots } from "./workspace-recovery-snapshot.js";
@@ -1214,23 +1214,25 @@ describe("automatic retained workspace recovery", () => {
     expect(await hasVerifiedWorkspaceRepair(db, await run(f.runId))).toBe(true);
   }, 30_000);
 
-  it("persists six automatic attempts and admits one new generation per deliberate retry", async () => {
+  it("persists the first attempt plus its automatic retries and admits one new generation per deliberate retry", async () => {
     const f = await seed();
+    const maxAttempts = SYSTEM_RECOVERY_MAX_RETRIES + 1;
+    expect(maxAttempts).toBe(4);
     f.runtime.resumeRunLease.mockRejectedValue(new Error("Temporary provider failure"));
-    for (let attempt = 1; attempt <= 6; attempt++) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       await recoverRetainedWorkspace(f.input);
       expect(readSystemRecovery((await action(f.actionId)).evidence)?.attempts).toBe(attempt);
-      if (attempt < 6) await makeRetryDue(f.actionId);
+      if (attempt < maxAttempts) await makeRetryDue(f.actionId);
     }
     await recoverRetainedWorkspace(f.input);
-    expect(f.runtime.resumeRunLease).toHaveBeenCalledTimes(6);
+    expect(f.runtime.resumeRunLease).toHaveBeenCalledTimes(maxAttempts);
     expect(readSystemRecovery((await action(f.actionId)).evidence)?.state).toBe("exhausted");
     const before = readSystemRecovery((await action(f.actionId)).evidence)!;
     const request = { ...f.input, idempotencyKey: randomUUID(), actorId: "board" };
     await requestWorkspaceRecovery(request); await requestWorkspaceRecovery(request);
     await recoverRetainedWorkspace(f.input); await recoverRetainedWorkspace(f.input);
     const after = readSystemRecovery((await action(f.actionId)).evidence)!;
-    expect(f.runtime.resumeRunLease).toHaveBeenCalledTimes(7);
+    expect(f.runtime.resumeRunLease).toHaveBeenCalledTimes(maxAttempts + 1);
     expect(after.generationId).not.toBe(before.generationId);
     expect(after.attempts).toBe(1);
     expect(after.revision).toBeGreaterThan(before.revision);
@@ -1253,7 +1255,7 @@ describe("automatic retained workspace recovery", () => {
     await db.insert(agentWakeupRequests).values({ id: queueId, companyId: f.companyId, agentId: source.agentId,
       source: "automation", reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: "board",
       payload: { issueId: f.issueId, commentId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_commented", wakeCommentIds: [commentId], wakeCommentId: commentId } } });
-    const attempts = failure === "disk_full" ? 1 : 6;
+    const attempts = failure === "disk_full" ? 1 : SYSTEM_RECOVERY_MAX_RETRIES + 1;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       await recoverRetainedWorkspace(f.input);
       if (attempt < attempts) await makeRetryDue(f.actionId);

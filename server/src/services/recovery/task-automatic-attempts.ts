@@ -1,13 +1,14 @@
 import { and, desc, eq, gte, inArray, sql } from "drizzle-orm";
 import { activityLog, heartbeatRuns, type Db } from "@paperclipai/db";
-import { ASSIGNED_WORK_CONTINUED_ACTION, AUTOMATIC_RETRY_REASONS, SCHEDULER_TRANSIENT_RETRY_REASON, freshContinuationTimes, startedOrPendingAutomaticRetry } from "./continuation-ledger.js";
-import { CONTINUATION_CAP, CONTINUATION_CAP_WINDOW_MS } from "./assigned-work-invariant.js";
+import { ASSIGNED_WORK_CONTINUED_ACTION, AUTOMATIC_RETRY_REASONS, SCHEDULER_TRANSIENT_RETRY_REASON, automaticAttemptsResetAt, freshContinuationTimes, startedOrPendingAutomaticRetry } from "./continuation-ledger.js";
+import { CONTINUATION_CAP } from "./assigned-work-invariant.js";
 
 export { ASSIGNED_WORK_CONTINUED_ACTION, SCHEDULER_TRANSIENT_RETRY_REASON };
 export const PAUSED_FOR_AUTOMATIC_WORK = "pausedForAutomaticWork";
 
 export async function taskAutomaticAttempts(db: Db, companyId: string, issueId: string, at: Date) {
-  const since = new Date(at.getTime() - CONTINUATION_CAP_WINDOW_MS);
+  void at;
+  const since = await automaticAttemptsResetAt(db, companyId, issueId);
   const [continuations, transientRetries] = await Promise.all([
     db.select({ createdAt: activityLog.createdAt, outcome: sql<string | null>`${activityLog.details}->>'outcome'` }).from(activityLog).where(and(
       eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),

@@ -5,7 +5,7 @@ import { ENVIRONMENT_LEASE_POLICIES, WORKSPACE_SOURCE_VERIFICATION_REASONS,
 import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION } from "./remote-workspace-snapshot-archive.js";
 
 export const SYSTEM_RECOVERY_POLICY_VERSION = 1;
-export const SYSTEM_RECOVERY_MAX_RETRIES = 5;
+export const SYSTEM_RECOVERY_MAX_RETRIES = 3;
 export const SYSTEM_RECOVERY_WINDOW_MS = 30 * 60_000;
 export function infrastructureRetryDelayMs(retryNumber: number, sample: number) {
   return Math.round(30_000 * 2 ** (retryNumber - 1) * (0.8 + Math.min(1, Math.max(0, sample)) * 0.4));
