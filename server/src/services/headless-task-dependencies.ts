@@ -316,6 +316,39 @@ export async function mutateTaskDependencies(
   const input = parsed.data;
   const token = extractClaimToken(input.claimToken, headerToken);
 
+  // Resolve and authorize bounded, deduplicated dependency references BEFORE
+  // taking the company-wide dependency advisory lock so per-element lookups
+  // and authorization checks never hold the lock.
+  const uniqueAddRefs = Array.from(new Set((input.add ?? []).map((r) => r.trim()).filter(Boolean)));
+  const uniqueRemoveRefs = Array.from(
+    new Set((input.remove ?? []).map((r) => r.trim()).filter(Boolean)),
+  );
+
+  const addIds: string[] = [];
+  for (const ref of uniqueAddRefs) {
+    const dep = await resolveIssueByIdOrIdentifier(db, ref, actor.companyId);
+    await assertIssueChannelScopeAccess(db, dep, actor);
+    if (!(await canReadDependencyIssue(db, actor, actor.companyId, dep))) {
+      throw notFound(`Issue '${ref}' not found`);
+    }
+    if (dep.id === issueId) {
+      throw badRequest("A task cannot depend on itself", {
+        code: "cyclic_dependencies",
+      });
+    }
+    addIds.push(dep.id);
+  }
+
+  const removeIds: string[] = [];
+  for (const ref of uniqueRemoveRefs) {
+    const dep = await resolveIssueByIdOrIdentifier(db, ref, actor.companyId);
+    await assertIssueChannelScopeAccess(db, dep, actor);
+    if (!(await canReadDependencyIssue(db, actor, actor.companyId, dep))) {
+      throw notFound(`Issue '${ref}' not found`);
+    }
+    removeIds.push(dep.id);
+  }
+
   const committed = await db.transaction(async (tx) => {
     // Serialize company dependency graph mutations before locking/checking cycles
     // so concurrent requests on different target issues cannot create a cycle.
@@ -365,31 +398,6 @@ export async function mutateTaskDependencies(
         currentEpoch: Number(issue.claimEpoch ?? 0),
         status: issue.status,
       });
-    }
-
-    const addIds: string[] = [];
-    for (const ref of input.add ?? []) {
-      const dep = await resolveIssueByIdOrIdentifier(tx, ref, issue.companyId);
-      await assertIssueChannelScopeAccess(tx, dep, actor);
-      if (!(await canReadDependencyIssue(tx, actor, issue.companyId, dep))) {
-        throw notFound(`Issue '${ref}' not found`);
-      }
-      if (dep.id === issue.id) {
-        throw badRequest("A task cannot depend on itself", {
-          code: "cyclic_dependencies",
-        });
-      }
-      addIds.push(dep.id);
-    }
-
-    const removeIds: string[] = [];
-    for (const ref of input.remove ?? []) {
-      const dep = await resolveIssueByIdOrIdentifier(tx, ref, issue.companyId);
-      await assertIssueChannelScopeAccess(tx, dep, actor);
-      if (!(await canReadDependencyIssue(tx, actor, issue.companyId, dep))) {
-        throw notFound(`Issue '${ref}' not found`);
-      }
-      removeIds.push(dep.id);
     }
 
     if (addIds.length > 0) {

@@ -138,8 +138,8 @@ export type TaskReopenInput = z.input<typeof TaskReopenSchema>;
 
 export const TaskDependenciesMutationSchema = z
   .object({
-    add: z.array(z.string().min(1)).optional(),
-    remove: z.array(z.string().min(1)).optional(),
+    add: z.array(z.string().min(1)).max(50).optional(),
+    remove: z.array(z.string().min(1)).max(50).optional(),
     releaseLease: z.boolean().optional(),
     claimToken: z.string().min(1).optional(),
     claimEpoch: z.number().int().nonnegative().optional(),
