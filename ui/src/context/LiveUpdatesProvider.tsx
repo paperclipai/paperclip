@@ -1787,6 +1787,9 @@ function invalidateActivityQueries(
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.attachments(ref) });
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProducts(ref) });
         }
+        if (action === "issue.approval_linked" || action === "issue.approval_unlinked") {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.approvals(ref) });
+        }
         if (action === "issue.conversation_session_started") {
           queryClient.invalidateQueries({ queryKey: ["issues", "tree-control-state", ref] });
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(ref) });
@@ -1925,6 +1928,7 @@ function invalidateActivityQueries(
       queryClient.invalidateQueries({ queryKey: queryKeys.approvals.comments(entityId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.approvals.issues(entityId) });
     }
+    queryClient.invalidateQueries({ queryKey: ["issues", "approvals"] });
     return;
   }
 

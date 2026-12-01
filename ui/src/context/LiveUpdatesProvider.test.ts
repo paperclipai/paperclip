@@ -16,6 +16,25 @@ import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 import { queryKeys } from "../lib/queryKeys";
 
 describe("LiveUpdatesProvider issue invalidation", () => {
+  it("refreshes embedded approval decisions and task approval relationships", () => {
+    const client = new QueryClient();
+    const detail = queryKeys.approvals.detail("approval-1");
+    const relationships = queryKeys.issues.approvals("issue-1");
+    client.setQueryData(detail, { id: "approval-1", companyId: "company-1", status: "pending" });
+    client.setQueryData(relationships, []);
+    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", { entityType: "approval", entityId: "approval-1", action: "approval.approved" }, { userId: "user-1", agentId: null });
+    expect(client.getQueryState(detail)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(relationships)?.isInvalidated).toBe(true);
+    client.clear();
+  });
+  it.each(["issue.approval_linked", "issue.approval_unlinked"])("refreshes the task approval list after %s", (action) => {
+    const client = new QueryClient();
+    const key = queryKeys.issues.approvals("issue-1");
+    client.setQueryData(key, []);
+    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", { entityType: "issue", entityId: "issue-1", action, details: { approvalId: "approval-1" } }, { userId: "user-1", agentId: null });
+    expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+    client.clear();
+  });
   it("discovers first proactive deliveries without invalidating another human's chat list", () => {
     const client = new QueryClient();
     const mine = queryKeys.agentChats.list("company-1", "user-1");

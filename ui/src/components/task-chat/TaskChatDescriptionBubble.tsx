@@ -74,6 +74,7 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
       >
         <InlineEditor
           value={brief.description}
+          embedApprovals
           onSave={brief.onSave}
           as="p"
           className="text-sm leading-7 text-foreground"
@@ -151,6 +152,7 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
               className={isHuman ? "paperclip-markdown-on-accent" : undefined}
               softBreaks
               linkIssueReferences
+              embedApprovals
               externalReferences={brief.externalReferences}
             >
               {brief.description}
