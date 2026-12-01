@@ -62,6 +62,7 @@ import {
   publishActivity,
   type ActivityPublication,
 } from "./activity-log.js";
+import { assertCanConfigureManagedPool } from "./headless-managed-pool.js";
 import {
   appendBoardEvent,
   assertChannelAccess,
@@ -426,27 +427,51 @@ export async function ensureChannel(
     visibility = "private";
   }
 
-  const now = new Date();
-  const [inserted] = await dbOrTx
-    .insert(channels)
-    .values({
-      companyId,
-      path: normalized.path,
-      description: input.description ?? null,
-      visibility: visibility ?? "open",
-      defaultProjectId: resolvedDefaultProjectId ?? null,
-      queueConfig: validatedQueueConfig ?? {},
-      createdByAgentId: actor.agentId,
-      createdByUserId: actor.agentId ? null : actor.userId,
-      createdByProfile: actor.actorProfile,
-      lastActivityAt: now,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .onConflictDoNothing({
-      target: [channels.companyId, channels.path],
-    })
-    .returning();
+  const [preExisting] = await dbOrTx
+    .select({ id: channels.id })
+    .from(channels)
+    .where(and(eq(channels.companyId, companyId), eq(channels.path, normalized.path)))
+    .limit(1);
+
+  let inserted: typeof channels.$inferSelect | undefined;
+  if (!preExisting) {
+    if (validatedQueueConfig?.managedPool) {
+      await assertCanConfigureManagedPool(
+        dbOrTx,
+        companyId,
+        {
+          visibility: visibility ?? "open",
+          createdByAgentId: actor.agentId,
+          defaultProjectId: resolvedDefaultProjectId ?? null,
+        },
+        validatedQueueConfig.managedPool.agentId,
+        actor,
+      );
+    }
+
+    const now = new Date();
+    const [createdRow] = await dbOrTx
+      .insert(channels)
+      .values({
+        companyId,
+        path: normalized.path,
+        description: input.description ?? null,
+        visibility: visibility ?? "open",
+        defaultProjectId: resolvedDefaultProjectId ?? null,
+        queueConfig: validatedQueueConfig ?? {},
+        createdByAgentId: actor.agentId,
+        createdByUserId: actor.agentId ? null : actor.userId,
+        createdByProfile: actor.actorProfile,
+        lastActivityAt: now,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoNothing({
+        target: [channels.companyId, channels.path],
+      })
+      .returning();
+    inserted = createdRow;
+  }
 
   if (inserted) {
     if (inserted.visibility === "private") {
@@ -545,6 +570,24 @@ export async function ensureChannel(
     }
     if (!canManage) {
       throw forbidden("Only the channel creator or a company admin can update channel settings");
+    }
+
+    if (updates.queueConfig?.managedPool) {
+      await assertCanConfigureManagedPool(
+        dbOrTx,
+        companyId,
+        {
+          id: existing.id,
+          visibility: updates.visibility ?? existing.visibility,
+          createdByAgentId: existing.createdByAgentId,
+          defaultProjectId:
+            updates.defaultProjectId !== undefined
+              ? updates.defaultProjectId
+              : existing.defaultProjectId,
+        },
+        updates.queueConfig.managedPool.agentId,
+        actor,
+      );
     }
 
     updates.updatedAt = new Date();

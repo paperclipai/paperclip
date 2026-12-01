@@ -14732,6 +14732,66 @@ for (const route of [
       agentIdentityPolicy: agentIdentityPolicySchema,
     }),
   },
+  {
+    method: "patch",
+    path: "/api/companies/{companyId}/channels",
+    summary: "Update channel settings, archive state, queueConfig, or managedPool",
+    status: 200,
+  },
+  {
+    method: "get",
+    path: "/api/companies/{companyId}/channels/members",
+    summary: "List explicit access members on a channel",
+    status: 200,
+  },
+  {
+    method: "post",
+    path: "/api/companies/{companyId}/channels/members",
+    summary: "Grant an agent or user access to a private channel",
+    status: 201,
+  },
+  {
+    method: "delete",
+    path: "/api/companies/{companyId}/channels/members",
+    summary: "Revoke an agent or user's access to a private channel",
+    status: 200,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/assign",
+    summary: "Push-assign an existing task or post to a registered agent or unassign it",
+    status: 200,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/handoff",
+    summary: "Atomically move channel, update labels/assignee/status, and release an active lease",
+    status: 200,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/cancel",
+    summary: "Cancel a task and release any active lease",
+    status: 200,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/reopen",
+    summary: "Reopen a completed, cancelled, or blocked task back to todo or backlog",
+    status: 200,
+  },
+  {
+    method: "get",
+    path: "/api/issues/{id}/dependencies",
+    summary: "List visible blockers and dependents for a task",
+    status: 200,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/dependencies",
+    summary: "Add or remove task dependencies with cycle checks and optional lease release",
+    status: 200,
+  },
 ] as const) {
   registerCurrentRoute({
     method: route.method,
