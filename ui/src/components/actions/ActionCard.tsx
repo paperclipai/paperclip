@@ -134,10 +134,10 @@ function initials(name: string): string {
 function bindingRows(binding: ActionCardBinding, isStale: boolean): BindingRow[] {
   const catalogValue = isStale && binding.previousCatalogSha256 ? (
     <span className="inline-flex flex-wrap items-center gap-1.5">
-      <span className="text-muted-foreground line-through decoration-amber-500" title="Previous catalog hash">
+      <span className="text-muted-foreground line-through decoration-(--rf-held)" title="Previous catalog hash">
         {shortSha(binding.previousCatalogSha256)}
       </span>
-      <span className="text-amber-600 dark:text-amber-400" title="Current catalog hash">
+      <span className="text-(--rf-held)" title="Current catalog hash">
         {shortSha(binding.catalogSha256)}
       </span>
     </span>
@@ -161,7 +161,7 @@ function bindingRows(binding: ActionCardBinding, isStale: boolean): BindingRow[]
       label: "Payload",
       value: (
         <span className="inline-flex items-center gap-1.5">
-          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-(--rf-done)" />
           <span>{shortSha(binding.payloadSha256)}</span>
   <span className="font-sans text-(length:--text-micro) tracking-normal text-muted-foreground">signed</span>
         </span>
@@ -223,7 +223,7 @@ export function ActionCard({
     <Card
       className={cn(
         "gap-0 py-0",
-        isStale && "border-amber-500/50 dark:border-amber-500/40",
+        isStale && "border-(--rf-held)/50 dark:border-(--rf-held)/40",
         className,
       )}
       data-variant={variant}

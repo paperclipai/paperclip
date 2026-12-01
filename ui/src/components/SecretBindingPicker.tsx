@@ -71,9 +71,9 @@ function describeSecret(secret: CompanySecret): string {
 function statusTone(status: CompanySecret["status"]): string {
   switch (status) {
     case "active":
-      return "text-emerald-600 dark:text-emerald-400";
+      return "text-(--rf-done)";
     case "disabled":
-      return "text-amber-600 dark:text-amber-400";
+      return "text-(--rf-held)";
     case "archived":
       return "text-muted-foreground";
     case "deleted":

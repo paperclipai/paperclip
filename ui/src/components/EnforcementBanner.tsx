@@ -28,10 +28,10 @@ const enforcementBanner = cva(
       variant: {
         default: "border-border bg-muted/40 text-muted-foreground",
         "denied-detected":
-          "border-amber-500/40 bg-amber-50 text-amber-900 dark:bg-amber-950/40 dark:text-amber-200",
+          "border-(--rf-held)/40 bg-(--rf-held-bg) text-(--rf-held) dark:bg-(--rf-held-bg)",
         info: "border-border bg-muted/40 text-muted-foreground",
         warning:
-          "border-amber-500/40 bg-amber-50 text-amber-900 dark:bg-amber-950/40 dark:text-amber-200",
+          "border-(--rf-held)/40 bg-(--rf-held-bg) text-(--rf-held) dark:bg-(--rf-held-bg)",
         error:
           "border-destructive/40 bg-destructive/5 text-destructive dark:text-destructive",
       },
@@ -84,9 +84,9 @@ function PresentationalBanner({
   const Icon = icon ?? (tone === "info" ? ShieldCheck : ShieldAlert);
   const iconTone =
     tone === "info"
-      ? "text-emerald-600 dark:text-emerald-400"
+      ? "text-(--rf-done)"
       : tone === "warning"
-        ? "text-amber-600 dark:text-amber-400"
+        ? "text-(--rf-held)"
         : "text-destructive";
   return (
     <div className={cn(enforcementBanner({ variant: tone }), className)} role="status">
@@ -146,7 +146,7 @@ export function EnforcementBanner(props: EnforcementBannerProps) {
       {variant === "denied-detected" ? (
         <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
       ) : (
-        <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+        <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-(--rf-done)" />
       )}
       <div className="min-w-0 flex-1">
         {variant === "denied-detected" ? (

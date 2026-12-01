@@ -571,7 +571,7 @@ const ActionRow = memo(function ActionRow({
                           "flex size-8 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors",
                           "hover:bg-background hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
                           "disabled:cursor-not-allowed disabled:opacity-50",
-                          selected && "bg-background text-foreground shadow-xs",
+                          selected && "bg-background text-foreground",
                         )}
                       >
                         <Icon className="h-3.5 w-3.5" />

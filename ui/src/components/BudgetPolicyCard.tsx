@@ -24,9 +24,9 @@ function windowLabel(windowKind: BudgetPolicySummary["windowKind"]) {
 }
 
 function statusTone(status: BudgetPolicySummary["status"]) {
-  if (status === "hard_stop") return "text-red-700 dark:text-red-300 border-red-500/30 bg-red-500/10";
-  if (status === "warning") return "text-amber-700 dark:text-amber-200 border-amber-500/30 bg-amber-500/10";
-  return "text-emerald-700 dark:text-emerald-200 border-emerald-500/30 bg-emerald-500/10";
+  if (status === "hard_stop") return "text-(--rf-failed) border-(--rf-failed)/30 bg-(--rf-failed-bg)";
+  if (status === "warning") return "text-(--rf-held) border-(--rf-held)/30 bg-(--rf-held-bg)";
+  return "text-(--rf-done) border-(--rf-done)/30 bg-(--rf-done-bg)";
 }
 
 export function BudgetPolicyCard({
@@ -162,7 +162,7 @@ export function BudgetPolicyCard({
   );
 
   const pausedPane = summary.paused ? (
-    <div className="flex items-start gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-900 dark:text-red-100">
+    <div className="flex items-start gap-2 rounded-xl border border-(--rf-failed)/30 bg-(--rf-failed-bg) px-3 py-2 text-sm text-(--rf-failed)">
       <PauseCircle className="mt-0.5 h-4 w-4 shrink-0" />
       <div>
         {summary.scopeType === "project"
@@ -212,9 +212,9 @@ export function BudgetPolicyCard({
             className={cn(
   "inline-flex items-center gap-2 text-(length:--text-micro)",
               summary.status === "hard_stop"
-                ? "text-red-700 dark:text-red-300"
+                ? "text-(--rf-failed)"
                 : summary.status === "warning"
-                  ? "text-amber-800 dark:text-amber-200"
+                  ? "text-(--rf-held)"
                   : "text-muted-foreground",
             )}
           >

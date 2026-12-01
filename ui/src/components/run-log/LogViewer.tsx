@@ -458,14 +458,14 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
 
   const levelColors: Record<string, string> = {
     info: "text-foreground",
-    warn: "text-yellow-600 dark:text-yellow-400",
-    error: "text-red-600 dark:text-red-400",
+    warn: "text-(--rf-held)",
+    error: "text-(--rf-failed)",
   };
 
   const streamColors: Record<string, string> = {
     stdout: "text-foreground",
-    stderr: "text-red-600 dark:text-red-300",
-    system: "text-blue-600 dark:text-blue-300",
+    stderr: "text-(--rf-failed)",
+    system: "text-(--rf-live)",
   };
 
   return (
@@ -491,7 +491,7 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
                 className={cn(
                   "rounded-md px-2.5 py-1 text-(length:--text-micro) font-medium capitalize transition-colors",
                   transcriptMode === mode
-                    ? "bg-accent text-foreground shadow-sm"
+                    ? "bg-accent text-foreground"
                     : "text-muted-foreground hover:text-foreground",
                 )}
                 onClick={() => setTranscriptMode(mode)}
@@ -516,10 +516,10 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
             </Button>
           )}
           {isLive && (
-            <span className="flex items-center gap-1 text-xs text-blue-600 dark:text-blue-400">
+            <span className="flex items-center gap-1 text-xs text-(--rf-live)">
               <span className="relative flex h-2 w-2">
-                <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-500" />
+                <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-(--rf-live) opacity-75" />
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-(--rf-live)" />
               </span>
               Live
             </span>
@@ -559,34 +559,34 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
       </div>
 
       {(run.status === "failed" || run.status === "timed_out") && (
-        <div className={cn("rounded-lg border border-red-300 dark:border-red-500/30 bg-red-50 dark:bg-red-950/20 p-3 space-y-2", ANALYTICS_MASK_CLASS)}>
-          <div className="text-xs font-medium text-red-700 dark:text-red-300">Failure details</div>
+        <div className={cn("rounded-lg border border-(--rf-failed)/40 dark:border-(--rf-failed)/30 bg-(--rf-failed-bg) dark:bg-(--rf-failed-bg) p-3 space-y-2", ANALYTICS_MASK_CLASS)}>
+          <div className="text-xs font-medium text-(--rf-failed)">Failure details</div>
           {run.error && (
-            <div className="text-xs text-red-600 dark:text-red-200">
-              <span className="text-red-700 dark:text-red-300">Error: </span>
+            <div className="text-xs text-(--rf-failed)">
+              <span className="text-(--rf-failed)">Error: </span>
               <ProviderLimitMessage>{redactPathText(run.error, censorUsernameInLogs)}</ProviderLimitMessage>
             </div>
           )}
           {run.stderrExcerpt && run.stderrExcerpt.trim() && (
             <div>
-              <div className="text-xs text-red-700 dark:text-red-300 mb-1">stderr excerpt</div>
-              <pre className={cn("bg-red-50 dark:bg-neutral-950 rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap text-red-800 dark:text-red-100", ANALYTICS_MASK_CLASS)}>
+              <div className="text-xs text-(--rf-failed) mb-1">stderr excerpt</div>
+              <pre className={cn("bg-(--rf-failed-bg) dark:bg-neutral-950 rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap text-(--rf-failed)", ANALYTICS_MASK_CLASS)}>
                 {redactPathText(run.stderrExcerpt, censorUsernameInLogs)}
               </pre>
             </div>
           )}
           {run.resultJson && (
             <div>
-              <div className="text-xs text-red-700 dark:text-red-300 mb-1">adapter result JSON</div>
-              <pre className={cn("bg-red-50 dark:bg-neutral-950 rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap text-red-800 dark:text-red-100", ANALYTICS_MASK_CLASS)}>
+              <div className="text-xs text-(--rf-failed) mb-1">adapter result JSON</div>
+              <pre className={cn("bg-(--rf-failed-bg) dark:bg-neutral-950 rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap text-(--rf-failed)", ANALYTICS_MASK_CLASS)}>
                 {JSON.stringify(redactPathValue(run.resultJson, censorUsernameInLogs), null, 2)}
               </pre>
             </div>
           )}
           {run.stdoutExcerpt && run.stdoutExcerpt.trim() && !run.resultJson && (
             <div>
-              <div className="text-xs text-red-700 dark:text-red-300 mb-1">stdout excerpt</div>
-              <pre className={cn("bg-red-50 dark:bg-neutral-950 rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap text-red-800 dark:text-red-100", ANALYTICS_MASK_CLASS)}>
+              <div className="text-xs text-(--rf-failed) mb-1">stdout excerpt</div>
+              <pre className={cn("bg-(--rf-failed-bg) dark:bg-neutral-950 rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap text-(--rf-failed)", ANALYTICS_MASK_CLASS)}>
                 {redactPathText(run.stdoutExcerpt, censorUsernameInLogs)}
               </pre>
             </div>

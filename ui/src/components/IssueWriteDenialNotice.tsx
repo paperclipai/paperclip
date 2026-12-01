@@ -30,23 +30,23 @@ const TONE_CLASSES: Record<IssueWriteDenialTone, { surface: string; icon: string
   // A real authorization wall — the strongest signal.
   boundary: {
     surface:
-      "border-red-300/70 bg-red-50/90 text-red-950 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-100",
-    icon: "text-red-600 dark:text-red-300",
-    action: "text-red-800 dark:text-red-200",
+      "border-(--rf-failed)/70 bg-(--rf-failed-bg) text-(--rf-failed) dark:border-(--rf-failed)/40 dark:bg-(--rf-failed-bg)",
+    icon: "text-(--rf-failed)",
+    action: "text-(--rf-failed)",
   },
   // Run-lifecycle machinery that clears on its own; not a permission problem.
   lock: {
     surface:
-      "border-amber-300/70 bg-amber-50/90 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100",
-    icon: "text-amber-600 dark:text-amber-300",
-    action: "text-amber-800 dark:text-amber-200",
+      "border-(--rf-held)/70 bg-(--rf-held-bg) text-(--rf-held) dark:border-(--rf-held)/40 dark:bg-(--rf-held-bg)",
+    icon: "text-(--rf-held)",
+    action: "text-(--rf-held)",
   },
   // A rate backstop — the write was allowed, the budget was not.
   cap: {
     surface:
-      "border-amber-300/70 bg-amber-50/90 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100",
-    icon: "text-amber-600 dark:text-amber-300",
-    action: "text-amber-800 dark:text-amber-200",
+      "border-(--rf-held)/70 bg-(--rf-held-bg) text-(--rf-held) dark:border-(--rf-held)/40 dark:bg-(--rf-held-bg)",
+    icon: "text-(--rf-held)",
+    action: "text-(--rf-held)",
   },
   // Rejected attribution: the write is fine, the claimed identity is not.
   // Neutral surface, but the action lines stay near-foreground — on a muted
@@ -83,7 +83,7 @@ export function IssueWriteDenialNotice({
       data-testid="issue-write-denial-notice"
       data-denial-code={copy.code}
       data-denial-tone={copy.tone}
-      className={cn("rounded-md border px-3 py-2.5 text-sm shadow-sm", tone.surface, className)}
+      className={cn("rounded-md border px-3 py-2.5 text-sm", tone.surface, className)}
     >
       <div className="flex items-start gap-2">
         <Icon className={cn("mt-0.5 size-4 shrink-0", tone.icon)} aria-hidden="true" />

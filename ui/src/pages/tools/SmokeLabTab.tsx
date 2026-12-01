@@ -54,15 +54,15 @@ function serviceTone(status: string): "success" | "warn" | "error" | "muted" {
 }
 
 function CellGlyph({ status }: { status: CellStatus }) {
-  if (status === "pass") return <Check className="mx-auto h-4 w-4 text-emerald-600 dark:text-emerald-400" aria-label="pass" />;
+  if (status === "pass") return <Check className="mx-auto h-4 w-4 text-(--rf-done)" aria-label="pass" />;
   if (status === "fail") return <X className="mx-auto h-4 w-4 text-destructive" aria-label="fail" />;
-  if (status === "skipped") return <Minus className="mx-auto h-4 w-4 text-amber-500" aria-label="skipped" />;
+  if (status === "skipped") return <Minus className="mx-auto h-4 w-4 text-(--rf-held)" aria-label="skipped" />;
   return <span className="mx-auto block h-1.5 w-1.5 rounded-full bg-muted-foreground/30" aria-label="not run" />;
 }
 
 const HEALTH_STYLES: Record<string, string> = {
-  green: "bg-emerald-500",
-  amber: "bg-amber-500",
+  green: "bg-(--rf-done)",
+  amber: "bg-(--rf-held)",
   red: "bg-destructive",
   unknown: "bg-muted-foreground/40",
 };
@@ -281,7 +281,7 @@ export function SmokeLabTab({ companyId }: { companyId: string }) {
                     className={cn(
                       "h-2 w-2 rounded-full",
                       service.status === "running"
-                        ? "bg-emerald-500"
+                        ? "bg-(--rf-done)"
                         : service.status === "error"
                           ? "bg-destructive"
                           : "bg-muted-foreground/40",
@@ -289,7 +289,7 @@ export function SmokeLabTab({ companyId }: { companyId: string }) {
                   />
                   <span
                     className={cn(
-                      serviceTone(service.status) === "success" && "text-emerald-600 dark:text-emerald-400",
+                      serviceTone(service.status) === "success" && "text-(--rf-done)",
                       serviceTone(service.status) === "error" && "text-destructive",
                       serviceTone(service.status) === "muted" && "text-muted-foreground",
                     )}
@@ -332,9 +332,9 @@ export function SmokeLabTab({ companyId }: { companyId: string }) {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold text-foreground">Integration matrix</h2>
           <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-            <span className="inline-flex items-center gap-1"><Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" /> pass</span>
+            <span className="inline-flex items-center gap-1"><Check className="h-3.5 w-3.5 text-(--rf-done)" /> pass</span>
             <span className="inline-flex items-center gap-1"><X className="h-3.5 w-3.5 text-destructive" /> fail</span>
-            <span className="inline-flex items-center gap-1"><Minus className="h-3.5 w-3.5 text-amber-500" /> skipped</span>
+            <span className="inline-flex items-center gap-1"><Minus className="h-3.5 w-3.5 text-(--rf-held)" /> skipped</span>
             <span className="inline-flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-muted-foreground/30" /> not run</span>
           </div>
         </div>
@@ -451,11 +451,11 @@ export function SmokeLabTab({ companyId }: { companyId: string }) {
                       <li key={step.id} className="flex items-start gap-3 px-4 py-2.5">
                         <span className="mt-0.5">
                           {step.status === "pass" ? (
-                            <Check className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                            <Check className="h-4 w-4 text-(--rf-done)" />
                           ) : step.status === "fail" ? (
                             <X className="h-4 w-4 text-destructive" />
                           ) : (
-                            <CircleSlash className="h-4 w-4 text-amber-500" />
+                            <CircleSlash className="h-4 w-4 text-(--rf-held)" />
                           )}
                         </span>
                         <div className="min-w-0 flex-1">

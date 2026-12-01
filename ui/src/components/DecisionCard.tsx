@@ -190,20 +190,20 @@ function executionRow(
 type CardTone = "pending" | "destructive" | "success" | "partial" | "failed" | "neutral";
 
 const SHELL: Record<CardTone, string> = {
-  pending: "border-sky-500/70",
-  destructive: "border-2 border-rose-500/80",
-  success: "border-emerald-400/70",
-  partial: "border-amber-400/70",
-  failed: "border-rose-400/70",
+  pending: "border-(--rf-live)/70",
+  destructive: "border-2 border-(--rf-failed)/80",
+  success: "border-(--rf-done)/70",
+  partial: "border-(--rf-held)/70",
+  failed: "border-(--rf-failed)/70",
   neutral: "border-border/60",
 };
 
 const BADGE: Record<CardTone, string> = {
-  pending: "border-sky-500/60 bg-sky-500/10 text-sky-900 dark:bg-sky-500/15 dark:text-sky-100",
-  destructive: "border-rose-500/60 bg-rose-500/10 text-rose-800 dark:bg-rose-500/15 dark:text-rose-100",
-  success: "border-emerald-500/60 bg-emerald-500/10 text-emerald-900 dark:bg-emerald-500/15 dark:text-emerald-100",
-  partial: "border-amber-500/60 bg-amber-500/10 text-amber-900 dark:bg-amber-500/15 dark:text-amber-100",
-  failed: "border-rose-500/60 bg-rose-500/10 text-rose-800 dark:bg-rose-500/15 dark:text-rose-100",
+  pending: "border-(--rf-live)/60 bg-(--rf-live-bg) text-(--rf-live) dark:bg-(--rf-live-bg)",
+  destructive: "border-(--rf-failed)/60 bg-(--rf-failed-bg) text-(--rf-failed) dark:bg-(--rf-failed-bg)",
+  success: "border-(--rf-done)/60 bg-(--rf-done-bg) text-(--rf-done) dark:bg-(--rf-done-bg)",
+  partial: "border-(--rf-held)/60 bg-(--rf-held-bg) text-(--rf-held) dark:bg-(--rf-held-bg)",
+  failed: "border-(--rf-failed)/60 bg-(--rf-failed-bg) text-(--rf-failed) dark:bg-(--rf-failed-bg)",
   neutral: "border-border/70 bg-muted/50 text-muted-foreground",
 };
 
@@ -212,7 +212,7 @@ function IssueLink({ ref: link }: { ref: DecisionIssueRef | null }) {
   return (
     <a
       href={link.href}
-      className="inline-flex items-center gap-1 rounded-sm border border-border/70 bg-background px-1.5 py-0.5 text-xs font-medium text-foreground hover:border-sky-500/70 hover:text-sky-700 dark:hover:text-sky-300"
+      className="inline-flex items-center gap-1 rounded-sm border border-border/70 bg-background px-1.5 py-0.5 text-xs font-medium text-foreground hover:border-(--rf-live)/70 hover:text-(--rf-live) dark:hover:text-(--rf-live)"
     >
       {issueLabel(link, link.id)}
       <ExternalLink className="h-3 w-3" aria-hidden />
@@ -221,9 +221,9 @@ function IssueLink({ ref: link }: { ref: DecisionIssueRef | null }) {
 }
 
 const RESULT_ICON: Record<ResultRow["status"], ReactNode> = {
-  executed: <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden />,
-  failed: <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" aria-hidden />,
-  skipped: <MinusCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden />,
+  executed: <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-(--rf-done)" aria-hidden />,
+  failed: <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-(--rf-failed)" aria-hidden />,
+  skipped: <MinusCircle className="mt-0.5 h-4 w-4 shrink-0 text-(--rf-held)" aria-hidden />,
   claimed: <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-muted-foreground" aria-hidden />,
 };
 
@@ -390,12 +390,12 @@ export function DecisionCard({
 
       {/* Stale-target warning (open only) */}
       {open && isStale && (
-        <div className="mt-3 rounded-lg border border-amber-500/50 bg-amber-500/10 px-3 py-2">
-          <div className="flex items-center gap-2 text-sm font-medium text-amber-800 dark:text-amber-200">
+        <div className="mt-3 rounded-lg border border-(--rf-held)/50 bg-(--rf-held-bg) px-3 py-2">
+          <div className="flex items-center gap-2 text-sm font-medium text-(--rf-held)">
             <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden />
             {pluralize(staleTargetIds.length, "target")} changed since this was proposed
           </div>
-          <ul className="mt-1.5 space-y-1 text-xs text-amber-900/90 dark:text-amber-100/90">
+          <ul className="mt-1.5 space-y-1 text-xs text-(--rf-held)">
             {staleTargetIds.map((id) => {
               const ref = resolveIssue(id);
               const from = snapshots[id];
@@ -409,7 +409,7 @@ export function DecisionCard({
               );
             })}
           </ul>
-          <p className="mt-1.5 text-xs text-amber-800/80 dark:text-amber-200/80">
+          <p className="mt-1.5 text-xs text-(--rf-held)">
             Options that require an unchanged target are disabled below.
           </p>
         </div>
@@ -422,7 +422,7 @@ export function DecisionCard({
             <label key={field.id} className="block">
               <span className="text-xs font-medium text-muted-foreground">
                 {field.label}
-                {field.required && <span className="text-rose-500"> *</span>}
+                {field.required && <span className="text-(--rf-failed)"> *</span>}
               </span>
               <Textarea
                 value={inputValues[field.id] ?? ""}
@@ -460,16 +460,16 @@ export function DecisionCard({
                     "w-full rounded-sm border px-4 py-3 text-left transition-colors outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50",
                     disabled && "cursor-not-allowed opacity-60",
                     destructive
-                      ? "border-rose-500/70 bg-rose-500/5 text-foreground hover:border-rose-500 hover:bg-rose-500/10"
-                      : "border-border/70 bg-transparent text-foreground hover:border-sky-500/70 hover:bg-sky-500/10",
+                      ? "border-(--rf-failed)/70 bg-(--rf-failed-bg) text-foreground hover:border-(--rf-failed)/40 hover:bg-(--rf-failed-bg)"
+                      : "border-border/70 bg-transparent text-foreground hover:border-(--rf-live)/70 hover:bg-(--rf-live-bg)",
                   )}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className={cn("text-sm font-medium", destructive && "text-rose-700 dark:text-rose-300")}>
+                    <span className={cn("text-sm font-medium", destructive && "text-(--rf-failed)")}>
                       {option.label}
                     </span>
                     {blockedStale && (
-                      <span className="shrink-0 rounded-full border border-amber-500/60 bg-amber-500/10 px-2 py-0.5 text-(length:--text-micro) font-medium text-amber-800 dark:text-amber-200">
+                      <span className="shrink-0 rounded-full border border-(--rf-held)/60 bg-(--rf-held-bg) px-2 py-0.5 text-(length:--text-micro) font-medium text-(--rf-held)">
                         Blocked · stale
                       </span>
                     )}
@@ -484,7 +484,7 @@ export function DecisionCard({
                           key={index}
                           className={cn(
                             "flex items-start gap-1.5 text-xs",
-                            effect.type === "cancel_issue_tree" ? "text-rose-700 dark:text-rose-300" : "text-muted-foreground",
+                            effect.type === "cancel_issue_tree" ? "text-(--rf-failed)" : "text-muted-foreground",
                           )}
                         >
                           <ArrowRight className="mt-0.5 h-3 w-3 shrink-0" aria-hidden />
@@ -497,8 +497,8 @@ export function DecisionCard({
 
                 {/* Destructive cancel-tree confirm gate */}
                 {confirming && cancelTree && (
-                  <div className="rounded-lg border border-rose-500/50 bg-rose-500/5 p-3">
-                    <div className="flex items-center gap-2 text-sm font-semibold text-rose-700 dark:text-rose-300">
+                  <div className="rounded-lg border border-(--rf-failed)/50 bg-(--rf-failed-bg) p-3">
+                    <div className="flex items-center gap-2 text-sm font-semibold text-(--rf-failed)">
                       <Ban className="h-4 w-4" aria-hidden /> This cancels an entire issue tree
                     </div>
                     {previewRows && previewRows.length > 0 ? (
@@ -509,7 +509,7 @@ export function DecisionCard({
                         <ul className="mt-1 max-h-40 space-y-0.5 overflow-auto text-xs">
                           {previewRows.map((row) => (
                             <li key={row.id} className="flex items-center gap-1.5">
-                              <Ban className="h-3 w-3 shrink-0 text-rose-500" aria-hidden />
+                              <Ban className="h-3 w-3 shrink-0 text-(--rf-failed)" aria-hidden />
                               <span className="font-medium">{issueLabel(row, row.id)}</span>
                               {row.title && row.identifier && (
                                 <span className="truncate text-muted-foreground">{row.title}</span>
@@ -561,7 +561,7 @@ export function DecisionCard({
             );
           })}
 
-          {errorMessage && <p className="text-xs text-rose-600 dark:text-rose-400">{errorMessage}</p>}
+          {errorMessage && <p className="text-xs text-(--rf-failed)">{errorMessage}</p>}
         </div>
       )}
 

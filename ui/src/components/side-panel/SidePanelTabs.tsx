@@ -123,7 +123,7 @@ function StreamlinedTabDragPreview({
       data-side-panel-tab-drag-preview={tab.id}
       style={{ width }}
       className={cn(
-        "relative flex h-7 min-w-0 items-center rounded-md border border-transparent text-sm font-medium text-foreground shadow-sm",
+        "relative flex h-7 min-w-0 items-center rounded-md border border-transparent text-sm font-medium text-foreground",
         active ? "bg-(--side-panel-streamlined-tab-active-bg)" : "bg-(--side-panel-streamlined-tab-hover-bg)",
       )}
     >

@@ -64,7 +64,7 @@ function isMergedExternalObject(object: ExternalObjectPillData, statusLabel: str
 
 function externalObjectPillTone(object: ExternalObjectPillData, statusLabel: string): string {
   if (isMergedExternalObject(object, statusLabel)) {
-    return "text-violet-600 border-violet-600 dark:text-violet-400 dark:border-violet-400";
+    return "text-(--rf-ink-2) border-(--rf-hairline-strong)";
   }
   // A liveness problem (auth required, rate limited, unreachable) overrides the last
   // known status tone so a warning is visible even when the status looks healthy.

@@ -3,9 +3,9 @@ import { DollarSign } from "lucide-react";
 export type BudgetSidebarMarkerLevel = "healthy" | "warning" | "critical";
 
 const levelClasses: Record<BudgetSidebarMarkerLevel, string> = {
-  healthy: "bg-emerald-500/90 text-white",
-  warning: "bg-amber-500/95 text-amber-950",
-  critical: "bg-red-500/90 text-white",
+  healthy: "bg-(--rf-done)/90 text-white",
+  warning: "bg-(--rf-held)/95 text-(--rf-held)",
+  critical: "bg-(--rf-failed)/90 text-white",
 };
 
 const defaultTitles: Record<BudgetSidebarMarkerLevel, string> = {

@@ -398,12 +398,12 @@ function SourceFilterMenu({
         <Button
           variant="ghost"
           size="icon-sm"
-          className={cn("relative shrink-0", activeFilterCount > 0 && "text-blue-600 dark:text-blue-400")}
+          className={cn("relative shrink-0", activeFilterCount > 0 && "text-(--rf-live)")}
           title={activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter"}
         >
           <Filter className="h-3.5 w-3.5" />
           {activeFilterCount > 0 ? (
-            <span className="absolute -right-0.5 -top-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white">
+            <span className="absolute -right-0.5 -top-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-(--rf-live) text-(length:--text-nano) font-bold text-white">
               {activeFilterCount}
             </span>
           ) : null}
@@ -444,12 +444,12 @@ function CatalogFilterMenu({
         <Button
           variant="ghost"
           size="icon-sm"
-          className={cn("relative shrink-0", activeFilterCount > 0 && "text-blue-600 dark:text-blue-400")}
+          className={cn("relative shrink-0", activeFilterCount > 0 && "text-(--rf-live)")}
           title={activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter"}
         >
           <Filter className="h-3.5 w-3.5" />
           {activeFilterCount > 0 ? (
-            <span className="absolute -right-0.5 -top-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white">
+            <span className="absolute -right-0.5 -top-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-(--rf-live) text-(length:--text-nano) font-bold text-white">
               {activeFilterCount}
             </span>
           ) : null}
@@ -489,13 +489,13 @@ function TrustChip({ level }: { level: CompanySkillTrustLevel }) {
       icon: Folder,
       label: "Includes assets",
       tooltip: "Ships images, fonts, or other non-script files.",
-      className: "border-cyan-500/30 bg-cyan-500/10 text-cyan-800 dark:text-cyan-200",
+      className: "border-(--rf-live)/30 bg-(--rf-live-bg) text-(--rf-live)",
     },
     scripts_executables: {
       icon: AlertTriangle,
       label: "Includes scripts",
       tooltip: "Ships executable scripts. Review before installing.",
-      className: "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200",
+      className: "border-(--rf-held)/40 bg-(--rf-held-bg) text-(--rf-held)",
     },
   } as const;
   const config = map[level] ?? map.markdown_only;
@@ -520,7 +520,7 @@ function CompatChip({ compatibility }: { compatibility: CompanySkillCompatibilit
       icon: HelpCircle,
       label: "Unknown format",
       tooltip: "Paperclip could not validate this skill as Agent Skills markdown. Install at your own risk.",
-      className: "border-yellow-500/40 bg-yellow-500/10 text-yellow-800 dark:text-yellow-200",
+      className: "border-(--rf-held)/40 bg-(--rf-held-bg) text-(--rf-held)",
     },
     invalid: {
       icon: XOctagon,
@@ -855,7 +855,7 @@ function SkillCard({
       className={cn(
         // Quiet interactive-card affordance (DECISION-SHEET: one recipe for
         // clickable cards): pointer cursor, border darkens, slight lift.
-        "group flex h-full min-h-(--sz-11_5rem) flex-col rounded-lg border border-border bg-card p-4 text-left cursor-pointer transition-colors hover:border-foreground/20 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "group flex h-full min-h-(--sz-11_5rem) flex-col rounded-lg border border-border bg-card p-4 text-left cursor-pointer transition-colors hover:border-foreground/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         card.required && "bg-muted/30",
       )}
     >
@@ -1838,7 +1838,7 @@ function CatalogDetailPane({
     );
   } else if (hashOutOfSync) {
     cta = (
-      <Button onClick={onUpdate} disabled={loadingPrimaryAction} className="border-amber-500/40 bg-amber-500/20 text-amber-900 dark:text-amber-100 hover:bg-amber-500/30">
+      <Button onClick={onUpdate} disabled={loadingPrimaryAction} className="border-(--rf-held)/40 bg-(--rf-held-bg) text-(--rf-held) hover:bg-(--rf-held-bg)">
         <ArrowUpCircle className="mr-1.5 h-3.5 w-3.5" />
         Update from catalog
       </Button>
@@ -1881,7 +1881,7 @@ function CatalogDetailPane({
           {hashOutOfSync ? (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 text-(length:--text-micro) text-amber-800 dark:text-amber-200">
+                <Badge variant="outline" className="border-(--rf-held)/40 bg-(--rf-held-bg) text-(length:--text-micro) text-(--rf-held)">
                   <ArrowUpCircle className="h-3 w-3" aria-hidden="true" />
                   Update available
                 </Badge>
@@ -2050,7 +2050,7 @@ export function InstallPreviewDialog({
                 {skill.trustLevel === "markdown_only" ? (
                   <span className="text-muted-foreground">Safe</span>
                 ) : skill.trustLevel === "scripts_executables" ? (
-                  <span className="text-amber-800 dark:text-amber-200">Review required</span>
+                  <span className="text-(--rf-held)">Review required</span>
                 ) : (
                   <span className="text-muted-foreground">Non-script assets</span>
                 )}
@@ -2094,7 +2094,7 @@ export function InstallPreviewDialog({
           </div>
 
           {conflict ? (
-            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+            <div className="rounded-md border border-(--rf-held)/40 bg-(--rf-held-bg) p-3 text-xs text-(--rf-held)">
               An existing skill with key <span className="font-mono">{conflict.key}</span> is installed (
               {conflict.sourceLabel ?? conflict.sourceType}). Installing will {defaultAction === "update" ? "overwrite the catalog content" : "replace the existing skill"}.
             </div>
@@ -2254,7 +2254,7 @@ function AttachAgentsPopover({
         return `${option.adapterType}${option.required ? " · required" : ""}${!option.supportsSkills ? " · skills not supported" : ""}`;
       }}
       renderNameSuffix={(agent) => (agent as AttachAgentOption).paused ? (
-  <Badge variant="outline" className="[&>svg]:size-2.5 border-amber-500/30 bg-amber-500/10 px-1.5 text-(length:--text-nano) text-amber-500">
+  <Badge variant="outline" className="[&>svg]:size-2.5 border-(--rf-held)/30 bg-(--rf-held-bg) px-1.5 text-(length:--text-nano) text-(--rf-held)">
           <Pause className="h-2.5 w-2.5" aria-hidden="true" />
           Paused
         </Badge>
@@ -2564,8 +2564,8 @@ function SkillVersionDiffDialog({
   );
   const lineClassesByKind: Record<DiffRow["kind"], string> = {
     context: "bg-transparent",
-    removed: "bg-red-500/10 text-red-900 dark:text-red-100",
-    added: "bg-green-500/10 text-green-900 dark:text-green-100",
+    removed: "bg-(--rf-failed-bg) text-(--rf-failed)",
+    added: "bg-(--rf-done-bg) text-(--rf-done)",
   };
   const markerByKind: Record<DiffRow["kind"], string> = {
     context: " ",
@@ -2590,7 +2590,7 @@ function SkillVersionDiffDialog({
           </DialogHeader>
           <div className="flex flex-wrap items-center gap-3 text-xs">
             <label className="flex min-w-0 items-center gap-2">
-  <Badge variant="outline" className="border-red-500/30 bg-red-500/10 text-red-400">Old</Badge>
+  <Badge variant="outline" className="border-(--rf-failed)/30 bg-(--rf-failed-bg) text-(--rf-failed)">Old</Badge>
               <select
                 value={leftVersionId ?? ""}
                 onChange={(event) => onLeftVersionChange(event.target.value || null)}
@@ -2603,7 +2603,7 @@ function SkillVersionDiffDialog({
               </select>
             </label>
             <label className="flex min-w-0 items-center gap-2">
-  <Badge variant="outline" className="border-green-500/30 bg-green-500/10 text-green-400">New</Badge>
+  <Badge variant="outline" className="border-(--rf-done)/30 bg-(--rf-done-bg) text-(--rf-done)">New</Badge>
               <select
                 value={right?.id ?? ""}
                 onChange={(event) => onRightVersionChange(event.target.value || null)}
@@ -3214,7 +3214,7 @@ export function SkillDetailPage({
                     <div className="flex items-center gap-1.5">
                       <span className="truncate font-medium">{agent.name}</span>
                       {meta?.paused ? (
-  <Badge variant="outline" className="[&>svg]:size-2.5 border-amber-500/30 bg-amber-500/10 px-1.5 text-(length:--text-nano) text-amber-500">
+  <Badge variant="outline" className="[&>svg]:size-2.5 border-(--rf-held)/30 bg-(--rf-held-bg) px-1.5 text-(length:--text-nano) text-(--rf-held)">
                           <Pause className="h-2.5 w-2.5" aria-hidden="true" />
                           Paused
                         </Badge>
@@ -3342,7 +3342,7 @@ export function SkillDetailPage({
                 className="inline-flex items-center gap-1.5 border-l border-border px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent/40 hover:text-foreground disabled:opacity-50"
                 title={detail.starredByCurrentActor ? "Unstar this skill" : "Star this skill"}
               >
-                <Star className={cn("h-3.5 w-3.5", detail.starredByCurrentActor && "fill-current text-yellow-400")} />
+                <Star className={cn("h-3.5 w-3.5", detail.starredByCurrentActor && "fill-current text-(--rf-held)")} />
                 <span className="hidden sm:inline">{detail.starredByCurrentActor ? "Starred" : "Star"}</span>
                 <span className="font-medium text-foreground">{detail.starCount}</span>
               </button>
@@ -3421,7 +3421,7 @@ export function SkillDetailPage({
                         <AgentAvatar agent={meta} size={16} className="h-4 w-4 shrink-0 text-muted-foreground"/>
                         <span className="min-w-0 flex-1 truncate text-foreground">{agent.name}</span>
                         {meta?.paused ? (
-                          <Pause className="h-3 w-3 shrink-0 text-amber-500" aria-label="Paused" />
+                          <Pause className="h-3 w-3 shrink-0 text-(--rf-held)" aria-label="Paused" />
                         ) : null}
                       </Link>
                     );
@@ -3843,7 +3843,7 @@ function SkillPane({
             {readonlyMetadataValue(detail.metadata, "userModifiedAt") ? (
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Badge variant="outline" className="border-violet-500/40 bg-violet-500/10 text-(length:--text-micro) text-violet-200">
+                  <Badge variant="outline" className="border-(--rf-hairline-strong) bg-(--rf-raised) text-(length:--text-micro) text-(--rf-ink-2)">
                     <Pencil className="h-3 w-3" aria-hidden="true" />
                     Locally modified
                   </Badge>

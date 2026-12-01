@@ -75,7 +75,7 @@ function CopyableInline({ value, label, mono }: { value: string; label?: string;
         title={copied ? "Copied!" : "Copy"}
         aria-label={copied ? "Copied to clipboard" : `Copy ${label ?? "value"}`}
       >
-        {copied ? <Check className="h-3 w-3 text-green-500" /> : <Copy className="h-3 w-3" />}
+        {copied ? <Check className="h-3 w-3 text-(--rf-done)" /> : <Copy className="h-3 w-3" />}
       </button>
     </span>
   );
@@ -132,9 +132,9 @@ function workspaceDetailLink(input: {
 
 function statusBadge(status: string) {
   const colors: Record<string, string> = {
-    active: "bg-green-500/15 text-green-700 dark:text-green-400",
+    active: "bg-(--rf-done-bg) text-(--rf-done)",
     idle: "bg-muted text-muted-foreground",
-    in_review: "bg-blue-500/15 text-blue-700 dark:text-blue-400",
+    in_review: "bg-(--rf-live-bg) text-(--rf-live)",
     archived: "bg-muted text-muted-foreground",
   };
   return (

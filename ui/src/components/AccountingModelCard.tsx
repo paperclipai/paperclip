@@ -7,21 +7,21 @@ const SURFACES = [
     description: "Request-scoped usage and billed runs from cost_events.",
     icon: Database,
     points: ["tokens + billed dollars", "provider, biller, model", "subscription and overage aware"],
-    tone: "from-sky-500/12 via-sky-500/6 to-transparent",
+    tone: "from-(--rf-live)/12 via-(--rf-live)/6 to-transparent",
   },
   {
     title: "Finance ledger",
     description: "Account-level charges that are not one prompt-response pair.",
     icon: ReceiptText,
     points: ["top-ups, refunds, fees", "Bedrock provisioned or training charges", "credit expiries and adjustments"],
-    tone: "from-amber-500/14 via-amber-500/6 to-transparent",
+    tone: "from-(--rf-held)/14 via-(--rf-held)/6 to-transparent",
   },
   {
     title: "Live quotas",
     description: "Provider or biller windows that can stop traffic in real time.",
     icon: Gauge,
     points: ["provider quota windows", "biller credit systems", "errors surfaced directly"],
-    tone: "from-emerald-500/14 via-emerald-500/6 to-transparent",
+    tone: "from-(--rf-done)/14 via-(--rf-done)/6 to-transparent",
   },
 ] as const;
 
@@ -44,7 +44,7 @@ export function AccountingModelCard() {
           return (
             <div
               key={surface.title}
-              className={`rounded-2xl border border-border/70 bg-gradient-to-br ${surface.tone} p-4 shadow-sm`}
+              className={`rounded-2xl border border-border/70 bg-gradient-to-br ${surface.tone} p-4`}
             >
               <div className="mb-3 flex items-center gap-3">
                 <div className="flex h-10 w-10 items-center justify-center rounded-full border border-border/70 bg-background/80">

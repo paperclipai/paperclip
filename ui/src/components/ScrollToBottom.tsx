@@ -95,7 +95,7 @@ export function ScrollToBottom() {
       data-slot="icon-button"
       onClick={scroll}
       className={cn(
-        "z-40 flex h-9 w-9 items-center justify-center rounded-full border border-border bg-background shadow-md hover:bg-accent transition-(--tp-background-color-right) duration-200",
+        "z-40 flex h-9 w-9 items-center justify-center rounded-full border border-border bg-background hover:bg-accent transition-(--tp-background-color-right) duration-200",
         isMobile && composerDock
           ? "absolute bottom-full left-1/2 -translate-x-1/2 mb-3"
           : "fixed bottom-(--sz-calc-21) right-6 md:bottom-6",

@@ -1651,7 +1651,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             data-paperclip-floating-ui=""
             data-testid="mention-autocomplete-menu"
             className={cn(
-              "pointer-events-auto fixed z-(--z-9999) max-w-(--sz-calc-15) max-h-(--sz-208px) overflow-y-auto overscroll-contain rounded-md border border-border bg-popover shadow-md",
+              "pointer-events-auto fixed z-(--z-9999) max-w-(--sz-calc-15) max-h-(--sz-208px) overflow-y-auto overscroll-contain rounded-md border border-border bg-popover",
               mentionState?.trigger === "skill" ? "min-w-0" : "min-w-(--sz-180px)",
             )}
             style={{

@@ -29,14 +29,14 @@ export function ResponsibleUserDenialNotice({
   const Icon = isUnavailable ? UserX : ShieldX;
 
   const tone = isUnavailable
-    ? "border-amber-300/70 bg-amber-50/90 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100"
-    : "border-red-300/70 bg-red-50/90 text-red-950 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-100";
+    ? "border-(--rf-held)/70 bg-(--rf-held-bg) text-(--rf-held) dark:border-(--rf-held)/40 dark:bg-(--rf-held-bg)"
+    : "border-(--rf-failed)/70 bg-(--rf-failed-bg) text-(--rf-failed) dark:border-(--rf-failed)/40 dark:bg-(--rf-failed-bg)";
   const iconTone = isUnavailable
-    ? "text-amber-600 dark:text-amber-300"
-    : "text-red-600 dark:text-red-300";
+    ? "text-(--rf-held)"
+    : "text-(--rf-failed)";
   const actionTone = isUnavailable
-    ? "text-amber-800 dark:text-amber-200"
-    : "text-red-800 dark:text-red-200";
+    ? "text-(--rf-held)"
+    : "text-(--rf-failed)";
 
   return (
     <div
@@ -44,7 +44,7 @@ export function ResponsibleUserDenialNotice({
       data-testid="responsible-user-denial-notice"
       data-denial-code={code}
       data-denial-tone={copy.tone}
-      className={cn("rounded-md border px-3 py-2.5 text-sm shadow-sm", tone, className)}
+      className={cn("rounded-md border px-3 py-2.5 text-sm", tone, className)}
     >
       <div className="flex items-start gap-2">
         <Icon className={cn("mt-0.5 h-4 w-4 shrink-0", iconTone)} aria-hidden="true" />

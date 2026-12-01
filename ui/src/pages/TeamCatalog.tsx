@@ -270,25 +270,25 @@ const TRUST_META: Record<
   markdown_only: {
     label: "Markdown only",
     tip: "Contains only markdown and references. No executable content.",
-    tone: "text-emerald-600 dark:text-emerald-300 border-emerald-500/30",
+    tone: "text-(--rf-done) border-(--rf-done)/30",
     Icon: ShieldCheck,
   },
   assets: {
     label: "Assets",
     tip: "Includes static assets (images, fixtures). No executable content.",
-    tone: "text-emerald-600 dark:text-emerald-300 border-emerald-500/30",
+    tone: "text-(--rf-done) border-(--rf-done)/30",
     Icon: ShieldCheck,
   },
   scripts_executables: {
     label: "Scripts",
     tip: "Includes executable scripts that were security-reviewed before bundling.",
-    tone: "text-amber-600 dark:text-amber-300 border-amber-500/30",
+    tone: "text-(--rf-held) border-(--rf-held)/30",
     Icon: AlertTriangle,
   },
   external_sources: {
     label: "External sources",
     tip: "References external sources resolved at install time.",
-    tone: "text-amber-600 dark:text-amber-300 border-amber-500/30",
+    tone: "text-(--rf-held) border-(--rf-held)/30",
     Icon: AlertTriangle,
   },
 };
@@ -318,9 +318,9 @@ const COMPAT_META: Record<
   CatalogTeamCompatibility,
   { label: string; tone: string }
 > = {
-  compatible: { label: "Compatible", tone: "text-emerald-600 dark:text-emerald-300 border-emerald-500/30" },
+  compatible: { label: "Compatible", tone: "text-(--rf-done) border-(--rf-done)/30" },
   unknown: { label: "Unknown compat", tone: "text-muted-foreground border-border" },
-  invalid: { label: "Invalid", tone: "text-rose-600 dark:text-rose-300 border-rose-500/30" },
+  invalid: { label: "Invalid", tone: "text-(--rf-failed) border-(--rf-failed)/30" },
 };
 
 function CompatChip({ compatibility }: { compatibility: CatalogTeamCompatibility }) {
@@ -361,7 +361,7 @@ function RiskBanner({ team }: { team: CatalogTeam }) {
   return (
     <div
       role="alert"
-      className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-amber-700 dark:text-amber-300"
+      className="rounded-md border border-(--rf-held)/30 bg-(--rf-held-bg) px-3 py-2.5 text-(--rf-held)"
     >
       <div className="flex items-center gap-2 text-sm font-medium">
         <AlertTriangle className="h-4 w-4" />
@@ -528,10 +528,10 @@ export function TeamHierarchyPreview({ team }: { team: CatalogTeam }) {
             key={slug}
             className={cn(
               "flex items-center gap-2 px-3 py-2 text-sm",
-              requiresManager && "border-l-2 border-amber-500/50",
+              requiresManager && "border-l-2 border-(--rf-held)/50",
             )}
           >
-            <Crown className="h-3.5 w-3.5 text-amber-500" />
+            <Crown className="h-3.5 w-3.5 text-(--rf-held)" />
             <span className="font-medium">{titleCase(slug)}</span>
             <span className="text-xs text-muted-foreground">root agent</span>
           </li>
@@ -597,11 +597,11 @@ export function RequiredSkillsList({ skills }: { skills: CatalogTeamSkillRequire
             {skill.type}
           </Badge>
           {skill.resolved ? (
-            <Badge variant="outline" className="text-(length:--text-nano) text-emerald-600 dark:text-emerald-300 border-emerald-500/30">
+            <Badge variant="outline" className="text-(length:--text-nano) text-(--rf-done) border-(--rf-done)/30">
               resolved
             </Badge>
           ) : (
-            <Badge variant="outline" className="text-(length:--text-nano) text-amber-600 dark:text-amber-300 border-amber-500/30">
+            <Badge variant="outline" className="text-(length:--text-nano) text-(--rf-held) border-(--rf-held)/30">
               external
             </Badge>
           )}
@@ -629,7 +629,7 @@ export function EnvInputsList({ inputs }: { inputs: CatalogTeamEnvInputSummary[]
               className={cn(
                 "ml-auto text-(length:--text-nano)",
                 input.kind === "secret"
-                  ? "text-rose-600 dark:text-rose-300 border-rose-500/30"
+                  ? "text-(--rf-failed) border-(--rf-failed)/30"
                   : "text-muted-foreground",
               )}
             >
@@ -676,13 +676,13 @@ export function ExternalSourcesList({ sources }: { sources: CatalogTeamSourceRef
                 <span className="font-mono text-xs truncate">{source.ref}</span>
                 <span className="ml-auto text-(length:--text-micro)">
                   {code === "ok" && (
-                    <span className="text-emerald-600 dark:text-emerald-300">Pinned</span>
+                    <span className="text-(--rf-done)">Pinned</span>
                   )}
                   {code === "unpinned" && (
-                    <span className="text-amber-600 dark:text-amber-300">Unpinned</span>
+                    <span className="text-(--rf-held)">Unpinned</span>
                   )}
                   {code === "unsupported_in_ui" && (
-                    <span className="text-rose-600 dark:text-rose-300">Unsupported in browser install</span>
+                    <span className="text-(--rf-failed)">Unsupported in browser install</span>
                   )}
                 </span>
               </li>
@@ -768,7 +768,7 @@ export function TeamDetailPane({
               {outOfDate && (
                 <Badge
                   variant="outline"
-                  className="gap-1 border-amber-500/40 bg-amber-500/10 text-(length:--text-nano) text-amber-600 dark:text-amber-300"
+                  className="gap-1 border-(--rf-held)/40 bg-(--rf-held-bg) text-(length:--text-nano) text-(--rf-held)"
                 >
                   <ChevronUp className="h-3 w-3" /> Update available
                 </Badge>
@@ -1408,7 +1408,7 @@ export function TeamInstallerDialog({
         {phase === "done" && <ApplySuccess team={team} result={installResult} onClose={onClose} />}
         {phase === "error" && (
           <div className="space-y-3">
-            <div role="alert" className="flex items-start gap-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-sm text-rose-700 dark:text-rose-300">
+            <div role="alert" className="flex items-start gap-2 rounded-md border border-(--rf-failed)/30 bg-(--rf-failed-bg) px-3 py-2.5 text-sm text-(--rf-failed)">
               <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
               <div>
                 <p className="font-medium">Install failed</p>
@@ -1435,17 +1435,17 @@ export function TeamInstallerDialog({
         </div>
         <div className="flex items-center gap-3">
           {currentStep === "preview" && hasErrors && (
-            <span className="text-xs text-rose-600 dark:text-rose-300">
+            <span className="text-xs text-(--rf-failed)">
               Install blocked: {blockedCount} error{blockedCount === 1 ? "" : "s"}
             </span>
           )}
           {currentStep === "preview" && !hasErrors && missingRequiredSecretCount > 0 && (
-            <span className="text-xs text-rose-600 dark:text-rose-300">
+            <span className="text-xs text-(--rf-failed)">
               Required secrets missing: {missingRequiredSecretCount}
             </span>
           )}
           {currentStep === "preview" && !hasErrors && missingRequiredSecretCount === 0 && missingEnabledAdapter && (
-            <span className="text-xs text-rose-600 dark:text-rose-300">
+            <span className="text-xs text-(--rf-failed)">
               Enable a legacy adapter to install this team
             </span>
           )}
@@ -1524,7 +1524,7 @@ export function StepTargetManager({
   return (
     <div className="space-y-4">
       <div
-        className="rounded-md border border-blue-500/30 bg-blue-500/10 px-3 py-2.5 text-sm text-blue-700 dark:text-blue-300"
+        className="rounded-md border border-(--rf-live)/30 bg-(--rf-live-bg) px-3 py-2.5 text-sm text-(--rf-live)"
         id="target-manager-help"
       >
         This team&apos;s root agents need a manager in your organization. Pick the agent who will become
@@ -1536,7 +1536,7 @@ export function StepTargetManager({
         <ul className="rounded-md border border-border">
           {team.rootAgentSlugs.map((slug) => (
             <li key={slug} className="flex items-center gap-2 border-b border-border/60 px-3 py-2 text-sm last:border-b-0">
-              <Crown className="h-3.5 w-3.5 text-amber-500" />
+              <Crown className="h-3.5 w-3.5 text-(--rf-held)" />
               <span className="font-medium">{titleCase(slug)}</span>
               <Badge variant="ghost" className="ml-auto bg-accent text-(length:--text-micro) text-accent-foreground">
                 → ?
@@ -1564,7 +1564,7 @@ export function StepTargetManager({
                       <Users2 className="h-3.5 w-3.5 text-muted-foreground" />
                       <span className="font-medium">{agent.name}</span>
                       <span className="text-xs capitalize">{agent.role}</span>
-                      {targetManagerAgentId === agent.id && <Check className="ml-auto h-4 w-4 text-emerald-500" />}
+                      {targetManagerAgentId === agent.id && <Check className="ml-auto h-4 w-4 text-(--rf-done)" />}
                     </div>
                   </CommandItem>
                 ))}
@@ -1605,7 +1605,7 @@ export function StepSourcePolicy({
   const hasUnsupported = external.some((s) => sourceWarningCode(s) === "unsupported_in_ui");
   return (
     <div className="space-y-4">
-      <div role="alert" className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-sm text-amber-700 dark:text-amber-300">
+      <div role="alert" className="rounded-md border border-(--rf-held)/30 bg-(--rf-held-bg) px-3 py-2.5 text-sm text-(--rf-held)">
         This team references {external.length} external source{external.length === 1 ? "" : "s"}.
         Review each one and decide what to allow before continuing.
       </div>
@@ -1630,10 +1630,10 @@ export function StepSourcePolicy({
                 className={cn(
                   "ml-auto text-(length:--text-nano)",
                   code === "unsupported_in_ui"
-                    ? "text-rose-600 dark:text-rose-300 border-rose-500/30"
+                    ? "text-(--rf-failed) border-(--rf-failed)/30"
                     : code === "unpinned"
-                      ? "text-amber-600 dark:text-amber-300 border-amber-500/30"
-                      : "text-emerald-600 dark:text-emerald-300 border-emerald-500/30",
+                      ? "text-(--rf-held) border-(--rf-held)/30"
+                      : "text-(--rf-done) border-(--rf-done)/30",
                 )}
               >
                 {source.type}
@@ -1665,7 +1665,7 @@ export function StepSourcePolicy({
       </div>
 
       {hasUnsupported && !allowLocalPathSources && (
-        <p className="text-xs text-rose-600 dark:text-rose-300">
+        <p className="text-xs text-(--rf-failed)">
           This team has local-path sources. Enable &ldquo;Allow local-path sources&rdquo; to continue,
           or install it from the CLI.
         </p>
@@ -1700,10 +1700,10 @@ const SKILL_ACTION_META: Record<
   CatalogTeamSkillPreparation["action"],
   { label: string; tone: string }
 > = {
-  already_in_package: { label: "Bundled in package", tone: "text-emerald-600 dark:text-emerald-300 border-emerald-500/30" },
-  catalog_install_required: { label: "Will install from catalog", tone: "text-blue-600 dark:text-blue-300 border-blue-500/30" },
-  external_import_required: { label: "Will import from source", tone: "text-amber-600 dark:text-amber-300 border-amber-500/30" },
-  blocked: { label: "Blocked", tone: "text-rose-600 dark:text-rose-300 border-rose-500/30" },
+  already_in_package: { label: "Bundled in package", tone: "text-(--rf-done) border-(--rf-done)/30" },
+  catalog_install_required: { label: "Will install from catalog", tone: "text-(--rf-live) border-(--rf-live)/30" },
+  external_import_required: { label: "Will import from source", tone: "text-(--rf-held) border-(--rf-held)/30" },
+  blocked: { label: "Blocked", tone: "text-(--rf-failed) border-(--rf-failed)/30" },
 };
 
 export function StepSkillPlan({
@@ -1718,7 +1718,7 @@ export function StepSkillPlan({
   // per-skill plan override, design §7 graceful degradation).
   return (
     <div className="space-y-4">
-      <div role="alert" className="rounded-md border border-blue-500/30 bg-blue-500/10 px-3 py-2.5 text-sm text-blue-700 dark:text-blue-300">
+      <div role="alert" className="rounded-md border border-(--rf-live)/30 bg-(--rf-live-bg) px-3 py-2.5 text-sm text-(--rf-live)">
         Before agents are imported, the catalog resolves the skills they depend on. This is the
         resolution plan.
       </div>
@@ -1763,8 +1763,8 @@ function toPreparation(skill: CatalogTeamSkillRequirement): CatalogTeamSkillPrep
 }
 
 const PLAN_ACTION_TONE: Record<string, string> = {
-  create: "text-emerald-600 dark:text-emerald-300 border-emerald-500/30",
-  update: "text-amber-600 dark:text-amber-300 border-amber-500/30",
+  create: "text-(--rf-done) border-(--rf-done)/30",
+  update: "text-(--rf-held) border-(--rf-held)/30",
   skip: "text-muted-foreground border-border",
 };
 
@@ -1857,7 +1857,7 @@ export function StepPreview({
   if (error) {
     return (
       <div className="space-y-3">
-        <div role="alert" className="flex items-start gap-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-sm text-rose-700 dark:text-rose-300">
+        <div role="alert" className="flex items-start gap-2 rounded-md border border-(--rf-failed)/30 bg-(--rf-failed-bg) px-3 py-2.5 text-sm text-(--rf-failed)">
           <XOctagon className="mt-0.5 h-4 w-4 shrink-0" />
           {error}
         </div>
@@ -1903,7 +1903,7 @@ export function StepPreview({
 
       {/* Errors / warnings */}
       {result.errors.length > 0 && (
-        <div role="alert" className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-sm text-rose-700 dark:text-rose-300">
+        <div role="alert" className="rounded-md border border-(--rf-failed)/30 bg-(--rf-failed-bg) px-3 py-2.5 text-sm text-(--rf-failed)">
           <p className="font-medium">Install blocked</p>
           <ul className="mt-1 list-disc space-y-0.5 pl-4 text-xs">
             {result.errors.map((e, i) => <li key={i}>{e}</li>)}
@@ -1911,7 +1911,7 @@ export function StepPreview({
         </div>
       )}
       {result.warnings.length > 0 && (
-        <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-700 dark:text-amber-300">
+        <div className="rounded-md border border-(--rf-held)/30 bg-(--rf-held-bg) px-3 py-2.5 text-xs text-(--rf-held)">
           <ul className="list-disc space-y-0.5 pl-4">
             {result.warnings.map((w, i) => <li key={i}>{w}</li>)}
           </ul>
@@ -1994,7 +1994,7 @@ export function StepPreview({
                     </SelectContent>
                   </Select>
                 ) : (
-                  <span className="ml-auto text-xs text-rose-600 dark:text-rose-300">
+                  <span className="ml-auto text-xs text-(--rf-failed)">
                     No enabled legacy adapter
                   </span>
                 )}
@@ -2026,7 +2026,7 @@ export function StepPreview({
                   )}
                   <Badge
                     variant="outline"
-                    className={cn("ml-auto text-(length:--text-nano)", input.kind === "secret" ? "text-rose-600 dark:text-rose-300 border-rose-500/30" : "text-muted-foreground")}
+                    className={cn("ml-auto text-(length:--text-nano)", input.kind === "secret" ? "text-(--rf-failed) border-(--rf-failed)/30" : "text-muted-foreground")}
                   >
                     {input.kind}
                   </Badge>
@@ -2039,7 +2039,7 @@ export function StepPreview({
                     placeholder={input.requirement === "required" ? "Required" : "Optional"}
                     aria-label={`${input.key} value`}
                     aria-invalid={missingRequired || undefined}
-                    className={cn("h-8 min-w-0", missingRequired && "border-rose-500/60 focus-visible:ring-rose-500/30")}
+                    className={cn("h-8 min-w-0", missingRequired && "border-(--rf-failed)/60 focus-visible:ring-(--rf-failed)/30")}
                   />
                   <Tooltip>
                     <TooltipTrigger asChild>
@@ -2113,7 +2113,7 @@ export function ApplyProgress({ team }: { team: CatalogTeam }) {
 function ResultRow({ label, count }: { label: string; count: number }) {
   return (
     <li className="flex items-center gap-2.5 py-1.5 text-sm">
-      <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+      <CheckCircle2 className="h-4 w-4 text-(--rf-done)" />
       <span>{label}</span>
       <span className="ml-auto font-mono tabular-nums text-muted-foreground">{count}</span>
     </li>
@@ -2137,7 +2137,7 @@ export function ApplySuccess({
   return (
     <div className="space-y-4 py-2">
       <div className="flex items-center gap-2">
-        <CheckCircle2 className="h-6 w-6 text-emerald-500" />
+        <CheckCircle2 className="h-6 w-6 text-(--rf-done)" />
         <p className="text-base font-semibold">Team installed</p>
       </div>
       <p className="text-sm text-muted-foreground">
@@ -2151,7 +2151,7 @@ export function ApplySuccess({
         </ul>
       )}
       {warnings.length > 0 && (
-        <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+        <div className="rounded-md border border-(--rf-held)/30 bg-(--rf-held-bg) px-3 py-2 text-xs text-(--rf-held)">
           <ul className="list-disc space-y-0.5 pl-4">
             {warnings.map((w, i) => <li key={i}>{w}</li>)}
           </ul>
@@ -2206,7 +2206,7 @@ export function TeamRow({
             <TooltipTrigger asChild>
               <span
                 aria-label="Update available"
-                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300"
+                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-(--rf-held)/40 bg-(--rf-held-bg) text-(--rf-held)"
               >
                 <ChevronUp className="h-3 w-3" />
               </span>
@@ -2217,7 +2217,7 @@ export function TeamRow({
         {risk !== "safe" && (
           <Tooltip>
             <TooltipTrigger asChild>
-              <AlertTriangle className={cn("ml-auto h-3.5 w-3.5", risk === "blocked" ? "text-rose-500" : "text-amber-500")} />
+              <AlertTriangle className={cn("ml-auto h-3.5 w-3.5", risk === "blocked" ? "text-(--rf-failed)" : "text-(--rf-held)")} />
             </TooltipTrigger>
             <TooltipContent>Has external sources</TooltipContent>
           </Tooltip>

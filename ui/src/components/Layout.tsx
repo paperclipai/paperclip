@@ -707,7 +707,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
                 className={cn(
                   "flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   mobileDrawerPane === "workspace"
-                    ? "bg-background text-foreground shadow-xs"
+                    ? "bg-background text-foreground"
                     : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
                 )}
               >
@@ -723,7 +723,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
                 className={cn(
                   "flex min-w-0 flex-1 items-center justify-center rounded-md px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   mobileDrawerPane === "contextual"
-                    ? "bg-background text-foreground shadow-xs"
+                    ? "bg-background text-foreground"
                     : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
                 )}
               >

@@ -611,14 +611,14 @@ export function InviteLandingPage() {
             </div>
 
             {inviteMessage ? (
-              <div className="border border-amber-500/40 bg-amber-500/10 p-4">
-  <div className="text-xs text-amber-200/80">Message from inviter</div>
-                <p className="mt-2 text-sm leading-6 text-amber-50">{inviteMessage}</p>
+              <div className="border border-(--rf-held)/40 bg-(--rf-held-bg) p-4">
+  <div className="text-xs text-(--rf-held)">Message from inviter</div>
+                <p className="mt-2 text-sm leading-6 text-(--rf-held)">{inviteMessage}</p>
               </div>
             ) : null}
 
             {sessionQuery.data ? (
-              <div className="border border-emerald-500/40 bg-emerald-500/10 p-4 text-sm text-emerald-50">
+              <div className="border border-(--rf-done)/40 bg-(--rf-done-bg) p-4 text-sm text-(--rf-done)">
                 Signed in as <span className="font-medium">{sessionLabel}</span>.
               </div>
             ) : null}
@@ -666,7 +666,7 @@ export function InviteLandingPage() {
                     onChange={(event) => setCapabilities(event.target.value)}
                   />
                 </label>
-                {error ? <p className="text-xs text-red-400">{error}</p> : null}
+                {error ? <p className="text-xs text-(--rf-failed)">{error}</p> : null}
                 <Button
                   className="w-full rounded-none"
                   disabled={acceptMutation.isPending || agentName.trim().length === 0 || !selectedAdapterType}
@@ -799,7 +799,7 @@ export function InviteLandingPage() {
                       id={authErrorId}
                       role="alert"
                       className={`text-xs ${
-                        authFeedback.tone === "info" ? "text-amber-300" : "text-red-400"
+                        authFeedback.tone === "info" ? "text-(--rf-held)" : "text-(--rf-failed)"
                       }`}
                     >
                       {authFeedback.message}
@@ -847,7 +847,7 @@ export function InviteLandingPage() {
                         }.`}
                   </p>
                 </div>
-                {error ? <p className="text-xs text-red-400">{error}</p> : null}
+                {error ? <p className="text-xs text-(--rf-failed)">{error}</p> : null}
                 {shouldAutoAcceptHumanInvite ? (
                   <div className="text-sm text-zinc-400">
                     {acceptMutation.isPending ? "Submitting request..." : "Finishing sign-in..."}

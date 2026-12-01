@@ -143,7 +143,7 @@ export function RecoveryCardBody({ item, leading, footerContext, onOpen }: Needs
   const href = item.subject.href;
   return <>
     <NeedsYouPanel>
-      <NeedsYouPanelRow icon={<TriangleAlert className="text-amber-600 dark:text-amber-300" />} title={title} />
+      <NeedsYouPanelRow icon={<TriangleAlert className="text-(--rf-held)" />} title={title} />
       {/* The ask above is the recovery's next action; this says where it is done. */}
       <NeedsYouPanelNote>Resolve, reassign or cancel it in the recovery control on the task.</NeedsYouPanelNote>
     </NeedsYouPanel>

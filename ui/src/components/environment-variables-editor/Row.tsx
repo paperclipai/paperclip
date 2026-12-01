@@ -233,7 +233,7 @@ export function EnvironmentVariableRow({
       className={cn(
         "group/row -mx-1 grid grid-cols-(--gtc-13) items-start gap-x-1.5 gap-y-1 rounded-md px-1 py-1",
         "@[40rem]/env:grid-cols-(--gtc-14) @[40rem]/env:items-center",
-        isDirty && "bg-amber-500/[0.06] ring-1 ring-amber-500/20",
+        isDirty && "bg-amber-500/[0.06] ring-1 ring-(--rf-held)/20",
       )}
     >
       {/* Name cell — mobile col 1 / desktop col 1 */}
@@ -244,9 +244,9 @@ export function EnvironmentVariableRow({
           className={cn(
             nameInputClass,
             nameLooksLikeSecret && ANALYTICS_NO_CAPTURE_CLASS,
-            dirtyFields.name && "border-amber-500/70 bg-amber-500/10 focus-visible:ring-amber-500/40",
+            dirtyFields.name && "border-(--rf-held)/70 bg-(--rf-held-bg) focus-visible:ring-(--rf-held)/40",
             showNameIssue && nameIssue?.level === "error" && "border-destructive focus-visible:ring-destructive/40",
-            showNameIssue && nameIssue?.level === "warn" && "border-amber-500 focus-visible:ring-amber-500/40",
+            showNameIssue && nameIssue?.level === "warn" && "border-(--rf-held)/40 focus-visible:ring-(--rf-held)/40",
           )}
           placeholder="KEY"
           value={row.name}
@@ -285,7 +285,7 @@ export function EnvironmentVariableRow({
               ref={valueCellRef}
               className={cn(
                 "relative flex items-stretch overflow-hidden rounded-md border border-border bg-transparent focus-within:ring-2 focus-within:ring-ring/40",
-                dirtyFields.value && "border-amber-500/70 bg-amber-500/10 focus-within:ring-amber-500/40",
+                dirtyFields.value && "border-(--rf-held)/70 bg-(--rf-held-bg) focus-within:ring-(--rf-held)/40",
                 disabled && "opacity-60",
               )}
             >
@@ -355,7 +355,7 @@ export function EnvironmentVariableRow({
                         type="button"
                         onClick={openStoreAsSecret}
                         disabled={disabled}
-                        className="flex items-center gap-1 px-2 text-(length:--text-micro) text-amber-700 hover:bg-amber-500/10 dark:text-amber-400"
+                        className="flex items-center gap-1 px-2 text-(length:--text-micro) text-(--rf-held) hover:bg-(--rf-held-bg)"
                         title="This value looks sensitive — store it as a secret"
                       >
                         <ShieldAlert className="size-3.5" />
@@ -367,7 +367,7 @@ export function EnvironmentVariableRow({
                         disabled={disabled}
                         aria-label="Dismiss sensitive-value suggestion"
                         title="Dismiss — keep this value as plain text"
-                        className="flex items-center px-1.5 text-amber-700/60 hover:bg-amber-500/10 hover:text-amber-700 dark:text-amber-400/60 dark:hover:text-amber-400"
+                        className="flex items-center px-1.5 text-(--rf-held) hover:bg-(--rf-held-bg) hover:text-(--rf-held) dark:hover:text-(--rf-held)"
                       >
                         <X className="size-3" />
                       </button>
@@ -405,7 +405,7 @@ export function EnvironmentVariableRow({
                           className={cn(
                             "absolute right-8 top-1/2 z-10 -translate-y-1/2 rounded px-1.5 py-0.5 text-(length:--text-nano) font-medium",
                             versionPinned
-                              ? "bg-amber-500/15 text-amber-700 dark:text-amber-400"
+                              ? "bg-(--rf-held-bg) text-(--rf-held)"
                               : "text-muted-foreground hover:bg-accent",
                           )}
                         >
@@ -442,7 +442,7 @@ export function EnvironmentVariableRow({
                               }}
                               className={cn(
                                 "flex w-full items-center rounded px-2 py-1.5 text-sm hover:bg-accent",
-                                row.version === v && "font-medium text-amber-700 dark:text-amber-400",
+                                row.version === v && "font-medium text-(--rf-held)",
                               )}
                             >
                               v{v}
@@ -561,7 +561,7 @@ export function EnvironmentVariableRow({
             role="status"
             className={cn(
               "mt-1.5 text-(length:--text-micro)",
-              health.level === "error" ? "text-destructive" : "text-amber-600 dark:text-amber-400",
+              health.level === "error" ? "text-destructive" : "text-(--rf-held)",
             )}
           >
             {health.message}
@@ -591,7 +591,7 @@ export function EnvironmentVariableRow({
           id={nameErrorId}
           className={cn(
             "col-span-2 col-start-1 row-start-3 min-w-0 text-(length:--text-micro) @[40rem]/env:col-span-2 @[40rem]/env:row-start-2",
-            nameIssue.level === "error" ? "text-destructive" : "text-amber-600 dark:text-amber-400",
+            nameIssue.level === "error" ? "text-destructive" : "text-(--rf-held)",
           )}
         >
           {nameIssue.message}

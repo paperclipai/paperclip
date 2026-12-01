@@ -200,8 +200,8 @@ function BoardApprovalPayloadContent({ payload }: { payload: Record<string, unkn
         </div>
       )}
       {recommendedAction && (
-        <div className="rounded-lg border border-amber-500/20 bg-amber-500/10 px-3.5 py-3">
-  <p className="text-(length:--text-micro) font-medium text-amber-700 dark:text-amber-300">
+        <div className="rounded-lg border border-(--rf-held)/20 bg-(--rf-held-bg) px-3.5 py-3">
+  <p className="text-(length:--text-micro) font-medium text-(--rf-held)">
             Recommended action
           </p>
           <MarkdownBody className="mt-1 leading-6 text-foreground">{recommendedAction}</MarkdownBody>

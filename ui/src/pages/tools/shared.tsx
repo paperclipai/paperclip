@@ -202,7 +202,7 @@ export function PendingBackendNotice({
     <Card className="border-dashed">
       <CardContent className="flex flex-col gap-2 py-8">
         <div className="flex items-center gap-2 text-sm font-medium text-foreground">
-          <AlertTriangle className="h-4 w-4 text-amber-500" />
+          <AlertTriangle className="h-4 w-4 text-(--rf-held)" />
           {title}
         </div>
         <p className="max-w-2xl text-sm text-muted-foreground">{body}</p>

@@ -289,7 +289,7 @@ function NewToolsRadio({
                     Recommended
                   </Badge>
                 ) : (
-                  <span className="text-xs font-normal text-amber-600">(risky)</span>
+                  <span className="text-xs font-normal text-(--rf-held)">(risky)</span>
                 )}
               </span>
               <span className="text-xs text-muted-foreground">{opt.hint}</span>

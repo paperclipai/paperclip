@@ -456,11 +456,11 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
 
       {/* Stale desired-skill warnings — one compact, removable row per key */}
       {staleDesiredKeys.length > 0 ? (
-        <div className="overflow-hidden rounded-lg border border-amber-300/60 dark:border-amber-500/30">
+        <div className="overflow-hidden rounded-lg border border-(--rf-held)/60 dark:border-(--rf-held)/30">
           {staleDesiredKeys.map((key) => (
             <div
               key={key}
-              className="flex items-center justify-between gap-3 border-b border-amber-300/40 bg-amber-50/60 px-3 py-2 text-xs text-amber-800 last:border-b-0 dark:border-amber-500/20 dark:bg-amber-950/20 dark:text-amber-200"
+              className="flex items-center justify-between gap-3 border-b border-(--rf-held)/40 bg-(--rf-held-bg) px-3 py-2 text-xs text-(--rf-held) last:border-b-0 dark:border-(--rf-held)/20"
             >
               <span className="min-w-0 truncate">
                 <span className="font-medium">{key}</span> is enabled but missing from the organization library.
@@ -468,7 +468,7 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
               <button
                 type="button"
                 onClick={() => toggleSkill(key, false)}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-400/50 px-2 py-0.5 font-medium transition-colors hover:bg-amber-100/60 dark:hover:bg-amber-900/30"
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-(--rf-held)/50 px-2 py-0.5 font-medium transition-colors hover:bg-(--rf-held-bg) dark:hover:bg-(--rf-held-bg)"
               >
                 <X className="h-3 w-3" />
                 Remove

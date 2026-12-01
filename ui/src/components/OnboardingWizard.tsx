@@ -3338,7 +3338,7 @@ function OnboardingWizardInner({
               {step === 4 && (
                 <motion.div key="step-4" {...stepContentMotion} exit={stepHandoff ? stepContentMotion.exit : undefined} className="space-y-8">
                   {canUseCloudTrialStarter && connectPhase === "idle" && (
-                    <div className="rounded-xl border border-border bg-card p-4 shadow-xs space-y-3">
+                    <div className="rounded-xl border border-border bg-card p-4 space-y-3">
                       <div className="flex items-start justify-between gap-3">
                         <div className="space-y-1">
                           <div className="flex items-center gap-2">
@@ -3746,8 +3746,8 @@ function OnboardingWizardInner({
                       ) : null}
 
                       {shouldSuggestUnsetAnthropicApiKey && (
-                        <div className="rounded-md border border-amber-300/60 bg-amber-50/40 px-2.5 py-2 space-y-2">
-                          <p className="text-(length:--text-micro) text-amber-900/90 leading-relaxed">
+                        <div className="rounded-md border border-(--rf-held)/60 bg-(--rf-held-bg) px-2.5 py-2 space-y-2">
+                          <p className="text-(length:--text-micro) text-(--rf-held) leading-relaxed">
                             Claude failed while{" "}
                             <span className="font-mono">ANTHROPIC_API_KEY</span>{" "}
                             is set. You can clear it in this adapter config
@@ -3953,10 +3953,10 @@ function AdapterEnvironmentResult({
       : "Failed";
   const statusClass =
     result.status === "pass"
-      ? "text-green-700 dark:text-green-300 border-green-300 dark:border-green-500/40 bg-green-50 dark:bg-green-500/10"
+      ? "text-(--rf-done) border-(--rf-done)/40 bg-(--rf-done-bg)"
       : result.status === "warn"
-      ? "text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10"
-      : "text-red-700 dark:text-red-300 border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-500/10";
+      ? "text-(--rf-held) border-(--rf-held)/40 bg-(--rf-held-bg)"
+      : "text-(--rf-failed) border-(--rf-failed)/40 bg-(--rf-failed-bg)";
 
   return (
     <div className={`rounded-md border px-2.5 py-2 text-(length:--text-micro) ${statusClass}`}>

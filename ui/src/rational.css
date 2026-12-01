@@ -11,14 +11,18 @@
  *       failed (red)    blocked, errored or failed
  *     Everything else is grey. "To do" is not a warning, so it is grey.
  *   - Three ink steps. The third (ink-3) is for non-essential text only.
- *   - Hairlines at 6-12% instead of boxes; no cards in cards.
- *   - Radius 8 / 12 / 16. 40px hit areas. Visible focus.
+ *   - A section is one flat panel: a 1px border, radius 12, no shadow, a
+ *     plain header row, rows split by hairlines. No cards in cards.
+ *   - Status is a small pill: the hue's text on its own dark tint.
+ *   - Column headers are 11px caps in ink-3; everything else is sentence case.
+ *   - Radius 8 / 12 / 16. Visible focus. Shadows only on floating layers.
  *   - One easing curve: cubic-bezier(0.16, 1, 0.3, 1). Hover 150ms,
  *     reveals 300-550ms. Motion follows input, never performs.
  *   - Machine values (ids, durations, counts in tables) use mono and
  *     tabular figures.
  *
- * Source of truth for the screens: Wonder, file "Tuolomne", page "Paperclip".
+ * Source of truth for the screens: Wonder, file "Tuolomne", page "Paperclip",
+ * tuned to the "Symphony Overview Dark" frame on page "Active".
  *
  * This layer sits on top of the semantic tokens in index.css. It uses
  * `html:root` and `html.dark` so it wins over the base `:root` / `.dark`
@@ -28,18 +32,24 @@
 
 html:root {
   /* Raw floor (light) */
-  --rf-bg: #fafafa;
+  --rf-bg: #ffffff;
   --rf-panel: #ffffff;
-  --rf-raised: #f1f1f2;
-  --rf-hairline: rgb(0 0 0 / 0.08);
-  --rf-hairline-strong: rgb(0 0 0 / 0.14);
-  --rf-ink-1: #18181b;
-  --rf-ink-2: #52525b;
-  --rf-ink-3: #71717a;
-  --rf-held: #b45309;
-  --rf-live: #2563eb;
-  --rf-done: #15803d;
-  --rf-failed: #dc2626;
+  --rf-raised: #f4f4f5;
+  --rf-hover: #ececee;
+  --rf-hairline: #e4e4e7;
+  --rf-hairline-strong: #d4d4d8;
+  --rf-ink-1: #111113;
+  --rf-ink-2: #55555c;
+  --rf-ink-3: #6b6b72;
+  --rf-held: #8a560a;
+  --rf-held-bg: #fbf0dc;
+  --rf-live: #1f4fa8;
+  --rf-live-bg: #e6effc;
+  --rf-done: #17733f;
+  --rf-done-bg: #e3f5ea;
+  --rf-failed: #b42318;
+  --rf-failed-bg: #fde8e7;
+  --rf-overlay-shadow: 0 0 0 1px rgb(0 0 0 / 0.06), 0 12px 32px rgb(0 0 0 / 0.12);
   --rf-ease: cubic-bezier(0.16, 1, 0.3, 1);
   --rf-hover-ms: 150ms;
   --rf-reveal-ms: 350ms;
@@ -47,18 +57,24 @@ html:root {
 
 html.dark {
   /* Raw floor (dark) — the doctrine's reference values */
-  --rf-bg: #080808;
-  --rf-panel: #0f0f10;
-  --rf-raised: #161618;
-  --rf-hairline: rgb(255 255 255 / 0.07);
-  --rf-hairline-strong: rgb(255 255 255 / 0.12);
-  --rf-ink-1: #f4f4f5;
-  --rf-ink-2: #a1a1aa;
-  --rf-ink-3: #71717a;
-  --rf-held: #ffb547;
-  --rf-live: #6ea8ff;
-  --rf-done: #4ade80;
-  --rf-failed: #f87171;
+  --rf-bg: #0a0a0c;
+  --rf-panel: #0f0f12;
+  --rf-raised: #18181c;
+  --rf-hover: #1f1f24;
+  --rf-hairline: #26262b;
+  --rf-hairline-strong: #34343a;
+  --rf-ink-1: #f2f2f3;
+  --rf-ink-2: #a3a3aa;
+  --rf-ink-3: #85858c;
+  --rf-held: #f2a93b;
+  --rf-held-bg: #33240f;
+  --rf-live: #8ab4ff;
+  --rf-live-bg: #15223a;
+  --rf-done: #5bcb8f;
+  --rf-done-bg: #11301f;
+  --rf-failed: #f28b82;
+  --rf-failed-bg: #3a1616;
+  --rf-overlay-shadow: 0 0 0 1px oklch(1 0 0 / 0.08), 0 12px 32px rgb(0 0 0 / 0.45);
 }
 
 /* Semantic mapping — both themes read the raw floor above. The coordinator
@@ -69,6 +85,15 @@ html.dark,
 html .coordinator-workspace,
 html.dark .coordinator-workspace {
   --task-list-surface: var(--rf-bg);
+  /* Decorative washes (banners, incident and cost cards) go flat. Scroll
+     fades are built from colours, not these, and keep working. */
+  --gradient-extract-1: none;
+  --gradient-extract-2: none;
+  --gradient-extract-3: none;
+  --gradient-extract-4: none;
+  --gradient-extract-7: none;
+  --gradient-extract-25: none;
+  --gradient-extract-26: none;
   --design-sidebar-surface: var(--rf-panel);
   --design-sidebar-border: var(--rf-hairline);
   --design-sidebar-item-highlight: var(--rf-raised);

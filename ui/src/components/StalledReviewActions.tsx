@@ -117,7 +117,7 @@ export function StalledReviewActions({
       type="button"
       variant="outline"
       size="sm"
-      className={card ? undefined : "w-full border-amber-400/70 text-amber-900 hover:bg-amber-100 dark:border-amber-500/50 dark:text-amber-100 dark:hover:bg-amber-500/15 sm:w-auto sm:flex-1 @xl:flex-none"}
+      className={card ? undefined : "w-full border-(--rf-held)/70 text-(--rf-held) hover:bg-(--rf-held-bg) dark:border-(--rf-held)/50 dark:hover:bg-(--rf-held-bg) sm:w-auto sm:flex-1 @xl:flex-none"}
       disabled={pending || noteEmpty}
       title={noteEmpty ? "Add a note to request changes" : undefined}
       onClick={() => decide.mutate("request_changes")}

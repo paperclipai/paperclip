@@ -144,7 +144,7 @@ export function SystemNoticeUxLab() {
       <div className="overflow-hidden rounded-(--rad-32) border border-border/70 bg-[linear-gradient(135deg,rgba(245,158,11,0.10),transparent_28%),linear-gradient(180deg,rgba(8,145,178,0.08),transparent_44%),var(--background)] shadow-[0_30px_80px_rgba(15,23,42,0.10)]">
         <div className="grid gap-6 lg:grid-cols-(--gtc-39)">
           <div className="p-6 sm:p-7">
-  <div className="inline-flex items-center gap-2 rounded-full border border-amber-500/25 bg-amber-500/[0.08] px-3 py-1 text-(length:--text-nano) font-semibold text-amber-700 dark:text-amber-300">
+  <div className="inline-flex items-center gap-2 rounded-full border border-(--rf-held)/25 bg-amber-500/[0.08] px-3 py-1 text-(length:--text-nano) font-semibold text-(--rf-held)">
               <FlaskConical className="h-3.5 w-3.5" />
               System Notice Lab
             </div>
@@ -172,7 +172,7 @@ export function SystemNoticeUxLab() {
 
           <aside className="border-t border-border/60 bg-background/70 p-6 lg:border-l lg:border-t-0">
   <div className="mb-4 flex items-center gap-2 text-(length:--text-micro) font-semibold text-muted-foreground">
-              <ListChecks className="h-4 w-4 text-amber-700 dark:text-amber-300" />
+              <ListChecks className="h-4 w-4 text-(--rf-held)" />
               What this lab proves
             </div>
             <div className="space-y-3">
@@ -300,9 +300,9 @@ export function SystemNoticeUxLab() {
               <div className="flex min-w-0 max-w-(--pct-85) flex-col">
                 <div className="mb-1 px-1 text-sm font-medium text-foreground">You</div>
                 <div className="min-w-0 max-w-full rounded-2xl bg-muted px-4 py-2.5 text-sm leading-6 text-foreground">
-                  <div className="rounded-md border border-red-500/35 bg-red-500/10 px-3 py-2.5 text-sm text-red-950 dark:text-red-100">
+                  <div className="rounded-md border border-(--rf-failed)/35 bg-(--rf-failed-bg) px-3 py-2.5 text-sm text-(--rf-failed)">
                     <div className="flex items-start gap-2">
-                      <Sparkles className="mt-1 h-4 w-4 shrink-0 text-red-600 dark:text-red-300" />
+                      <Sparkles className="mt-1 h-4 w-4 shrink-0 text-(--rf-failed)" />
                       <div className="min-w-0">
                         <p className="m-0 font-semibold">Successful run handoff missing</p>
                         <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-(length:--text-compact) leading-5">
@@ -349,7 +349,7 @@ export function SystemNoticeUxLab() {
       <Card className="gap-4 border-border/70 bg-background/85 py-0">
         <CardHeader className="px-5 pt-5 pb-0">
   <div className="flex items-center gap-2 text-(length:--text-micro) font-semibold text-muted-foreground">
-            <Layers className="h-4 w-4 text-amber-700 dark:text-amber-300" />
+            <Layers className="h-4 w-4 text-(--rf-held)" />
             Implementation notes
           </div>
           <CardTitle className="text-lg">Handoff to engineering</CardTitle>

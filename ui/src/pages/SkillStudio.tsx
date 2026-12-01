@@ -1521,7 +1521,7 @@ function SkillPane({
         ) : null}
         {dirty && !readOnly ? (
           <div className="flex items-start gap-2 border-b border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-(--rf-held)" />
             <span>Unsaved edits live only in this Studio session. Save to create the next version before running tests or switching files.</span>
           </div>
         ) : null}
@@ -1546,7 +1546,7 @@ function SkillPane({
         <SkillSourceProvenance skill={skill} />
         {readOnly && (
           <div className="flex items-start gap-3 border-b border-border bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
-            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-(--rf-held)" />
             <div className="min-w-0 flex-1">
               <p>
                 {skill.metadata?.skillSourceId ? "This skill is synced from GitHub and is read-only." : skill.editableReason ?? "This skill is read-only because it comes from an external source."}
@@ -3058,7 +3058,7 @@ function AgentPicker({
                     <span
                       className={cn(
                         "h-2 w-2 rounded-full",
-                        selectable ? "bg-green-500" : "bg-orange-400",
+                        selectable ? "bg-(--rf-done)" : "bg-(--rf-held)",
                       )}
                       aria-hidden
                     />
@@ -3617,8 +3617,8 @@ function VersionHistorySheet({
                     key={i}
                     className={cn(
                       "whitespace-pre-wrap",
-                      row.kind === "added" && "bg-green-500/10 text-green-700 dark:text-green-300",
-                      row.kind === "removed" && "bg-red-500/10 text-red-700 dark:text-red-300",
+                      row.kind === "added" && "bg-(--rf-done-bg) text-(--rf-done)",
+                      row.kind === "removed" && "bg-(--rf-failed-bg) text-(--rf-failed)",
                     )}
                   >
                     {row.kind === "added" ? "+" : row.kind === "removed" ? "-" : " "}

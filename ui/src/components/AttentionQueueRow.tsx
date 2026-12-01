@@ -594,7 +594,7 @@ function ThumbnailStack({ images }: { images: AttentionDetailImage[] }) {
             alt={img.alt ?? ""}
             loading="lazy"
             style={{ zIndex: visible.length - index }}
-            className="h-11 w-11 rounded-md border border-border bg-muted object-cover shadow-sm"
+            className="h-11 w-11 rounded-md border border-border bg-muted object-cover"
           />
         ))}
       </div>
@@ -625,7 +625,7 @@ function ExpandedImages({ images, issueHref }: { images: AttentionDetailImage[];
             src={src}
             alt={img.alt ?? ""}
             loading="lazy"
-            className="h-32 w-44 rounded-md border border-border bg-muted object-cover shadow-sm"
+            className="h-32 w-44 rounded-md border border-border bg-muted object-cover"
           />
         );
         return issueHref ? (

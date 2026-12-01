@@ -57,7 +57,7 @@ export function ProjectWorkspaceSummaryCard({
   const actionKey = `${summary.key}:${hasRunningServices ? "stop" : "start"}`;
 
   return (
-    <div className="rounded-lg border border-border bg-background p-4 shadow-sm sm:p-5">
+    <div className="rounded-lg border border-border bg-background p-4 sm:p-5">
       <div className="flex flex-col gap-4">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
           <div className="min-w-0 space-y-2">
@@ -73,14 +73,14 @@ export function ProjectWorkspaceSummaryCard({
                   className={cn(
                     "gap-1.5 px-2.5 py-1",
                     hasRunningServices
-                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                      ? "border-(--rf-done)/30 bg-(--rf-done-bg) text-(--rf-done)"
                       : "border-border/70 bg-background text-muted-foreground",
                   )}
                 >
                   <span
                     className={cn(
                       "h-1.5 w-1.5 rounded-full",
-                      hasRunningServices ? "bg-emerald-500" : "bg-muted-foreground/40",
+                      hasRunningServices ? "bg-(--rf-done)" : "bg-muted-foreground/40",
                     )}
                   />
                   {summary.runningServiceCount}/{summary.serviceCount} services
@@ -220,7 +220,7 @@ export function ProjectWorkspaceSummaryCard({
                     className={cn(
                       "break-all font-mono text-xs hover:underline",
                       summary.primaryServiceUrlRunning
-                        ? "text-emerald-700 hover:text-emerald-800 dark:text-emerald-300 dark:hover:text-emerald-200"
+                        ? "text-(--rf-done) hover:text-(--rf-done) dark:hover:text-(--rf-done)"
                         : "text-foreground",
                     )}
                   >

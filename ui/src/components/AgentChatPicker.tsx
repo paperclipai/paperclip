@@ -100,11 +100,11 @@ function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, 
                   keywords={[agent.name, agent.title ?? "", agent.role]}
                   onSelect={() => { void selectAgent(agent); }}
                   disabled={openingId !== null}
-                  className="gap-3 px-3 py-3"
+                  className="gap-2.5 px-3 py-1.5"
                 >
-                  {renderAgentIcon ? renderAgentIcon(agent) : <AgentAvatar agent={agent} size={32} />}
-                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                    <span className="truncate font-medium">{agent.name}</span>
+                  {renderAgentIcon ? renderAgentIcon(agent) : <AgentAvatar agent={agent} size={20} />}
+                  <span className="flex min-w-0 flex-1 items-baseline gap-2">
+                    <span className="truncate">{agent.name}</span>
                     <span className="truncate text-xs text-muted-foreground">{agent.title ?? agent.role}</span>
                   </span>
                   {unreadCount > 0 && <Badge variant="ghost" aria-label={`${unreadCount} unread ${unreadCount === 1 ? "message" : "messages"} from ${agent.name}`} className="shrink-0 bg-primary font-mono tabular-nums text-primary-foreground">{unreadCount}</Badge>}

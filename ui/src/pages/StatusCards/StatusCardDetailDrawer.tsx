@@ -341,7 +341,7 @@ export function StatusCardDetailDrawer({
                     {setupRunning ? (
                       <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
                     ) : (
-                      <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-(--rf-held)" />
                     )}
                     {setupRunning
                       ? "Setting up — the first summary is generated automatically once this finishes."

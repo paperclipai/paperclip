@@ -100,7 +100,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
     trigger={pickerTrigger}
     unreadMessageCounts={unreadMessageCounts}
     existingChatAgentIds={existingChatAgentIds ?? agents.map(agent => agent.id)} loading={loading} error={error} onRetry={onRetry}
-    renderAgentIcon={agent => <AgentAvatar agent={agent} size={32} />}
+    renderAgentIcon={agent => <AgentAvatar agent={agent} size={20} />}
     onSelect={async (agent, signal) => {
       if (onAddChat) await onAddChat(agent, signal);
       else if (onSelect) await onSelect(agent, signal);
@@ -145,7 +145,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
         <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
         <Input ref={searchRef} aria-label="Search chats" placeholder="Search chats" value={search} onChange={event => setSearch(event.target.value)}
           onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setSearch(""); } }}
-          className="h-9 pl-8 pr-8 text-xs md:text-xs" />
+          className="h-8 pl-8 pr-8 text-sm md:text-sm" />
         {search && <Button variant="ghost" size="icon-xs" aria-label="Clear search" className="absolute right-1 top-1/2 -translate-y-1/2" onClick={focusSearch}><X className="size-3" /></Button>}
       </div>
     </div>
@@ -157,11 +157,11 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
         <Button variant="outline" size="sm" onClick={onRetryHistory}>Retry chat history</Button>
       </div>}
       {error ? <div role="alert" className="flex flex-col items-start gap-2 px-2 py-6"><p className="text-sm">Couldn’t load your chats.</p><Button variant="outline" size="sm" onClick={onRetry}>Try again</Button></div> : loading ? <div aria-hidden="true" className="flex flex-col gap-1">
-        {[0, 1, 2, 3].map(index => <div key={index} className="flex items-center gap-3 rounded-md px-2 py-3 motion-safe:animate-pulse">
-          <div className="size-8 shrink-0 rounded-lg bg-muted" />
-          <div className="flex flex-1 flex-col gap-2"><div className="h-3 w-2/3 rounded-sm bg-muted" /><div className="h-2 w-full rounded-sm bg-muted" /></div>
+        {[0, 1, 2, 3].map(index => <div key={index} className="flex items-center gap-2.5 rounded-md px-2.5 py-1.5 motion-safe:animate-pulse">
+          <div className="size-5 shrink-0 rounded-full bg-muted" />
+          <div className="h-3 w-2/3 rounded-sm bg-muted" />
         </div>)}
-      </div> : visible.length ? <nav aria-label="Agent conversations" className="flex flex-col gap-1">
+      </div> : visible.length ? <nav aria-label="Agent conversations" className="flex flex-col gap-px">
         <SortablePinnedList keys={visiblePinnedIds} onReorder={onReorderPins}>
         {visible.map(agent => {
           const unreadCount = unreadMessageCounts?.get(agent.id) ?? 0;
@@ -171,18 +171,18 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
           aria-current={activeId === agent.id ? "page" : undefined}
           title={`${agent.name}${agent.title ? ` · ${agent.title}` : ""}`}
           onClick={event => { if (onSelect) { event.preventDefault(); onSelect(agent); } }}
-          className={cn("agent-contact-row flex min-w-0 items-center gap-3 rounded-md px-2.5 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring", renderAgentAction && hasUnread && "pr-12", canReorder && "pr-20", activeId === agent.id ? "bg-accent text-accent-foreground" : "group-hover/agent-pin:bg-accent/60 group-focus-within/agent-pin:bg-accent/60")}>
-          <AgentAvatar agent={agent} size={40} />
-          <span className="agent-pin-text flex min-w-0 flex-1 flex-col gap-0.5">
-            <span className="truncate text-sm font-medium">{agent.name}</span>
-            <span className="truncate text-xs text-muted-foreground">{agent.status === "terminated" ? "Terminated" : agent.title ?? agent.role}</span>
+          className={cn("agent-contact-row flex min-w-0 items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring", renderAgentAction && hasUnread && "pr-10", canReorder && "pr-14", activeId === agent.id ? "bg-accent text-accent-foreground" : "group-hover/agent-pin:bg-accent/60 group-focus-within/agent-pin:bg-accent/60")}>
+          <AgentAvatar agent={agent} size={20} />
+          <span className="agent-pin-text flex min-w-0 flex-1 items-baseline gap-2">
+            <span className="truncate text-sm">{agent.name}</span>
+            {agent.status === "terminated" ? <span className="shrink-0 text-xs text-muted-foreground">Terminated</span> : null}
           </span>
           {unreadCount > 0 ? <Badge variant="ghost" aria-label={`${unreadCount} unread ${unreadCount === 1 ? "message" : "messages"} from ${agent.name}`} className="shrink-0 bg-primary font-mono tabular-nums text-primary-foreground">{unreadCount}</Badge>
             : unreadIds.has(agent.id) && <span role="img" aria-label={`Unread messages from ${agent.name}`} className="size-2 shrink-0 rounded-full bg-primary" />}
         </Link>{renderAgentAction?.(agent)}</>;
           return <SortablePinnedRow key={agent.id} id={agent.id} label={agent.name} disabled={!canReorder} className={contactRowClassName}
             data-selected={activeId === agent.id || undefined} data-has-unread={hasUnread || undefined}
-            handleClassName="agent-chat-pin right-2 size-8 focus-visible:outline-none group-hover/agent-pin:opacity-100 group-focus-within/agent-pin:opacity-100" handleIconClassName="size-4">{content}</SortablePinnedRow>;
+            handleClassName="agent-chat-pin right-1.5 size-6 focus-visible:outline-none group-hover/agent-pin:opacity-100 group-focus-within/agent-pin:opacity-100" handleIconClassName="size-4">{content}</SortablePinnedRow>;
         })}
         </SortablePinnedList>
       </nav> : !agents.length && (historyLoading || historyError) ? null : <div className="flex flex-col items-start gap-2 px-2 py-6">
@@ -192,9 +192,9 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
         {agents.length > 0 && <Button variant="outline" size="sm" onClick={focusSearch}>Clear search</Button>}
       </div>}
       {onCreateAgent && !loading && !error && <button type="button" onClick={onCreateAgent}
-        className="flex min-w-0 items-center gap-3 rounded-md px-2.5 py-3 text-left hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-        <span aria-hidden className="flex size-10 shrink-0 items-center justify-center"><span className="agent-contact-create flex size-8 items-center justify-center bg-muted"><Plus className="size-5 text-foreground" /></span></span>
-        <span className="text-sm font-medium">Create a new agent</span>
+        className="flex min-w-0 items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-muted-foreground hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+        <span aria-hidden className="flex size-5 shrink-0 items-center justify-center"><Plus className="size-4" /></span>
+        <span className="text-sm">Create a new agent</span>
       </button>}
     </div>
     {onBrowse && <div className="shrink-0 px-3 py-4">

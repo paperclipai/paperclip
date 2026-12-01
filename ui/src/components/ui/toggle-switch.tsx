@@ -55,7 +55,7 @@ export const ToggleSwitch = React.forwardRef<
       >
         <span
           className={cn(
-            "pointer-events-none inline-block rounded-full bg-background shadow-sm transition-transform not-dark:bg-clip-padding dark:bg-foreground",
+            "pointer-events-none inline-block rounded-full bg-background transition-transform not-dark:bg-clip-padding dark:bg-foreground",
             isLg ? "h-5 w-7" : "h-4 w-6",
             checked ? "translate-x-4" : "translate-x-0",
           )}

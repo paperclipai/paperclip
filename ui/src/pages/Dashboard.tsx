@@ -335,7 +335,7 @@ export function Dashboard() {
     pausedBanner?.kind === "imported" ? pausedBanner.pausedImportedAgentIds.length : 0;
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
       {pausedBanner?.kind === "imported" ? (
         <InlineBanner
           tone="warning"
@@ -370,7 +370,7 @@ export function Dashboard() {
       ) : null}
 
       {hasNoAgents && (
-        <div className="flex min-h-12 items-center justify-between gap-3 border-y border-border py-2">
+        <div className="flex min-h-12 items-center justify-between gap-3 rounded-xl border border-border px-4 py-3">
           <div className="flex items-center gap-2.5">
             <Bot className="h-4 w-4 text-(--rf-held) shrink-0" aria-hidden="true" />
             <p className="text-sm text-foreground">
@@ -379,7 +379,7 @@ export function Dashboard() {
           </div>
           <button
             onClick={() => openOnboarding({ initialStep: 3, companyId: selectedCompanyId! })}
-            className="inline-flex h-10 shrink-0 items-center rounded-lg border border-input px-3 text-sm font-medium text-foreground transition-colors hover:bg-accent"
+            className="inline-flex h-8 shrink-0 items-center rounded-lg border border-input px-3 text-sm font-medium text-foreground transition-colors hover:bg-accent"
           >
             Create one here
           </button>
@@ -391,7 +391,7 @@ export function Dashboard() {
       {data && (
         <>
           {data.budgets.activeIncidents > 0 ? (
-            <div className="flex min-h-12 items-start justify-between gap-3 border-y border-border py-3">
+            <div className="flex min-h-12 items-start justify-between gap-3 rounded-xl border border-(--rf-failed)/50 bg-(--rf-failed-bg) px-4 py-3">
               <div className="flex items-start gap-2.5">
                 <PauseCircle className="mt-0.5 h-4 w-4 shrink-0 text-(--rf-failed)" aria-hidden="true" />
                 <div>
@@ -403,13 +403,13 @@ export function Dashboard() {
                   </p>
                 </div>
               </div>
-              <Link to="/costs" className="inline-flex h-10 shrink-0 items-center rounded-lg border border-input px-3 text-sm font-medium text-foreground no-underline transition-colors hover:bg-accent">
+              <Link to="/costs" className="inline-flex h-8 shrink-0 items-center rounded-lg border border-input px-3 text-sm font-medium text-foreground no-underline transition-colors hover:bg-accent">
                 Open budgets
               </Link>
             </div>
           ) : null}
 
-          <div className={cn("grid auto-rows-fr grid-cols-2 items-stretch xl:grid-cols-4", designSandbox ? "gap-4" : "gap-0 divide-x divide-border border-y border-border")}>
+          <div className={cn("grid auto-rows-fr grid-cols-2 items-stretch xl:grid-cols-4", designSandbox ? "gap-4" : "gap-3")}>
             <MetricCard
               appearance={designSandbox ? "card" : "plain"}
               icon={Bot}
@@ -492,17 +492,17 @@ export function Dashboard() {
             context={{ companyId: selectedCompanyId }}
             className="grid gap-4 md:grid-cols-2"
             // design-allow(card-pattern): class-string prop consumed by the plugin outlet; a component can't be passed here (C5a Run 3)
-            itemClassName="rounded-lg border bg-card p-4 shadow-sm"
+            itemClassName="rounded-lg border bg-card p-4"
           />
 
-          <div className="grid md:grid-cols-2 gap-8">
+          <div className="grid items-start gap-4 md:grid-cols-2">
             {/* Recent Activity */}
             {recentActivity.length > 0 && (
-              <div className="min-w-0">
-                <h3 className="border-b border-border pb-3 text-sm font-semibold text-foreground">
+              <div className="flex min-w-0 flex-col overflow-clip rounded-xl border border-border">
+                <h3 className="px-4 py-3 text-sm font-semibold text-foreground">
                   Recent activity
                 </h3>
-                <div className="@container divide-y divide-border">
+                <div className="@container divide-y divide-border border-t border-border [&>*]:px-4">
                   {designSandbox ? <ActivityList events={recentActivity} agentMap={agentMap} userProfileMap={userProfileMap} entityNameMap={entityNameMap} entityTitleMap={entityTitleMap} rowClassName={event => animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined} /> : recentActivity.map((event) => (
                     <ActivityRow
                       key={event.id}
@@ -519,18 +519,18 @@ export function Dashboard() {
             )}
 
             {/* Recent Tasks */}
-            <div className="min-w-0">
-              <h3 className="border-b border-border pb-3 text-sm font-semibold text-foreground">
+            <div className="flex min-w-0 flex-col self-start overflow-clip rounded-xl border border-border">
+              <h3 className="px-4 py-3 text-sm font-semibold text-foreground">
                 Recent tasks
               </h3>
               {recentIssues.length === 0 ? (
-                <div className="py-3">
+                <div className="border-t border-border px-4 py-3">
                   <p className="text-sm text-muted-foreground">No tasks yet.</p>
                 </div>
               ) : (
                 designSandbox ? <div>
                   <TaskSummaryList issues={recentIssues.slice(0, 10)} />
-                </div> : <div className="@container divide-y divide-border">
+                </div> : <div className="@container divide-y divide-border border-t border-border [&>*]:px-4">
                   {recentIssues.slice(0, 10).map((issue) => (
                     <Link
                       key={issue.id}

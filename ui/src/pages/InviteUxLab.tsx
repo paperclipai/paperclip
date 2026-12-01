@@ -144,9 +144,9 @@ function StatusCard({
 }) {
   const toneClassName = {
     default: "border-border/70 bg-background/85",
-    warn: "border-amber-400/40 bg-amber-500/[0.08]",
-    success: "border-emerald-400/40 bg-emerald-500/[0.08]",
-    error: "border-rose-400/40 bg-rose-500/[0.08]",
+    warn: "border-(--rf-held)/40 bg-amber-500/[0.08]",
+    success: "border-(--rf-done)/40 bg-emerald-500/[0.08]",
+    error: "border-(--rf-failed)/40 bg-rose-500/[0.08]",
   }[tone];
 
   return (
@@ -217,14 +217,14 @@ function InviteSummaryPanel({
       </div>
 
       {inviteMessage ? (
-        <div className="border border-amber-500/40 bg-amber-500/10 p-4">
-  <div className="text-xs text-amber-200/80">Message from inviter</div>
-          <p className="mt-2 text-sm leading-6 text-amber-50">{inviteMessage}</p>
+        <div className="border border-(--rf-held)/40 bg-(--rf-held-bg) p-4">
+  <div className="text-xs text-(--rf-held)">Message from inviter</div>
+          <p className="mt-2 text-sm leading-6 text-(--rf-held)">{inviteMessage}</p>
         </div>
       ) : null}
 
       {signedInLabel ? (
-        <div className="border border-emerald-500/40 bg-emerald-500/10 p-4 text-sm text-emerald-50">
+        <div className="border border-(--rf-done)/40 bg-(--rf-done-bg) p-4 text-sm text-(--rf-done)">
           Signed in as <span className="font-medium">{signedInLabel}</span>.
         </div>
       ) : null}
@@ -304,7 +304,7 @@ function InlineAuthPreview({
           <input name="password" type="password" className={fieldClassName} defaultValue="supersecret" readOnly />
         </label>
         {feedback ? (
-          <p className={cn("text-xs", feedback.tone === "info" ? "text-amber-300" : "text-red-400")}>
+          <p className={cn("text-xs", feedback.tone === "info" ? "text-(--rf-held)" : "text-(--rf-failed)")}>
             {feedback.text}
           </p>
         ) : null}
@@ -380,7 +380,7 @@ function AcceptInvitePreview({
               : "This will grant or complete your access to Acme Robotics."}
         </p>
       </div>
-      {error ? <p className="text-xs text-red-400">{error}</p> : null}
+      {error ? <p className="text-xs text-(--rf-failed)">{error}</p> : null}
       {autoAccept ? (
         <div className="text-sm text-zinc-400">Submitting request...</div>
       ) : (
@@ -511,7 +511,7 @@ function AuthScreenPreview({ mode, error }: { mode: "sign_in" | "sign_up"; error
         </div>
         <div className="hidden min-h-(--sz-420px) items-center justify-center bg-[radial-gradient(circle_at_top,rgba(8,145,178,0.18),transparent_48%),linear-gradient(180deg,rgba(15,23,42,0.96),rgba(2,6,23,1))] px-8 py-10 md:flex">
           <div className="max-w-sm space-y-4 text-zinc-200">
-  <div className="inline-flex items-center gap-2 rounded-full border border-cyan-400/30 bg-cyan-500/[0.08] px-3 py-1 text-(length:--text-nano) text-cyan-200">
+  <div className="inline-flex items-center gap-2 rounded-full border border-(--rf-live)/30 bg-cyan-500/[0.08] px-3 py-1 text-(length:--text-nano) text-(--rf-live)">
               Auth preview
             </div>
             <div className="text-2xl font-semibold">Side-by-side signup styling review</div>
@@ -683,7 +683,7 @@ function CompanyInvitesPreview() {
                 No invites have been created for this organization yet.
               </div>
             </div>
-            <div className="rounded-2xl border border-rose-400/40 bg-rose-500/[0.07] p-4">
+            <div className="rounded-2xl border border-(--rf-failed)/40 bg-rose-500/[0.07] p-4">
               <div className="text-sm font-medium text-foreground">Permission error</div>
               <div className="mt-2 text-sm text-muted-foreground">
                 You do not have permission to manage organization invites.
@@ -702,7 +702,7 @@ export function InviteUxLab() {
       <div className="overflow-hidden rounded-(--rad-32) border border-border/70 bg-[linear-gradient(135deg,rgba(8,145,178,0.10),transparent_28%),linear-gradient(180deg,rgba(245,158,11,0.10),transparent_44%),var(--background)] shadow-[0_30px_80px_rgba(15,23,42,0.10)]">
         <div className="grid gap-6 lg:grid-cols-(--gtc-39)">
           <div className="p-6 sm:p-7">
-  <div className="inline-flex items-center gap-2 rounded-full border border-cyan-500/25 bg-cyan-500/[0.08] px-3 py-1 text-(length:--text-nano) font-semibold text-cyan-700 dark:text-cyan-300">
+  <div className="inline-flex items-center gap-2 rounded-full border border-(--rf-live)/25 bg-cyan-500/[0.08] px-3 py-1 text-(length:--text-nano) font-semibold text-(--rf-live)">
               <FlaskConical className="h-3.5 w-3.5" />
               Invite UX Lab
             </div>

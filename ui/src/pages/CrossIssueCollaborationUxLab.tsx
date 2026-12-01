@@ -31,7 +31,7 @@ function LabSection({
   columns?: 1 | 2;
 }) {
   return (
-    <section className="rounded-2xl border border-border/70 bg-background/85 p-5 shadow-sm">
+    <section className="rounded-2xl border border-border/70 bg-background/85 p-5">
       <div className="mb-4">
   <div className="text-(length:--text-micro) font-semibold text-muted-foreground">
           {index}
@@ -251,7 +251,7 @@ export function CrossIssueCollaborationUxLab() {
         >
           <Frame label="Before — what the incident actually saw">
             <div className="text-xs">
-              <span className="text-red-600 dark:text-red-400">
+              <span className="text-(--rf-failed)">
                 403 Forbidden: Issue is outside this actor&apos;s authorization boundary
               </span>
               <p className="mt-1 text-muted-foreground">

@@ -25,9 +25,9 @@ export function AgentPanel({
   children: ReactNode;
 } & Omit<HTMLAttributes<HTMLElement>, "title">) {
   return (
-    <section data-agent-tile="" className={cn("flex min-w-0 flex-col rounded-lg bg-(--agent-detail-tile)", className)} {...rest}>
+    <section data-agent-tile="" className={cn("flex min-w-0 flex-col border-t border-border", className)} {...rest}>
       {title ? (
-        <header className={cn("flex items-center justify-between gap-3 px-(--agent-detail-module-inset) pt-(--agent-detail-module-inset) pb-3", headerClassName)}>
+        <header className={cn("flex items-center justify-between gap-3 px-(--agent-detail-module-inset) pt-3 pb-3", headerClassName)}>
           <h3 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-foreground">{title}</h3>
           <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
             {meta}
@@ -62,7 +62,6 @@ export function AgentTextLink({ children, onClick }: { children: ReactNode; onCl
 }
 
 export function AgentMetricTile({
-  icon: Icon,
   value,
   label,
   description,
@@ -77,14 +76,12 @@ export function AgentMetricTile({
   return (
     <Link
       to={to}
-      className="flex min-h-(--agent-detail-tile-min-h) min-w-0 flex-col rounded-lg bg-(--agent-detail-tile) p-(--agent-detail-module-inset) text-left no-underline transition-colors outline-none hover:bg-(--agent-detail-tile-hover) focus-visible:ring-2 focus-visible:ring-ring"
+      className="flex min-h-(--agent-detail-tile-min-h) min-w-0 flex-col border-t border-border px-(--agent-detail-module-inset) py-3 text-left no-underline transition-colors outline-none hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-ring"
     >
-      <span className="flex items-center justify-between gap-3">
-        <span className="text-3xl font-semibold tracking-tight tabular-nums text-foreground">{value}</span>
-        <Icon className="size-5 shrink-0 text-muted-foreground" aria-hidden />
-      </span>
-      <span className="mt-1 text-sm text-muted-foreground">{label}</span>
-      <span className="mt-1.5 text-xs text-muted-foreground/70">{description}</span>
+      {/* Label, value, meaning. The icon prop stays for callers but is not drawn. */}
+      <span className="text-xs font-medium text-muted-foreground">{label}</span>
+      <span className="mt-2 text-3xl font-semibold tracking-tight tabular-nums text-foreground">{value}</span>
+      <span className="mt-2 text-xs tabular-nums text-muted-foreground">{description}</span>
     </Link>
   );
 }

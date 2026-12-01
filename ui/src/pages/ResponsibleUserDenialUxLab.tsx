@@ -19,7 +19,7 @@ function LabSection({
   children: ReactNode;
 }) {
   return (
-    <section className="rounded-2xl border border-border/70 bg-background/85 p-5 shadow-sm">
+    <section className="rounded-2xl border border-border/70 bg-background/85 p-5">
       <div className="mb-4">
         <h2 className="text-base font-semibold text-foreground">{title}</h2>
         <p className="mt-1 text-sm text-muted-foreground">{description}</p>
@@ -146,7 +146,7 @@ export function ResponsibleUserDenialUxLab() {
         >
           <BeforeAfter label="Before — generic failure text">
             <div className="text-xs">
-              <span className="text-red-600 dark:text-red-400">
+              <span className="text-(--rf-failed)">
                 Forbidden: action not permitted
               </span>
               <span className="ml-1 text-muted-foreground">(RESPONSIBLE_USER_UNAUTHORIZED)</span>
@@ -166,7 +166,7 @@ export function ResponsibleUserDenialUxLab() {
         >
           <BeforeAfter label="Agent-lacks-permission failure">
             <div className="text-xs">
-              <span className="text-red-600 dark:text-red-400">
+              <span className="text-(--rf-failed)">
                 Forbidden: agent is not permitted to perform this action
               </span>
               <span className="ml-1 text-muted-foreground">(deny_missing_membership)</span>
@@ -185,7 +185,7 @@ export function ResponsibleUserDenialUxLab() {
         >
           <BeforeAfter label="Before — generic failure text">
             <div className="text-xs">
-              <span className="text-red-600 dark:text-red-400">
+              <span className="text-(--rf-failed)">
                 Forbidden: responsible user unavailable
               </span>
               <span className="ml-1 text-muted-foreground">(RESPONSIBLE_USER_UNAVAILABLE)</span>

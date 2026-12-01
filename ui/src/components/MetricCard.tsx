@@ -18,19 +18,19 @@ export function MetricCard({ value, label, description, to, onClick, appearance 
   const isClickable = !!(to || onClick);
 
   const content = (
-    // Label, then the number, then what it means. The icon prop is kept for
-    // callers but not drawn: it repeated the label and carried no meaning.
-    <div className="min-w-0">
-      <p className="text-xs font-medium text-muted-foreground">{label}</p>
-      <p className="mt-2 text-2xl sm:text-3xl font-semibold tracking-tight tabular-nums text-foreground">
+    // The number first, then what it counts, then what it means. The icon prop
+    // is kept for callers but not drawn: it repeated the label.
+    <div className="flex min-w-0 flex-col gap-1">
+      <p className="text-3xl font-semibold leading-tight tracking-tight tabular-nums text-foreground">
         {value}
       </p>
+      <p className="text-sm text-muted-foreground">{label}</p>
       {description && (
-        <div className="mt-2 hidden text-xs tabular-nums text-muted-foreground sm:block">{description}</div>
+        <div className="hidden text-xs tabular-nums text-(--rf-ink-3) sm:block">{description}</div>
       )}
     </div>
   );
-  const surfaceClassName = `h-full px-4 py-4 sm:px-5 sm:py-5 transition-colors${isClickable ?" hover:bg-accent/40 cursor-pointer" : ""}`;
+  const surfaceClassName = `h-full rounded-xl border border-border px-5 py-4 transition-colors${isClickable ? " hover:bg-accent cursor-pointer" : ""}`;
   const inner = appearance === "card"
     ? <Card elevation="low" className={surfaceClassName}>{content}</Card>
     : <div className={surfaceClassName}>{content}</div>;

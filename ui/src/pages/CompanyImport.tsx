@@ -132,10 +132,10 @@ function ensureMarkdownPath(p: string): string {
 }
 
 const ACTION_COLORS: Record<string, string> = {
-  create: "text-emerald-500 border-emerald-500/30",
-  update: "text-amber-500 border-amber-500/30",
-  overwrite: "text-red-500 border-red-500/30",
-  replace: "text-red-500 border-red-500/30",
+  create: "text-(--rf-done) border-(--rf-done)/30",
+  update: "text-(--rf-held) border-(--rf-held)/30",
+  overwrite: "text-(--rf-failed) border-(--rf-failed)/30",
+  replace: "text-(--rf-failed) border-(--rf-failed)/30",
   skip: "text-muted-foreground border-border",
   none: "text-muted-foreground border-border",
 };
@@ -191,7 +191,7 @@ function renderImportFileExtra(node: FileTreeNode, checked: boolean, renameMap: 
   return (
     <span className="inline-flex items-center gap-1.5 shrink-0">
       {renamedTo && checked && (
-        <span className="text-(length:--text-nano) text-cyan-500 font-mono truncate max-w-(--sz-7rem)" title={renamedTo}>
+        <span className="text-(length:--text-nano) text-(--rf-live) font-mono truncate max-w-(--sz-7rem)" title={renamedTo}>
           &rarr; {renamedTo}
         </span>
       )}
@@ -250,7 +250,7 @@ function ImportPreviewPane({
           <div className="min-w-0 flex items-center gap-2">
             <span className="truncate font-mono text-sm">{selectedFile}</span>
             {renamedTo && (
-              <span className="shrink-0 font-mono text-sm text-cyan-500">
+              <span className="shrink-0 font-mono text-sm text-(--rf-live)">
                 &rarr; {renamedTo}
               </span>
             )}
@@ -479,7 +479,7 @@ function ConflictResolutionList({
                 className={cn(
                   "flex items-center gap-3 px-4 py-2.5 text-sm",
                   isSkipped && "opacity-40",
-                  isConfirmed && !isSkipped && "bg-emerald-500/5",
+                  isConfirmed && !isSkipped && "bg-(--rf-done-bg)",
                 )}
               >
                 {/* Skip button on the left */}
@@ -501,8 +501,8 @@ function ConflictResolutionList({
                   isSkipped
                     ? "text-muted-foreground border-border"
                     : isConfirmed
-                      ? "text-emerald-500 border-emerald-500/30"
-                      : "text-amber-500 border-amber-500/30",
+                      ? "text-(--rf-done) border-(--rf-done)/30"
+                      : "text-(--rf-held) border-(--rf-held)/30",
                 )}>
                   {item.kind}
                 </Badge>
@@ -518,7 +518,7 @@ function ConflictResolutionList({
                   <>
                     <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground" />
                     {isConfirmed ? (
-                      <span className="min-w-0 flex-1 font-mono text-xs text-emerald-500">
+                      <span className="min-w-0 flex-1 font-mono text-xs text-(--rf-done)">
                         {currentName}
                       </span>
                     ) : (
@@ -538,7 +538,7 @@ function ConflictResolutionList({
                     className={cn(
                       "ml-auto shrink-0 rounded-md border px-2.5 py-1 text-xs transition-colors inline-flex items-center gap-1.5",
                       isConfirmed
-                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-500"
+                        ? "border-(--rf-done)/30 bg-(--rf-done-bg) text-(--rf-done)"
                         : "border-border text-muted-foreground hover:bg-accent/50",
                     )}
                     onClick={() => onToggleConfirm(item.slug)}
@@ -696,7 +696,7 @@ function AdapterPickerList({
                 <div className="flex items-center gap-3 px-4 py-2.5 text-sm">
                   <Badge variant="outline" className={cn(
   "text-(length:--text-nano)",
-                    "text-blue-500 border-blue-500/30",
+                    "text-(--rf-live) border-(--rf-live)/30",
                   )}>
                     agent
                   </Badge>
@@ -735,8 +735,8 @@ function AdapterPickerList({
                   </button>
                 </div>
                 {agent.fallbackAdapterType && (
-                  <div className="mx-4 mb-2.5 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2">
-                    <p className="text-xs text-amber-500">
+                  <div className="mx-4 mb-2.5 rounded-md border border-(--rf-held)/30 bg-(--rf-held-bg) px-3 py-2">
+                    <p className="text-xs text-(--rf-held)">
                       source adapter {agent.adapterChoice === "openai_dot" ? "OpenAI Dot" : agent.adapterChoice === "muse" ? "Muse — Personal agent" : agent.adapterType} is not installed here — this agent
                       will use {adapterLabels[selectedType] ?? getAdapterLabel(selectedType)}
                     </p>
@@ -1923,9 +1923,9 @@ export function CompanyImport() {
         )}
 
         {result.warnings.length > 0 && (
-          <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-4 py-3">
+          <div className="rounded-md border border-(--rf-held)/30 bg-(--rf-held-bg) px-4 py-3">
             {result.warnings.map((w) => (
-              <div key={w} className="text-xs text-amber-500">{w}</div>
+              <div key={w} className="text-xs text-(--rf-held)">{w}</div>
             ))}
           </div>
         )}
@@ -1952,14 +1952,14 @@ export function CompanyImport() {
                     <Badge variant="outline" className={cn(
   "text-(length:--text-nano)",
                       item.kind === "agent"
-                        ? "text-blue-500 border-blue-500/30"
-                        : "text-purple-500 border-purple-500/30",
+                        ? "text-(--rf-live) border-(--rf-live)/30"
+                        : "text-(--rf-ink-2) border-(--rf-hairline-strong)",
                     )}>
                       {item.kind}
                     </Badge>
                     <span className="min-w-0 flex-1 truncate">{item.name}</span>
                     {isActivated ? (
-                      <span className="shrink-0 text-xs text-emerald-500">activated</span>
+                      <span className="shrink-0 text-xs text-(--rf-done)">activated</span>
                     ) : failure ? (
                       <span className="shrink-0 text-xs text-destructive">failed: {failure}</span>
                     ) : (
@@ -2235,7 +2235,7 @@ export function CompanyImport() {
                 {selectedCount} / {totalFiles} file{totalFiles === 1 ? "" : "s"} selected
               </span>
               {conflicts.length > 0 && (
-                <span className="text-amber-500">
+                <span className="text-(--rf-held)">
                   {conflicts.length} conflict{conflicts.length === 1 ? "" : "s"}
                 </span>
               )}
@@ -2318,9 +2318,9 @@ export function CompanyImport() {
 
           {/* Warnings */}
           {importPreview.warnings.length > 0 && (
-            <div className="mx-5 mt-3 rounded-md border border-amber-500/30 bg-amber-500/5 px-4 py-3">
+            <div className="mx-5 mt-3 rounded-md border border-(--rf-held)/30 bg-(--rf-held-bg) px-4 py-3">
               {importPreview.warnings.map((w) => (
-                <div key={w} className="text-xs text-amber-500">{w}</div>
+                <div key={w} className="text-xs text-(--rf-held)">{w}</div>
               ))}
             </div>
           )}

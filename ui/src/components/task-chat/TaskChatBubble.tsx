@@ -101,7 +101,7 @@ export function TaskChatAgentIdentity({
   const taskAgents = useContext(TaskTranscriptAgents);
   const identity = (
     <>
-      <span data-testid="task-chat-agent-avatar"><AgentAvatar agent={agent} name={agentName} size={24} /></span>
+      <span data-testid="task-chat-agent-avatar"><AgentAvatar agent={agent} name={agentName} size={20} /></span>
       <span className="text-sm font-semibold text-foreground">{agentName}</span>
     </>
   );
@@ -286,7 +286,7 @@ function TaskChatBubbleContent({
       </Link>}
       {isHuman && !item.isCurrentUser && item.authorName ? (
         <span className="px-1 text-sm font-semibold text-foreground" data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
-          <Identity name={item.authorName} avatarUrl={paperclipHumanAvatarUrl(item.authorAvatarUrl)} size="default" className="gap-2" />
+          <Identity name={item.authorName} avatarUrl={paperclipHumanAvatarUrl(item.authorAvatarUrl)} size="sm" className="gap-2" />
         </span>
       ) : null}
       {!isHuman && item.authorName && !hideAgentIdentity ? (
@@ -308,18 +308,11 @@ function TaskChatBubbleContent({
           className={cn(
             "min-w-0 max-w-full break-words py-2 text-sm",
             isOwnMessage
-              ? "max-w-(--pct-85) rounded-2xl rounded-br-sm bg-(--liveness-blue) px-3.5 text-white"
+              ? "max-w-(--pct-85) rounded-xl bg-(--rf-raised) px-3 text-foreground"
               : "w-full bg-transparent px-1 text-foreground",
           )}
         >
           <MarkdownBody
-            // The own-message bubble sits on the solid --liveness-blue accent, so the
-            // prose body text must follow the bubble's `text-white` rather than
-            // the default light-mode prose color (which reads as black on blue).
-            // `paperclip-markdown-on-accent` flips prose tokens to currentColor
-            // (== inherited white) in both themes; dark mode was already correct
-            // only because `prose-invert` happened to lighten the text.
-            className={isOwnMessage ? "paperclip-markdown-on-accent" : undefined}
             softBreaks
             linkIssueReferences
             onImageClick={openImage}
@@ -419,10 +412,10 @@ function TaskChatBubbleContent({
       ) : null}
       {!isHuman && item.verificationCaveats?.length ? (
         <div
-          className="mx-1 w-(--sz-calc-7) rounded-md border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs"
+          className="mx-1 w-(--sz-calc-7) rounded-md border border-(--rf-held)/25 bg-(--rf-held-bg) px-3 py-2 text-xs"
           data-testid="task-chat-verification-caveats"
         >
-          <p className="font-medium text-amber-800 dark:text-amber-200">
+          <p className="font-medium text-(--rf-held)">
             Verification caveat
           </p>
           <ul className="mt-1 space-y-1 text-muted-foreground">

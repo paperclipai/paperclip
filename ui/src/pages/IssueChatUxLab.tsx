@@ -148,7 +148,7 @@ export function IssueChatUxLab() {
       <div className="overflow-hidden rounded-(--rad-32) border border-border/70 bg-[linear-gradient(135deg,rgba(8,145,178,0.10),transparent_28%),linear-gradient(180deg,rgba(245,158,11,0.10),transparent_44%),var(--background)] shadow-[0_30px_80px_rgba(15,23,42,0.10)]">
         <div className="grid gap-6 lg:grid-cols-(--gtc-39)">
           <div className="p-6 sm:p-7">
-  <div className="inline-flex items-center gap-2 rounded-full border border-cyan-500/25 bg-cyan-500/[0.08] px-3 py-1 text-(length:--text-nano) font-semibold text-cyan-700 dark:text-cyan-300">
+  <div className="inline-flex items-center gap-2 rounded-full border border-(--rf-live)/25 bg-cyan-500/[0.08] px-3 py-1 text-(length:--text-nano) font-semibold text-(--rf-live)">
               <FlaskConical className="h-3.5 w-3.5" />
               Chat UX Lab
             </div>
@@ -187,7 +187,7 @@ export function IssueChatUxLab() {
 
           <aside className="border-t border-border/60 bg-background/70 p-6 lg:border-l lg:border-t-0">
   <div className="mb-4 flex items-center gap-2 text-(length:--text-micro) font-semibold text-muted-foreground">
-              <WandSparkles className="h-4 w-4 text-cyan-700 dark:text-cyan-300" />
+              <WandSparkles className="h-4 w-4 text-(--rf-live)" />
               Covered states
             </div>
             <div className="space-y-3">
@@ -254,7 +254,7 @@ export function IssueChatUxLab() {
             <div className="flex items-center gap-2.5 rounded-lg px-1 py-2">
               <span className="inline-flex items-center gap-2 text-sm font-medium text-foreground/80">
                 <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500/70" />
+                  <span className="h-1.5 w-1.5 rounded-full bg-(--rf-done)/70" />
                 </span>
                 Worked
               </span>
@@ -364,7 +364,7 @@ export function IssueChatUxLab() {
           <Card className="gap-4 border-border/70 bg-background/85 py-0">
             <CardHeader className="px-5 pt-5 pb-0">
   <div className="flex items-center gap-2 text-(length:--text-micro) font-semibold text-muted-foreground">
-                <MessagesSquare className="h-4 w-4 text-cyan-700 dark:text-cyan-300" />
+                <MessagesSquare className="h-4 w-4 text-(--rf-live)" />
                 Review checklist
               </div>
               <CardTitle className="text-lg">What to evaluate on this page</CardTitle>
@@ -375,14 +375,14 @@ export function IssueChatUxLab() {
             <CardContent className="space-y-3 px-5 pb-5 pt-0 text-sm text-muted-foreground">
               <div className="rounded-2xl border border-border/70 bg-background/80 px-4 py-3">
                 <div className="mb-1 flex items-center gap-2 font-medium text-foreground">
-                  <Bot className="h-4 w-4 text-cyan-700 dark:text-cyan-300" />
+                  <Bot className="h-4 w-4 text-(--rf-live)" />
                   Message hierarchy
                 </div>
                 Check that user, assistant, and system rows scan differently without feeling like separate products.
               </div>
               <div className="rounded-2xl border border-border/70 bg-background/80 px-4 py-3">
                 <div className="mb-1 flex items-center gap-2 font-medium text-foreground">
-                  <Sparkles className="h-4 w-4 text-cyan-700 dark:text-cyan-300" />
+                  <Sparkles className="h-4 w-4 text-(--rf-live)" />
                   Stream polish
                 </div>
                 Watch the live preview for reasoning density, tool expansion behavior, and queued follow-up readability.

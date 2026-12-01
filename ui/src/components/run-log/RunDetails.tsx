@@ -299,13 +299,13 @@ function workspaceOperationPhaseLabel(phase: WorkspaceOperation["phase"]) {
 function workspaceOperationStatusTone(status: WorkspaceOperation["status"]) {
   switch (status) {
     case "succeeded":
-      return "border-green-500/20 bg-green-500/10 text-green-700 dark:text-green-300";
+      return "border-(--rf-done)/20 bg-(--rf-done-bg) text-(--rf-done)";
     case "failed":
-      return "border-red-500/20 bg-red-500/10 text-red-700 dark:text-red-300";
+      return "border-(--rf-failed)/20 bg-(--rf-failed-bg) text-(--rf-failed)";
     case "running":
-      return "border-blue-500/20 bg-blue-500/10 text-blue-700 dark:text-blue-300";
+      return "border-(--rf-live)/20 bg-(--rf-live-bg) text-(--rf-live)";
     case "skipped":
-      return "border-yellow-500/20 bg-yellow-500/10 text-yellow-700 dark:text-yellow-300";
+      return "border-(--rf-held)/20 bg-(--rf-held-bg) text-(--rf-held)";
     default:
       return "border-border bg-muted/40 text-muted-foreground";
   }
@@ -374,9 +374,9 @@ function WorkspaceOperationLogViewer({
                     className={cn(
                       "shrink-0 w-14",
                       chunk.stream === "stderr"
-                        ? "text-red-600 dark:text-red-300"
+                        ? "text-(--rf-failed)"
                         : chunk.stream === "system"
-                          ? "text-blue-600 dark:text-blue-300"
+                          ? "text-(--rf-live)"
                           : "text-muted-foreground",
                     )}
                   >
@@ -462,8 +462,8 @@ export function WorkspaceOperationsSection({
               )}
               {operation.stderrExcerpt && operation.stderrExcerpt.trim() && (
                 <div>
-                  <div className="mb-1 text-xs text-red-700 dark:text-red-300">stderr excerpt</div>
-                  <pre className={cn("rounded-md bg-red-50 p-2 text-xs whitespace-pre-wrap break-all text-red-800 dark:bg-neutral-950 dark:text-red-100", ANALYTICS_MASK_CLASS)}>
+                  <div className="mb-1 text-xs text-(--rf-failed)">stderr excerpt</div>
+                  <pre className={cn("rounded-md bg-(--rf-failed-bg) p-2 text-xs whitespace-pre-wrap break-all text-(--rf-failed) dark:bg-neutral-950", ANALYTICS_MASK_CLASS)}>
                     {redactPathText(operation.stderrExcerpt, censorUsernameInLogs)}
                   </pre>
                 </div>

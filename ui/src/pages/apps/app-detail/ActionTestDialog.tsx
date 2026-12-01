@@ -205,11 +205,11 @@ export function ActionTestDialog({
 const DECISION_META: Record<ToolConnectionTestDecision, DecisionMeta> = {
   allowed: {
     label: "Allowed",
-    className: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+    className: "border-(--rf-done)/40 bg-(--rf-done-bg) text-(--rf-done)",
   },
   ask_first: {
     label: "Ask first",
-    className: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    className: "border-(--rf-held)/40 bg-(--rf-held-bg) text-(--rf-held)",
   },
   off: {
     label: "Off",
@@ -865,9 +865,9 @@ function AllowedResult({
   const value = outcome.result.result;
   const preview = resultPreview(value);
   return (
-    <div className={cn("rounded-md border border-emerald-500/40 bg-emerald-500/5 p-4", ANALYTICS_MASK_CLASS)}>
+    <div className={cn("rounded-md border border-(--rf-done)/40 bg-(--rf-done-bg) p-4", ANALYTICS_MASK_CLASS)}>
       <div className="flex items-center gap-2">
-        <Check className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+        <Check className="h-4 w-4 text-(--rf-done)" />
         <span className="text-sm font-medium text-foreground">{successHeadline(preview.summary, entry, appName)}</span>
       </div>
       <p className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -1064,9 +1064,9 @@ function ErrorResult({
   const hints = errorHints(toolErrorMessage, error.reasonCode);
   const needsReconnect = isReconnectError(error.reasonCode);
   return (
-    <div className={cn("rounded-md border border-amber-500/40 bg-amber-500/5 p-4", ANALYTICS_MASK_CLASS)}>
+    <div className={cn("rounded-md border border-(--rf-held)/40 bg-(--rf-held-bg) p-4", ANALYTICS_MASK_CLASS)}>
       <div className="flex items-center gap-2">
-        <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+        <AlertTriangle className="h-4 w-4 text-(--rf-held)" />
         <span className="text-sm font-medium text-foreground">It didn't work.</span>
       </div>
       <p className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -1205,9 +1205,9 @@ function AskFirstResult({
   const settled = phase === "denied" || phase === "cancelled" || phase === "expired";
 
   return (
-    <div className="rounded-md border border-amber-500/40 bg-amber-500/5 p-4">
+    <div className="rounded-md border border-(--rf-held)/40 bg-(--rf-held-bg) p-4">
       <div className="flex items-center gap-2">
-        <ShieldQuestion className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+        <ShieldQuestion className="h-4 w-4 text-(--rf-held)" />
         <span className="text-sm font-medium text-foreground">Sent for your OK.</span>
       </div>
       <p className="mt-0.5 text-xs text-muted-foreground">{outcome.agentName} needs your approval before this runs.</p>

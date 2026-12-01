@@ -971,7 +971,7 @@ function IssueChatFallbackThread({
 }) {
   return (
     <div className={cn(variant === "embedded" ? "space-y-3" : "space-y-4")}>
-      <div className="rounded-xl border border-amber-300/60 bg-amber-50/80 px-4 py-3 text-sm text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/20 dark:text-amber-200">
+      <div className="rounded-xl border border-(--rf-held)/60 bg-(--rf-held-bg) px-4 py-3 text-sm text-(--rf-held) dark:border-(--rf-held)/30">
         <div className="flex items-start gap-2">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="space-y-1">
@@ -1182,10 +1182,10 @@ export function SuccessfulRunHandoffCommentCallout({
   return (
     <div
       className={cn(
-        "rounded-md border px-3 py-2.5 text-sm shadow-sm",
+        "rounded-md border px-3 py-2.5 text-sm",
         escalated
-          ? "border-red-500/35 bg-red-500/10 text-red-950 dark:text-red-100"
-          : "border-amber-300/70 bg-amber-50/90 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100",
+          ? "border-(--rf-failed)/35 bg-(--rf-failed-bg) text-(--rf-failed)"
+          : "border-(--rf-held)/70 bg-(--rf-held-bg) text-(--rf-held) dark:border-(--rf-held)/40 dark:bg-(--rf-held-bg)",
       )}
       style={recessed ? { opacity: 0.55 } : undefined}
     >
@@ -1194,8 +1194,8 @@ export function SuccessfulRunHandoffCommentCallout({
           className={cn(
             "mt-1 h-4 w-4 shrink-0",
             escalated
-              ? "text-red-600 dark:text-red-300"
-              : "text-amber-600 dark:text-amber-300",
+              ? "text-(--rf-failed)"
+              : "text-(--rf-held)",
           )}
         />
         <MarkdownBody
@@ -1365,7 +1365,7 @@ function IssueChatChainOfThought({
                 <Loader2 className="h-4 w-4 shrink-0 animate-spin text-muted-foreground" />
               ) : (
                 <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500/70" />
+                  <span className="h-1.5 w-1.5 rounded-full bg-(--rf-done)/70" />
                 </span>
               )}
               {isActive ? (
@@ -2165,7 +2165,7 @@ function IssueChatUserMessage({
           // the bubble points at it (bottom-right for the right-aligned human).
           isCurrentUser ? "rounded-br-(--rad-4)" : "rounded-bl-(--rad-4)",
           queued
-            ? "bg-amber-50/80 dark:bg-amber-500/10"
+            ? "bg-(--rf-held-bg) dark:bg-(--rf-held-bg)"
             : deleted
               ? "bg-muted/50 text-muted-foreground"
               : isCurrentUser
@@ -2180,7 +2180,7 @@ function IssueChatUserMessage({
           <div className="mb-1.5 flex items-center gap-2">
             <Badge
               variant="outline"
-  className="border-amber-400/60 bg-amber-100/70 text-(length:--text-nano) text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/20 dark:text-amber-200"
+  className="border-(--rf-held)/60 bg-(--rf-held-bg) text-(length:--text-nano) text-(--rf-held) dark:border-(--rf-held)/40 dark:bg-(--rf-held-bg)"
             >
               {queueBadgeLabel}
             </Badge>
@@ -2188,7 +2188,7 @@ function IssueChatUserMessage({
               <Button
                 size="sm"
                 variant="outline"
-                className="h-6 border-red-300 px-2 text-(length:--text-micro) text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500/40 dark:text-red-300 dark:hover:bg-red-500/10"
+                className="h-6 border-(--rf-failed)/40 px-2 text-(length:--text-micro) text-(--rf-failed) hover:bg-(--rf-failed-bg) hover:text-(--rf-failed) dark:hover:bg-(--rf-failed-bg)"
                 disabled={isInterruptingQueuedRun}
                 onClick={() => void onInterruptQueued(queueTargetRunId)}
               >
@@ -2199,7 +2199,7 @@ function IssueChatUserMessage({
               <Button
                 size="sm"
                 variant="outline"
-                className="h-6 border-amber-300 px-2 text-(length:--text-micro) text-amber-900 hover:bg-amber-100/80 hover:text-amber-950 dark:border-amber-500/40 dark:text-amber-100 dark:hover:bg-amber-500/10"
+                className="h-6 border-(--rf-held)/40 px-2 text-(length:--text-micro) text-(--rf-held) hover:bg-(--rf-held-bg) hover:text-(--rf-held) dark:hover:bg-(--rf-held-bg)"
                 onClick={() => onCancelQueued(commentId)}
               >
                 Cancel
@@ -2582,8 +2582,8 @@ function IssueChatAssistantMessage({
               disabled={isStoppingRun}
               className={cn(
                 stopRunVariant === "pause"
-                  ? "text-amber-700 focus:text-amber-800 dark:text-amber-300 dark:focus:text-amber-200"
-                  : "text-red-700 focus:text-red-800 dark:text-red-300 dark:focus:text-red-200",
+                  ? "text-(--rf-held) focus:text-(--rf-held) dark:focus:text-(--rf-held)"
+                  : "text-(--rf-failed) focus:text-(--rf-failed) dark:focus:text-(--rf-failed)",
               )}
               onSelect={() => {
                 void onStopRun(runId);
@@ -2901,7 +2901,7 @@ function IssueChatFeedbackButtons({
         className={cn(
           "inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors",
           visibleVote === "up"
-            ? "text-green-600 dark:text-green-400"
+            ? "text-(--rf-done)"
             : "text-muted-foreground hover:bg-accent hover:text-foreground",
         )}
         title="Helpful"
@@ -2918,7 +2918,7 @@ function IssueChatFeedbackButtons({
             className={cn(
               "inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors",
               visibleVote === "down"
-                ? "text-amber-600 dark:text-amber-400"
+                ? "text-(--rf-held)"
                 : "text-muted-foreground hover:bg-accent hover:text-foreground",
             )}
             title="Needs work"
@@ -3463,10 +3463,10 @@ function StaleDispositionWarningRow({
 // conveyed by color alone — the adjacent title text names the notice.
 const COMPACT_TONE_DOT: Record<SystemNoticeTone, string> = {
   neutral: "bg-muted-foreground/40",
-  info: "bg-sky-500 dark:bg-sky-400",
-  success: "bg-emerald-500 dark:bg-emerald-400",
-  warning: "bg-amber-500 dark:bg-amber-400",
-  danger: "bg-red-500 dark:bg-red-400",
+  info: "bg-(--rf-live)",
+  success: "bg-(--rf-done)",
+  warning: "bg-(--rf-held)",
+  danger: "bg-(--rf-failed)",
 };
 
 // A system notice whose presentation opts into `density: "compact"` collapses to
@@ -5502,7 +5502,7 @@ const IssueChatComposer = forwardRef<
 
   if (composerDisabledReason) {
     return (
-      <div className="rounded-md border border-amber-300/70 bg-amber-50/80 px-3 py-2 text-sm text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100">
+      <div className="rounded-md border border-(--rf-held)/70 bg-(--rf-held-bg) px-3 py-2 text-sm text-(--rf-held) dark:border-(--rf-held)/40 dark:bg-(--rf-held-bg)">
         {composerDisabledReason}
       </div>
     );
@@ -5542,9 +5542,9 @@ const IssueChatComposer = forwardRef<
       {isDragOver && canAcceptFiles ? (
         <div
           data-testid="issue-chat-composer-drop-overlay"
-          className="pointer-events-none absolute inset-2 z-30 flex items-center justify-center rounded-sm border border-dashed border-primary/55 bg-background/75 px-4 py-3 text-center shadow-sm backdrop-blur-(--blur-2px) dark:bg-background/65"
+          className="pointer-events-none absolute inset-2 z-30 flex items-center justify-center rounded-sm border border-dashed border-primary/55 bg-background/75 px-4 py-3 text-center backdrop-blur-(--blur-2px) dark:bg-background/65"
         >
-          <div className="flex max-w-md items-center gap-3 rounded-md bg-background/80 px-3 py-2 text-left shadow-sm ring-1 ring-border/60">
+          <div className="flex max-w-md items-center gap-3 rounded-md bg-background/80 px-3 py-2 text-left ring-1 ring-border/60">
             <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
               <Paperclip className="h-4 w-4" />
             </span>
@@ -5652,7 +5652,7 @@ const IssueChatComposer = forwardRef<
                 {attachment.status === "uploading" ? (
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                 ) : attachment.status === "attached" ? (
-                  <Check className="h-3.5 w-3.5 shrink-0 text-green-600 dark:text-green-400" />
+                  <Check className="h-3.5 w-3.5 shrink-0 text-(--rf-done)" />
                 ) : (
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 )}

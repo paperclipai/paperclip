@@ -371,7 +371,7 @@ function AgentRow({
           </span>
         )}
         {behindLatest > 0 ? (
-          <span className="text-(length:--text-nano) text-amber-500">
+          <span className="text-(length:--text-nano) text-(--rf-held)">
             {behindLatest} version{behindLatest === 1 ? "" : "s"} behind latest
           </span>
         ) : null}

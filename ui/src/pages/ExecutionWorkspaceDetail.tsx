@@ -445,7 +445,7 @@ export function RuntimeProvisionStatusValue({
   if (status.kind === "deferred") {
     return (
       <div className="flex flex-col gap-1">
-        <StatusPill className="border-amber-500/40 text-amber-600 dark:text-amber-400">Deferred</StatusPill>
+        <StatusPill className="border-(--rf-held)/40 text-(--rf-held)">Deferred</StatusPill>
         <span className="text-xs text-muted-foreground">
           Runs once before the first runtime-service start.
         </span>
@@ -462,7 +462,7 @@ export function RuntimeProvisionStatusValue({
   }
   if (status.kind === "provisioned") {
     return (
-      <StatusPill className="border-emerald-500/40 text-emerald-600 dark:text-emerald-400">
+      <StatusPill className="border-(--rf-done)/40 text-(--rf-done)">
         Provisioned{status.at ? ` · ${formatDateTime(status.at)}` : ""}
       </StatusPill>
     );

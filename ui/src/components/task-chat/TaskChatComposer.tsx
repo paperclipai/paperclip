@@ -1320,7 +1320,7 @@ export function TaskChatComposer({
         <section
           data-testid="task-chat-composer-takeover"
           className={cn(
-            "relative rounded-xl border border-border bg-card p-(--sz-18px) shadow-sm",
+            "relative rounded-xl border border-border bg-card p-(--sz-18px)",
             onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
             mobile ? "overflow-visible" : "max-h-(--tc-interaction-card-max-h) overflow-y-auto scrollbar-auto-hide",
           )}

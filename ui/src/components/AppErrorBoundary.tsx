@@ -77,7 +77,7 @@ export class AppErrorBoundary extends Component<{ children: ReactNode }, AppErro
         <div>
           <button
             type="button"
-            className="inline-flex items-center rounded-md border border-input bg-background px-3 py-1.5 text-sm font-medium shadow-sm hover:bg-accent hover:text-accent-foreground"
+            className="inline-flex items-center rounded-md border border-input bg-background px-3 py-1.5 text-sm font-medium hover:bg-accent hover:text-accent-foreground"
             onClick={() => window.location.reload()}
           >
             Reload page

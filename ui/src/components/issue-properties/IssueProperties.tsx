@@ -1396,7 +1396,7 @@ export function IssueProperties({
       {monitorNextCheckAt ? (
         <TooltipContent
           side="left"
-          className="w-80 border border-border bg-popover p-0 text-popover-foreground shadow-md"
+          className="w-80 border border-border bg-popover p-0 text-popover-foreground"
           onPointerDown={(event) => event.stopPropagation()}
         >
           <div className="flex items-center justify-between border-b border-border px-4 py-3">

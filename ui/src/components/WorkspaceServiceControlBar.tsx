@@ -100,8 +100,8 @@ function StatusIndicator({ entry, className }: { entry: WorkspaceServiceControlE
         "size-2 shrink-0 rounded-full",
         entry.state === "running"
           ? unhealthy
-            ? "bg-amber-500 ring-2 ring-amber-500/30"
-            : "bg-emerald-500"
+            ? "bg-(--rf-held) ring-2 ring-(--rf-held)/30"
+            : "bg-(--rf-done)"
           : "border border-muted-foreground/60 bg-transparent",
         className,
       )}

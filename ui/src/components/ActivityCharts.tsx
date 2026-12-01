@@ -72,7 +72,7 @@ function ChartLegend({ items }: { items: { color: string; label: string }[] }) {
 
 export function ChartCard({ title, subtitle, children }: { title: string; subtitle?: string; children: React.ReactNode }) {
   return (
-    <div className="min-w-0 space-y-3 border-t border-border pt-3">
+    <div className="min-w-0 space-y-3 rounded-xl border border-border px-4 py-3">
       <div>
         <h3 className="text-sm font-semibold text-foreground">{title}</h3>
         {subtitle && <span className="text-xs text-muted-foreground">{subtitle}</span>}

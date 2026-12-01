@@ -101,9 +101,9 @@ function LiveWidgetPreview({
   density: TranscriptDensity;
 }) {
   return (
-    <div className="overflow-hidden rounded-xl border border-cyan-500/25 bg-background/85 shadow-[0_20px_50px_rgba(6,182,212,0.10)]">
+    <div className="overflow-hidden rounded-xl border border-(--rf-live)/25 bg-background/85 shadow-[0_20px_50px_rgba(6,182,212,0.10)]">
       <div className="border-b border-border/60 bg-cyan-500/[0.05] px-5 py-4">
-  <div className="text-xs font-semibold text-cyan-700 dark:text-cyan-300">
+  <div className="text-xs font-semibold text-(--rf-live)">
           Live Runs
         </div>
         <div className="mt-1 text-xs text-muted-foreground">
@@ -155,7 +155,7 @@ function DashboardPreview({
       <div className={cn(
         "flex h-(--sz-320px) flex-col overflow-hidden rounded-xl border shadow-[0_20px_40px_rgba(15,23,42,0.10)]",
         streaming
-          ? "border-cyan-500/25 bg-cyan-500/[0.04]"
+          ? "border-(--rf-live)/25 bg-cyan-500/[0.04]"
           : "border-border bg-background/75",
       )}>
         <div className="border-b border-border/60 px-4 py-4">
@@ -164,7 +164,7 @@ function DashboardPreview({
               <div className="flex items-center gap-2">
                 <span className={cn(
                   "inline-flex h-2.5 w-2.5 rounded-full",
-                  streaming ? "bg-cyan-500 shadow-[0_0_0_6px_rgba(34,211,238,0.12)]" : "bg-muted-foreground/35",
+                  streaming ? "bg-(--rf-live) shadow-[0_0_0_6px_rgba(34,211,238,0.12)]" : "bg-muted-foreground/35",
                 )} />
                 <Identity name={runTranscriptFixtureMeta.agentName} size="sm" />
               </div>
@@ -176,7 +176,7 @@ function DashboardPreview({
               <ExternalLink className="h-2.5 w-2.5" />
             </Badge>
           </div>
-          <div className="mt-3 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-xs text-cyan-700 dark:text-cyan-300">
+          <div className="mt-3 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-xs text-(--rf-live)">
             {runTranscriptFixtureMeta.issueIdentifier} - {runTranscriptFixtureMeta.issueTitle}
           </div>
         </div>
@@ -208,7 +208,7 @@ export function RunTranscriptUxLab() {
         <div className="grid gap-6 lg:grid-cols-(--gtc-19)">
           <aside className="border-b border-border/60 bg-background/75 p-5 lg:border-b-0 lg:border-r">
             <div className="mb-5">
-  <div className="inline-flex items-center gap-2 rounded-full border border-cyan-500/25 bg-cyan-500/[0.08] px-3 py-1 text-(length:--text-nano) font-semibold text-cyan-700 dark:text-cyan-300">
+  <div className="inline-flex items-center gap-2 rounded-full border border-(--rf-live)/25 bg-cyan-500/[0.08] px-3 py-1 text-(length:--text-nano) font-semibold text-(--rf-live)">
                 <FlaskConical className="h-3.5 w-3.5" />
                 UX Lab
               </div>
@@ -229,12 +229,12 @@ export function RunTranscriptUxLab() {
                     className={cn(
                       "w-full rounded-xl border px-4 py-3 text-left transition-all",
                       selectedSurface === option.id
-                        ? "border-cyan-500/35 bg-cyan-500/[0.10] shadow-[0_12px_24px_rgba(6,182,212,0.12)]"
-                        : "border-border/70 bg-background/70 hover:border-cyan-500/20 hover:bg-cyan-500/[0.04]",
+                        ? "border-(--rf-live)/35 bg-cyan-500/[0.10] shadow-[0_12px_24px_rgba(6,182,212,0.12)]"
+                        : "border-border/70 bg-background/70 hover:border-(--rf-live)/20 hover:bg-cyan-500/[0.04]",
                     )}
                   >
                     <div className="flex items-start gap-3">
-                      <span className="rounded-lg border border-current/15 p-2 text-cyan-700 dark:text-cyan-300">
+                      <span className="rounded-lg border border-current/15 p-2 text-(--rf-live)">
                         <Icon className="h-4 w-4" />
                       </span>
                       <span className="min-w-0">

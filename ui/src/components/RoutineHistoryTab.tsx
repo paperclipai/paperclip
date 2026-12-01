@@ -333,10 +333,10 @@ function HistoricalPreviewBanner({
   pending: boolean;
 }) {
   return (
-    <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-4 py-3">
+    <div className="rounded-md border border-(--rf-held)/30 bg-(--rf-held-bg) px-4 py-3">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="space-y-1">
-          <p className="text-sm font-medium text-amber-800 dark:text-amber-200">
+          <p className="text-sm font-medium text-(--rf-held)">
             Viewing revision {revisionNumber} (read-only)
           </p>
           <p className="text-xs text-muted-foreground">
@@ -372,10 +372,10 @@ function ConflictBanner({
     : ["the routine"];
   const fieldsText = formatDirtyFieldList(labels);
   return (
-    <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-4 py-3">
+    <div className="rounded-md border border-(--rf-held)/30 bg-(--rf-held-bg) px-4 py-3">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="space-y-1">
-          <p className="text-sm font-medium text-amber-800 dark:text-amber-200">Unsaved routine edits</p>
+          <p className="text-sm font-medium text-(--rf-held)">Unsaved routine edits</p>
           <p className="text-xs text-muted-foreground">
             You changed {fieldsText} but haven&apos;t saved yet. Save or discard before previewing or
             restoring an older revision.
@@ -394,7 +394,7 @@ function ConflictBanner({
         <ul className="mt-3 space-y-1 text-xs text-muted-foreground">
           {dirtyFields.map((field) => (
             <li key={field.key} className="flex items-center gap-2">
-              <span className="h-1 w-1 rounded-full bg-amber-400" />
+              <span className="h-1 w-1 rounded-full bg-(--rf-held)" />
               {field.label}
             </li>
           ))}
@@ -441,13 +441,13 @@ function RevisionList({
         const blockedByEdits = isEditDirty && isHistorical;
         const baseClass = "w-full rounded-md border px-3 py-2 text-left transition-colors";
         const stateClass = isHighlighted
-          ? "border-emerald-500/40 bg-emerald-500/10"
+          ? "border-(--rf-done)/40 bg-(--rf-done-bg)"
           : isSelected && isHistorical
-          ? "border-amber-500/40 bg-amber-500/10"
+          ? "border-(--rf-held)/40 bg-(--rf-held-bg)"
           : isSelected
           ? "border-border bg-accent/40"
           : blockedByEdits
-          ? "border-amber-500/30 bg-amber-500/5 opacity-70 cursor-not-allowed"
+          ? "border-(--rf-held)/30 bg-(--rf-held-bg) opacity-70 cursor-not-allowed"
           : "border-border/60 hover:bg-accent/40";
         return (
           <button
@@ -466,7 +466,7 @@ function RevisionList({
                 </Badge>
               )}
               {revision.restoredFromRevisionId && (
-  <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 px-1.5 text-(length:--text-nano) text-amber-800 dark:text-amber-200">
+  <Badge variant="outline" className="border-(--rf-held)/40 bg-(--rf-held-bg) px-1.5 text-(length:--text-nano) text-(--rf-held)">
                   Restored
                 </Badge>
               )}
@@ -513,7 +513,7 @@ function RevisionPreview({
   const currentSnapshot = currentRevision?.snapshot.routine ?? null;
   const restoreLabel = isHistorical ? "Restore this revision" : "Restore this revision";
   const cardWrapper = `rounded-md border transition-colors duration-1000 ${
-    highlighted ? "border-emerald-500/40 bg-emerald-500/10" : "border-border"
+    highlighted ? "border-(--rf-done)/40 bg-(--rf-done-bg)" : "border-border"
   }`;
 
   const envSummary = summarizeEnv(snapshot.env ?? null);
@@ -612,7 +612,7 @@ function RevisionPreview({
               <p className="text-sm">
                 {row.value || <span className="text-muted-foreground">—</span>}
                 {row.differs && (
-  <Badge variant="outline" className="ml-2 border-amber-500/40 bg-amber-500/10 px-1.5 text-(length:--text-nano) text-amber-800 dark:text-amber-200">
+  <Badge variant="outline" className="ml-2 border-(--rf-held)/40 bg-(--rf-held-bg) px-1.5 text-(length:--text-nano) text-(--rf-held)">
                     differs from current
                   </Badge>
                 )}
@@ -653,7 +653,7 @@ function RevisionPreview({
                   {summarizeTriggerSnapshot(trigger)}
                 </span>
                 <span
-                  className={`ml-auto text-xs ${trigger.enabled ? "text-emerald-400" : "text-muted-foreground"}`}
+                  className={`ml-auto text-xs ${trigger.enabled ? "text-(--rf-done)" : "text-muted-foreground"}`}
                 >
                   {trigger.enabled ? "enabled" : "disabled"}
                 </span>
@@ -725,22 +725,22 @@ function RestoreConfirmDialog({
         </DialogHeader>
         <ul className="space-y-2 text-sm">
           <li className="flex items-start gap-2">
-            <span className="mt-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            <span className="mt-1 inline-block h-1.5 w-1.5 rounded-full bg-(--rf-done)" />
             Routine field values, variables, and schedule cron will revert.
           </li>
           {envDiffCounts.total > 0 && (
             <li className="flex items-start gap-2">
-              <span className="mt-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              <span className="mt-1 inline-block h-1.5 w-1.5 rounded-full bg-(--rf-done)" />
               Routine secrets will revert: {formatEnvDiffCounts(envDiffCounts)}.
             </li>
           )}
           <li className="flex items-start gap-2">
-            <span className="mt-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            <span className="mt-1 inline-block h-1.5 w-1.5 rounded-full bg-(--rf-done)" />
             Previous run history is preserved.
           </li>
           {recreatedWebhookLabels.map((label) => (
-            <li key={label} className="flex items-start gap-2 text-amber-800 dark:text-amber-200">
-              <span className="mt-1 inline-block h-1.5 w-1.5 rounded-full bg-amber-400" />
+            <li key={label} className="flex items-start gap-2 text-(--rf-held)">
+              <span className="mt-1 inline-block h-1.5 w-1.5 rounded-full bg-(--rf-held)" />
               The webhook trigger {label} will be recreated with a new URL and secret. Paperclip will
               show the secret once after restore — copy it before closing.
             </li>
@@ -860,10 +860,10 @@ function RoutineRevisionDiffModal({
                     {fieldChanges.map((change) => (
                       <tr key={change.field} className="border-t border-border/60">
                         <td className="px-3 py-2 align-top text-xs font-medium">{change.field}</td>
-                        <td className="px-3 py-2 align-top text-xs text-red-700 dark:text-red-300">
+                        <td className="px-3 py-2 align-top text-xs text-(--rf-failed)">
                           {change.oldValue ?? "—"}
                         </td>
-                        <td className="px-3 py-2 align-top text-xs text-emerald-700 dark:text-emerald-300">
+                        <td className="px-3 py-2 align-top text-xs text-(--rf-done)">
                           {change.newValue ?? "—"}
                         </td>
                       </tr>
@@ -910,8 +910,8 @@ function RevisionPicker({
   tone: "red" | "green";
 }) {
   const toneClass = tone === "red"
-    ? "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300"
-    : "border-green-500/30 bg-green-500/10 text-green-700 dark:text-green-300";
+    ? "border-(--rf-failed)/30 bg-(--rf-failed-bg) text-(--rf-failed)"
+    : "border-(--rf-done)/30 bg-(--rf-done-bg) text-(--rf-done)";
   return (
     <div className="flex items-center gap-2">
       <Badge variant="outline"
@@ -944,8 +944,8 @@ function DiffTable({ rows }: { rows: DiffRow[] }) {
   }
   const lineClassesByKind: Record<DiffRow["kind"], string> = {
     context: "bg-transparent",
-    removed: "bg-red-500/10 text-red-900 dark:text-red-100",
-    added: "bg-green-500/10 text-green-900 dark:text-green-100",
+    removed: "bg-(--rf-failed-bg) text-(--rf-failed)",
+    added: "bg-(--rf-done-bg) text-(--rf-done)",
   };
   const markerByKind: Record<DiffRow["kind"], string> = {
     context: " ",
