@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { Agent, Project } from "@paperclipai/shared";
-import type { RecentTaskEntry } from "@/lib/recent-tasks";
+import type { RecentTaskEntry } from "./recent-tasks";
 import {
   buildCoordinatorRecents,
   recordProjectRecentVisit,
   type CoordinatorProjectVisits,
-} from "./CoordinatorSidebar";
+} from "./coordinator-recents";
 
 const makeAgent = (id: string, name = `Agent ${id}`): Agent => ({
   id,

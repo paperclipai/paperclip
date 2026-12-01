@@ -21,9 +21,30 @@ export interface RecentTaskEntry {
   snapshotUpdatedAt?: number;
 }
 
+export type RecentTaskSource = Pick<
+  Issue,
+  | "id"
+  | "companyId"
+  | "title"
+  | "identifier"
+  | "status"
+  | "displayStatus"
+  | "externalConversationState"
+  | "blockerAttention"
+  | "updatedAt"
+  | "conversationAgentId"
+  | "archivedAt"
+> & Partial<Pick<Issue, "lastActivityAt" | "hiddenAt">>;
+
 interface RecentTasksUpdatedDetail {
   storageKey: string;
   entries: RecentTaskEntry[];
+}
+
+export function isEligibleRecentTask(
+  issue: Pick<RecentTaskSource, "conversationAgentId" | "archivedAt" | "hiddenAt">,
+): boolean {
+  return !issue.conversationAgentId && !issue.archivedAt && !issue.hiddenAt;
 }
 
 export function parseRecentActivityTimestamp(
@@ -147,24 +168,11 @@ export function mergeRecentTaskSnapshot(entry: RecentTaskEntry, issue: TaskSnaps
 }
 
 export function recordRecentTask(
-  issue: Pick<
-    Issue,
-    | "id"
-    | "companyId"
-    | "title"
-    | "identifier"
-    | "status"
-    | "displayStatus"
-    | "externalConversationState"
-    | "blockerAttention"
-    | "updatedAt"
-    | "conversationAgentId"
-    | "archivedAt"
-  > & Partial<Pick<Issue, "lastActivityAt">>,
+  issue: RecentTaskSource,
   userId: string | null | undefined,
   recordedAt?: number,
 ) {
-  if (issue.conversationAgentId || issue.archivedAt) return;
+  if (!isEligibleRecentTask(issue)) return;
   const storageKey = getRecentTasksStorageKey(issue.companyId, userId);
   const current = readRecentTasks(storageKey, issue.companyId);
   const existing = current.find((candidate) => candidate.id === issue.id);

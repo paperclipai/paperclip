@@ -3889,27 +3889,30 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     enabled: !!selectedCompanyId,
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
+  const canTrackRecents =
+    (streamlinedUiEnabled || coordinatorWorkspaceEnabled)
+    && sessionResolved
+    && !conversation;
   const recordLocalTaskActivity = useCallback(
     (target: Issue | null | undefined, activityAt = Date.now()) => {
-      if (
-        !(streamlinedUiEnabled || coordinatorWorkspaceEnabled)
-        || !target
-        || !sessionResolved
-        || conversation
-        || target.conversationAgentId
-        || target.hiddenAt
-      ) {
-        return;
-      }
+      if (!canTrackRecents || !target) return;
       recordRecentTask(target, currentUserId, activityAt);
     },
-    [streamlinedUiEnabled, coordinatorWorkspaceEnabled, sessionResolved, conversation, currentUserId],
+    [canTrackRecents, currentUserId],
   );
+  const resolveMutationActivityTarget = (
+    expectedIssueId: string,
+    capturedIssue: Issue | null | undefined,
+  ): Issue | null =>
+    capturedIssue?.id === expectedIssueId
+      ? capturedIssue
+      : issue?.id === expectedIssueId
+        ? issue
+        : null;
   useEffect(() => {
-    if (!(streamlinedUiEnabled || coordinatorWorkspaceEnabled) || !loadedIssue || !sessionResolved
-      || conversation || loadedIssue.conversationAgentId || loadedIssue.hiddenAt) return;
+    if (!canTrackRecents || !loadedIssue) return;
     recordRecentTask(loadedIssue, currentUserId);
-  }, [loadedIssue, currentUserId, sessionResolved, streamlinedUiEnabled, coordinatorWorkspaceEnabled, conversation]);
+  }, [canTrackRecents, loadedIssue, currentUserId]);
   const { data: boardAccess } = useQuery({
     queryKey: queryKeys.access.currentBoardAccess,
     queryFn: () => accessApi.getCurrentBoardAccess(),
@@ -5272,6 +5275,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         optimisticCommentId: optimisticComment?.clientId ?? null,
         queuedCommentTargetRunId: queuedComment?.id ?? null,
         previousIssue,
+        targetIssue: loadedIssue ?? previousIssue ?? null,
       };
     },
     onSuccess: async (comment, _variables, context) => {
@@ -5351,9 +5355,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           ),
         );
       }
-      if (issue?.id === comment.issueId) {
-        recordLocalTaskActivity(issue, new Date(comment.createdAt).getTime());
-      }
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(comment.issueId, context?.targetIssue),
+        new Date(comment.createdAt).getTime(),
+      );
     },
     onError: (err, _variables, context) => {
       if (context?.optimisticCommentId) {
@@ -5421,9 +5426,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         selectedOptionIds,
         rememberAction,
       }),
-    onSuccess: (interaction) => {
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, _variables, context) => {
       upsertInteractionInCache(interaction);
-      if (issue?.id === interaction.issueId) recordLocalTaskActivity(issue);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
       if (
         interaction.kind === "suggest_tasks" &&
         resolvedCompanyId &&
@@ -5473,9 +5481,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       interaction: ActionableIssueThreadInteraction;
       reason?: string;
     }) => issuesApi.rejectInteraction(issueId!, interaction.id, reason),
-    onSuccess: (interaction) => {
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, _variables, context) => {
       upsertInteractionInCache(interaction);
-      if (issue?.id === interaction.issueId) recordLocalTaskActivity(issue);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
       invalidateIssueDetail();
       invalidateIssueCollections();
       pushToast({
@@ -5504,9 +5515,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       interaction: IssueThreadInteraction;
       answers: AskUserQuestionsAnswer[];
     }) => issuesApi.respondToInteraction(issueId!, interaction.id, { answers }),
-    onSuccess: (interaction) => {
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, _variables, context) => {
       upsertInteractionInCache(interaction);
-      if (issue?.id === interaction.issueId) recordLocalTaskActivity(issue);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
       invalidateIssueDetail();
       invalidateIssueCollections();
       pushToast({
@@ -5536,9 +5550,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       }[];
     }) =>
       issuesApi.submitInteractionVerdicts(issueId!, interaction.id, verdicts),
-    onSuccess: (interaction, variables) => {
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, variables, context) => {
       upsertInteractionInCache(interaction);
-      if (issue?.id === interaction.issueId) recordLocalTaskActivity(issue);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
       invalidateIssueDetail();
       invalidateIssueCollections();
       const applied = variables.verdicts.length;
@@ -5569,9 +5586,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     }: {
       interaction: AskUserQuestionsInteraction;
     }) => issuesApi.cancelInteraction(issueId!, interaction.id),
-    onSuccess: (interaction) => {
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, _variables, context) => {
       upsertInteractionInCache(interaction);
-      if (issue?.id === interaction.issueId) recordLocalTaskActivity(issue);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
       invalidateIssueDetail();
       invalidateIssueCollections();
       pushToast({

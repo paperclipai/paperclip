@@ -332,6 +332,16 @@ describe("recent task persistence", () => {
     expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
   });
 
+  it("ignores conversation, archived, and hidden tasks consistently", () => {
+    const storageKey = getRecentTasksStorageKey("company-1", "user-1");
+    recordRecentTask({ ...issue("chat"), conversationAgentId: "agent-1" }, "user-1", 100);
+    recordRecentTask({ ...issue("archived"), archivedAt: new Date(50) }, "user-1", 100);
+    recordRecentTask({ ...issue("hidden"), hiddenAt: new Date(50) }, "user-1", 100);
+    recordRecentTask({ ...issue("visible"), hiddenAt: null }, "user-1", 100);
+
+    expect(readRecentTasks(storageKey, "company-1").map((entry) => entry.id)).toEqual(["visible"]);
+  });
+
   it("does not import legacy tasks that appear after an empty migration", () => {
     const storageKey = getRecentTasksStorageKey("company-1", "user-1");
     migrateRecentTasks(storageKey, "company-1");

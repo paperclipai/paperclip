@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import { act, type ReactNode } from "react";
+import { act, forwardRef, useImperativeHandle, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { BreadcrumbBar } from "../components/BreadcrumbBar";
@@ -104,7 +104,41 @@ const CHAT_ISSUE: Issue = {
 
 const testState = vi.hoisted(() => ({
   issue: null as Issue | null,
+  issuesByRef: {} as Record<string, Issue>,
+  onPostComment: null as ((pathname: string, init?: RequestInit) => Promise<Response> | Response) | null,
 }));
+
+vi.mock("../components/MarkdownEditor", () => {
+  const MarkdownEditor = forwardRef(function MockMarkdownEditor(
+    {
+      value,
+      onChange,
+      placeholder,
+      disabled,
+    }: {
+      value: string;
+      onChange: (value: string) => void;
+      placeholder?: string;
+      disabled?: boolean;
+    },
+    ref: React.ForwardedRef<{ focus: () => void; insertMarkdown?: (value: string) => void }>,
+  ) {
+    useImperativeHandle(ref, () => ({
+      focus: () => {},
+      insertMarkdown: () => {},
+    }));
+    return (
+      <textarea
+        data-testid="mock-markdown-editor"
+        value={value}
+        placeholder={placeholder}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    );
+  });
+  return { MarkdownEditor };
+});
 
 vi.mock("../context/SidebarContext", () => ({
   useSidebar: () => ({
@@ -191,9 +225,10 @@ vi.mock("@/lib/router", async () => {
 
 function installMockFetch() {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+  globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const pathname = new URL(rawUrl, "http://localhost").pathname;
+    const method = (init?.method ?? "GET").toUpperCase();
     const json = (data: unknown) =>
       new Response(JSON.stringify(data), {
         status: 200,
@@ -218,8 +253,27 @@ function installMockFetch() {
     if (pathname === `/api/companies/${COMPANY_ID}/access/user-directory`) {
       return json({ users: [{ principalId: "user-1", status: "active", user: { name: "Riley Board" } }] });
     }
+    if (method === "POST" && /^\/api\/issues\/[^/]+\/comments$/.test(pathname)) {
+      if (testState.onPostComment) {
+        return testState.onPostComment(pathname, init);
+      }
+      const ref = decodeURIComponent(pathname.split("/")[3] ?? "");
+      const target = testState.issuesByRef[ref] ?? testState.issue ?? BASE_ISSUE;
+      const bodyPayload = typeof init?.body === "string" ? JSON.parse(init.body) as { body?: string } : {};
+      return json({
+        id: "44444444-4444-4444-8444-444444444441",
+        companyId: COMPANY_ID,
+        issueId: target.id,
+        authorAgentId: null,
+        authorUserId: "user-1",
+        body: bodyPayload.body ?? "",
+        createdAt: "2026-08-03T12:00:00.000Z",
+        updatedAt: "2026-08-03T12:00:00.000Z",
+      });
+    }
     if (/^\/api\/issues\/[^/]+$/.test(pathname)) {
-      return json(testState.issue ?? BASE_ISSUE);
+      const ref = decodeURIComponent(pathname.slice("/api/issues/".length));
+      return json(testState.issuesByRef[ref] ?? testState.issue ?? BASE_ISSUE);
     }
     if (/^\/api\/issues\/[^/]+\/recent-comments$/.test(pathname)) {
       return json({ comments: [], hasMore: false, latestCommentId: null });
@@ -259,6 +313,8 @@ describe("IssueDetail & AgentChat mobile parity", () => {
   beforeEach(() => {
     window.localStorage.clear();
     testState.issue = BASE_ISSUE;
+    testState.issuesByRef = {};
+    testState.onPostComment = null;
     restoreFetch = installMockFetch();
     if (!globalThis.ResizeObserver) {
       globalThis.ResizeObserver = class ResizeObserver {
@@ -425,5 +481,103 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     const entries = readRecentTasks(storageKey, COMPANY_ID);
     expect(entries.map((entry) => entry.id)).toEqual([newerIssue.id, BASE_ISSUE.id]);
     expect(entries[1]?.recordedAt).toBe(1_000);
+  });
+
+  it("promotes a Recents task when the user posts a comment and preserves promotion across navigation", async () => {
+    const storageKey = getRecentTasksStorageKey(COMPANY_ID, "user-1");
+    const newerIssue: Issue = {
+      ...BASE_ISSUE,
+      id: "33333333-3333-4333-8333-333333333333",
+      identifier: "PAP-6795",
+      title: "Newer active task",
+      updatedAt: new Date("2026-08-02T12:00:00Z"),
+    };
+    testState.issuesByRef = {
+      "PAP-6794": BASE_ISSUE,
+      [BASE_ISSUE.id]: BASE_ISSUE,
+      "PAP-6795": newerIssue,
+      [newerIssue.id]: newerIssue,
+    };
+    recordRecentTask(BASE_ISSUE, "user-1", 1_000);
+    recordRecentTask(newerIssue, "user-1", 2_000);
+
+    const commentCreatedAt = "2026-08-03T12:00:00.000Z";
+    let resolveCommentPost: ((response: Response) => void) | null = null;
+    testState.onPostComment = () =>
+      new Promise<Response>((resolve) => {
+        resolveCommentPost = resolve;
+      });
+
+    let navigateTo: ((to: string) => void) | null = null;
+    function NavigationCapture() {
+      navigateTo = useNavigate();
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        <Harness initialEntry="/PAP/issues/PAP-6794">
+          <NavigationCapture />
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+
+    // Passive open kept the existing order intact.
+    expect(readRecentTasks(storageKey, COMPANY_ID).map((entry) => entry.id)).toEqual([
+      newerIssue.id,
+      BASE_ISSUE.id,
+    ]);
+
+    const editor = container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]');
+    expect(editor).not.toBeNull();
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    await act(async () => {
+      setValue?.call(editor, "Explicit follow-up comment");
+      editor!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+
+    const sendButton = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]');
+    expect(sendButton).not.toBeNull();
+    expect(sendButton!.disabled).toBe(false);
+
+    await act(async () => {
+      sendButton!.click();
+    });
+    await flush();
+    expect(resolveCommentPost).not.toBeNull();
+
+    // Navigate to another task before the comment POST resolves.
+    await act(async () => {
+      navigateTo!("/PAP/issues/PAP-6795");
+    });
+    await flush();
+
+    await act(async () => {
+      resolveCommentPost!(
+        new Response(
+          JSON.stringify({
+            id: "44444444-4444-4444-8444-444444444444",
+            companyId: COMPANY_ID,
+            issueId: BASE_ISSUE.id,
+            authorAgentId: null,
+            authorUserId: "user-1",
+            body: "Explicit follow-up comment",
+            createdAt: commentCreatedAt,
+            updatedAt: commentCreatedAt,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    });
+    await flush();
+
+    const entries = readRecentTasks(storageKey, COMPANY_ID);
+    expect(entries.map((entry) => entry.id)).toEqual([BASE_ISSUE.id, newerIssue.id]);
+    expect(entries[0]?.recordedAt).toBe(new Date(commentCreatedAt).getTime());
   });
 });
