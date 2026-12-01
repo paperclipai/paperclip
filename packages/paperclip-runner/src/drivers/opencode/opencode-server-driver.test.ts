@@ -418,6 +418,59 @@ describe("OpenCodeServerDriver", () => {
     }
   });
 
+  it("forwards a managed Google connection credential from the explicit provider environment even when absent from configuredTaskEnvironment", async () => {
+    const previousGoogleKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+    const previousGeminiKey = process.env.GEMINI_API_KEY;
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY = "ambient-host-google-key";
+    process.env.GEMINI_API_KEY = "ambient-host-gemini-key";
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-managed-google-"));
+    roots.push(root);
+    try {
+      const command = join(root, "probe-opencode.mjs");
+      await writeFile(command, [
+        "#!/usr/bin/env node",
+        'import { writeFile } from "node:fs/promises";',
+        'import { join } from "node:path";',
+        'await writeFile(join(process.env.XDG_DATA_HOME, "managed-google-env.json"), JSON.stringify({ googleKey: process.env.GOOGLE_GENERATIVE_AI_API_KEY ?? null, safeVar: process.env.SAFE_VAR ?? null }));',
+        'process.stderr.write(`managed key: ${process.env.GOOGLE_GENERATIVE_AI_API_KEY}\\n`);',
+        `await import(${JSON.stringify(fixture)});`,
+      ].join("\n"), { mode: 0o755 });
+      const diagnostics: string[] = [];
+      const tracePath = join(root, "provider-trace.ndjson");
+      const driver = new OpenCodeServerDriver({
+        model: "google/gemini-2.5-flash-lite",
+        command,
+        runtimeDirectory: root,
+        environment: {
+          PATH: process.env.PATH,
+          ...configuredEnvironmentProjection({ SAFE_VAR: "ok" }),
+          GOOGLE_GENERATIVE_AI_API_KEY: "",
+          GEMINI_API_KEY: "managed-selected-google-key",
+          PAPERCLIP_PROVIDER_TRACE_PATH: tracePath,
+        },
+        onDiagnostic: message => diagnostics.push(message),
+      });
+      const session = await driver.openSession({ runId: "managed-google", normalizedSessionId: "managed-google", workingDirectory: root });
+      try {
+        const recorded = JSON.parse(await readFile(join(root, "managed-google", "data", "managed-google-env.json"), "utf8"));
+        expect(recorded).toEqual({ googleKey: "managed-selected-google-key", safeVar: "ok" });
+      } finally {
+        await session.close({ reason: "test" });
+      }
+      const trace = await readFile(tracePath, "utf8");
+      expect(diagnostics.join("\n")).toContain("managed key: [REDACTED]");
+      expect(diagnostics.join("\n")).not.toContain("managed-selected-google-key");
+      expect(trace).not.toContain("managed-selected-google-key");
+      expect(trace).not.toContain("ambient-host-google-key");
+      expect(trace).not.toContain("ambient-host-gemini-key");
+    } finally {
+      if (previousGoogleKey === undefined) delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+      else process.env.GOOGLE_GENERATIVE_AI_API_KEY = previousGoogleKey;
+      if (previousGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = previousGeminiKey;
+    }
+  });
+
   it.each([false, true])("ignores an ambient configured-environment projection (explicit environment: %s)", async explicit => {
     await chmod(fixture, 0o755);
     const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-ambient-env-"));

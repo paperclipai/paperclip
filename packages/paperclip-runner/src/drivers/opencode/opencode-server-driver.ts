@@ -2706,8 +2706,13 @@ async function startRuntime(input: {
   const providerEnvironment = input.options.environment ?? process.env;
   const [modelProvider, ...modelIdParts] = input.options.model.split("/");
   const providerModelId = modelIdParts.join("/");
+  const explicitEnvironment = input.options.environment;
   const googleApiKey = modelProvider === "google"
-    ? (taskEnvironment.GOOGLE_GENERATIVE_AI_API_KEY?.trim() || taskEnvironment.GEMINI_API_KEY?.trim() || undefined)
+    ? (explicitEnvironment?.GOOGLE_GENERATIVE_AI_API_KEY?.trim()
+      || taskEnvironment.GOOGLE_GENERATIVE_AI_API_KEY?.trim()
+      || explicitEnvironment?.GEMINI_API_KEY?.trim()
+      || taskEnvironment.GEMINI_API_KEY?.trim()
+      || undefined)
     : undefined;
   const sensitiveValues = [
     ...identityValues,
