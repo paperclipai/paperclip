@@ -10720,6 +10720,7 @@ export async function executePaperclipNativeSession(input: {
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
   onEvent?: (event: AdapterRuntimeEvent) => Promise<void>;
+  onAgentWorking?: (at: number) => void;
   /** Only this run's registered private instruction entry.
    * Probe at terminal; persist only after owned shutdown. */
   instructionWorkingCopy?: NativeInstructionWorkingCopy;
@@ -11964,6 +11965,7 @@ async function executePaperclipNativeSessionAttempt(
     }
   };
   let completedConversationReply: PrpEvent | null = null;
+  let onAgentWorking = input.onAgentWorking;
   const assertControllerActive = () => {
     if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
       throw new NativeControllerDetachedForRestartError();
@@ -12018,6 +12020,11 @@ async function executePaperclipNativeSessionAttempt(
         }
       },
       onCommittedEvent: async (event, cursor) => {
+        if (onAgentWorking && (event.eventType === "turn.started" || firstMeaningfulAgentEventKind(event))) {
+          const report = onAgentWorking;
+          onAgentWorking = undefined;
+          report(Date.now());
+        }
         if (event.eventType === "run.result.proposed") {
           const at = Date.now();
           await trace.record({name:"completion.tool_accepted",parentName:"native.session.execute",startedAtMs:at,endedAtMs:at});

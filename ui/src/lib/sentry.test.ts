@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { routeTemplateFor } from "./browser-tracing/route-template";
+import type { PageLoadMeasurement } from "./browser-tracing/page-load-recorder";
 
 /**
  * Tests for the browser Sentry gate. Unlike the server gate,
@@ -57,17 +59,19 @@ function mockSentryPackage() {
     attachedClient = { id: `client-${nextClientId++}`, close };
   });
   const captureException = vi.fn(() => (attachedClient ? "event-id" : undefined));
+  const captureMessage = vi.fn();
   const getClient = vi.fn(() => attachedClient ?? undefined);
   const setClient = vi.fn((client: typeof attachedClient | undefined) => {
     attachedClient = client ?? null;
   });
   const getCurrentScope = vi.fn(() => ({ setClient }));
 
-  vi.doMock("@sentry/browser", () => ({ init, captureException, close, getClient, getCurrentScope }));
+  vi.doMock("@sentry/browser", () => ({ init, captureException, captureMessage, close, getClient, getCurrentScope }));
 
   return {
     init,
     captureException,
+    captureMessage,
     close,
     getClient,
     getCurrentScope,
@@ -101,6 +105,87 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.doUnmock("@sentry/browser");
   await resetFetchDiagnostics();
+});
+
+describe("slow page warnings", () => {
+  const routes = [{ path: "/:company/issues/:id" }, { path: "/:company/agents" }];
+  const page: PageLoadMeasurement = {
+    id: 1, routeTemplate: routeTemplateFor(routes, "/PAP/issues/PAP-123"), loadType: "hard",
+    startTime: 0, endTime: 4_001, outcome: "ready", readySignal: "content",
+    wasHidden: false, suspended: false, view: null,
+  };
+
+  it("reports only foreground loads over four seconds and uses the route pattern", async () => {
+    const sdk = mockSentryPackage();
+    const sentry = await importFreshSentry();
+    // A hard load can finish while the Sentry SDK is still being loaded.
+    void sentry.initBrowserErrorMonitoring(DSN);
+    sentry.captureSlowPageLoad({ ...page, endTime: 4_000 });
+    sentry.captureSlowPageLoad({ ...page, wasHidden: true });
+    sentry.captureSlowPageLoad({ ...page, suspended: true });
+    sentry.captureSlowPageLoad({ ...page, outcome: "interrupted" });
+    sentry.captureSlowPageLoad(page);
+    await sentry.teardownBrowserErrorMonitoring();
+    expect(sdk.captureMessage).toHaveBeenCalledExactlyOnceWith("Slow page load: /:company/issues/:id", {
+      level: "warning",
+      fingerprint: ["slow-page-load", "/:company/issues/:id"],
+      tags: { event_kind: "slow_page_load", route_pattern: "/:company/issues/:id", load_type: "hard" },
+      contexts: { slow_page_load: { total_ms: 4_001, outcome: "ready" } },
+    });
+  });
+
+  it("shares a ten-minute limit between hard and client loads of the same pattern", async () => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    const sdk = mockSentryPackage();
+    const sentry = await importFreshSentry();
+    await sentry.initBrowserErrorMonitoring(DSN);
+    sentry.captureSlowPageLoad(page);
+    const clientLoad = { ...page, loadType: "client" as const, startTime: 200, endTime: 4_201 };
+    const samePattern = { ...clientLoad, routeTemplate: routeTemplateFor(routes, "/XYZ/issues/XYZ-456") };
+    sentry.captureSlowPageLoad(samePattern);
+    sentry.captureSlowPageLoad({ ...clientLoad, routeTemplate: routeTemplateFor(routes, "/XYZ/agents") });
+    await sentry.initBrowserErrorMonitoring(DSN); // Flush captures through the gate.
+    expect(sdk.captureMessage).toHaveBeenCalledTimes(2);
+    now.mockReturnValue(599_999);
+    sentry.captureSlowPageLoad(samePattern);
+    await sentry.initBrowserErrorMonitoring(DSN);
+    expect(sdk.captureMessage).toHaveBeenCalledTimes(2);
+    now.mockReturnValue(600_000);
+    sentry.captureSlowPageLoad(samePattern);
+    await sentry.teardownBrowserErrorMonitoring();
+    expect(sdk.captureMessage).toHaveBeenCalledTimes(3);
+  });
+
+  it("drops slow page measurements when Sentry is disabled", async () => {
+    const sdk = mockSentryPackage();
+    const sentry = await importFreshSentry();
+    sentry.captureSlowPageLoad(page);
+    await sentry.teardownBrowserErrorMonitoring();
+    expect(sdk.init).not.toHaveBeenCalled();
+    expect(sdk.captureMessage).not.toHaveBeenCalled();
+  });
+
+  it("allows repeat slow warnings through the real SDK deduper", async () => {
+    const { buildBrowserSentryInitOptions } = await importFreshSentry();
+    const Sentry = await import("@sentry/browser");
+    const send = vi.fn(async () => ({}));
+    Sentry.init({
+      ...buildBrowserSentryInitOptions(DSN),
+      transport: () => ({ send, flush: async () => true }),
+    });
+    try {
+      const context = { fingerprint: ["slow-page-load", page.routeTemplate], tags: { event_kind: "slow_page_load" } };
+      Sentry.captureMessage("Slow page load: /:company/issues/:id", context);
+      Sentry.captureMessage("Slow page load: /:company/issues/:id", context);
+      Sentry.captureMessage("Unrelated duplicate");
+      Sentry.captureMessage("Unrelated duplicate");
+      await Sentry.flush(2_000);
+      const events = send.mock.calls.filter((call: unknown[]) => JSON.stringify(call[0]).includes('"type":"event"'));
+      expect(events).toHaveLength(3);
+    } finally {
+      await Sentry.close();
+    }
+  });
 });
 
 // A representative default-integration list, shaped like the array
