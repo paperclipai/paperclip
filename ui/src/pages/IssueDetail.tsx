@@ -887,7 +887,7 @@ function IssueAttributionByline({
   return (
     <TooltipProvider>
       <AvatarGroup
-        className="-space-x-1.5"
+        className="space-x-0 gap-1.5"
         aria-label="Task people"
         data-testid="issue-attribution-avatar-stack"
       >
