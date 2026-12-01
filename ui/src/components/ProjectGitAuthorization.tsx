@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Project } from "@paperclipai/shared";
 import { projectsApi } from "@/api/projects";
@@ -6,8 +6,20 @@ import { Button } from "./ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+import { useProjectRepositoryOptions } from "./ProjectRepositoryInput";
 
 export function ProjectGitAuthorization({ project }: { project: Project }) {
+  const { data } = useProjectRepositoryOptions(project.companyId);
+  const visibilityByUrl = useMemo(() => new Map(data?.repositories.map((repo) => [repo.url.toLowerCase(), repo.private])), [data]);
+  const hasPrivateRepo = project.workspaces.some(({ repoUrl, metadata }) => {
+    if (!repoUrl) return false;
+    const url = repoUrl.toLowerCase().replace(/\/$/, "").replace(/\.git$/, "");
+    return visibilityByUrl.get(url) ?? (metadata?.githubRepositoryUrl === repoUrl && metadata.githubRepositoryPrivate === true);
+  });
+  return hasPrivateRepo ? <GitAuthorizationForm project={project} /> : null;
+}
+
+function GitAuthorizationForm({ project }: { project: Project }) {
   const client = useQueryClient();
   const key = ["project-git-authorization", project.companyId, project.id];
   const authorization = useQuery({
