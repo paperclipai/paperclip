@@ -42,6 +42,7 @@ const PLATFORM_FAILURE_CODES = new Set<string>([
   "native_execution_ownership_unverified",
   "lease_released_before_terminal",
   "plugin_worker_unavailable",
+  "workspace_storage_pending",
   "native_workspace_sync_out_retry_exhausted",
   "queued_run_claim_rejected",
 ]);
