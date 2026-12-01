@@ -112,8 +112,8 @@ first.
 | Priority | Repository | Change | Size | Depends on |
 | --- | --- | --- | --- | --- |
 | 1 | `paperclip` | #22820: work content in replays, behind the switch. Review and merge with the switch off. | Open, checks green | Review by Dotta or Devin |
-| 2 | `paperclip-website` | Privacy Policy and Terms: beta section, connected-account rule, retention, no sale and no training for beta data, self-hosted wording | Medium | Legal advisor; an open draft in that repository that rewrites the Google data sections of the same page |
-| 3 | `paperclip-cloud` | Sign-up line and teammate invite email | Small, copy only | Final wording |
+| 2 | `paperclip-website` | Privacy Policy and Terms: beta section, connected-account rule, retention, no sale and no training for beta data, self-hosted wording | Medium. A draft is open. | Legal advisor; an open draft in that repository that rewrites the Google data sections of the same page |
+| 3 | `paperclip-cloud` | Sign-up line and teammate invite email | Small: copy and the height of the sign-in card. A draft is open. | Final wording |
 | 4 | Announcement feed and fleet setting | The notice in the product: publish a hosted-only manifest and set `PAPERCLIP_ANNOUNCEMENTS_FEED_URL` on hosted stacks | Small, no pull request | Final wording |
 | 5 | `paperclip` | README Telemetry paragraph and `doc/cloud-browser-analytics.md` | Small, docs only | None |
 
@@ -188,6 +188,13 @@ checks on staging are not shortened to keep the date.
   data is used only to carry out assigned tasks and is deleted when access
   ends. The beta section must be written on top of it and must not weaken it.
   Owner: Dotta.
+- **The older terms page.** `paperclip.ing/tos` is a separate page, dated
+  April 1, 2026, with an older copy of the Terms and the Privacy Policy. It
+  does not describe session recordings, and the draft for priority 2 does not
+  change it. The app links to it for the feedback sharing terms
+  (`ui/src/pages/InstanceGeneralSettings.tsx`, `ui/src/pages/IssueDetail.tsx`).
+  Whether it redirects to the current Terms or is updated is not decided.
+  Owner: Dotta and Devin.
 - **Self-hosted telemetry.** Whether detailed telemetry ships as an opt-in on
   the target date, and whether the default telemetry changes, is not decided.
   The README and the Terms wording depend on the answer. Owner: Michael and
