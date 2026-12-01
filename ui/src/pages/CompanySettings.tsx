@@ -1,5 +1,5 @@
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { ChangeEvent, type ReactNode, useEffect, useId, useState } from "react";
+import { ChangeEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { AgentObservabilitySettingsSection } from "../components/observability/AgentObservabilitySettings";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -21,7 +21,6 @@ import { describeError } from "@/api/errors";
 import { queryKeys } from "../lib/queryKeys";
 import { Button } from "@/components/ui/button";
 import { NativeSelect } from "@/components/ui/select";
-import { SlidersHorizontal } from "lucide-react";
 import {
   InteractionGovernancePanel,
   applyGovernanceChange,
@@ -29,11 +28,15 @@ import {
   type GovernanceSelectValue,
 } from "../components/InteractionGovernancePanel";
 import { CompanyPatternIcon } from "../components/CompanyPatternIcon";
+import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import {
-  Field,
-  HintIcon,
-  ToggleField,
-} from "../components/agent-config-primitives";
+  SettingsGroup,
+  SettingsPage,
+  SettingsPageHeader,
+  SettingsRow,
+  SettingsRowStatus,
+  settingsInputClassName,
+} from "../components/settings/SettingsGroup";
 import { InstanceGeneralSettings } from "./InstanceGeneralSettings";
 
 export function CompanySettings() {
@@ -57,6 +60,9 @@ export function CompanySettings() {
   const [logoUrl, setLogoUrl] = useState("");
   const [logoUploadError, setLogoUploadError] = useState<string | null>(null);
   const [governance, setGovernance] = useState<InteractionResolverGovernance>({});
+  const nameInputId = useId();
+  const descriptionInputId = useId();
+  const logoInputRef = useRef<HTMLInputElement>(null);
 
   // Sync local state from the selected company. Keyed on the saved values, not
   // the company object: the sections that save on change (Hiring, Decisions,
@@ -264,156 +270,140 @@ export function CompanySettings() {
   }
 
   return (
-    <div className="max-w-6xl space-y-8">
-      <div className="flex items-center gap-2">
-        <SlidersHorizontal className="h-5 w-5 text-muted-foreground" />
-        <h1 className="text-lg font-semibold">General</h1>
-      </div>
+    <SettingsPage>
+      <SettingsPageHeader
+        title="General"
+        description="Your organization's name and look, who gets decisions, and how this Paperclip instance behaves."
+      />
 
-      {/* General */}
-      <div className="max-w-2xl space-y-4">
-        <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-          General
-        </div>
-        <div className="space-y-3">
-          <Field label="Organization name" hint="The display name for your organization.">
-            <input
-              className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
-              type="text"
-              value={companyName}
-              onChange={(e) => setCompanyName(e.target.value)}
-            />
-            {isCloudManaged && (
-              <p className="mt-1 text-xs text-muted-foreground">
-                Renaming can change this company's task ID prefix. Existing task IDs are
-                renumbered and old task links stop resolving.
-              </p>
-            )}
-          </Field>
-          <Field
-            label="Description"
-            hint="Optional description shown in the organization profile."
-          >
-            <input
-              className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
-              type="text"
-              value={description}
-              placeholder="Optional organization description"
-              onChange={(e) => setDescription(e.target.value)}
-            />
-          </Field>
-        </div>
-      </div>
-
-      {/* Appearance */}
-      <div className="max-w-2xl space-y-4">
-        <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-          Appearance
-        </div>
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-start gap-4">
-            <div className="shrink-0">
+      <SettingsGroup title="Organization" testId="company-settings-organization-section">
+        <SettingsRow
+          label="Name"
+          htmlFor={nameInputId}
+          stacked
+          description={
+            isCloudManaged
+              ? "Renaming can change this company's task ID prefix. Existing task IDs are renumbered and old task links stop resolving."
+              : "The display name for your organization."
+          }
+        >
+          <input
+            id={nameInputId}
+            className={settingsInputClassName}
+            type="text"
+            value={companyName}
+            onChange={(e) => setCompanyName(e.target.value)}
+          />
+        </SettingsRow>
+        <SettingsRow
+          label="Description"
+          htmlFor={descriptionInputId}
+          stacked
+          description="Optional. Shown in the organization profile."
+        >
+          <input
+            id={descriptionInputId}
+            className={settingsInputClassName}
+            type="text"
+            value={description}
+            placeholder="What this organization does"
+            onChange={(e) => setDescription(e.target.value)}
+          />
+        </SettingsRow>
+        <SettingsRow label="Logo" description="PNG, JPEG, WEBP, GIF or SVG.">
+          <div className="flex flex-col items-end gap-2">
+            <div className="flex items-center gap-3">
               <CompanyPatternIcon
                 companyName={companyName || selectedCompany.name}
                 logoUrl={logoUrl || null}
                 className="rounded-(--rad-14)"
               />
-            </div>
-            <div className="min-w-0 flex-1 space-y-3">
-              <Field
-                label="Logo"
-                hint="Upload a PNG, JPEG, WEBP, GIF, or SVG logo image."
+              <input
+                ref={logoInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+                onChange={handleLogoFileChange}
+                className="sr-only"
+                aria-label="Upload logo"
+                tabIndex={-1}
+              />
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => logoInputRef.current?.click()}
+                disabled={logoUploadMutation.isPending}
               >
-                <div className="space-y-2">
-                  <input
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
-                    onChange={handleLogoFileChange}
-                    className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none file:mr-4 file:rounded-md file:border-0 file:bg-muted file:px-2.5 file:py-1 file:text-xs"
-                  />
-                  {logoUrl && (
-                    <div className="flex items-center gap-2">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={handleClearLogo}
-                        disabled={clearLogoMutation.isPending}
-                      >
-                        {clearLogoMutation.isPending ? "Removing..." : "Remove logo"}
-                      </Button>
-                    </div>
-                  )}
-                  {(logoUploadMutation.error || logoUploadError) && (
-                    <span className="text-xs text-destructive">
-                      {logoUploadError ?? describeError(logoUploadMutation.error).body}
-                    </span>
-                  )}
-                  {clearLogoMutation.error && (
-                    <span className="text-xs text-destructive">
-                      {describeError(clearLogoMutation.error).body}
-                    </span>
-                  )}
-                  {logoUploadMutation.isPending && (
-                    <span className="text-xs text-muted-foreground">Uploading logo...</span>
-                  )}
-                </div>
-              </Field>
+                {logoUploadMutation.isPending ? "Uploading…" : logoUrl ? "Replace" : "Upload"}
+              </Button>
+              {logoUrl && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={handleClearLogo}
+                  disabled={clearLogoMutation.isPending}
+                >
+                  {clearLogoMutation.isPending ? "Removing…" : "Remove"}
+                </Button>
+              )}
             </div>
+            {(logoUploadMutation.error || logoUploadError || clearLogoMutation.error) && (
+              <span className="text-xs text-destructive">
+                {logoUploadError
+                  ?? (logoUploadMutation.error ? describeError(logoUploadMutation.error).body : null)
+                  ?? (clearLogoMutation.error ? describeError(clearLogoMutation.error).body : null)}
+              </span>
+            )}
           </div>
-        </div>
-      </div>
+        </SettingsRow>
+        {(generalDirty || generalMutation.isSuccess || generalMutation.error) && (
+          <div className="flex items-center justify-end gap-3 bg-muted/40 px-5 py-3">
+            {generalMutation.error ? (
+              <span className="text-xs text-destructive">
+                {describeError(generalMutation.error).body}
+              </span>
+            ) : generalMutation.isSuccess && !generalDirty ? (
+              <span className="text-xs text-muted-foreground">Saved</span>
+            ) : null}
+            {generalDirty && (
+              <Button
+                size="sm"
+                onClick={handleSaveGeneral}
+                disabled={generalMutation.isPending || !companyName.trim()}
+              >
+                {generalMutation.isPending ? "Saving…" : "Save changes"}
+              </Button>
+            )}
+          </div>
+        )}
+      </SettingsGroup>
 
-      {/* Save button for General + Appearance */}
-      {generalDirty && (
-        <div className="flex items-center gap-2">
-          <Button
-            size="sm"
-            onClick={handleSaveGeneral}
-            disabled={generalMutation.isPending || !companyName.trim()}
-          >
-            {generalMutation.isPending ? "Saving..." : "Save changes"}
-          </Button>
-          {generalMutation.isSuccess && (
-            <span className="text-xs text-muted-foreground">Saved</span>
-          )}
-          {generalMutation.error && (
-            <span className="text-xs text-destructive">
-              {describeError(generalMutation.error).body}
-            </span>
-          )}
-        </div>
-      )}
-
-      {/* Hiring */}
-      <div className="max-w-2xl space-y-4" data-testid="company-settings-team-section">
-        <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-          Hiring
-        </div>
-        <div>
-          <ToggleField
-            label="Require board approval for new hires"
-            hint="New agent hires stay pending until approved by board."
+      <SettingsGroup title="Hiring" testId="company-settings-team-section">
+        <SettingsRow
+          label="Require board approval for new hires"
+          description="New agent hires stay pending until the board approves them."
+        >
+          <ToggleSwitch
+            data-testid="company-settings-team-approval-toggle"
+            aria-label="Require board approval for new hires"
             checked={!!selectedCompany.requireBoardApprovalForNewAgents}
-            onChange={(v) => settingsMutation.mutate(v)}
-            toggleTestId="company-settings-team-approval-toggle"
+            onCheckedChange={(v) => settingsMutation.mutate(v)}
           />
-        </div>
-      </div>
+        </SettingsRow>
+      </SettingsGroup>
 
-      {/* Decisions */}
-      <div className="max-w-2xl space-y-4" data-testid="company-settings-decisions-section">
-        <div className="space-y-1">
-          <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-            Decisions
+      <SettingsGroup
+        title="Decisions"
+        description="Each owner saves as soon as you choose it."
+        testId="company-settings-decisions-section"
+      >
+        {membersView.kind === "error" ? (
+          <div className="border-b border-border px-5 py-4">
+            <QueryErrorState error={membersView.error} onRetry={membersView.retry} />
           </div>
-          <p className="text-xs text-muted-foreground">
-            Each owner saves as soon as you choose it.
-          </p>
-        </div>
-        {membersView.kind === "error" ? <QueryErrorState error={membersView.error} onRetry={membersView.retry} /> : null}
+        ) : null}
         <DecisionOwnerField
           label="Default decision owner"
-          hint="When a card needs a person but has no explicit owner, it goes to this user's For you list. Leave as Unassigned to keep ownerless cards in the claimable pool."
+          hint="A card that needs a person but has no owner goes to this person's For you list. Unassigned keeps it in the claimable pool."
           testId="company-settings-default-decision-owner"
           unsetLabel="Unassigned (no default owner)"
           savedUserId={selectedCompany.defaultDecisionOwnerUserId ?? null}
@@ -424,7 +414,7 @@ export function CompanySettings() {
         />
         <DecisionOwnerField
           label="Budget owner"
-          hint="A budget hard stop also goes to this user's For you list, with Raise limit and Keep paused. The Company view still shows it to every operator."
+          hint="A budget hard stop also goes to this person's For you list, with Raise limit and Keep paused. The Company view still shows it to every operator."
           testId="company-settings-budget-owner"
           unsetLabel="No budget owner (Company view only)"
           savedUserId={selectedCompany.budgetOwnerUserId ?? null}
@@ -433,17 +423,9 @@ export function CompanySettings() {
           fallbackError="Couldn't save the budget owner."
           save={saveBudgetOwner}
         />
-      </div>
+      </SettingsGroup>
 
-      {/* Interaction governance. Held to the form column like the sections
-          above; the wrapper scrolls rather than letting the policy grid push
-          past the column when the content area is narrow. The padding keeps
-          the selects' focus rings inside the scroll box, and the negative
-          inline margin keeps the panel aligned with the other sections. */}
-      <div
-        className="-mx-1 min-w-0 max-w-2xl overflow-x-auto p-1"
-        data-testid="company-settings-interaction-governance-frame"
-      >
+      <div className="min-w-0" data-testid="company-settings-interaction-governance-frame">
         <InteractionGovernancePanel
           governance={governance}
           onChange={handleGovernanceChange}
@@ -451,52 +433,43 @@ export function CompanySettings() {
           errorMessage={governanceMutation.error ? describeError(governanceMutation.error).body : null}
         />
       </div>
+
       <AgentObservabilitySettingsSection companyId={selectedCompanyId!} />
 
       <InstanceGeneralSettings embedded />
 
-      {/* Danger Zone */}
-      <div className="space-y-4">
-        <div className="text-xs font-medium text-destructive uppercase tracking-wide">
-          Danger Zone
-        </div>
-        <div className="space-y-3 bg-destructive/5 px-4 py-4">
-          <p className="text-sm text-muted-foreground">
-            Archive this organization to hide it from the sidebar. This persists in
-            the database.
-          </p>
-          <div className="flex items-center gap-2">
-            <Button
-              size="sm"
-              variant="destructive"
-              disabled={
-                archiveMutation.isPending ||
-                selectedCompany.status === "archived"
-              }
-              onClick={() => {
-                if (!selectedCompanyId) return;
-                const confirmed = window.confirm(
-                  `Archive organization "${selectedCompany.name}"? It will be hidden from the sidebar.`
-                );
-                if (!confirmed) return;
-                archiveMutation.mutate({ companyId: selectedCompanyId });
-              }}
-            >
-              {archiveMutation.isPending
-                ? "Archiving..."
-                : selectedCompany.status === "archived"
-                ? "Already archived"
-                : "Archive organization"}
-            </Button>
-            {archiveMutation.error && (
-              <span className="text-xs text-destructive">
-                {describeError(archiveMutation.error).body}
-              </span>
-            )}
+      <SettingsGroup title="Danger zone" tone="danger">
+        <SettingsRow
+          label="Archive organization"
+          description="Hides this organization from the sidebar. You can unarchive it from the organizations list."
+        >
+          <Button
+            size="sm"
+            variant="destructive"
+            disabled={archiveMutation.isPending || selectedCompany.status === "archived"}
+            onClick={() => {
+              if (!selectedCompanyId) return;
+              const confirmed = window.confirm(
+                `Archive organization "${selectedCompany.name}"? It will be hidden from the sidebar.`
+              );
+              if (!confirmed) return;
+              archiveMutation.mutate({ companyId: selectedCompanyId });
+            }}
+          >
+            {archiveMutation.isPending
+              ? "Archiving..."
+              : selectedCompany.status === "archived"
+              ? "Already archived"
+              : "Archive organization"}
+          </Button>
+        </SettingsRow>
+        {archiveMutation.error && (
+          <div className="px-5 pb-4 text-xs text-destructive">
+            {describeError(archiveMutation.error).body}
           </div>
-        </div>
-      </div>
-    </div>
+        )}
+      </SettingsGroup>
+    </SettingsPage>
   );
 }
 
@@ -540,36 +513,29 @@ function DecisionOwnerField({
   const errorMessage = mutation.error ? describeError(mutation.error).body ?? fallbackError : null;
 
   return (
-    <div className="space-y-1">
-      <div className="flex items-center gap-1.5">
-        <label htmlFor={controlId} className="text-xs text-muted-foreground">
-          {label}
-        </label>
-        <HintIcon text={hint} />
+    <SettingsRow label={label} description={hint} htmlFor={controlId} testId={`${testId}-row`}>
+      <div className="flex w-64 flex-col gap-1">
+        <NativeSelect
+          id={controlId}
+          data-testid={testId}
+          value={value}
+          // Not disabled while saving: disabling would drop keyboard focus.
+          disabled={membersLoading}
+          aria-busy={mutation.isPending || undefined}
+          aria-invalid={errorMessage ? true : undefined}
+          aria-describedby={errorMessage ? errorId : undefined}
+          onChange={(event) => mutation.mutate(event.target.value === "" ? null : event.target.value)}
+        >
+          <option value="">{unsetLabel}</option>
+          {memberOptions}
+        </NativeSelect>
+        <SettingsRowStatus
+          id={errorMessage ? errorId : undefined}
+          error={errorMessage}
+          pending={mutation.isPending}
+          saved={mutation.isSuccess}
+        />
       </div>
-      <NativeSelect
-        id={controlId}
-        data-testid={testId}
-        value={value}
-        // Not disabled while saving: disabling would drop keyboard focus.
-        disabled={membersLoading}
-        aria-busy={mutation.isPending || undefined}
-        aria-invalid={errorMessage ? true : undefined}
-        aria-describedby={errorMessage ? errorId : undefined}
-        onChange={(event) => mutation.mutate(event.target.value === "" ? null : event.target.value)}
-      >
-        <option value="">{unsetLabel}</option>
-        {memberOptions}
-      </NativeSelect>
-      {errorMessage ? (
-        <p id={errorId} role="alert" className="text-xs text-destructive">
-          {errorMessage}
-        </p>
-      ) : (
-        <p role="status" className="min-h-4 text-xs text-muted-foreground">
-          {mutation.isPending ? "Saving…" : mutation.isSuccess ? "Saved" : null}
-        </p>
-      )}
-    </div>
+    </SettingsRow>
   );
 }

@@ -1,4 +1,3 @@
-import { Fragment } from "react";
 import {
   ISSUE_THREAD_INTERACTION_KINDS,
   normalizeIssueThreadInteractionResolverPolicy,
@@ -15,6 +14,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { resolverPolicyLabel } from "../lib/interaction-audience";
+import { SettingsGroup } from "./settings/SettingsGroup";
 
 const INTERACTION_KIND_LABELS: Record<IssueThreadInteractionKind, string> = {
   suggest_tasks: "Suggested tasks",
@@ -163,7 +163,7 @@ function GovernanceSelect({
        * self-describing for sighted users, and always carry `aria-label` for
        * screen-reader pairing. WCAG 2.1 SC 1.4.10 (Reflow) — design review R2.
        */}
-      <span className="mb-1 block text-xs font-medium text-muted-foreground uppercase tracking-wide sm:hidden">
+      <span className="mb-1 block text-xs font-medium text-muted-foreground sm:hidden">
         {mobileLabel}
       </span>
       <Select value={value} onValueChange={(v) => onChange(v as GovernanceSelectValue)} disabled={disabled}>
@@ -239,73 +239,77 @@ export function InteractionGovernancePanel({
   isPending?: boolean;
   errorMessage?: string | null;
 }) {
+  // Routine offers and proposed bars are always answered by a person; there is no audience to govern.
+  const kinds = ISSUE_THREAD_INTERACTION_KINDS.filter(
+    (kind) =>
+      kind !== "suggest_routine" &&
+      kind !== "propose_responsibility_bar" &&
+      kind !== "propose_automation" &&
+      kind !== "propose_dashboard_changes",
+  );
   return (
-    <div className="space-y-4" data-testid="company-settings-interaction-governance-section">
-      <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-        Interaction governance
-      </div>
-      <div className="space-y-4">
-        <p className="text-sm text-muted-foreground">
+    <SettingsGroup
+      title="Interaction governance"
+      testId="company-settings-interaction-governance-section"
+      description={
+        <>
           Thread interactions are open by default:{" "}
-          <span className="font-medium text-foreground">Anyone</span> in the organization — the
-          board or any agent, including the one that asked — can respond. Narrow a kind
-          only when you need to.{" "}
-          <span className="font-medium text-foreground">Default policy</span> is the
+          <span className="font-medium text-foreground">Anyone</span> in the organization, the
+          board or any agent, including the one that asked, can respond. Narrow a kind only when
+          you need to. <span className="font-medium text-foreground">Default policy</span> is the
           audience new cards get when the requester does not ask for one;{" "}
-          <span className="font-medium text-foreground">Cap</span> narrows every request of
-          that kind and can never widen one. Tool-approval confirmations always stay{" "}
+          <span className="font-medium text-foreground">Cap</span> narrows every request of that
+          kind and can never widen one. Tool-approval confirmations always stay{" "}
           <span className="font-medium text-foreground">Human only</span>.
-        </p>
-        {/*
-         * Responsive: below `sm` the row collapses to a single column so the
-         * two 170px selects never force horizontal overflow on a ~390px
-         * viewport (WCAG 2.1 SC 1.4.10 Reflow — design review R2). Each kind
-         * then stacks as: label → Default policy → Cap, each full-width with
-         * its own inline label. At `sm`+ it restores the aligned 3-col grid.
-         */}
-        <div className="grid grid-cols-1 gap-y-4 sm:grid-cols-[1fr_auto_auto] sm:items-center sm:gap-x-4 sm:gap-y-2.5">
-          <div className="hidden text-xs font-medium text-muted-foreground uppercase tracking-wide sm:block">
-            Kind
-          </div>
-          <div className="hidden text-xs font-medium text-muted-foreground uppercase tracking-wide sm:block">
-            Default policy
-          </div>
-          <div className="hidden text-xs font-medium text-muted-foreground uppercase tracking-wide sm:block">
-            Cap
-          </div>
-          {ISSUE_THREAD_INTERACTION_KINDS.filter((kind) => kind !== "suggest_routine" && kind !== "propose_responsibility_bar" && kind !== "propose_automation" && kind !== "propose_dashboard_changes").map((kind) => {
-            // Routine offers and proposed bars are always answered by a person; there is no audience to govern.
-            const entry = governance[kind] ?? {};
-            const kindLabel = INTERACTION_KIND_LABELS[kind];
-            return (
-              <Fragment key={kind}>
-                <div className="text-sm font-medium sm:font-normal">{kindLabel}</div>
-                <GovernanceSelect
-                  field="defaultPolicy"
-                  testId={`governance-${kind}-default`}
-                  ariaLabel={`Default resolver audience for ${kindLabel}`}
-                  mobileLabel="Default policy"
-                  value={toGovernanceSelectValue(entry.defaultPolicy)}
-                  disabled={isPending}
-                  onChange={(v) => onChange(kind, "defaultPolicy", v)}
-                />
-                <GovernanceSelect
-                  field="cap"
-                  testId={`governance-${kind}-cap`}
-                  ariaLabel={`Resolver cap for ${kindLabel}`}
-                  mobileLabel="Cap"
-                  value={toGovernanceSelectValue(entry.cap)}
-                  disabled={isPending}
-                  onChange={(v) => onChange(kind, "cap", v)}
-                />
-              </Fragment>
-            );
-          })}
-        </div>
-        {errorMessage ? (
-          <span className="text-xs text-destructive">{errorMessage}</span>
-        ) : null}
+        </>
+      }
+    >
+      {/*
+       * Responsive: below `sm` each row collapses to a single column so the
+       * selects never force horizontal overflow on a ~390px viewport (WCAG 2.1
+       * SC 1.4.10 Reflow — design review R2). Each kind then stacks as:
+       * label → Default policy → Cap, each full-width with its own inline
+       * label. At `sm`+ the column header row returns and the rows align.
+       */}
+      <div className="hidden grid-cols-[1fr_auto_auto] items-center gap-x-4 border-b border-border bg-muted/40 px-5 py-2 text-xs font-medium text-muted-foreground sm:grid">
+        <span>Kind</span>
+        <span className="w-(--sz-208px)">Default policy</span>
+        <span className="w-(--sz-208px)">Cap</span>
       </div>
-    </div>
+      {kinds.map((kind) => {
+        const entry = governance[kind] ?? {};
+        const kindLabel = INTERACTION_KIND_LABELS[kind];
+        return (
+          <div
+            key={kind}
+            data-slot="settings-row"
+            className="grid grid-cols-1 gap-y-3 border-b border-border px-5 py-3 last:border-b-0 sm:grid-cols-[1fr_auto_auto] sm:items-center sm:gap-x-4"
+          >
+            <div className="text-sm font-medium text-foreground">{kindLabel}</div>
+            <GovernanceSelect
+              field="defaultPolicy"
+              testId={`governance-${kind}-default`}
+              ariaLabel={`Default resolver audience for ${kindLabel}`}
+              mobileLabel="Default policy"
+              value={toGovernanceSelectValue(entry.defaultPolicy)}
+              disabled={isPending}
+              onChange={(v) => onChange(kind, "defaultPolicy", v)}
+            />
+            <GovernanceSelect
+              field="cap"
+              testId={`governance-${kind}-cap`}
+              ariaLabel={`Resolver cap for ${kindLabel}`}
+              mobileLabel="Cap"
+              value={toGovernanceSelectValue(entry.cap)}
+              disabled={isPending}
+              onChange={(v) => onChange(kind, "cap", v)}
+            />
+          </div>
+        );
+      })}
+      {errorMessage ? (
+        <div className="border-t border-border px-5 py-3 text-xs text-destructive">{errorMessage}</div>
+      ) : null}
+    </SettingsGroup>
   );
 }

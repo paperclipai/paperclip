@@ -7,7 +7,7 @@ import {
   MONTHLY_RETENTION_PRESETS,
   DEFAULT_BACKUP_RETENTION,
 } from "@paperclipai/shared";
-import { LogOut, SlidersHorizontal } from "lucide-react";
+import { LogOut } from "lucide-react";
 import { describeError } from "@/api/errors";
 import { healthApi } from "@/api/health";
 import { instanceSettingsApi } from "@/api/instanceSettings";
@@ -19,6 +19,13 @@ import { queryKeys } from "../lib/queryKeys";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { cn } from "../lib/utils";
 import { useSignOut } from "@/hooks/useSignOut";
+import {
+  SettingsChoice,
+  SettingsGroup,
+  SettingsPage,
+  SettingsPageHeader,
+  SettingsRow,
+} from "@/components/settings/SettingsGroup";
 
 const FEEDBACK_TERMS_URL = import.meta.env.VITE_FEEDBACK_TERMS_URL?.trim() || "https://paperclip.ing/tos";
 
@@ -100,299 +107,223 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
     ? describeError(signOutMutation.error).body
     : actionError;
 
-  return (
-    <div className={embedded ? "space-y-8" : "max-w-4xl space-y-8"}>
+  const busy = updateGeneralMutation.isPending || signOutMutation.isPending;
+  const body = (
+    <>
       {!embedded ? (
-        <div className="space-y-2">
-          <div className="flex items-center gap-2">
-            <SlidersHorizontal className="h-5 w-5 text-muted-foreground" />
-            <h1 className="text-lg font-semibold">General</h1>
-          </div>
-          <p className="text-sm text-muted-foreground">
-            Configure instance-wide preferences
-            {visibleTopics.length > 0 ? <> including {topicSummary}</> : null}.
-          </p>
-        </div>
+        <SettingsPageHeader
+          title="General"
+          description={
+            <>
+              Configure instance-wide preferences
+              {visibleTopics.length > 0 ? <> including {topicSummary}</> : null}.
+            </>
+          }
+        />
       ) : null}
 
       {visibleActionError && (
-        <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+        <div className="rounded-lg border border-destructive/40 bg-destructive/5 px-4 py-3 text-sm text-destructive">
           {visibleActionError}
         </div>
       )}
 
       {showDeploymentStatus && (
-      <section>
-        <div className="space-y-3">
-          <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold">Deployment and auth</h2>
-            <ModeBadge
-              deploymentMode={healthQuery.data?.deploymentMode}
-              deploymentExposure={healthQuery.data?.deploymentExposure}
-            />
-          </div>
-          <div className="text-sm text-muted-foreground">
-            {healthQuery.data?.deploymentMode === "local_trusted"
+        <SettingsGroup
+          title={
+            <span className="flex items-center gap-2">
+              Deployment and auth
+              <ModeBadge
+                deploymentMode={healthQuery.data?.deploymentMode}
+                deploymentExposure={healthQuery.data?.deploymentExposure}
+              />
+            </span>
+          }
+          description={
+            healthQuery.data?.deploymentMode === "local_trusted"
               ? "Local trusted mode is optimized for a local operator. Browser requests run as local board context and no sign-in is required."
               : healthQuery.data?.deploymentExposure === "public"
                 ? "Authenticated public mode requires sign-in for board access and is intended for public URLs."
-                : "Authenticated private mode requires sign-in and is intended for LAN, VPN, or other private-network deployments."}
-          </div>
-          <div className="grid gap-3 md:grid-cols-3">
-            <StatusBox
-              label="Auth readiness"
-              value={healthQuery.data?.authReady ? "Ready" : "Not ready"}
-            />
-            <StatusBox
-              label="Bootstrap status"
-              value={healthQuery.data?.bootstrapStatus === "bootstrap_pending" ? "Setup required" : "Ready"}
-            />
-            <StatusBox
-              label="Bootstrap invite"
-              value={healthQuery.data?.bootstrapInviteActive ? "Active" : "None"}
-            />
-          </div>
-        </div>
-      </section>
+                : "Authenticated private mode requires sign-in and is intended for LAN, VPN, or other private-network deployments."
+          }
+        >
+          <StatusRow
+            label="Auth readiness"
+            value={healthQuery.data?.authReady ? "Ready" : "Not ready"}
+            ok={Boolean(healthQuery.data?.authReady)}
+          />
+          <StatusRow
+            label="Bootstrap status"
+            value={healthQuery.data?.bootstrapStatus === "bootstrap_pending" ? "Setup required" : "Ready"}
+            ok={healthQuery.data?.bootstrapStatus !== "bootstrap_pending"}
+          />
+          <StatusRow
+            label="Bootstrap invite"
+            value={healthQuery.data?.bootstrapInviteActive ? "Active" : "None"}
+          />
+        </SettingsGroup>
       )}
 
       {showCensorUsernameInLogs && (
-      <section>
-        <div className="flex items-start justify-between gap-4">
-          <div className="space-y-1.5">
-            <h2 className="text-sm font-semibold">Censor username in logs</h2>
-            <p className="max-w-2xl text-sm text-muted-foreground">
-              Hide the username segment in home-directory paths and similar operator-visible log output. Standalone
-              username mentions outside of paths are not yet masked in the live transcript view. This is off by
-              default.
-            </p>
-          </div>
-          <ToggleSwitch
-            checked={censorUsernameInLogs}
-            onCheckedChange={() => updateGeneralMutation.mutate({ censorUsernameInLogs: !censorUsernameInLogs })}
-            disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
-            aria-label="Toggle username log censoring"
-          />
-        </div>
-      </section>
+        <SettingsGroup title="Logs">
+          <SettingsRow
+            label="Censor username in logs"
+            description="Hide the username segment in home-directory paths and similar log output. Standalone username mentions outside of paths are not yet masked in the live transcript view. Off by default."
+          >
+            <ToggleSwitch
+              checked={censorUsernameInLogs}
+              onCheckedChange={() => updateGeneralMutation.mutate({ censorUsernameInLogs: !censorUsernameInLogs })}
+              disabled={busy}
+              aria-label="Toggle username log censoring"
+            />
+          </SettingsRow>
+        </SettingsGroup>
       )}
 
       {showBackupRetention && (
-      <section>
-        <div className="space-y-5">
-          <div className="space-y-1.5">
-            <h2 className="text-sm font-semibold">Backup retention</h2>
-            <p className="max-w-2xl text-sm text-muted-foreground">
-              Configure how long automatic database backups are retained. Backups run roughly
-              every hour and are compressed with gzip. Within the daily window all backups are
-              kept; beyond that, one backup per week and one per month are preserved.
-            </p>
-          </div>
-
-          <div className="space-y-1.5">
-            <h3 className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Daily</h3>
-            <div className="flex flex-wrap gap-2">
-              {DAILY_RETENTION_PRESETS.map((days) => {
-                const active = backupRetention.dailyDays === days;
-                return (
-                  <button
-                    key={days}
-                    type="button"
-                    disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
-                    className={cn(
-                      "rounded-lg border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60",
-                      active
-                        ? "border-foreground bg-accent text-foreground"
-                        : "border-border bg-background hover:bg-accent/50",
-                    )}
-                    onClick={() =>
-                      updateGeneralMutation.mutate({
-                        backupRetention: { ...backupRetention, dailyDays: days },
-                      })
-                    }
-                  >
-                    <div className="text-sm font-medium">{days} days</div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <h3 className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Weekly</h3>
-            <div className="flex flex-wrap gap-2">
-              {WEEKLY_RETENTION_PRESETS.map((weeks) => {
-                const active = backupRetention.weeklyWeeks === weeks;
-                const label = weeks === 1 ? "1 week" : `${weeks} weeks`;
-                return (
-                  <button
-                    key={weeks}
-                    type="button"
-                    disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
-                    className={cn(
-                      "rounded-lg border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60",
-                      active
-                        ? "border-foreground bg-accent text-foreground"
-                        : "border-border bg-background hover:bg-accent/50",
-                    )}
-                    onClick={() =>
-                      updateGeneralMutation.mutate({
-                        backupRetention: { ...backupRetention, weeklyWeeks: weeks },
-                      })
-                    }
-                  >
-                    <div className="text-sm font-medium">{label}</div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <h3 className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Monthly</h3>
-            <div className="flex flex-wrap gap-2">
-              {MONTHLY_RETENTION_PRESETS.map((months) => {
-                const active = backupRetention.monthlyMonths === months;
-                const label = months === 1 ? "1 month" : `${months} months`;
-                return (
-                  <button
-                    key={months}
-                    type="button"
-                    disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
-                    className={cn(
-                      "rounded-lg border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60",
-                      active
-                        ? "border-foreground bg-accent text-foreground"
-                        : "border-border bg-background hover:bg-accent/50",
-                    )}
-                    onClick={() =>
-                      updateGeneralMutation.mutate({
-                        backupRetention: { ...backupRetention, monthlyMonths: months },
-                      })
-                    }
-                  >
-                    <div className="text-sm font-medium">{label}</div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      </section>
+        <SettingsGroup
+          title="Backup retention"
+          description="Automatic database backups run roughly every hour and are compressed with gzip. Within the daily window every backup is kept; beyond it, one per week and one per month are kept."
+        >
+          <SettingsRow label="Daily" description="Keep every backup for">
+            <SettingsChoice
+              ariaLabel="Daily backup retention"
+              options={DAILY_RETENTION_PRESETS.map((days) => ({ value: days, label: `${days} days` }))}
+              value={backupRetention.dailyDays}
+              disabled={busy}
+              onChange={(days) =>
+                updateGeneralMutation.mutate({ backupRetention: { ...backupRetention, dailyDays: days } })
+              }
+            />
+          </SettingsRow>
+          <SettingsRow label="Weekly" description="Then keep one a week for">
+            <SettingsChoice
+              ariaLabel="Weekly backup retention"
+              options={WEEKLY_RETENTION_PRESETS.map((weeks) => ({
+                value: weeks,
+                label: weeks === 1 ? "1 week" : `${weeks} weeks`,
+              }))}
+              value={backupRetention.weeklyWeeks}
+              disabled={busy}
+              onChange={(weeks) =>
+                updateGeneralMutation.mutate({ backupRetention: { ...backupRetention, weeklyWeeks: weeks } })
+              }
+            />
+          </SettingsRow>
+          <SettingsRow label="Monthly" description="Then keep one a month for">
+            <SettingsChoice
+              ariaLabel="Monthly backup retention"
+              options={MONTHLY_RETENTION_PRESETS.map((months) => ({
+                value: months,
+                label: months === 1 ? "1 month" : `${months} months`,
+              }))}
+              value={backupRetention.monthlyMonths}
+              disabled={busy}
+              onChange={(months) =>
+                updateGeneralMutation.mutate({ backupRetention: { ...backupRetention, monthlyMonths: months } })
+              }
+            />
+          </SettingsRow>
+        </SettingsGroup>
       )}
 
       {showFeedbackDataSharing && (
-      <section>
-        <div className="space-y-4">
-          <div className="space-y-1.5">
-            <h2 className="text-sm font-semibold">AI feedback sharing</h2>
-            <p className="max-w-2xl text-sm text-muted-foreground">
-              Control whether thumbs up and thumbs down votes can send the voted AI output to
-              Paperclip Labs. Votes are always saved locally.
-            </p>
-            {FEEDBACK_TERMS_URL ? (
-              <a
-                href={FEEDBACK_TERMS_URL}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex text-sm text-muted-foreground underline underline-offset-4 hover:text-foreground"
-              >
-                Read our terms of service
-              </a>
-            ) : null}
-          </div>
-          {feedbackDataSharingPreference === "prompt" ? (
-            <div className="rounded-lg bg-accent/20 px-3 py-2 text-sm text-muted-foreground">
-              No default is saved yet. The next thumbs up or thumbs down choice will ask once and
-              then save the answer here.
-            </div>
-          ) : null}
-          <div className="flex flex-wrap gap-2">
-            {[
-              {
-                value: "allowed",
-                label: "Always allow",
-                description: "Share voted AI outputs automatically.",
-              },
-              {
-                value: "not_allowed",
-                label: "Don't allow",
-                description: "Keep voted AI outputs local only.",
-              },
-            ].map((option) => {
-              const active = feedbackDataSharingPreference === option.value;
-              return (
-                <button
-                  key={option.value}
-                  type="button"
-                  disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
-                  className={cn(
-                    "rounded-lg border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60",
-                    active
-                      ? "border-foreground bg-accent text-foreground"
-                      : "border-border bg-background hover:bg-accent/50",
-                  )}
-                  onClick={() =>
-                    updateGeneralMutation.mutate({
-                      feedbackDataSharingPreference: option.value as
-                        | "allowed"
-                        | "not_allowed",
-                    })
-                  }
-                >
-                  <div className="text-sm font-medium">{option.label}</div>
-                  <div className="text-xs text-muted-foreground">
-                    {option.description}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-          <p className="text-xs text-muted-foreground">
+        <SettingsGroup
+          title="AI feedback sharing"
+          description={
+            <>
+              Whether a thumbs up or thumbs down can send the voted AI output to Paperclip Labs.
+              Votes are always saved locally.
+              {FEEDBACK_TERMS_URL ? (
+                <>
+                  {" "}
+                  <a
+                    href={FEEDBACK_TERMS_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="underline underline-offset-4 hover:text-foreground"
+                  >
+                    Read our terms of service
+                  </a>
+                </>
+              ) : null}
+            </>
+          }
+        >
+          <SettingsRow
+            label="Share voted outputs"
+            description={
+              feedbackDataSharingPreference === "prompt"
+                ? "No default is saved yet. The next vote asks once and saves the answer here."
+                : feedbackDataSharingPreference === "allowed"
+                  ? "Voted AI outputs are shared automatically."
+                  : "Voted AI outputs stay local."
+            }
+          >
+            <SettingsChoice
+              ariaLabel="AI feedback sharing"
+              options={[
+                { value: "allowed", label: "Always allow" },
+                { value: "not_allowed", label: "Don't allow" },
+              ]}
+              value={feedbackDataSharingPreference === "prompt" ? undefined : feedbackDataSharingPreference}
+              disabled={busy}
+              onChange={(value) =>
+                updateGeneralMutation.mutate({
+                  feedbackDataSharingPreference: value as "allowed" | "not_allowed",
+                })
+              }
+            />
+          </SettingsRow>
+          <div className="bg-muted/40 px-5 py-3 text-xs leading-relaxed text-muted-foreground">
             To retest the first-use prompt in local dev, remove the{" "}
             <code>feedbackDataSharingPreference</code> key from the{" "}
             <code>instance_settings.general</code> JSON row for this instance, or set it back to{" "}
             <code>"prompt"</code>. Unset and <code>"prompt"</code> both mean no default has been
             chosen yet.
-          </p>
-        </div>
-      </section>
-
+          </div>
+        </SettingsGroup>
       )}
 
       {showSignOut && (
-      <section>
-        <div className="flex items-start justify-between gap-4">
-          <div className="space-y-1.5">
-            <h2 className="text-sm font-semibold">Sign out</h2>
-            <p className="max-w-2xl text-sm text-muted-foreground">
-              Sign out of this Paperclip instance. You will be redirected to the login page.
-            </p>
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={signOutMutation.isPending || updateGeneralMutation.isPending}
-            onClick={() => {
-              setActionError(null);
-              signOutMutation.mutate();
-            }}
+        <SettingsGroup title="Account">
+          <SettingsRow
+            label="Sign out"
+            description="Sign out of this Paperclip instance and go back to the login page."
           >
-            <LogOut className="size-4" />
-            {signOutMutation.isPending ? "Signing out..." : "Sign out"}
-          </Button>
-        </div>
-      </section>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={busy}
+              onClick={() => {
+                setActionError(null);
+                signOutMutation.mutate();
+              }}
+            >
+              <LogOut className="size-4" />
+              {signOutMutation.isPending ? "Signing out..." : "Sign out"}
+            </Button>
+          </SettingsRow>
+        </SettingsGroup>
       )}
-    </div>
+    </>
   );
+
+  return embedded ? <div className="flex flex-col gap-8">{body}</div> : <SettingsPage>{body}</SettingsPage>;
 }
 
-function StatusBox({ label, value }: { label: string; value: string }) {
+function StatusRow({ label, value, ok }: { label: string; value: string; ok?: boolean }) {
   return (
-    <div className="space-y-1">
-      <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{label}</div>
-      <div className="text-sm font-medium">{value}</div>
-    </div>
+    <SettingsRow label={label}>
+      <span className="flex items-center gap-2 text-sm text-muted-foreground">
+        {ok !== undefined ? (
+          <span
+            aria-hidden
+            className={cn("size-2 rounded-full", ok ? "bg-(--status-task-done)" : "bg-destructive")}
+          />
+        ) : null}
+        {value}
+      </span>
+    </SettingsRow>
   );
 }

@@ -92,11 +92,12 @@ export function AgentObservabilitySettingsView(props: AgentObservabilitySettings
     setValidation(null); onSave(parsed.data);
   }
   const receipt = props.result?.revision === revision ? props.result : settings?.lastTest;
-  return <section aria-labelledby="agent-observability-heading" className="max-w-2xl space-y-4">
-    <div className="space-y-1">
-      <h2 id="agent-observability-heading" className="text-lg font-medium">Agent observability</h2>
-      <p className="text-sm text-muted-foreground">Send Codex, Claude Code and native OpenCode execution data to your observability service.</p>
+  return <section aria-labelledby="agent-observability-heading" data-slot="settings-group" className="flex flex-col gap-3">
+    <div className="flex flex-col gap-1">
+      <h2 id="agent-observability-heading" className="text-sm font-medium text-foreground">Agent observability</h2>
+      <p className="text-sm leading-relaxed text-muted-foreground">Send Codex, Claude Code and native OpenCode execution data to your observability service.</p>
     </div>
+    <div data-slot="settings-group-card" className="flex flex-col gap-4 rounded-xl border border-border bg-card p-5">
     {!canManage ? <p className="text-sm text-muted-foreground">Manage connections permission is required to configure agent observability.</p> : <>
       <fieldset disabled={busy} className="space-y-4">
         <div className="space-y-2">
@@ -158,6 +159,7 @@ export function AgentObservabilitySettingsView(props: AgentObservabilitySettings
         <Button type="button" size="sm" variant="ghost" disabled={busy || dirty || hasConflict} onClick={onRemove}>{removing ? "Removing…" : "Remove configuration"}</Button>
       </div>}
     </>}
+    </div>
   </section>;
 }
 
