@@ -11,6 +11,7 @@ import { PanelProvider } from "../context/PanelContext";
 import { ThemeProvider } from "../context/ThemeContext";
 import { ToastProvider } from "../context/ToastContext";
 import { DialogProvider } from "../context/DialogContext";
+import { getRecentTasksStorageKey, readRecentTasks, recordRecentTask } from "../lib/recent-tasks";
 import { IssueDetail, TaskDetailSurface } from "./IssueDetail";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -200,7 +201,7 @@ function installMockFetch() {
       });
 
     if (pathname === "/api/auth/get-session") {
-      return json({ session: { userId: "user-1" }, user: { id: "user-1", name: "Riley Board" } });
+      return json({ session: { id: "session-1", userId: "user-1" }, user: { id: "user-1", email: "riley@example.com", name: "Riley Board", image: null }, sentryDsn: null });
     }
     if (pathname === "/api/instance/settings/experimental") {
       return json({ enableStreamlinedUi: true, enableAgentChat: true });
@@ -256,6 +257,7 @@ describe("IssueDetail & AgentChat mobile parity", () => {
   let restoreFetch: () => void;
 
   beforeEach(() => {
+    window.localStorage.clear();
     testState.issue = BASE_ISSUE;
     restoreFetch = installMockFetch();
     if (!globalThis.ResizeObserver) {
@@ -395,5 +397,33 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     expect(document.querySelector('[data-testid="mobile-task-side-panel"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="task-side-panel-sentinel"]')?.textContent).toContain("PAP-9001");
     expect(container.querySelector<HTMLButtonElement>('button[aria-label="Hide properties"]')).not.toBeNull();
+  });
+
+  it("does not move an existing Recents task to the top when opened passively", async () => {
+    const storageKey = getRecentTasksStorageKey(COMPANY_ID, "user-1");
+    const newerIssue: Issue = {
+      ...BASE_ISSUE,
+      id: "33333333-3333-4333-8333-333333333333",
+      identifier: "PAP-6795",
+      title: "Newer active task",
+      updatedAt: new Date("2026-08-02T12:00:00Z"),
+    };
+    recordRecentTask(BASE_ISSUE, "user-1", 1_000);
+    recordRecentTask(newerIssue, "user-1", 2_000);
+
+    await act(async () => {
+      root.render(
+        <Harness initialEntry="/PAP/issues/PAP-6794">
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+
+    const entries = readRecentTasks(storageKey, COMPANY_ID);
+    expect(entries.map((entry) => entry.id)).toEqual([newerIssue.id, BASE_ISSUE.id]);
+    expect(entries[1]?.recordedAt).toBe(1_000);
   });
 });

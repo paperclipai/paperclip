@@ -3889,13 +3889,26 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     enabled: !!selectedCompanyId,
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
-  const recentTaskVisit = useRef<string | null>(null);
+  const recordLocalTaskActivity = useCallback(
+    (target: Issue | null | undefined, activityAt = Date.now()) => {
+      if (
+        !(streamlinedUiEnabled || coordinatorWorkspaceEnabled)
+        || !target
+        || !sessionResolved
+        || conversation
+        || target.conversationAgentId
+        || target.hiddenAt
+      ) {
+        return;
+      }
+      recordRecentTask(target, currentUserId, activityAt);
+    },
+    [streamlinedUiEnabled, coordinatorWorkspaceEnabled, sessionResolved, conversation, currentUserId],
+  );
   useEffect(() => {
     if (!(streamlinedUiEnabled || coordinatorWorkspaceEnabled) || !loadedIssue || !sessionResolved
       || conversation || loadedIssue.conversationAgentId || loadedIssue.hiddenAt) return;
-    const visit = `${loadedIssue.companyId}:${currentUserId}:${loadedIssue.id}`;
-    recordRecentTask(loadedIssue, currentUserId, recentTaskVisit.current === visit ? undefined : Date.now());
-    recentTaskVisit.current = visit;
+    recordRecentTask(loadedIssue, currentUserId);
   }, [loadedIssue, currentUserId, sessionResolved, streamlinedUiEnabled, coordinatorWorkspaceEnabled, conversation]);
   const { data: boardAccess } = useQuery({
     queryKey: queryKeys.access.currentBoardAccess,
@@ -4715,9 +4728,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       const issueRefs = new Set<string>([issueId!, nextIssue.id]);
       if (nextIssue.identifier) issueRefs.add(nextIssue.identifier);
       mergeIssueResponseIntoCaches(issueRefs, nextIssue);
-      if (streamlinedUiEnabled && sessionResolved) {
-        recordRecentTask(nextIssue, currentUserId, Date.now());
-      }
+      recordLocalTaskActivity(nextIssue);
       queryClient.invalidateQueries({
         queryKey: queryKeys.issues.activity(issueId!),
       });
@@ -5149,8 +5160,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
     onMutate: ({ approvalId, action }) => {
       setPendingApprovalAction({ approvalId, action });
+      return { targetIssue: loadedIssue };
     },
-    onSuccess: (_approval, variables) => {
+    onSuccess: (_approval, variables, context) => {
+      recordLocalTaskActivity(context?.targetIssue);
       invalidateIssueDetail();
       queryClient.invalidateQueries({
         queryKey: queryKeys.issues.approvals(issueId!),
@@ -5338,12 +5351,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           ),
         );
       }
-      if (streamlinedUiEnabled && issue && sessionResolved) {
-        recordRecentTask(
-          issue,
-          currentUserId,
-          new Date(comment.createdAt).getTime(),
-        );
+      if (issue?.id === comment.issueId) {
+        recordLocalTaskActivity(issue, new Date(comment.createdAt).getTime());
       }
     },
     onError: (err, _variables, context) => {
@@ -5414,6 +5423,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       }),
     onSuccess: (interaction) => {
       upsertInteractionInCache(interaction);
+      if (issue?.id === interaction.issueId) recordLocalTaskActivity(issue);
       if (
         interaction.kind === "suggest_tasks" &&
         resolvedCompanyId &&
@@ -5465,6 +5475,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     }) => issuesApi.rejectInteraction(issueId!, interaction.id, reason),
     onSuccess: (interaction) => {
       upsertInteractionInCache(interaction);
+      if (issue?.id === interaction.issueId) recordLocalTaskActivity(issue);
       invalidateIssueDetail();
       invalidateIssueCollections();
       pushToast({
@@ -5495,6 +5506,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     }) => issuesApi.respondToInteraction(issueId!, interaction.id, { answers }),
     onSuccess: (interaction) => {
       upsertInteractionInCache(interaction);
+      if (issue?.id === interaction.issueId) recordLocalTaskActivity(issue);
       invalidateIssueDetail();
       invalidateIssueCollections();
       pushToast({
@@ -5526,6 +5538,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       issuesApi.submitInteractionVerdicts(issueId!, interaction.id, verdicts),
     onSuccess: (interaction, variables) => {
       upsertInteractionInCache(interaction);
+      if (issue?.id === interaction.issueId) recordLocalTaskActivity(issue);
       invalidateIssueDetail();
       invalidateIssueCollections();
       const applied = variables.verdicts.length;
@@ -5558,6 +5571,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     }) => issuesApi.cancelInteraction(issueId!, interaction.id),
     onSuccess: (interaction) => {
       upsertInteractionInCache(interaction);
+      if (issue?.id === interaction.issueId) recordLocalTaskActivity(issue);
       invalidateIssueDetail();
       invalidateIssueCollections();
       pushToast({
@@ -5765,9 +5779,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         if (!historyExpanded) {
           await queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId!), exact: true, refetchType: "none" });
         }
-        if (streamlinedUiEnabled && sessionResolved) {
-          recordRecentTask(nextIssue, currentUserId, new Date(comment.createdAt).getTime());
-        }
+        recordLocalTaskActivity(nextIssue, new Date(comment.createdAt).getTime());
       }
       if (context?.optimisticCommentId) {
         setOptimisticComments((current) =>
@@ -7385,6 +7397,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       });
     },
     onSuccess: (created) => {
+      recordLocalTaskActivity(created);
       invalidateIssueCollections();
       pushToast({
         title: "Isolated re-issue created",

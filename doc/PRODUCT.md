@@ -109,10 +109,11 @@ The Tasks tab keeps the full relationship list and shows each task once. Project
 groups omit tasks already shown in the other sections and disappear when empty.
 
 Sidebar Recents and Classic Recent Tasks show tasks from the viewer’s own
-recent activity as a flat list. A subtask has its own row and its own unread
-marker. Tasks archived from the viewer’s inbox leave Recents. Canceled and
-completed tasks remain eligible. Opening a recent task moves its row to the top
-of Recents.
+recent activity as a flat list ordered by most recent activity. A subtask has
+its own row and its own unread marker. Tasks archived from the viewer’s inbox
+leave Recents. Canceled and completed tasks remain eligible. Clicking or opening
+an existing item in Recents does not move it to the top; items re-sort only
+when new activity occurs.
 
 Standard Recents also shows recent chats and projects.
 Coordinator Recents lets you pin tasks, agent chats, and projects above More.
