@@ -1,4 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import {
   AlertTriangle,
   Braces,
@@ -16,218 +24,37 @@ import {
   ShieldAlert,
   XCircle,
 } from "lucide-react";
-import {
-  SCHEMA_REF_REGEX,
-  parseSchemaRef,
-  type ParsedSchemaRef,
-  type SchemaBlock,
-} from "@paperclipai/shared";
+import type { SchemaBlock } from "@paperclipai/shared";
 import { Badge } from "@/components/ui/badge";
 import { copyTextToClipboard } from "../lib/clipboard";
+import {
+  EMPTY_SCHEMA_BLOCKS,
+  canonicalSchemaBlockKey,
+  extractFencedSchemaBlocks,
+  getUnfencedSchemaBlocks,
+  hasMatchingSchemaBlock,
+  isPlainRecord,
+  parseJsonSchemaBlock,
+  parseSchemaFenceMeta,
+  safeHttpsUrl,
+  type ParsedFencedSchemaBlock,
+} from "../lib/schema-block-utils";
 import { cn } from "../lib/utils";
 
-export const EMPTY_SCHEMA_BLOCKS: readonly SchemaBlock[] = [];
+export {
+  EMPTY_SCHEMA_BLOCKS,
+  canonicalSchemaBlockKey,
+  extractFencedSchemaBlocks,
+  getUnfencedSchemaBlocks,
+  hasMatchingSchemaBlock,
+  parseJsonSchemaBlock,
+  parseSchemaFenceMeta,
+  safeHttpsUrl,
+  type ParsedFencedSchemaBlock,
+};
 
-const SCHEMA_META_TOKEN_RE = /(?:^|\s)schema=([a-z0-9][a-z0-9_-]{0,63}@[1-9][0-9]*)(?=\s|$)/i;
-const FENCED_JSON_BLOCK_RE = /^(`{3,}|~{3,})[ \t]*json(?:[ \t]+([^\r\n]*))?\r?\n([\s\S]*?)\r?\n\1[ \t]*$/gim;
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function canonicalizeValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(canonicalizeValue);
-  }
-  if (isPlainRecord(value)) {
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort()) {
-      const entry = value[key];
-      if (entry !== undefined) {
-        sorted[key] = canonicalizeValue(entry);
-      }
-    }
-    return sorted;
-  }
-  return value;
-}
-
-export function canonicalSchemaBlockKey(block: SchemaBlock): string {
-  return `${block.schema.toLowerCase()}@${block.version}:${JSON.stringify(canonicalizeValue(block.data))}`;
-}
-
-export function parseSchemaFenceMeta(meta: string | null | undefined): ParsedSchemaRef | null {
-  if (!meta) return null;
-  const match = SCHEMA_META_TOKEN_RE.exec(meta);
-  if (!match?.[1]) return null;
-  try {
-    return parseSchemaRef(match[1].toLowerCase());
-  } catch {
-    return null;
-  }
-}
-
-export interface ParsedFencedSchemaBlock {
-  block: SchemaBlock;
-  rawJson: string;
-}
-
-/**
- * Parses a JSON code-fence payload into a `SchemaBlock` when valid.
- *
- * Supports:
- * 1. Explicit fence metadata (` ```json schema=<name>@<version> `) with raw `data` object
- *    (or `{ schema, data }` envelope).
- * 2. Envelope JSON (` ```json\n{ "schema": "<name>@<version>", "data": { ... } }\n``` `)
- *    emitted by `formatBlocksAsFencedJson`.
- *
- * Returns `null` when JSON is malformed or not a schema object so callers fall back
- * cleanly to standard code block rendering.
- */
-export function parseJsonSchemaBlock(
-  rawCode: string,
-  explicitRef?: string | null,
-): ParsedFencedSchemaBlock | null {
-  const trimmed = rawCode.trim();
-  if (!trimmed.startsWith("{")) return null;
-
-  let parsedRef: ParsedSchemaRef | null = null;
-  if (explicitRef) {
-    try {
-      parsedRef = parseSchemaRef(explicitRef.toLowerCase());
-    } catch {
-      return null;
-    }
-  } else if (!trimmed.includes('"schema"') || !trimmed.includes('"data"')) {
-    return null;
-  }
-
-  let parsedJson: unknown;
-  try {
-    parsedJson = JSON.parse(trimmed);
-  } catch {
-    return null;
-  }
-
-  if (!isPlainRecord(parsedJson)) return null;
-
-  if (parsedRef) {
-    const keys = Object.keys(parsedJson);
-    const isWrappedEnvelope =
-      keys.length === 2 &&
-      typeof parsedJson.schema === "string" &&
-      parsedJson.schema.trim().toLowerCase() === parsedRef.ref &&
-      isPlainRecord(parsedJson.data);
-    const data = isWrappedEnvelope ? (parsedJson.data as Record<string, unknown>) : parsedJson;
-    return {
-      block: {
-        schema: parsedRef.name,
-        version: parsedRef.version,
-        data,
-      },
-      rawJson: JSON.stringify(data, null, 2),
-    };
-  }
-
-  const keys = Object.keys(parsedJson);
-  if (
-    keys.length !== 2 ||
-    typeof parsedJson.schema !== "string" ||
-    !SCHEMA_REF_REGEX.test(parsedJson.schema.trim().toLowerCase()) ||
-    !isPlainRecord(parsedJson.data)
-  ) {
-    return null;
-  }
-
-  try {
-    const envelopeRef = parseSchemaRef(parsedJson.schema.trim().toLowerCase());
-    return {
-      block: {
-        schema: envelopeRef.name,
-        version: envelopeRef.version,
-        data: parsedJson.data,
-      },
-      rawJson: JSON.stringify(parsedJson.data, null, 2),
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function extractFencedSchemaBlocks(markdown: string | null | undefined): SchemaBlock[] {
-  if (!markdown || !markdown.includes("```") && !markdown.includes("~~~")) {
-    return EMPTY_SCHEMA_BLOCKS as SchemaBlock[];
-  }
-  const found: SchemaBlock[] = [];
-  FENCED_JSON_BLOCK_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = FENCED_JSON_BLOCK_RE.exec(markdown)) !== null) {
-    const meta = match[2] ?? null;
-    const rawBody = match[3] ?? "";
-    const metaRef = parseSchemaFenceMeta(meta);
-    const parsed = parseJsonSchemaBlock(rawBody, metaRef?.ref ?? null);
-    if (parsed) {
-      found.push(parsed.block);
-    }
-  }
-  return found;
-}
-
-export function getUnfencedSchemaBlocks(
-  markdown: string | null | undefined,
-  blocks: readonly SchemaBlock[] | null | undefined,
-): readonly SchemaBlock[] {
-  if (!blocks || blocks.length === 0) return EMPTY_SCHEMA_BLOCKS;
-  if (!markdown || (!markdown.includes("```") && !markdown.includes("~~~"))) {
-    return blocks;
-  }
-  const fenced = extractFencedSchemaBlocks(markdown);
-  if (fenced.length === 0) return blocks;
-  const fencedKeys = new Set(fenced.map(canonicalSchemaBlockKey));
-  const remaining = blocks.filter((block) => !fencedKeys.has(canonicalSchemaBlockKey(block)));
-  return remaining.length > 0 ? remaining : EMPTY_SCHEMA_BLOCKS;
-}
-
-export function hasMatchingSchemaBlock(
-  schemaRef: string | null | undefined,
-  sources: {
-    schemaBlocks?: readonly SchemaBlock[] | null;
-    markdownBodies?: ReadonlyArray<string | null | undefined>;
-    commentSchemaBlocks?: ReadonlyArray<readonly SchemaBlock[] | null | undefined>;
-  },
-): boolean {
-  if (!schemaRef) return false;
-  let target: ParsedSchemaRef;
-  try {
-    target = parseSchemaRef(schemaRef.trim().toLowerCase());
-  } catch {
-    return false;
-  }
-
-  const matches = (block: SchemaBlock) =>
-    block.schema.toLowerCase() === target.name && block.version === target.version;
-
-  if (sources.schemaBlocks?.some(matches)) return true;
-  if (sources.commentSchemaBlocks?.some((list) => list?.some(matches))) return true;
-  if (sources.markdownBodies) {
-    for (const body of sources.markdownBodies) {
-      if (!body) continue;
-      if (extractFencedSchemaBlocks(body).some(matches)) return true;
-    }
-  }
-  return false;
-}
-
-export function safeHttpsUrl(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === "https:" ? parsed.toString() : null;
-  } catch {
-    return null;
-  }
+function scStyle(cssVar: string): CSSProperties {
+  return { "--sc": `var(${cssVar})` } as CSSProperties;
 }
 
 function asNonEmptyString(value: unknown): string | null {
@@ -245,7 +72,9 @@ function formatDurationValue(data: Record<string, unknown>): string | null {
   if (durationMs === null || durationMs < 0) return null;
   if (durationMs < 1000) return `${Math.round(durationMs)}ms`;
   const seconds = durationMs / 1000;
-  return seconds < 60 ? `${seconds.toFixed(seconds < 10 ? 2 : 1)}s` : `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`;
+  return seconds < 60
+    ? `${seconds.toFixed(seconds < 10 ? 2 : 1)}s`
+    : `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`;
 }
 
 function severityPresentation(rawSeverity: string | null) {
@@ -255,30 +84,35 @@ function severityPresentation(rawSeverity: string | null) {
       return {
         label: "critical",
         badgeClass: "border-destructive/40 bg-destructive/15 text-destructive",
+        statusVar: null as string | null,
         Icon: ShieldAlert,
       };
     case "high":
       return {
         label: "high",
-        badgeClass: "border-orange-500/40 bg-orange-500/15 text-orange-700 dark:text-orange-300",
+        badgeClass: "status-chip",
+        statusVar: "--status-task-blocked",
         Icon: AlertTriangle,
       };
     case "medium":
       return {
         label: "medium",
-        badgeClass: "border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300",
+        badgeClass: "status-chip",
+        statusVar: "--status-task-todo",
         Icon: AlertTriangle,
       };
     case "low":
       return {
         label: "low",
-        badgeClass: "border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-300",
+        badgeClass: "status-chip",
+        statusVar: "--status-task-in_progress",
         Icon: Info,
       };
     default:
       return {
         label: normalized || "info",
         badgeClass: "border-border bg-muted text-muted-foreground",
+        statusVar: null as string | null,
         Icon: Info,
       };
   }
@@ -306,6 +140,7 @@ function FindingCardBody({ data }: { data: Record<string, unknown> }) {
         <Badge
           variant="outline"
           className={cn("gap-1 font-mono text-xs uppercase", severity.badgeClass)}
+          style={severity.statusVar ? scStyle(severity.statusVar) : undefined}
         >
           <SeverityIcon className="h-3 w-3 shrink-0" aria-hidden="true" />
           {severity.label}
@@ -402,10 +237,9 @@ function TestReportCardBody({ data }: { data: Record<string, unknown> }) {
             variant="outline"
             className={cn(
               "gap-1 font-mono text-xs",
-              isPassed
-                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                : "border-destructive/40 bg-destructive/15 text-destructive",
+              isPassed ? "status-chip" : "border-destructive/40 bg-destructive/15 text-destructive",
             )}
+            style={isPassed ? scStyle("--status-task-done") : undefined}
           >
             {isPassed ? (
               <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -432,7 +266,7 @@ function TestReportCardBody({ data }: { data: Record<string, unknown> }) {
         <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
           <div className="rounded-sm border border-border bg-muted/30 px-2.5 py-1.5">
             <div className="text-xs text-muted-foreground">Passed</div>
-            <div className="font-mono text-sm font-semibold text-emerald-700 dark:text-emerald-300">
+            <div className="font-mono text-sm font-semibold text-(--diff-add-fg)">
               {passedCount ?? 0}
             </div>
           </div>
@@ -531,10 +365,10 @@ function GitCommitCardBody({ data }: { data: Record<string, unknown> }) {
             </span>
           ) : null}
           {insertions !== null ? (
-            <span className="text-emerald-700 dark:text-emerald-300">+{insertions}</span>
+            <span className="text-(--diff-add-fg)">+{insertions}</span>
           ) : null}
           {deletions !== null ? (
-            <span className="text-destructive">-{deletions}</span>
+            <span className="text-(--diff-remove-fg)">-{deletions}</span>
           ) : null}
         </div>
       ) : null}
@@ -546,22 +380,26 @@ function pullRequestStateStyle(state: string) {
   switch (state) {
     case "merged":
       return {
-        badgeClass: "border-violet-500/40 bg-violet-500/15 text-violet-700 dark:text-violet-300",
+        badgeClass: "status-chip",
+        statusVar: "--status-task-in_review" as string | null,
         Icon: GitMerge,
       };
     case "open":
       return {
-        badgeClass: "border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+        badgeClass: "status-chip",
+        statusVar: "--status-task-done" as string | null,
         Icon: GitPullRequest,
       };
     case "closed":
       return {
         badgeClass: "border-destructive/40 bg-destructive/15 text-destructive",
+        statusVar: null as string | null,
         Icon: GitPullRequest,
       };
     default:
       return {
         badgeClass: "border-border bg-muted text-muted-foreground",
+        statusVar: null as string | null,
         Icon: GitPullRequest,
       };
   }
@@ -570,7 +408,7 @@ function pullRequestStateStyle(state: string) {
 function PullRequestCardBody({ data }: { data: Record<string, unknown> }) {
   const number = asFiniteNumber(data.number);
   const state = (asNonEmptyString(data.state) ?? "open").toLowerCase();
-  const { badgeClass, Icon: StateIcon } = pullRequestStateStyle(state);
+  const { badgeClass, statusVar, Icon: StateIcon } = pullRequestStateStyle(state);
   const title = asNonEmptyString(data.title);
   const repo = asNonEmptyString(data.repo);
   const head = asNonEmptyString(data.head) ?? asNonEmptyString(data.branch);
@@ -582,7 +420,11 @@ function PullRequestCardBody({ data }: { data: Record<string, unknown> }) {
     <div className="space-y-2 p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          <Badge variant="outline" className={cn("gap-1 font-mono text-xs capitalize", badgeClass)}>
+          <Badge
+            variant="outline"
+            className={cn("gap-1 font-mono text-xs capitalize", badgeClass)}
+            style={statusVar ? scStyle(statusVar) : undefined}
+          >
             <StateIcon className="h-3 w-3 shrink-0" aria-hidden="true" />
             {number !== null ? `#${number} · ${state}` : state}
           </Badge>
@@ -667,9 +509,15 @@ function CustomValueView({ value, depth = 0 }: { value: unknown; depth?: number 
   }
 
   if (depth >= 3) {
+    let serialized = "[Complex value]";
+    try {
+      serialized = JSON.stringify(value);
+    } catch {
+      // Fall back to static label on non-serializable values.
+    }
     return (
       <code className="block overflow-x-auto rounded-sm bg-muted/40 px-1.5 py-1 font-mono text-xs text-muted-foreground">
-        {JSON.stringify(value)}
+        {serialized}
       </code>
     );
   }
@@ -716,7 +564,12 @@ function CustomValueView({ value, depth = 0 }: { value: unknown; depth?: number 
       return <span className="font-mono text-xs text-muted-foreground">{"{}"}</span>;
     }
     return (
-      <dl className={cn("divide-y divide-border/60", depth > 0 && "rounded-sm border border-border/60 bg-muted/20 px-2.5 py-1")}>
+      <dl
+        className={cn(
+          "divide-y divide-border/60",
+          depth > 0 && "rounded-sm border border-border/60 bg-muted/20 px-2.5 py-1",
+        )}
+      >
         {entries.map(([key, entryValue]) => (
           <div
             key={key}

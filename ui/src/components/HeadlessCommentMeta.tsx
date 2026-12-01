@@ -121,12 +121,12 @@ export const CommentKvLabelsBar = memo(function CommentKvLabelsBar({
       {entries.map(([key, value]) => (
         <span
           key={key}
-          className="inline-flex max-w-full items-center gap-0.5 rounded-sm border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-xs"
+          className="inline-flex max-w-full flex-wrap items-baseline gap-0.5 rounded-sm border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-xs"
           title={`${key}=${value}`}
         >
-          <span className="truncate text-muted-foreground">{key}</span>
+          <span className="break-all text-muted-foreground">{key}</span>
           <span className="text-muted-foreground/70">=</span>
-          <span className="truncate font-medium text-foreground">{value}</span>
+          <span className="break-all font-medium text-foreground">{value}</span>
         </span>
       ))}
     </div>

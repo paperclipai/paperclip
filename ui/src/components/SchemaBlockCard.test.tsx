@@ -218,6 +218,15 @@ describe("SchemaBlockCard and MarkdownBody schema fences", () => {
       </div>,
     );
     expect(dom.querySelectorAll('[data-testid="schema-block-card"]')).toHaveLength(2);
+
+    // Ensure deeply nested objects do not blow the stack during canonical deduplication
+    let deepNested: Record<string, unknown> = { leaf: true };
+    for (let i = 0; i < 40; i += 1) {
+      deepNested = { child: deepNested };
+    }
+    const deepBlock = { schema: "deep-test", version: 1, data: deepNested };
+    const deepMd = `\`\`\`json schema=deep-test@1\n${JSON.stringify(deepNested)}\n\`\`\``;
+    expect(getUnfencedSchemaBlocks(deepMd, [deepBlock])).toHaveLength(0);
   });
 });
 

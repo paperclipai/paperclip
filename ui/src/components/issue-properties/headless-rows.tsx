@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState, type CSSProperties } from "react";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
   Braces,
@@ -22,7 +22,6 @@ import { Badge } from "@/components/ui/badge";
 import { ApiError } from "../../api/client";
 import { issuesApi } from "../../api/issues";
 import { queryKeys } from "../../lib/queryKeys";
-import { cn } from "../../lib/utils";
 import { hasMatchingSchemaBlock } from "../SchemaBlockCard";
 import { PropertyRow } from "./primitives";
 
@@ -30,6 +29,87 @@ export interface KvLabelMutationPayload {
   set?: Record<string, string>;
   delete?: string[];
   ifMatch?: Record<string, string | null>;
+}
+
+function scStyle(cssVar: string): CSSProperties {
+  return { "--sc": `var(${cssVar})` } as CSSProperties;
+}
+
+function isCommentRecord(
+  value: unknown,
+): value is Pick<IssueComment, "id" | "body" | "schemaBlocks"> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { body?: unknown }).body === "string"
+  );
+}
+
+export function unwrapCachedIssueComments(
+  data: unknown,
+): Array<Pick<IssueComment, "id" | "body" | "schemaBlocks">> {
+  if (!data) return [];
+  if (Array.isArray(data)) {
+    return data.filter(isCommentRecord);
+  }
+  if (typeof data === "object") {
+    if ("pages" in data && Array.isArray((data as { pages?: unknown }).pages)) {
+      const pages = (data as { pages: unknown[] }).pages;
+      const flattened: Array<Pick<IssueComment, "id" | "body" | "schemaBlocks">> = [];
+      for (const page of pages) {
+        if (Array.isArray(page)) {
+          for (const item of page) {
+            if (isCommentRecord(item)) flattened.push(item);
+          }
+        } else if (
+          page &&
+          typeof page === "object" &&
+          "comments" in page &&
+          Array.isArray((page as { comments?: unknown }).comments)
+        ) {
+          for (const item of (page as { comments: unknown[] }).comments) {
+            if (isCommentRecord(item)) flattened.push(item);
+          }
+        }
+      }
+      return flattened;
+    }
+    if ("comments" in data && Array.isArray((data as { comments?: unknown }).comments)) {
+      return (data as { comments: unknown[] }).comments.filter(isCommentRecord);
+    }
+  }
+  return [];
+}
+
+function readCachedIssueComments(
+  queryClient: QueryClient,
+  issueId: string,
+  identifier?: string | null,
+): Array<Pick<IssueComment, "id" | "body" | "schemaBlocks">> {
+  const refs = [issueId];
+  const trimmedIdentifier = identifier?.trim();
+  if (trimmedIdentifier && trimmedIdentifier !== issueId) {
+    refs.push(trimmedIdentifier);
+  }
+
+  const seenIds = new Set<string>();
+  const collected: Array<Pick<IssueComment, "id" | "body" | "schemaBlocks">> = [];
+
+  for (const ref of refs) {
+    const entries = queryClient.getQueriesData({
+      queryKey: queryKeys.issues.comments(ref),
+    });
+    for (const [, data] of entries) {
+      for (const comment of unwrapCachedIssueComments(data)) {
+        const key = typeof comment.id === "string" && comment.id ? comment.id : `${collected.length}:${comment.body}`;
+        if (seenIds.has(key)) continue;
+        seenIds.add(key);
+        collected.push(comment);
+      }
+    }
+  }
+
+  return collected;
 }
 
 export function formatLeaseRemaining(remainingMs: number): string {
@@ -102,6 +182,9 @@ export function HeadlessChannelScopeRows({
     </PropertyRow>
   );
 }
+
+const TOUCH_SAFE_MONO_INPUT_CLASS =
+  "min-w-0 font-mono text-base text-foreground outline-none md:text-xs [@media(pointer:coarse)]:text-base";
 
 export function IssueKvLabelsRow({
   issue,
@@ -328,7 +411,7 @@ export function IssueKvLabelsRow({
                       }}
                       autoFocus
                       disabled={saving}
-                      className="w-20 min-w-0 bg-transparent font-mono text-xs text-foreground outline-none"
+                      className={`w-24 bg-transparent ${TOUCH_SAFE_MONO_INPUT_CLASS}`}
                     />
                     <button
                       type="button"
@@ -357,7 +440,7 @@ export function IssueKvLabelsRow({
               return (
                 <span
                   key={key}
-                  className="inline-flex max-w-full items-center gap-0.5 rounded-sm border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-xs"
+                  className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-sm border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-xs"
                   title={`${key}=${value}`}
                 >
                   {editable ? (
@@ -369,18 +452,18 @@ export function IssueKvLabelsRow({
                         setEditingKey(key);
                         setEditingValue(value);
                       }}
-                      className="inline-flex min-w-0 items-center gap-0.5 text-left hover:underline disabled:opacity-50"
+                      className="inline-flex max-w-full min-w-0 flex-wrap items-baseline gap-0.5 text-left hover:underline disabled:opacity-50"
                       aria-label={`Edit ${key} label`}
                     >
-                      <span className="truncate text-muted-foreground">{key}</span>
+                      <span className="break-all text-muted-foreground">{key}</span>
                       <span className="text-muted-foreground/70">=</span>
-                      <span className="truncate font-medium text-foreground">{value}</span>
+                      <span className="break-all font-medium text-foreground">{value}</span>
                     </button>
                   ) : (
                     <>
-                      <span className="truncate text-muted-foreground">{key}</span>
+                      <span className="break-all text-muted-foreground">{key}</span>
                       <span className="text-muted-foreground/70">=</span>
-                      <span className="truncate font-medium text-foreground">{value}</span>
+                      <span className="break-all font-medium text-foreground">{value}</span>
                     </>
                   )}
                   {editable ? (
@@ -435,7 +518,7 @@ export function IssueKvLabelsRow({
                 }}
                 autoFocus
                 disabled={saving}
-                className="w-20 min-w-0 rounded-sm border border-border bg-background px-1.5 py-0.5 font-mono text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className={`w-24 rounded-sm border border-border bg-background px-1.5 py-0.5 focus-visible:ring-1 focus-visible:ring-ring ${TOUCH_SAFE_MONO_INPUT_CLASS}`}
               />
               <span className="font-mono text-xs text-muted-foreground">=</span>
               <input
@@ -455,10 +538,10 @@ export function IssueKvLabelsRow({
                   }
                 }}
                 disabled={saving}
-                className="min-w-0 flex-1 rounded-sm border border-border bg-background px-1.5 py-0.5 font-mono text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className={`flex-1 rounded-sm border border-border bg-background px-1.5 py-0.5 focus-visible:ring-1 focus-visible:ring-ring ${TOUCH_SAFE_MONO_INPUT_CLASS}`}
               />
             </div>
-            <div className="flex items-center justify-end gap-1">
+            <div className="flex w-full items-center justify-between gap-1">
               <button
                 type="button"
                 onClick={() => {
@@ -514,6 +597,34 @@ export function IssueClaimLeaseRow({
   resolveUserName?: (userId: string) => string | null | undefined;
   nowMs?: number;
 }) {
+  const rawExpiresAt = issue.claimLeaseExpiresAt ?? null;
+  const parsedExpiresAtMs = rawExpiresAt ? new Date(rawExpiresAt).getTime() : null;
+  const validExpiresAtMs =
+    parsedExpiresAtMs !== null && Number.isFinite(parsedExpiresAtMs)
+      ? parsedExpiresAtMs
+      : null;
+
+  const [clockNowMs, setClockNowMs] = useState<number>(() => nowMs ?? Date.now());
+
+  useEffect(() => {
+    if (nowMs !== undefined) {
+      setClockNowMs(nowMs);
+      return;
+    }
+    const currentNow = Date.now();
+    setClockNowMs(currentNow);
+    if (validExpiresAtMs === null || validExpiresAtMs <= currentNow) {
+      return;
+    }
+    const msUntilExpiry = validExpiresAtMs - currentNow;
+    const tickIntervalMs = msUntilExpiry <= 60_000 ? 1_000 : 15_000;
+    const delayMs = Math.min(msUntilExpiry + 25, tickIntervalMs);
+    const timer = setTimeout(() => {
+      setClockNowMs(Date.now());
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [nowMs, validExpiresAtMs, clockNowMs]);
+
   const holder =
     issue.claimHolderProfile?.trim() ||
     (issue.claimHolderAgentId
@@ -524,18 +635,16 @@ export function IssueClaimLeaseRow({
       ? resolveUserName?.(issue.claimHolderUserId)?.trim() || issue.claimHolderUserId
       : null);
 
-  const attemptCount = issue.claimAttemptCount ?? 0;
-  const epoch = issue.claimEpoch ?? 0;
-  const rawExpiresAt = issue.claimLeaseExpiresAt ?? null;
-  const hasAnyLeaseSignal = Boolean(holder || rawExpiresAt || attemptCount > 0);
-  if (!hasAnyLeaseSignal) {
+  // When a claim has been released or requeued, the server clears holder and
+  // claimLeaseExpiresAt while preserving earlier attempt counters. Do not
+  // render a stale/expired lease banner when no lease remains.
+  if (!holder && validExpiresAtMs === null) {
     return null;
   }
 
-  const effectiveNow = nowMs ?? Date.now();
-  const expiresAtMs = rawExpiresAt ? new Date(rawExpiresAt).getTime() : null;
-  const validExpiresAtMs =
-    expiresAtMs !== null && Number.isFinite(expiresAtMs) ? expiresAtMs : null;
+  const attemptCount = issue.claimAttemptCount ?? 0;
+  const epoch = issue.claimEpoch ?? 0;
+  const effectiveNow = nowMs ?? clockNowMs;
   const isTerminal = issue.status === "done" || issue.status === "cancelled";
 
   const isActiveLease =
@@ -564,7 +673,8 @@ export function IssueClaimLeaseRow({
           title={summary}
         >
           <span
-            className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-cyan-500"
+            className="status-fill h-2 w-2 shrink-0 animate-pulse rounded-full"
+            style={scStyle("--status-task-in_progress")}
             aria-hidden="true"
           />
           <span className="font-mono text-foreground">{summary}</span>
@@ -574,9 +684,9 @@ export function IssueClaimLeaseRow({
   }
 
   if (isTerminal) {
-    if (!holder && epoch <= 0) return null;
+    if (!holder) return null;
     const terminalSummary = [
-      holder ? `Released (${holder})` : "Released",
+      `Released (${holder})`,
       ...(epoch > 0 ? [`epoch ${epoch}`] : []),
     ].join(" · ");
     return (
@@ -609,10 +719,11 @@ export function IssueClaimLeaseRow({
         title={expiredSummary}
       >
         <span
-          className="h-2 w-2 shrink-0 rounded-full bg-amber-500"
+          className="status-fill h-2 w-2 shrink-0 rounded-full"
+          style={scStyle("--status-task-todo")}
           aria-hidden="true"
         />
-        <span className="font-mono text-amber-800 dark:text-amber-300">
+        <span className="font-mono text-(--status-task-icon-todo)">
           {expiredSummary}
         </span>
       </div>
@@ -628,26 +739,71 @@ export function IssueResultSchemaRow({
   issue: Pick<
     Issue,
     "id" | "status" | "resultSchemaRef" | "description" | "schemaBlocks"
-  >;
+  > & {
+    identifier?: string | null;
+  };
   commentBodies?: ReadonlyArray<string | null | undefined>;
   commentSchemaBlocks?: ReadonlyArray<readonly SchemaBlock[] | null | undefined>;
 }) {
   const queryClient = useQueryClient();
   const ref = issue.resultSchemaRef?.trim() || null;
-  if (!ref) return null;
+  const [cacheVersion, setCacheVersion] = useState(0);
 
-  const cachedComments = queryClient.getQueryData<IssueComment[]>(
-    queryKeys.issues.comments(issue.id),
-  );
+  useEffect(() => {
+    if (!ref || (commentBodies !== undefined && commentSchemaBlocks !== undefined)) {
+      return;
+    }
+    const targetRefs = new Set([issue.id]);
+    const trimmedIdentifier = issue.identifier?.trim();
+    if (trimmedIdentifier) {
+      targetRefs.add(trimmedIdentifier);
+    }
+    return queryClient.getQueryCache().subscribe((event) => {
+      const key = event.query.queryKey;
+      if (
+        Array.isArray(key) &&
+        key[0] === "issues" &&
+        key[1] === "comments" &&
+        typeof key[2] === "string" &&
+        targetRefs.has(key[2])
+      ) {
+        setCacheVersion((prev) => prev + 1);
+      }
+    });
+  }, [
+    queryClient,
+    ref,
+    issue.id,
+    issue.identifier,
+    commentBodies,
+    commentSchemaBlocks,
+  ]);
+
+  const cachedComments = useMemo(() => {
+    if (!ref || (commentBodies !== undefined && commentSchemaBlocks !== undefined)) {
+      return [];
+    }
+    return readCachedIssueComments(queryClient, issue.id, issue.identifier);
+  }, [
+    queryClient,
+    ref,
+    issue.id,
+    issue.identifier,
+    commentBodies,
+    commentSchemaBlocks,
+    cacheVersion,
+  ]);
+
+  if (!ref) return null;
 
   const matched = hasMatchingSchemaBlock(ref, {
     schemaBlocks: issue.schemaBlocks,
     markdownBodies: [
       issue.description,
-      ...(commentBodies ?? cachedComments?.map((c) => c.body) ?? []),
+      ...(commentBodies ?? cachedComments.map((c) => c.body)),
     ],
     commentSchemaBlocks:
-      commentSchemaBlocks ?? cachedComments?.map((c) => c.schemaBlocks),
+      commentSchemaBlocks ?? cachedComments.map((c) => c.schemaBlocks),
   });
 
   return (
@@ -666,7 +822,8 @@ export function IssueResultSchemaRow({
         {matched ? (
           <Badge
             variant="outline"
-            className="gap-1 border-emerald-500/40 bg-emerald-500/15 font-mono text-(length:--text-nano) font-normal text-emerald-700 dark:text-emerald-300"
+            className="status-chip gap-1 font-mono text-(length:--text-nano) font-normal"
+            style={scStyle("--status-task-done")}
           >
             <CheckCircle2 className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
             Matched
@@ -674,7 +831,8 @@ export function IssueResultSchemaRow({
         ) : issue.status === "done" ? (
           <Badge
             variant="outline"
-            className="gap-1 border-amber-500/40 bg-amber-500/15 font-mono text-(length:--text-nano) font-normal text-amber-800 dark:text-amber-300"
+            className="status-chip gap-1 font-mono text-(length:--text-nano) font-normal"
+            style={scStyle("--status-task-todo")}
           >
             <AlertCircle className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
             Missing block

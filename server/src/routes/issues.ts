@@ -248,8 +248,7 @@ import {
 } from "../services/index.js";
 import { parseScopeFilter } from "../services/issue-visibility.js";
 import {
-  canAccessChannel,
-  enforceHeadlessScopes,
+  findInaccessibleChannelIds,
   resolveHeadlessActor,
 } from "../services/headless-common.js";
 import {
@@ -8567,17 +8566,12 @@ export function issueRoutes(
       return new Map();
     }
 
+    const inaccessibleIds = new Set(
+      await findInaccessibleChannelIds(db, companyId, headlessActor, channelRows),
+    );
     const visible = new Map<string, string>();
     for (const channel of channelRows) {
-      try {
-        enforceHeadlessScopes(headlessActor, {
-          action: "read",
-          channelPath: channel.path,
-        });
-      } catch {
-        continue;
-      }
-      if (await canAccessChannel(db, channel, headlessActor)) {
+      if (!inaccessibleIds.has(channel.id)) {
         visible.set(channel.id, channel.path);
       }
     }

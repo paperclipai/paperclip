@@ -62,6 +62,8 @@ endpoint for its instruction and related content. Company and private-task acces
 checks apply before results are returned. The UI uses a lightweight index to
 establish list order, then enriches only visible rows in batches of at most 50.
 
+Full list responses (when `view` is omitted) also include `channelPath` (`string | null`), resolved from `channelId` when the issue belongs to a channel that the caller's scopes and channel membership allow reading (`null` when `channelId` is unset or inaccessible to the caller). Lightweight `index`, `rows`, and `compact` projections omit `channelPath`. Serialized issue responses never include `claimTokenHash`.
+
 ## Navigation summaries
 
 `GET /api/companies/{companyId}/issues/summaries?ids={comma-separated UUIDs}`
@@ -88,6 +90,8 @@ The response also includes:
 - `planDocument`: the full text of the issue document with key `plan`, when present
 - `documentSummaries`: metadata for all linked issue documents
 - `legacyPlanDocument`: a read-only fallback when the description still contains an old `<plan>` block
+- `channelPath`: normalized channel path (`string | null`) on full detail, `view=core`, and `view=chat-bootstrap` responses when `channelId` is present and readable under the caller's headless scopes and channel access (`null` otherwise)
+- headless coordination fields stored on the issue (`channelId`, `createdByProfile`, `kvLabels`, `schemaBlocks`, `resultSchemaRef`, `claimEpoch`, `claimHolderAgentId`, `claimHolderUserId`, `claimHolderProfile`, `claimLeasedAt`, `claimLeaseExpiresAt`, `claimAttemptCount`); `claimTokenHash` is internal lease verification material and is omitted from all serialized issue responses
 
 ## Create Issue
 
@@ -129,7 +133,7 @@ When updating `executionPolicy`, you can also send `expectedExecutionPolicy` wit
 
 ### Update Response
 
-Without a `Prefer` header, a successful update returns the full, updated issue row with two additive fields:
+Without a `Prefer` header, a successful update returns the full, updated issue row (including resolved `channelPath` and omitting `claimTokenHash`) with two additive fields:
 
 - `changes`: a receipt containing only values that actually changed in the committed write
 - `comment`: the comment created by the optional `comment` input, or `null`

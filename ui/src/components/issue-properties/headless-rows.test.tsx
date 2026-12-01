@@ -262,15 +262,78 @@ describe("IssueClaimLeaseRow", () => {
     expect(leaseEl?.getAttribute("data-lease-state")).toBe("expired");
     expect(leaseEl?.textContent).toBe("Expired · scanner-2 · attempt 3");
   });
+
+  it("hides the lease row when a claim was released or requeued and only prior attempts remain", async () => {
+    const { container: dom } = await renderWithQuery(
+      <IssueClaimLeaseRow
+        issue={{
+          status: "todo",
+          claimEpoch: 2,
+          claimAttemptCount: 2,
+          claimHolderProfile: null,
+          claimHolderAgentId: null,
+          claimHolderUserId: null,
+          claimLeasedAt: null,
+          claimLeaseExpiresAt: null,
+        }}
+        nowMs={fixedNow}
+      />,
+    );
+    expect(dom.querySelector('[data-testid="issue-claim-lease"]')).toBeNull();
+    expect(dom.textContent).toBe("");
+  });
+
+  it("ticks the countdown and flips to expired when the deadline passes without external re-renders", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(fixedNow);
+      const { container: dom } = await renderWithQuery(
+        <IssueClaimLeaseRow
+          issue={{
+            status: "in_progress",
+            claimEpoch: 1,
+            claimAttemptCount: 1,
+            claimHolderProfile: "worker-live",
+            claimLeaseExpiresAt: new Date(fixedNow + 2_000).toISOString(),
+          }}
+        />,
+      );
+      expect(dom.querySelector('[data-testid="issue-claim-lease"]')?.getAttribute("data-lease-state")).toBe(
+        "active",
+      );
+      expect(dom.textContent).toContain("2s left");
+
+      await act(() => {
+        vi.advanceTimersByTime(2_100);
+      });
+
+      const expiredEl = dom.querySelector('[data-testid="issue-claim-lease"]');
+      expect(expiredEl?.getAttribute("data-lease-state")).toBe("expired");
+      expect(expiredEl?.textContent).toBe("Expired · worker-live · attempt 1");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("IssueResultSchemaRow and HeadlessCreatorAttributionRow", () => {
-  it("detects matching structured blocks from cached comments and flags missing blocks on done tasks", async () => {
+  it("unwraps InfiniteData and identifier-keyed recent comment caches and reacts to cache updates", async () => {
     const qc = new QueryClient();
-    qc.setQueryData(queryKeys.issues.comments("issue-res-1"), [
+    qc.setQueryData(queryKeys.issues.comments("issue-res-1"), {
+      pages: [
+        [
+          {
+            id: "c1",
+            body: '```json schema=test-report@1\n{"passed":true,"total":12}\n```',
+          },
+        ],
+      ],
+      pageParams: [null],
+    });
+    qc.setQueryData([...queryKeys.issues.comments("PAP-777"), "recent"], [
       {
-        id: "c1",
-        body: '```json schema=test-report@1\n{"passed":true,"total":12}\n```',
+        id: "c-ident",
+        body: '```json schema=git-commit@1\n{"sha":"1234567","message":"fix"}\n```',
       },
     ]);
 
@@ -281,6 +344,16 @@ describe("IssueResultSchemaRow and HeadlessCreatorAttributionRow", () => {
             id: "issue-res-1",
             status: "done",
             resultSchemaRef: "test-report@1",
+            description: null,
+            schemaBlocks: [],
+          }}
+        />
+        <IssueResultSchemaRow
+          issue={{
+            id: "issue-res-ident",
+            identifier: "PAP-777",
+            status: "done",
+            resultSchemaRef: "git-commit@1",
             description: null,
             schemaBlocks: [],
           }}
@@ -299,9 +372,25 @@ describe("IssueResultSchemaRow and HeadlessCreatorAttributionRow", () => {
     );
 
     expect(dom.textContent).toContain("test-report@1");
-    expect(dom.textContent).toContain("Matched");
+    expect(dom.textContent).toContain("git-commit@1");
     expect(dom.textContent).toContain("finding@1");
     expect(dom.textContent).toContain("Missing block");
+
+    await act(() => {
+      qc.setQueryData(queryKeys.issues.comments("issue-res-missing"), {
+        pages: [
+          [
+            {
+              id: "c-late",
+              body: '```json schema=finding@1\n{"severity":"low","title":"Resolved"}\n```',
+            },
+          ],
+        ],
+        pageParams: [null],
+      });
+    });
+
+    expect(dom.textContent).not.toContain("Missing block");
   });
 
   it("formats createdByProfile with via human user or (profile) badge instead of local-board", async () => {

@@ -28,22 +28,39 @@ const baseTemplateIssue = storybookIssues[0]!;
 const defaultProject = storybookProjects[0]!;
 const workerAgent = storybookAgents[0]!;
 
+function seedStaticQuery<T>(
+  queryClient: ReturnType<typeof useQueryClient>,
+  key: readonly unknown[],
+  value: T,
+) {
+  queryClient.setQueryDefaults(key, {
+    queryFn: async () => value,
+    staleTime: Infinity,
+  });
+  queryClient.setQueryData(key, value);
+}
+
 function seedIssueSupportQueries(
   queryClient: ReturnType<typeof useQueryClient>,
   issue: Issue,
   comments: IssueComment[] = [],
 ) {
-  queryClient.setQueryData(queryKeys.issues.detail(issue.id), issue);
-  queryClient.setQueryData(queryKeys.issues.documents(issue.id), []);
-  queryClient.setQueryData(queryKeys.issues.document(issue.id, "plan"), null);
-  queryClient.setQueryData(queryKeys.issues.acceptedPlanDecompositions(issue.id), []);
-  queryClient.setQueryData(queryKeys.issues.attachments(issue.id), []);
-  queryClient.setQueryData(queryKeys.issues.workProducts(issue.id), []);
-  queryClient.setQueryData(queryKeys.issues.comments(issue.id), comments);
-  queryClient.setQueryData(queryKeys.issues.labels(STORY_COMPANY_ID), storybookIssueLabels);
-  queryClient.setQueryData(queryKeys.agents.list(STORY_COMPANY_ID), storybookAgents);
-  queryClient.setQueryData(queryKeys.projects.list(STORY_COMPANY_ID), storybookProjects);
-  queryClient.setQueryData(queryKeys.access.companyUserDirectory(STORY_COMPANY_ID), {
+  seedStaticQuery(queryClient, queryKeys.issues.detail(issue.id), issue);
+  seedStaticQuery(queryClient, queryKeys.issues.documents(issue.id), []);
+  seedStaticQuery(queryClient, queryKeys.issues.document(issue.id, "plan"), null);
+  seedStaticQuery(queryClient, queryKeys.issues.acceptedPlanDecompositions(issue.id), []);
+  seedStaticQuery(queryClient, queryKeys.issues.attachments(issue.id), []);
+  seedStaticQuery(queryClient, queryKeys.issues.workProducts(issue.id), []);
+  seedStaticQuery(queryClient, queryKeys.issues.workProductPullRequestRefresh(issue.id), []);
+  seedStaticQuery(queryClient, queryKeys.issues.allRecoveryActions(issue.id), []);
+  seedStaticQuery(queryClient, queryKeys.issues.comments(issue.id), {
+    pages: [comments],
+    pageParams: [null],
+  });
+  seedStaticQuery(queryClient, queryKeys.issues.labels(STORY_COMPANY_ID), storybookIssueLabels);
+  seedStaticQuery(queryClient, queryKeys.agents.list(STORY_COMPANY_ID), storybookAgents);
+  seedStaticQuery(queryClient, queryKeys.projects.list(STORY_COMPANY_ID), storybookProjects);
+  seedStaticQuery(queryClient, queryKeys.access.companyUserDirectory(STORY_COMPANY_ID), {
     users: [
       {
         principalId: "user-ada",
@@ -330,9 +347,7 @@ function BuiltInAndCustomSchemaBlocksScene() {
           <div className="space-y-4 rounded-md border border-border bg-card p-4">
             <MarkdownBody>{GIT_AND_PR_GALLERY_MARKDOWN}</MarkdownBody>
             <div className="pt-1">
-              <div className="mb-1 text-sm font-semibold text-foreground">
-                Custom company schema (<code className="font-mono text-xs">deploy-receipt@2</code>)
-              </div>
+              <MarkdownBody>{"### Custom company schema (`deploy-receipt@2`)"}</MarkdownBody>
               <SchemaBlockCard
                 block={{
                   schema: "deploy-receipt",
