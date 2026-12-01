@@ -24,8 +24,6 @@ export async function runAgentSettings(context: JourneyContext, session: TargetS
     agentId: agent.id, agentName: agent.name, provider: agent.provider, model: agent.model,
     environmentId: context.environmentId, reference: randomBytes(16).toString("hex") };
   const observations: AgentSettingsEvidence = {};
-  // Keep diagnostic identity separate from the completed evidence used to grade.
-  // A failed run or a later read failure must not erase the task we observed.
   let taskObservation: { issueId: string; runIds: string[]; runs: Array<{ id: string; status: string; nativePhase: string | null }> } | null = null;
   const read = createObservedReader(context.api, options.deadlineAt), agentRoute = `/api/agents/${agent.id}`;
   const agentRunsRoute = `/api/companies/${scope.companyId}/heartbeat-runs?agentId=${agent.id}&limit=100`;
@@ -129,8 +127,6 @@ export async function runAgentSettings(context: JourneyContext, session: TargetS
       point.runs = [];
       const runs = await Promise.all(summaries.map(async row => {
         const run = await read.get<Row>(`/api/heartbeat-runs/${row.runId}`);
-        // Retain only identity and lifecycle fields, never instructions,
-        // provider payloads, output excerpts or free-form error messages.
         point.runs.push({ id: row.runId, status: run.status, nativePhase: run.nativePhase ?? null });
         return run;
       }));
