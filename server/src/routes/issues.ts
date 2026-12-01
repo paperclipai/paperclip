@@ -13876,7 +13876,13 @@ export function issueRoutes(
                   title: issue.title,
                   assigneeAgentId: issue.assigneeAgentId ?? null,
                 })
-                .catch(() => ({ held: false }))
+                .catch((err) => {
+                  logger.warn(
+                    { err, companyId, issueId: issue.id },
+                    "Cloud trial work gate check failed; failing closed without dispatching",
+                  );
+                  return { held: true };
+                })
             ).held
           : false;
 
@@ -18752,7 +18758,13 @@ export function issueRoutes(
                   title: "Suggested task",
                   assigneeAgentId: createdIssue.assigneeAgentId ?? null,
                 })
-                .catch(() => ({ held: false }))
+                .catch((err) => {
+                  logger.warn(
+                    { err, companyId: issue.companyId, issueId: createdIssue.id },
+                    "Cloud trial work gate check failed; failing closed without dispatching",
+                  );
+                  return { held: true };
+                })
             ).held
           : false;
         if (heldByTrialGate) continue;
