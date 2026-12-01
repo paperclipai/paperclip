@@ -126,6 +126,7 @@ import { StatusBadge } from "../components/StatusBadge";
 import { approvalLabel, defaultTypeIcon, typeIcon } from "../components/ApprovalPayload";
 import { timeAgo } from "../lib/timeAgo";
 import { Button } from "@/components/ui/button";
+import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import {
   Dialog,
   DialogContent,
@@ -772,6 +773,8 @@ function StreamlinedInbox({
       ? pathSegment
       : "mine";
   const tab: InboxTab = tabOverride ?? pathTab;
+  // Decisions (the coordinator desk) keep their own page; the standalone Inbox links to it.
+  const decisionsCount = useCoordinatorAttentionCount(selectedCompanyId, !toolbarContext);
   const canArchiveFromTab = isMineInboxTab(tab);
   const isTasksUnread = surfaceLabel === "Tasks" && tab === "unread";
   const issueLinkState = useMemo(
@@ -2720,6 +2723,11 @@ function StreamlinedInbox({
         )}
         controls={(
           <>
+          {!toolbarContext ? (
+            <Button asChild variant="outline" size="sm">
+              <Link to="/decisions">Decisions{decisionsCount > 0 ? ` (${decisionsCount})` : ""}</Link>
+            </Button>
+          ) : null}
           {tab === "blocked" ? (
             <>
               <IssueFiltersPopover
