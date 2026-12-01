@@ -104,7 +104,7 @@ function SubscriptionConnectionStep({ defaultAccountDialog, onOtherModels, advan
     {loadError ? <QueryErrorState size="inline" error={loadError.error} action="prepare sign-in" onRetry={loadError.retry} retrying={loadError.isFetching} />
       : environmentError && !loading ? <p role="alert" className="text-sm text-destructive">{environmentError}</p> : null}
     {loading && !dialogFields ? <p role="status" className="text-sm text-muted-foreground">Preparing sign-in…</p> : <AgentProviderConnection
-      key={dialogFields ? provider : environmentId ?? "local"}
+      key={environmentId ?? "local"}
       companyId={companyId}
       adapterType={provider === "google" ? "antigravity_runtime" : provider === "anthropic" ? "claude_local" : provider === "xai" ? "grok_local" : "codex_local"}
       environmentId={environmentId}

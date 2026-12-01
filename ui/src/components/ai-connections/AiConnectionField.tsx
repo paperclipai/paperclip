@@ -32,7 +32,6 @@ import {
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
-/** Measure the incoming view in normal flow while the outgoing view fades over it. */
 function AccountDialogBody({ view, children }: { view: string; children: ReactNode }) {
   const body = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState<number>();
@@ -119,6 +118,16 @@ export function AiConnectionField({
   const [pendingAdoption, setPendingAdoption] = useState<AiRuntimeConnectionBinding>();
   const [connecting, setConnecting] = useState(false);
   const [advancedSetup, setAdvancedSetup] = useState(false);
+  const viewGeneration = useRef(0);
+  const generation = viewGeneration.current;
+  const showSetup = (advanced: boolean) => {
+    viewGeneration.current++;
+    setAdvancedSetup(advanced);
+  };
+  const closeConnection = () => {
+    viewGeneration.current++;
+    setConnecting(false);
+  };
   const [reconnecting, setReconnecting] = useState<AiManagedConnectionSummary>();
   const [allAgents, setAllAgents] = useState(true);
   const [savedAccount, setSavedAccount] = useState<{ connectionId: string; grantId: string; method: AiAuthMethod }>();
@@ -149,13 +158,13 @@ export function AiConnectionField({
     onSuccess: async (result) => {
       await client.invalidateQueries({ queryKey: ["ai-connections", companyId] });
       changeBinding({ provider: provider!, method: result.method, mode: "responsible_user" });
-      setConnecting(false);
+      closeConnection();
     },
   });
   const openConnection = (reconnect?: AiManagedConnectionSummary) => {
     returnFocus.current = document.activeElement as HTMLElement;
     setReconnecting(reconnect);
-    setAdvancedSetup(!reconnect && (preferAdvanced || provider === "openrouter"));
+    showSetup(!reconnect && (preferAdvanced || provider === "openrouter"));
     setAllAgents(accounts.data?.canManageConnections ?? false);
     setSavedAccount(undefined);
     selectDefault.reset();
@@ -253,7 +262,7 @@ export function AiConnectionField({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      <Dialog open={connecting} onOpenChange={(open) => { if (!selectDefault.isPending) setConnecting(open); }}>
+      <Dialog open={connecting} onOpenChange={(open) => { if (!open && !selectDefault.isPending) closeConnection(); }}>
         <DialogContent className={cn("max-h-(--sz-85vh) overflow-y-auto scrollbar-none connect-account-dialog gap-6 p-6 sm:max-w-2xl sm:p-10", ANALYTICS_MASK_CLASS)} onCloseAutoFocus={restoreFocus}>
           <DialogHeader className="items-center gap-1 text-center sm:text-center">
             <DialogTitle className="text-2xl font-normal text-foreground">{reconnecting ? "Reconnect account" : "Connect account"}</DialogTitle>
@@ -269,10 +278,11 @@ export function AiConnectionField({
             companyId={companyId} agentId={agentId} environmentId={environmentId}
             advancedOnly={preferAdvanced}
             initialProtocol={adapterType === "claude_local" ? "messages" : adapterType === "codex_local" ? "responses" : "chat"}
-            onCancel={() => preferAdvanced ? setConnecting(false) : setAdvancedSetup(false)}
+            onCancel={() => preferAdvanced ? closeConnection() : showSetup(false)}
             onComplete={binding => {
+              if (generation !== viewGeneration.current) return;
               void client.invalidateQueries({ queryKey: ["ai-connections", companyId] });
-              setConnecting(false);
+              closeConnection();
               changeBinding(binding);
             }}
           /> : <>
@@ -284,14 +294,14 @@ export function AiConnectionField({
           </div> :
           <AiConnectionCredentialStep
             defaultAccountDialog
-            onOtherModels={reconnecting ? undefined : () => setAdvancedSetup(true)}
+            onOtherModels={reconnecting ? undefined : () => showSetup(true)}
             defaults={!reconnecting && <label className="flex items-center gap-2 text-sm">
             <Checkbox checked={allAgents} disabled={!accounts.data?.canManageConnections} onCheckedChange={(checked) => setAllAgents(checked === true)} />
             Allow all agents in this company to use this account for my tasks
           </label>}
             advancedProviders={!reconnecting && provider !== "anthropic" && provider !== "openai" && <details>
               <summary className="cursor-pointer text-sm text-muted-foreground">Advanced providers</summary>
-              <Button type="button" variant="ghost" onClick={() => setAdvancedSetup(true)}>Choose another provider or gateway</Button>
+              <Button type="button" variant="ghost" onClick={() => showSetup(true)}>Choose another provider or gateway</Button>
             </details>}
             companyId={companyId}
             provider={provider}
@@ -304,8 +314,9 @@ export function AiConnectionField({
             allAgents={allAgents}
             environmentId={environmentId}
             loginAgentId={agentId}
-            onCancel={() => setConnecting(false)}
+            onCancel={() => closeConnection()}
             onComplete={(result) => {
+              if (generation !== viewGeneration.current) return;
               setSavedAccount(result);
               selectDefault.mutate(result);
             }}
