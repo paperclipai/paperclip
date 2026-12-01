@@ -1077,8 +1077,8 @@ children below it and protects it from tools like the runtime directory. The
 OpenCode proxy reads it from `PAPERCLIP_RUNNER_HARNESS_STATE_DIR`, which a host
 that launches runnerd itself sets in the Runner's environment. Changing the
 directory for an existing session is refused as a changed provider contract:
-an OpenCode session records the directory in its saved snapshot, and recovery
-with a different, cleared or newly set directory fails with
+an ACPX or OpenCode session records the directory in its saved snapshot, and
+recovery with a different, cleared or newly set directory fails with
 `provider_attach_refused` and leaves the saved state in place. A runnerd-launched
 OpenCode session has no saved snapshot of its own and reads the directory runnerd
 launches it with.
