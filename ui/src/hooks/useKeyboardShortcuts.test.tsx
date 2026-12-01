@@ -333,6 +333,15 @@ describe("useKeyboardShortcuts", () => {
     pressKey("[");
     expect(onToggleSidebar).toHaveBeenCalledTimes(1);
 
+    // Cmd+\ toggles too, even from a text field.
+    const field = document.createElement("textarea");
+    document.body.appendChild(field);
+    const metaBackslash = new KeyboardEvent("keydown", { key: "\\", metaKey: true, bubbles: true, cancelable: true });
+    field.dispatchEvent(metaBackslash);
+    expect(metaBackslash.defaultPrevented).toBe(true);
+    expect(onToggleSidebar).toHaveBeenCalledTimes(2);
+    field.remove();
+
     act(() => {
       root.unmount();
     });

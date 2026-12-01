@@ -19,7 +19,7 @@ import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
 import { useSidebarRail } from "@/hooks/useSidebarRail";
 import {
-  SIDEBAR_TOGGLE_KEYS,
+  sidebarToggleKeys,
   commandMenuKeys,
   navShortcutKeys,
 } from "@/lib/nav-shortcuts";
@@ -54,7 +54,7 @@ export function SidebarCollapseToggle({ className }: { className?: string }) {
   if (isMobile) return null;
   const label = collapsed ? "Expand sidebar" : "Collapse sidebar";
   return (
-    <HotkeyTooltip label={label} keys={SIDEBAR_TOGGLE_KEYS} side={collapsed ? "right" : "bottom"}>
+    <HotkeyTooltip label={label} keys={sidebarToggleKeys()} side={collapsed ? "right" : "bottom"}>
       <button
         type="button"
         onClick={toggleCollapsed}

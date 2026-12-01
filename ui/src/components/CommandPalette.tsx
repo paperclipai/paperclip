@@ -94,7 +94,7 @@ import {
 } from "../lib/search-query-parser";
 import {
   NEW_TASK_KEYS,
-  SIDEBAR_TOGGLE_KEYS,
+  sidebarToggleKeys,
   modKeyLabel,
   navShortcutKeys,
   resolveNavShortcutPath,
@@ -513,7 +513,7 @@ export function CommandPalette() {
         title: sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar",
         keywords: ["sidebar", "rail", "navigation", "collapse", "expand"],
         icon: sidebarCollapsed ? PanelLeftOpen : PanelLeftClose,
-        keys: SIDEBAR_TOGGLE_KEYS,
+        keys: sidebarToggleKeys(),
         kind: "Action",
         description: "Shrinks the sidebar to an icon rail, or opens it again.",
         searchOnly: true,

@@ -23,6 +23,7 @@ function buildSections(): ShortcutSection[] {
         { keys: ["/"], label: "Search current page or quick search" },
         { keys: ["n"], label: "New task" },
         { keys: ["c"], label: "New task" },
+        { keys: [modKeyLabel(), "\\"], label: "Collapse or expand sidebar", combo: true },
         { keys: ["["], label: "Collapse or expand sidebar" },
         { keys: ["]"], label: "Toggle panel" },
         { keys: ["?"], label: "Show keyboard shortcuts" },
