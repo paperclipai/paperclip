@@ -1,3 +1,4 @@
+import { CODEX_RTK_SETTING } from "../drivers/codex/rtk-config.js";
 import { providerTurnStartBefore, providerTurnToolCallSourceSeq } from "./provider-turn-tool-order.js";
 import type { RunnerAttachmentDownloadGrant } from "../contracts/harness-driver.js";
 import { readProviderFailure } from "../contracts/provider-failure.generated.js";
@@ -3094,6 +3095,7 @@ async function settleRetainedRunnerdSessionOwned(
       prepareIsolatedCodexHome({
         context: null,
         codexHome,
+        rtkEnvironment: input.environment ?? process.env,
         sourceCodexHome:
           input.sourceCodexHome ?? resolveSourceCodexHome(input.environment),
         apiKey:
@@ -3961,6 +3963,8 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
         input.options.environment,
         input.options.acpxAgent ?? "codex",
       ).env,
+      ...((input.options.acpxAgent ?? "codex") === "codex" && (input.options.environment ?? process.env)[CODEX_RTK_SETTING] === "1"
+        ? { [CODEX_RTK_SETTING]: "1" } : {}),
       ...(credentialBinding === undefined ? {} : { [ACPX_CREDENTIAL_BINDING_ENV]: credentialBinding }),
       ...(input.options.acpxAgent === "grok" && input.options.environment?.PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET
         ? { PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET: input.options.environment.PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET } : {}),
@@ -6370,6 +6374,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await prepareIsolatedCodexHome({
         context: sourceRuntimeContext,
         codexHome: localCodexHome,
+        rtkEnvironment: this.options.runnerFilesystemRoot ? undefined : this.options.environment ?? process.env,
         observability: this.options.observability,
         sourceCodexHome:
           this.options.sourceCodexHome ??
@@ -7501,6 +7506,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (preparesProviderLaunch && provider === "codex" && this.options.homeMode !== "preconfigured") {
       const auth = {
         codexHome: localCodexHome,
+        rtkEnvironment: this.options.runnerFilesystemRoot ? undefined : this.options.environment ?? process.env,
         sourceCodexHome: this.options.sourceCodexHome ?? resolveSourceCodexHome(this.options.environment),
         apiKey: this.options.environment?.CODEX_API_KEY ?? this.options.environment?.OPENAI_API_KEY,
       };

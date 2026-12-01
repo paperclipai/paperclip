@@ -1,3 +1,4 @@
+import { codexRtkSessionArgs, resolveCodexRtk } from "./rtk-config.js";
 import { usesPreconfiguredHome } from "../preconfigured-home.js";
 import { codexProviderFailure } from "./provider-failure.js";
 import { writeManagedCodexObservability, redactObservabilityDiagnostic } from "../agent-observability.js";
@@ -310,7 +311,7 @@ export class CodexAppServerDriver implements HarnessDriver {
           this.#options.environment,
           this.#options.workingDirectoryAuthority,
         );
-    const transport = this.#transport(
+    const transport = await this.#transport(
       workingDirectory === null ? undefined : { workingDirectory },
     );
     const cancellation = bootstrapCancellation(transport, input.signal);
@@ -457,7 +458,7 @@ export class CodexAppServerDriver implements HarnessDriver {
             failureClass: PROVIDER_STATE_INCOMPATIBLE,
           };
     }
-    const transport = this.#transport({
+    const transport = await this.#transport({
       workingDirectory: snapshot.workingDirectory
         ? validateWorkingDirectory(snapshot.workingDirectory, this.#options.environment, this.#options.workingDirectoryAuthority)
         : undefined,
@@ -838,7 +839,7 @@ export class CodexAppServerDriver implements HarnessDriver {
     };
   }
 
-  #transport(context?: {
+  async #transport(context?: {
     workingDirectory?: string;
     providerRecoveryPolicy?: PersistedHarnessSession["providerRecoveryPolicy"];
     persistedSession?: Pick<
@@ -848,26 +849,35 @@ export class CodexAppServerDriver implements HarnessDriver {
       | "providerIdentity"
       | "activeTurnId"
     >;
-  }): CodexAppServerTransport {
+  }): Promise<CodexAppServerTransport> {
+    if (this.#options.transportFactory) return this.#options.transportFactory(context);
     const workingDirectory = context?.workingDirectory ?? this.#options.environment?.PAPERCLIP_WORKSPACE_CWD;
-    if (this.#options.observability?.otelConfig && !this.#options.transportFactory && !usesPreconfiguredHome(this.#options.environment)) {
+    if (this.#options.observability?.otelConfig && !usesPreconfiguredHome(this.#options.environment)) {
       const home = this.#options.environment?.CODEX_HOME;
       if (home) writeManagedCodexObservability(home, this.#options.observability.otelConfig);
       else this.#options.onDiagnostic?.("Company observability requires a managed Codex home");
     }
-    if (!usesPreconfiguredHome(this.#options.environment) && !this.#options.transportFactory && this.#options.environment?.CODEX_HOME && workingDirectory) {
+    if (!usesPreconfiguredHome(this.#options.environment) && this.#options.environment?.CODEX_HOME && workingDirectory) {
       trustCodexStartupRoot(this.#options.environment.CODEX_HOME, workingDirectory);
     }
-    return (
-      this.#options.transportFactory?.(context) ??
-      new ProcessCodexAppServerTransport({
-        workingDirectory,
-        args: createIsolatedCodexAppServerArgs(this.#options.environment, codexExecutableReadOnlyRoots(this.#options.environment ?? process.env), this.#options.instructionWorkingCopyRoot, [], this.#options.disableWebSearch),
-        environment: createSanitizedCodexEnvironment(this.#options.environment),
-        onDiagnostic: message => this.#options.onDiagnostic?.(redactObservabilityDiagnostic(message, this.#options.environment, this.#options.observability?.otelConfig)),
-        processGroup: true,
-      })
+    const rtk = usesPreconfiguredHome(this.#options.environment)
+      ? undefined
+      : await resolveCodexRtk(this.#options.environment ?? process.env, this.#options.onDiagnostic);
+    const args = createIsolatedCodexAppServerArgs(
+      this.#options.environment,
+      codexExecutableReadOnlyRoots(this.#options.environment ?? process.env),
+      this.#options.instructionWorkingCopyRoot,
+      [],
+      this.#options.disableWebSearch,
     );
+    if (rtk) args.splice(args.length - 1, 0, ...codexRtkSessionArgs(rtk));
+    return new ProcessCodexAppServerTransport({
+      workingDirectory,
+      args,
+      environment: createSanitizedCodexEnvironment(this.#options.environment),
+      onDiagnostic: message => this.#options.onDiagnostic?.(redactObservabilityDiagnostic(message, this.#options.environment, this.#options.observability?.otelConfig)),
+      processGroup: true,
+    });
   }
 
   async #negotiateCollaborationMode(

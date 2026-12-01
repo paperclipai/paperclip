@@ -1,3 +1,4 @@
+import { CODEX_RTK_ENV, CODEX_RTK_SETTING, codexRtkConfigToml, resolveCodexRtk } from "../codex/rtk-config.js";
 import { kimiManagedConfiguration } from "./kimi-config.js";
 import { kimiInstructionBinding } from "./kimi-instructions.js";
 import { acpxInstructionsAdmissionError } from "./admission-diagnostics.js";
@@ -496,6 +497,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
       ide: { autoConnect: false, openDiffOnEdit: false },
     })}\n`);
   }
+  const rtk = input.agent === "codex" && await resolveCodexRtk(input.environment ?? process.env);
   if (input.agent === "codex") {
     const taskEnvironmentKeys = configuredEnvironmentKeys(input.environment);
     await writePrivateFile(
@@ -510,6 +512,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
         ...(input.environment?.PAPERCLIP_OBSERVABILITY_CODEX_CONFIG ? [codexObservabilityToml(JSON.parse(input.environment.PAPERCLIP_OBSERVABILITY_CODEX_CONFIG))] : []),
         "[features]",
         "shell_snapshot = false",
+        ...(rtk ? ["hooks = true"] : []),
         ...(input.environment?.PAPERCLIP_AGENT_KEY_ID || taskEnvironmentKeys.length > 0 ? [
           "[shell_environment_policy]", 'inherit = "all"', "ignore_default_excludes = true",
           `include_only = ${JSON.stringify([...new Set([
@@ -518,11 +521,13 @@ export async function prepareAcpxRuntimeSandbox(input: {
             // Certificate-trust names stay inheritable for execution-side injection.
             ...CERTIFICATE_ENVIRONMENT_KEYS,
             ...taskEnvironmentKeys,
+            ...(rtk ? Object.keys(CODEX_RTK_ENV) : []),
             // Unselected provider/config secrets keep Codex's default shell exclusions;
             // only Paperclip's scoped API token is required by Bash/curl skills.
-            ...Object.keys(input.environment ?? {}).filter(key => !(AGENT_OBSERVABILITY_ENV_KEYS as readonly string[]).includes(key) && (key === "PAPERCLIP_API_KEY" || !/key|secret|token/i.test(key))),
+            ...Object.keys(input.environment ?? {}).filter(key => key !== CODEX_RTK_SETTING && !(AGENT_OBSERVABILITY_ENV_KEYS as readonly string[]).includes(key) && (key === "PAPERCLIP_API_KEY" || !/key|secret|token/i.test(key))),
           ])])}`,
         ] : []),
+        ...(rtk ? [codexRtkConfigToml(join(agentHomeDirectory, "config.toml"), rtk)] : []),
         "",
       ].join("\n"),
     );
@@ -587,6 +592,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
     ...(input.agent === "codex"
       ? {
           CODEX_HOME: agentHomeDirectory,
+          ...(rtk ? CODEX_RTK_ENV : {}),
           NO_BROWSER: "1",
           ...(launchEnvironment.CODEX_API_KEY ||
           launchEnvironment.OPENAI_API_KEY

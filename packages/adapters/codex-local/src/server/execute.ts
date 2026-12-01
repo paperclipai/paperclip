@@ -8,6 +8,13 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
+import {
+  CODEX_RTK_REMOTE_PROBE,
+  codexRtkCliArgs,
+  codexRtkSessionConfig,
+  remoteRtkExecutable,
+  resolveCodexRtk,
+} from "@paperclipai/adapter-utils/codex-rtk";
 import { inferOpenAiCompatibleBiller, resolveManagedOpenAiBilling, type AdapterExecutionContext, type AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import { buildCodexAuthInboundProvision } from "./codex-auth-merge-scripts.js";
 import { copyBackCodexAuth } from "./codex-auth-copyback.js";
@@ -1144,6 +1151,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           `[paperclip] Confining Codex with ${scopes} scope.\n`,
         );
       }
+      const rtk = await resolveCodexRtk({
+        path: env.PATH ?? process.env.PATH,
+        probeRemote: executionTargetIsRemote ? async () => {
+          const result = await runAdapterExecutionTargetShellCommand(runId, runtimeExecutionTarget, CODEX_RTK_REMOTE_PROBE, {
+            cwd: effectiveExecutionCwd, env: env.PATH ? { PATH: env.PATH } : {}, timeoutSec: 5,
+          });
+          return remoteRtkExecutable(result);
+        } : undefined,
+        onLog,
+      });
+      const rtkConfig = rtk ? codexRtkSessionConfig(executionTargetIsRemote, rtk) : null;
       const runtimeEnv = Object.fromEntries(
         Object.entries(ensurePathInEnv(effectiveEnv)).filter(
           (entry): entry is [string, string] => typeof entry[1] === "string",
@@ -1365,6 +1383,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         else if (observabilityPreparationFailed) disableCodexObservabilityArgs(args);
         const pricingContext = execArgs.fastModeApplied ? { serviceTier: "fast" } : undefined;
         const shellKeys = codexShellEnvironmentKeys(env, envConfigStrings, Boolean(ctx.agentIdentity));
+        if (rtkConfig) {
+          shellKeys.push(...Object.keys(rtkConfig.set).filter(name => !shellKeys.includes(name)));
+          args.unshift(...codexRtkCliArgs(rtkConfig));
+        }
         args.unshift("-c", "features.shell_snapshot=false", "-c", 'shell_environment_policy.inherit="all"', "-c", "shell_environment_policy.ignore_default_excludes=true",
           "-c", `shell_environment_policy.include_only=${JSON.stringify(shellKeys)}`);
         const commandNotesWithFastMode =

@@ -629,6 +629,34 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(JSON.stringify(meta)).not.toContain("export-secret-canary");
   });
 
+  it("adds RTK to the Codex launch config while preserving existing hook definitions", async () => {
+    const root = await makeTempRoot();
+    const home = path.join(root, "codex-home");
+    await fs.mkdir(home);
+    const configPath = path.join(home, "config.toml");
+    const original = 'model = "caller-model"\n';
+    await fs.writeFile(configPath, original);
+    await fs.writeFile(path.join(root, process.platform === "win32" ? "rtk.exe" : "rtk"), "", { mode: 0o700 });
+    vi.stubEnv("PAPERCLIP_CODEX_RTK", "1");
+    try {
+      const prior = { matcher: "Bash", hooks: [{ type: "command", command: "existing-hook" }] };
+      const run = await runExecutor({
+        agent: "codex", agentCommand: "node ./fake-acp.js", cwd: root, stateDir: path.join(root, "state"),
+        env: { CODEX_HOME: home, PATH: root, CODEX_CONFIG: JSON.stringify({ hooks: { PreToolUse: [prior] } }) },
+      });
+      const env = (run.sessionInputs[0]!.sessionOptions as { env: Record<string, string> }).env;
+      const config = JSON.parse(env.CODEX_CONFIG!);
+      expect(config.hooks.PreToolUse).toMatchObject([prior, {
+        matcher: "Bash", hooks: [{ command: expect.stringContaining("hook codex") }],
+      }]);
+      expect(Object.keys(config.hooks.state)).toEqual([expect.stringMatching(/config\.toml:pre_tool_use:1:0$/)]);
+      expect(config.shell_environment_policy.include_only).toContain("RTK_DB_PATH");
+      expect(await fs.readFile(configPath, "utf8")).toBe(original);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.each([true, false])("applies company export to a server-managed Codex credential home (enabled=%s)", async (enabled) => {
     const root = await makeTempRoot();
     const home = path.join(root, "server-credential-projection", "provider");

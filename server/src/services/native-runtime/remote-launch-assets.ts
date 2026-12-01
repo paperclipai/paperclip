@@ -1,6 +1,8 @@
 import { existsSync } from "node:fs";
-import { lstat, readdir } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { posix, resolve } from "node:path";
+import { CODEX_RTK_REMOTE_PROBE, codexRtkHomeConfig, remoteRtkExecutable, resolveCodexRtk } from "@paperclipai/adapter-utils/codex-rtk";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import type { NativeRunTrace } from "./native-run-trace.js";
@@ -32,6 +34,7 @@ type LaunchAssetsInput = {
   stageDirectory: (input: StageAsset) => Promise<void>;
   isolatedCodexSkills?: { workspaceRoot: string };
   trace?: NativeRunTrace;
+  codexRtk?: { path?: string; onLog: (stream: "stderr", message: string) => void | Promise<void> };
 };
 
 async function assertSelectedSkillsTree(root: string, names: string[]): Promise<void> {
@@ -126,7 +129,38 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         const sourcePath = resolve(localDirectory, name);
         if (input.scope === "recovery" && name === "config.toml" && !existsSync(sourcePath)) throw new Error("runner_remote_codex_recovery_config_missing");
         if (!existsSync(sourcePath)) continue;
-        await input.stageFile({ sourcePath, targetPath: posix.join(targetPath, name), mode: 0o600 });
+        const targetFile = posix.join(targetPath, name);
+        if (name === "config.toml" && input.codexRtk) {
+          const remote = input.codexRtk;
+          let physicalHome: string | undefined;
+          const executable = await resolveCodexRtk({
+            onLog: remote.onLog,
+            probeRemote: async () => {
+              const result = await input.runner.execute({
+                command: "sh",
+                args: ["-c", `${CODEX_RTK_REMOTE_PROBE}; test "$?" = 0 && cd "$1" && printf '\\000%s\\000' "$(pwd -P)"`, "rtk", targetPath],
+                ...(remote.path ? { env: { PATH: remote.path } } : {}),
+                bypassSession: true,
+                timeoutMs: 5_000,
+              });
+              // The probe and pwd each emit a NUL-framed path.
+              [, , , physicalHome] = result.stdout.split("\0");
+              return physicalHome?.startsWith("/") ? remoteRtkExecutable(result) : undefined;
+            },
+          });
+          if (executable && physicalHome) {
+            const temp = await mkdtemp(resolve(tmpdir(), "paperclip-codex-rtk-"));
+            try {
+              const config = resolve(temp, name);
+              await writeFile(config, codexRtkHomeConfig(posix.join(physicalHome, name), executable, await readFile(sourcePath, "utf8")), { mode: 0o600 });
+              await input.stageFile({ sourcePath: config, targetPath: targetFile, mode: 0o600 });
+            } finally {
+              await rm(temp, { recursive: true, force: true });
+            }
+            continue;
+          }
+        }
+        await input.stageFile({ sourcePath, targetPath: targetFile, mode: 0o600 });
       }
     }
   });
