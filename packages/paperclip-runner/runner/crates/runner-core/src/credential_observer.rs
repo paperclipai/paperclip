@@ -24,6 +24,7 @@ const MAX_BYTES: u64 = 256 * 1024;
 const MAX_REVISION: u64 = 9_007_199_254_740_991;
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const WRITE_BACK_ATTEMPTS: usize = 3;
+const KEPT_DECISION_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -57,7 +58,7 @@ pub(crate) struct CredentialObserver {
     watcher: Option<RecommendedWatcher>,
     dirty: Arc<AtomicBool>,
     last_scan: Instant,
-    written: Option<(String, Option<credential_write_back::HostStamp>)>,
+    written: Option<(String, Option<credential_write_back::HostStamp>, Instant)>,
 }
 
 impl CredentialObserver {
@@ -345,12 +346,17 @@ impl CredentialObserver {
         host_file: &Path,
     ) -> Result<(), DurableRunnerError> {
         let digest = format!("{:x}", Sha256::digest(bytes));
-        if self.written.as_ref().is_some_and(|(written, stamp)| {
-            *written == digest
-                && stamp.as_ref().is_none_or(|stamp| {
-                    credential_write_back::host_stamp(host_file).as_ref() == Some(stamp)
-                })
-        }) {
+        if self
+            .written
+            .as_ref()
+            .is_some_and(|(written, stamp, decided)| {
+                *written == digest
+                    && decided.elapsed() < KEPT_DECISION_TTL
+                    && stamp.as_ref().is_none_or(|stamp| {
+                        credential_write_back::host_stamp(host_file).as_ref() == Some(stamp)
+                    })
+            })
+        {
             return Ok(());
         }
         for _ in 0..WRITE_BACK_ATTEMPTS {
@@ -361,7 +367,7 @@ impl CredentialObserver {
                 credential_write_back::now_ms(),
             ) {
                 Ok(WriteBack::Kept(stamp)) => {
-                    self.written = Some((digest, stamp));
+                    self.written = Some((digest, stamp, Instant::now()));
                     return Ok(());
                 }
                 Ok(WriteBack::Written) => {
