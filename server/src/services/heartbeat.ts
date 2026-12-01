@@ -48,7 +48,7 @@ import { hasStoppedLocalProcessTree, legacyAdapterNeedsLocalProcessSettlement } 
 import { dotRunnerBroker } from "./dot-runner-broker.js";
 import { withRunExecutionTiming, measureRunPhase, measureWorkspaceSyncPhase, isWorkspaceSyncDetailPhase } from "./execution-preparation-timing.js";
 import { createHeartbeatPreparationTiming } from "./heartbeat/preparation-timing.js";
-import { beginRunStartupStages, endRunStartup, finishRunStartupStages, getRunStartupStage } from "./run-startup-stage.js";
+import { beginRunStartupStages, endRunStartup, finishRunStartupStages, getActiveRunStartupStep, getRunStartupStage } from "./run-startup-stage.js";
 import { watchSlowAgentStart } from "../sentry.js";
 import { createHeartbeatInstructionCopyRelease, createHeartbeatInstructionWorkingCopy } from "./heartbeat/instruction-working-copy.js";
 import { AgentDirectoryPreparationDeferral, deferRunForBusyAgentDirectory, prepareWithAgentDirectoryDeferral, REATTACH_AGENT_DIRECTORY_WAIT_MS } from "./heartbeat/agent-directory-busy.js";
@@ -2140,6 +2140,7 @@ export function heartbeatService(
       { runId: run.id, companyId: run.companyId, agentId: run.agentId, taskId: run.issueId ?? cleanupGateIssueId },
       runOptions.nativeRestartRecovery ? attemptStartedAtMs : Math.min(run.startedAt?.getTime() ?? attemptStartedAtMs, attemptStartedAtMs),
       () => getRunStartupStage(run.id)?.stage ?? "awaiting_agent_activity",
+      () => getActiveRunStartupStep(run.id),
     );
     const timePreparation = createHeartbeatPreparationTiming(run.id);
     const executionControl = createAdapterExecutionControl();

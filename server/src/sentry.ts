@@ -226,6 +226,7 @@ export function watchSlowAgentStart(
   reference: SlowStartReference,
   startedAtMs: number,
   readStage: () => RunStartupStage | "awaiting_agent_activity",
+  readStep?: () => { name: string; startedAtMs: number } | undefined,
 ) {
   if (!sentryHandle) return undefined;
 
@@ -234,10 +235,12 @@ export function watchSlowAgentStart(
   const timer = delay <= 2_147_483_647 ? setTimeout(() => {
     finished = true;
     const stage = readStage();
+    const step = readStep?.();
+    const now = Date.now();
     captureSlowWarning(`Slow agent start: ${stage}`, {
       fingerprint: ["slow-agent-start", stage],
-      tags: { ...slowStartTags(reference), startup_stage: stage },
-      contexts: { slow_agent_start: { total_ms: Date.now() - startedAtMs } },
+      tags: { ...slowStartTags(reference), startup_stage: stage, ...(step ? { startup_step: step.name } : {}) },
+      contexts: { slow_agent_start: { total_ms: now - startedAtMs, ...(step ? { startup_step_ms: now - step.startedAtMs } : {}) } },
     });
   }, delay).unref() : undefined;
 

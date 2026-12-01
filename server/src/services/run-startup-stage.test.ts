@@ -11,6 +11,7 @@ import {
   endRunStartup,
   finishRunStartupStages,
   getRunStartupStage,
+  getActiveRunStartupStep,
   MAX_TRACKED_RUN_STARTUPS,
   noteRunStartupSessionResumed,
   noteRunStartupStep,
@@ -46,6 +47,17 @@ describe("run startup stages", () => {
     expect(runStartupStageForStep("task.time_to_first_agent_activity")).toBe("started");
     expect(runStartupStageForStep("native.controller.github_access")).toBeNull();
     expect(runStartupStageForStep("workspace.checkout.git_clone")).toBeNull();
+  });
+
+  it("exposes an unfinished host preparation phase until it settles", async () => {
+    beginRunStartupStages(run);
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const work = createRunPreparationTiming(run.id)("workspace_source_materialize", () => pending);
+    expect(getActiveRunStartupStep(run.id)).toMatchObject({ name: "heartbeat.prepare.workspace_source_materialize" });
+    finish();
+    await work;
+    expect(getActiveRunStartupStep(run.id)).toBeUndefined();
   });
 
   it("publishes each forward step and ignores steps that would move the run back", () => {

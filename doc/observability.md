@@ -187,7 +187,8 @@ component and leave the other inactive.
 
 When Sentry is active, Paperclip sends a warning when an agent startup exceeds
 60 seconds before the agent starts working. It groups ongoing starts by the
-current startup stage. If first activity reaches the server before a delayed
+current startup stage and includes the name and elapsed time of the active
+host preparation step when available. If first activity reaches the server before a delayed
 warning timer, Paperclip groups the measured start by the longest recorded
 preparation phase. Both use the tag `event_kind:slow_agent_start`.
 Completed API requests over 5 seconds also generate warnings, grouped by

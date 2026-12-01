@@ -99,7 +99,9 @@ describe("slow warnings", () => {
     const { sentry, sdk } = await enableSentry();
     vi.useFakeTimers();
     const startedAt = Date.now();
-    const startupWarning = sentry.watchSlowAgentStart(reference, startedAt, () => "getting_ready")!;
+    const startupWarning = sentry.watchSlowAgentStart(reference, startedAt, () => "getting_ready", () => ({
+      name: "heartbeat.prepare.workspace_source_materialize", startedAtMs: startedAt + 1_000,
+    }))!;
 
     await vi.advanceTimersByTimeAsync(60_000);
     expect(sdk.captureMessage).not.toHaveBeenCalled();
@@ -110,8 +112,9 @@ describe("slow warnings", () => {
       tags: {
         run_id: reference.runId, company_id: reference.companyId, agent_id: reference.agentId, task_id: reference.taskId,
         event_kind: "slow_agent_start", startup_stage: "getting_ready",
+        startup_step: "heartbeat.prepare.workspace_source_materialize",
       },
-      contexts: { slow_agent_start: { total_ms: 60_001 } },
+      contexts: { slow_agent_start: { total_ms: 60_001, startup_step_ms: 59_001 } },
     });
 
     startupWarning.agentWorking(Date.now(), startup.phases);
