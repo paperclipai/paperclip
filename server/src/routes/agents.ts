@@ -50,6 +50,7 @@ import {
 } from "@paperclipai/shared";
 import { toolConnections } from "@paperclipai/db";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { assertAgentModelAllowed, companyDefaultModelService } from "../services/company-default-models.js";
 import { probeCopilotConnection, probeCopilotExecutionTarget } from "../services/copilot-connection-probe.js";
 import { antigravityConnectionModels } from "../services/antigravity-connection-models.js";
 import { antigravityConnectionRefusal } from "../services/native-runtime/antigravity-connection-policy.js";
@@ -4666,6 +4667,10 @@ export function agentRoutes(
       hireInput.defaultEnvironmentId = caller.defaultEnvironmentId ?? null;
     }
     if (inheritRuntimeFrom === "caller" && hireRunner !== undefined) throw unprocessable("inheritRuntimeFrom=caller cannot be combined with runner");
+    // New hires take the company's everyday default unless the request names a model.
+    if (inheritRuntimeFrom !== "caller" && !setupAgentId) {
+      Object.assign(hireInput, await companyDefaultModelService(db).applyToNewAgent(companyId, "everyday", hireInput));
+    }
     let configurationWarnings: AgentConfigurationWarning[] = [];
     Object.assign(hireInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...hireInput, runner: hireRunner,
       onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
@@ -5016,6 +5021,8 @@ export function agentRoutes(
     assertNoAgentLocalAdapterHostCommandMutation(req, createInput.adapterType ?? "process", requestedCreateConfig, await callerUsesAiConnectionPool(req, companyId));
     assertNoAgentProcessAdapterMutation(req, createInput.adapterType ?? "process", Object.keys(requestedCreateConfig).length > 0);
     assertExternalInstructionsAdmin(req, { id: agentId, companyId, name: createInput.name, adapterConfig: requestedCreateConfig });
+    // New agents take the company's everyday default unless the request names a model.
+    Object.assign(createInput, await companyDefaultModelService(db).applyToNewAgent(companyId, "everyday", createInput));
     let configurationWarnings: AgentConfigurationWarning[] = [];
     Object.assign(createInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...createInput, runner: createRunner, setupOnly: Boolean(setupId),
       onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
@@ -5690,6 +5697,7 @@ export function agentRoutes(
     const patchData = runtimeSettings
       ? prepareRuntimeSettingsPatch(existing, req.body)
       : { ...(req.body as Record<string, unknown>) };
+    if (patchData.adapterConfig !== undefined) assertAgentModelAllowed(patchData.adapterConfig);
     const runner = patchData.runner as AgentRunnerChoice | undefined;
     delete patchData.runner;
     const expectedConfigurationRevision = patchData.expectedConfigurationRevision as string | undefined;

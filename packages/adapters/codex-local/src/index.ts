@@ -8,14 +8,13 @@ export const label = "Codex";
 
 export const SANDBOX_INSTALL_COMMAND = "npm install -g @openai/codex";
 
-// The default is `gpt-6.1-sol`: the reviewed OpenAI rate card in server/src/services/codex-pricing.ts
-// prices it at half of `gpt-5.6-sol`. It applies only to agents without an explicit model; a stored
+// The default is `gpt-6.2-sol`, the newest model. gpt-6.1-sol is blocked for every agent. It applies only to agents without an explicit model; a stored
 // model is never rewritten. Always use a concrete slug rather than a bare family alias such as
 // `gpt-5.6`: OpenAI ships no model metadata for bare slugs, so the Codex CLI warns and falls back to
 // generic context limits.
 export const DEFAULT_CODEX_LOCAL_MODEL = PAPERCLIP_RUNNER_DEFAULT_MODELS.codex;
 // The floor-free model a remote Codex CLI too old for the requested model falls back to. It stays
-// `gpt-5.6-sol` because the default `gpt-6.1-sol` itself needs Codex 0.159.0 or newer.
+// `gpt-5.6-sol` because the default `gpt-6.2-sol` itself needs Codex 0.169.1 or newer.
 export const CODEX_LOCAL_COMPATIBILITY_FALLBACK_MODEL = "gpt-5.6-sol";
 export const DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX = true;
 
@@ -152,7 +151,7 @@ export interface CodexChatGptRetirement {
 // The OpenAI API and API-key Codex sessions still serve them, so they stay in the picker; the
 // Test names the retirement instead of suggesting a stale CLI or a plan restriction.
 const CODEX_LOCAL_CHATGPT_RETIRED_MODELS: Readonly<Record<string, CodexChatGptRetirement>> = {
-  "gpt-5.5": { retiredOn: "2026-10-14", replacement: "gpt-6.1-sol (gpt-6-luna on Free and Go plans)" },
+  "gpt-5.5": { retiredOn: "2026-10-14", replacement: "gpt-6.2-sol (gpt-6-luna on Free and Go plans)" },
   "gpt-5.4": { retiredOn: "2026-08-31", replacement: "gpt-6-sol" },
   "gpt-5.4-mini": { retiredOn: "2026-08-31", replacement: "gpt-6-luna" },
 };
@@ -231,7 +230,6 @@ export function isCodexLocalFastModeSupported(model: string | null | undefined):
 export const models = [
   { id: "gpt-6.2-sol", label: "gpt-6.2-sol" },
   { id: "gpt-6.2-astra", label: "gpt-6.2-astra" },
-  { id: "gpt-6.1-sol", label: "gpt-6.1-sol" },
   { id: "gpt-6-astra", label: "gpt-6-astra" },
   { id: "gpt-6-sol", label: "gpt-6-sol" },
   { id: "gpt-6-luna", label: "gpt-6-luna" },

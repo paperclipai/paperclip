@@ -25,7 +25,7 @@ describe("codex model CLI floors", () => {
   });
 
   it("gates the default model on its CLI floor and keeps the compatibility fallback floor-free", () => {
-    expect(minimumCodexCliVersionForModel(DEFAULT_CODEX_LOCAL_MODEL)).toBe("0.159.0");
+    expect(minimumCodexCliVersionForModel(DEFAULT_CODEX_LOCAL_MODEL)).toBe("0.169.1");
     expect(minimumCodexCliVersionForModel(CODEX_LOCAL_COMPATIBILITY_FALLBACK_MODEL)).toBeNull();
   });
 
@@ -38,7 +38,7 @@ describe("codex model CLI floors", () => {
   it("records models retired from Codex with ChatGPT sign-in and keeps them selectable for API keys", () => {
     expect(codexChatGptRetirementForModel("gpt-5.5")).toEqual({
       retiredOn: "2026-10-14",
-      replacement: "gpt-6.1-sol (gpt-6-luna on Free and Go plans)",
+      replacement: "gpt-6.2-sol (gpt-6-luna on Free and Go plans)",
     });
     expect(codexChatGptRetirementForModel(" gpt-5.4 ")).toEqual({ retiredOn: "2026-08-31", replacement: "gpt-6-sol" });
     expect(codexChatGptRetirementForModel("gpt-5.4-mini")).toEqual({ retiredOn: "2026-08-31", replacement: "gpt-6-luna" });
@@ -81,15 +81,14 @@ describe("codex local adapter metadata", () => {
   it("advertises current Codex-capable OpenAI models without changing the default", () => {
     const modelIds = models.map((model) => model.id);
 
-    // Default to gpt-6.1-sol, half the gpt-5.6-sol price on the reviewed rate card. Bare family
+    // Default to gpt-6.2-sol, the newest model; gpt-6.1-sol is blocked and not advertised. Bare family
     // aliases such as gpt-5.6 have no Codex metadata, so they are never advertised or the default.
-    expect(DEFAULT_CODEX_LOCAL_MODEL).toBe("gpt-6.1-sol");
+    expect(DEFAULT_CODEX_LOCAL_MODEL).toBe("gpt-6.2-sol");
     expect(CODEX_LOCAL_COMPATIBILITY_FALLBACK_MODEL).toBe("gpt-5.6-sol");
     // Ordered like the ChatGPT app: newest version first, then by capability within a version (#14878).
     expect(modelIds.slice(0, 15)).toEqual([
       "gpt-6.2-sol",
       "gpt-6.2-astra",
-      "gpt-6.1-sol",
       "gpt-6-astra",
       "gpt-6-sol",
       "gpt-6-luna",
@@ -102,8 +101,10 @@ describe("codex local adapter metadata", () => {
       "gpt-5",
       "gpt-5-mini",
       "gpt-5-nano",
+      "o3",
     ]);
     expect(modelIds).not.toContain("gpt-5.6");
+    expect(modelIds).not.toContain("gpt-6.1-sol");
     expect(isCodexLocalFastModeSupported(DEFAULT_CODEX_LOCAL_MODEL)).toBe(true);
     expect(isCodexLocalFastModeSupported("gpt-6-astra")).toBe(true);
     expect(isCodexLocalFastModeSupported("gpt-6.1-sol")).toBe(true);

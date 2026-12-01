@@ -17,6 +17,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { Link, useParams, useSearchParams } from "@/lib/router";
 import { AiConnectionUsagePanel } from "@/components/ai-connections/AiConnectionUsagePanel";
+import { DefaultModelsSettings } from "@/components/default-models/DefaultModelsSettings";
 import { cn } from "@/lib/utils";
 import { AppLogo } from "@/pages/apps/AppLogo";
 
@@ -156,6 +157,8 @@ export function AiAccountsPanel({ companyId }: { companyId: string }) {
       </div>
 
       {notice && !flow ? <p role="status" className="text-sm text-muted-foreground">{notice}</p> : null}
+
+      <DefaultModelsSettings companyId={companyId} />
 
       {flow ? (
         <section aria-label={flow.kind === "reconnect" ? `Reconnect ${flow.account.name}` : flow.title} className="rounded-lg border border-border p-5">

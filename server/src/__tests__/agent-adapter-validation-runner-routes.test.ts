@@ -230,7 +230,7 @@ describe("agent routes adapter validation: runner rollout and upgrades", () => {
       expect.objectContaining({
         adapterConfig: expect.objectContaining({
           provider: "codex",
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
           codexPermissionMode: "never",
           // No stored lifecycle: the product default applies.
           paperclipSkillSync: { desiredSkills: ["company-1/reviewer"] },
@@ -291,15 +291,15 @@ describe("agent routes adapter validation: runner rollout and upgrades", () => {
   it.each(["replace", "adapter change", "rollback"])("refuses agent removal of operator homeMode through %s", async mode => {
     mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: true });
     mockAgentService.getById.mockResolvedValue({ ...(await mockAgentService.getById()), adapterType: "paperclip_runner",
-      adapterConfig: { provider: "codex", model: "gpt-6.1-sol", homeMode: "preconfigured" }, permissions: { canCreateAgents: true } });
+      adapterConfig: { provider: "codex", model: "gpt-6.2-sol", homeMode: "preconfigured" }, permissions: { canCreateAgents: true } });
     mockAgentService.getConfigRevision.mockResolvedValue({ afterConfig: {
-      adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-6.1-sol" },
+      adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-6.2-sol" },
     } });
     const app = await createApp({ type: "agent", agentId: "11111111-1111-4111-8111-111111111111", companyId: "company-1", source: "agent_jwt" });
     const response = await requestApp(app, baseUrl => mode === "rollback"
       ? request(baseUrl).post("/api/agents/11111111-1111-4111-8111-111111111111/config-revisions/33333333-3333-4333-8333-333333333333/rollback").send({})
       : request(baseUrl).patch("/api/agents/11111111-1111-4111-8111-111111111111").send(mode === "replace"
-        ? { replaceAdapterConfig: true, adapterConfig: { provider: "codex", model: "gpt-6.1-sol" } }
+        ? { replaceAdapterConfig: true, adapterConfig: { provider: "codex", model: "gpt-6.2-sol" } }
         : { adapterType: "claude_local" }));
     expect(response.status, JSON.stringify(response.body)).toBe(403);
     expect(response.body.error).toContain("Only an operator can configure Runner homeMode");
@@ -309,19 +309,19 @@ describe("agent routes adapter validation: runner rollout and upgrades", () => {
   it.each(["agent", "board"] as const)("allows %s ordinary config updates while keeping homeMode operator-owned", async actor => {
     mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: true });
     mockAgentService.getById.mockResolvedValue({ ...(await mockAgentService.getById()), adapterType: "paperclip_runner",
-      adapterConfig: { provider: "codex", model: "gpt-6.1-sol", homeMode: "preconfigured" }, permissions: { canCreateAgents: true } });
+      adapterConfig: { provider: "codex", model: "gpt-6.2-sol", homeMode: "preconfigured" }, permissions: { canCreateAgents: true } });
     const app = actor === "agent"
       ? await createApp({ type: "agent", agentId: "11111111-1111-4111-8111-111111111111", companyId: "company-1", source: "agent_jwt" })
       : await createApp();
     const response = await requestApp(app, baseUrl => request(baseUrl).patch("/api/agents/11111111-1111-4111-8111-111111111111")
-      .send({ adapterConfig: { provider: "codex", model: "gpt-6.1-sol" }, replaceAdapterConfig: actor === "board" }));
+      .send({ adapterConfig: { provider: "codex", model: "gpt-6.2-sol" }, replaceAdapterConfig: actor === "board" }));
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     const saved = mockAgentService.update.mock.calls.at(-1)?.[1].adapterConfig;
     expect(saved.homeMode).toBe(actor === "agent" ? "preconfigured" : undefined);
   });
   it("allows an operator to configure Runner homeMode", async () => {
     mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: true });
-    mockAgentService.getById.mockResolvedValue({ ...(await mockAgentService.getById()), adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-6.1-sol" } });
+    mockAgentService.getById.mockResolvedValue({ ...(await mockAgentService.getById()), adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-6.2-sol" } });
     const app = await createApp();
     const response = await requestApp(app, baseUrl => request(baseUrl).patch("/api/agents/11111111-1111-4111-8111-111111111111")
       .send({ adapterConfig: { homeMode: "preconfigured" } }));
@@ -523,7 +523,7 @@ describe("agent routes adapter validation: runner rollout and upgrades", () => {
     expect(mockAgentService.update).toHaveBeenCalledWith(
       "11111111-1111-4111-8111-111111111111",
       expect.objectContaining({
-        adapterConfig: expect.objectContaining({ model: "gpt-6.1-sol" }),
+        adapterConfig: expect.objectContaining({ model: "gpt-6.2-sol" }),
       }),
       expect.any(Object),
     );

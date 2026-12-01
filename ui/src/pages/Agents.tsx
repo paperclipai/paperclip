@@ -33,7 +33,7 @@ import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Tooltip as TooltipPrimitive } from "radix-ui";
 import { AlertTriangle, Bot, MessagesSquare } from "lucide-react";
-import { AGENT_ROLE_LABELS, type Agent, type Environment, type EnvironmentCapabilities } from "@paperclipai/shared";
+import { AGENT_ROLE_LABELS, type Agent, type Environment, type EnvironmentCapabilities, isBlockedAgentModel, isOutdatedAgentModel } from "@paperclipai/shared";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 
 import { agentDisplayAdapterType, getAdapterLabel } from "../adapters/adapter-display-registry";
@@ -674,6 +674,9 @@ function AgentMetaColumns({
           title={model ?? undefined}
         >
           {model ?? "—"}
+          {model && (isOutdatedAgentModel(model) || isBlockedAgentModel(model)) ? (
+            <span className="ml-1 rounded-sm bg-(--rf-held-bg) px-1 font-sans text-(length:--text-nano) text-(--rf-held)" title="Older model. Move this agent to a current one.">outdated</span>
+          ) : null}
         </div>
         <div className="truncate font-mono text-(length:--text-micro) text-muted-foreground/70" title={adapterLabel}>
           {adapterLabel}

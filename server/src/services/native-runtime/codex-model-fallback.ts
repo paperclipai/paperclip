@@ -1,4 +1,5 @@
 import { posix } from "node:path";
+import { isBlockedAgentModel } from "@paperclipai/shared";
 import {
   codexCliVersionAtLeast,
   CODEX_LOCAL_COMPATIBILITY_FALLBACK_MODEL,
@@ -20,7 +21,8 @@ export function codexModelFallbackCandidates(requestedModel: string): string[] {
     return candidate && candidate[2] === identity[2] && Number(candidate[1]) < Number(identity[1])
       ? [id] : [];
   }) : [];
-  return [...new Set([...sameClass, CODEX_LOCAL_COMPATIBILITY_FALLBACK_MODEL])].filter((model) => model !== requested);
+  return [...new Set([...sameClass, CODEX_LOCAL_COMPATIBILITY_FALLBACK_MODEL])]
+    .filter((model) => model !== requested && !isBlockedAgentModel(model));
 }
 
 export function compatibleCodexModel(model: string | null, version: string | null): string | null {

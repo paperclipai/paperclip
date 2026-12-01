@@ -25,9 +25,10 @@ describe("bounded Codex model fallback", () => {
   });
 
   it("moves GPT-6.2 to the newest same-class model an older 0.160.0 CLI accepts", () => {
-    expect(codexModelFallbackCandidates("gpt-6.2-sol")).toEqual(["gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"]);
+    // gpt-6.1-sol is blocked for every agent, so GPT-6.2 Sol skips it.
+    expect(codexModelFallbackCandidates("gpt-6.2-sol")).toEqual(["gpt-6-sol", "gpt-5.6-sol"]);
     expect(codexModelFallbackCandidates("gpt-6.2-astra")).toEqual(["gpt-6-astra", "gpt-5.6-sol"]);
-    expect(compatibleCodexModel("gpt-6.2-sol", "0.160.0")).toBe("gpt-6.1-sol");
+    expect(compatibleCodexModel("gpt-6.2-sol", "0.160.0")).toBe("gpt-6-sol");
     expect(compatibleCodexModel("gpt-6.2-astra", "0.160.0")).toBe("gpt-6-astra");
   });
 

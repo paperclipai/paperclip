@@ -56,7 +56,6 @@ export const models: Array<{ id: string; label: string }> = [
   { id: "openai/gpt-6.2-sol", label: "openai/gpt-6.2-sol" },
   { id: "openai/gpt-6.2-astra", label: "openai/gpt-6.2-astra" },
   { id: "openai/gpt-6-astra", label: "openai/gpt-6-astra" },
-  { id: "openai/gpt-6.1-sol", label: "openai/gpt-6.1-sol" },
   { id: "openai/gpt-6-sol", label: "openai/gpt-6-sol" },
   { id: "openai/gpt-6-luna", label: "openai/gpt-6-luna" },
   { id: "openai/gpt-5.6-sol", label: "openai/gpt-5.6-sol" },

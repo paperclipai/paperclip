@@ -6,7 +6,7 @@ import { GrokBotWorkSummary } from "@/components/GrokBotWorkSummary";
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { ProviderFailureNotice } from "@/components/ProviderFailureNotice";
-import { readProviderFailure, runFailureMessage } from "@paperclipai/shared";
+import { readProviderFailure, runFailureMessage, isBlockedAgentModel, isOutdatedAgentModel } from "@paperclipai/shared";
 import { AgentConnectionInstructions } from "@/features/connections/ConnectionInstructions";
 import type { AgentInstructionCandidate, AgentInstructionsBundle } from "@paperclipai/shared";
 import { InstructionHistory } from "../components/InstructionHistory";
@@ -976,6 +976,17 @@ export function AgentDetail() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {(() => {
+        const configuredModel = typeof agent.adapterConfig?.model === "string" ? agent.adapterConfig.model.trim() : "";
+        if (!configuredModel || !(isOutdatedAgentModel(configuredModel) || isBlockedAgentModel(configuredModel))) return null;
+        return (
+          <InlineBanner tone="warning" title="Outdated model">
+            {agent.name} runs <span className="font-mono">{configuredModel}</span>, an older model. Switch it to a current
+            one in Configuration, or set company defaults in Settings → Agents.
+          </InlineBanner>
+        );
+      })()}
 
       {builtInState && (
         <InlineBanner

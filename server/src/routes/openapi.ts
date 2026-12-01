@@ -30,6 +30,7 @@ import {
   toggleAllGitHubRepositoriesSchema,
   createAiConnectionSchema,
   updateDecisionModelSchema,
+  updateCompanyDefaultModelSchema,
   updatePromptInjectionPreventionSchema,
   updateAgentObservabilitySchema,
   agentObservabilityRevisionSchema,
@@ -1544,6 +1545,8 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/companies/{companyId}/fast-response/availability",
   "POST /api/companies/{companyId}/fast-response/test",
   "GET /api/companies/{companyId}/decision-model",
+  "GET /api/companies/{companyId}/default-models",
+  "PUT /api/companies/{companyId}/default-models",
   "PUT /api/companies/{companyId}/decision-model",
   "POST /api/companies/{companyId}/decision-model/test",
   "GET /api/companies/{companyId}/observability",
@@ -13097,6 +13100,18 @@ registerCurrentRoute({
   responses: { 200: r.ok(observabilityReceiptSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
+registerCurrentRoute({
+  method: "get", path: "/api/companies/{companyId}/default-models", tags: ["default-models"],
+  description: "Settings → Agents → Default models.",
+  summary: "Get the everyday and light default models, usable shared connections, and which agents use each",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+registerCurrentRoute({
+  method: "put", path: "/api/companies/{companyId}/default-models", tags: ["default-models"],
+  description: "Settings → Agents → Default models.",
+  summary: "Set one default model row (connection and current model) as a connection manager", body: updateCompanyDefaultModelSchema,
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable },
+});
 registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/decision-model", tags: ["decision-models"],
   description: companyModelServiceSettingsPage("Decision model"),

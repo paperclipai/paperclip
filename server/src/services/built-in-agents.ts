@@ -20,6 +20,7 @@ import type { AuthorizationActor } from "./authorization.js";
 import { agentInstructionsBundleMode, agentInstructionsService } from "./agent-instructions.js";
 import { agentService } from "./agents.js";
 import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
+import { assertAgentModelAllowed, companyDefaultModelService } from "./company-default-models.js";
 import { approvalService } from "./approvals.js";
 import {
   readBuiltInAgentMarker,
@@ -73,6 +74,8 @@ export interface BuiltInAgentProvisionInput {
   adapterType?: string;
   adapterConfig?: Record<string, unknown>;
   budgetMonthlyCents?: number;
+  /** Server-filled from the company "light" default; never accepted from a request. */
+  runtimeConfig?: Record<string, unknown>;
 }
 
 export interface BuiltInAgentProvisionActor {
@@ -424,7 +427,7 @@ const DEFINITIONS = validateBuiltInAgentDefinitions([
     allowedAdapterTypes: ["claude_local", "codex_local", "gemini_local", "opencode_local", "process"],
     defaultAdapterType: "claude_local",
     defaultAdapterConfig: {
-      model: "claude-haiku-4-5",
+      model: "claude-haiku-5-5",
     },
     defaultBudgetMonthlyCents: 0,
     bundle: {
@@ -755,6 +758,7 @@ async function assertKnownBuiltInAgentModel(
   const adapterType = input.adapterType ?? defaultAdapterType(definition);
   const adapterConfig = input.adapterConfig ?? definition.defaultAdapterConfig ?? {};
   const model = typeof adapterConfig.model === "string" ? adapterConfig.model.trim() : "";
+  assertAgentModelAllowed(adapterConfig);
   if (!model || !hasCompleteAdapterConfig(adapterType, adapterConfig)) return;
 
   const models = await listAdapterModels(agentHarnessType(adapterType, adapterConfig));
@@ -871,7 +875,25 @@ export function builtInAgentService(db: Db) {
     return ensured;
   }
 
+  /** Built-in helpers take the company's light default unless a model is given. */
   async function defaultProvisionInput(companyId: string, definition: BuiltInAgentDefinition, input: BuiltInAgentProvisionInput) {
+    const base = await baseProvisionInput(companyId, definition, input);
+    if (!base.adapterType) return base;
+    // The definition's own model is a fallback, not an explicit choice.
+    const requestedModel = nonEmptyString(input.adapterConfig?.model);
+    const { model: _fallbackModel, ...withoutFallbackModel } = base.adapterConfig ?? {};
+    const request = {
+      adapterType: base.adapterType, adapterConfig: requestedModel ? base.adapterConfig ?? {} : withoutFallbackModel,
+      runtimeConfig: { ...(definition.defaultRuntimeConfig ?? {}), ...(base.runtimeConfig ?? {}) },
+    };
+    const applied = await companyDefaultModelService(db).applyToNewAgent(companyId, "light", request);
+    if (applied === request || !applied.adapterType) return base;
+    if (definition.allowedAdapterTypes
+      && !definition.allowedAdapterTypes.includes(agentHarnessType(applied.adapterType, applied.adapterConfig ?? {}))) return base;
+    return { ...base, adapterType: applied.adapterType, adapterConfig: applied.adapterConfig ?? {}, runtimeConfig: applied.runtimeConfig ?? {} };
+  }
+
+  async function baseProvisionInput(companyId: string, definition: BuiltInAgentDefinition, input: BuiltInAgentProvisionInput): Promise<BuiltInAgentProvisionInput> {
     if (input.adapterType || input.adapterConfig) return input;
     if (definition.defaultAdapterType || definition.defaultAdapterConfig) {
       return {
@@ -1831,7 +1853,7 @@ export function builtInAgentService(db: Db) {
             definitionPatch(definition, resolvedInput).adapterConfig,
           ),
         },
-        runtimeConfig: definition.defaultRuntimeConfig ?? {},
+        runtimeConfig: resolvedInput.runtimeConfig ?? definition.defaultRuntimeConfig ?? {},
         permissions: definition.defaultPermissions ?? {},
         spentMonthlyCents: 0,
         lastHeartbeatAt: null,
@@ -1927,19 +1949,20 @@ export function builtInAgentService(db: Db) {
       ? await findSingleRootManager(companyId)
       : null;
     let pending: Agent;
+    const hireInput = await defaultProvisionInput(companyId, definition, input);
     try {
       pending = await agentSvcLifecycle().requestHire(companyId, {
-        ...definitionPatch(definition, input),
+        ...definitionPatch(definition, hireInput),
         status: "pending_approval",
         reportsTo,
         metadata: {
           ...builtInMetadata(definition),
           paperclipBuiltInSetupRequired: !hasCompleteAdapterConfig(
-            definitionPatch(definition, input).adapterType,
-            definitionPatch(definition, input).adapterConfig,
+            definitionPatch(definition, hireInput).adapterType,
+            definitionPatch(definition, hireInput).adapterConfig,
           ),
         },
-        runtimeConfig: definition.defaultRuntimeConfig ?? {},
+        runtimeConfig: hireInput.runtimeConfig ?? definition.defaultRuntimeConfig ?? {},
         permissions: definition.defaultPermissions ?? {},
         spentMonthlyCents: 0,
         lastHeartbeatAt: null,

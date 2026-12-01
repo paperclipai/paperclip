@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { aiConnectionBindingSchema, type AiConnectionBinding } from "./ai-connections.js";
 import type { AiConnectionUsage } from "./ai-connection-usage.js";
+import { BLOCKED_AGENT_MODEL_MESSAGE, isBlockedAgentModel } from "./default-models.js";
 
 export const aiConnectionRouterBindingSchema = z.object({
   mode: z.literal("router"),
@@ -15,7 +16,7 @@ export const aiConnectionPoolMemberSchema = z.object({
   profile: z.object({
     provider: z.enum(["codex", "acpx", "opencode"]),
     acpxAgent: z.enum(["claude", "grok"]).optional(),
-    model: z.string().trim().min(1).max(256),
+    model: z.string().trim().min(1).max(256).refine(model => !isBlockedAgentModel(model), { message: BLOCKED_AGENT_MODEL_MESSAGE }),
     effort: z.string().trim().min(1).max(32).optional(),
   }).strict(),
 }).strict();

@@ -1,6 +1,7 @@
 import { agentAppearanceSchema } from "../agent-appearance.js";
 import { aiRuntimeConnectionBindingSchema as aiConnectionBindingSchema } from "../ai-connection-router.js";
 import { z } from "zod";
+import { BLOCKED_AGENT_MODEL_MESSAGE, isBlockedAgentModel } from "../default-models.js";
 import {
   AGENT_ICON_NAMES,
   AGENT_ROLES,
@@ -161,7 +162,7 @@ export type CreateAgentHire = z.infer<typeof createAgentHireSchema>;
 // into the latest configuration and rejects stale previews.
 export const agentRuntimeSettingsPatchSchema = z.object({
   harness: z.string().min(1),
-  model: z.string().trim().min(1).max(512).optional(),
+  model: z.string().trim().min(1).max(512).refine(model => !isBlockedAgentModel(model), { message: BLOCKED_AGENT_MODEL_MESSAGE }).optional(),
   aiConnection: aiConnectionBindingSchema.optional(),
   expected: z.object({
     model: z.string().nullable(),

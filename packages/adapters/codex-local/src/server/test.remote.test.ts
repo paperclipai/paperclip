@@ -396,7 +396,7 @@ describe("codex remote environment diagnostics", () => {
     expect(rejected).toMatchObject({
       level: "error",
       message: "The Codex backend rejected gpt-5.5 for this ChatGPT account.",
-      hint: "OpenAI retired gpt-5.5 from Codex with ChatGPT sign-in on 2026-10-14. Choose gpt-6.1-sol (gpt-6-luna on Free and Go plans), or use an OpenAI API key; API-key sessions are not affected.",
+      hint: "OpenAI retired gpt-5.5 from Codex with ChatGPT sign-in on 2026-10-14. Choose gpt-6.2-sol (gpt-6-luna on Free and Go plans), or use an OpenAI API key; API-key sessions are not affected.",
     });
     expect(rejected?.hint).not.toContain("Upgrade Codex");
   });

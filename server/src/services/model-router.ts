@@ -2,6 +2,7 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import { documents, heartbeatRuns, type Db } from "@paperclipai/db";
 import {
   candidateKey,
+  isBlockedAgentModel,
   extractModelRouterFeatures,
   heuristicModelRouterDecision,
   modelRouterBucket,
@@ -73,7 +74,7 @@ const LIGHT_MODEL_FOR: Record<string, string> = {
 
 export function codexCandidate(model: string, effort: string | null): ModelRouterCandidate | null {
   const normalized = normalizeCodexModel(model);
-  if (!isCodexLocalKnownModel(normalized)) return null;
+  if (!isCodexLocalKnownModel(normalized) || isBlockedAgentModel(normalized)) return null;
   // Retired for ChatGPT sign-in, which is how subscription connections run.
   if (codexChatGptRetirementForModel(normalized)) return null;
   const efforts = codexLocalReasoningEffortsForModel(normalized) as readonly string[];

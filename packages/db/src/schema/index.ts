@@ -277,6 +277,7 @@ export { chatVoiceReports } from "./chat_voice_reports.js";
 
 export { chatVoicePhoneLines, chatVoiceInboundCalls } from "./chat_voice_inbound.js";
 export * from "./decision_models.js";
+export * from "./company_default_models.js";
 export { userCompanyPreferences } from "./user_company_preferences.js";
 
 export { chatSlackManagerGrants } from "./chat_slack_manager_grants.js";
