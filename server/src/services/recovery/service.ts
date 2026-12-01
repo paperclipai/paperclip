@@ -626,6 +626,7 @@ const TRANSIENT_INFRA_CONTINUATION_ERROR_CODES = new Set<string>([
 ]);
 
 const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
+  "resume_session_unavailable",
   INTERACTION_DELIVERY_DENIED,
   // A refused /swarm waits for the user; every automatic attempt would refuse again.
   ANTIGRAVITY_SWARM_UNAVAILABLE,

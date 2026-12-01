@@ -37,6 +37,7 @@ export async function notifyIssueRecovery(transaction: object,
     ...(scope.issueId ? { issueId: scope.issueId } : scope.everyTask ? { everyTask: true } : {}) });
   for (const queue of COMPANY_QUEUES) await notifyDeliveryWork(transaction, queue, companyHint);
   for (const queue of TASK_QUEUES) await notifyDeliveryWork(transaction, queue, taskHint);
+  await notifyDeliveryWork(transaction, DELIVERY_QUEUES.legacyControllerLease, companyHint);
 }
 
 /** An agent status change: the company queues, and on the task queues only
