@@ -11939,7 +11939,7 @@ export function issueService(db: Db) {
       } = data;
       if (expectedStatusVersion !== undefined && (
         issueData.status !== "todo" || Object.keys(issueData).some(key => key !== "status") ||
-        nextLabelIds !== undefined || kvLabelsPatch !== undefined || beforeLockedUpdate !== undefined || blockedByIssueIds !== undefined || expectedExecutionPolicy !== undefined
+        nextLabelIds !== undefined || kvLabelsPatch !== undefined || blockedByIssueIds !== undefined || expectedExecutionPolicy !== undefined
       )) {
         throw unprocessable("expectedStatusVersion requires a status-only backlog-to-todo promotion");
       }

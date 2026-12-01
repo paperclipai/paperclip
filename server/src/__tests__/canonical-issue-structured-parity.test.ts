@@ -673,6 +673,55 @@ describeEmbeddedPostgres(
         .expect(201);
       expect(canonicalChannelComment.body.kvLabels).toEqual({ kind: "canonical" });
       expect("eventCursor" in canonicalChannelComment.body).toBe(false);
+
+      // 6. Guarded agent backlog-to-todo promotion (expectedStatusVersion) succeeds, and rejected PATCHes do not create orphan channels
+      const preparedBacklog = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          title: "Prepared backlog task for guarded agent promotion",
+          assigneeAgentId: workerAgentId,
+          status: "backlog",
+        })
+        .expect(201);
+      expect(preparedBacklog.body.status).toBe("backlog");
+
+      const promotedRes = await request(app)
+        .patch(`/api/issues/${preparedBacklog.body.id}`)
+        .set("Authorization", `Bearer ${workerToken}`)
+        .set("x-paperclip-run-id", followUpRun.id)
+        .send({
+          status: "todo",
+          expectedStatusVersion: preparedBacklog.body.statusVersion,
+        })
+        .expect(200);
+      expect(promotedRes.body.status).toBe("todo");
+
+      const orphanGuardTask = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          title: "Task whose invalid done transition must not create a channel",
+          assigneeAgentId: workerAgentId,
+          status: "todo",
+          resultSchemaRef: "audit-verdict@1",
+        })
+        .expect(201);
+      const orphanGuardRun = await bindRunningAgentRun(
+        orphanGuardTask.body.id as string,
+        workerAgentId,
+      );
+      await request(app)
+        .patch(`/api/issues/${orphanGuardTask.body.id}`)
+        .set("Authorization", `Bearer ${workerToken}`)
+        .set("x-paperclip-run-id", orphanGuardRun.id)
+        .send({ status: "done", channel: "orphan/never-created" })
+        .expect(422);
+      const orphanChannels = await db
+        .select({ id: channels.id })
+        .from(channels)
+        .where(eq(channels.path, "orphan/never-created"));
+      expect(orphanChannels).toHaveLength(0);
     });
   },
 );

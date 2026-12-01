@@ -15257,27 +15257,11 @@ export function issueRoutes(
             ...scanSchemaFences(commentBody, { strict: true }),
           ])
         : [];
-      const patchChannelPublications: ActivityPublication[] = [];
-      if (rawChannelPatch === null) {
-        updateFields.channelId = null;
-        if (req.body.scope === undefined && existing.scope === "channel") {
-          updateFields.scope = "board";
-        }
-      } else if (typeof rawChannelPatch === "string") {
-        if (existing.conversationAgentId || req.body.scope === "chat") {
-          throw unprocessable("Conversation issues cannot belong to a channel");
-        }
-        const resolvedPatchChannel = await resolveCanonicalChannelForWrite(
-          db,
-          req,
-          existing.companyId,
-          rawChannelPatch,
-          { publications: patchChannelPublications },
-        );
-        updateFields.channelId = resolvedPatchChannel.id;
-        if (req.body.scope === undefined && existing.scope !== "chat") {
-          updateFields.scope = "channel";
-        }
+      if (
+        typeof rawChannelPatch === "string" &&
+        (existing.conversationAgentId || req.body.scope === "chat")
+      ) {
+        throw unprocessable("Conversation issues cannot belong to a channel");
       }
       if (commentBody && req.actor.type === "agent") {
         await assertAgentInteraction(db, { companyId: existing.companyId, actorAgentId: req.actor.agentId,
@@ -15568,6 +15552,8 @@ export function issueRoutes(
       const isAgentWorkUpdate =
         req.actor.type === "agent" &&
         (Object.keys(updateFields).length > 0 ||
+          rawChannelPatch !== undefined ||
+          rawKvLabelsPatch !== undefined ||
           reviewRequest !== undefined ||
           hiddenAtRaw !== undefined);
 
@@ -16184,14 +16170,38 @@ export function issueRoutes(
       const stopRelayResult: {
         value: Awaited<ReturnType<typeof svc.addStopRelayCommentIfNeeded>>;
       } = { value: null };
+      const patchChannelPublications: ActivityPublication[] = [];
+      if (rawChannelPatch === null) {
+        updateFields.channelId = null;
+        if (req.body.scope === undefined && existing.scope === "channel") {
+          updateFields.scope = "board";
+        }
+      } else if (typeof rawChannelPatch === "string") {
+        const resolvedPatchChannel = await resolveCanonicalChannelForWrite(
+          db,
+          req,
+          existing.companyId,
+          rawChannelPatch,
+          { publications: patchChannelPublications },
+        );
+        updateFields.channelId = resolvedPatchChannel.id;
+        if (req.body.scope === undefined && existing.scope !== "chat") {
+          updateFields.scope = "channel";
+        }
+      }
       const postCommitActivityPublications: ActivityPublication[] = [
         ...patchChannelPublications,
       ];
       const postCommitIssueActions: IssuePostCommitAction[] = [];
+      const needsAgentResultSchemaLockGuard =
+        req.actor.type === "agent" &&
+        (updateFields.resultSchemaRef !== undefined ||
+          updateFields.status === "done" ||
+          deferredNativeStageApproval);
       const issueUpdateData = {
         ...updateFields,
         ...(rawKvLabelsPatch !== undefined ? { kvLabelsPatch: rawKvLabelsPatch } : {}),
-        ...(req.actor.type === "agent"
+        ...(needsAgentResultSchemaLockGuard
           ? {
               beforeLockedUpdate: async (
                 tx: Parameters<typeof assertAgentResultSchemaSatisfiedOnDone>[0],
