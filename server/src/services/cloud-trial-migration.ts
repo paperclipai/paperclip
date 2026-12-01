@@ -280,24 +280,34 @@ export async function migrateCloudTrialAgents(
     (agent) =>
       isAgentUsingCloudTrialInference(agent.runtimeConfig) && !migratedAgentIdSet.has(agent.id),
   );
-  if (remainingTrialAgents.length === 0) {
-    keyStore.clearHeldIssues(companyId);
-  } else {
-    for (const held of migratedAgentHeldIssues) {
-      keyStore.removeHeldIssue(companyId, held.id);
-    }
-  }
 
   const resumedRunIds: string[] = [];
   const resumedIssueIds: string[] = [];
   let resumedIssueId: string | null = null;
+  let heldResumeAccessFailed = false;
+  let heldWakeupFailedCount = 0;
+
   if (input.resumeBlockedWork && migratedAgentIds.length > 0) {
-    const resumableHeldIssues = await filterReadableHeldIssues(
-      db,
-      companyId,
-      migratedAgentHeldIssues,
-      actorCtx.actor,
-    );
+    // Evaluate per-actor readability BEFORE clearing holds so a transient
+    // access lookup error never silently discards waiting tasks.
+    let resumableHeldIssues: typeof migratedAgentHeldIssues = [];
+    try {
+      resumableHeldIssues = await filterReadableHeldIssues(
+        db,
+        companyId,
+        migratedAgentHeldIssues,
+        actorCtx.actor,
+        { throwOnError: true },
+      );
+    } catch (err) {
+      heldResumeAccessFailed = true;
+      logger.warn(
+        { err, companyId },
+        "Migrated trial agents succeeded, but checking readability of held issues failed; keeping holds intact",
+      );
+    }
+
+    const resumableIds = new Set(resumableHeldIssues.map((item) => item.id));
     for (const held of resumableHeldIssues) {
       const targetAgentId = held.assigneeAgentId;
       if (!targetAgentId || !migratedAgentIdSet.has(targetAgentId)) continue;
@@ -320,12 +330,26 @@ export async function migrateCloudTrialAgents(
           resumedRunIds.push(woke.id);
           resumedIssueIds.push(held.id);
           resumedIssueId ??= held.id;
+          keyStore.removeHeldIssue(companyId, held.id);
         }
       } catch (err) {
+        heldWakeupFailedCount += 1;
         logger.warn(
           { err, companyId, agentId: targetAgentId, issueId: held.id },
-          "Migrated trial agents succeeded, but auto-resuming held issue failed",
+          "Migrated trial agents succeeded, but auto-resuming held issue failed; keeping hold intact",
         );
+      }
+    }
+
+    if (!heldResumeAccessFailed) {
+      // Remove holds explicitly denied by access policy (not failed lookups).
+      for (const held of migratedAgentHeldIssues) {
+        if (!resumableIds.has(held.id)) {
+          keyStore.removeHeldIssue(companyId, held.id);
+        }
+      }
+      if (remainingTrialAgents.length === 0 && heldWakeupFailedCount === 0) {
+        keyStore.clearHeldIssues(companyId);
       }
     }
 

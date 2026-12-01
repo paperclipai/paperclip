@@ -538,6 +538,7 @@ export async function filterReadableHeldIssues(
   companyId: string,
   heldIssues: CloudTrialHeldIssueSummary[],
   actor?: AuthorizationActor,
+  options?: { throwOnError?: boolean },
 ): Promise<CloudTrialHeldIssueSummary[]> {
   if (heldIssues.length === 0 || !actor || actor.isInstanceAdmin) {
     return heldIssues;
@@ -579,7 +580,8 @@ export async function filterReadableHeldIssues(
       if (decisions[index]?.allowed) readableIds.add(row.id);
     });
     return heldIssues.filter((item) => readableIds.has(item.id));
-  } catch {
+  } catch (err) {
+    if (options?.throwOnError) throw err;
     return [];
   }
 }
