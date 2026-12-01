@@ -1,5 +1,6 @@
+import { CancelledError } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
-import { ApiError } from "./client";
+import { ApiError } from "./api-error";
 import {
   apiErrorMessage,
   classifyError,
@@ -7,6 +8,7 @@ import {
   errorCodes,
   isConnectivityError,
   isRawErrorCode,
+  isTransientError,
   parseRetryAfter,
   type ErrorKind,
 } from "./errors";
@@ -25,6 +27,7 @@ describe("classifyError", () => {
     ["425", apiError(425), "transient"],
     ["429", apiError(429, { error: "Too many requests" }), "transient"],
     ["502", apiError(502), "transient"],
+    ["502 without a structured code", apiError(502, { error: "Bad gateway" }), "transient"],
     ["503", apiError(503, { error: "Service unavailable" }), "transient"],
     ["504", apiError(504), "transient"],
     ["401", apiError(401, { error: "Unauthorized" }), "auth"],
@@ -37,6 +40,7 @@ describe("classifyError", () => {
     ["422", apiError(422), "invalid"],
     ["500", apiError(500, { error: "boom" }), "unknown"],
     ["an abort", new DOMException("Aborted", "AbortError"), "aborted"],
+    ["a React Query cancellation", new CancelledError({ revert: false }), "aborted"],
     ["a programming TypeError", new TypeError("Cannot read properties of undefined"), "unknown"],
     ["a plain Error", new Error("nope"), "unknown"],
     ["undefined", undefined, "unknown"],
@@ -44,10 +48,11 @@ describe("classifyError", () => {
     expect(classifyError(error)).toBe(kind);
   });
 
-  it.each([200, 400, 403, 404, 409, 500])(
+  it.each([200, 400, 403, 404, 409, 500, 502])(
     "treats the gateway's tenant_app_unavailable as transient in any status (%s)",
     (status) => {
       expect(classifyError(apiError(status, { error: "tenant_app_unavailable" }))).toBe("transient");
+      expect(classifyError(apiError(status, { code: "tenant_app_unavailable" }))).toBe("transient");
       expect(classifyError(apiError(status, { error: "tenant_app_starting" }))).toBe("transient");
     },
   );
@@ -61,6 +66,44 @@ describe("classifyError", () => {
     expect(classifyError(error)).toBe("transient");
   });
 
+  it("does not classify a structured upstream MCP/OAuth 502 from Paperclip as a Paperclip outage", () => {
+    const dcrError = apiError(502, {
+      error: "The authorization server rejected Paperclip's callback URL.",
+      code: "oauth_dynamic_client_registration_failed",
+      details: {
+        code: "oauth_dynamic_client_registration_failed",
+        providerError: "invalid_redirect_uri",
+        status: 400,
+      },
+    });
+    const detailsOnlyError = apiError(502, {
+      error: "Remote app returned HTTP 500",
+      details: { code: "mcp_remote_http_error", status: 500 },
+    });
+
+    expect(classifyError(dcrError)).toBe("unknown");
+    expect(isTransientError(dcrError)).toBe(false);
+    expect(classifyError(detailsOnlyError)).toBe("unknown");
+    expect(isTransientError(detailsOnlyError)).toBe(false);
+  });
+
+  it("keeps non-upstream structured 502 codes on the transient outage path", () => {
+    const nonUpstream502 = apiError(502, {
+      error: "Cloud stack signing key is not configured",
+      code: "cloud_inference_auth_unconfigured",
+      details: { code: "cloud_inference_auth_unconfigured" },
+    });
+    const unknownCode502 = apiError(502, {
+      error: "Gateway backend failed",
+      details: { code: "internal_gateway_fault" },
+    });
+
+    expect(classifyError(nonUpstream502)).toBe("transient");
+    expect(isConnectivityError(nonUpstream502)).toBe(true);
+    expect(classifyError(unknownCode502)).toBe("transient");
+    expect(isConnectivityError(unknownCode502)).toBe(true);
+  });
+
   it("classifies structurally, without the ApiError class", () => {
     expect(classifyError({ status: 503, body: null })).toBe("transient");
     expect(classifyError({ name: "AuthApiError", status: 401, code: null })).toBe("auth");
@@ -71,8 +114,21 @@ describe("isConnectivityError", () => {
   it("is true for server-wide outages only", () => {
     expect(isConnectivityError(new TypeError("Failed to fetch"))).toBe(true);
     expect(isConnectivityError(new ApiUnavailableError(200))).toBe(true);
+    expect(isConnectivityError(new ApiUnavailableError(502))).toBe(true);
+    expect(isConnectivityError(apiError(502))).toBe(true);
+    expect(isConnectivityError(apiError(502, { error: "Bad gateway" }))).toBe(true);
+    expect(isConnectivityError(apiError(502, { code: "tenant_app_unavailable" }))).toBe(true);
+    expect(isConnectivityError(apiError(502, { code: "internal_gateway_fault" }))).toBe(true);
     expect(isConnectivityError(apiError(503))).toBe(true);
     expect(isConnectivityError(apiError(404, { error: "tenant_app_unavailable" }))).toBe(true);
+    expect(isConnectivityError(apiError(502, {
+      error: "The authorization server rejected Paperclip's callback URL.",
+      details: { code: "oauth_dynamic_client_registration_failed", providerError: "invalid_redirect_uri" },
+    }))).toBe(false);
+    expect(isConnectivityError(apiError(502, {
+      error: "Remote MCP server returned HTTP 500",
+      code: "mcp_catalog_error",
+    }))).toBe(false);
     // Transient, but one route: left to query retry, not the app banner.
     expect(isConnectivityError(apiError(429))).toBe(false);
     expect(isConnectivityError(apiError(503, { code: "WORKER_UNAVAILABLE", message: "x" }))).toBe(false);
@@ -90,6 +146,7 @@ describe("describeError", () => {
       apiError(200, { error: "tenant_app_starting" }),
       apiError(404, { error: "issue_not_found" }),
       apiError(500, { error: "internal_error" }),
+      apiError(502, { error: "oauth_dynamic_client_registration_failed", details: { code: "oauth_dynamic_client_registration_failed" } }),
       apiError(503, { code: "WORKER_UNAVAILABLE", message: "WORKER_UNAVAILABLE" }),
       new ApiError("tenant_app_unavailable", 503, { error: "tenant_app_unavailable" }),
     ];
@@ -112,12 +169,88 @@ describe("describeError", () => {
     });
   });
 
+  it("preserves Paperclip's message for structured upstream 502 errors and derives retryability accurately", () => {
+    const rejectedDcr = apiError(502, {
+      error: "The authorization server rejected Paperclip's callback URL.",
+      details: {
+        code: "oauth_dynamic_client_registration_failed",
+        providerError: "invalid_redirect_uri",
+        status: 400,
+      },
+    });
+    expect(describeError(rejectedDcr, { action: "connect this server" })).toEqual({
+      title: "Couldn't connect this server",
+      body: "The authorization server rejected Paperclip's callback URL.",
+      retryable: false,
+    });
+
+    const providerOutageDcr = apiError(502, {
+      error: "The authorization server failed during dynamic client registration.",
+      details: {
+        code: "oauth_dynamic_client_registration_failed",
+        providerError: "temporarily_unavailable",
+        status: 503,
+      },
+    });
+    expect(describeError(providerOutageDcr, { action: "connect this server" })).toEqual({
+      title: "Couldn't connect this server",
+      body: "The authorization server failed during dynamic client registration.",
+      retryable: true,
+    });
+
+    const rateLimitedDcr = apiError(502, {
+      error: "The authorization server rate-limited dynamic client registration.",
+      details: {
+        code: "oauth_dynamic_client_registration_failed",
+        status: 429,
+      },
+    });
+    expect(describeError(rateLimitedDcr, { action: "connect this server" })).toEqual({
+      title: "Couldn't connect this server",
+      body: "The authorization server rate-limited dynamic client registration.",
+      retryable: true,
+    });
+
+    const upstream5xx = apiError(502, {
+      error: "Remote app returned HTTP 500",
+      details: {
+        code: "mcp_remote_http_error",
+        status: 500,
+      },
+    });
+    expect(describeError(upstream5xx)).toMatchObject({
+      body: "Remote app returned HTTP 500",
+      retryable: true,
+    });
+
+    const upstream404 = apiError(502, {
+      error: "Remote app returned HTTP 404",
+      details: {
+        code: "mcp_remote_http_error",
+        status: 404,
+      },
+    });
+    expect(describeError(upstream404)).toMatchObject({
+      body: "Remote app returned HTTP 404",
+      retryable: false,
+    });
+  });
+
   it("keeps a readable server message for client errors", () => {
     expect(describeError(apiError(400, { error: "Title is required" }))).toEqual({
       title: "Check your input",
       body: "Title is required",
       retryable: false,
     });
+  });
+
+  it("keeps an OAuth error description instead of generic not-found copy", () => {
+    const error = apiError(404, {
+      error: "invalid_request",
+      error_description: "This code is expired, already decided, or invalid. Start a new connection from your assistant.",
+    });
+    expect(describeError(error).body).toBe("This code is expired, already decided, or invalid. Start a new connection from your assistant.");
+    expect(error.message).toBe("This code is expired, already decided, or invalid. Start a new connection from your assistant.");
   });
 
   it("falls back to the kind's copy when the server sent a code or nothing", () => {
@@ -162,7 +295,7 @@ describe("ApiError", () => {
 });
 
 describe("isRawErrorCode", () => {
-  it.each(["tenant_app_unavailable", "WORKER_UNAVAILABLE", "TIMEOUT", "issue.not_found"])("%s is a code", (value) => {
+  it.each(["tenant_app_unavailable", "WORKER_UNAVAILABLE", "TIMEOUT", "issue.not_found", "forbidden", "unauthorized", "conflict"])("%s is a code", (value) => {
     expect(isRawErrorCode(value)).toBe(true);
   });
 
