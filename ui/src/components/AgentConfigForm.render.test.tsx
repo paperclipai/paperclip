@@ -13,6 +13,8 @@ import { isBlockedFromReplay } from "@/lib/analytics/replay-recording.test-utils
 import { ApiError } from "../api/client";
 import { CodexLocalConfigFields } from "../adapters/codex-local/config-fields";
 import type { AdapterConfigFieldsProps } from "../adapters/types";
+import { createAppQueryClient } from "../lib/query-client";
+import type { ConnectivityStore } from "../lib/connectivity";
 
 const mockAgentsApi = vi.hoisted(() => ({
   get: vi.fn(),
@@ -90,13 +92,16 @@ vi.mock("../adapters", () => ({
   }),
 }));
 vi.mock("../adapters/use-adapter-capabilities", () => ({
-  useAdapterCapabilities: () => () => ({
+  useAdapterCapabilities: () => (type: string) => ({
     supportsInstructionsBundle: true,
     supportsSkills: true,
     supportsLocalAgentJwt: true,
     requiresMaterializedRuntimeSkills: false,
     supportsAcp: true,
-    login: { panelMode: "displayed_code", timeoutPolicy: "caller_bounded" },
+    login: {
+      panelMode: type === "claude_local" ? "submitted_browser_code" : "displayed_code",
+      timeoutPolicy: "caller_bounded",
+    },
   }),
 }));
 vi.mock("../adapters/use-disabled-adapters", () => ({ useDisabledAdaptersSync: () => [] }));
@@ -265,6 +270,39 @@ describe("AgentConfigForm session replay masking", () => {
     await vi.waitFor(() => expect(container.textContent).toContain("This sign-in expired."));
     expect(container.textContent).toContain("Retry sign in");
   });
+
+  it.each([
+    ["codex_local", mockAgentsApi.getActiveAdapterAuthLoginSession, mockAgentsApi.startAdapterAuthLogin],
+    ["claude_local", mockAgentsApi.getActiveClaudeSetupTokenLoginSession, mockAgentsApi.startClaudeSetupTokenLogin],
+  ])("shows another computer's active %s sign-in without retrying it or reporting it to Sentry", async (adapterType, getActive, start) => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    roots.push(root);
+    const reportError = vi.fn();
+    const client = createAppQueryClient({
+      connectivity: { reportError: () => {}, getSnapshot: () => ({ status: "online" }) as ReturnType<ConnectivityStore["getSnapshot"]> },
+      reportError,
+    });
+    getActive.mockResolvedValue({
+      sessionId: "session-other", agentId: "agent-2", environmentId: "sandbox-1", aiConnection: null,
+    });
+    // No stored Claude token: the status route answers 404.
+    mockAgentsApi.getClaudeOAuthTokenStatus.mockRejectedValue(new ApiError("Not found", 404, null));
+    await act(() => root.render(
+      <QueryClientProvider client={client}>
+        <AdapterLoginPanel companyId="company-1" environmentId="sandbox-1" adapterType={adapterType}
+          requiresAgent agentId="agent-1" autoStart />
+      </QueryClientProvider>,
+    ));
+    await vi.waitFor(
+      () => expect(container.textContent).toContain("Another sign-in attempt is active."),
+      { timeout: 10_000 },
+    );
+    expect(getActive).toHaveBeenCalledTimes(1);
+    expect(start).not.toHaveBeenCalled();
+    expect(reportError).not.toHaveBeenCalled();
+    client.clear();
+  }, 15_000);
 
   it("blocks the displayed login code from session replay", async () => {
     const container = document.createElement("div");
