@@ -72,6 +72,7 @@ import { restoreNativeWorkspaceBestEffort } from "./native-workspace-best-effort
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
 import { recoverLegacyUnsafeWorkspaceExports } from "./native-workspace-export-recovery.js";
 import { finalizeNativeRun, recordNativeFinalizationFailure } from "./native-run-finalizer.js";
+import { nativeRunProjectionWork } from "./native-run-projection-work.js";
 import { REMOTE_WORKSPACE_SANDBOX_DISK_FULL } from "../remote-workspace-transport.js";
 import { waitForPendingRunFailureReports } from "../run-failure-report.js";
 import { deliverExecutionStatuses } from "../execution-status-delivery.js";
@@ -617,6 +618,46 @@ describeEmbeddedPostgres("native run finalizer / status decision committer — a
     await finalize();
     const [replayed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
     expect(replayed).toEqual(repaired);
+  });
+
+  it("skips a run row another transaction holds and projects it on the recheck", async () => {
+    const fixture = await seedNativeRun();
+    await driveToCompleteResult(fixture);
+    await finalizeNativeRun({ db, runId: fixture.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    await db.update(heartbeatRuns).set({ status: "running", finishedAt: null, nativePhase: "arbitrating" })
+      .where(eq(heartbeatRuns.id, fixture.runId));
+    const work = nativeRunProjectionWork(db);
+    const [entry] = await work.load({ companyId, issueId: fixture.issueId, runId: fixture.runId });
+    expect(entry).toMatchObject({ id: fixture.runId });
+    const callsBefore = mockTelemetryClient.track.mock.calls.length;
+    let release!: () => void;
+    let locked!: () => void;
+    const holding = new Promise<void>(resolve => { locked = resolve; });
+    const holder = db.transaction(async tx => {
+      await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId)).for("update");
+      locked();
+      await new Promise<void>(resolve => { release = resolve; });
+    });
+    await holding;
+    let recheck: Awaited<ReturnType<typeof work.check>>;
+    try {
+      const checking = work.check(entry);
+      const outcome = await Promise.race([checking.then(() => "returned" as const),
+        new Promise<"waited">(resolve => setTimeout(() => resolve("waited"), 2_000))]);
+      expect(outcome).toBe("returned");
+      recheck = await checking;
+    } finally {
+      release();
+      await holder;
+    }
+    expect(recheck).toMatchObject({ id: fixture.runId, dueAt: expect.any(Number) });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId)))[0]?.status).toBe("running");
+    expect(agentTaskRunCalls(callsBefore)).toHaveLength(0);
+    await expect(work.check(recheck!)).resolves.toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId)))[0]).toMatchObject({
+      status: "succeeded", nativePhase: "committed",
+    });
+    expect(agentTaskRunCalls(callsBefore)).toHaveLength(1);
   });
 
   it("reports a committed failure once when the run row was an unreported pending retry", async () => {
