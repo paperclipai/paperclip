@@ -505,6 +505,17 @@ Paperclip code defines or reads `__firefox__`, so these errors do not come
 from Paperclip. The built-in `ignoreErrors` option drops them. All other
 errors from the same browser are still sent.
 
+The browser also does not send an error that a browser extension's own script
+threw. The built-in `denyUrls` option lists the extension URL schemes
+(`chrome-extension://`, `moz-extension://`, `safari-extension://`,
+`safari-web-extension://`, and `ms-browser-extension://`) and the Jam
+bug-capture extension's script URL (`webpack://jam-extension/`), which Jam
+reports instead of an extension URL. Sentry compares only the innermost stack
+frame that has a real file name, so an error that Paperclip code throws is
+still sent when an extension frame is lower on the same stack. Jam's
+navigation listener can throw "RangeError: Invalid string length" when its
+recorded network events become too large to serialize.
+
 ### Fail-open behavior
 
 A failed Sentry import or a failed init never stops the server and never

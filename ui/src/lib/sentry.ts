@@ -210,6 +210,11 @@ function enqueueCapture(
   });
 }
 
+export const BROWSER_EXTENSION_SCRIPT_URLS: readonly RegExp[] = [
+  /^(?:chrome|moz|safari|safari-web|ms-browser)-extension:\/\//i,
+  /^webpack:\/\/jam-extension\//,
+];
+
 const POSTHOG_REQUEST_TIMEOUT_MESSAGE = /^PostHog request timed out(?: after \d+ms)?$/;
 
 export function isPostHogRequestTimeout(reason: unknown): boolean {
@@ -250,6 +255,7 @@ export function buildBrowserSentryInitOptions(
     tracesSampleRate: 0,
     sendDefaultPii: false,
     ignoreErrors: ["__firefox__"],
+    denyUrls: [...BROWSER_EXTENSION_SCRIPT_URLS],
     beforeSend: (event, hint) => {
       const isUnhandledRejection = event.exception?.values?.some((value) =>
         value.mechanism?.type === "onunhandledrejection"
