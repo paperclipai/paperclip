@@ -108,7 +108,55 @@ interface SentryCaptureContext {
 /** The subset of the `@sentry/node` client surface this gate calls. */
 interface SentryHandle {
   captureException(error: unknown, context?: SentryCaptureContext): string;
+  captureCheckIn?(checkIn: SentryCheckIn, monitorConfig?: SentryMonitorConfig): string;
   close(timeout?: number): Promise<boolean>;
+}
+
+/** Cron Monitor check-in status, as `@sentry/node` names it. */
+export type SentryCheckInStatus = "in_progress" | "ok" | "error";
+
+/** An interval schedule for a Cron Monitor, created on first check-in. */
+export interface SentryMonitorSchedule {
+  intervalMinutes: number;
+  checkinMarginMinutes: number;
+  maxRuntimeMinutes: number;
+}
+
+interface SentryCheckIn {
+  monitorSlug: string;
+  status: SentryCheckInStatus;
+  duration?: number;
+}
+
+interface SentryMonitorConfig {
+  schedule: { type: "interval"; value: number; unit: "minute" };
+  checkinMargin: number;
+  maxRuntime: number;
+  failureIssueThreshold: number;
+  recoveryThreshold: number;
+}
+
+/**
+ * An error that carries its own Sentry grouping: a stable fingerprint and a
+ * few closed-label tags. The fingerprint and tags must hold only fixed labels
+ * (kinds, codes), never ids, names or free text, so one problem groups into
+ * one issue however many runs hit it.
+ */
+export interface SentryGroupedError extends Error {
+  readonly sentryFingerprint: readonly string[];
+  readonly sentryTags: Readonly<Record<string, string>>;
+}
+
+export function isSentryGroupedError(error: unknown): error is SentryGroupedError {
+  return error instanceof Error
+    && Array.isArray((error as Partial<SentryGroupedError>).sentryFingerprint)
+    && typeof (error as Partial<SentryGroupedError>).sentryTags === "object"
+    && (error as Partial<SentryGroupedError>).sentryTags !== null;
+}
+
+/** True when a backend DSN is configured, so Sentry will try to start. */
+export function sentryEnabled(): boolean {
+  return Boolean(dsn);
 }
 
 let sentryHandle: SentryHandle | null = null;
@@ -200,6 +248,12 @@ export function captureException(error: unknown, reference?: SentryRunReference)
         contexts: { oauth_provider_failure: { ...oauthProviderFailure } },
         fingerprint: ["{{ default }}"],
       });
+    } else if (isSentryGroupedError(error)) {
+      sentryHandle.captureException(error, {
+        tags: { ...tags, ...error.sentryTags },
+        contexts: {},
+        fingerprint: [...error.sentryFingerprint],
+      });
     } else if (reference) {
       sentryHandle.captureException(error, { tags, contexts: {}, fingerprint: ["{{ default }}"] });
     } else {
@@ -208,6 +262,35 @@ export function captureException(error: unknown, reference?: SentryRunReference)
   } catch (err) {
     // eslint-disable-next-line no-console
     console.error("[paperclip] Sentry captureException failed", err);
+  }
+}
+
+/**
+ * Send one Cron Monitor check-in. The monitor is created or updated from the
+ * schedule on the first check-in. A no-op when Sentry is off. Never throws.
+ */
+export function captureCheckIn(
+  monitorSlug: string,
+  status: SentryCheckInStatus,
+  schedule: SentryMonitorSchedule,
+  durationSeconds?: number,
+): void {
+  if (!sentryHandle?.captureCheckIn) return;
+  try {
+    sentryHandle.captureCheckIn(
+      { monitorSlug, status, ...(durationSeconds === undefined ? {} : { duration: durationSeconds }) },
+      {
+        schedule: { type: "interval", value: schedule.intervalMinutes, unit: "minute" },
+        checkinMargin: schedule.checkinMarginMinutes,
+        maxRuntime: schedule.maxRuntimeMinutes,
+        // One missed beat can be a slow laptop; two in a row is an outage.
+        failureIssueThreshold: 2,
+        recoveryThreshold: 1,
+      },
+    );
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.error("[paperclip] Sentry captureCheckIn failed", err);
   }
 }
 
@@ -568,6 +651,7 @@ async function bootstrapSentry(dsn: string): Promise<void> {
 
     sentryHandle = {
       captureException: (...args) => Sentry.captureException(...args),
+      captureCheckIn: (checkIn, monitorConfig) => Sentry.captureCheckIn(checkIn, monitorConfig),
       close: (timeout) => Sentry.close(timeout),
     };
   } catch (err) {
