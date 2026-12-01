@@ -1,156 +1,166 @@
-import { describeError } from "../api/errors";
-import { useEffect, useState } from "react";
-import { useNavigate, useLocation } from "@/lib/router";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { approvalsApi } from "../api/approvals";
-import { agentsApi } from "../api/agents";
-import { useCompany } from "../context/CompanyContext";
-import { useBreadcrumbs } from "../context/BreadcrumbContext";
-import { queryKeys } from "../lib/queryKeys";
-import { cn } from "../lib/utils";
-import { PageTabBar } from "../components/PageTabBar";
-import { Tabs } from "@/components/ui/tabs";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ShieldCheck } from "lucide-react";
-import { ApprovalCard } from "../components/ApprovalCard";
-import { PageSkeleton } from "../components/PageSkeleton";
-import { QueryErrorState, useQueryView } from "../components/QueryView";
+import type { Agent, Approval, AttentionItem } from "@paperclipai/shared";
+import { useLocation, useNavigate } from "@/lib/router";
+import { Tabs } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
+import { agentsApi } from "../api/agents";
+import { useAccountSessionQuery } from "../api/companies-query";
+import { approvalsApi } from "../api/approvals";
+import { describeError } from "../api/errors";
+import { ApprovalCard } from "../components/ApprovalCard";
+import { AttentionQueueRow } from "../components/AttentionQueueRow";
+import { PageSkeleton } from "../components/PageSkeleton";
+import { PageTabBar } from "../components/PageTabBar";
+import { QueryErrorState } from "../components/QueryView";
+import { TaskReviewApprovalActions } from "../components/TaskReviewApprovalActions";
+import { useBreadcrumbs } from "../context/BreadcrumbContext";
+import { useCompany } from "../context/CompanyContext";
+import { useApprovalQueue } from "../hooks/useApprovalQueue";
+import { attentionOtherAudienceUserId } from "../lib/attention-close";
+import { queryKeys } from "../lib/queryKeys";
+import { ReviewRow } from "./apps/ReviewQueueCard";
 
-type StatusFilter = "pending" | "all";
+function startsExpanded(item: AttentionItem) {
+  return (item.sourceKind === "review" && item.inlineResolvable)
+    || item.subject.metadata?.kind === "connection_intent"
+    || item.subject.metadata?.kind === "request_item_verdicts"
+    || item.subject.metadata?.requestKind === "connection"
+    || item.subject.metadata?.requestKind === "tool_action";
+}
 
 export function Approvals() {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
-  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const location = useLocation();
-  const pathSegment = location.pathname.split("/").pop() ?? "pending";
-  const statusFilter: StatusFilter = pathSegment === "all" ? "all" : "pending";
-  const [actionError, setActionError] = useState<string | null>(null);
+  const tab = location.pathname.endsWith("/all") ? "all" : "pending";
+  const session = useAccountSessionQuery();
+  const { entries, attention, board, tools, userId, accountReady } = useApprovalQueue(selectedCompanyId);
+  const [expansion, setExpansion] = useState<Record<string, boolean>>({});
+
+  const toggle = useCallback((item: AttentionItem) => {
+    setExpansion((previous) => ({ ...previous, [item.id]: !(previous[item.id] ?? startsExpanded(item)) }));
+  }, []);
 
   useEffect(() => {
     setBreadcrumbs([{ label: "Approvals" }]);
   }, [setBreadcrumbs]);
 
-  const approvalsQuery = useQuery({
-    queryKey: queryKeys.approvals.list(selectedCompanyId!),
-    queryFn: () => approvalsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
-  });
-  const { data, isLoading } = approvalsQuery;
-  const approvalsView = useQueryView(approvalsQuery);
-
   const { data: agents } = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId!),
     queryFn: () => agentsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
+    enabled: !!selectedCompanyId && accountReady,
   });
-
-  const approveMutation = useMutation({
-    mutationFn: (id: string) => approvalsApi.approve(id),
-    onSuccess: (_approval, id) => {
-      setActionError(null);
-      queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(selectedCompanyId!) });
-      navigate(`/approvals/${id}?resolved=approved`);
-    },
-    onError: (err) => {
-      setActionError(describeError(err, { action: "approve this request" }).body);
-    },
-  });
-
-  const rejectMutation = useMutation({
-    mutationFn: (id: string) => approvalsApi.reject(id),
-    onSuccess: () => {
-      setActionError(null);
-      queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(selectedCompanyId!) });
-    },
-    onError: (err) => {
-      setActionError(describeError(err, { action: "reject this request" }).body);
-    },
-  });
-
-  const filtered = (data ?? [])
-    .filter(
-      (a) => statusFilter === "all" || a.status === "pending" || a.status === "revision_requested",
-    )
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-
-  const pendingCount = (data ?? []).filter(
-    (a) => a.status === "pending" || a.status === "revision_requested",
-  ).length;
+  const agentMap = useMemo(() => new Map(agents?.map((agent) => [agent.id, agent])), [agents]);
+  const otherBoardRequests = useMemo(() => (board.data ?? [])
+    .filter((approval) => approval.status !== "pending" || approval.type === "budget_override_required")
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()), [board.data]);
 
   if (!selectedCompanyId) {
     return <p className="text-sm text-muted-foreground">Select an organization first.</p>;
   }
 
-  // Keep loaded approvals on screen through a failed refetch; only a real
-  // failure, or an outage before the first load, replaces the page.
-  if (isLoading || approvalsView.kind === "reconnecting") {
-    return <PageSkeleton variant="approvals" />;
+  if (!accountReady && session.isError) {
+    return <QueryErrorState size="page" error={session.error} action="load approvals" onRetry={() => void session.refetch()} retrying={session.isFetching} />;
   }
-  if (approvalsView.kind === "error") {
-    return (
-      <QueryErrorState
-        size="page"
-        error={approvalsView.error}
-        action="load approvals"
-        onRetry={approvalsView.retry}
-        retrying={approvalsView.isFetching}
-      />
-    );
-  }
+
+  const sources = [
+    { label: "approval requests", query: attention },
+    { label: "board approvals", query: board },
+    { label: "tool reviews", query: tools },
+  ];
+  const loading = !accountReady || sources.some(({ query }) => query.isLoading);
+  const errors = sources.filter(({ query }) => query.isError && query.data === undefined);
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <Tabs value={statusFilter} onValueChange={(v) => navigate(`/approvals/${v}`)}>
-          <PageTabBar
-            value={statusFilter}
-            onValueChange={(v) => navigate(`/approvals/${v}`)}
-            items={[
-              { value: "pending", label: <>Pending{pendingCount > 0 && (
-                <Badge variant="ghost" className={cn(
-                  "ml-1.5 px-1.5 text-(length:--text-nano)",
-                  "bg-(--rf-held-bg) text-(--rf-held)"
-                )}>
-                  {pendingCount}
-                </Badge>
-              )}</> },
-              { value: "all", label: "All" },
-            ]}
-          />
-        </Tabs>
-      </div>
+      <Tabs value={tab} onValueChange={(value) => navigate(value === "all" ? "/approvals/all" : "/approvals")}>
+        <PageTabBar
+          value={tab}
+          onValueChange={(value) => navigate(value === "all" ? "/approvals/all" : "/approvals")}
+          items={[
+            { value: "pending", label: <>Pending{entries.length > 0 && <Badge variant="secondary" className="ml-1.5">{entries.length}</Badge>}</> },
+            { value: "all", label: "All" },
+          ]}
+        />
+      </Tabs>
 
-      {actionError && <p role="alert" className="text-sm text-destructive">{actionError}</p>}
-
-      {filtered.length === 0 && (
-        <div className="flex flex-col items-center justify-center py-16 text-center">
-          <ShieldCheck className="h-8 w-8 text-muted-foreground/30 mb-3" />
-          <p className="text-sm text-muted-foreground">
-            {statusFilter === "pending" ? "No pending approvals." : "No approvals yet."}
-          </p>
-        </div>
-      )}
-
-      {filtered.length > 0 && (
-        <div className="grid gap-3">
-          {filtered.map((approval) => (
-            <ApprovalCard
-              key={approval.id}
-              approval={approval}
-              requesterAgent={approval.requestedByAgentId ? (agents ?? []).find((a) => a.id === approval.requestedByAgentId) ?? null : null}
-              onApprove={() => approveMutation.mutate(approval.id)}
-              onReject={() => rejectMutation.mutate(approval.id)}
-              detailLink={`/approvals/${approval.id}`}
-              isPending={approveMutation.isPending || rejectMutation.isPending}
-              pendingAction={
-                approveMutation.isPending ? "approve" : rejectMutation.isPending ? "reject" : null
-              }
-            />
+      {loading ? <PageSkeleton variant="approvals" /> : (
+        <>
+          {errors.map(({ label, query }) => (
+            <QueryErrorState key={label} error={query.error} action={`load ${label}`} onRetry={() => void query.refetch()} retrying={query.isFetching} />
           ))}
-        </div>
+          <div className="grid grid-cols-[minmax(0,1fr)] gap-3">
+            {entries.map(({ kind, item, key }) => {
+              if (kind === "board") {
+                return <BoardApprovalRow key={key} approval={item} agent={agentMap.get(item.requestedByAgentId ?? "")} />;
+              }
+              if (kind === "tool") {
+                return <ReviewRow key={key} companyId={selectedCompanyId} item={item} plain={false} decision showTaskLink agent={agentMap.get(item.requestedByAgentId ?? "")} />;
+              }
+              const reviewActions = item.sourceKind === "review" && !item.inlineResolvable
+                && !attentionOtherAudienceUserId(item, userId) ? <TaskReviewApprovalActions item={item} /> : undefined;
+              return (
+                <AttentionQueueRow
+                  key={key}
+                  item={item}
+                  companyId={selectedCompanyId}
+                  agentMap={agentMap}
+                  currentUserId={userId}
+                  expanded={expansion[item.id] ?? startsExpanded(item)}
+                  onToggleExpand={toggle}
+                  approvalQueue
+                  reviewActions={reviewActions}
+                />
+              );
+            })}
+          </div>
+
+          {!entries.length && !errors.length && (
+            <div className="flex flex-col items-center justify-center gap-3 py-16 text-center">
+              <ShieldCheck className="size-8 text-muted-foreground" aria-hidden />
+              <p className="text-sm text-muted-foreground">Nothing waiting for approval.</p>
+            </div>
+          )}
+
+          {tab === "all" && otherBoardRequests.length > 0 && (
+            <section className="grid grid-cols-[minmax(0,1fr)] gap-3" aria-label="Board approval records">
+              <h2 className="text-sm font-medium text-muted-foreground">Board approval records</h2>
+              {otherBoardRequests.map((approval) => (
+                <BoardApprovalRow key={approval.id} approval={approval} agent={agentMap.get(approval.requestedByAgentId ?? "")} />
+              ))}
+            </section>
+          )}
+        </>
       )}
+    </div>
+  );
+}
+
+function BoardApprovalRow({ approval, agent }: { approval: Approval; agent?: Agent }) {
+  const client = useQueryClient();
+  const resolution = useMutation({
+    mutationFn: (action: "approve" | "reject") => approvalsApi[action](approval.id),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.approvals.list(approval.companyId) });
+      void client.invalidateQueries({ queryKey: queryKeys.approvals.detail(approval.id) });
+      void client.invalidateQueries({ queryKey: queryKeys.attention(approval.companyId) });
+    },
+  });
+  return (
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-2">
+      <ApprovalCard
+        approval={approval}
+        requesterAgent={agent ?? null}
+        detailLink={`/approvals/${approval.id}`}
+        onApprove={() => resolution.mutate("approve")}
+        onReject={() => resolution.mutate("reject")}
+        isPending={resolution.isPending}
+        pendingAction={resolution.isPending ? resolution.variables : null}
+      />
+      {resolution.error && <p role="alert" className="text-sm text-destructive">{describeError(resolution.error).body}</p>}
     </div>
   );
 }

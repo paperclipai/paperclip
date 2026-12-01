@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Inbox, Boxes, ChartNoAxesColumn, CircleCheck, Compass, Folder, History, House, MessageCircle, MessagesSquare, MoreHorizontal, Network, Plus, Repeat, Search, Settings, SquarePen, Unplug, UsersRound, type LucideIcon } from "lucide-react";
+import { Inbox, Boxes, ChartNoAxesColumn, CircleCheck, Compass, Folder, History, House, MessageCircle, MessagesSquare, MoreHorizontal, Network, Plus, Repeat, RotateCcw, Search, Settings, ShieldCheck, SquarePen, Unplug, UsersRound, type LucideIcon } from "lucide-react";
 import type { Agent, IssueSummary, Project } from "@paperclipai/shared";
+import { useApprovalQueue } from "@/hooks/useApprovalQueue";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
@@ -18,6 +19,7 @@ import { agentRouteRef, projectRouteRef } from "@/lib/utils";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { SidebarCollapseToggle } from "./SidebarRail";
 import { SidebarNavItem } from "./SidebarNavItem";
+import { useRetroPendingCount } from "./RetrosNavItem";
 import { RecentTaskNavItem, recentTaskPathRef } from "./RecentTaskNavItem";
 import { SidebarSection } from "./SidebarSection";
 import { TruncatedTextMarqueeProvider } from "./TruncatedText";
@@ -47,6 +49,7 @@ const moreDestinations: readonly MoreDestination[] = [
   { label: "Rooms", to: "/rooms", icon: UsersRound, group: "work" },
   { label: "Loops", to: "/routines", icon: Repeat, group: "work" },
   { label: "Files", to: "/artifacts", icon: Boxes, group: "work" },
+  { label: "Retros", to: "/retros", icon: RotateCcw, group: "work" },
   { label: "All agents", to: "/agents/all", icon: Network, group: "org" },
   { label: "Skills", to: "/skills", icon: Boxes, group: "org" },
   { label: "Plugins", to: "/apps", icon: Unplug, group: "org" },
@@ -133,6 +136,7 @@ function RecentNavigationList({ children }: { children: ReactNode }) {
  * or task just because someone visits or switches agents. */
 export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
+  const pendingApprovals = useApprovalQueue(companyId).entries.length;
   const unreadChatCount = chats.data?.filter(chat => chat.isUnreadForMe).length ?? 0;
   const pinnedNavigation = usePinnedNavigation(userId);
   const pinnedTaskIds = useMemo(() => {
@@ -155,6 +159,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     () => (experimental?.enableCases ? withCases(moreDestinations) : moreDestinations),
     [experimental?.enableCases],
   );
+  const pendingRetros = useRetroPendingCount();
   const [moreOpen, setMoreOpen] = useState(false);
   const [recentsOpen, setRecentsOpen] = useState(true);
   const moreContentRef = useRef<HTMLDivElement>(null);
@@ -206,6 +211,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
           {/* Your day first, then conversations, then the dashboards. */}
           <SidebarNavItem className="design-sidebar-item" to="/home" label="Home" icon={House} />
           <SidebarNavItem className="design-sidebar-item" to="/inbox/mine" active={/\/inbox(\/|$)/.test(location.pathname)} label="Inbox" icon={Inbox} badge={attentionCount} badgeLabel="decisions" />
+          <SidebarNavItem className="design-sidebar-item" to="/approvals" label="Approvals" icon={ShieldCheck} badge={pendingApprovals} badgeLabel="pending approvals" />
           <div className="group/coordinator-new relative">
             <SidebarNavItem to="/issues" label="Tasks" icon={CircleCheck} className="design-sidebar-item pr-9" />
             <button type="button" aria-label="New task" title="New task" onClick={() => openNewIssue()}
@@ -225,6 +231,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
                 <div className="group/navigation-pin relative flex items-center rounded-sm transition-colors hover:bg-accent">
                   <Link to={to} onClick={() => { setMoreOpen(false); if (isMobile) setSidebarOpen(false); }} className="flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1.5 pr-10 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring">
                     <Icon className="size-4 shrink-0 text-muted-foreground" />{label}
+                    {to === "/retros" && pendingRetros > 0 ? <span className="ml-auto whitespace-nowrap text-xs text-muted-foreground">{pendingRetros} to review</span> : null}
                   </Link>
                   <NavigationPinButton pinKey={to} label={label} pins={pinnedNavigation} className="absolute right-0.5 top-1/2 size-8 -translate-y-1/2 rounded-sm opacity-0 transition-opacity group-hover/navigation-pin:opacity-100 group-focus-within/navigation-pin:opacity-100 pointer-coarse:opacity-100" />
                 </div>

@@ -49,7 +49,11 @@ export function approvalResolutionRecords(db: Db) {
         decidedAt: now,
         updatedAt: now,
       })
-      .where(and(eq(approvals.id, id), inArray(approvals.status, resolvableStatuses)))
+      .where(and(
+        eq(approvals.id, id),
+        eq(approvals.companyId, existing.companyId),
+        inArray(approvals.status, resolvableStatuses),
+      ))
       .returning()
       .then((rows) => rows[0] ?? null);
     }, { approvalId: id });

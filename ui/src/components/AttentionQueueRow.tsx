@@ -1,3 +1,4 @@
+import { NeedsYouRequester } from "./coordinator/NeedsYouCardParts";
 import { memo, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -67,7 +68,9 @@ interface AttentionQueueRowProps {
   /** Receives the row's item so the parent can pass one stable callback for every row. */
   onToggleExpand: (item: AttentionItem) => void;
   /** "Archive for me" in the Close… menu: hides the card for you only (PAP-749 Rule 6). */
-  onDismiss: (item: AttentionItem) => void;
+  onDismiss?: (item: AttentionItem) => void;
+  approvalQueue?: boolean;
+  reviewActions?: ReactNode;
   /** "Snooze for me" in the Close… menu. */
   onSnooze?: (item: AttentionItem, snoozedUntil: string) => void;
   /** "Withdraw request" closes it for everyone; only cards whose `closeModes` allow it. */
@@ -114,6 +117,8 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
   expanded,
   onToggleExpand,
   onDismiss,
+  approvalQueue = false,
+  reviewActions,
   onSnooze,
   onWithdraw,
   onTransfer,
@@ -173,7 +178,7 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
   // feed built before the metadata existed (PAP-17287).
   const audience = describeAttentionResolverAudience(item);
   const audienceLineNamesResponders = attentionAudienceLineNamesResponders(item, currentUserId);
-  const showOpen = !inline && !!href;
+  const showOpen = !inline && !!href && !reviewActions;
   // An expanded inline row hands its footer to the resolver, which owns the
   // decision verbs — so the toggle rides alongside them on one row rather than
   // stranding a lone "See less" under the buttons. That makes the collapsed
@@ -303,7 +308,7 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
         </div>
 
         <div className="flex shrink-0 items-center gap-1" data-attention-menu="true">
-          <span className="text-(length:--text-nano) text-muted-foreground">{relativeTime(item.activityAt)}</span>
+          <span className="text-(length:--text-nano) text-muted-foreground">{relativeTime(approvalQueue ? item.createdAt : item.activityAt)}</span>
           <AttentionCloseMenu
             item={item}
             currentUserId={currentUserId}
@@ -317,6 +322,18 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
           />
         </div>
       </div>
+
+      {approvalQueue && (
+        <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+          <NeedsYouRequester item={item} agentMap={agentMap ?? new Map()} userLabelMap={userLabelMap} currentUserId={currentUserId} />
+          {!taskRef && typeof item.subject.metadata?.issueId === "string" && (
+            <Link to={`/issues/${item.subject.metadata.issueId}`} className="hover:text-foreground">Open task</Link>
+          )}
+          {(item.sourceKind === "approval" || item.sourceKind === "join_request") && href && (
+            <Link to={href} className="hover:text-foreground">View request</Link>
+          )}
+        </div>
+      )}
 
       {/* Headline — the primary expand target for inline rows. Title wraps to
           two lines instead of truncating to a sliver on narrow screens. */}
@@ -411,6 +428,7 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
           button and its toggle are the same control either way, so it stays
           put rather than crossfading with itself. */}
       {!inline && renderFooter({ compact: false })}
+      {reviewActions}
     </div>
   );
 });

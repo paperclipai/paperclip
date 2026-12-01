@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AgentChatReadProvider, useAgentChatRead } from "./useAgentChatRead";
 import { ApiError } from "@/api/client";
+import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "@/lib/connectivity";
 const markRead = vi.hoisted(() => vi.fn());
 vi.mock("@/api/issues", () => ({ issuesApi: { markRead } }));
 let root: Root, container: HTMLDivElement, client: QueryClient;
@@ -14,12 +15,13 @@ function Message({ id }: { id: string }) {
   const ref = useAgentChatRead(id, "2026-10-30T12:00:00.123Z", true);
   return <div ref={ref}>Digest</div>;
 }
-async function render(ids = [first], companyId = "company-1", userId = "human-1", issueId = "chat-1") {
-  await act(async () => root.render(<QueryClientProvider client={client}>
+async function render(ids = [first], companyId = "company-1", userId = "human-1", issueId = "chat-1", connection?: ConnectivityStore) {
+  const chat = <QueryClientProvider client={client}>
     <AgentChatReadProvider issueId={issueId} companyId={companyId} userId={userId}>
       <div className="task-chat-scroll-viewport">{ids.map(id => <Message key={id} id={id} />)}</div>
     </AgentChatReadProvider>
-  </QueryClientProvider>));
+  </QueryClientProvider>;
+  await act(async () => root.render(connection ? <ConnectivityProvider store={connection}>{chat}</ConnectivityProvider> : chat));
   await act(async () => { window.dispatchEvent(new Event("focus")); });
 }
 beforeEach(() => {
@@ -110,6 +112,29 @@ it("stops after bounded retries and recovers the retained cutoff on reconnect", 
   expect(markRead).toHaveBeenCalledTimes(4);
   expect(markRead).toHaveBeenLastCalledWith("chat-1", first);
   expect(container.querySelector('[role="alert"]')).toBeNull();
+});
+it("retries the saved read cutoff when the server recovers without a browser online event", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const connection = createConnectivityStore({
+    browserOnline: true,
+    probe: async () => ({ reachable: false, retryAfterMs: null }),
+  });
+  try {
+    markRead.mockRejectedValue(new ApiError("Unavailable", 503, {}));
+    connection.reportSocketStatus("closed");
+    await render([first], "company-1", "human-1", "chat-1", connection);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(connection.getSnapshot().status).toBe("reconnecting");
+    expect(markRead).toHaveBeenCalledTimes(3);
+
+    markRead.mockResolvedValue({});
+    await act(async () => { connection.reportSocketStatus("open"); });
+    expect(markRead).toHaveBeenCalledTimes(4);
+    expect(markRead).toHaveBeenLastCalledWith("chat-1", first);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  } finally {
+    connection.dispose();
+  }
 });
 it.each(["company", "human", "chat", "unmount"])("cancels a pending retry after %s changes", async kind => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

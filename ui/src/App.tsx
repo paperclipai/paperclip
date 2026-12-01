@@ -97,6 +97,7 @@ const RoutineDetail = lazy(() => import("./pages/RoutineDetail").then((module) =
 const UserProfile = lazy(() => import("./pages/UserProfile").then((module) => ({ default: module.UserProfile })));
 const ExecutionWorkspaceDetail = lazy(() => import("./pages/ExecutionWorkspaceDetail").then((module) => ({ default: module.ExecutionWorkspaceDetail })));
 const Ideas = lazy(() => import("./pages/Ideas").then((module) => ({ default: module.Ideas })));
+const Retros = lazy(() => import("./pages/Retros").then((module) => ({ default: module.Retros })));
 const Goals = lazy(() => import("./pages/Goals").then((module) => ({ default: module.Goals })));
 const Artifacts = lazy(() => import("./pages/Artifacts").then((module) => ({ default: module.Artifacts })));
 const GoalDetail = lazy(() => import("./pages/GoalDetail").then((module) => ({ default: module.GoalDetail })));
@@ -414,9 +415,10 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       </Route>
       <Route path="ideas" element={<Ideas />} />
       <Route path="goals" element={<Goals />} />
+      <Route path="retros" element={<Retros />} />
       <Route path="goals/:goalId" element={<GoalDetail />} />
       <Route path="artifacts" element={<Artifacts />} />
-      <Route path="approvals" element={<Navigate to="/approvals/pending" replace />} />
+      <Route path="approvals" element={<Approvals />} />
       <Route path="approvals/pending" element={<Approvals />} />
       <Route path="approvals/all" element={<Approvals />} />
       <Route path="approvals/:approvalId" element={<ApprovalDetail />} />

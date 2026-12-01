@@ -4,6 +4,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
+import { useConnectivityStore } from "@/lib/connectivity";
 
 type Seen = { id: string; at: number };
 const READ_RETRY_DELAYS = [500, 1_500];
@@ -13,6 +14,7 @@ export function AgentChatReadProvider({ issueId, companyId, userId, children }: 
   issueId?: string; companyId: string; userId: string | null; children: ReactNode;
 }) {
   const client = useQueryClient();
+  const connection = useConnectivityStore();
   const [error, setError] = useState(false);
   const scope = useMemo(() => ({ active: true, pending: null as Seen | null, seenIds: new Set<string>(), sentAt: -Infinity,
     busy: false, failures: 0, exhausted: false, retryTimer: null as ReturnType<typeof setTimeout> | null }), [issueId, companyId, userId]);
@@ -69,15 +71,17 @@ export function AgentChatReadProvider({ issueId, companyId, userId, children }: 
       setError(false);
       void flush();
     };
+    const stopRecovery = connection.onRecover(retry);
     window.addEventListener("online", retry);
     window.addEventListener("focus", retry);
     document.addEventListener("visibilitychange", retry);
     return () => {
+      stopRecovery();
       window.removeEventListener("online", retry);
       window.removeEventListener("focus", retry);
       document.removeEventListener("visibilitychange", retry);
     };
-  }, [scope, flush]);
+  }, [connection, scope, flush]);
   const seen = useCallback((message: Seen) => {
     if (!issueId || !scope.active || scope.seenIds.has(message.id) || message.at < scope.sentAt) return;
     scope.seenIds.add(message.id);

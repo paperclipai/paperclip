@@ -381,6 +381,8 @@ export const queryKeys = {
         "plugin-operations",
         originKindPrefix,
       ] as const,
+    listChatAssignedTasks: (companyId: string, agentId: string) =>
+      ["issues", companyId, "chat-assigned", agentId] as const,
     listParticipatedByAgent: (companyId: string, agentId: string) =>
       ["issues", companyId, "participated-by-agent", agentId] as const,
     listByParent: (companyId: string, parentId: string) =>

@@ -294,17 +294,17 @@ export function InstanceExperimentalSettings() {
     <SettingsPage>
       <FeatureFlagsHeader />
 
-      {isVisible("enableSliteIntegration") && (
+      {isVisible("enableSliteInstructionSync") && (
         <SettingsGroup title="Custom" testId="feature-flags-custom">
           <ExperimentalToggleCard
-            title="Slite integration"
-            description="Allow direct Slite calls and Slite actions in Composio tool batches."
-            checked={experimentalQuery.data?.enableSliteIntegration === true}
-            onCheckedChange={(checked) => toggleMutation.mutate({ enableSliteIntegration: checked })}
+            title="Slite → Paperclip instruction sync"
+            description="Lets agents run the job that copies agent instructions from Slite into Paperclip. Slite calls work either way."
+            checked={experimentalQuery.data?.enableSliteInstructionSync === true}
+            onCheckedChange={(checked) => toggleMutation.mutate({ enableSliteInstructionSync: checked })}
             disabled={toggleMutation.isPending}
-            settingKey="enableSliteIntegration"
-            managed={managedKeys.enableSliteIntegration}
-            ariaLabel="Toggle Slite integration"
+            settingKey="enableSliteInstructionSync"
+            managed={managedKeys.enableSliteInstructionSync}
+            ariaLabel="Toggle Slite to Paperclip instruction sync"
           />
         </SettingsGroup>
       )}

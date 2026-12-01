@@ -2869,6 +2869,11 @@ function StreamlinedInbox({
                   },
                 } : undefined}
               />
+              {tab === "all" && allCategoryFilter === "approvals" && (
+                <Button asChild size="sm" variant="ghost">
+                  <Link to="/approvals">See all approvals</Link>
+                </Button>
+              )}
               <Popover>
                 <PopoverTrigger asChild>
                   <Button

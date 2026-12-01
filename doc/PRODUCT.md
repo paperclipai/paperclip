@@ -523,6 +523,9 @@ Terminated agents and agents you have left are omitted unless you have history w
 filters by name, title, or role; **+** starts or reopens a conversation.
 Selecting an agent opens their persistent conversation; it does not reset history
 or create a task until the existing first-write flow requires one.
+The Tasks panel combines tasks handed off from that conversation with tasks
+currently assigned to the agent, including tasks added through New task on the
+agent profile. Each task appears once.
 
 When an artifact in the side panel leaves too little room for the conversation,
 the chat list collapses and **Browse chats** opens the chat picker from the
@@ -585,6 +588,14 @@ remove a task from your Mine and Unread views. All tasks and its status views
 still include archived tasks. Use Undo after archiving, or open **Archived**
 from the Views menu and restore a task. New replies from other people, mentions,
 and other inbox activity such as a new decision request can bring a task back.
+
+### Approvals
+
+Approvals sits after Inbox in the main sidebar. Its badge and Pending tab count
+open board requests, plugin action reviews, task confirmations, human task
+reviews, and join requests. Personal archive or snooze leaves an open request
+in Approvals. Linked plugin confirmations appear once, with the plugin review
+actions. The All tab also retains board approval history.
 
 ### Combined Inbox + Task List
 
