@@ -11,6 +11,7 @@ import {
   MailPlus,
   MonitorCog,
   Puzzle,
+  ScrollText,
   Shield,
   SlidersHorizontal,
   Upload,
@@ -120,6 +121,7 @@ export function CompanySettingsSidebar() {
               end
             />
           )}
+          <SidebarNavItem to="/company/settings/instructions" label="Instructions" icon={ScrollText} end />
           {companySettingsPluginSlots
             .filter((slot) => slot.routePath)
             .map((slot) => (

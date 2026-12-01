@@ -19,6 +19,7 @@ import {
   LayoutDashboard,
   Library,
   Link2,
+  ScrollText,
   MessageCircle,
   Moon,
   MonitorCog,
@@ -524,6 +525,7 @@ export function CommandPalette() {
     if (showSetting("instance.environments")) {
       setting("environments", "Environments", `${INSTANCE_SETTINGS_PATH_PREFIX}/environments`, MonitorCog, ["sandbox", "machines", "runtime", "workspaces"], "Where agents run.");
     }
+    setting("instructions", "Instructions", "/company/settings/instructions", ScrollText, ["global instructions", "agents.md", "system prompt", "adhd", "prompt", "rules"], "What every agent reads first, on every run.");
     setting("connections", "Connections", "/company/settings/connections", Link2, ["integrations", "oauth", "accounts", "apps"], "Accounts connected to this workspace.");
     if (showSetting("instance.access")) {
       setting("access", "Access", `${INSTANCE_SETTINGS_PATH_PREFIX}/access`, Shield, ["permissions", "sign in", "auth", "security", "roles"], "Who can sign in, and how.");
