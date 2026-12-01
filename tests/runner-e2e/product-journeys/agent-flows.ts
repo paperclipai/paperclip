@@ -71,7 +71,6 @@ export function agentTaskSettled(state: TaskState, count: number) {
     && state.interactions.every(row => row.status !== "pending");
 }
 
-/** Check every binding before inspecting outcomes or retaining failure evidence. */
 export function validateAgentTaskBindings(context: JourneyContext, issueId: string, state: TaskState, maxRuns: number) {
   const agent = context.agent!;
   if (state.currentIssue.id !== issueId || state.currentIssue.companyId !== context.company.id

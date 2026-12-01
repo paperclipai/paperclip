@@ -52,8 +52,6 @@ export async function readClarificationState(context: JourneyContext, issueId: s
   } catch (error) {
     if (error instanceof JourneyError && error.code === "agent_run_failed" && retainFailure) {
       try {
-        // Keep only bound IDs, terminal status and a machine code. Raw errors,
-        // instructions, provider state and credentials do not belong in this receipt.
         await retainFailure({ issueId, runs: runs.map(run => ({ id: run.id, status: run.status,
           ...(typeof run.errorCode === "string" && /^[a-z][a-z0-9_]{0,95}$/.test(run.errorCode) ? { errorCode: run.errorCode } : {}) })) });
       } catch {
@@ -105,6 +103,7 @@ export async function runClarificationJourney(context: JourneyContext, session: 
     await options.capture(phase, `Clarification ${phase}`, `clarification-${phase}.png`);
     return point;
   };
+  let primaryError: unknown;
   try {
     const title = `Journey QA question-answer-resume ${campaignId}`;
     const created = await createTaskThroughUi({ page: context.page, origin: context.api.origin,
@@ -141,10 +140,17 @@ export async function runClarificationJourney(context: JourneyContext, session: 
     const persisted = await context.api.get<Row>(`/api/issues/${issue.id}/documents/${encodeURIComponent(document.key)}`);
     readback = { issueId: persisted.issueId, key: persisted.key, revisionId: persisted.latestRevisionId, body: persisted.body, visibleBody: await visible.innerText() };
     await options.capture("reloaded", "Saved answers after reload", "clarification-reloaded.png");
+  } catch (error) {
+    primaryError = error;
+    throw error;
   } finally {
     const checks = gradeClarificationEvidence(context, issue?.id ?? "", scenario.marker, checkpoints, readback);
     evidence.checks.push(...checks.map(({ id, passed }) => ({ id, passed })));
-    await retain("clarification.json", { checkpoints, readback, checks });
+    try {
+      await retain("clarification.json", { checkpoints, readback, checks });
+    } catch (writeError) {
+      if (primaryError === undefined) throw writeError;
+    }
   }
   if (evidence.checks.some(check => !check.passed)) throw new JourneyError("failed", "clarification_evidence_failed");
 }

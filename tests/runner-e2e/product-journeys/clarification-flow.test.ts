@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { readClarificationState, runClarificationJourney } from "./clarification-flow.js";
@@ -89,6 +89,21 @@ it("keeps the original run failure when private evidence cannot be saved", async
   const { context } = fixture([parent], [failedRun]);
   await expect(readClarificationState(context, issueId, retained)).rejects.toMatchObject({ code: "agent_run_failed",
     cause: expect.objectContaining({ message: "clarification_failure_evidence_write_failed" }) });
+});
+it("preserves agent_run_failed when both failure receipt and final clarification writes fail", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "clarification-write-fail-"));
+  await mkdir(path.join(directory, "clarification-run-failure.json"));
+  await mkdir(path.join(directory, "clarification.json"));
+  const { context } = fixture([parent], [failedRun]);
+  const evidence = { checks: [] } as unknown as JourneyEvidence;
+  try {
+    await expect(runClarificationJourney(context, { own: async () => {} } as unknown as TargetSession,
+      "synthetic-campaign", evidence, { deadlineAt: Date.now() + 10_000, directory, capture: async () => {} }))
+      .rejects.toMatchObject({ code: "agent_run_failed",
+        cause: expect.objectContaining({ message: "clarification_failure_evidence_write_failed" }) });
+    expect(evidence.checks).toHaveLength(11);
+    expect(evidence.checks.every((check: { passed: boolean }) => !check.passed)).toBe(true);
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });
 it("retains an empty child result for a task that did not delegate work", async () => {
   expect((await readClarificationState(fixture([parent]).context, issueId)).children).toEqual([]);
