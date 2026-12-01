@@ -11239,7 +11239,7 @@ export function issueService(db: Db) {
         );
 
         // The project is final here: explicit, inherited, or a personal project.
-        await assertAssigneeCanAccessTaskProject(tx, values as Parameters<typeof assertAssigneeCanAccessTaskProject>[1]);
+        await assertAssigneeCanAccessTaskProject(tx, values as Parameters<typeof assertAssigneeCanAccessTaskProject>[1], workspaceSelectionActor);
         if (values.parentId || values.executionWorkspaceId || values.status === "done" || values.status === "cancelled") {
           await notifyTerminalWorkspaceWork(tx, values.executionWorkspaceId ? `workspace:${values.executionWorkspaceId}`
             : values.parentId ? `issue:${values.parentId}` : undefined);
@@ -12212,7 +12212,7 @@ export function issueService(db: Db) {
         if (nextAssignment.assigneeAgentId && (nextAssignment.assigneeAgentId !== receiptExisting.assigneeAgentId
           || nextAssignment.projectId !== receiptExisting.projectId
           || nextAssignment.workspaceSelection?.selection.kind !== receiptExisting.workspaceSelection?.selection.kind)) {
-          await assertAssigneeCanAccessTaskProject(tx, nextAssignment);
+          await assertAssigneeCanAccessTaskProject(tx, nextAssignment, workspaceSelectionActor);
         }
         if (actorAgentId && actorRunId) {
           // Recheck under a run lock: a request admitted before Stop must not

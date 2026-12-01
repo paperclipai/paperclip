@@ -15656,7 +15656,7 @@ export function issueRoutes(
 
       if (nextAssigneeAgentId && nextAssigneeAgentId !== existing.assigneeAgentId) {
         await assertAssigneeCanAccessTaskUpdate(db, {
-          companyId: existing.companyId, issueId: existing.id, assigneeAgentId: nextAssigneeAgentId,
+          companyId: existing.companyId, issueId: existing.id, assigneeAgentId: nextAssigneeAgentId, caller: req.actor,
           update: {
             projectId: updateFields.projectId,
             executionWorkspaceId: updateFields.executionWorkspaceId,
