@@ -25,6 +25,14 @@ import {
   renewTaskClaim,
 } from "../services/headless-task-queue.js";
 import {
+  assignTask,
+  cancelTask,
+  handoffTask,
+  listTaskDependencies,
+  mutateTaskDependencies,
+  reopenTask,
+} from "../services/headless-task-workflows.js";
+import {
   approveOnIssue,
   cancelSchedule,
   confirmOnIssue,
@@ -308,6 +316,102 @@ export function headlessQueuesEventsRoutes(
       "tasks.fail",
     );
     const result = await failTaskClaim(
+      db,
+      issue.id,
+      actor,
+      req.body,
+      req.header("x-paperclip-claim-token") ?? undefined,
+    );
+    res.json(result);
+  });
+
+  router.post("/issues/:id/assign", async (req, res) => {
+    const { issue, actor } = await resolveIssueAndActor(
+      db,
+      req,
+      req.params.id as string,
+      deploymentMode,
+      "tasks.assign",
+    );
+    const result = await assignTask(db, issue.id, actor, req.body, {
+      heartbeat,
+    });
+    res.json(result);
+  });
+
+  router.post("/issues/:id/handoff", async (req, res) => {
+    const { issue, actor } = await resolveIssueAndActor(
+      db,
+      req,
+      req.params.id as string,
+      deploymentMode,
+      "tasks.handoff",
+    );
+    const result = await handoffTask(
+      db,
+      issue.id,
+      actor,
+      req.body,
+      req.header("x-paperclip-claim-token") ?? undefined,
+      { heartbeat },
+    );
+    res.json(result);
+  });
+
+  router.post("/issues/:id/cancel", async (req, res) => {
+    const { issue, actor } = await resolveIssueAndActor(
+      db,
+      req,
+      req.params.id as string,
+      deploymentMode,
+      "tasks.cancel",
+    );
+    const result = await cancelTask(
+      db,
+      issue.id,
+      actor,
+      req.body,
+      req.header("x-paperclip-claim-token") ?? undefined,
+    );
+    res.json(result);
+  });
+
+  router.post("/issues/:id/reopen", async (req, res) => {
+    const { issue, actor } = await resolveIssueAndActor(
+      db,
+      req,
+      req.params.id as string,
+      deploymentMode,
+      "tasks.reopen",
+    );
+    const result = await reopenTask(db, issue.id, actor, req.body, {
+      heartbeat,
+    });
+    res.json(result);
+  });
+
+  router.get("/issues/:id/dependencies", async (req, res) => {
+    const { issue, actor } = await resolveIssueAndActor(
+      db,
+      req,
+      req.params.id as string,
+      deploymentMode,
+      "read",
+      "issue:read",
+    );
+    const result = await listTaskDependencies(db, issue.id, actor);
+    res.json(result);
+  });
+
+  router.post("/issues/:id/dependencies", async (req, res) => {
+    const { issue, actor } = await resolveIssueAndActor(
+      db,
+      req,
+      req.params.id as string,
+      deploymentMode,
+      "tasks.dependencies",
+    );
+    const result = await mutateTaskDependencies(
       db,
       issue.id,
       actor,

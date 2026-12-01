@@ -46,6 +46,14 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
 import { authorizationService } from "../services/authorization.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import {
+  addChannelMember,
+  dispatchManagedChannelPool,
+  listChannelMembers,
+  removeChannelMember,
+  updateChannel,
+} from "../services/headless-channel-admin.js";
 import {
   logActivity,
   publishActivity,
@@ -195,10 +203,14 @@ function isRestrictedBoardKeyRequest(req: Request): boolean {
 
 export function headlessChannelsSchemasRoutes(
   db: Db,
-  opts?: { deploymentMode?: DeploymentMode },
+  opts?: {
+    deploymentMode?: DeploymentMode;
+    heartbeat?: ReturnType<typeof heartbeatService>;
+  },
 ): Router {
   const router = Router();
   const deploymentMode = opts?.deploymentMode;
+  const heartbeat = opts?.heartbeat ?? heartbeatService(db);
 
   router.get(
     "/companies/:companyId/channels",
@@ -256,6 +268,96 @@ export function headlessChannelsSchemasRoutes(
     },
   );
 
+  router.patch(
+    "/companies/:companyId/channels",
+    async (req: Request, res: Response) => {
+      const companyId = req.params.companyId as string;
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const channelRef =
+        typeof body.channel === "string" && body.channel.trim()
+          ? body.channel.trim()
+          : typeof req.query.channel === "string" && req.query.channel.trim()
+            ? req.query.channel.trim()
+            : "";
+      if (!channelRef) {
+        throw badRequest("Channel path or ID is required");
+      }
+      const actor = await resolveHeadlessActor(db, req, companyId, {
+        deploymentMode,
+        requiredAction: "channels.update",
+        requiredChannel: channelRef,
+      });
+      const updated = await updateChannel(db, companyId, channelRef, actor, body, {
+        heartbeat,
+      });
+      res.json(updated);
+    },
+  );
+
+  router.get(
+    "/companies/:companyId/channels/members",
+    async (req: Request, res: Response) => {
+      const companyId = req.params.companyId as string;
+      const channelRef =
+        typeof req.query.channel === "string" ? req.query.channel.trim() : "";
+      if (!channelRef) {
+        throw badRequest("Query parameter 'channel' is required");
+      }
+      const actor = await resolveHeadlessActor(db, req, companyId, {
+        deploymentMode,
+        requiredAction: "read",
+        requiredChannel: channelRef,
+      });
+      const items = await listChannelMembers(db, companyId, channelRef, actor);
+      res.json({ items });
+    },
+  );
+
+  router.post(
+    "/companies/:companyId/channels/members",
+    async (req: Request, res: Response) => {
+      const companyId = req.params.companyId as string;
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const channelRef =
+        typeof body.channel === "string" ? body.channel.trim() : "";
+      const actor = await resolveHeadlessActor(db, req, companyId, {
+        deploymentMode,
+        requiredAction: "channels.update",
+        ...(channelRef ? { requiredChannel: channelRef } : {}),
+      });
+      const member = await addChannelMember(db, companyId, actor, body);
+      res.status(201).json(member);
+    },
+  );
+
+  router.delete(
+    "/companies/:companyId/channels/members",
+    async (req: Request, res: Response) => {
+      const companyId = req.params.companyId as string;
+      const body = (req.body && typeof req.body === "object"
+        ? { ...(req.body as Record<string, unknown>) }
+        : {}) as Record<string, unknown>;
+      if (!body.channel && typeof req.query.channel === "string") {
+        body.channel = req.query.channel;
+      }
+      if (!body.agent && typeof req.query.agent === "string") {
+        body.agent = req.query.agent;
+      }
+      if (!body.userId && typeof req.query.userId === "string") {
+        body.userId = req.query.userId;
+      }
+      const channelRef =
+        typeof body.channel === "string" ? body.channel.trim() : "";
+      const actor = await resolveHeadlessActor(db, req, companyId, {
+        deploymentMode,
+        requiredAction: "channels.update",
+        ...(channelRef ? { requiredChannel: channelRef } : {}),
+      });
+      const result = await removeChannelMember(db, companyId, actor, body);
+      res.json(result);
+    },
+  );
+
   router.post(
     "/companies/:companyId/channels/posts",
     async (req: Request, res: Response) => {
@@ -269,6 +371,18 @@ export function headlessChannelsSchemasRoutes(
       });
 
       const result = await createChannelPost(db, companyId, actor, body);
+      if (
+        result.created &&
+        result.issue.status === "todo" &&
+        !result.issue.assigneeAgentId &&
+        !result.issue.assigneeUserId &&
+        result.issue.channelId
+      ) {
+        await dispatchManagedChannelPool(db, companyId, result.issue.channelId, {
+          heartbeat,
+          actor,
+        });
+      }
       res.status(result.created ? 201 : 200).json(result.issue);
     },
   );
