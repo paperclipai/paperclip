@@ -737,6 +737,28 @@ describeEmbeddedPostgres(
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, orphanGuardRun.id));
       expect(stillRunningAfterBadChannel?.status).toBe("running");
+
+      // Agent clearing channel: null resets scope from "channel" to "agent" (never "board")
+      const agentChannelTask = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          title: "Channel task cleared by agent",
+          assigneeAgentId: workerAgentId,
+          status: "todo",
+          channel: "build/agent-clear",
+        })
+        .expect(201);
+      expect(agentChannelTask.body.scope).toBe("channel");
+
+      const agentClearedChannel = await request(app)
+        .patch(`/api/issues/${agentChannelTask.body.id}`)
+        .set("Authorization", `Bearer ${workerToken}`)
+        .set("x-paperclip-run-id", orphanGuardRun.id)
+        .send({ channel: null })
+        .expect(200);
+      expect(agentClearedChannel.body.channelId).toBeNull();
+      expect(agentClearedChannel.body.scope).toBe("agent");
     });
   },
 );

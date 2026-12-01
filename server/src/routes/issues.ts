@@ -15245,7 +15245,7 @@ export function issueRoutes(
           );
         }
       }
-      const rawCandidateIssueSchemaBlocks =
+      const explicitIssueSchemaBlocks =
         updateFields.schemaBlocks !== undefined
           ? dedupeSchemaBlocks([
               ...updateFields.schemaBlocks,
@@ -15253,21 +15253,22 @@ export function issueRoutes(
                 ? scanSchemaFences(updateFields.description, { strict: true })
                 : []),
             ])
-          : updateFields.description !== undefined
-            ? (() => {
-                const descriptionFenceBlocks = scanSchemaFences(
-                  updateFields.description,
-                  { strict: true },
-                );
-                return descriptionFenceBlocks.length > 0
-                  ? dedupeSchemaBlocks([
-                      ...(Array.isArray(existing.schemaBlocks)
-                        ? existing.schemaBlocks
-                        : []),
-                      ...descriptionFenceBlocks,
-                    ])
-                  : undefined;
-              })()
+          : undefined;
+      const descriptionOnlyFenceBlocks =
+        updateFields.schemaBlocks === undefined &&
+        updateFields.description !== undefined
+          ? scanSchemaFences(updateFields.description, { strict: true })
+          : [];
+      const preLockCandidateIssueSchemaBlocks =
+        explicitIssueSchemaBlocks !== undefined
+          ? explicitIssueSchemaBlocks
+          : descriptionOnlyFenceBlocks.length > 0
+            ? dedupeSchemaBlocks([
+                ...(Array.isArray(existing.schemaBlocks)
+                  ? existing.schemaBlocks
+                  : []),
+                ...descriptionOnlyFenceBlocks,
+              ])
             : undefined;
       const validatedPatchCommentKvLabels =
         rawCommentKvLabels !== undefined
@@ -15792,18 +15793,26 @@ export function issueRoutes(
           issue: existing,
           nextResultSchemaRef: updateFields.resultSchemaRef,
           nextDescription: updateFields.description,
-          nextIssueSchemaBlocks: rawCandidateIssueSchemaBlocks,
+          nextIssueSchemaBlocks: preLockCandidateIssueSchemaBlocks,
           incomingCommentBody: commentBody,
           incomingCommentSchemaBlocks: rawCandidateCommentSchemaBlocks,
         });
       }
-      if (rawCandidateIssueSchemaBlocks !== undefined) {
+      if (explicitIssueSchemaBlocks !== undefined) {
         updateFields.schemaBlocks = await validateSchemaBlocks(
           db,
           existing.companyId,
-          rawCandidateIssueSchemaBlocks,
+          explicitIssueSchemaBlocks,
         );
       }
+      const validatedDescriptionOnlyFenceBlocks =
+        descriptionOnlyFenceBlocks.length > 0
+          ? await validateSchemaBlocks(
+              db,
+              existing.companyId,
+              descriptionOnlyFenceBlocks,
+            )
+          : [];
       const validatedPatchCommentSchemaBlocks =
         rawCandidateCommentSchemaBlocks.length > 0
           ? await validateSchemaBlocks(
@@ -16205,7 +16214,7 @@ export function issueRoutes(
       if (rawChannelPatch === null) {
         updateFields.channelId = null;
         if (req.body.scope === undefined && existing.scope === "channel") {
-          updateFields.scope = "board";
+          updateFields.scope = req.actor.type === "agent" ? "agent" : "board";
         }
       } else if (preparedPatchChannel) {
         const resolvedPatchChannel = await preparedPatchChannel.materialize({
@@ -16216,6 +16225,7 @@ export function issueRoutes(
           updateFields.scope = "channel";
         }
       }
+      assertActorMayWriteIssueScope(req, updateFields.scope, existing.scope);
       const postCommitActivityPublications: ActivityPublication[] = [
         ...patchChannelPublications,
       ];
@@ -16225,16 +16235,28 @@ export function issueRoutes(
         (updateFields.resultSchemaRef !== undefined ||
           updateFields.status === "done" ||
           deferredNativeStageApproval);
+      const needsLockedIssueHook =
+        needsAgentResultSchemaLockGuard ||
+        validatedDescriptionOnlyFenceBlocks.length > 0;
       const issueUpdateData = {
         ...updateFields,
         ...(rawKvLabelsPatch !== undefined ? { kvLabelsPatch: rawKvLabelsPatch } : {}),
-        ...(needsAgentResultSchemaLockGuard
+        ...(needsLockedIssueHook
           ? {
               beforeLockedUpdate: async (
                 tx: Parameters<typeof assertAgentResultSchemaSatisfiedOnDone>[0],
                 lockedIssue: typeof issueRows.$inferSelect,
                 lockedPatch: Partial<typeof issueRows.$inferInsert>,
               ) => {
+                if (validatedDescriptionOnlyFenceBlocks.length > 0) {
+                  lockedPatch.schemaBlocks = dedupeSchemaBlocks([
+                    ...(Array.isArray(lockedIssue.schemaBlocks)
+                      ? lockedIssue.schemaBlocks
+                      : []),
+                    ...validatedDescriptionOnlyFenceBlocks,
+                  ]);
+                }
+                if (!needsAgentResultSchemaLockGuard) return;
                 assertAgentCannotModifyExistingResultSchemaRef(
                   lockedIssue.resultSchemaRef,
                   updateFields.resultSchemaRef,
@@ -16249,7 +16271,10 @@ export function issueRoutes(
                   issue: lockedIssue,
                   nextResultSchemaRef: updateFields.resultSchemaRef,
                   nextDescription: updateFields.description,
-                  nextIssueSchemaBlocks: rawCandidateIssueSchemaBlocks,
+                  nextIssueSchemaBlocks:
+                    lockedPatch.schemaBlocks !== undefined
+                      ? (lockedPatch.schemaBlocks as typeof validatedDescriptionOnlyFenceBlocks)
+                      : explicitIssueSchemaBlocks,
                   incomingCommentBody: commentBody,
                   incomingCommentSchemaBlocks: rawCandidateCommentSchemaBlocks,
                 });

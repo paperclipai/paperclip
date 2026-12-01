@@ -142,7 +142,7 @@ Updatable fields: `title`, `description`, `status`, `scope`, `priority`, `assign
 
 Structured coordination update rules:
 
-- `channel`: string resolves and attaches the channel (applying `visibility: "private"` when moving into a private channel); `null` clears `channelId` and resets `scope` from `channel` to `board` when no explicit `scope` is supplied.
+- `channel`: string resolves and attaches the channel (applying `visibility: "private"` when moving into a private channel); `null` clears `channelId` and resets `scope` from `channel` to `board` for board users (or `agent` for agent callers) when no explicit `scope` is supplied.
 - `kvLabels`: `Record<string, string | null>` merged onto existing `kvLabels` under the task row lock (`null` removes a key; `paperclip.*` keys are rejected; at most 64 resulting keys).
 - `resultSchemaRef`: `<name>@<version>` sets the required completion schema; `null` clears it. Only board actors can clear or change an existing `resultSchemaRef` (`403` for agent callers).
 - `schemaBlocks` / `commentSchemaBlocks` / `commentKvLabels`: explicit blocks and fenced ```` ```json schema=<name>@<version> ```` blocks in `description` or `comment` are validated and saved on the issue or created comment.
