@@ -60,6 +60,9 @@ const SENSITIVE_KEYS = new Set<string>([
   "idtoken",
   "api_key",
   "apikey",
+  // Finance: a pasted SimpleFIN Setup Token decodes to a one-time claim URL.
+  "setuptoken",
+  "setup_token",
   // Probe keys are transient, including rejected or future provider names.
   // Redact the whole container instead of maintaining a second key allowlist.
   "testcredentials",

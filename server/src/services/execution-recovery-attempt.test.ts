@@ -88,7 +88,7 @@ describe("interrupted preparation retries", () => {
     expect(executionFailureRetryCount(retry)).toBe(0);
     expect(accountingForScheduledRetry(retry, INTERRUPTED_PREPARATION_RETRY_REASON, 6))
       .toEqual({ ...accounting(0), interruptedPreparations: 6 });
-    expect(INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS).toBe(12);
+    expect(INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS).toBe(3);
   });
   it("keeps the interrupted-preparation count across a wait retry in between", () => {
     const prepared = accountingForScheduledRetry({ scheduledRetryReason: INTERRUPTED_PREPARATION_RETRY_REASON,

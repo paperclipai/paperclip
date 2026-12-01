@@ -15,6 +15,7 @@ import { agentRecordQueries, isPlainRecord, configPatchFromApprovalPayload, norm
 import { CEO_HIRING_DENIAL_KEY, normalizeAgentPermissions, permissionsImplyLowTrust, NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS,
   newStandardAgentGrantScope } from "../lib/agent-permissions.js";
 import { assertOutsideEmailSwitchChange } from "./email-outside-recipients.js";
+import { assertFinanceSwitchChange } from "./finance-access.js";
 import { readBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
 import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
@@ -27,6 +28,7 @@ import { assertProviderApiPlacementPolicy, isProviderApiSetupDraft, resolveProvi
 export async function prepareAgentHire(db: Db, companyId: string, input: CreateAgentData, options?: CreateAgentOptions): Promise<CreateAgentData> {
   assertNoInitialAgentInteractionPermissions(input.permissions);
   assertOutsideEmailSwitchChange(null, input.permissions, Boolean(options?.createdByAgentId));
+  assertFinanceSwitchChange(null, input.permissions, Boolean(options?.createdByAgentId));
   await assertAgentInteraction(db, { companyId, actorAgentId: options?.createdByAgentId, actorCompanyId: options?.createdByAgentCompanyId,
     operation: "mention", texts: [JSON.stringify(input), ...(options?.interactionTexts ?? [])], lock: "update" });
   await notifyAttentionRetentionWork(db, { companyId });

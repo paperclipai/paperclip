@@ -1,5 +1,5 @@
 import { and, eq, gte, inArray, sql } from "drizzle-orm";
-import { activityLog, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 
 export const ASSIGNED_WORK_CONTINUED_ACTION = "issue.continued_automatically";
 export const SCHEDULER_TRANSIENT_RETRY_REASON = "transient_failure";
@@ -20,8 +20,30 @@ export async function freshContinuationTimes(db: Db, companyId: string, issueId:
     .filter(record => Number.isFinite(record.at.getTime()) && record.at.getTime() > since.getTime());
 }
 
+/**
+ * Automatic attempts count from the task's last reset, not a rolling window:
+ * a run of the task that succeeded, or a person's own wake (a message or a
+ * Retry). A task that keeps failing therefore stops at the cap and stays
+ * stopped until a person acts, instead of starting again once a window passes.
+ * `floor` keeps the query bounded for callers that pass one.
+ */
+export async function automaticAttemptsResetAt(db: Db, companyId: string, issueId: string, floor?: Date): Promise<Date> {
+  const [[succeeded], [personWake]] = await Promise.all([
+    db.select({ at: sql<string | null>`max(coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}))` }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+      eq(heartbeatRuns.status, "succeeded"))),
+    db.select({ at: sql<string | null>`max(${agentWakeupRequests.createdAt})` }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.requestedByActorType, "user"),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)),
+  ]);
+  const times = [succeeded?.at, personWake?.at].filter((value): value is string => typeof value === "string")
+    .map(value => new Date(value).getTime()).filter(Number.isFinite);
+  return new Date(Math.max(floor?.getTime() ?? 0, ...times));
+}
+
 export async function sharedContinuationAttempts(db: Db, companyId: string, issueId: string, at: Date): Promise<Date[]> {
-  const since = new Date(at.getTime() - SHARED_CONTINUATION_WINDOW_MS);
+  void at;
+  const since = await automaticAttemptsResetAt(db, companyId, issueId);
   const [plainContinuations, retries, fresh] = await Promise.all([
     db.select({ createdAt: activityLog.createdAt }).from(activityLog).where(and(
       eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),

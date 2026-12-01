@@ -10,6 +10,7 @@ import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { assertOutsideEmailSwitchChange } from "../services/email-outside-recipients.js";
+import { assertFinanceSwitchChange } from "../services/finance-access.js";
 import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionManagementService, continuingConnectionManagement } from "../services/connection-management.js";
@@ -131,6 +132,7 @@ import { agentInstructionRevisionService } from "../services/agent-instruction-r
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { authorizeInstructionRead } from "../services/agent-instruction-authorization.js";
 import { instructionPath } from "../services/agent-instruction-files.js";
+import { registerConfigChangePort } from "../services/config-change-requests.js";
 import { agentInstructionsBundleMode, deriveBundleState } from "../services/agent-instructions.js";
 import {
   agentService,
@@ -4000,6 +4002,105 @@ export function agentRoutes(
     res.json(annotateConnectorSkills(withAssignedSkillVersions(snapshot, agent.adapterConfig as Record<string, unknown>), connectorAssignments));
   });
 
+  /**
+   * Set an agent's desired skills and run the adapter's own sync. Shared by
+   * POST /agents/:id/skills/sync and approved config change requests.
+   */
+  async function syncAgentSkills(
+    req: Request,
+    agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
+    requestedDesiredSkills: Array<string | AgentDesiredSkillEntry>,
+    mode: AgentSkillAssignmentMode,
+    source?: string,
+  ) {
+    const requestedSkills = normalizeDesiredSkillSelections(requestedDesiredSkills);
+    const {
+      adapterConfig: nextAdapterConfig,
+      desiredSkills,
+      desiredSkillEntries,
+      runtimeSkillEntries,
+    } = await resolveDesiredSkillAssignment(
+      agent.companyId,
+      agent.adapterType,
+      agent.adapterConfig as Record<string, unknown>,
+      requestedSkills,
+      mode,
+      // Toggling a resolvable skill must not fail just because the agent
+      // already carries stale desired keys (e.g. a skill removed from the
+      // library). Preserve those keys so they remain visible/removable.
+      { tolerateUnknownDesiredSkills: true },
+    );
+    if (!desiredSkills || !desiredSkillEntries || !runtimeSkillEntries) {
+      throw unprocessable("Skill sync requires desiredSkills.");
+    }
+    const actor = getActorInfo(req);
+    const updated = await svc.update(agent.id, {
+      adapterConfig: nextAdapterConfig,
+    }, {
+      recordRevision: {
+        createdByAgentId: actor.agentId,
+        createdByUserId: actor.actorType === "user" ? actor.actorId : null,
+        source: "skill-sync",
+      },
+    });
+    if (!updated) throw notFound("Agent not found");
+
+    const adapter = findActiveServerAdapter(updated.adapterType);
+    const { config: runtimeConfig } = await secretsSvc.resolveAdapterConfigForRuntime(
+      updated.companyId,
+      updated.adapterConfig,
+      buildActorSecretContext(req, { consumerType: "agent", consumerId: updated.id }),
+      { adapterType: updated.adapterType, skipUserSecrets: true },
+    );
+    const connectorAssignments = await resolveConnectorAssignments(db, { companyId: updated.companyId, agentId: updated.id });
+    const runtimeSkillConfig = await applyConnectorSkills(runtimeConfig, runtimeSkillEntries, connectorAssignments);
+    const manualSkillConfig = await applyConnectorSkills(runtimeConfig, runtimeSkillEntries, []);
+    let snapshot = adapter?.syncSkills
+      ? await adapter.syncSkills({
+          agentId: updated.id,
+          companyId: updated.companyId,
+          adapterType: updated.adapterType,
+          config: manualSkillConfig,
+        }, readPaperclipSkillSyncPreference(manualSkillConfig).desiredSkills)
+      : adapter?.listSkills
+        ? await adapter.listSkills({
+            agentId: updated.id,
+            companyId: updated.companyId,
+            adapterType: updated.adapterType,
+            config: runtimeSkillConfig,
+          })
+        : buildUnsupportedSkillSnapshot(updated.adapterType, desiredSkillEntries);
+
+    if (connectorAssignments.length && adapter?.listSkills) {
+      snapshot = await adapter.listSkills({ agentId: updated.id, companyId: updated.companyId,
+        adapterType: updated.adapterType, config: runtimeSkillConfig });
+    }
+    await logActivity(db, {
+      companyId: updated.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      action: "agent.skills_synced",
+      entityType: "agent",
+      entityId: updated.id,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId,
+      details: {
+        adapterType: updated.adapterType,
+        desiredSkills,
+        desiredSkillEntries,
+        assignmentMode: mode,
+        ...(source ? { source } : {}),
+        mode: snapshot.mode,
+        supported: snapshot.supported,
+        entryCount: snapshot.entries.length,
+        warningCount: snapshot.warnings.length,
+      },
+    });
+
+    return { snapshot, nextAdapterConfig, connectorAssignments, desiredSkills };
+  }
+
   router.post(
     "/agents/:id/skills/sync",
     requireAgentSkillAssignmentMode,
@@ -4009,97 +4110,21 @@ export function agentRoutes(
       const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
       if (!agent) return;
       await assertCanUpdateAgent(req, agent);
-
-      const requestedSkills = normalizeDesiredSkillSelections(req.body.desiredSkills);
-      const {
-        adapterConfig: nextAdapterConfig,
-        desiredSkills,
-        desiredSkillEntries,
-        runtimeSkillEntries,
-      } = await resolveDesiredSkillAssignment(
-        agent.companyId,
-        agent.adapterType,
-        agent.adapterConfig as Record<string, unknown>,
-        requestedSkills,
-        req.body.mode,
-        // Toggling a resolvable skill must not fail just because the agent
-        // already carries stale desired keys (e.g. a skill removed from the
-        // library). Preserve those keys so they remain visible/removable.
-        { tolerateUnknownDesiredSkills: true },
-      );
-      if (!desiredSkills || !desiredSkillEntries || !runtimeSkillEntries) {
-        throw unprocessable("Skill sync requires desiredSkills.");
-      }
-      const actor = getActorInfo(req);
-      const updated = await svc.update(agent.id, {
-        adapterConfig: nextAdapterConfig,
-      }, {
-        recordRevision: {
-          createdByAgentId: actor.agentId,
-          createdByUserId: actor.actorType === "user" ? actor.actorId : null,
-          source: "skill-sync",
-        },
-      });
-      if (!updated) {
-        res.status(404).json({ error: "Agent not found" });
-        return;
-      }
-
-      const adapter = findActiveServerAdapter(updated.adapterType);
-      const { config: runtimeConfig } = await secretsSvc.resolveAdapterConfigForRuntime(
-        updated.companyId,
-        updated.adapterConfig,
-        buildActorSecretContext(req, { consumerType: "agent", consumerId: updated.id }),
-        { adapterType: updated.adapterType, skipUserSecrets: true },
-      );
-      const connectorAssignments = await resolveConnectorAssignments(db, { companyId: updated.companyId, agentId: updated.id });
-      const runtimeSkillConfig = await applyConnectorSkills(runtimeConfig, runtimeSkillEntries, connectorAssignments);
-      const manualSkillConfig = await applyConnectorSkills(runtimeConfig, runtimeSkillEntries, []);
-      let snapshot = adapter?.syncSkills
-        ? await adapter.syncSkills({
-            agentId: updated.id,
-            companyId: updated.companyId,
-            adapterType: updated.adapterType,
-            config: manualSkillConfig,
-          }, readPaperclipSkillSyncPreference(manualSkillConfig).desiredSkills)
-        : adapter?.listSkills
-          ? await adapter.listSkills({
-              agentId: updated.id,
-              companyId: updated.companyId,
-              adapterType: updated.adapterType,
-              config: runtimeSkillConfig,
-            })
-          : buildUnsupportedSkillSnapshot(updated.adapterType, desiredSkillEntries);
-
-      if (connectorAssignments.length && adapter?.listSkills) {
-        snapshot = await adapter.listSkills({ agentId: updated.id, companyId: updated.companyId,
-          adapterType: updated.adapterType, config: runtimeSkillConfig });
-      }
-      await logActivity(db, {
-        companyId: updated.companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        action: "agent.skills_synced",
-        entityType: "agent",
-        entityId: updated.id,
-        agentId: actor.agentId,
-        runId: actor.runId,
-        agentApiKeyId: actor.agentApiKeyId,
-        details: {
-          adapterType: updated.adapterType,
-          desiredSkills,
-          desiredSkillEntries,
-          assignmentMode: req.body.mode,
-          mode: snapshot.mode,
-          supported: snapshot.supported,
-          entryCount: snapshot.entries.length,
-          warningCount: snapshot.warnings.length,
-        },
-      });
-
+      const { snapshot, nextAdapterConfig, connectorAssignments } = await syncAgentSkills(req, agent, req.body.desiredSkills, req.body.mode);
       res.json(annotateConnectorSkills(withAssignedSkillVersions(snapshot, nextAdapterConfig), connectorAssignments));
     },
   );
+
+  // An approved config change request runs the same sync with the approver's authority.
+  registerConfigChangePort("agent_skills", async ({ companyId, change, actor }) => {
+    const agent = await svc.getById(change.agentId);
+    if (!agent || agent.companyId !== companyId) throw notFound("Agent not found");
+    const { desiredSkills } = await syncAgentSkills({ actor } as unknown as Request, agent, change.skills, change.mode, "config_change_request");
+    return {
+      message: `${agent.name} now has ${desiredSkills.length ? desiredSkills.join(", ") : "no assigned skills"}.`,
+      details: { desiredSkills },
+    };
+  });
 
   router.get("/companies/:companyId/agents", async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -5191,6 +5216,7 @@ export function agentRoutes(
       // board denied hiring must not restore it for itself or pass it to
       // another agent to hire through.
       assertOutsideEmailSwitchChange(existing.permissions, req.body, true);
+      assertFinanceSwitchChange(existing.permissions, req.body, true);
       const savedCanCreateAgents = normalizeAgentPermissions(existing.permissions, { role: existing.role }).canCreateAgents;
       if (typeof req.body.canCreateAgents === "boolean" && req.body.canCreateAgents !== savedCanCreateAgents) {
         await assertCanCreateAgentsForCompany(req, existing.companyId, { hiring: true });
@@ -5249,6 +5275,7 @@ export function agentRoutes(
         canAssignTasks: effectiveCanAssignTasks,
         trustPreset: agent.permissions?.trustPreset ?? "standard",
         canEmailOutsideCompany: agent.permissions?.canEmailOutsideCompany === true,
+        canReadFinance: agent.permissions?.canReadFinance === true,
       },
     });
 

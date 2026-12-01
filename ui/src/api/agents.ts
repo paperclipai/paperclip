@@ -89,6 +89,7 @@ export interface AgentPermissionUpdate {
   trustPreset?: AgentPermissions["trustPreset"];
   authorizationPolicy?: AgentPermissions["authorizationPolicy"];
   canEmailOutsideCompany?: boolean;
+  canReadFinance?: boolean;
 }
 
 export interface AgentWakeRequest {
