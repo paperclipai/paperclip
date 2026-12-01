@@ -564,7 +564,7 @@ export class AcpxRuntimeHost {
             });
             return retainAcpxCredentialRefresh({
               lease, agentHomeDirectory: sandbox.agentHomeDirectory,
-              retainRefresh: () => admissionSucceeded && lease.mode !== "api_key",
+              retainRefresh: () => (admissionSucceeded || options.managedCredentialSourcePath !== undefined) && lease.mode !== "api_key",
             });
           },
           resource: "credential",
@@ -584,7 +584,8 @@ export class AcpxRuntimeHost {
         credential = await acquireAbortableAdmissionResource({
           signal: options.signal,
           acquire: () => stageManagedGrokCredential({ agentHomeDirectory: sandbox.agentHomeDirectory, environment: options.environment,
-            sourcePath: options.managedCredentialSourcePath, retainRefresh: () => admissionSucceeded }),
+            sourcePath: options.managedCredentialSourcePath,
+            retainRefresh: () => admissionSucceeded || options.managedCredentialSourcePath !== undefined }),
           resource: "credential", releaseLate: (lease) => lease.close(),
           reportFailure: (failure) => dependencies.reportRetainedCleanupFailure(failure),
         });

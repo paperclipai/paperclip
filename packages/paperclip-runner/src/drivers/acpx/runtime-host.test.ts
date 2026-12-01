@@ -1521,15 +1521,17 @@ describe("ACPX runtime host", () => {
   const hostCredentialFiles = {
     codex: { model: "gpt-5.6-sol", permissionMode: "approve-all" as const, home: "CODEX_HOME",
       document: JSON.stringify({ tokens: { account_id: "account-1", access_token: "host-access", refresh_token: "host-refresh" }, last_refresh: "2026-01-01T00:00:00Z" }),
+      refreshed: JSON.stringify({ tokens: { account_id: "account-1", access_token: "startup-access", refresh_token: "startup-refresh" }, last_refresh: "2026-01-02T00:00:00Z" }),
       inline: "PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET", apiKey: "OPENAI_API_KEY",
       malformed: JSON.stringify({ tokens: { access_token: "no-account" } }) },
     grok: { model: "grok-4.7", permissionMode: "approve-reads" as const, home: "GROK_HOME",
       document: JSON.stringify({ "https://accounts.x.ai::11111111-1111-4111-8111-111111111111": { key: "host-access", refresh_token: "host-refresh", expires_at: 1_767_225_600 } }),
+      refreshed: JSON.stringify({ "https://accounts.x.ai::11111111-1111-4111-8111-111111111111": { key: "startup-access", refresh_token: "startup-refresh", expires_at: 1_767_312_000 } }),
       inline: "PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET", apiKey: "XAI_API_KEY",
       malformed: JSON.stringify({ "https://accounts.x.ai::11111111-1111-4111-8111-111111111111": { key: "host-access" } }) },
   } as const;
 
-  it.each(["codex", "grok"] as const)("seeds the isolated %s home from a host credential file without exposing its path", async agent => {
+  it.each(["codex", "grok"] as const)("seeds the isolated %s home from a host credential file without exposing its path, and keeps a startup refresh for write-back", async agent => {
     const fixture = await hostFixture();
     const profile = hostCredentialFiles[agent];
     const source = join(fixture.root, "host-auth.json");
@@ -1544,9 +1546,11 @@ describe("ACPX runtime host", () => {
       expect((await stat(join(home, "auth.json"))).mode & 0o777).toBe(0o600);
       expect(options.launchEnvironment).not.toHaveProperty("PAPERCLIP_ACPX_AUTH_JSON_FILE");
       expect(JSON.stringify(options.launchEnvironment)).not.toContain(source);
+      await writeFile(join(home, "auth.json"), profile.refreshed, { mode: 0o600 });
       throw new Error("provider stopped after seeding");
     } }))).rejects.toThrow("provider stopped after seeding");
     await expect(readFile(join(home, "auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(join(home, "auth-refresh.json"), "utf8")).toBe(profile.refreshed);
     expect(await readFile(source, "utf8")).toBe(profile.document);
   });
 
