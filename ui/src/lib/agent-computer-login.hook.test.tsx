@@ -1,0 +1,58 @@
+// @vitest-environment jsdom
+import { flushSync } from "react-dom";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { useAgentComputerLogin } from "./agent-computer-login";
+
+const computer = "11111111-1111-4111-8111-111111111111";
+type Agent = Parameters<typeof useAgentComputerLogin>[0]["agent"];
+const draft = (lifecycleState: "preparing" | "verifying" | "paused", id = "agent-1"): Agent => ({
+  id,
+  adapterType: "paperclip_runner",
+  defaultEnvironmentId: computer,
+  lifecycleState,
+  status: "paused",
+});
+
+let root: Root;
+let host: HTMLDivElement;
+let login: ReturnType<typeof useAgentComputerLogin> | undefined;
+
+function Probe(props: Parameters<typeof useAgentComputerLogin>[0]) {
+  login = useAgentComputerLogin(props);
+  return null;
+}
+
+function render(agent: Agent) {
+  flushSync(() => root.render(<Probe required agent={agent} environmentId={computer} instanceDefaultEnvironmentId={null} />));
+}
+
+beforeEach(() => {
+  login = undefined;
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  flushSync(() => root.unmount());
+  host.remove();
+});
+
+describe("useAgentComputerLogin", () => {
+  it("stays ready while the same computer is prepared again, but not for another agent", () => {
+    render(draft("preparing"));
+    expect(login).toEqual({ ready: false, ownComputer: false });
+    render(draft("verifying"));
+    expect(login).toEqual({ ready: true, ownComputer: true });
+    render(draft("preparing"));
+    expect(login).toEqual({ ready: true, ownComputer: true });
+    render(draft("preparing", "agent-2"));
+    expect(login).toEqual({ ready: false, ownComputer: false });
+  });
+
+  it("does not wait for a draft held until its hire is approved", () => {
+    render(draft("paused"));
+    expect(login).toEqual({ ready: true, ownComputer: false });
+  });
+});
