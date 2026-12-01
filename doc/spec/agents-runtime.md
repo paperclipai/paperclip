@@ -170,3 +170,19 @@ Start with least privilege where possible, and avoid exposing secrets in broad r
 5. Trigger a manual wakeup.
 6. Confirm run succeeds and session/token usage is recorded.
 7. Watch live updates and iterate prompt/config.
+
+## 11. Pausing and resuming safely
+
+An agent remains in `pausing` while its executions stop and their cleanup finishes.
+A terminal run status alone does not prove that its processes and resources are released.
+If Stop is waiting, `lifecycleError` describes the outstanding step, such as a local executor,
+an environment release, or missing stop proof. Paperclip retries with a bounded delay.
+
+Resume during `pausing` records the request and schedules a new check when no budget or
+company hold remains. It does not cancel the required Stop or replace an active lifecycle
+worker. The agent stays paused until cleanup completes, then continues through resuming.
+A repeated Resume request also requests a fresh check when the earlier request is still waiting.
+
+If the wait continues, inspect the reported blocker and the affected run's recovery details.
+Do not force the agent to `ready` by editing the database while execution ownership or cleanup
+is unconfirmed. Resume does not remove budget or company pause policies.
