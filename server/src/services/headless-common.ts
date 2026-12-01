@@ -58,8 +58,18 @@ export function subscribeCompanyBoardEvents(
   return () => boardEventEmitter.off(companyId, listener);
 }
 
+const ALL_BOARD_EVENTS_CHANNEL = "*";
+
+export function subscribeAllBoardEvents(
+  listener: (event: BoardEventView) => void,
+): () => void {
+  boardEventEmitter.on(ALL_BOARD_EVENTS_CHANNEL, listener);
+  return () => boardEventEmitter.off(ALL_BOARD_EVENTS_CHANNEL, listener);
+}
+
 export function publishCommittedBoardEvent(event: BoardEventView): void {
   boardEventEmitter.emit(event.companyId, event);
+  boardEventEmitter.emit(ALL_BOARD_EVENTS_CHANNEL, event);
   publishLiveEvent({
     companyId: event.companyId,
     type: "activity.logged",

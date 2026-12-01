@@ -194,7 +194,12 @@ export function headlessQueuesEventsRoutes(
   async function assertCanAssignTask(
     req: Request,
     issue: Awaited<ReturnType<typeof resolveIssueByIdOrIdentifier>>,
+    targetAssigneeAgentId?: string | null,
   ) {
+    const effectiveAssigneeAgentId =
+      targetAssigneeAgentId !== undefined ? targetAssigneeAgentId : issue.assigneeAgentId;
+    const effectiveAssigneeUserId =
+      targetAssigneeAgentId !== undefined ? null : issue.assigneeUserId;
     const decision = await access.decide({
       actor: req.actor,
       action: "tasks:assign",
@@ -204,15 +209,15 @@ export function headlessQueuesEventsRoutes(
         issueId: issue.id,
         projectId: issue.projectId,
         parentIssueId: issue.parentId,
-        assigneeAgentId: issue.assigneeAgentId,
-        assigneeUserId: issue.assigneeUserId,
+        assigneeAgentId: effectiveAssigneeAgentId,
+        assigneeUserId: effectiveAssigneeUserId,
       },
       scope: {
         issueId: issue.id,
         projectId: issue.projectId,
         parentIssueId: issue.parentId,
-        assigneeAgentId: issue.assigneeAgentId,
-        assigneeUserId: issue.assigneeUserId,
+        assigneeAgentId: effectiveAssigneeAgentId,
+        assigneeUserId: effectiveAssigneeUserId,
       },
     });
     if (!decision.allowed) {
@@ -383,9 +388,10 @@ export function headlessQueuesEventsRoutes(
       deploymentMode,
       "tasks.assign",
     );
-    await assertCanAssignTask(req, issue);
     const result = await assignTask(db, issue.id, actor, req.body, {
       heartbeat,
+      authorizeTargetAssignee: (targetAgentId) =>
+        assertCanAssignTask(req, issue, targetAgentId),
     });
     res.json(result);
   });
@@ -398,19 +404,17 @@ export function headlessQueuesEventsRoutes(
       deploymentMode,
       "tasks.handoff",
     );
-    const body = (req.body && typeof req.body === "object"
-      ? (req.body as Record<string, unknown>)
-      : {}) as Record<string, unknown>;
-    if (body.assignee !== undefined || body.unassign === true) {
-      await assertCanAssignTask(req, issue);
-    }
     const result = await handoffTask(
       db,
       issue.id,
       actor,
       req.body,
       req.header("x-paperclip-claim-token") ?? undefined,
-      { heartbeat },
+      {
+        heartbeat,
+        authorizeTargetAssignee: (targetAgentId) =>
+          assertCanAssignTask(req, issue, targetAgentId),
+      },
     );
     res.json(result);
   });

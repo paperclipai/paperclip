@@ -136,7 +136,10 @@ import { headlessIdentityRoutes } from "./routes/headless-identity.js";
 import { headlessChannelsSchemasRoutes } from "./routes/headless-channels-schemas.js";
 import { headlessQueuesEventsRoutes } from "./routes/headless-queues-events.js";
 import { createClaimLeaseExpiryWorker } from "./services/headless-task-queue.js";
-import { recoverManagedChannelPools } from "./services/headless-channel-admin.js";
+import {
+  recoverManagedChannelPools,
+  registerManagedChannelPoolEventDispatcher,
+} from "./services/headless-channel-admin.js";
 import { createScheduledBoardPostsWorker } from "./services/headless-events-schedules-interactions.js";
 import { linkPreviewRoutes } from "./routes/link-previews.js";
 import { issueTreeControlRoutes } from "./routes/issue-tree-control.js";
@@ -1446,7 +1449,9 @@ export async function createApp(
     .catch((err) => {
       logger.error({ err }, "stranded company transfer apply recovery failed");
     });
-  void recoverManagedChannelPools(db, heartbeatService(db))
+  const managedPoolHeartbeat = heartbeatService(db);
+  registerManagedChannelPoolEventDispatcher(db, managedPoolHeartbeat);
+  void recoverManagedChannelPools(db, managedPoolHeartbeat)
     .then((res) => {
       if (res.wokenIssueIds.length > 0 || res.dispatchedIssueIds.length > 0) {
         logger.info(res, "recovered managed channel pools on startup");

@@ -16,7 +16,7 @@ import {
   type HeadlessIssueView,
   type IssueStatus,
 } from "@paperclipai/shared";
-import { badRequest, conflict, notFound } from "../errors.js";
+import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
@@ -112,7 +112,10 @@ export async function assignTask(
   issueId: string,
   actor: HeadlessActorContext,
   rawInput: unknown,
-  opts?: { heartbeat?: ReturnType<typeof heartbeatService> },
+  opts?: {
+    heartbeat?: ReturnType<typeof heartbeatService>;
+    authorizeTargetAssignee?: (targetAgentId: string | null) => Promise<void>;
+  },
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.assign" });
   const parsed = TaskAssignSchema.safeParse(rawInput ?? {});
@@ -169,14 +172,20 @@ export async function assignTask(
           ...(input.assignee ? { for: input.assignee } : {}),
         });
 
+    if (opts?.authorizeTargetAssignee) {
+      await opts.authorizeTargetAssignee(resolvedAgentId);
+    }
+
     const now = new Date();
+    const clearingLease = issue.claimTokenHash !== null;
     const shouldPromoteBacklog =
       resolvedAgentId !== null && issue.status === "backlog" && !input.keepStatus;
-    const nextStatus: IssueStatus = shouldPromoteBacklog
+    const shouldReturnLeasedToTodo =
+      clearingLease && issue.status === "in_progress";
+    const nextStatus: IssueStatus = shouldPromoteBacklog || shouldReturnLeasedToTodo
       ? "todo"
       : (issue.status as IssueStatus);
 
-    const clearingLease = issue.claimTokenHash !== null;
     if (clearingLease) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
     }
@@ -309,7 +318,10 @@ export async function handoffTask(
   actor: HeadlessActorContext,
   rawInput: unknown,
   headerToken?: string,
-  opts?: { heartbeat?: ReturnType<typeof heartbeatService> },
+  opts?: {
+    heartbeat?: ReturnType<typeof heartbeatService>;
+    authorizeTargetAssignee?: (targetAgentId: string | null) => Promise<void>;
+  },
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.handoff" });
   const parsed = TaskHandoffSchema.safeParse(rawInput ?? {});
@@ -410,14 +422,20 @@ export async function handoffTask(
 
     let nextAssigneeAgentId = issue.assigneeAgentId;
     let nextAssigneeUserId = issue.assigneeUserId;
+    let assigneeChanging = false;
     if (input.unassign || input.assignee === null) {
       nextAssigneeAgentId = null;
       nextAssigneeUserId = null;
+      assigneeChanging = true;
     } else if (input.assignee !== undefined) {
       nextAssigneeAgentId = await resolveAssigneeAgent(tx, issue.companyId, {
         for: input.assignee,
       });
       nextAssigneeUserId = null;
+      assigneeChanging = true;
+    }
+    if (assigneeChanging && opts?.authorizeTargetAssignee) {
+      await opts.authorizeTargetAssignee(nextAssigneeAgentId);
     }
 
     let nextResultSchemaRef = issue.resultSchemaRef;
@@ -748,6 +766,22 @@ export async function reopenTask(
         code: "task_claimed",
         status: issue.status,
       });
+    }
+
+    if (actor.principalType === "agent") {
+      if (issue.status === "cancelled") {
+        throw forbidden(
+          "Cancelled tasks require explicit human or board restore authority to reopen",
+          { code: "restore_authority_required", status: issue.status },
+        );
+      }
+      const trust = issue.sourceTrust as { level?: string; disposition?: string } | null;
+      if (trust?.level === "untrusted" || trust?.disposition === "quarantined") {
+        throw forbidden(
+          "Agents cannot reopen untrusted or quarantined tasks",
+          { code: "untrusted_source_reopen_denied" },
+        );
+      }
     }
 
     const activePauseHold = await issueTreeControlService(db).getActivePauseHoldGate(

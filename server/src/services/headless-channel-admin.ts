@@ -35,6 +35,7 @@ import {
   enforceHeadlessScopes,
   publishCommittedBoardEvent,
   resolveProjectReference,
+  subscribeAllBoardEvents,
   type DbOrTx,
   type HeadlessActorContext,
 } from "./headless-common.js";
@@ -550,46 +551,57 @@ export async function dispatchManagedChannelPool(
     actor?: HeadlessActorContext;
   },
 ): Promise<{ dispatchedIssueIds: string[] }> {
-  const [ch] = await db
-    .select()
-    .from(channels)
-    .where(
-      and(
-        eq(channels.id, channelId),
-        eq(channels.companyId, companyId),
-        isNull(channels.archivedAt),
-      ),
-    )
-    .limit(1);
-
-  const pool = ch?.queueConfig?.managedPool;
-  if (!ch || !pool) {
-    return { dispatchedIssueIds: [] };
-  }
-
-  const [agentRow] = await db
-    .select({ id: agents.id, name: agents.name, status: agents.status })
-    .from(agents)
-    .where(
-      and(
-        eq(agents.id, pool.agentId),
-        eq(agents.companyId, companyId),
-        ne(agents.status, "terminated"),
-        ne(agents.status, "paused"),
-      ),
-    )
-    .limit(1);
-
-  if (!agentRow) {
-    return { dispatchedIssueIds: [] };
-  }
-
   const assignedInTx = await db.transaction(async (tx) => {
-    // Lock the channel row before counting active slots so concurrent dispatchers
-    // cannot both observe free capacity and exceed maxConcurrency.
+    // Lock the channel row FIRST, then reload channel settings and pool agent
+    // under the lock so concurrent updates/archivals/pool removals are never overwritten
+    // and concurrent dispatchers cannot exceed maxConcurrency.
     await tx.execute(
       sql`SELECT id FROM channels WHERE id = ${channelId} AND company_id = ${companyId} FOR UPDATE`,
     );
+
+    const [ch] = await tx
+      .select()
+      .from(channels)
+      .where(
+        and(
+          eq(channels.id, channelId),
+          eq(channels.companyId, companyId),
+          isNull(channels.archivedAt),
+        ),
+      )
+      .limit(1);
+
+    const pool = ch?.queueConfig?.managedPool;
+    if (!ch || !pool) {
+      return {
+        items: [] as Array<{ id: string; identifier: string }>,
+        events: [],
+        channel: null as typeof channels.$inferSelect | null,
+        poolAgentId: null as string | null,
+      };
+    }
+
+    const [agentRow] = await tx
+      .select({ id: agents.id, name: agents.name, status: agents.status })
+      .from(agents)
+      .where(
+        and(
+          eq(agents.id, pool.agentId),
+          eq(agents.companyId, companyId),
+          ne(agents.status, "terminated"),
+          ne(agents.status, "paused"),
+        ),
+      )
+      .limit(1);
+
+    if (!agentRow) {
+      return {
+        items: [] as Array<{ id: string; identifier: string }>,
+        events: [],
+        channel: null as typeof channels.$inferSelect | null,
+        poolAgentId: null as string | null,
+      };
+    }
 
     // Count active tasks already assigned to this managed pool agent in this channel
     const activeRows = await tx.execute<{ cnt: number }>(sql`
@@ -604,7 +616,12 @@ export async function dispatchManagedChannelPool(
     const activeCount = Number(activeRows[0]?.cnt ?? 0);
     const slots = Math.max(0, pool.maxConcurrency - activeCount);
     if (slots === 0) {
-      return { items: [] as Array<{ id: string; identifier: string }>, events: [] };
+      return {
+        items: [] as Array<{ id: string; identifier: string }>,
+        events: [],
+        channel: ch,
+        poolAgentId: pool.agentId,
+      };
     }
 
     const strictFifo = ch.queueConfig?.ordering === "strict_fifo";
@@ -647,7 +664,12 @@ export async function dispatchManagedChannelPool(
     `);
 
     if (candidates.length === 0) {
-      return { items: [] as Array<{ id: string; identifier: string }>, events: [] };
+      return {
+        items: [] as Array<{ id: string; identifier: string }>,
+        events: [],
+        channel: ch,
+        poolAgentId: pool.agentId,
+      };
     }
 
     const now = new Date();
@@ -687,27 +709,27 @@ export async function dispatchManagedChannelPool(
       }
     }
 
-    return { items, events };
+    return { items, events, channel: ch, poolAgentId: pool.agentId };
   });
 
   for (const ev of assignedInTx.events) {
     publishCommittedBoardEvent(ev);
   }
 
-  if (opts.heartbeat) {
+  if (opts.heartbeat && assignedInTx.channel && assignedInTx.poolAgentId) {
     for (const item of assignedInTx.items) {
       await opts.heartbeat
-        .wakeup(pool.agentId, {
+        .wakeup(assignedInTx.poolAgentId, {
           source: "assignment",
           triggerDetail: "system",
           reason: "issue_assigned",
           payload: {
             issueId: item.id,
-            channelId: ch.id,
-            channelPath: ch.path,
+            channelId: assignedInTx.channel.id,
+            channelPath: assignedInTx.channel.path,
             managedPool: true,
           },
-          idempotencyKey: `managed-pool:${ch.id}:${item.id}`,
+          idempotencyKey: `managed-pool:${assignedInTx.channel.id}:${item.id}`,
           requestedByActorType: "system",
           requestedByActorId: "managed_channel_pool",
           contextSnapshot: {
@@ -848,4 +870,61 @@ export async function recoverManagedChannelPools(
     wokenIssueIds,
     dispatchedIssueIds,
   };
+}
+
+const MANAGED_POOL_DISPATCH_EVENTS = new Set([
+  "task.created",
+  "task.ready",
+  "task.completed",
+  "task.cancelled",
+  "task.unblocked",
+  "task.lease_released",
+  "task.lease_expired_requeued",
+  "task.handed_off",
+  "task.reopened",
+]);
+
+/**
+ * Event-driven managed pool dispatcher subscribed once at server startup.
+ * Ensures any ready/slot-freeing event (including lease expiry, interaction resolve,
+ * requeued failures, and completions) drains managed channel pools without idle polling.
+ */
+export function registerManagedChannelPoolEventDispatcher(
+  db: Db,
+  heartbeat: ReturnType<typeof heartbeatService>,
+): () => void {
+  return subscribeAllBoardEvents((ev) => {
+    if (!MANAGED_POOL_DISPATCH_EVENTS.has(ev.type)) return;
+    if (!ev.channel) return;
+    void (async () => {
+      try {
+        const [ch] = await db
+          .select({ id: channels.id })
+          .from(channels)
+          .where(
+            and(
+              eq(channels.companyId, ev.companyId),
+              eq(channels.path, ev.channel!),
+              isNull(channels.archivedAt),
+              sql`jsonb_exists(${channels.queueConfig}, 'managedPool')`,
+            ),
+          )
+          .limit(1);
+        if (!ch) return;
+        if (ev.type === "task.completed" && ev.issueId) {
+          await dispatchManagedChannelPoolsForCompletedIssue(
+            db,
+            ev.companyId,
+            ev.issueId,
+            ch.id,
+            { heartbeat },
+          );
+        } else {
+          await dispatchManagedChannelPool(db, ev.companyId, ch.id, { heartbeat });
+        }
+      } catch {
+        // Best-effort event-driven drain; startup recovery handles restarts
+      }
+    })();
+  });
 }
