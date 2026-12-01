@@ -40,8 +40,8 @@ See [CONNECTION-INSTRUCTIONS.md](../CONNECTION-INSTRUCTIONS.md) for the full sch
 Use `server/src/services/connector-runtime.ts` when a connector needs bundled `SKILL.md` content (`skillMarkdown`), resource-specific assignment (e.g., assigning an inbox or phone number to an agent), or namespaced native tools (`agentmail_send`, etc.).
 
 ### Authoring rules
-- Keep provider-specific code in `server/src/services/connectors/<provider>/` and register a `ConnectorDefinition` in `server/src/services/connector-runtime.ts` with:
-  - `key`, `label`, `skillName`, optional `skillMarkdown` (materialized only for authorized assignments), `legacySkillKeys` (if retiring old keys), namespaced `tools`, `resolve(db, binding)`, and `execute(db, binding, name, value)`.
+- Keep provider-specific code in `server/src/services/connectors/<provider>/` and register a `ConnectorDefinition` in `server/src/services/connector-runtime.ts` (see the interface there for the authoritative shape) with:
+  - `key`, `resolvePhase` (`Extract<ExecutionPhase, \`connectors.${string}.resolve\`>` — add the corresponding `ExecutionPhase` literal when introducing a new connector), `label`, `skillName`, optional `skillMarkdown` (materialized only for authorized assignments), `legacySkillKeys` (if retiring old keys), namespaced `tools`, `resolve(db, binding)`, and `execute(db, binding, name, value)`.
 - Existing MCP connectors continue using their normal MCP catalog — do **not** write duplicate native tool wrappers just to supply a skill.
 - If the connector is gated behind an experimental flag, declare `experimentalFeatureKey` in its `AppDefinition`; shared availability checks enforce it before setup, discovery, and execution.
 - If the connector assigns a resource to a specific agent (like AgentMail's "Give an agent an email address"), keep that in a **second wizard launched from the saved connection's Permissions view**, reusing the saved credential rather than mixing resource assignment into initial connect.

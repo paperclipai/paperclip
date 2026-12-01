@@ -151,7 +151,7 @@ A connector PR is ready only when every applicable item is true:
 - [ ] **Connector Brief approved** (user jobs, track choice, auth/grant defaults, and any MCP-vs-REST trade-offs agreed up front).
 - [ ] **Official docs & live metadata agree** on endpoints, scopes, and auth flow; self-serve vs. provider-approval status recorded.
 - [ ] **Branding passes** (`node scripts/check-app-brand-assets.mjs` + light/dark visual check).
-- [ ] **Permission review & generated catalog in sync** (`tool-method-permission-reviews.json`, `pnpm connections:ingest-app-definitions`, clean diff).
+- [ ] **Permission review & generated catalog in sync** (`tool-method-permission-reviews.json`, `pnpm connections:ingest-app-definitions` or `--definitions-only`, clean diff).
 - [ ] **Credentials & grants sound** (encrypted/external refs only via `writeConnectionCredential`; personal/org/agent ownership verified; zero secrets in API/logs/evidence).
 - [ ] **Deterministic tests pass** (manifest, server/gateway/auth/SSRF/company-isolation, UI, and track-specific adapter/skill/channel tests).
 - [ ] **Verification ladder green** (`pnpm check:token-gates`, focused Vitest, `pnpm verify`, and `pnpm test:e2e` if routing/setup/OAuth UI changed).

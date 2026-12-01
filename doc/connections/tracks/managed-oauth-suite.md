@@ -41,7 +41,7 @@ When a provider bundles multiple apps (Mail, Calendar, Drive/OneDrive, Docs, Tea
    - If one service is unhealthy during discovery or invocation, disable only that service's actions and surface a clear health message — do not break healthy services. A revoked/expired shared OAuth grant still fails the whole connection cleanly.
 5. **Experimental gate during vendor app verification:**
    - While Paperclip's production OAuth app is pending vendor review (e.g., Google verification or Microsoft Publisher Verification), gate the built-in connector behind `experimentalFeatureKey` in its `AppDefinition`.
-   - When the flag is off, the Apps gallery hides the built-in connector and the server rejects setup/discovery/execution; aggregator entries (Composio/Arcade) remain available as fallback.
+   - When the flag is off, the Apps gallery hides the built-in connector and the server rejects setup/discovery/execution. Note that `Browse` still uses disabled native entries from `CONNECTABLE_APP_DEFINITIONS` to exclude matching aggregator cards (only the Google-specific case explicitly allows fallback), so verify aggregator fallback visibility explicitly rather than assuming it is automatic.
 6. **Avoid duplicating existing standalone connectors:**
    - Check for existing single-service definitions (e.g., `microsoft-teams.json`, `gmail.json`) and decide explicitly during the Connector Brief whether legacy standalone connections stay supported as-is without forced migration.
 

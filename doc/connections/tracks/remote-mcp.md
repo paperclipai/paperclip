@@ -155,9 +155,13 @@ packages/shared/src/app-definitions.test.ts       # manifest/provider assertions
 
 1. **Brand first:** Follow [CONNECTOR-ICONS.md](../CONNECTOR-ICONS.md). Add the official SVG (or ≥128×128 PNG) to `ui/public/brands/apps/` and register in `ui/public/brands/apps/manifest.json`. Ingestion fails closed if branding is missing.
 2. **Permission review:** Add the method's reviewed scopes, supported actions, provider restrictions, and official evidence URL to [tool-method-permission-reviews.json](../tool-method-permission-reviews.json). Never request all advertised scopes automatically.
-3. **Author durable source & regenerate:** Edit `scripts/ingest-app-definitions.mjs` or `scripts/app-definition-overrides/<slug>.json`, then run:
+3. **Author durable source & regenerate:** Edit `scripts/ingest-app-definitions.mjs` or `scripts/app-definition-overrides/<slug>.json`, then regenerate definitions:
    ```sh
+   # With a local paperclip-content checkout (or PAPERCLIP_CONTENT_TEMPLATES set):
    pnpm connections:ingest-app-definitions
+
+   # Without the external research corpus (regenerates definitions and preserves the checked-in report):
+   pnpm connections:ingest-app-definitions --definitions-only
    ```
    Inspect `git diff` to ensure no unrelated provider churn.
 4. **Add generic runtime support only if needed:** Check `packages/shared/src/types/app-definition.ts`, `validators/app-definition.ts`, `normalizeConnectionMethodConfig`, `projectedConnectionHeaders`, `tool-access.ts`, `tool-gateway.ts`, and `classifyRisk`. Never add a provider-name branch when a reusable field solves the problem.

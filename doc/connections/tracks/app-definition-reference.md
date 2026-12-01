@@ -38,7 +38,7 @@ Deep reference extracted from [CONNECTOR-PLAYBOOK.md](../CONNECTOR-PLAYBOOK.md).
 | `connectorProfile` | Managed connector capability/scope profile; required with `oauthStrategy`. |
 | `oauthClientRegistration` | Optional `"dcr"` compatibility override when live evidence proves CIMD fails while DCR succeeds (requires `dcr` in `ownershipModes`). |
 | `capabilityProfile` | User-facing read/write/mode grouping used for method selection. |
-| `grantKinds` | Restricts identity to `organization` and/or `user`; omit for flexible methods. |
+| `grantKinds` | Restricts identity to `organization`, `user`, and/or `agent`; omit for flexible methods. An `agent` method connects for exactly one chosen agent. |
 | `whenToUse` | One sentence distinguishing this method from alternatives. |
 | `defaults.serverUrl` | Exact fixed endpoint. For discovery-capable OAuth, omit fixed auth endpoints. |
 | `defaults.serverUrlTemplate` | HTTPS endpoint with placeholders supplied by declared tenant/extension fields. Mutually exclusive with `serverUrl`. |

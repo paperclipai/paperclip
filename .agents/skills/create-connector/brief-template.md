@@ -1,6 +1,6 @@
 # Connector Brief & Alignment Interview
 
-Fill this out after Phase 1 (primary-source research) and present it to the requester before writing any code. Keep it concise — one screen of reading.
+Fill this out after Phase 0 primary-source research and present it to the requester before writing any code. Keep it concise — one screen of reading.
 
 ```markdown
 ## Connector Brief: <Provider Name>
