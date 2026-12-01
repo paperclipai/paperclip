@@ -78,7 +78,7 @@ const CrossIssueCollaborationUxLab = lazy(() => import("./pages/CrossIssueCollab
 const Agents = lazy(() => import("./pages/Agents").then((module) => ({ default: module.Agents })));
 const Cases = lazy(() => import("./pages/Cases").then((module) => ({ default: module.Cases })));
 const CaseDetail = lazy(() => import("./pages/CaseDetail").then((module) => ({ default: module.CaseDetail })));
-const Dashboard = lazy(() => import("./pages/Dashboard").then((module) => ({ default: module.Dashboard })));
+const Home = lazy(() => import("./pages/Home").then((module) => ({ default: module.Home })));
 const Overview = lazy(() => import("./pages/Overview").then((module) => ({ default: module.Overview })));
 const Responsibilities = lazy(() => import("./pages/Responsibilities").then((module) => ({ default: module.Responsibilities })));
 const ResponsibilityDetail = lazy(() => import("./pages/ResponsibilityDetail").then((module) => ({ default: module.ResponsibilityDetail })));
@@ -167,7 +167,9 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
   return (
     <>
       <Route index element={<CompanyHomeRedirect />} />
-      <Route path="dashboard" element={<Dashboard />} />
+      <Route path="home" element={<Home />} />
+      {/* The dashboard's content now opens the Overview page; links to /dashboard mean "home". */}
+      <Route path="dashboard" element={<CompanyHomeRedirect />} />
       <Route path="overview" element={<Overview />} />
       {/* Areas of responsibility (experimental): home when the flag is on. */}
       <Route element={<ResponsibilitiesGate />}>
@@ -889,6 +891,7 @@ export function App() {
           <Route path="projects/:projectId/workspaces/:workspaceId" element={<UnprefixedBoardRedirect />} />
           <Route path="projects/:projectId/configuration" element={<UnprefixedBoardRedirect />} />
           <Route path="workspaces" element={<UnprefixedBoardRedirect />} />
+          <Route path="home" element={<UnprefixedBoardRedirect />} />
           <Route path="dashboard" element={<UnprefixedBoardRedirect />} />
           <Route path="overview" element={<UnprefixedBoardRedirect />} />
           <Route path="apps" element={<UnprefixedBoardRedirect />} />

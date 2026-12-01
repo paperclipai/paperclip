@@ -1,16 +1,14 @@
-import { useEffect, useMemo, type ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import { Link } from "@/lib/router";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Agent, AttentionItem, CompactIssue } from "@paperclipai/shared";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { Agent, AttentionItem, CompactIssue, IssueCostSummary } from "@paperclipai/shared";
 import { Bot, LayoutDashboard, PauseCircle } from "lucide-react";
-import { useAgentlessOnboardingAutoOpen } from "../hooks/useAgentlessOnboardingAutoOpen";
 import { dashboardApi } from "../api/dashboard";
 import { issuesApi } from "../api/issues";
 import { agentsApi } from "../api/agents";
 import { heartbeatsApi, type LiveRunForIssue } from "../api/heartbeats";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
-import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
 import { EmptyState } from "../components/EmptyState";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
@@ -19,7 +17,7 @@ import { isAttentionObligationEvidence } from "../lib/attention-obligations";
 import { attentionDetailLine, attentionKind, attentionTaskRef, sourceMeta } from "../lib/attention";
 import { coordinatorCardTitle } from "../lib/coordinator-attention";
 import { timeAgo } from "../lib/timeAgo";
-import { cn } from "../lib/utils";
+import { cn, formatCents } from "../lib/utils";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -70,21 +68,6 @@ export function needsYouItems(items: readonly AttentionItem[] | undefined): Atte
 
 function doneAt(issue: CompactIssue): number {
   return Date.parse(String(issue.completedAt ?? issue.updatedAt));
-}
-
-/** The most recently finished tasks, newest first, in one pass over the index. */
-export function recentlyDoneTasks(issues: readonly CompactIssue[], limit = HOME_LIST_LIMIT): CompactIssue[] {
-  const recent: Array<{ issue: CompactIssue; at: number }> = [];
-  for (const issue of issues) {
-    if (issue.status !== "done") continue;
-    const at = doneAt(issue);
-    if (recent.length === limit && at <= recent[recent.length - 1]!.at) continue;
-    let index = recent.length;
-    while (index > 0 && recent[index - 1]!.at < at) index -= 1;
-    recent.splice(index, 0, { issue, at });
-    if (recent.length > limit) recent.pop();
-  }
-  return recent.map((entry) => entry.issue);
 }
 
 /** Tasks finished since local midnight. */
@@ -153,7 +136,21 @@ function Badge({ tone, children }: { tone: Tone; children: ReactNode }) {
 
 const WORKING_COLUMNS = "md:grid md:grid-cols-(--dashboard-working-columns) md:gap-4";
 
-function WorkingTable({ runs, issueById }: { runs: LiveRunForIssue[]; issueById: Map<string, CompactIssue> }) {
+/** The run's latest status line or assistant output, if it has one. */
+export function runLatestLine(run: LiveRunForIssue): string | null {
+  const line = (run.currentStatusMessage ?? run.lastAssistantSnippet ?? "").trim();
+  return line || null;
+}
+
+function WorkingTable({
+  runs,
+  issueById,
+  costByIssueId,
+}: {
+  runs: LiveRunForIssue[];
+  issueById: Map<string, CompactIssue>;
+  costByIssueId: Map<string, IssueCostSummary>;
+}) {
   if (runs.length === 0) return <CardEmpty>No agent is working right now.</CardEmpty>;
   return (
     <div>
@@ -163,12 +160,15 @@ function WorkingTable({ runs, issueById }: { runs: LiveRunForIssue[]; issueById:
         <span>Status</span>
         <span>Started</span>
         <span>Last activity</span>
+        <span>Spent</span>
       </div>
       <div className="divide-y divide-border max-md:border-t max-md:border-border">
         {runs.map((run) => {
           const issue = run.issueId ? issueById.get(run.issueId) : undefined;
           const started = run.startedAt ?? run.createdAt;
           const lastActivity = run.lastUsefulActionAt ?? started;
+          const latest = runLatestLine(run);
+          const spent = run.issueId ? costByIssueId.get(run.issueId)?.costCents ?? null : null;
           return (
             <Link
               key={run.id}
@@ -180,6 +180,9 @@ function WorkingTable({ runs, issueById }: { runs: LiveRunForIssue[]; issueById:
                 <span className="truncate text-muted-foreground" title={issue?.title}>
                   {issue?.title ?? run.triggerDetail ?? "No task"}
                 </span>
+                {latest ? (
+                  <span className="truncate text-foreground" title={latest}>Latest: {latest}</span>
+                ) : null}
               </span>
               <span className="truncate text-foreground">{run.agentName}</span>
               <span className="flex">
@@ -189,6 +192,9 @@ function WorkingTable({ runs, issueById }: { runs: LiveRunForIssue[]; issueById:
               </span>
               <span className="text-foreground max-md:hidden">{timeAgo(started)}</span>
               <span className="text-foreground max-md:text-xs max-md:text-muted-foreground">{timeAgo(lastActivity)}</span>
+              <span className="tabular-nums text-foreground max-md:hidden">
+                {spent === null ? <span className="text-(--rf-ink-3)">–</span> : formatCents(spent)}
+              </span>
             </Link>
           );
         })}
@@ -220,28 +226,14 @@ function NeedsYouRow({ item }: { item: AttentionItem }) {
   );
 }
 
-function DoneRow({ issue, agentName }: { issue: CompactIssue; agentName: string | null }) {
-  const meta = [issue.identifier ?? issue.id.slice(0, 8), agentName, issue.completedAt ? timeAgo(issue.completedAt) : timeAgo(issue.updatedAt)]
-    .filter(Boolean)
-    .join(" · ");
-  return (
-    <Link
-      to={`/issues/${issue.identifier ?? issue.id}`}
-      className="flex items-center justify-between gap-3 border-t border-border px-4 py-3 text-sm text-inherit no-underline transition-colors hover:bg-accent/50"
-    >
-      <span className="flex min-w-0 flex-col gap-0.5">
-        <span className="truncate font-semibold text-foreground">{meta}</span>
-        <span className="truncate text-muted-foreground" title={issue.title}>{issue.title}</span>
-      </span>
-      <Badge tone="done">done</Badge>
-    </Link>
-  );
-}
-
-export function Dashboard() {
+/**
+ * The top of the Overview page: what needs the viewer, what agents are working
+ * on now (with what each task has cost so far), and the paused, no-agent and
+ * budget banners. What got done lives in the section below it on the same page.
+ */
+export function MyOverview() {
   const { selectedCompanyId, companies } = useCompany();
   const { openOnboarding } = useDialogActions();
-  const { setBreadcrumbs } = useBreadcrumbs();
 
   // `isFetching` is read alongside the data: a cached list is served while its
   // refetch runs, and an empty one from before the first hire must not pass
@@ -276,14 +268,6 @@ export function Dashboard() {
       ]);
     },
   });
-
-  // Opens onboarding once for a company with no agent (shared with the
-  // Responsibilities home page).
-  useAgentlessOnboardingAutoOpen();
-
-  useEffect(() => {
-    setBreadcrumbs([{ label: "Dashboard" }]);
-  }, [setBreadcrumbs]);
 
   const dashboardQueryKey = queryKeys.dashboard(selectedCompanyId!);
   const sharedDashboard = useSharedPollingQuery({
@@ -326,10 +310,31 @@ export function Dashboard() {
 
   const working = useMemo(() => workingRuns(liveRuns ?? []), [liveRuns]);
   const needsYou = useMemo(() => needsYouItems(attentionFeed.data?.items), [attentionFeed.data?.items]);
-  const recentlyDone = useMemo(() => recentlyDoneTasks(issues ?? []), [issues]);
   const doneToday = useMemo(() => doneTodayCount(issues ?? []), [issues]);
   const issueById = useMemo(() => new Map((issues ?? []).map((issue) => [issue.id, issue])), [issues]);
-  const agentNameById = useMemo(() => new Map((agents ?? []).map((agent) => [agent.id, agent.name])), [agents]);
+  const shownWorking = useMemo(() => working.slice(0, HOME_WORKING_LIMIT), [working]);
+
+  // What each task being worked on has cost so far, refreshed while it runs.
+  const workingIssueIds = useMemo(
+    () => [...new Set(shownWorking.map((run) => run.issueId).filter((id): id is string => Boolean(id)))],
+    [shownWorking],
+  );
+  const costQueries = useQueries({
+    queries: workingIssueIds.map((issueId) => ({
+      queryKey: queryKeys.issues.costSummary(issueId),
+      queryFn: () => issuesApi.getCostSummary(issueId),
+      staleTime: 15_000,
+      refetchInterval: 15_000,
+    })),
+  });
+  const costByIssueId = useMemo(() => {
+    const map = new Map<string, IssueCostSummary>();
+    costQueries.forEach((query, index) => {
+      const issueId = workingIssueIds[index];
+      if (query.data && issueId) map.set(issueId, query.data);
+    });
+    return map;
+  }, [costQueries, workingIssueIds]);
 
   if (!selectedCompanyId) {
     if (companies.length === 0) {
@@ -343,7 +348,7 @@ export function Dashboard() {
       );
     }
     return (
-      <EmptyState icon={LayoutDashboard} message="Create or select an organization to view the dashboard." />
+      <EmptyState icon={LayoutDashboard} message="Create or select an organization to see its overview." />
     );
   }
 
@@ -357,7 +362,7 @@ export function Dashboard() {
       <QueryErrorState
         size="page"
         error={dashboardView.error}
-        action="load the dashboard"
+        action="load the overview"
         onRetry={dashboardView.retry}
         retrying={dashboardView.isFetching}
       />
@@ -377,9 +382,9 @@ export function Dashboard() {
     <div className="flex flex-col gap-4">
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div className="flex flex-col gap-1.5">
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground">Dashboard</h1>
+          <h1 className="text-3xl font-semibold tracking-tight text-foreground">Overview</h1>
           <p className="text-sm text-muted-foreground">
-            What needs you, what your agents are working on, and what just finished.
+            What needs you, what your agents are working on, and what got done.
           </p>
         </div>
         <div className="flex gap-2.5">
@@ -463,35 +468,19 @@ export function Dashboard() {
         title="Working now"
         action={working.length > HOME_WORKING_LIMIT ? <CardLink to="/agents">All {working.length}</CardLink> : undefined}
       >
-        <WorkingTable runs={working.slice(0, HOME_WORKING_LIMIT)} issueById={issueById} />
+        <WorkingTable runs={shownWorking} issueById={issueById} costByIssueId={costByIssueId} />
       </HomeCard>
 
-      <div className="grid items-start gap-4 md:grid-cols-2">
-        <HomeCard
-          title="Needs you"
-          action={needsYouCount > 0 ? <CardLink to="/inbox">{needsYouCount > HOME_LIST_LIMIT ? `All ${needsYouCount}` : "Open inbox"}</CardLink> : undefined}
-        >
-          {needsYou.length === 0 ? (
-            <CardEmpty>{attentionFeed.isLoading ? "Loading…" : "Nothing needs you."}</CardEmpty>
-          ) : (
-            needsYou.slice(0, HOME_LIST_LIMIT).map((item) => <NeedsYouRow key={item.id} item={item} />)
-          )}
-        </HomeCard>
-
-        <HomeCard title="Recently done" action={recentlyDone.length > 0 ? <CardLink to="/issues">All tasks</CardLink> : undefined}>
-          {recentlyDone.length === 0 ? (
-            <CardEmpty>No finished tasks yet.</CardEmpty>
-          ) : (
-            recentlyDone.map((issue) => (
-              <DoneRow
-                key={issue.id}
-                issue={issue}
-                agentName={issue.assigneeAgentId ? agentNameById.get(issue.assigneeAgentId) ?? null : null}
-              />
-            ))
-          )}
-        </HomeCard>
-      </div>
+      <HomeCard
+        title="Needs you"
+        action={needsYouCount > 0 ? <CardLink to="/inbox">{needsYouCount > HOME_LIST_LIMIT ? `All ${needsYouCount}` : "Open inbox"}</CardLink> : undefined}
+      >
+        {needsYou.length === 0 ? (
+          <CardEmpty>{attentionFeed.isLoading ? "Loading…" : "Nothing needs you."}</CardEmpty>
+        ) : (
+          needsYou.slice(0, HOME_LIST_LIMIT).map((item) => <NeedsYouRow key={item.id} item={item} />)
+        )}
+      </HomeCard>
 
       <SmokeLabDashboardCard companyId={selectedCompanyId!} />
 

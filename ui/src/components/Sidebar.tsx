@@ -6,7 +6,7 @@ import {
   ListChecks,
   CircleCheck,
   Target,
-  LayoutDashboard,
+  House,
   DollarSign,
   History,
   Search,
@@ -170,9 +170,10 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
       shortcut={navShortcutKeys("inbox")}
     />
   ) : null;
-  // The classic dashboard. With Responsibilities as home that page takes the "Dashboard" name and this row is not shown.
-  const dashboardItem = <SidebarNavItem to="/dashboard" label="Dashboard" icon={LayoutDashboard} liveCount={liveRunCount} shortcut={navShortcutKeys("home")} />;
-  const overviewItem = <SidebarNavItem to="/overview" label="Overview" icon={ChartNoAxesColumn} shortcut={navShortcutKeys("overview")} />;
+  // Home: the greeting and task composer. With Responsibilities as home that page takes the "Dashboard" name and this row is not shown.
+  const dashboardItem = <SidebarNavItem to="/home" label="Home" icon={House} shortcut={navShortcutKeys("home")} />;
+  // Overview shows what agents are working on, so it carries the live-run count.
+  const overviewItem = <SidebarNavItem to="/overview" label="Overview" icon={ChartNoAxesColumn} liveCount={liveRunCount} shortcut={navShortcutKeys("overview")} />;
 
   const pluginContext = {
     companyId: selectedCompanyId,

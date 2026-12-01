@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { DASHBOARD_HOME_PATH, RESPONSIBILITIES_HOME_PATH, resolveCompanyHomePath } from "./company-home";
+import { HOME_PATH, RESPONSIBILITIES_HOME_PATH, resolveCompanyHomePath } from "./company-home";
 
 describe("resolveCompanyHomePath", () => {
-  it("is Dashboard while Responsibilities is off", () => {
-    expect(resolveCompanyHomePath({ enabled: false, loaded: true })).toBe(DASHBOARD_HOME_PATH);
+  it("is Home while Responsibilities is off", () => {
+    expect(resolveCompanyHomePath({ enabled: false, loaded: true })).toBe(HOME_PATH);
   });
 
   it("is Responsibilities while the flag is on", () => {

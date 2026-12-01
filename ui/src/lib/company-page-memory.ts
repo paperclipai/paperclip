@@ -3,7 +3,7 @@ import {
   normalizeCompanyPrefix,
   toCompanyRelativePath,
 } from "./company-routes";
-import { DASHBOARD_HOME_PATH } from "./company-home";
+import { HOME_PATH } from "./company-home";
 
 const GLOBAL_SEGMENTS = new Set(["auth", "invite", "board-claim", "cli-auth", "docs"]);
 
@@ -46,7 +46,7 @@ export function sanitizeRememberedPathForCompany(params: {
   /** Company-relative fallback when nothing usable was remembered (see `lib/company-home`). */
   homePath?: string;
 }): string {
-  const homePath = params.homePath ?? DASHBOARD_HOME_PATH;
+  const homePath = params.homePath ?? HOME_PATH;
   const relativePath = params.path ? toCompanyRelativePath(params.path) : homePath;
   if (!isRememberableCompanyPath(relativePath)) {
     return homePath;
