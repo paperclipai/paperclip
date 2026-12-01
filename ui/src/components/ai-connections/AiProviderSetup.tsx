@@ -5,6 +5,7 @@ import {
   aiConnectionCatalogSlug,
   aiProviderRoutingSchema,
   createAiConnectionSchema,
+  type AiAuthMethod,
   type AiProvider,
   type AiProviderRouting,
   type AiConnectionBinding,
@@ -76,6 +77,7 @@ export function AiProviderSetup({
   environmentId,
   initialProvider,
   initialProtocol,
+  initialMethod,
   providerLabel,
   advancedOnly = false,
   hideCancel = false,
@@ -90,6 +92,8 @@ export function AiProviderSetup({
   environmentId?: string;
   initialProvider?: ProviderChoice;
   initialProtocol?: AiProviderRouting["protocol"];
+  /** Locks a native provider to one sign-in method, e.g. a subscription picker row. */
+  initialMethod?: AiAuthMethod;
   providerLabel?: string;
   advancedOnly?: boolean;
   hideCancel?: boolean;
@@ -319,8 +323,8 @@ export function AiProviderSetup({
           companyId={companyId}
           provider={nativeProvider}
           connectionId={reconnect?.id}
-          initialMethod={reconnect?.method}
-          fixedMethod={Boolean(reconnect)}
+          initialMethod={reconnect?.method ?? initialMethod}
+          fixedMethod={Boolean(reconnect) || Boolean(initialMethod)}
           name={name}
           hideName
           ownership={ownership}

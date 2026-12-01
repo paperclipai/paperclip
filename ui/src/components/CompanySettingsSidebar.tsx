@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import {
+  Bot,
   ArrowLeft,
   Bell,
   Cpu,
@@ -28,6 +29,7 @@ import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { usePluginSlots } from "@/plugins/slots";
 import { SidebarSection } from "./SidebarSection";
+import { AI_PROVIDER_PAGES, aiProviderPageHref } from "@/pages/ai-provider-pages";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { primarySidebarStyles } from "./primary-sidebar-styles";
@@ -130,6 +132,12 @@ export function CompanySettingsSidebar() {
               <SidebarNavItem to="/company/settings/secrets" label="Secrets" icon={KeyRound} end />
             )}
             <SidebarNavItem to="/company/settings/connections" label="Connections" icon={Link2} end />
+          </SidebarSection>
+          <SidebarSection label="Agents">
+            <SidebarNavItem to="/company/settings/ai-accounts" label="AI accounts" icon={Bot} end />
+            {AI_PROVIDER_PAGES.map((page) => (
+              <SidebarNavItem key={page.slug} to={aiProviderPageHref(page.slug)} label={page.title} icon={Cpu} end />
+            ))}
           </SidebarSection>
           <SidebarSection label="Personal">
             {showPage("instance.profile") && (
