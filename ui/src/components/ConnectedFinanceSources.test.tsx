@@ -110,6 +110,41 @@ describe("FinancePanel", () => {
     expect(h.onConnect).not.toHaveBeenCalled();
   });
 
+  it("has separate Work and Personal Mercury cards, tags their accounts and links each to its own Infisical secret", () => {
+    const h = handlers();
+    const onLinkInfisical = vi.fn();
+    const personalAccount: FinanceAccount = { ...account, id: "a2", provider: "mercury_personal", name: "Personal Checking" };
+    act(() => root.render(
+      <FinancePanel
+        connections={[
+          status({ provider: "mercury", connected: true, lastSyncedAt: new Date().toISOString(), accountCount: 1 }),
+        ]}
+        accounts={[account, personalAccount]}
+        {...h}
+        onLinkInfisical={onLinkInfisical}
+        infisical={{ configured: true, setupSteps: [], secrets: [
+          { externalRef: "infisical://p/prod/finance/MERCURY_API_TOKEN", name: "MERCURY_API_TOKEN", path: "/finance/MERCURY_API_TOKEN" },
+          { externalRef: "infisical://p/prod/finance/MERCURY_PERSONAL_TOKEN", name: "MERCURY_PERSONAL_TOKEN", path: "/finance/MERCURY_PERSONAL_TOKEN" },
+        ] }}
+      />,
+    ));
+    const work = container.querySelector('[data-finance-provider="mercury"]')!;
+    const personal = container.querySelector('[data-finance-provider="mercury_personal"]')!;
+    expect(work.textContent).toContain("Mercury · Work");
+    expect(personal.textContent).toContain("Mercury · Personal");
+    expect(work.querySelector('[data-finance-account-tag="Work"]')?.textContent).toBe("Work");
+
+    const input = personal.querySelector<HTMLInputElement>('input[aria-label="Mercury Personal read-only API token"]')!;
+    act(() => setInput(input, "secret-token:invented-personal"));
+    act(() => input.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(h.onConnect).toHaveBeenCalledWith("mercury_personal", "secret-token:invented-personal");
+
+    const select = personal.querySelector<HTMLSelectElement>('select[aria-label="Mercury Personal token in Infisical"]')!;
+    expect(select.value).toBe("infisical://p/prod/finance/MERCURY_PERSONAL_TOKEN");
+    act(() => select.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(onLinkInfisical).toHaveBeenCalledWith("infisical://p/prod/finance/MERCURY_PERSONAL_TOKEN", "mercury_personal");
+  });
+
   it("formats status lines and money", () => {
     expect(financeStatusLine(undefined)).toBe("Not connected");
     expect(financeStatusLine(status({ connected: true, lastError: "x" }))).toMatch(/^Last sync failed/);

@@ -17,7 +17,7 @@ export const bankConnections = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     companyId: uuid("company_id").notNull().references(() => companies.id),
     /** credit_email has no credential: it reads score alerts from Gmail accounts already connected in the inbox. */
-    provider: text("provider").$type<"simplefin" | "mercury" | "credit_email">().notNull(),
+    provider: text("provider").$type<"simplefin" | "mercury" | "mercury_personal" | "credit_email">().notNull(),
     connectedByUserId: text("connected_by_user_id"),
     /** company_secrets row holding the access URL or API token. Never the plain value. */
     credentialSecretId: uuid("credential_secret_id").references(() => companySecrets.id, { onDelete: "set null" }),

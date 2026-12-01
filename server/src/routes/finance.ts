@@ -2,7 +2,7 @@ import { Router, type Request } from "express";
 import { z } from "zod";
 import { and, eq } from "drizzle-orm";
 import { agents, type Db } from "@paperclipai/db";
-import { CREDIT_BUREAUS, FINANCE_PROVIDERS } from "@paperclipai/shared";
+import { CREDIT_BUREAUS, FINANCE_PROVIDERS, MERCURY_KINDS } from "@paperclipai/shared";
 import { badRequest, forbidden } from "../errors.js";
 import { agentMayReadFinance } from "../services/finance-access.js";
 import { financeService, MAX_TRANSACTION_PAGE, type FinanceDeps } from "../services/finance-sources/service.js";
@@ -77,14 +77,15 @@ export function financeRoutes(db: Db, deps: FinanceDeps = {}) {
     res.json({ connection });
   });
 
-  const mercurySchema = z.object({ apiKey: z.string().trim().min(10).max(500) }).strict();
+  const mercuryKind = z.enum(MERCURY_KINDS).optional();
+  const mercurySchema = z.object({ apiKey: z.string().trim().min(10).max(500), which: mercuryKind }).strict();
 
   router.put("/companies/:companyId/finance/mercury", async (req, res) => {
     const { companyId, userId } = boardUser(req);
     assertInstanceAdmin(req);
     const parsed = mercurySchema.safeParse(req.body);
     if (!parsed.success) throw badRequest("Paste the Mercury read-only API token");
-    const connection = await svc.connectMercury({ companyId, userId, apiKey: parsed.data.apiKey })
+    const connection = await svc.connectMercury({ companyId, userId, apiKey: parsed.data.apiKey, kind: parsed.data.which })
       .catch(error => { throw badRequestFrom(error); });
     res.setHeader("Cache-Control", "no-store");
     res.json({ connection });
@@ -100,7 +101,7 @@ export function financeRoutes(db: Db, deps: FinanceDeps = {}) {
     res.json(options);
   });
 
-  const mercuryInfisicalSchema = z.object({ externalRef: z.string().trim().min(12).max(1000) }).strict();
+  const mercuryInfisicalSchema = z.object({ externalRef: z.string().trim().min(12).max(1000), which: mercuryKind }).strict();
 
   // Links Mercury to a token kept in Infisical: Paperclip stores the reference, not the value.
   router.put("/companies/:companyId/finance/mercury/infisical", async (req, res) => {
@@ -108,7 +109,7 @@ export function financeRoutes(db: Db, deps: FinanceDeps = {}) {
     assertInstanceAdmin(req);
     const parsed = mercuryInfisicalSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest("Pick the Mercury token in Infisical");
-    const connection = await svc.linkMercuryFromInfisical({ companyId, userId, externalRef: parsed.data.externalRef })
+    const connection = await svc.linkMercuryFromInfisical({ companyId, userId, externalRef: parsed.data.externalRef, kind: parsed.data.which })
       .catch(error => { throw badRequestFrom(error); });
     res.setHeader("Cache-Control", "no-store");
     res.json({ connection });

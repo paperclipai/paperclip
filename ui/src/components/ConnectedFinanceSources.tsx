@@ -47,6 +47,8 @@ export const CREDITWISE_STEPS = [
 
 const PROVIDERS: ReadonlyArray<{
   key: FinanceProvider; title: string; blurb: string; steps: readonly string[]; field: string; placeholder: string;
+  /** Mercury only: the tag shown on its accounts and the Infisical picker's label. */
+  tag?: string; infisicalLabel?: string;
 }> = [
   {
     key: "simplefin",
@@ -58,11 +60,23 @@ const PROVIDERS: ReadonlyArray<{
   },
   {
     key: "mercury",
-    title: "Veto business (Mercury)",
+    title: "Mercury · Work",
     blurb: "Veto's Mercury accounts, with a read-only API token.",
     steps: MERCURY_STEPS,
     field: "Mercury read-only API token",
     placeholder: "secret-token:mercury_production_…",
+    tag: "Work",
+    infisicalLabel: "Mercury token in Infisical",
+  },
+  {
+    key: "mercury_personal",
+    title: "Mercury · Personal",
+    blurb: "Your personal Mercury accounts, with their own read-only API token.",
+    steps: MERCURY_STEPS,
+    field: "Mercury Personal read-only API token",
+    placeholder: "secret-token:mercury_production_…",
+    tag: "Personal",
+    infisicalLabel: "Mercury Personal token in Infisical",
   },
 ];
 
@@ -132,8 +146,15 @@ function PasteForm({ label, placeholder, disabled, pending, submitLabel, onSubmi
  * and paths, never values. When Infisical isn't set up, the button is off and
  * the setup steps show.
  */
-export function InfisicalLink({ options, disabled, pending, onLink }: {
+/** The secret to preselect: one named for Personal on the Personal card, and a Mercury one that isn't Personal on the Work card. */
+export function preselectMercurySecret(options: FinanceInfisicalOptions, personal: boolean): string {
+  const match = options.secrets.find(s => /mercury/i.test(s.name) && /personal/i.test(s.name) === personal);
+  return match?.externalRef ?? "";
+}
+
+export function InfisicalLink({ options, disabled, pending, onLink, label = "Mercury token in Infisical", personal = false }: {
   options: FinanceInfisicalOptions | undefined; disabled?: boolean; pending?: boolean; onLink: (externalRef: string) => void;
+  label?: string; personal?: boolean;
 }) {
   const [selected, setSelected] = useState("");
   if (!options) return null;
@@ -148,7 +169,7 @@ export function InfisicalLink({ options, disabled, pending, onLink }: {
       </div>
     );
   }
-  const choice = selected || options.secrets.find(s => /mercury/i.test(s.name))?.externalRef || "";
+  const choice = selected || preselectMercurySecret(options, personal);
   return (
     <form
       className="space-y-2 border-t border-border pt-3"
@@ -164,7 +185,7 @@ export function InfisicalLink({ options, disabled, pending, onLink }: {
       ) : (
         <div className="flex items-center gap-2">
           <select
-            aria-label="Mercury token in Infisical"
+            aria-label={label}
             className="h-8 flex-1 rounded-md border border-input bg-background px-2 font-mono text-xs"
             value={choice}
             disabled={disabled || pending}
@@ -183,7 +204,7 @@ export function InfisicalLink({ options, disabled, pending, onLink }: {
   );
 }
 
-function AccountsList({ accounts }: { accounts: FinanceAccount[] }) {
+function AccountsList({ accounts, tag }: { accounts: FinanceAccount[]; tag?: string }) {
   if (accounts.length === 0) return <p className="text-xs text-muted-foreground">No accounts yet.</p>;
   return (
     <ul className="divide-y divide-border rounded-lg border border-border">
@@ -191,6 +212,7 @@ function AccountsList({ accounts }: { accounts: FinanceAccount[] }) {
         <li key={account.id} className="flex items-center gap-3 px-3 py-2">
           <div className="min-w-0 flex-1">
             <p className="truncate text-sm text-foreground">
+              {tag ? <span className="mr-1.5 rounded border border-border px-1 py-px text-[10px] uppercase tracking-wide text-muted-foreground" data-finance-account-tag={tag}>{tag}</span> : null}
               {account.name}
               {account.mask && !account.name.includes(account.mask) ? <span className="text-muted-foreground"> ···{account.mask}</span> : null}
             </p>
@@ -226,8 +248,9 @@ function ProviderCard({ def, row, accounts, disabled, pending, syncing, infisica
 }) {
   const connected = Boolean(row?.connected);
   const failed = connected && Boolean(row?.lastError);
-  const infisicalLink = def.key === "mercury" && onLinkInfisical
-    ? <InfisicalLink options={infisical} disabled={disabled} pending={pending} onLink={onLinkInfisical} />
+  const infisicalLink = def.infisicalLabel && onLinkInfisical
+    ? <InfisicalLink options={infisical} disabled={disabled} pending={pending} onLink={onLinkInfisical}
+        label={def.infisicalLabel} personal={def.key === "mercury_personal"} />
     : null;
   return (
     <Card className="block space-y-3 rounded-xl border-border/70 px-5 py-4" data-finance-provider={def.key}>
@@ -261,7 +284,7 @@ function ProviderCard({ def, row, accounts, disabled, pending, syncing, infisica
 
       {connected ? (
         <>
-          <AccountsList accounts={accounts} />
+          <AccountsList accounts={accounts} tag={def.tag} />
           <details className="text-xs text-muted-foreground">
             <summary className="cursor-pointer">Replace the token or disconnect</summary>
             <div className="mt-2 space-y-2">
@@ -355,7 +378,8 @@ export interface FinancePanelProps {
   /** Options for Mercury's "Link from Infisical"; leave out to hide it. */
   infisical?: FinanceInfisicalOptions;
   onConnect: (provider: FinanceProvider, secret: string) => void;
-  onLinkInfisical?: (externalRef: string) => void;
+  /** Called with just the reference for Work, and with "mercury_personal" too for Personal. */
+  onLinkInfisical?: (externalRef: string, provider?: FinanceProvider) => void;
   onSync: (provider: FinanceProvider) => void;
   onDisconnect: (provider: FinanceProvider) => void;
 }
@@ -384,7 +408,9 @@ export function FinancePanel({
           syncing={syncingProvider === def.key}
           infisical={infisical}
           onConnect={secret => onConnect(def.key, secret)}
-          onLinkInfisical={onLinkInfisical}
+          onLinkInfisical={onLinkInfisical && (def.key === "mercury_personal"
+            ? (externalRef: string) => onLinkInfisical(externalRef, def.key)
+            : (externalRef: string) => onLinkInfisical(externalRef))}
           onSync={() => onSync(def.key)}
           onDisconnect={() => onDisconnect(def.key)}
         />
@@ -423,7 +449,8 @@ export function ConnectedFinanceSources({ companyId }: { companyId: string }) {
 
   const connect = useMutation({
     mutationFn: ({ provider, secret }: { provider: FinanceProvider; secret: string }) =>
-      provider === "simplefin" ? financeApi.connectSimplefin(companyId, secret) : financeApi.connectMercury(companyId, secret),
+      provider === "simplefin" ? financeApi.connectSimplefin(companyId, secret)
+        : financeApi.connectMercury(companyId, secret, provider === "mercury_personal" ? "personal" : "work"),
     onSuccess: result => {
       toasts?.pushToast(result.connection.lastError
         ? { title: "Saved, but the first sync failed", body: result.connection.lastError, tone: "error" }
@@ -433,7 +460,8 @@ export function ConnectedFinanceSources({ companyId }: { companyId: string }) {
     onError: fail("Couldn't connect"),
   });
   const linkInfisical = useMutation({
-    mutationFn: (externalRef: string) => financeApi.linkMercuryFromInfisical(companyId, externalRef),
+    mutationFn: ({ externalRef, provider }: { externalRef: string; provider: FinanceProvider }) =>
+      financeApi.linkMercuryFromInfisical(companyId, externalRef, provider === "mercury_personal" ? "personal" : "work"),
     onSuccess: result => {
       toasts?.pushToast(result.connection.lastError
         ? { title: "Linked, but the first sync failed", body: result.connection.lastError, tone: "error" }
@@ -468,16 +496,17 @@ export function ConnectedFinanceSources({ companyId }: { companyId: string }) {
       notice={forbidden ? "Only this computer's owner can connect or disconnect Finance." : null}
       pendingProvider={
         connect.isPending ? connect.variables?.provider ?? null
-          : linkInfisical.isPending ? "mercury"
+          : linkInfisical.isPending ? linkInfisical.variables?.provider ?? null
           : disconnect.isPending ? disconnect.variables ?? null : null
       }
       syncingProvider={sync.isPending ? sync.variables ?? null : null}
       infisical={infisical.data}
       onConnect={(provider, secret) => connect.mutate({ provider, secret })}
-      onLinkInfisical={externalRef => linkInfisical.mutate(externalRef)}
+      onLinkInfisical={(externalRef, provider = "mercury") => linkInfisical.mutate({ externalRef, provider })}
       onSync={provider => sync.mutate(provider)}
       onDisconnect={provider => {
-        const what = provider === "simplefin" ? "SimpleFIN (you'll need a new Setup Token to reconnect)" : "Mercury";
+        const what = provider === "simplefin" ? "SimpleFIN (you'll need a new Setup Token to reconnect)"
+          : provider === "mercury_personal" ? "Mercury Personal" : "Mercury Work";
         if (window.confirm(`Disconnect ${what}? This forgets its token and synced data in Paperclip. Nothing changes at the bank.`)) {
           disconnect.mutate(provider);
         }
