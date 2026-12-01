@@ -17,7 +17,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { Link, useParams, useSearchParams } from "@/lib/router";
 import { AiConnectionUsagePanel } from "@/components/ai-connections/AiConnectionUsagePanel";
-import { DefaultModelsSettings } from "@/components/default-models/DefaultModelsSettings";
+import { AGENT_DEFAULTS_SETTINGS_PATH } from "@/pages/ai-accounts-href";
 import { cn } from "@/lib/utils";
 import { AppLogo } from "@/pages/apps/AppLogo";
 
@@ -158,7 +158,10 @@ export function AiAccountsPanel({ companyId }: { companyId: string }) {
 
       {notice && !flow ? <p role="status" className="text-sm text-muted-foreground">{notice}</p> : null}
 
-      <DefaultModelsSettings companyId={companyId} />
+      <p className="text-sm text-muted-foreground">
+        Pick which account and model new agents start on in{" "}
+        <Link to={AGENT_DEFAULTS_SETTINGS_PATH} className="underline">Agent defaults</Link>.
+      </p>
 
       {flow ? (
         <section aria-label={flow.kind === "reconnect" ? `Reconnect ${flow.account.name}` : flow.title} className="rounded-lg border border-border p-5">
