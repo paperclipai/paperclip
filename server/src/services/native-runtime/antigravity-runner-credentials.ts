@@ -178,6 +178,7 @@ export function antigravityCredentialTurn(input: {
   managedHome: string;
   runtimeHome: string;
   credential: string;
+  saveRotation?: () => Promise<void>;
   /** Remote Core sandbox runs export and scrub rotated tokens over the sandbox runner. */
   runtimeStore?: { read: () => Promise<string>; remove: () => Promise<void> };
 }) {
@@ -395,7 +396,7 @@ export function bindAntigravityCredentialTurn(session: NativeSession, input: Par
         await retire({ reason: "Google Antigravity subscription credential handoff" });
         retired = true;
       }
-      if (!copied) { await callbacks.copyBack(); copied = true; }
+      if (!copied) { await (input.saveRotation ?? callbacks.copyBack)(); copied = true; }
       if (!removed) { await callbacks.remove(); removed = true; }
     } catch (error) {
       // Until copy-back succeeds, this private runtime can hold the only valid

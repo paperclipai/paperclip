@@ -710,9 +710,10 @@ handling. Core validates the company, agent, run, session, and Runner binding
 before recording the event. A credential that supports live writeback also
 supplies its provider and synchronization callback.
 Core uses it only for a matching provider and the `harness-auth` binding.
-Managed Codex and Grok subscriptions supply live writeback on local, SSH,
-sandbox, and supported plugin Runner tasks. Antigravity subscriptions export
-at retirement because Google account verification can rotate the token again.
+Managed Codex, Grok, and Antigravity subscriptions support live writeback on
+local, SSH, sandbox, and compatible plugin Runner tasks. Antigravity keeps the
+original OAuth settings and replaces only the refresh token. The account update
+and the run's expected credential hash advance in the same database transaction.
 Grant, secret, version-selector, session-epoch, and provider freshness checks are
 shared across execution targets. Explicit reconnects and revoked grants win over
 old refreshes. Providers that do not emit this event keep their existing flow;

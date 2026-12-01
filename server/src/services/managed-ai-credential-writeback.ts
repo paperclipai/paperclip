@@ -127,6 +127,10 @@ export async function syncManagedAntigravityCredential(
   companyId: string,
   binding: ManagedAiCredentialWritebackBinding,
   fetchCredential: () => Promise<string | null>,
+  seeded?: {
+    expectedHash: string;
+    advance: (database: Db, nextHash: string) => Promise<void>;
+  },
 ) {
   const base = managedAiCredentialWritebackBindingSchema.parse(binding).google?.credentialSha256;
   if (!base) throw new Error("Managed credential binding is not a Google sign-in");
@@ -150,7 +154,7 @@ export async function syncManagedAntigravityCredential(
     let stored: string;
     try { stored = sanitizeAntigravityCredential(saved); }
     catch { return null; }
-    if (createHash("sha256").update(stored, "utf8").digest("hex") !== base) return null;
+    if (createHash("sha256").update(stored, "utf8").digest("hex") !== (seeded?.expectedHash ?? base)) return null;
     return { connection, grant, stored };
   };
   const mutate = <T>(operation: (database: Db) => Promise<T>) => withAccountHomeSecretMutationLock(
@@ -164,6 +168,24 @@ export async function syncManagedAntigravityCredential(
   try { incoming = sanitizeAntigravityCredential(credential); }
   catch { throw new Error("Managed credential snapshot invalid"); }
   if (incoming === current.stored) return "unchanged" as const;
+  if (seeded) {
+    const previous = JSON.parse(current.stored);
+    const token = JSON.parse(incoming).refresh_token;
+    if (token === previous.refresh_token) return "unchanged" as const;
+    // The task may replace only the refresh token in its selected credential.
+    const rotated = sanitizeAntigravityCredential(JSON.stringify({ ...previous, refresh_token: token }));
+    return mutate(async database => {
+      const selected = await account(database);
+      if (!selected) return "binding_changed" as const;
+      await secretService(database).rotate(binding.secretId, { value: rotated, preserveAiSessionEpoch: true },
+        { userId: selected.grant.subjectUserId });
+      await seeded.advance(database, antigravityCredentialSha256(rotated));
+      await logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
+        action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: selected.connection.id,
+        details: { provider: "google", grantId: selected.grant.id } });
+      return "rotated" as const;
+    });
+  }
   const accountEmail = current.grant.providerTenant?.name;
   const refuse = async (reason: string) => {
     await mutate(database => logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",

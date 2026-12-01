@@ -782,7 +782,7 @@ function boundedInlineCredential(value: string): Buffer {
   return bytes;
 }
 
-async function readManagedCredential(sourcePath: string): Promise<Buffer> {
+export async function readManagedCredential(sourcePath: string): Promise<Buffer> {
   let handle: FileHandle;
   try {
     handle = await open(
