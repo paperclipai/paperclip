@@ -1673,6 +1673,12 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "POST /api/plugins/install",
   "POST /api/instance/database-backups",
   "GET /api/instance/server-metrics",
+  "GET /api/hex-dictation/status",
+  "POST /api/hex-dictation/open",
+  "POST /api/hex-dictation/window",
+  "POST /api/hex-dictation/start",
+  "POST /api/hex-dictation/stop",
+  "POST /api/hex-dictation/cancel",
   "POST /api/admin/users/{userId}/promote-instance-admin",
   "POST /api/admin/users/{userId}/demote-instance-admin",
   "PUT /api/admin/users/{userId}/company-access",
@@ -10964,6 +10970,53 @@ registry.registerPath({
   summary: "Get this server process's load metrics",
   description: "Instance admins only: agent credentials and company members receive 403. Returns numbers for the one server process that answers: CPU, event-loop utilization and delay, statements per second, run event lateness and agent API pre-handler p99, missed lease renewals and dedicated database connection use, over about the last minute (windowMs). It returns 404 unless the operator set PAPERCLIP_SERVER_METRICS=true.",
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+// ─── Hex dictation (Ramble) ──────────────────────────────────────────────────
+
+const hexDictationDescription = "Instance admins only. Drives Hex, the local dictation app, through its CLI on the server host. Hosts without Hex answer installed: false.";
+const hexDictationErrors = { 401: r.unauthorized, 403: r.forbidden };
+
+registry.registerPath({
+  method: "get", path: "/api/hex-dictation/status", tags: ["hex-dictation"],
+  summary: "Read whether Hex is installed, running and ready to dictate",
+  description: hexDictationDescription,
+  responses: { 200: r.ok(), ...hexDictationErrors },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/hex-dictation/open", tags: ["hex-dictation"],
+  summary: "Open the Hex app",
+  description: hexDictationDescription,
+  responses: { 200: r.ok(), ...hexDictationErrors, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/hex-dictation/window", tags: ["hex-dictation"],
+  summary: "Show the Hex window (for example, to download a model)",
+  description: hexDictationDescription,
+  responses: { 200: r.ok(), ...hexDictationErrors, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/hex-dictation/start", tags: ["hex-dictation"],
+  summary: "Start a Hex dictation",
+  description: `${hexDictationDescription} Answers 409 with a state code when Hex is not ready.`,
+  responses: { 200: r.ok(), ...hexDictationErrors, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/hex-dictation/stop", tags: ["hex-dictation"],
+  summary: "Stop the Hex dictation and read the transcript",
+  description: `${hexDictationDescription} Returns the transcript text and whether speech was heard.`,
+  responses: { 200: r.ok(), ...hexDictationErrors, 502: { ...r.serverError, description: "Hex did not return a transcript" } },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/hex-dictation/cancel", tags: ["hex-dictation"],
+  summary: "Cancel the Hex dictation",
+  description: hexDictationDescription,
+  responses: { 200: r.ok(), ...hexDictationErrors },
 });
 
 // ─── LLM text endpoints ───────────────────────────────────────────────────────
