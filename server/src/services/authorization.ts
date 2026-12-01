@@ -3192,7 +3192,7 @@ export async function canPublishIssueToChatAudience(
       if (!conversation?.isDirectMessage) return false;
       const recipients = await tx.selectDistinct({ principalId: chatDeliveries.principalId }).from(chatDeliveries)
         .where(and(eq(chatDeliveries.conversationId, conversation.id), eq(chatDeliveries.companyId, publication.companyId),
-          inArray(chatDeliveries.eventKind, ["message", "mention"])));
+          inArray(chatDeliveries.eventKind, ["message", "mention", "direct_message"])));
       if (!recipients.length || recipients.some(recipient => !recipient.principalId)) return false;
       for (const recipient of recipients) {
         const [link] = await tx.select().from(chatIdentityLinks).where(and(
