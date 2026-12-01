@@ -295,6 +295,71 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: remote errors and eli
     expect((result.result as { result?: { data?: { target?: string } } }).result?.data?.target).toBe("repo");
   });
 
+  it.each(["pending", "revision_requested", "rejected"] as const)(
+    "handles Allow once on a destructive tool review with a %s linked approval",
+    async (approvalStatus) => {
+      const { company, agent, run } = await createRunFixture(db);
+      await db.insert(toolPolicies).values({
+        companyId: company.id,
+        name: "Review destructive tools",
+        policyType: "require_approval",
+        selectors: { toolName: "fixture:delete_everything" },
+      });
+      const dispatcher = fakePluginDispatcher();
+      const dispatch = vi.spyOn(dispatcher, "executeTool");
+      const gateway = createTestToolGatewayService(db, { pluginToolDispatcher: dispatcher });
+      await grantLegacyPluginTools(db, company.id, "fixture");
+      const session = await gateway.createSession(runSessionInput(company, agent, run));
+      await expect(gateway.executeTool({
+        sessionToken: session.token,
+        tool: "fixture:delete_everything",
+        parameters: { target: "repo" },
+      })).rejects.toMatchObject({ reasonCode: "approval_required" });
+
+      const [actionRequest] = await db.select().from(toolActionRequests);
+      const approvalId = actionRequest.approvalId!;
+      expect(approvalId).toEqual(expect.any(String));
+      const userId = "board-user";
+      if (approvalStatus !== "pending") {
+        await db.update(approvals)
+          .set({ status: approvalStatus, decidedByUserId: "previous-reviewer" })
+          .where(eq(approvals.id, approvalId));
+      }
+      const reviewed = gateway.approveActionRequest({
+        companyId: company.id,
+        actionRequestId: actionRequest.id,
+        actor: { userId },
+      });
+
+      if (approvalStatus === "rejected") {
+        await expect(reviewed).rejects.toMatchObject({ reasonCode: "formal_approval_required" });
+      } else {
+        await expect(reviewed).resolves.toMatchObject({ decidedByUserId: userId });
+      }
+      // Legacy plugin fixtures only run inside their originating run, so the
+      // approved action stops at that execution step, never at the board gate.
+      expect(dispatch).not.toHaveBeenCalled();
+
+      const [formalApproval] = await db.select().from(approvals).where(eq(approvals.id, approvalId));
+      const [updatedRequest] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.id, actionRequest.id));
+      const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, actionRequest.invocationId!));
+      if (approvalStatus === "rejected") {
+        expect(formalApproval).toMatchObject({ status: "rejected", decidedByUserId: "previous-reviewer" });
+        expect(updatedRequest.status).toBe("pending");
+      } else {
+        expect(formalApproval).toMatchObject({ status: "approved", decidedByUserId: userId, decidedAt: expect.any(Date) });
+        expect(updatedRequest.status).not.toBe("pending");
+        expect(invocation.errorCode).not.toBe("formal_approval_required");
+        expect(invocation.errorCode).toBe("approved_execution_unsupported");
+        const [activity] = await db.select().from(activityLog).where(and(
+          eq(activityLog.entityId, approvalId),
+          eq(activityLog.action, "approval.approved"),
+        ));
+        expect(activity).toMatchObject({ actorType: "user", actorId: userId });
+      }
+    },
+  );
+
   it.each([
     ["fetch failure", "mcp_remote_fetch_failed"],
     ["timeout", "tool_timeout"],
