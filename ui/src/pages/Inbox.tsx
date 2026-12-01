@@ -116,6 +116,8 @@ import {
 import { BlockedInboxView } from "../components/BlockedInboxView";
 import { SwipeToArchive } from "../components/SwipeToArchive";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
+import { useAttentionCloseActions, useAttentionViewFeed } from "../hooks/useAttentionViews";
+import { InboxExternalSection, externalItemMatchesSearch, isExternalInboxItem } from "../components/inbox-symphony/InboxExternalItems";
 import { Inbox as LegacyInbox } from "./LegacyInbox";
 
 import { StatusIcon, getStatusIconLabel } from "../components/StatusIcon";
@@ -788,6 +790,16 @@ function StreamlinedInbox({
   });
   const currentUserId = session?.user.id ?? session?.session.userId ?? null;
   const canArchiveTaskFromTab = canArchiveFromTab || (isTasksUnread && !!currentUserId);
+  // Outside items (Gmail, Calendar, Linear) come only from the attention feed,
+  // which the task reads above never include. Mine shows them in their own section.
+  const attentionFeed = useAttentionViewFeed(selectedCompanyId, "mine", { enabled: tab === "mine" });
+  const externalCloseActions = useAttentionCloseActions(selectedCompanyId);
+  const externalItems = useMemo(
+    () => tab === "mine"
+      ? (attentionFeed.data?.items ?? []).filter(item => isExternalInboxItem(item) && externalItemMatchesSearch(item, normalizedSearchQuery))
+      : [],
+    [attentionFeed.data, normalizedSearchQuery, tab],
+  );
   const mineContextQueryKey = [...queryKeys.issues.list(selectedCompanyId!), "mine-context", currentUserId] as const;
   const { data: mineSnapshot } = useQuery<InboxMineSnapshot>({ queryKey: mineContextQueryKey, enabled: false });
   // On a returning visit the saved query cache restores Mine's snapshot and the
@@ -2980,7 +2992,7 @@ function StreamlinedInbox({
         <PageSkeleton variant="inbox" collectionHeading={groupBy !== "none" ? "group" : filterPreferences.showDateGroupSeparators ? "date" : null} />
       )}
 
-      {tab !== "blocked" && allLoaded && !listError && !optionalSourceError && visibleSections.length === 0 && (
+      {tab !== "blocked" && allLoaded && !listError && !optionalSourceError && visibleSections.length === 0 && externalItems.length === 0 && (
         searchQuery.trim()
           ? <InboxQuietEmpty message="Nothing here matches your search." />
           : tab === "mine"
@@ -3492,6 +3504,18 @@ function StreamlinedInbox({
           </div>
         </>
       )}
+
+      {tab === "mine" && allLoaded && !listError && selectedCompanyId ? (
+        <InboxExternalSection
+          items={externalItems}
+          companyId={selectedCompanyId}
+          currentUserId={currentUserId}
+          userLabelMap={companyUserLabelMap}
+          onArchive={item => externalCloseActions.close({ item, mode: "archive" })}
+          onSnooze={(item, until) => externalCloseActions.close({ item, mode: "snooze", until })}
+          busyItemId={externalCloseActions.closingItemId}
+        />
+      ) : null}
 
       {allLoaded && !listError && showAlertsSection && (
         <section aria-label="Alerts" className="flex flex-col">
