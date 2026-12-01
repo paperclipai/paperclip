@@ -1,4 +1,8 @@
 import { environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
+import {
+  normalizeSubmittedBrowserCode,
+  validateSubmittedBrowserCode,
+} from "@/lib/onboarding-login-helpers";
 import { matchesAdapterLoginTarget, useAdapterLoginCancellation } from "./useAdapterLoginCancellation";
 import { QueryStateConflictError } from "@/lib/query-client";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, antigravityModelGroup, isAccountBoundAcpxAgent } from "@/lib/native-model-catalog";
@@ -3261,6 +3265,34 @@ function DisplayedCodeLoginPanel({
     return () => onRetryReadyRef.current?.(null);
   }, [retryReady]);
 
+  const statusRefetchRef = useRef(statusQuery.refetch);
+  statusRefetchRef.current = statusQuery.refetch;
+  const autoRefreshedSessionRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!loginActive) return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      if (isActive && sessionId) {
+        void statusRefetchRef.current();
+        return;
+      }
+      const expiredWhileAway = codeExpired || status === "timed_out";
+      const refreshKey = sessionId ?? "__expired__";
+      if (
+        chrome === "onboarding" &&
+        expiredWhileAway &&
+        retryReady &&
+        !retryingRef.current &&
+        autoRefreshedSessionRef.current !== refreshKey
+      ) {
+        autoRefreshedSessionRef.current = refreshKey;
+        retryActionRef.current();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [loginActive, isActive, sessionId, chrome, codeExpired, status, retryReady]);
+
   useReportLoginFailureOnce(
     isReportableAdapterLoginFailure({
       active: loginActive,
@@ -3879,12 +3911,15 @@ function SubmittedBrowserCodeLoginPanel({
     return () => clearTimeout(timer);
   }, [isActive, expiresAt, sessionId, releaseServerSession]);
 
-  const trimmedCode = browserCode.trim();
+  const [codeValidationError, setCodeValidationError] = useState<string | null>(null);
+  const [submittedAttemptFailed, setSubmittedAttemptFailed] = useState(false);
+
+  const normalizedCode = normalizeSubmittedBrowserCode(browserCode);
   const canSubmit =
     isActive &&
     Boolean(authorizationUrl) &&
     !isCompleting &&
-    isValidBrowserCode(trimmedCode) &&
+    isValidBrowserCode(normalizedCode) &&
     !submitCode.isPending &&
     !codeSubmitted;
 
@@ -3894,13 +3929,22 @@ function SubmittedBrowserCodeLoginPanel({
   onSubmitFailedRef.current = onSubmitFailed;
 
   const handleSubmit = () => {
-    if (!canSubmit || codeSubmittedRef.current) return;
+    if (codeSubmittedRef.current) return;
+    if (!isValidBrowserCode(normalizedCode)) {
+      if (browserCode.trim().length > 0) {
+        setCodeValidationError(validateSubmittedBrowserCode(browserCode));
+      }
+      return;
+    }
+    if (!canSubmit) return;
     codeSubmittedRef.current = true;
+    setCodeValidationError(null);
+    setSubmittedAttemptFailed(false);
     // A new attempt supersedes the last attempt's error, and has to: the
     // failure report below watches for an error after a submit, and one left
     // over from before it would end this attempt the moment it began.
     setStartError(null);
-    submitCode.mutate(trimmedCode);
+    submitCode.mutate(normalizedCode);
     // Reported now, not when the login finishes. A stored login is a poll and a
     // completion read away, long enough that a button still offering "Waiting
     // for code" after the paste read as the paste not having registered.
@@ -3990,7 +4034,12 @@ function SubmittedBrowserCodeLoginPanel({
   useEffect(() => {
     if (!autoSubmit || !pastedRef.current) return;
     pastedRef.current = false;
-    if (!canSubmit) return;
+    if (!canSubmit) {
+      if (browserCode.trim().length > 0) {
+        setCodeValidationError(validateSubmittedBrowserCode(browserCode));
+      }
+      return;
+    }
     handleSubmitRef.current();
   }, [autoSubmit, canSubmit, browserCode]);
 
@@ -4016,6 +4065,7 @@ function SubmittedBrowserCodeLoginPanel({
     if (!startError && !isFailure && !timedOut) return;
     setCodeSubmitted(false);
     codeSubmittedRef.current = false;
+    setSubmittedAttemptFailed(true);
     onSubmitFailedRef.current?.();
   }, [codeSubmitted, startError, isFailure, timedOut]);
 
@@ -4060,6 +4110,8 @@ function SubmittedBrowserCodeLoginPanel({
     onMutate: () => {
       setStartError(null);
       setAuthorizationUrl(null);
+      setCodeValidationError(null);
+      setSubmittedAttemptFailed(false);
     },
     onError: error => setStartError(describeError(error).body),
     onSettled: () => {
@@ -4084,15 +4136,48 @@ function SubmittedBrowserCodeLoginPanel({
     return () => onRetryReadyRef.current?.(null);
   }, [retryReady]);
 
+  const statusRefetchRef = useRef(statusQuery.refetch);
+  statusRefetchRef.current = statusQuery.refetch;
+  const autoRefreshedSessionRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!loginActive) return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      if (isActive && sessionId) {
+        void statusRefetchRef.current();
+        return;
+      }
+      const expiredWhileAway = timedOut || status === "timed_out";
+      const refreshKey = sessionId ?? "__expired__";
+      if (
+        chrome === "onboarding" &&
+        expiredWhileAway &&
+        retryReady &&
+        !retryingRef.current &&
+        autoRefreshedSessionRef.current !== refreshKey
+      ) {
+        autoRefreshedSessionRef.current = refreshKey;
+        retryActionRef.current();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [loginActive, isActive, sessionId, chrome, timedOut, status, retryReady]);
+
   if (chrome === "onboarding") {
     const failure = !retryLogin.isPending && onboardingFailed
       ? timedOut || status === "timed_out" ? "expired" : "failed"
       : undefined;
+    const onboardingFailureMessage = automaticComputer
+      ? startError ?? undefined
+      : submittedAttemptFailed && failure === "failed"
+        ? "That code wasn’t accepted. Copy the full code from Claude (including any # part) or retry sign-in."
+        : undefined;
     return (
       <ProviderSubscriptionCard
         loading={retryLogin.isPending || (!authorizationUrl && !failure)}
         failure={failure}
-        failureMessage={automaticComputer ? startError ?? undefined : undefined}
+        failureMessage={onboardingFailureMessage}
         onRetry={!onRetryReady && retryReady ? retryAction : undefined}
         providerName={connectSourceName(adapterType)}
         authorizationUrl={authorizationUrl ?? undefined}
@@ -4111,19 +4196,29 @@ function SubmittedBrowserCodeLoginPanel({
           </p>
         )}
         {!failure && !retryLogin.isPending && (
-          <OnboardingCardField
-            value={browserCode}
-            onChange={setBrowserCode}
-            onSubmit={handleSubmit}
-            onPaste={() => {
-              pastedRef.current = true;
-            }}
-            // Dots, not the code. It stays in the field after the paste so the
-            // customer can see something landed, and that is all they need to
-            // see of it.
-            masked
-            disabled={submitCode.isPending || isCompleting || codeSubmitted}
-          />
+          <div className="flex flex-col gap-1.5">
+            <OnboardingCardField
+              value={browserCode}
+              onChange={(next) => {
+                setCodeValidationError(null);
+                setBrowserCode(next);
+              }}
+              onSubmit={handleSubmit}
+              onPaste={() => {
+                pastedRef.current = true;
+              }}
+              // Dots, not the code. It stays in the field after the paste so the
+              // customer can see something landed, and that is all they need to
+              // see of it.
+              masked
+              disabled={submitCode.isPending || isCompleting || codeSubmitted}
+            />
+            {codeValidationError && (
+              <p role="alert" className="px-2 text-xs text-destructive">
+                {codeValidationError}
+              </p>
+            )}
+          </div>
         )}
       </ProviderSubscriptionCard>
     );

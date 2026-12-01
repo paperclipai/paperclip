@@ -14,6 +14,7 @@ import {
   OnboardingLoginCodeRow,
   onboardingCardInputClass,
   resolveLocalLoginPrimaryAction,
+  WAITING_HELP_DELAY_MS,
 } from "./AdapterLoginChrome";
 import { isBlockedFromReplay, replayLeaks } from "@/lib/analytics/replay-recording.test-utils";
 
@@ -96,6 +97,10 @@ describe("the connect step's cards", () => {
     expect(container.textContent).toContain(waitingLabel);
     expect(container.querySelector("a")).toBeNull();
     expect(container.querySelector("input")?.disabled).toBe(false);
+    const reopenButton = [...container.querySelectorAll("button")].find((b) => b.textContent === "Open sign-in link again");
+    expect(reopenButton).toBeTruthy();
+    flushSync(() => reopenButton!.click());
+    expect(open).toHaveBeenCalledTimes(2);
     flushSync(() => root!.render(card("expired")));
     expect(container.textContent).toContain("Your setup is saved.");
     const button = container.querySelector("button")!;
@@ -120,6 +125,37 @@ describe("the connect step's cards", () => {
       expect(container.querySelector("a")).toBeNull();
     } finally {
       open.mockRestore();
+    }
+  });
+
+  it("shows a recovery action after waiting for WAITING_HELP_DELAY_MS", () => {
+    vi.useFakeTimers();
+    const retry = vi.fn();
+    try {
+      render(
+        <OnboardingSignInMark.Provider value={<span />}>
+          <ProviderSubscriptionCard
+            providerName="OpenAI"
+            mode="displayed_code"
+            authorizationUrl="https://example.test/login"
+            onOpenAuthorization={() => {}}
+            onRetry={retry}
+          >
+            {null}
+          </ProviderSubscriptionCard>
+        </OnboardingSignInMark.Provider>,
+      );
+      flushSync(() => container.querySelector("button")!.click());
+      expect(container.textContent).not.toContain("Get a new link");
+      flushSync(() => {
+        vi.advanceTimersByTime(WAITING_HELP_DELAY_MS);
+      });
+      const retryButton = [...container.querySelectorAll("button")].find((b) => b.textContent === "Get a new link");
+      expect(retryButton).toBeTruthy();
+      flushSync(() => retryButton!.click());
+      expect(retry).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
     }
   });
 
