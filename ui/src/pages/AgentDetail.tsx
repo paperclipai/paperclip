@@ -1710,6 +1710,7 @@ export function ConfigurationTab({
   const canCreateAgents = Boolean(agent.permissions?.canCreateAgents);
   const canCreateSkills = agent.permissions?.canCreateSkills !== false;
   const canEmailOutsideCompany = agent.permissions?.canEmailOutsideCompany === true;
+  const canReadFinance = agent.permissions?.canReadFinance === true;
   const canAssignTasks = Boolean(agent.access?.canAssignTasks);
   const taskAssignSource = agent.access?.taskAssignSource ?? "none";
   const taskAssignLocked = agent.role === "ceo" || canCreateAgents;
@@ -1848,6 +1849,27 @@ export function ConfigurationTab({
                   canCreateSkills,
                   canAssignTasks,
                   canEmailOutsideCompany: !canEmailOutsideCompany,
+                })
+              }
+              disabled={updatePermissions.isPending}
+            />
+          </div>
+          <div className="flex min-h-11 items-center justify-between gap-4 px-(--agent-detail-module-inset) py-2 text-sm">
+            <div className="space-y-1">
+              <div>May read Finance (balances, transactions, credit scores)</div>
+              <p className="text-xs text-muted-foreground">
+                Read-only. When off, this agent can't see any Finance data. Nothing in Paperclip can move money.
+              </p>
+            </div>
+            <ToggleSwitch
+              checked={canReadFinance}
+              aria-label="May read Finance"
+              onCheckedChange={() =>
+                updatePermissions.mutate({
+                  canCreateAgents,
+                  canCreateSkills,
+                  canAssignTasks,
+                  canReadFinance: !canReadFinance,
                 })
               }
               disabled={updatePermissions.isPending}
