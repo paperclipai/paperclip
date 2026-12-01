@@ -3,6 +3,7 @@ import {
   normalizeSubmittedBrowserCode,
   validateSubmittedBrowserCode,
 } from "@/lib/onboarding-login-helpers";
+import { useVisibilityLoginRecovery } from "@/lib/use-visibility-login-recovery";
 import { matchesAdapterLoginTarget, useAdapterLoginCancellation } from "./useAdapterLoginCancellation";
 import { QueryStateConflictError } from "@/lib/query-client";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, antigravityModelGroup, isAccountBoundAcpxAgent } from "@/lib/native-model-catalog";
@@ -3265,33 +3266,17 @@ function DisplayedCodeLoginPanel({
     return () => onRetryReadyRef.current?.(null);
   }, [retryReady]);
 
-  const statusRefetchRef = useRef(statusQuery.refetch);
-  statusRefetchRef.current = statusQuery.refetch;
-  const autoRefreshedSessionRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!loginActive) return;
-    const onVisibilityChange = () => {
-      if (document.visibilityState !== "visible") return;
-      if (isActive && sessionId) {
-        void statusRefetchRef.current();
-        return;
-      }
-      const expiredWhileAway = codeExpired || status === "timed_out";
-      const refreshKey = sessionId ?? "__expired__";
-      if (
-        chrome === "onboarding" &&
-        expiredWhileAway &&
-        retryReady &&
-        !retryingRef.current &&
-        autoRefreshedSessionRef.current !== refreshKey
-      ) {
-        autoRefreshedSessionRef.current = refreshKey;
-        retryActionRef.current();
-      }
-    };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
-  }, [loginActive, isActive, sessionId, chrome, codeExpired, status, retryReady]);
+  useVisibilityLoginRecovery({
+    active: loginActive,
+    sessionActive: isActive,
+    sessionId,
+    autoRefreshOnExpiry: chrome === "onboarding",
+    expired: codeExpired || status === "timed_out",
+    canRetry: retryReady,
+    retrying: retrying || retryLogin.isPending,
+    onRefetch: () => statusQuery.refetch(),
+    onRetry: retryAction,
+  });
 
   useReportLoginFailureOnce(
     isReportableAdapterLoginFailure({
@@ -3313,6 +3298,7 @@ function DisplayedCodeLoginPanel({
         failure={failure}
         failureMessage={automaticComputer ? startError ?? undefined : undefined}
         onRetry={!onRetryReady && retryReady ? retryAction : undefined}
+        onRefresh={!retryLogin.isPending && !startLogin.isPending ? retryAction : undefined}
         providerName={connectSourceName(adapterType)}
         authorizationUrl={prompt?.url}
         onOpenAuthorization={onOpenAuthorization}
@@ -4136,33 +4122,17 @@ function SubmittedBrowserCodeLoginPanel({
     return () => onRetryReadyRef.current?.(null);
   }, [retryReady]);
 
-  const statusRefetchRef = useRef(statusQuery.refetch);
-  statusRefetchRef.current = statusQuery.refetch;
-  const autoRefreshedSessionRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!loginActive) return;
-    const onVisibilityChange = () => {
-      if (document.visibilityState !== "visible") return;
-      if (isActive && sessionId) {
-        void statusRefetchRef.current();
-        return;
-      }
-      const expiredWhileAway = timedOut || status === "timed_out";
-      const refreshKey = sessionId ?? "__expired__";
-      if (
-        chrome === "onboarding" &&
-        expiredWhileAway &&
-        retryReady &&
-        !retryingRef.current &&
-        autoRefreshedSessionRef.current !== refreshKey
-      ) {
-        autoRefreshedSessionRef.current = refreshKey;
-        retryActionRef.current();
-      }
-    };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
-  }, [loginActive, isActive, sessionId, chrome, timedOut, status, retryReady]);
+  useVisibilityLoginRecovery({
+    active: loginActive,
+    sessionActive: isActive,
+    sessionId,
+    autoRefreshOnExpiry: chrome === "onboarding",
+    expired: timedOut || status === "timed_out",
+    canRetry: retryReady,
+    retrying: retrying || retryLogin.isPending,
+    onRefetch: () => statusQuery.refetch(),
+    onRetry: retryAction,
+  });
 
   if (chrome === "onboarding") {
     const failure = !retryLogin.isPending && onboardingFailed
@@ -4179,6 +4149,7 @@ function SubmittedBrowserCodeLoginPanel({
         failure={failure}
         failureMessage={onboardingFailureMessage}
         onRetry={!onRetryReady && retryReady ? retryAction : undefined}
+        onRefresh={!retryLogin.isPending && !startLogin.isPending ? retryAction : undefined}
         providerName={connectSourceName(adapterType)}
         authorizationUrl={authorizationUrl ?? undefined}
         onOpenAuthorization={onOpenAuthorization}

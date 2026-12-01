@@ -475,6 +475,7 @@ export function ProviderSubscriptionCard({
   failure,
   failureMessage,
   onRetry,
+  onRefresh,
   children,
 }: {
   providerName: string;
@@ -484,12 +485,14 @@ export function ProviderSubscriptionCard({
   failure?: "expired" | "failed";
   failureMessage?: string;
   onRetry?: () => void;
+  onRefresh?: () => void;
   mode: "submitted_code" | "displayed_code" | "browser_redirect" | "hosted_redirect";
   loading?: boolean;
   children: ReactNode;
 }) {
   const mark = useContext(OnboardingSignInMark);
   const retry = useContext(OnboardingSignInRetry) ?? onRetry;
+  const refresh = onRefresh ?? retry;
   const [openedUrl, setOpenedUrl] = useState<string | null>(null);
   const [waitingLong, setWaitingLong] = useState(false);
   const waiting = authorizationOpened || Boolean(openedUrl && openedUrl === authorizationUrl);
@@ -555,13 +558,13 @@ export function ProviderSubscriptionCard({
               >
                 Open sign-in link again
               </button>
-              {waitingLong && retry && (
+              {waitingLong && refresh && (
                 <span>
                   Taking a while?{" "}
                   <button
                     type="button"
                     className="underline underline-offset-2 hover:text-foreground"
-                    onClick={retry}
+                    onClick={refresh}
                   >
                     Get a new link
                   </button>

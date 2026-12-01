@@ -130,7 +130,7 @@ describe("the connect step's cards", () => {
 
   it("shows a recovery action after waiting for WAITING_HELP_DELAY_MS", () => {
     vi.useFakeTimers();
-    const retry = vi.fn();
+    const refresh = vi.fn();
     try {
       render(
         <OnboardingSignInMark.Provider value={<span />}>
@@ -139,7 +139,7 @@ describe("the connect step's cards", () => {
             mode="displayed_code"
             authorizationUrl="https://example.test/login"
             onOpenAuthorization={() => {}}
-            onRetry={retry}
+            onRefresh={refresh}
           >
             {null}
           </ProviderSubscriptionCard>
@@ -153,7 +153,7 @@ describe("the connect step's cards", () => {
       const retryButton = [...container.querySelectorAll("button")].find((b) => b.textContent === "Get a new link");
       expect(retryButton).toBeTruthy();
       flushSync(() => retryButton!.click());
-      expect(retry).toHaveBeenCalledOnce();
+      expect(refresh).toHaveBeenCalledOnce();
     } finally {
       vi.useRealTimers();
     }

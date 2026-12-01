@@ -6,11 +6,8 @@ import { useQueryView } from "@/components/QueryView";
 import type { AgentRunner, AgentRunnerChoice } from "@paperclipai/shared";
 import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualify-claude-setup";
 import { blocksAgentCreate, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
-import {
-  detectMismatchedApiKeyProvider,
-  normalizeApiKeyInput,
-  providerApiKeysHelp,
-} from "../lib/onboarding-login-helpers";
+import { normalizeApiKeyInput } from "../lib/onboarding-login-helpers";
+import { OnboardingApiKeyField } from "./onboarding/OnboardingApiKeyField";
 import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin } from "../lib/agent-computer-login";
 import { agentHarnessType, agentRunner } from "@paperclipai/shared";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
@@ -3470,64 +3467,33 @@ function OnboardingWizardInner({
                           setSelectedSavedKey(createdCompanyId ? { companyId: createdCompanyId, envKey: apiKeyEnvKeyFor(adapterType), id } : null);
                           setApiKey("");
                         }} />}
-                        {!selectedApiKey && !hasGatewaySelection && !connectionModels && (() => {
-                          const mismatchedProvider = detectMismatchedApiKeyProvider(apiKey, adapterType);
-                          const apiKeysHelp = apiKeyRejected ? providerApiKeysHelp(adapterType) : null;
-                          return (
-                            <div className="flex flex-col gap-2">
-                              <OnboardingCardField
-                                label="API key"
-                                describedBy={showApiAccountNote ? "onboarding-api-account-note" : undefined}
-                                description={!showApiAccountNote && managedProvider ? `This will be your default ${CONNECT_SOURCE_NAMES[adapterType] ?? managedProvider} account.` : undefined}
-                                placeholder="Enter API key here"
-                                masked
-                                // The card is the answer to the tile just pressed, so
-                                // the field is unambiguously the next thing. Carried
-                                // over from the key field this card replaced.
-                                autoFocus
-                                value={apiKey}
-                                onChange={(value) => {
-                                  setSelectedSavedKey(createdCompanyId ? { companyId: createdCompanyId, envKey: apiKeyEnvKeyFor(adapterType), id: "" } : null);
-                                  setApiKeyRejected(false);
-                                  setApiKey(normalizeApiKeyInput(value));
-                                }}
-                                onSubmit={() => handleConnectStepPrimary()}
-                              />
-                              {mismatchedProvider && (
-                                <p role="status" className="flex flex-wrap items-center gap-x-2 gap-y-1 px-2 text-xs text-muted-foreground">
-                                  <span>That looks like {mismatchedProvider.detectedLabel === "Anthropic" || mismatchedProvider.detectedLabel === "OpenAI" ? "an" : "a"} {mismatchedProvider.detectedLabel} API key.</span>
-                                  <button
-                                    type="button"
-                                    className="font-medium text-foreground underline underline-offset-2"
-                                    onClick={() => {
-                                      setAdapterType(mismatchedProvider.targetAdapterType);
-                                      setRunner("auto");
-                                      setModel("");
-                                      setSelectedSavedKey(null);
-                                      setApiKeyRejected(false);
-                                      setError(null);
-                                    }}
-                                  >
-                                    Switch to {mismatchedProvider.detectedLabel}
-                                  </button>
-                                </p>
-                              )}
-                              {apiKeysHelp && (
-                                <p role="status" className="px-2 text-xs text-muted-foreground">
-                                  {apiKeysHelp.hint}{" "}
-                                  <a
-                                    href={apiKeysHelp.url}
-                                    target="_blank"
-                                    rel="noreferrer noopener"
-                                    className="font-medium text-foreground underline underline-offset-2"
-                                  >
-                                    Open {apiKeysHelp.label}
-                                  </a>
-                                </p>
-                              )}
-                            </div>
-                          );
-                        })()}
+                        {!selectedApiKey && !hasGatewaySelection && !connectionModels && (
+                          <OnboardingApiKeyField
+                            adapterType={adapterType}
+                            value={apiKey}
+                            describedBy={showApiAccountNote ? "onboarding-api-account-note" : undefined}
+                            description={!showApiAccountNote && managedProvider ? `This will be your default ${CONNECT_SOURCE_NAMES[adapterType] ?? managedProvider} account.` : undefined}
+                            rejected={apiKeyRejected}
+                            onChange={(value) => {
+                              setSelectedSavedKey(createdCompanyId ? { companyId: createdCompanyId, envKey: apiKeyEnvKeyFor(adapterType), id: "" } : null);
+                              setApiKeyRejected(false);
+                              setApiKey(value);
+                            }}
+                            onSubmit={() => handleConnectStepPrimary()}
+                            onSwitchProvider={(targetAdapterType) => {
+                              setAdapterType(targetAdapterType);
+                              setRunner("auto");
+                              setModel("");
+                              setSelectedSavedKey(
+                                createdCompanyId
+                                  ? { companyId: createdCompanyId, envKey: apiKeyEnvKeyFor(targetAdapterType), id: "" }
+                                  : null,
+                              );
+                              setApiKeyRejected(false);
+                              setError(null);
+                            }}
+                          />
+                        )}
                         {hasGatewaySelection && (gatewayLookupFailed ? <>
                           <p role="alert" className="text-sm text-destructive">Your saved gateway connection could not be loaded. Retry to choose a model and connect your agent.</p>
                           <Button type="button" variant="outline" disabled={loading || adapterEnvLoading} onClick={() => { void connectionModelState.refresh(); }}>
