@@ -363,11 +363,17 @@ export async function removeRemoteRecoveryAttachment(input: {
   return output === "removed";
 }
 
-/** The sandbox ran the recovered-copy check and refused it with an exit status.
- * Timeouts and provider transport failures are not refusals. */
+// The recovered-copy script exits 1 after writing one closed reason. Any other
+// failure, such as an SSH connection error (exit 255) with no reason, is not a
+// refusal by the script.
+const RECOVERY_ATTACHMENT_REFUSAL = new RegExp(
+  `^remote_workspace_operation_failed: operation=recovery_attachment exit=1; ${SANDBOX_RECOVERY_ATTACHMENT_CAUSE.source.slice(1)}`);
+
+/** The sandbox ran the recovered-copy check and refused it with its closed
+ * reason. Timeouts, provider transport failures and unexplained exits are not
+ * refusals. */
 export function isRemoteRecoveryAttachmentRefusal(error: unknown): error is RemoteWorkspaceOperationError {
-  return error instanceof RemoteWorkspaceOperationError
-    && error.message.startsWith("remote_workspace_operation_failed: operation=recovery_attachment exit=");
+  return error instanceof RemoteWorkspaceOperationError && RECOVERY_ATTACHMENT_REFUSAL.test(error.message);
 }
 
 // A fresh clone from a network remote is blobless (--filter=blob:none): it gets

@@ -80,6 +80,22 @@ describe("retired recovered copies with real sandbox commands", () => {
     else expect(await fs.readFile(path.join(outside || directory, "files", "kept.txt"), "utf8")).toBe("kept\n");
   });
 
+  it.each([
+    ["an SSH connection failure", 255, "ssh: connect to host sandbox port 22: Connection refused"],
+    ["an unexplained exit", 1, "node: command not found"],
+  ] as const)("does not hide %s while removing a retired recovered copy", async (_name, exitCode, stderr) => {
+    const operationId = randomUUID(), sourceRunId = randomUUID();
+    const item = { operationId, sourceRunId, path: `.paperclip-recovered/${operationId}`, provenance: "{}", retired: true };
+    const { remote, execute } = target();
+    execute.mockResolvedValueOnce({ exitCode, stdout: "", stderr, timedOut: false, signal: null,
+      pid: process.pid, startedAt: new Date().toISOString() });
+    await expect(retainRemoteRecoveryAttachments({ db: {} as never, runId: randomUUID(), remoteRoot: workspace,
+      target: remote, recoveredFiles: [], retiredOperationIds: new Set([operationId]),
+      workspace: { id: randomUUID(), companyId: randomUUID(), sourceIssueId: null,
+        metadata: { remoteWorkspaceRecoveredFiles: [item] } } }))
+      .rejects.toThrow(new RegExp(`^remote_workspace_operation_failed: operation=recovery_attachment exit=${exitCode}$`));
+  });
+
   it("does not hide a provider failure while removing a retired recovered copy", async () => {
     const operationId = randomUUID(), sourceRunId = randomUUID();
     const item = { operationId, sourceRunId, path: `.paperclip-recovered/${operationId}`, provenance: "{}", retired: true };
