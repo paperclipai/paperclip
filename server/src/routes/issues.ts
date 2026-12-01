@@ -13869,29 +13869,12 @@ export function issueRoutes(
         isCloudTrialWorkGateExecutableStatus(issue.status) &&
         !isCloudTrialWorkGateExemptOriginKind(issue.originKind)
           ? (
-              await getDefaultCloudTrialInferenceController()
-                .holdIssueForWorkGate(db, companyId, {
-                  id: issue.id,
-                  identifier: issue.identifier ?? null,
-                  title: issue.title,
-                  assigneeAgentId: issue.assigneeAgentId ?? null,
-                })
-                .catch((err) => {
-                  const failClosed = getDefaultCloudTrialInferenceController().recordFallbackTrialHold(
-                    companyId,
-                    {
-                      id: issue.id,
-                      identifier: issue.identifier ?? null,
-                      title: issue.title,
-                      assigneeAgentId: issue.assigneeAgentId ?? null,
-                    },
-                  );
-                  logger.warn(
-                    { err, companyId, issueId: issue.id, failClosed },
-                    "Cloud trial work gate check failed",
-                  );
-                  return { held: failClosed };
-                })
+              await getDefaultCloudTrialInferenceController().holdIssueForWorkGate(db, companyId, {
+                id: issue.id,
+                identifier: issue.identifier ?? null,
+                title: issue.title,
+                assigneeAgentId: issue.assigneeAgentId ?? null,
+              })
             ).held
           : false;
 
@@ -18760,29 +18743,16 @@ export function issueRoutes(
       for (const createdIssue of createdIssues) {
         const heldByTrialGate = isCloudTrialWorkGateExecutableStatus(createdIssue.status)
           ? (
-              await getDefaultCloudTrialInferenceController()
-                .holdIssueForWorkGate(db, issue.companyId, {
+              await getDefaultCloudTrialInferenceController().holdIssueForWorkGate(
+                db,
+                issue.companyId,
+                {
                   id: createdIssue.id,
                   identifier: null,
                   title: "Suggested task",
                   assigneeAgentId: createdIssue.assigneeAgentId ?? null,
-                })
-                .catch((err) => {
-                  const failClosed = getDefaultCloudTrialInferenceController().recordFallbackTrialHold(
-                    issue.companyId,
-                    {
-                      id: createdIssue.id,
-                      identifier: null,
-                      title: "Suggested task",
-                      assigneeAgentId: createdIssue.assigneeAgentId ?? null,
-                    },
-                  );
-                  logger.warn(
-                    { err, companyId: issue.companyId, issueId: createdIssue.id, failClosed },
-                    "Cloud trial work gate check failed",
-                  );
-                  return { held: failClosed };
-                })
+                },
+              )
             ).held
           : false;
         if (heldByTrialGate) continue;
