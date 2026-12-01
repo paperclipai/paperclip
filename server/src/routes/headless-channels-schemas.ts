@@ -403,6 +403,10 @@ export function headlessChannelsSchemasRoutes(
         req.body && typeof req.body === "object"
           ? (req.body as Record<string, unknown>)
           : {};
+      const hasNonUuidClientRequestId =
+        typeof b.clientRequestId === "string" &&
+        b.clientRequestId.trim().length > 0 &&
+        !isUuidLike(b.clientRequestId.trim());
       const hasHeadlessBody =
         b.labels !== undefined ||
         b.blocks !== undefined ||
@@ -410,11 +414,15 @@ export function headlessChannelsSchemasRoutes(
         b.after !== undefined ||
         b.afterCommentId !== undefined ||
         b.internal !== undefined ||
-        b.idempotencyKey !== undefined;
+        b.idempotencyKey !== undefined ||
+        (b.text !== undefined && b.body === undefined) ||
+        hasNonUuidClientRequestId;
       const hasCanonicalOnlyBody =
+        b.kvLabels !== undefined ||
         b.schemaBlocks !== undefined ||
         b.attachmentIds !== undefined ||
-        b.clientRequestId !== undefined ||
+        (typeof b.clientRequestId === "string" &&
+          isUuidLike(b.clientRequestId.trim())) ||
         b.reopen !== undefined ||
         b.resume !== undefined ||
         b.interrupt !== undefined ||
@@ -422,6 +430,7 @@ export function headlessChannelsSchemasRoutes(
         b.metadata !== undefined ||
         b.nativeCommand !== undefined;
       const hasProfileHeader = Boolean(req.header("x-paperclip-actor-profile"));
+      const isExplicitHeadless = hasHeadlessBody || hasProfileHeader;
 
       let targetIssue: typeof issues.$inferSelect;
       try {
@@ -436,8 +445,8 @@ export function headlessChannelsSchemasRoutes(
 
       const isHeadless =
         req.actor?.source !== "mcp_oauth" &&
-        !hasCanonicalOnlyBody &&
-        (hasHeadlessBody || hasProfileHeader || targetIssue.channelId !== null);
+        (isExplicitHeadless ||
+          (!hasCanonicalOnlyBody && targetIssue.channelId !== null));
       const isRestrictedKey = isRestrictedBoardKeyRequest(req);
       if (!isHeadless && !isRestrictedKey) {
         next();

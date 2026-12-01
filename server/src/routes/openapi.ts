@@ -1,17 +1,15 @@
 import { createAgentSetupProgressSchema, setAgentSetupChecklistSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
 import {
   agentIdentityPolicySchema,
-  CHANNEL_VISIBILITIES,
-  channelQueueConfigSchema,
+  BatchCreateIssuesSchema,
+  channelPostInputSchema,
+  createChannelInputSchema,
   createCompanySchemaInputSchema,
-  ISSUE_PRIORITIES,
   KvLabelMutationSchema,
   OneLineAskSchema,
   OneLineConfirmSchema,
-  PlanTaskInputSchema,
   SCHEMA_REF_REGEX,
   SchedulePostSchema,
-  schemaBlockSchema,
   TaskClaimRequestSchema,
   TaskCompleteSchema,
   TaskFailSchema,
@@ -19,7 +17,6 @@ import {
   TaskRenewSchema,
   writableKvLabelsRecordSchema,
 } from "@paperclipai/shared";
-import { ResolveInteractionInputSchema } from "../services/headless-events-schedules-interactions.js";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
@@ -14478,25 +14475,8 @@ for (const [method, path, summary] of [
   },
 });
 
-const headlessOpenApiChannelPathSchema = z
-  .string()
-  .min(1)
-  .max(140)
-  .describe("Channel path such as 'build/auth' or '#build/auth'");
-
-const headlessOpenApiCreateChannelSchema = z
-  .object({
-    path: headlessOpenApiChannelPathSchema,
-    description: z.string().max(1000).nullable().optional(),
-    visibility: z.enum(CHANNEL_VISIBILITIES).optional(),
-    defaultProjectId: z.string().min(1).nullable().optional(),
-    queueConfig: channelQueueConfigSchema.optional(),
-  })
-  .strict();
-
-const headlessOpenApiChannelPostSchema = z
-  .object({
-    channel: headlessOpenApiChannelPathSchema,
+const headlessOpenApiChannelPostSchema = channelPostInputSchema
+  .extend({
     status: z.enum(["backlog", "todo"]).optional(),
     for: z.string().min(1).optional(),
     assigneeAgentId: z.string().uuid().nullable().optional(),
@@ -14506,39 +14486,9 @@ const headlessOpenApiChannelPostSchema = z
         message: "resultSchema must match <name>@<positive-integer>",
       })
       .optional(),
-    labels: writableKvLabelsRecordSchema.optional(),
     kvLabels: writableKvLabelsRecordSchema.optional(),
-    tagLabels: z.array(z.string().min(1).max(64)).optional(),
-    blocks: z.array(schemaBlockSchema).optional(),
-    schema: z
-      .object({
-        ref: z.string().refine((v) => SCHEMA_REF_REGEX.test(v.trim()), {
-          message: "Invalid schema ref",
-        }),
-        data: z.record(z.string(), z.unknown()),
-      })
-      .strict()
-      .optional(),
-    priority: z.enum(ISSUE_PRIORITIES).optional(),
-    projectId: z.string().min(1).nullable().optional(),
-    board: z.boolean().optional(),
-    title: z.string().max(240).optional(),
-    text: z.string().optional(),
-    description: z.string().nullable().optional(),
-    idempotencyKey: z.string().min(1).max(255).optional(),
-    sourceTrust: z.string().min(1).max(64).optional(),
   })
   .passthrough();
-
-const headlessOpenApiBatchCreateIssuesSchema = z
-  .object({
-    channel: headlessOpenApiChannelPathSchema.optional(),
-    projectId: z.string().min(1).nullable().optional(),
-    board: z.boolean().optional(),
-    idempotencyKey: z.string().min(1).max(255).optional(),
-    tasks: z.array(PlanTaskInputSchema).min(1).max(200),
-  })
-  .strict();
 
 const headlessOpenApiEventQueryFields = {
   channel: z.string().optional().describe("Channel path or subtree prefix"),
@@ -14565,7 +14515,7 @@ for (const route of [
     path: "/api/companies/{companyId}/channels",
     summary: "Create or update a channel",
     status: 201,
-    body: headlessOpenApiCreateChannelSchema,
+    body: createChannelInputSchema,
   },
   {
     method: "post",
@@ -14618,7 +14568,7 @@ for (const route of [
     path: "/api/companies/{companyId}/issues/batch",
     summary: "Create a topological DAG batch of tasks",
     status: 201,
-    body: headlessOpenApiBatchCreateIssuesSchema,
+    body: BatchCreateIssuesSchema,
   },
   {
     method: "post",
@@ -14674,14 +14624,24 @@ for (const route of [
     path: "/api/issues/{id}/approve",
     summary: "Approve or answer a pending interaction",
     status: 200,
-    body: ResolveInteractionInputSchema,
+    body: z.object({
+      note: z.string().optional(),
+      reason: z.string().optional(),
+      answer: z.string().optional(),
+      interactionId: z.string().uuid().optional(),
+    }).strict(),
   },
   {
     method: "post",
     path: "/api/issues/{id}/reject",
     summary: "Reject a pending interaction",
     status: 200,
-    body: ResolveInteractionInputSchema,
+    body: z.object({
+      note: z.string().optional(),
+      reason: z.string().optional(),
+      answer: z.string().optional(),
+      interactionId: z.string().uuid().optional(),
+    }).strict(),
   },
   {
     method: "post",
@@ -14713,7 +14673,7 @@ for (const route of [
     query: z.object({
       ...headlessOpenApiEventQueryFields,
       timeoutMs: z.number().int().nonnegative().optional().describe("Long-poll wait duration in milliseconds"),
-      wait: z.string().optional().describe("Duration string such as '5s' or '30s'"),
+      timeout: z.string().optional().describe("Duration string such as '5s' or '30s'"),
     }),
   },
   {

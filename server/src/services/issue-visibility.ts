@@ -6,13 +6,12 @@ import {
   isReservedKvLabelKey,
   isValidKvLabelKey,
   isValidKvLabelValue,
+  MAX_ISSUE_KV_LABELS,
   type IssueScope,
   type LabelFilterExpr,
 } from "@paperclipai/shared";
 import { badRequest, unprocessable } from "../errors.js";
 import { pendingUserRequestCondition } from "./issue-participation.js";
-
-export const MAX_ISSUE_KV_LABELS = 64;
 
 export function issueKvLabelFilterCondition(expr: LabelFilterExpr): SQL<boolean> {
   switch (expr.kind) {

@@ -109,6 +109,17 @@ export function scanSchemaFences(
   if (!markdown || markdown.length === 0) return [];
 
   const strict = options.strict ?? false;
+  if (markdown.length > MAX_SCANNED_MARKDOWN_CHARS) {
+    if (strict) {
+      throw unprocessable(
+        `Markdown input exceeds maximum schema-fence scan size of ${MAX_SCANNED_MARKDOWN_CHARS} characters`,
+        {
+          code: "schema_fence_parse_error",
+          maxChars: MAX_SCANNED_MARKDOWN_CHARS,
+        },
+      );
+    }
+  }
   const text =
     markdown.length > MAX_SCANNED_MARKDOWN_CHARS
       ? markdown.slice(0, MAX_SCANNED_MARKDOWN_CHARS)

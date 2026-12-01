@@ -85,4 +85,14 @@ describe("scanSchemaFences (linear O(N) CommonMark scanner)", () => {
     ]);
     expect(deduped).toHaveLength(2);
   });
+
+  it("rejects oversized markdown (> 512 KiB) in strict mode instead of silently dropping trailing fences", () => {
+    const oversized =
+      "a".repeat(512 * 1024 + 16) +
+      "\n```json schema=finding@1\n{\"severity\":\"high\",\"title\":\"Tail\"}\n```";
+    expect(() => scanSchemaFences(oversized, { strict: true })).toThrow(
+      /exceeds maximum schema-fence scan size/,
+    );
+    expect(scanSchemaFences(oversized, { strict: false })).toEqual([]);
+  });
 });

@@ -506,6 +506,24 @@ describeEmbeddedPostgres(
         .expect(422);
       expect(invalidBlockRes.body.code).toBe("result_schema_validation_failed");
 
+      // Agent cannot clear or swap resultSchemaRef to bypass the completion requirement
+      await request(app)
+        .patch(`/api/issues/${directIssueId}`)
+        .set("Authorization", `Bearer ${workerToken}`)
+        .set("x-paperclip-run-id", directRun.id)
+        .send({ status: "done", resultSchemaRef: null })
+        .expect(403);
+      await request(app)
+        .patch(`/api/issues/${directIssueId}`)
+        .set("Authorization", `Bearer ${workerToken}`)
+        .set("x-paperclip-run-id", directRun.id)
+        .send({
+          status: "done",
+          resultSchemaRef: "finding@1",
+          comment: '```json schema=finding@1\n{"severity":"low","title":"Swap"}\n```',
+        })
+        .expect(403);
+
       // Valid fenced block in closure comment -> 200 done + persisted on comment
       const validDoneRes = await request(app)
         .patch(`/api/issues/${directIssueId}`)
@@ -526,12 +544,14 @@ describeEmbeddedPostgres(
         },
       ]);
 
-      // 3. Board human actor remains allowed to manually close a task without the result schema block
+      // 3. Board human actor remains allowed to manually close a task without the result schema block,
+      // and follow-up agent edits (comments / kvLabels) on the already-closed task keep working
       const boardCloseTask = await request(app)
         .post(`/api/companies/${companyId}/issues`)
         .set("x-test-user-id", ownerUserId)
         .send({
           title: "Manual board override task",
+          assigneeAgentId: workerAgentId,
           resultSchemaRef: "audit-verdict@1",
         })
         .expect(201);
@@ -541,6 +561,118 @@ describeEmbeddedPostgres(
         .send({ status: "done" })
         .expect(200);
       expect(boardClosed.body.status).toBe("done");
+
+      const followUpOriginTask = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          title: "Active run task for cross-issue follow-up",
+          status: "backlog",
+        })
+        .expect(201);
+      const followUpRun = await bindRunningAgentRun(
+        followUpOriginTask.body.id as string,
+        workerAgentId,
+      );
+
+      const agentFollowUpOnClosed = await request(app)
+        .patch(`/api/issues/${boardCloseTask.body.id}`)
+        .set("Authorization", `Bearer ${workerToken}`)
+        .set("x-paperclip-run-id", followUpRun.id)
+        .send({
+          kvLabels: { postmortem: "filed" },
+          comment: "Recorded post-closure follow-up note.",
+        })
+        .expect(200);
+      expect(agentFollowUpOnClosed.body.status).toBe("done");
+      expect(agentFollowUpOnClosed.body.kvLabels).toEqual({ postmortem: "filed" });
+      expect(agentFollowUpOnClosed.body.comment.body).toBe(
+        "Recorded post-closure follow-up note.",
+      );
+
+      // 4. Private channel creation, child inheritance without explicit channel, and channel moves preserve privacy
+      await request(app)
+        .post(`/api/companies/${companyId}/channels`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ path: "secret/ops", visibility: "private" })
+        .expect(201);
+
+      const privateParentRes = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          title: "Private channel parent task",
+          channel: "secret/ops",
+        })
+        .expect(201);
+      expect(privateParentRes.body.visibility).toBe("private");
+
+      const privateChildRes = await request(app)
+        .post(`/api/issues/${privateParentRes.body.id}/children`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          title: "Child under private channel parent without explicit channel",
+        })
+        .expect(201);
+      expect(privateChildRes.body.visibility).toBe("private");
+
+      await request(app)
+        .get(`/api/issues/${privateChildRes.body.id}`)
+        .set("x-test-user-id", peerUserId)
+        .expect(404);
+
+      const openTaskRes = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ title: "Open task moved to private channel" })
+        .expect(201);
+      expect(openTaskRes.body.visibility).toBe("open");
+
+      const movedToPrivateRes = await request(app)
+        .patch(`/api/issues/${openTaskRes.body.id}`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ channel: "secret/ops" })
+        .expect(200);
+      expect(movedToPrivateRes.body.visibility).toBe("private");
+
+      await request(app)
+        .get(`/api/issues/${openTaskRes.body.id}`)
+        .set("x-test-user-id", peerUserId)
+        .expect(404);
+
+      // 5. SDK non-UUID retry keys stay on headless comment path while canonical { body, kvLabels } goes canonical on channel tasks
+      const sdkReply1 = await request(app)
+        .post(`/api/issues/${privateParentRes.body.id}/comments`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          body: "SDK reply with non-UUID retry key",
+          idempotencyKey: "reply-audit-1",
+          clientRequestId: "reply-audit-1",
+        })
+        .expect(201);
+      expect(sdkReply1.body.body).toBe("SDK reply with non-UUID retry key");
+
+      const sdkReplyReplay = await request(app)
+        .post(`/api/issues/${privateParentRes.body.id}/comments`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          body: "SDK reply with non-UUID retry key",
+          idempotencyKey: "reply-audit-1",
+          clientRequestId: "reply-audit-1",
+        })
+        .expect(200);
+      expect(sdkReplyReplay.body.id).toBe(sdkReply1.body.id);
+
+      const canonicalChannelComment = await request(app)
+        .post(`/api/issues/${privateParentRes.body.id}/comments`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          body: "Canonical comment with kvLabels on channel task",
+          kvLabels: { kind: "canonical" },
+        })
+        .expect(201);
+      expect(canonicalChannelComment.body.kvLabels).toEqual({ kind: "canonical" });
+      expect("eventCursor" in canonicalChannelComment.body).toBe(false);
     });
   },
 );

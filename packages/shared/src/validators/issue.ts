@@ -68,7 +68,7 @@ export const issueSummariesQuerySchema = z.object({
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const MAX_ISSUE_KV_LABELS = 64;
+export const MAX_ISSUE_KV_LABELS = 64;
 const MAX_ISSUE_SCHEMA_BLOCKS = 32;
 
 export const issueKvLabelsSchema = z

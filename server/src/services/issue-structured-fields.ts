@@ -4,18 +4,15 @@ import type { Db } from "@paperclipai/db";
 import { channels, issueComments } from "@paperclipai/db";
 import {
   isUuidLike,
+  MAX_ISSUE_KV_LABELS,
   parseLabelFilterExpr,
   parseSchemaRef,
   validateAgainstJsonSchema,
   type LabelFilterExpr,
   type SchemaBlock,
 } from "@paperclipai/shared";
-import { badRequest, notFound, unprocessable } from "../errors.js";
+import { badRequest, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import type { ActivityPublication } from "./activity-log.js";
-import {
-  MAX_ISSUE_KV_LABELS,
-  mergeIssueKvLabelsOrThrow,
-} from "./issue-visibility.js";
 import {
   ensureChannel,
   normalizeChannelPathOrThrow,
@@ -35,9 +32,23 @@ import {
 } from "./headless-schemas.js";
 import { dedupeSchemaBlocks, scanSchemaFences } from "./schema-fence-scanner.js";
 
-export { MAX_ISSUE_KV_LABELS };
-export const mergePatchKvLabelsOrThrow = mergeIssueKvLabelsOrThrow;
 const MAX_KV_LABEL_FILTER_EXPRESSIONS = 16;
+
+export function assertAgentCannotModifyExistingResultSchemaRef(
+  existingResultSchemaRef: string | null | undefined,
+  nextResultSchemaRef: string | null | undefined,
+): void {
+  if (
+    existingResultSchemaRef != null &&
+    nextResultSchemaRef !== undefined &&
+    nextResultSchemaRef !== existingResultSchemaRef
+  ) {
+    throw forbidden(
+      "Only board users can clear or change an existing resultSchemaRef",
+      { code: "result_schema_ref_immutable_for_agent" },
+    );
+  }
+}
 
 export function validateIssueKvLabelsOrThrow(
   rawLabels: Record<string, unknown>,
@@ -235,6 +246,67 @@ export async function prepareValidatedSchemaBlocks(
   return validateSchemaBlocks(dbOrTx, companyId, combined);
 }
 
+export async function resolveStructuredIssueCreateFields(
+  db: Db,
+  req: Request,
+  companyId: string,
+  input: {
+    rawChannel: string | null | undefined;
+    kvLabels: Record<string, unknown> | undefined;
+    resultSchemaRef: string | null | undefined;
+    schemaBlocks: readonly SchemaBlock[] | undefined;
+    description: string | null | undefined;
+  },
+): Promise<{
+  channelPublications: ActivityPublication[];
+  patch: {
+    channelId?: string;
+    kvLabels?: Record<string, string>;
+    resultSchemaRef?: string | null;
+    schemaBlocks?: SchemaBlock[];
+  };
+}> {
+  const validatedKvLabels =
+    input.kvLabels !== undefined
+      ? validateIssueKvLabelsOrThrow(input.kvLabels)
+      : undefined;
+  const validatedResultSchemaRef = await resolveValidatedResultSchemaRef(
+    db,
+    companyId,
+    input.resultSchemaRef,
+  );
+  const validatedSchemaBlocks =
+    input.schemaBlocks !== undefined || Boolean(input.description)
+      ? await prepareValidatedSchemaBlocks(
+          db,
+          companyId,
+          input.schemaBlocks,
+          input.description,
+        )
+      : undefined;
+  const channelPublications: ActivityPublication[] = [];
+  const resolvedChannel =
+    input.rawChannel != null
+      ? await resolveCanonicalChannelForWrite(db, req, companyId, input.rawChannel, {
+          publications: channelPublications,
+        })
+      : null;
+
+  return {
+    channelPublications,
+    patch: {
+      ...(resolvedChannel ? { channelId: resolvedChannel.id } : {}),
+      ...(validatedKvLabels !== undefined ? { kvLabels: validatedKvLabels } : {}),
+      ...(validatedResultSchemaRef !== undefined
+        ? { resultSchemaRef: validatedResultSchemaRef }
+        : {}),
+      ...(validatedSchemaBlocks !== undefined
+        ? { schemaBlocks: validatedSchemaBlocks }
+        : {}),
+    },
+  };
+}
+
 export async function assertAgentResultSchemaSatisfiedOnDone(
   dbOrTx: DbOrTx,
   args: {
@@ -253,9 +325,8 @@ export async function assertAgentResultSchemaSatisfiedOnDone(
   },
 ): Promise<void> {
   const effectiveRef =
-    args.nextResultSchemaRef !== undefined
-      ? args.nextResultSchemaRef
-      : (args.issue.resultSchemaRef ?? null);
+    args.issue.resultSchemaRef ??
+    (args.nextResultSchemaRef !== undefined ? args.nextResultSchemaRef : null);
   if (!effectiveRef) return;
 
   let parsedRef: ReturnType<typeof parseSchemaRef>;
@@ -277,13 +348,16 @@ export async function assertAgentResultSchemaSatisfiedOnDone(
   let schemaView: Awaited<ReturnType<typeof getCompanySchema>>;
   try {
     schemaView = await getCompanySchema(dbOrTx, args.companyId, parsedRef.ref);
-  } catch {
-    throw unprocessable(`Result schema '${parsedRef.ref}' is not registered`, {
-      code: "result_schema_validation_failed",
-      requiredResultSchema: parsedRef.ref,
-      jsonSchema: null,
-      errors: [`Schema '${parsedRef.ref}' is not registered`],
-    });
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 404) {
+      throw unprocessable(`Result schema '${parsedRef.ref}' is not registered`, {
+        code: "result_schema_validation_failed",
+        requiredResultSchema: parsedRef.ref,
+        jsonSchema: null,
+        errors: [`Schema '${parsedRef.ref}' is not registered`],
+      });
+    }
+    throw err;
   }
 
   const validationErrors: string[] = [];

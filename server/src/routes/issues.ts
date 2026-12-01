@@ -252,13 +252,15 @@ import {
   resolveHeadlessActor,
 } from "../services/headless-common.js";
 import { validateSchemaBlocks } from "../services/headless-schemas.js";
+import { mergeIssueKvLabelsOrThrow } from "../services/issue-visibility.js";
 import {
+  assertAgentCannotModifyExistingResultSchemaRef,
   assertAgentResultSchemaSatisfiedOnDone,
-  mergePatchKvLabelsOrThrow,
   parseCanonicalKvLabelFilters,
   prepareValidatedSchemaBlocks,
   resolveCanonicalChannelForWrite,
   resolveCanonicalChannelListFilter,
+  resolveStructuredIssueCreateFields,
   resolveValidatedResultSchemaRef,
   validateIssueKvLabelsOrThrow,
 } from "../services/issue-structured-fields.js";
@@ -13661,41 +13663,19 @@ export function issueRoutes(
       let deduplicationReason: "idempotency_key" | "recent_open_title" | null =
         null;
       assertActorMayWriteIssueScope(req, createBody.scope);
-      const createChannelPublications: ActivityPublication[] = [];
-      const resolvedChannel =
-        rawChannel != null
-          ? await resolveCanonicalChannelForWrite(db, req, companyId, rawChannel, {
-              publications: createChannelPublications,
-            })
-          : null;
-      const validatedKvLabels =
-        createBody.kvLabels !== undefined
-          ? validateIssueKvLabelsOrThrow(createBody.kvLabels)
-          : undefined;
-      const validatedResultSchemaRef = await resolveValidatedResultSchemaRef(
-        db,
-        companyId,
-        createBody.resultSchemaRef,
-      );
-      const validatedSchemaBlocks =
-        createBody.schemaBlocks !== undefined || Boolean(createBody.description)
-          ? await prepareValidatedSchemaBlocks(
-              db,
-              companyId,
-              createBody.schemaBlocks,
-              createBody.description,
-            )
-          : undefined;
+      const {
+        channelPublications: createChannelPublications,
+        patch: structuredCreatePatch,
+      } = await resolveStructuredIssueCreateFields(db, req, companyId, {
+        rawChannel,
+        kvLabels: createBody.kvLabels,
+        resultSchemaRef: createBody.resultSchemaRef,
+        schemaBlocks: createBody.schemaBlocks,
+        description: createBody.description,
+      });
       const createInput = {
         ...createBody,
-        ...(resolvedChannel ? { channelId: resolvedChannel.id } : {}),
-        ...(validatedKvLabels !== undefined ? { kvLabels: validatedKvLabels } : {}),
-        ...(validatedResultSchemaRef !== undefined
-          ? { resultSchemaRef: validatedResultSchemaRef }
-          : {}),
-        ...(validatedSchemaBlocks !== undefined
-          ? { schemaBlocks: validatedSchemaBlocks }
-          : {}),
+        ...structuredCreatePatch,
         workspaceSelectionActor: req.actor,
         projectId: createAssignmentScope.projectId,
         ...(taskBridgeOriginForActor(req) ?? {}),
@@ -14020,35 +14000,16 @@ export function issueRoutes(
           : {}),
       };
       assertActorMayWriteIssueScope(req, createBody.scope);
-      const childChannelPublications: ActivityPublication[] = [];
-      const resolvedChildChannel =
-        rawChildChannel != null
-          ? await resolveCanonicalChannelForWrite(
-              db,
-              req,
-              parent.companyId,
-              rawChildChannel,
-              { publications: childChannelPublications },
-            )
-          : null;
-      const validatedChildKvLabels =
-        createBody.kvLabels !== undefined
-          ? validateIssueKvLabelsOrThrow(createBody.kvLabels)
-          : undefined;
-      const validatedChildResultSchemaRef = await resolveValidatedResultSchemaRef(
-        db,
-        parent.companyId,
-        createBody.resultSchemaRef,
-      );
-      const validatedChildSchemaBlocks =
-        createBody.schemaBlocks !== undefined || Boolean(createBody.description)
-          ? await prepareValidatedSchemaBlocks(
-              db,
-              parent.companyId,
-              createBody.schemaBlocks,
-              createBody.description,
-            )
-          : undefined;
+      const {
+        channelPublications: childChannelPublications,
+        patch: structuredChildPatch,
+      } = await resolveStructuredIssueCreateFields(db, req, parent.companyId, {
+        rawChannel: rawChildChannel,
+        kvLabels: createBody.kvLabels,
+        resultSchemaRef: createBody.resultSchemaRef,
+        schemaBlocks: createBody.schemaBlocks,
+        description: createBody.description,
+      });
       // Board users nest freely, and watchdog follow-ups are located by parent.
       // Other agents build at most parent → child trees: a child of a child is
       // placed beside it instead (never rejected).
@@ -14134,16 +14095,7 @@ export function issueRoutes(
       );
       const { issue, parentBlockerAdded } = await svc.createChild(parent.id, {
         ...createBody,
-        ...(resolvedChildChannel ? { channelId: resolvedChildChannel.id } : {}),
-        ...(validatedChildKvLabels !== undefined
-          ? { kvLabels: validatedChildKvLabels }
-          : {}),
-        ...(validatedChildResultSchemaRef !== undefined
-          ? { resultSchemaRef: validatedChildResultSchemaRef }
-          : {}),
-        ...(validatedChildSchemaBlocks !== undefined
-          ? { schemaBlocks: validatedChildSchemaBlocks }
-          : {}),
+        ...structuredChildPatch,
         parentDepthPolicy: childParentDepthPolicy,
         ...(childParentDepthPolicy === "flatten" ? { expectedParentId: childPlacement.effectiveParentId } : {}),
         workspaceSelectionActor: req.actor,
@@ -14274,7 +14226,10 @@ export function issueRoutes(
       });
       await queueTaskWatchdogEvaluation(issue, actor.runId);
 
-      res.status(201).json(issue);
+      res.status(201).json({
+        ...stripIssueClaimTokenHash(issue),
+        channelPath: await resolveVisibleChannelPathForIssue(req, issue),
+      });
     },
   );
 
@@ -15246,30 +15201,14 @@ export function issueRoutes(
         });
         return;
       }
-      if (rawKvLabelsPatch !== undefined) {
-        mergePatchKvLabelsOrThrow(existing.kvLabels ?? {}, rawKvLabelsPatch);
-      }
-      const patchChannelPublications: ActivityPublication[] = [];
-      if (rawChannelPatch === null) {
-        updateFields.channelId = null;
-        if (req.body.scope === undefined && existing.scope === "channel") {
-          updateFields.scope = "board";
-        }
-      } else if (typeof rawChannelPatch === "string") {
-        if (existing.conversationAgentId || req.body.scope === "chat") {
-          throw unprocessable("Conversation issues cannot belong to a channel");
-        }
-        const resolvedPatchChannel = await resolveCanonicalChannelForWrite(
-          db,
-          req,
-          existing.companyId,
-          rawChannelPatch,
-          { publications: patchChannelPublications },
+      if (req.actor.type === "agent") {
+        assertAgentCannotModifyExistingResultSchemaRef(
+          existing.resultSchemaRef,
+          updateFields.resultSchemaRef,
         );
-        updateFields.channelId = resolvedPatchChannel.id;
-        if (req.body.scope === undefined && existing.scope !== "chat") {
-          updateFields.scope = "channel";
-        }
+      }
+      if (rawKvLabelsPatch !== undefined) {
+        mergeIssueKvLabelsOrThrow(existing.kvLabels ?? {}, rawKvLabelsPatch);
       }
       if (updateFields.resultSchemaRef !== undefined) {
         updateFields.resultSchemaRef = await resolveValidatedResultSchemaRef(
@@ -15277,6 +15216,12 @@ export function issueRoutes(
           existing.companyId,
           updateFields.resultSchemaRef,
         );
+        if (req.actor.type === "agent") {
+          assertAgentCannotModifyExistingResultSchemaRef(
+            existing.resultSchemaRef,
+            updateFields.resultSchemaRef,
+          );
+        }
       }
       const rawCandidateIssueSchemaBlocks =
         updateFields.schemaBlocks !== undefined
@@ -15312,6 +15257,28 @@ export function issueRoutes(
             ...scanSchemaFences(commentBody, { strict: true }),
           ])
         : [];
+      const patchChannelPublications: ActivityPublication[] = [];
+      if (rawChannelPatch === null) {
+        updateFields.channelId = null;
+        if (req.body.scope === undefined && existing.scope === "channel") {
+          updateFields.scope = "board";
+        }
+      } else if (typeof rawChannelPatch === "string") {
+        if (existing.conversationAgentId || req.body.scope === "chat") {
+          throw unprocessable("Conversation issues cannot belong to a channel");
+        }
+        const resolvedPatchChannel = await resolveCanonicalChannelForWrite(
+          db,
+          req,
+          existing.companyId,
+          rawChannelPatch,
+          { publications: patchChannelPublications },
+        );
+        updateFields.channelId = resolvedPatchChannel.id;
+        if (req.body.scope === undefined && existing.scope !== "chat") {
+          updateFields.scope = "channel";
+        }
+      }
       if (commentBody && req.actor.type === "agent") {
         await assertAgentInteraction(db, { companyId: existing.companyId, actorAgentId: req.actor.agentId,
           operation: "comment", issueId: existing.id, texts: [commentBody] });
@@ -15799,10 +15766,10 @@ export function issueRoutes(
 
       const nextStatus = updateFields.status ?? existing.status;
       if (!(await assertAgentMayLeaveBlocked(req, res, existing, nextStatus))) return;
-      if (
-        req.actor.type === "agent" &&
-        (nextStatus === "done" || deferredNativeStageApproval)
-      ) {
+      const completesTaskOrFinalStage =
+        (updateFields.status === "done" && existing.status !== "done") ||
+        deferredNativeStageApproval;
+      if (req.actor.type === "agent" && completesTaskOrFinalStage) {
         await assertAgentResultSchemaSatisfiedOnDone(db, {
           companyId: existing.companyId,
           issue: existing,
@@ -16224,6 +16191,34 @@ export function issueRoutes(
       const issueUpdateData = {
         ...updateFields,
         ...(rawKvLabelsPatch !== undefined ? { kvLabelsPatch: rawKvLabelsPatch } : {}),
+        ...(req.actor.type === "agent"
+          ? {
+              beforeLockedUpdate: async (
+                tx: Parameters<typeof assertAgentResultSchemaSatisfiedOnDone>[0],
+                lockedIssue: typeof issueRows.$inferSelect,
+                lockedPatch: Partial<typeof issueRows.$inferInsert>,
+              ) => {
+                assertAgentCannotModifyExistingResultSchemaRef(
+                  lockedIssue.resultSchemaRef,
+                  updateFields.resultSchemaRef,
+                );
+                const lockedCompletesTask =
+                  ((lockedPatch.status ?? lockedIssue.status) === "done" &&
+                    lockedIssue.status !== "done") ||
+                  deferredNativeStageApproval;
+                if (!lockedCompletesTask) return;
+                await assertAgentResultSchemaSatisfiedOnDone(tx, {
+                  companyId: lockedIssue.companyId,
+                  issue: lockedIssue,
+                  nextResultSchemaRef: updateFields.resultSchemaRef,
+                  nextDescription: updateFields.description,
+                  nextIssueSchemaBlocks: rawCandidateIssueSchemaBlocks,
+                  incomingCommentBody: commentBody,
+                  incomingCommentSchemaBlocks: rawCandidateCommentSchemaBlocks,
+                });
+              },
+            }
+          : {}),
         ...(updateFields.parentId !== undefined ? { parentDepthPolicy } : {}),
         ...(expectedParentId !== undefined ? { expectedParentId } : {}),
         workspaceSelectionActor: req.actor,

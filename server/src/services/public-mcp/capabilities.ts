@@ -127,7 +127,8 @@ export const publicMcpCapabilities: Capability[] = [
       projectId: z.uuid().optional(),
       channel: updateIssueSchema.shape.channel,
       kvLabels: addIssueCommentSchema.shape.kvLabels,
-      resultSchemaRef: updateIssueSchema.shape.resultSchemaRef }).strict()
+      resultSchemaRef: updateIssueSchema.shape.resultSchemaRef,
+      schemaBlocks: addIssueCommentSchema.shape.schemaBlocks }).strict()
       .refine((a) => !(a.assigneeAgentId && a.assigneeUserId), { message: "Assign either assigneeAgentId or assigneeUserId, not both. Omit both to leave the task unassigned.", path: ["assigneeUserId"] }),
     run: async (p, a, api, origin) => {
       const result = await api(p, "POST", `/companies/${a.companyId}/issues`, {
@@ -138,6 +139,7 @@ export const publicMcpCapabilities: Capability[] = [
         ...(a.channel !== undefined ? { channel: a.channel } : {}),
         ...(a.kvLabels !== undefined ? { kvLabels: a.kvLabels } : {}),
         ...(a.resultSchemaRef !== undefined ? { resultSchemaRef: a.resultSchemaRef } : {}),
+        ...(a.schemaBlocks !== undefined ? { schemaBlocks: a.schemaBlocks } : {}),
         status: "todo",
         idempotencyKey: `mcp:${hashMcpSecret(p.grant.companyId + ":" + p.grant.userId)}:${a.requestId}`,
       });

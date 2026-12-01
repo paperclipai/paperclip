@@ -1076,10 +1076,17 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       const created = await call("paperclip_create_task", {
         requestId: randomUUID(),
         title: "Structured MCP task",
-        description: "Verify channel + kvLabels + resultSchemaRef passthrough",
+        description: "Verify channel + kvLabels + resultSchemaRef + schemaBlocks passthrough",
         channel: "#build/mcp",
         kvLabels: { stage: "triage", source: "mcp" },
         resultSchemaRef: "finding@1",
+        schemaBlocks: [
+          {
+            schema: "finding",
+            version: 1,
+            data: { severity: "low", title: "Initial MCP block" },
+          },
+        ],
       });
       const createdTask = created.task as Record<string, unknown>;
       expect(createdTask).toMatchObject({
@@ -1087,6 +1094,13 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
         channelPath: "build/mcp",
         kvLabels: { stage: "triage", source: "mcp" },
         resultSchemaRef: "finding@1",
+        schemaBlocks: [
+          {
+            schema: "finding",
+            version: 1,
+            data: { severity: "low", title: "Initial MCP block" },
+          },
+        ],
       });
       const taskId = String(createdTask.id);
 
@@ -1094,7 +1108,12 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
         channel: "build/*",
         kvLabel: "stage=triage",
       });
-      expect((searched.tasks as Array<Record<string, unknown>>).map((t) => t.id)).toEqual([taskId]);
+      const searchedTasks = searched.tasks as Array<Record<string, unknown>>;
+      expect(searchedTasks.map((t) => t.id)).toEqual([taskId]);
+      expect(searchedTasks[0]?.channelPath).toBe("build/mcp");
+
+      const readWithChannel = await call("paperclip_read_task", { taskId });
+      expect((readWithChannel.task as Record<string, unknown>).channelPath).toBe("build/mcp");
 
       const commented = await call("paperclip_add_comment", {
         taskId,
@@ -1127,6 +1146,13 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
           kvLabels: { stage: "done", source: null },
           resultSchemaRef: null,
           channel: null,
+          schemaBlocks: [
+            {
+              schema: "finding",
+              version: 1,
+              data: { severity: "high", title: "Updated MCP block" },
+            },
+          ],
         },
       });
       expect(updated.task).toMatchObject({
@@ -1135,6 +1161,13 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
         channelPath: null,
         kvLabels: { stage: "done" },
         resultSchemaRef: null,
+        schemaBlocks: [
+          {
+            schema: "finding",
+            version: 1,
+            data: { severity: "high", title: "Updated MCP block" },
+          },
+        ],
       });
 
       const readBack = await call("paperclip_read_task", { taskId });
