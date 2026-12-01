@@ -430,6 +430,8 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   onRetryInitialHistory?: () => void;
   onOpenSkill?: (skillId: string, name: string) => void;
   onDismissInteraction?: (interaction: IssueThreadInteraction) => Promise<void>;
+  /** Replaces the plain empty message once history has loaded with nothing in it. */
+  emptyState?: ReactNode;
 };
 
 type PendingComposerInput =
@@ -534,6 +536,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     composerPause,
     composerDisabledReason,
     emptyMessage = "No messages yet.",
+    emptyState,
     companyId,
     linkedRuns,
     liveRuns,
@@ -3488,9 +3491,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             <CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} />
                           </div>
                         ) : null}
-                        <div role={historyPending ? "status" : undefined} className="px-3 py-10 text-center text-sm text-muted-foreground">
-                          {historyPending ? "Loading task history…" : emptyMessage}
-                        </div>
+                        {emptyState && !historyPending ? emptyState : (
+                          <div role={historyPending ? "status" : undefined} className="px-3 py-10 text-center text-sm text-muted-foreground">
+                            {historyPending ? "Loading task history…" : emptyMessage}
+                          </div>
+                        )}
                         {bottomBlockerLinks ? (
                           <div
                             className={cn(
