@@ -671,7 +671,45 @@ describe("native final-response feedback", () => {
       /deploy-summary@1[\s\S]*report_progress/,
     );
 
-    // 2. Quarantined low-trust comment cannot satisfy resultSchemaRef for a higher-trust run until promoted
+    // 2. Quarantined low-trust comment, prior-run comment, or requester example in description
+    //    cannot satisfy resultSchemaRef even after updatedAt advances on checkout
+    await db
+      .update(issues)
+      .set({
+        description:
+          'Format example:\n```json schema=deploy-summary@1\n{"environment":"staging","healthy":true}\n```',
+        updatedAt: new Date(Date.now() + 60_000),
+      })
+      .where(eq(issues.id, value.issueId));
+    await expect(nativeCompletionFeedback(db, value.runId, done)).rejects.toThrow(
+      /deploy-summary@1[\s\S]*report_progress/,
+    );
+    await db.update(issues).set({ description: null }).where(eq(issues.id, value.issueId));
+
+    const priorRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: priorRunId,
+      companyId: value.companyId,
+      agentId: value.agentId,
+      nativeIssueId: value.issueId,
+      status: "succeeded",
+      runtimeMode: "native",
+    });
+    const [priorRunComment] = await db
+      .insert(issueComments)
+      .values({
+        companyId: value.companyId,
+        issueId: value.issueId,
+        authorAgentId: value.agentId,
+        createdByRunId: priorRunId,
+        body: '```json schema=deploy-summary@1\n{"environment":"staging","healthy":true}\n```',
+      })
+      .returning();
+    await expect(nativeCompletionFeedback(db, value.runId, done)).rejects.toThrow(
+      /produced by this run/,
+    );
+    await db.delete(issueComments).where(eq(issueComments.id, priorRunComment.id));
+
     const [quarantinedComment] = await db
       .insert(issueComments)
       .values({
@@ -689,7 +727,7 @@ describe("native final-response feedback", () => {
       })
       .returning();
     await expect(nativeCompletionFeedback(db, value.runId, done)).rejects.toThrow(
-      /quarantined low-trust output cannot satisfy completion until promoted/,
+      /produced by this run/,
     );
     await db
       .update(issueComments)

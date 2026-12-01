@@ -1,6 +1,7 @@
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  activityLog,
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
@@ -111,9 +112,6 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       projectId: issues.projectId,
       executionPolicy: issues.executionPolicy,
       sourceTrust: issues.sourceTrust,
-      startedAt: issues.startedAt,
-      createdAt: issues.createdAt,
-      updatedAt: issues.updatedAt,
     })
     .from(issues)
     .where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId)))
@@ -141,10 +139,21 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
   }
 
   const [runRow] = await db
-    .select({ agentId: heartbeatRuns.agentId })
+    .select({
+      agentId: heartbeatRuns.agentId,
+      contextSnapshot: heartbeatRuns.contextSnapshot,
+    })
     .from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId)))
     .limit(1);
+  const continuation = isPlainRecord(runRow?.contextSnapshot)
+    ? runRow.contextSnapshot.executionContinuation
+    : null;
+  const continuationTrigger = isPlainRecord(continuation) ? continuation.trigger : null;
+  const continuationSourceRunId =
+    isPlainRecord(continuationTrigger) && typeof continuationTrigger.sourceRunId === "string"
+      ? continuationTrigger.sourceRunId
+      : null;
   const readerSourceTrust = runRow?.agentId
     ? await resolveActorSourceTrustForIssue({
         db,
@@ -164,9 +173,9 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     : null;
   const hideQuarantined = !isLowTrustQuarantined(readerSourceTrust);
 
-  const invalidHolder: { errors: string[] | null; quarantinedSkipped: boolean } = {
+  const invalidHolder: { errors: string[] | null; untrustedOrPriorSkipped: boolean } = {
     errors: null,
-    quarantinedSkipped: false,
+    untrustedOrPriorSkipped: false,
   };
   const recordOutcome = (outcome: CandidatePayloadOutcome | null): boolean => {
     if (!outcome) return false;
@@ -184,7 +193,7 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     return;
   }
 
-  // 2. Non-deleted comments on the task (newest first so corrected blocks take precedence).
+  // 2. Non-deleted comments produced by this run (or bound continuation run / promoted trust).
   const commentQuery = db
     .select({
       body: issueComments.body,
@@ -192,7 +201,6 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       sourceTrust: issueComments.sourceTrust,
       authorAgentId: issueComments.authorAgentId,
       createdByRunId: issueComments.createdByRunId,
-      createdAt: issueComments.createdAt,
     })
     .from(issueComments)
     .where(
@@ -208,21 +216,21 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     : commentQuery);
 
   for (const comment of comments) {
-    const inCurrentAttempt =
-      !issueRow.startedAt || comment.createdAt >= issueRow.startedAt;
+    const producedByBoundContinuation =
+      Boolean(continuationSourceRunId) &&
+      comment.createdByRunId === continuationSourceRunId &&
+      Boolean(runRow?.agentId) &&
+      comment.authorAgentId === runRow?.agentId;
     const ownedOrPromoted =
       comment.createdByRunId === binding.runId ||
-      (Boolean(runRow?.agentId) &&
-        comment.authorAgentId === runRow?.agentId &&
-        Boolean(comment.createdByRunId) &&
-        inCurrentAttempt) ||
+      producedByBoundContinuation ||
       comment.sourceTrust?.disposition === "promoted";
     if ((hideQuarantined && isLowTrustQuarantined(comment.sourceTrust)) || !ownedOrPromoted) {
       if (
         evaluateStructuredBlocksForRef(comment.schemaBlocks, parsedRef, schemaJson)?.kind === "valid" ||
         evaluateFencedMarkdownForRef(comment.body, parsedRef, schemaJson)?.kind === "valid"
       ) {
-        invalidHolder.quarantinedSkipped = true;
+        invalidHolder.untrustedOrPriorSkipped = true;
       }
       continue;
     }
@@ -238,23 +246,38 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     }
   }
 
-  // 3. Task's own structured schemaBlocks, or description only when modified after creation or promoted.
-  const modifiedAfterCreation = Boolean(
-    issueRow.createdAt &&
-      issueRow.updatedAt &&
-      issueRow.updatedAt.getTime() > issueRow.createdAt.getTime(),
+  // 3. Task-level schemaBlocks or description ONLY when explicitly written by this run (or promoted),
+  //    never from requester-seeded prompt examples or pre-existing task fields.
+  const runIssueUpdates = await db
+    .select({ details: activityLog.details })
+    .from(activityLog)
+    .where(
+      and(
+        eq(activityLog.companyId, binding.companyId),
+        eq(activityLog.entityType, "issue"),
+        eq(activityLog.entityId, binding.issueId),
+        eq(activityLog.action, "issue.updated"),
+        eq(activityLog.runId, binding.runId),
+      ),
+    )
+    .limit(20);
+  const runUpdatedSchemaBlocks = runIssueUpdates.some(
+    (entry) => isPlainRecord(entry.details) && "schemaBlocks" in entry.details,
   );
-  const descriptionEligible =
-    modifiedAfterCreation || issueRow.sourceTrust?.disposition === "promoted";
+  const runUpdatedDescription = runIssueUpdates.some(
+    (entry) => isPlainRecord(entry.details) && "description" in entry.details,
+  );
+  const issuePromoted = issueRow.sourceTrust?.disposition === "promoted";
   if (hideQuarantined && isLowTrustQuarantined(issueRow.sourceTrust)) {
     if (
       evaluateStructuredBlocksForRef(issueRow.schemaBlocks, parsedRef, schemaJson)?.kind === "valid" ||
       evaluateFencedMarkdownForRef(issueRow.description, parsedRef, schemaJson)?.kind === "valid"
     ) {
-      invalidHolder.quarantinedSkipped = true;
+      invalidHolder.untrustedOrPriorSkipped = true;
     }
   } else {
     if (
+      (runUpdatedSchemaBlocks || issuePromoted) &&
       recordOutcome(
         evaluateStructuredBlocksForRef(issueRow.schemaBlocks, parsedRef, schemaJson),
       )
@@ -262,7 +285,7 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       return;
     }
     if (
-      descriptionEligible &&
+      (runUpdatedDescription || issuePromoted) &&
       recordOutcome(
         evaluateFencedMarkdownForRef(issueRow.description, parsedRef, schemaJson),
       )
@@ -304,9 +327,9 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     );
   }
 
-  if (invalidHolder.quarantinedSkipped) {
+  if (invalidHolder.untrustedOrPriorSkipped) {
     throw createError(
-      `Task requires a valid structured result matching schema '${parsedRef.ref}', and quarantined low-trust output cannot satisfy completion until promoted. Post a valid \`\`\`json schema=${parsedRef.ref} block via report_progress or include it in your completion reply before finishing.`,
+      `Task requires a valid structured result matching schema '${parsedRef.ref}' produced by this run (untrusted, quarantined, or prior-run blocks cannot satisfy completion unless promoted). Post a valid \`\`\`json schema=${parsedRef.ref} block via report_progress or include it in your completion reply before finishing.`,
     );
   }
 
