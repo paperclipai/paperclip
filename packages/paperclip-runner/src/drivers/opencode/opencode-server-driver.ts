@@ -1,4 +1,4 @@
-import { isOpenRouterUrl, OPENROUTER_ATTRIBUTION_HEADERS } from "../openrouter-attribution.js";
+import { OPENROUTER_ATTRIBUTION_HEADERS } from "../openrouter-attribution.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { resolveCompletionContinuation } from "../completion-continuation.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -17,15 +17,10 @@ import {
 } from "node:fs/promises";
 import { createServer } from "node:net";
 import { constants as osConstants } from "node:os";
-import { Agent as HttpAgent, createServer as createHttpServer, request as requestHttp, type IncomingMessage } from "node:http";
-import { Agent as HttpsAgent, request as requestHttps } from "node:https";
-import { getCACertificates } from "node:tls";
-import { pipeline } from "node:stream/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { parseOpenCodeReasoningMode, type OpenCodeReasoningMode } from "./reasoning-mode.js";
-import { attributeUnsupportedToolMedia } from "./tool-media-attribution.js";
-import { createUpstreamServedTap, type UpstreamServed } from "./upstream-served.js";
+import { type UpstreamServed } from "./upstream-served.js";
 import { openCodeProviderFailure } from "./provider-failure.js";
 import {
   startOpenCodeMemoryKillProbe,
@@ -40,7 +35,12 @@ import { annotateOmittedProviderText, parseOpenCodeSseFrames } from "./sse-frame
 import { githubCredentialEnvironment } from "../../github-credential-environment.js";
 import { configuredOpenCodeEnvironment } from "./environment.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, SECRET_ENVIRONMENT_KEYS, configuredSecretEnvironment } from "../../configured-environment.js";
-import { prepareOpenCodeOutputCustody, redactOpenCodeModelRequest } from "./output-custody.js";
+import { prepareOpenCodeOutputCustody } from "./output-custody.js";
+import {
+  OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS,
+  resolveOpenCodeProviderRoute,
+  startOpenCodeProviderProxy,
+} from "./provider-proxy.js";
 
 import {
   CODEX_SKILLLESS_BASE_INSTRUCTIONS,
@@ -2541,127 +2541,6 @@ class OpenCodeHarnessSession implements HarnessSession {
   }
 }
 
-/** Retain the reusable gateway key in the runner; the harness gets a session-scoped capability. */
-async function startOpenCodeProviderProxy(baseUrl: string, key: string, model: string, environment: NodeJS.ProcessEnv, onServed?: (served: UpstreamServed | null) => void, secretValues: readonly string[] = []) {
-  const upstreamUrl = new URL(`${baseUrl.replace(/\/+$/, "")}/chat/completions`);
-  const token = randomBytes(32).toString("base64url");
-  // Agent-local settings keep one runtime's transport configuration out of other sessions.
-  const proxyEnv = {
-    HTTP_PROXY: environment.http_proxy ?? environment.HTTP_PROXY ?? environment.all_proxy ?? environment.ALL_PROXY,
-    HTTPS_PROXY: environment.https_proxy ?? environment.HTTPS_PROXY ?? environment.http_proxy ?? environment.HTTP_PROXY ?? environment.all_proxy ?? environment.ALL_PROXY,
-    NO_PROXY: environment.no_proxy ?? environment.NO_PROXY,
-  };
-  const ca = [...getCACertificates("default")];
-  if (environment.SSL_CERT_FILE) ca.push(await readFile(environment.SSL_CERT_FILE, "utf8"));
-  if (environment.SSL_CERT_DIR) {
-    for (const entry of await readdir(environment.SSL_CERT_DIR, { withFileTypes: true })) {
-      if (!entry.isDirectory()) {
-        const certificate = await readFile(join(environment.SSL_CERT_DIR, entry.name), "utf8");
-        if (certificate.includes("-----BEGIN CERTIFICATE-----")) ca.push(certificate);
-      }
-    }
-  }
-  const agent = upstreamUrl.protocol === "https:" ? new HttpsAgent({ proxyEnv, ca }) : new HttpAgent({ proxyEnv });
-  const controllers = new Set<AbortController>();
-  const server = createHttpServer((request, response) => {
-    const controller = new AbortController();
-    controllers.add(controller);
-    response.once("close", () => controller.abort());
-    void (async () => {
-      if (request.headers.authorization !== `Bearer ${token}`) {
-        response.writeHead(401).end();
-        return;
-      }
-      if (request.method !== "POST" || request.url !== "/v1/chat/completions") {
-        response.writeHead(404).end();
-        return;
-      }
-      const chunks: Buffer[] = [];
-      let bytes = 0;
-      for await (const chunk of request) {
-        bytes += chunk.length;
-        if (bytes > 16 * 1024 * 1024) {
-          response.writeHead(413).end();
-          return;
-        }
-        chunks.push(Buffer.from(chunk));
-      }
-      let body = Buffer.concat(chunks);
-      let payload: Record<string, unknown>;
-      try { payload = JSON.parse(body.toString("utf8")); }
-      catch { response.writeHead(400).end(); return; }
-      if (!payload || typeof payload !== "object" || payload.model !== model ||
-        ["models", "route", "plugins", "transforms"].some(field => Object.hasOwn(payload, field))) {
-        response.writeHead(400).end();
-        return;
-      }
-      // Keep OpenCode's unreadable-media notice attributed to the tool result
-      // instead of a synthetic user message the model mistakes for the person.
-      if (attributeUnsupportedToolMedia(payload)) body = Buffer.from(JSON.stringify(payload), "utf8");
-      // Defense in depth: no configured secret value leaves for the model.
-      if (secretValues.length > 0) {
-        const redacted = redactOpenCodeModelRequest(body, secretValues, payload);
-        if (redacted) body = redacted;
-      }
-      let served: UpstreamServed | null = null;
-      try {
-        const upstream = await new Promise<IncomingMessage>((resolve, reject) => {
-          const outgoing = (upstreamUrl.protocol === "https:" ? requestHttps : requestHttp)(upstreamUrl, {
-            method: "POST",
-            agent,
-            headers: { ...(isOpenRouterUrl(baseUrl) ? OPENROUTER_ATTRIBUTION_HEADERS : {}), "Content-Type": "application/json", "Content-Length": body.length, ...(key ? { Authorization: `Bearer ${key}` } : {}) },
-            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(600_000)]),
-          }, resolve);
-          outgoing.once("error", reject);
-          outgoing.end(body);
-        });
-        // Never forward authentication to a redirect destination.
-        const status = upstream.statusCode ?? 502;
-        if (status >= 300 && status < 400) {
-          upstream.destroy();
-          throw new Error("Provider redirects are not supported");
-        }
-        const headers: Record<string, string> = {};
-        for (const name of ["content-type", "content-encoding", "cache-control", "retry-after"]) {
-          const value = upstream.headers[name];
-          if (typeof value === "string") headers[name] = value;
-        }
-        response.writeHead(status, headers);
-        if (onServed && status >= 200 && status < 300) {
-          await pipeline(upstream, createUpstreamServedTap({ contentType: headers["content-type"], contentEncoding: headers["content-encoding"],
-            onServed: value => { served = value; } }), response);
-        } else await pipeline(upstream, response);
-      } finally {
-        try { onServed?.(served); } catch { /* Recording never affects the response. */ }
-      }
-    })().catch(() => {
-      if (!response.headersSent) response.writeHead(502).end("Provider request failed");
-      else response.destroy();
-    }).finally(() => controllers.delete(controller));
-  });
-  try {
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => { server.off("error", reject); resolve(); });
-    });
-  } catch (error) { agent.destroy(); throw error; }
-  const address = server.address();
-  if (!address || typeof address === "string") {
-    server.close();
-    agent.destroy();
-    throw new Error("Could not bind OpenCode provider proxy");
-  }
-  return {
-    baseURL: `http://127.0.0.1:${address.port}/v1`,
-    token,
-    close: async () => {
-      for (const controller of controllers) controller.abort();
-      agent.destroy();
-      await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); });
-    },
-  };
-}
-
 async function startRuntime(input: {
   options: OpenCodeServerDriverOptions;
   root: string;
@@ -2721,19 +2600,11 @@ async function startRuntime(input: {
   const providerEnvironment = input.options.environment ?? process.env;
   const [modelProvider, ...modelIdParts] = input.options.model.split("/");
   const providerModelId = modelIdParts.join("/");
-  const providerRoute = modelProvider === "openrouter"
-    ? providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL
-      ? {
-          baseUrl: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL,
-          key: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN ?? "",
-        }
-      : { baseUrl: "https://openrouter.ai/api/v1", key: providerEnvironment.OPENROUTER_API_KEY ?? "" }
-    : modelProvider === "paperclip" && input.options.environment?.PAPERCLIP_AI_PROVIDER_URL
-      ? { baseUrl: input.options.environment.PAPERCLIP_AI_PROVIDER_URL, key: input.options.environment.PAPERCLIP_AI_PROVIDER_KEY ?? "" }
-      : null;
-  const directProviderEnvironment = providerRoute
-    ? {}
-    : resolveDirectOpenCodeProviderEnvironment(modelProvider, input.options.environment);
+  const providerRoute = resolveOpenCodeProviderRoute(
+    modelProvider,
+    input.options.environment,
+    providerEnvironment,
+  );
   const sensitiveValues = [
     ...identityValues,
     ...Object.entries(taskEnvironment).flatMap(([key, value]) =>
@@ -2744,23 +2615,20 @@ async function startRuntime(input: {
     providerEnvironment.OPENROUTER_API_KEY,
     providerEnvironment.PAPERCLIP_AI_PROVIDER_KEY,
     providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN,
+    providerRoute?.key,
     ...OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS.map(key => input.options.environment?.[key]),
-    ...Object.values(directProviderEnvironment),
   ].filter((value): value is string => Boolean(value));
   input.trace?.addSensitiveValues(sensitiveValues);
-  // Configured secrets and direct provider API keys must never reach OpenCode's
-  // captured tool output, its session store, or the model. Prepared before
-  // launch; a launch that cannot protect them does not start.
+  // Configured secrets must never reach OpenCode's captured tool output, its
+  // session store, or the model. Prepared before launch; a launch that cannot
+  // protect them does not start.
   const outputCustody = await prepareOpenCodeOutputCustody({
     directory: join(isolatedHome, ".paperclip-output-custody"),
     // Shared by every session of this runtime so the wrapper is written once.
     binDirectory: join(resolve(input.options.runtimeDirectory), "output-custody"),
     configDirectory: join(configHome, "opencode"),
-    environment: sanitizedEnvironment(input.options.environment, directProviderEnvironment),
-    secrets: [
-      ...configuredSecretEnvironment(input.options.environment),
-      ...Object.entries(directProviderEnvironment).map(([name, value]) => ({ name, value })),
-    ],
+    environment: sanitizedEnvironment(input.options.environment, {}),
+    secrets: configuredSecretEnvironment(input.options.environment),
   }).catch(async error => {
     await bridge.close().catch(() => {});
     await removeIsolatedHome(isolatedHome).catch(() => {});
@@ -2778,7 +2646,7 @@ async function startRuntime(input: {
   }
   if (instructionRoot) externalDirectories[`${instructionRoot}/**`] = "allow";
   const providerProxy = providerRoute
-    ? await startOpenCodeProviderProxy(providerRoute.baseUrl, providerRoute.key, providerModelId, providerEnvironment, input.onUpstreamServed, outputCustody?.values ?? []).catch(async error => {
+    ? await startOpenCodeProviderProxy(providerRoute, providerModelId, providerEnvironment, input.onUpstreamServed, outputCustody?.values ?? []).catch(async error => {
         await bridge.close().catch(() => {});
         await removeIsolatedHome(isolatedHome).catch(() => {});
         throw error;
@@ -2828,8 +2696,10 @@ async function startRuntime(input: {
         [modelProvider!]: {
           ...(modelProvider === "openrouter" ? { options: { headers: OPENROUTER_ATTRIBUTION_HEADERS } } : {}),
           ...(providerProxy ? {
-            npm: "@ai-sdk/openai-compatible",
-            name: modelProvider === "openrouter" ? "OpenRouter" : "Paperclip connection",
+            ...(providerRoute?.overrideOpenAiCompatible ? {
+              npm: "@ai-sdk/openai-compatible",
+              name: providerRoute.overrideOpenAiCompatible.name,
+            } : {}),
             options: {
               ...(modelProvider === "openrouter" ? { headers: OPENROUTER_ATTRIBUTION_HEADERS } : {}),
               baseURL: providerProxy.baseURL,
@@ -2881,7 +2751,6 @@ async function startRuntime(input: {
     const environment = sanitizedEnvironment(
       input.options.environment,
       {
-        ...directProviderEnvironment,
         HOME: isolatedHome,
         XDG_CONFIG_HOME: configHome,
         XDG_DATA_HOME: dataHome,
@@ -3412,43 +3281,6 @@ async function* parseSse(
     if (frame.compaction) annotateOmittedProviderText(event, frame.compaction);
     yield event;
   }
-}
-
-const OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS = [
-  "GOOGLE_GENERATIVE_AI_API_KEY",
-  "GEMINI_API_KEY",
-  "OPENAI_API_KEY",
-  "ANTHROPIC_API_KEY",
-  "XAI_API_KEY",
-  "GROQ_API_KEY",
-  "OPENCODE_API_KEY",
-] as const;
-
-const OPENCODE_DIRECT_PROVIDER_ENV_MAP: Readonly<Record<string, readonly string[]>> = {
-  google: ["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"],
-  openai: ["OPENAI_API_KEY"],
-  anthropic: ["ANTHROPIC_API_KEY"],
-  xai: ["XAI_API_KEY"],
-  groq: ["GROQ_API_KEY"],
-  opencode: ["OPENCODE_API_KEY"],
-};
-
-function resolveDirectOpenCodeProviderEnvironment(
-  modelProvider: string | undefined,
-  source: NodeJS.ProcessEnv | undefined,
-): Record<string, string> {
-  if (!modelProvider || !source) return {};
-  const keys = OPENCODE_DIRECT_PROVIDER_ENV_MAP[modelProvider];
-  if (!keys) return {};
-  const resolved: Record<string, string> = {};
-  for (const key of keys) {
-    const value = source[key]?.trim();
-    if (value) resolved[key] = value;
-  }
-  if (modelProvider === "google" && !resolved.GOOGLE_GENERATIVE_AI_API_KEY && resolved.GEMINI_API_KEY) {
-    resolved.GOOGLE_GENERATIVE_AI_API_KEY = resolved.GEMINI_API_KEY;
-  }
-  return resolved;
 }
 
 function sanitizedEnvironment(
