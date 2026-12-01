@@ -269,6 +269,7 @@ import {
 } from "../components/IssueMonitorBanner";
 import { IssueScheduledRetryCard } from "../components/IssueScheduledRetryCard";
 import { ExternallyConnectedTaskBanner } from "../components/chat/ExternallyConnectedTaskBanner";
+import { AgentChatEmptyState } from "../components/chat/AgentChatEmptyState";
 import {
   IssueProperties,
   type IssuePropertiesDocumentDeepLink,
@@ -1322,6 +1323,8 @@ type IssueDetailChatTabProps = {
   suggestedAssigneeValue: string;
   mentions: MentionOption[];
   conversationMode?: boolean;
+  /** An agent chat's opening screen, shown while the chat has no messages. */
+  conversationEmptyState?: ReactNode;
   composerPause?: TaskComposerPause | null;
   composerDisabledReason: string | null;
   composerHint: string | null;
@@ -1468,6 +1471,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   suggestedAssigneeValue,
   mentions,
   conversationMode,
+  conversationEmptyState,
   composerPause,
   composerDisabledReason,
   composerHint,
@@ -2707,6 +2711,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               compactHistory: !historyExpanded,
               onExpandHistory: conversationMode ? undefined : onExpandHistory,
               scrollingHistory,
+              ...(conversationMode && conversationEmptyState ? { emptyState: conversationEmptyState } : {}),
               historyControl: conversationMode ? null : !historyExpanded && (hasEarlierMessages || hasEarlierRuns) ? (
                 <Button type="button" variant="ghost" size="sm" onClick={onExpandHistory}>
                   More messages
@@ -6144,6 +6149,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   });
 
   const conversationAgent = conversation?.agent ?? agents?.find(agent => agent.id === issue?.conversationAgentId);
+  // The onboarding chat opens on its own welcome turn, so it gets no starters.
+  const onboardingConversation = issue?.originKind === "onboarding_chat";
+  const conversationEmptyState = useMemo(
+    () => conversationAgent && !onboardingConversation ? (
+      <AgentChatEmptyState agent={conversationAgent} onPick={prompt => commentComposerRef.current?.replaceDraft(prompt)} />
+    ) : null,
+    [conversationAgent, onboardingConversation],
+  );
   const breadcrumbParent = issue?.ancestors?.[0];
   const breadcrumbParentRef = breadcrumbParent && !isLockedIssueStub(breadcrumbParent)
     ? breadcrumbParent.identifier ?? breadcrumbParent.id
@@ -8921,6 +8934,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   suggestedAssigneeValue={suggestedAssigneeValue}
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
+                  conversationEmptyState={conversationEmptyState}
                   composerPause={activePauseHold ? {
                     scope: activePauseHold.isRoot && childIssues.length === 0 ? "leaf" : "subtree",
                     pending: executeTreeControl.isPending && executeTreeControl.variables?.mode === "resume",
