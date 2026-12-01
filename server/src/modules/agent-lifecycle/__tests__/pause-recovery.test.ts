@@ -122,19 +122,19 @@ const support = await getEmbeddedPostgresTestSupport();
 
 describe("safe pending Stop diagnostics", () => {
   it.each(["pausing", "terminating", "cleaning_up"] as const)("describes %s blockers without exposing private detail", phase => {
-    expect(lifecyclePendingMessage({ stage: "host", phase }, "environment_lease_release_deferred:private-credential"))
+    expect(lifecyclePendingMessage({ phase }, "environment_lease_release_deferred:private-credential"))
       .toContain("deferred environment release");
-    expect(lifecyclePendingMessage({ stage: "host", phase }, "environment_lease_release_deferred:private-credential"))
+    expect(lifecyclePendingMessage({ phase }, "environment_lease_release_deferred:private-credential"))
       .not.toContain("private-credential");
   });
 
   it.each(["unknown-private-value", "toString", "__proto__"])("uses safe fallback text for %s", reason => {
-    const message = lifecyclePendingMessage({ stage: "host", phase: "pausing" }, reason);
+    const message = lifecyclePendingMessage({ phase: "pausing" }, reason);
     expect(message).toContain("execution cleanup to be confirmed");
     expect(message).not.toContain(reason);
   });
 
   it.each(["preparing", "verifying", "resuming"] as const)("does not label normal %s work as a Stop failure", phase => {
-    expect(lifecyclePendingMessage({ stage: "host", phase }, "host_step_pending")).toBeNull();
+    expect(lifecyclePendingMessage({ phase }, "host_step_pending")).toBeNull();
   });
 });

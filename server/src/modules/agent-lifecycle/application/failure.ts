@@ -48,7 +48,7 @@ const stopPendingReasons = {
   plugin_step_pending: "a required plugin Stop step to complete",
 } as const;
 
-export function lifecyclePendingMessage(context: LifecycleFailure, pendingReason: string): string | null {
+export function lifecyclePendingMessage(context: Pick<LifecycleFailure, "phase">, pendingReason: string): string | null {
   if (!["pausing", "terminating", "cleaning_up"].includes(context.phase ?? "")) return null;
   const code = pendingReason.split(":", 1)[0];
   const reason = Object.hasOwn(stopPendingReasons, code)
