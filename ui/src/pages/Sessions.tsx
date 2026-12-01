@@ -4,8 +4,7 @@ import { useSidebar } from "@/context/SidebarContext";
 import { sessionsLocationState, useSessions } from "@/hooks/useSessions";
 import { useLocation, useNavigate, useParams } from "@/lib/router";
 import { readIssueDetailBreadcrumb } from "@/lib/issueDetailBreadcrumb";
-import { TaskDetailSurface } from "./IssueDetail";
-import { SessionPanes } from "@/components/sessions/SessionPanes";
+import { SessionPanes, SessionTaskDetail } from "@/components/sessions/SessionPanes";
 import {
   SessionsBoard,
   SessionsList,
@@ -38,7 +37,7 @@ export function Sessions() {
     if (missingSource) navigate({ pathname: location.pathname, search: location.search, hash: location.hash }, { replace: true, state: sessionsLocationState(state.url.search) });
   }, [missingSource, navigate, location.pathname, location.search, location.hash, state.url.search]);
 
-  if (isMobile && issueId) return <TaskDetailSurface key={issueId} />;
+  if (isMobile && issueId) return <SessionTaskDetail key={issueId} />;
   if (state.url.view === "board" && !issueId) {
     return (
       <div className="-mx-4 flex h-full min-h-0 flex-col md:-mx-6">

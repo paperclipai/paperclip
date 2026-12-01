@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowUp, CircleAlert, Inbox, PenLine, Plus, X } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
@@ -24,7 +24,13 @@ import {
 } from "@/lib/session-panes";
 import { pickDefaultSessionAgent } from "@/lib/sessions";
 import { cn } from "@/lib/utils";
-import { TaskDetailSurface } from "@/pages/IssueDetail";
+import { PaperclipLoading } from "@/components/AnimatedPaperclipIcon";
+
+const TaskDetailSurface = lazy(() => import("@/pages/IssueDetail").then((module) => ({ default: module.TaskDetailSurface })));
+
+export function SessionTaskDetail(props: ComponentProps<typeof TaskDetailSurface>) {
+  return <Suspense fallback={<PaperclipLoading />}><TaskDetailSurface {...props} /></Suspense>;
+}
 
 type SessionsState = ReturnType<typeof useSessions>;
 
@@ -205,7 +211,7 @@ export function SessionPanes({ routeRef, state, emptyState }: { routeRef: string
         onStarted={(ref) => { sessionPanesStore.update((current) => settlePane(current, pane.id, ref)); if (focused) goTo(ref); }} />;
     }
     if (!pane.ref) return emptyState;
-    return multi ? <TaskDetailSurface key={pane.ref} issueRef={pane.ref} /> : <TaskDetailSurface key={pane.ref} />;
+    return multi ? <SessionTaskDetail key={pane.ref} issueRef={pane.ref} /> : <SessionTaskDetail key={pane.ref} />;
   };
 
   if (!multi) return <>{render(panes.panes[0]!)}</>;
