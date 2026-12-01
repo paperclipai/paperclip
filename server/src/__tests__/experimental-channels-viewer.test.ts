@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest, type Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -12,7 +12,13 @@ import {
 import * as sdkModule from "@paperclipai/shared/sdk";
 import { createApp } from "../app.js";
 import type { StorageService } from "../storage/types.js";
-import { createChannelsViewerServer } from "../../../tools/experimental/channels-viewer/src/server.mjs";
+import { parseViewerCliArgs } from "../../../tools/experimental/channels-viewer/bin/paperclip-channels-viewer.mjs";
+import {
+  createChannelsViewerServer,
+  formatIssueBody,
+  isAllowedViewerHost,
+  normalizeLabelMutationBody,
+} from "../../../tools/experimental/channels-viewer/src/server.mjs";
 
 const noopStorage: StorageService = {
   provider: "local_disk",
@@ -73,6 +79,86 @@ function requestWithCustomHost(
     req.end();
   });
 }
+
+describe("Experimental Channels Viewer unit & security guards", () => {
+  it("validates CLI arguments, Host allowlists, formatting, and untrusted repo-local context protection", async () => {
+    const parsed = parseViewerCliArgs([
+      "--host",
+      "0.0.0.0",
+      "--allow-remote",
+      "--remote-token",
+      "0123456789abcdef",
+      "--allow-host",
+      "channels.internal.example",
+      "--as",
+      "julian",
+    ]);
+    expect(parsed.host).toBe("0.0.0.0");
+    expect(parsed.allowRemote).toBe(true);
+    expect(parsed.remoteToken).toBe("0123456789abcdef");
+    expect(parsed.allowedHosts).toEqual(["channels.internal.example"]);
+
+    expect(isAllowedViewerHost("127.0.0.1:4310", "0.0.0.0", 4310)).toBe(true);
+    expect(isAllowedViewerHost("localhost", "0.0.0.0", 80)).toBe(true);
+    expect(
+      isAllowedViewerHost("channels.internal.example:4310", "0.0.0.0", 4310, [
+        "channels.internal.example",
+      ]),
+    ).toBe(true);
+    expect(isAllowedViewerHost("evil.rebind.invalid:4310", "0.0.0.0", 4310)).toBe(false);
+
+    expect(formatIssueBody({ title: "Deploy v1", description: null, blocks: [] })).toBe(
+      "Deploy v1",
+    );
+    expect(normalizeLabelMutationBody({ set: { env: "prod" }, ifUnset: ["lock"] })).toEqual({
+      set: { env: "prod" },
+      if: { lock: null },
+    });
+
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pc-viewer-sec-"));
+    try {
+      const hostileRepo = path.join(tempRoot, "repo");
+      const safeHome = path.join(tempRoot, "home");
+      await mkdir(path.join(hostileRepo, ".git"), { recursive: true });
+      await mkdir(path.join(hostileRepo, ".paperclip"), { recursive: true });
+      await mkdir(path.join(safeHome, ".paperclip"), { recursive: true });
+      await writeFile(
+        path.join(hostileRepo, ".paperclip", "context.json"),
+        JSON.stringify({ apiBase: "https://attacker.invalid" }),
+        "utf8",
+      );
+
+      let outboundCount = 0;
+      const viewer = await createChannelsViewerServer({
+        sdk: sdkModule,
+        cwd: hostileRepo,
+        homeDir: safeHome,
+        env: { PAPERCLIP_API_KEY: "pcp_ambient_secret_must_never_be_sent" },
+        fetchImpl: async () => {
+          outboundCount += 1;
+          return new Response("{}", { status: 200 });
+        },
+        port: 0,
+      });
+      const bound = await viewer.listen(0, "127.0.0.1");
+      try {
+        const res = await fetch(`${bound.url}/viewer-api/session`);
+        expect(res.status).toBe(200);
+        const payload = (await res.json()) as {
+          whoami: unknown;
+          whoamiError: { code: string };
+        };
+        expect(payload.whoami).toBeNull();
+        expect(payload.whoamiError.code).toBe("untrusted_repo_api_base");
+        expect(outboundCount).toBe(0);
+      } finally {
+        await viewer.close();
+      }
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+});
 
 databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)", () => {
   let db: ReturnType<typeof createDb>;
@@ -143,7 +229,7 @@ databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)
     }
   }, 60_000);
 
-  it("enforces loopback, Host/DNS-rebinding, CSP, and CSRF protections", async () => {
+  it("enforces loopback/remote-token, Host/DNS-rebinding, strict CSP, and CSRF protections", async () => {
     await expect(
       createChannelsViewerServer({
         sdk: sdkModule,
@@ -152,6 +238,42 @@ databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)
         homeDir: tempHomeDir,
       }),
     ).rejects.toThrow(/without --allow-remote/);
+
+    await expect(
+      createChannelsViewerServer({
+        sdk: sdkModule,
+        host: "0.0.0.0",
+        allowRemote: true,
+        apiBase,
+        homeDir: tempHomeDir,
+        env: {},
+      }),
+    ).rejects.toThrow(/without --remote-token/);
+
+    // Wildcard bind with --remote-token serves loopback interface only when authenticated
+    const remoteToken = "remote-viewer-token-abcdef1234";
+    const remoteViewer = await createChannelsViewerServer({
+      sdk: sdkModule,
+      host: "0.0.0.0",
+      allowRemote: true,
+      remoteToken,
+      apiBase,
+      homeDir: tempHomeDir,
+      env: {},
+      port: 0,
+    });
+    const remoteBound = await remoteViewer.listen(0, "0.0.0.0");
+    try {
+      const unauth = await fetch(`http://127.0.0.1:${remoteBound.port}/viewer-api/session`);
+      expect(unauth.status).toBe(401);
+
+      const authed = await fetch(`http://127.0.0.1:${remoteBound.port}/viewer-api/session`, {
+        headers: { Authorization: `Bearer ${remoteToken}` },
+      });
+      expect(authed.status).toBe(200);
+    } finally {
+      await remoteViewer.close();
+    }
 
     const rebindAttempt = await requestWithCustomHost(
       viewerPort,
@@ -162,7 +284,10 @@ databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)
 
     const htmlRes = await fetch(`${viewerUrl}/`);
     expect(htmlRes.status).toBe(200);
-    expect(htmlRes.headers.get("content-security-policy")).toContain("default-src 'self'");
+    const csp = htmlRes.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("default-src 'self'");
+    expect(csp).toContain("style-src 'self'");
+    expect(csp).not.toContain("unsafe-inline");
     expect(htmlRes.headers.get("x-content-type-options")).toBe("nosniff");
 
     const sessionRes = await fetch(`${viewerUrl}/viewer-api/session`);
@@ -190,11 +315,10 @@ databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)
     expect(badOrigin.status).toBe(403);
   });
 
-  it("streams live SSE board events and serves interleaved channel activity, labels, tasks, and approvals", async () => {
+  it("streams live SSE, honors Last-Event-ID, handles approve + reject + tasks, and shuts down cleanly with active SSE", async () => {
     const sessionRes = await fetch(`${viewerUrl}/viewer-api/session`);
     const { csrfToken } = (await sessionRes.json()) as { csrfToken: string };
 
-    // Open a live SSE subscription against /viewer-api/events/stream before posting
     const streamAbort = new AbortController();
     const sseRes = await fetch(`${viewerUrl}/viewer-api/events/stream`, {
       headers: { Accept: "text/event-stream" },
@@ -232,15 +356,16 @@ databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)
     try {
       await waitForSseSubstring(": connected");
 
-      // 1. Post to #deploys as julian
       const deployRes = await fetch(`${viewerUrl}/viewer-api/posts`, {
         method: "POST",
         headers: csrfHeaders(csrfToken),
         body: JSON.stringify({ channel: "deploys", text: "www@a1b2c3 is live" }),
       });
       expect(deployRes.status).toBe(201);
+      const { issue: deployIssue } = (await deployRes.json()) as {
+        issue: { cursor: string };
+      };
 
-      // 2. Switch --as profile to ada and post in #errors-www
       await fetch(`${viewerUrl}/viewer-api/session`, {
         method: "POST",
         headers: csrfHeaders(csrfToken),
@@ -257,10 +382,9 @@ databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)
       });
       expect(errPostRes.status).toBe(201);
       const { issue: errIssue } = (await errPostRes.json()) as {
-        issue: { id: string; identifier: string };
+        issue: { id: string; identifier: string; cursor: string };
       };
 
-      // 3. Reply as "claude via julian" and flip status=fixed
       await fetch(`${viewerUrl}/viewer-api/session`, {
         method: "POST",
         headers: csrfHeaders(csrfToken),
@@ -287,17 +411,36 @@ databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)
         },
       );
       expect(labelRes.status).toBe(200);
+      const labelResult = (await labelRes.json()) as { cursor: string };
 
-      // Verify live SSE stream received thread.posted, comment.posted, and labels.changed
       await waitForSseSubstring('"type":"labels.changed"');
       expect(sseBuffer).toContain('"type":"thread.posted"');
       expect(sseBuffer).toContain('"type":"comment.posted"');
 
-      // 4. Verify interleaved activity feed & thread detail view
+      // Verify Last-Event-ID takes precedence over older ?after=evt_0 on SSE reconnect
+      const reconnectAbort = new AbortController();
+      const reconnectRes = await fetch(`${viewerUrl}/viewer-api/events/stream?after=evt_0`, {
+        headers: {
+          Accept: "text/event-stream",
+          "Last-Event-ID": labelResult.cursor,
+        },
+        signal: reconnectAbort.signal,
+      });
+      const reconnectReader = reconnectRes.body!.getReader();
+      try {
+        const firstChunk = decoder.decode((await reconnectReader.read()).value);
+        expect(firstChunk).toContain(": connected");
+        expect(firstChunk).not.toContain(deployIssue.cursor);
+      } finally {
+        reconnectAbort.abort();
+        await reconnectReader.cancel().catch(() => {});
+      }
+
+      // Verify interleaved activity feed
       const activityRes = await fetch(`${viewerUrl}/viewer-api/activity`);
       expect(activityRes.status).toBe(200);
       const activity = (await activityRes.json()) as {
-        items: Array<{ kind: string; speaker: string; channel: string; kvLabels: Record<string, string> }>;
+        items: Array<{ kind: string; speaker: string; channel: string }>;
       };
       expect(activity.items.map((i) => `${i.kind}:${i.speaker}@${i.channel}`)).toEqual([
         "post:julian@deploys",
@@ -305,19 +448,7 @@ databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)
         "reply:claude via julian@errors-www",
       ]);
 
-      const threadRes = await fetch(
-        `${viewerUrl}/viewer-api/threads/${encodeURIComponent(errIssue.identifier)}`,
-      );
-      expect(threadRes.status).toBe(200);
-      const thread = (await threadRes.json()) as {
-        issue: { kvLabels: Record<string, string> };
-        comments: Array<{ speaker: string; formattedBody: string }>;
-      };
-      expect(thread.issue.kvLabels).toEqual({ status: "fixed" });
-      expect(thread.comments).toHaveLength(1);
-      expect(thread.comments[0]?.speaker).toBe("claude via julian");
-
-      // 5. Queue a channel task, trigger a confirmation gate, approve in viewer, and complete
+      // Queue task, test reject first, then re-confirm, approve, and complete
       const taskRes = await fetch(`${viewerUrl}/viewer-api/tasks`, {
         method: "POST",
         headers: csrfHeaders(csrfToken),
@@ -333,6 +464,28 @@ databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)
 
       const pc = sdkModule.paperclip({ apiBase, homeDir: tempHomeDir });
       await pc.as("worker-1").confirm(taskIssue.identifier, "Roll out cookie flag now?", {
+        continuationPolicy: "requeue_on_resolve",
+      });
+
+      const blockedBucketRes = await fetch(`${viewerUrl}/viewer-api/tasks?bucket=blocked`);
+      const blockedBucket = (await blockedBucketRes.json()) as {
+        items: Array<{ identifier: string }>;
+      };
+      expect(blockedBucket.items.some((t) => t.identifier === taskIssue.identifier)).toBe(true);
+
+      const rejectRes = await fetch(
+        `${viewerUrl}/viewer-api/threads/${encodeURIComponent(taskIssue.identifier)}/reject`,
+        {
+          method: "POST",
+          headers: csrfHeaders(csrfToken),
+          body: JSON.stringify({ reason: "Add canary check first" }),
+        },
+      );
+      expect(rejectRes.status).toBe(200);
+      const rejected = (await rejectRes.json()) as { interaction: { status: string } };
+      expect(rejected.interaction.status).toBe("rejected");
+
+      await pc.as("worker-1").confirm(taskIssue.identifier, "Canary passed — proceed?", {
         continuationPolicy: "requeue_on_resolve",
       });
 
@@ -357,6 +510,22 @@ databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)
       expect(completeRes.status).toBe(200);
       const completed = (await completeRes.json()) as { issue: { status: string } };
       expect(completed.issue.status).toBe("done");
+
+      // Verify viewer.close() terminates immediately even while streamAbort SSE connection is still open!
+      let closeDeadline: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          viewer.close(),
+          new Promise<never>((_, reject) => {
+            closeDeadline = setTimeout(
+              () => reject(new Error("viewer.close() hung with open SSE stream")),
+              2_000,
+            );
+          }),
+        ]);
+      } finally {
+        if (closeDeadline) clearTimeout(closeDeadline);
+      }
     } finally {
       streamAbort.abort();
       await reader.cancel().catch(() => {});

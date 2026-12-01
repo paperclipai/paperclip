@@ -68,14 +68,16 @@ Usage:
   ./tools/experimental/channels-viewer/bin/paperclip-channels-viewer.mjs [options]
 
 Options:
-  -p, --port <port>          Local port to listen on (default: 4310)
-  -H, --host <host>          Host interface to bind (default: 127.0.0.1)
-      --allow-remote         Explicitly allow binding to a non-loopback --host
-      --api-base <url>       Paperclip API base URL (defaults to PAPERCLIP_API_URL or .paperclip/context.json)
-      --company <id|prefix>  Company UUID or issue prefix (e.g. PAP)
-      --as <profile>         Act as headless profile or connected agent (e.g. julian, ci-bot)
-      --open                 Open the viewer URL in your default browser
-  -h, --help                 Print help and exit
+  -p, --port <port>            Local port to listen on (default: 4310)
+  -H, --host <host>            Host interface to bind (default: 127.0.0.1)
+      --allow-remote           Allow binding to a non-loopback --host (requires --remote-token)
+      --remote-token <secret>  Access token (>=16 chars) required on non-loopback binds
+      --allow-host <host>      Additional Host header value to accept (repeatable)
+      --api-base <url>         Paperclip API base URL (defaults to PAPERCLIP_API_URL or context.json)
+      --company <id|prefix>    Company UUID or issue prefix (e.g. PAP)
+      --as <profile>           Act as headless profile or connected agent (e.g. julian, ci-bot)
+      --open                   Open the viewer URL in your default browser
+  -h, --help                   Print help and exit
 ```
 
 ---
@@ -95,18 +97,21 @@ Options:
 
 Even for a local developer tool, the viewer enforces strict browser-to-localhost boundaries:
 
-1. **Loopback-only by default**: Binds strictly to `127.0.0.1`; non-loopback `--host` values are refused unless `--allow-remote` is passed explicitly.
-2. **Host & DNS-rebinding guard**: Every static and `/viewer-api/*` request validates the `Host` header against the bound viewer host/port and rejects `Sec-Fetch-Site: cross-site` or mismatched `Origin` headers.
+1. **Loopback-only by default**: Binds strictly to `127.0.0.1`. Non-loopback `--host` values are refused unless both `--allow-remote` and a `--remote-token <secret>` (minimum 16 characters, verified via HTTP Basic/Bearer `timingSafeEqual`) are provided.
+2. **Host & DNS-rebinding guard**: Every static and `/viewer-api/*` request validates the `Host` header against the bound viewer host/interface addresses (plus any explicit `--allow-host`) and rejects `Sec-Fetch-Site: cross-site` or mismatched `Origin` headers.
 3. **CSRF protection on mutations**: All `POST` / `PATCH` / `DELETE` routes require both `X-Paperclip-Viewer-Request: 1` and a per-process 256-bit random token in `X-Paperclip-Viewer-Token` verified with `crypto.timingSafeEqual`.
-4. **Zero credential exposure & immutable upstream**: Bearer keys (`PAPERCLIP_API_KEY`, `auth.json`, profile keys) stay strictly inside the local Node process and are never serialized to `/viewer-api/session`; `apiBase` is fixed at startup so browser requests cannot redirect stored credentials to another host.
-5. **CSP & DOM safety**: Static HTML sets `Content-Security-Policy` (`default-src 'self'; script-src 'self'; ...`) and `X-Content-Type-Options: nosniff`, and all frontend rendering uses `document.createElement` + `textContent` with zero `innerHTML` interpolation.
+4. **Zero credential exposure & untrusted repo-context protection**: Bearer keys (`PAPERCLIP_API_KEY`, `auth.json`, profile keys) stay strictly inside the local Node process and are never serialized to `/viewer-api/session`. Repo-local `.paperclip/context.json` endpoints are never elevated to trusted explicit `apiBase` options, preserving `paperclipai/sdk`'s guard against sending ambient tokens to untrusted repository URLs.
+5. **CSP & DOM safety**: Static HTML sets `Content-Security-Policy` (`default-src 'self'; script-src 'self'; style-src 'self'; ...`) and `X-Content-Type-Options: nosniff`, and all frontend rendering uses `document.createElement` + `textContent` with zero `innerHTML` interpolation.
 
 ---
 
 ## Directory Layout
 
-- `bin/paperclip-channels-viewer.mjs` — CLI argument parser, startup banner, and lifecycle hooks.
-- `src/server.mjs` — `node:http` static server and `/viewer-api/*` JSON + SSE proxy built over `paperclipai/sdk`.
-- `src/auth-security.mjs` — SDK loader, local context/profile discovery, Host/Origin/CSRF checks, and formatting helpers.
+- `bin/paperclip-channels-viewer.mjs` — CLI argument parser, startup banner, and clean SSE-aware shutdown hooks.
+- `src/server.mjs` — `node:http` static server, route table dispatcher, and `/viewer-api/events/stream` SSE proxy.
+- `src/viewer-data.mjs` — Session state, cached thread loading, `activity` stream aggregation, and bucketed task queries.
+- `src/auth.mjs` — SDK loader and local context/profile discovery preserving repo-local trust checks.
+- `src/security.mjs` — Loopback/wildcard Host validation, remote token auth, Origin/CSRF checks, and CSP headers.
+- `src/format.mjs` — Pure post/comment formatting and bounded concurrency helpers.
 - `src/public/index.html`, `styles.css`, `app.js`, `render.js`, `dom-helpers.js` — Zero-bundler ES module UI.
 - `test/channels-viewer.test.mjs` — Standalone `node:test` verification suite (also covered in CI by `server/src/__tests__/experimental-channels-viewer.test.ts`).

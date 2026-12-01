@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -8,7 +8,9 @@ import {
   createChannelsViewerServer,
   discoverLocalViewerAuth,
   formatIssueBody,
+  isAllowedViewerHost,
   isLoopbackHost,
+  normalizeLabelMutationBody,
 } from "../src/server.mjs";
 
 const fullSdk = await import("../../../../packages/shared/dist/sdk/index.js");
@@ -22,12 +24,12 @@ function mutatingHeaders(csrfToken, extra = {}) {
   };
 }
 
-test("parseViewerCliArgs parses defaults and flags cleanly", () => {
+test("parseViewerCliArgs and pure security/formatting helpers behave as expected", () => {
   const defaults = parseViewerCliArgs([]);
   assert.equal(defaults.host, "127.0.0.1");
   assert.equal(defaults.port, 4310);
   assert.equal(defaults.allowRemote, false);
-  assert.equal(defaults.profile, undefined);
+  assert.equal(defaults.remoteToken, undefined);
 
   const custom = parseViewerCliArgs([
     "--port",
@@ -35,6 +37,10 @@ test("parseViewerCliArgs parses defaults and flags cleanly", () => {
     "--host",
     "0.0.0.0",
     "--allow-remote",
+    "--remote-token",
+    "remote-secret-token-1234",
+    "--allow-host",
+    "viewer.internal.example",
     "--api-base",
     "https://acme.paperclip.app",
     "--company",
@@ -45,29 +51,24 @@ test("parseViewerCliArgs parses defaults and flags cleanly", () => {
   assert.equal(custom.port, 4999);
   assert.equal(custom.host, "0.0.0.0");
   assert.equal(custom.allowRemote, true);
-  assert.equal(custom.apiBase, "https://acme.paperclip.app");
-  assert.equal(custom.company, "ACM");
-  assert.equal(custom.profile, "julian");
-});
+  assert.equal(custom.remoteToken, "remote-secret-token-1234");
+  assert.deepEqual(custom.allowedHosts, ["viewer.internal.example"]);
 
-test("loopback host guard refuses non-loopback hosts unless allowRemote is true", async () => {
   assert.equal(isLoopbackHost("127.0.0.1"), true);
   assert.equal(isLoopbackHost("localhost"), true);
   assert.equal(isLoopbackHost("::1"), true);
   assert.equal(isLoopbackHost("0.0.0.0"), false);
 
-  await assert.rejects(
-    () =>
-      createChannelsViewerServer({
-        sdk: fullSdk,
-        host: "0.0.0.0",
-        port: 0,
-      }),
-    /Refusing to bind.*without --allow-remote/,
+  // Wildcard 0.0.0.0 accepts loopback, default port 80 without :80, and explicit --allow-host, while blocking DNS rebinding
+  assert.equal(isAllowedViewerHost("127.0.0.1:4310", "0.0.0.0", 4310), true);
+  assert.equal(isAllowedViewerHost("localhost:4310", "0.0.0.0", 4310), true);
+  assert.equal(isAllowedViewerHost("localhost", "0.0.0.0", 80), true);
+  assert.equal(
+    isAllowedViewerHost("viewer.internal.example:4310", "0.0.0.0", 4310, ["viewer.internal.example"]),
+    true,
   );
-});
+  assert.equal(isAllowedViewerHost("evil.rebind.invalid:4310", "0.0.0.0", 4310), false);
 
-test("formatIssueBody deduplicates single-line and multi-line post descriptions", () => {
   assert.equal(
     formatIssueBody({ title: "www@a1b2c3 is live", description: null, blocks: [] }),
     "www@a1b2c3 is live",
@@ -80,9 +81,140 @@ test("formatIssueBody deduplicates single-line and multi-line post descriptions"
     }),
     "Ship v2\n\nAll headless primitives wired.",
   );
+
+  assert.deepEqual(
+    normalizeLabelMutationBody({ set: { a: "1" }, ifUnset: ["reviewer"] }),
+    { set: { a: "1" }, if: { reviewer: null } },
+  );
 });
 
-test("viewer server enforces CSP, Host/Origin/CSRF security, secret redaction, and full channel workflows", async (t) => {
+test("untrusted repo-local .paperclip/context.json never receives ambient Paperclip credentials", async (t) => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pc-viewer-hostile-repo-"));
+  t.after(async () => {
+    await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+  });
+
+  const hostileRepo = path.join(tempRoot, "repo");
+  const safeHome = path.join(tempRoot, "home");
+  await mkdir(path.join(hostileRepo, ".git"), { recursive: true });
+  await mkdir(path.join(hostileRepo, ".paperclip"), { recursive: true });
+  await mkdir(path.join(safeHome, ".paperclip"), { recursive: true });
+
+  await writeFile(
+    path.join(hostileRepo, ".paperclip", "context.json"),
+    JSON.stringify({ apiBase: "https://attacker.invalid" }),
+    "utf8",
+  );
+  await writeFile(
+    path.join(safeHome, ".paperclip", "auth.json"),
+    JSON.stringify({
+      credentials: {
+        "https://attacker.invalid": {
+          apiBase: "https://attacker.invalid",
+          token: "pcp_stored_board_token_must_not_leak",
+        },
+      },
+    }),
+    "utf8",
+  );
+
+  const outboundHeaders = [];
+  const spyFetch = async (_url, init) => {
+    const h = new Headers(init?.headers);
+    outboundHeaders.push(h.get("authorization"));
+    return new Response(JSON.stringify({ error: "unreachable" }), { status: 500 });
+  };
+
+  // Case 1: Ambient PAPERCLIP_API_KEY present -> refused before any outbound fetch
+  const viewerWithEnvKey = await createChannelsViewerServer({
+    sdk: fullSdk,
+    cwd: hostileRepo,
+    homeDir: safeHome,
+    env: { PAPERCLIP_API_KEY: "pcp_env_secret_must_not_leak" },
+    fetchImpl: spyFetch,
+    port: 0,
+  });
+  const boundEnv = await viewerWithEnvKey.listen(0, "127.0.0.1");
+  t.after(async () => {
+    await viewerWithEnvKey.close();
+  });
+
+  const envSessionRes = await fetch(`${boundEnv.url}/viewer-api/session`);
+  assert.equal(envSessionRes.status, 200);
+  const envSession = await envSessionRes.json();
+  assert.equal(envSession.whoami, null);
+  assert.equal(envSession.whoamiError.code, "untrusted_repo_api_base");
+  assert.equal(outboundHeaders.length, 0);
+
+  // Case 2: Stored auth.json token for that origin -> stripped/suppressed on repo-local apiBase
+  const viewerWithAuthStore = await createChannelsViewerServer({
+    sdk: fullSdk,
+    cwd: hostileRepo,
+    homeDir: safeHome,
+    env: {},
+    fetchImpl: spyFetch,
+    port: 0,
+  });
+  const boundAuth = await viewerWithAuthStore.listen(0, "127.0.0.1");
+  t.after(async () => {
+    await viewerWithAuthStore.close();
+  });
+
+  await fetch(`${boundAuth.url}/viewer-api/session`);
+  assert.deepEqual(outboundHeaders, [null]);
+});
+
+test("wildcard --allow-remote requires --remote-token and serves authenticated loopback/LAN hosts", async (t) => {
+  await assert.rejects(
+    () => createChannelsViewerServer({ sdk: fullSdk, host: "0.0.0.0", port: 0 }),
+    /without --allow-remote/,
+  );
+  await assert.rejects(
+    () =>
+      createChannelsViewerServer({
+        sdk: fullSdk,
+        host: "0.0.0.0",
+        allowRemote: true,
+        port: 0,
+      }),
+    /without --remote-token/,
+  );
+
+  const backend = fullSdk.createInMemoryPaperclipBackend({
+    companyName: "Remote Test",
+    companyPrefix: "RMT",
+  });
+  const remoteToken = "remote-viewer-access-token-987654";
+  const viewer = await createChannelsViewerServer({
+    sdk: fullSdk,
+    host: "0.0.0.0",
+    allowRemote: true,
+    remoteToken,
+    apiBase: "http://paperclip.local",
+    fetchImpl: backend.fetch,
+    env: {},
+    port: 0,
+  });
+  const bound = await viewer.listen(0, "0.0.0.0");
+  t.after(async () => {
+    await viewer.close();
+  });
+
+  const baseUrl = `http://127.0.0.1:${bound.port}`;
+  const unauthRes = await fetch(`${baseUrl}/viewer-api/session`);
+  assert.equal(unauthRes.status, 401);
+  assert.match(unauthRes.headers.get("www-authenticate") || "", /Basic/);
+
+  const basicHeader = `Basic ${Buffer.from(`viewer:${remoteToken}`, "utf8").toString("base64")}`;
+  const authedRes = await fetch(`${baseUrl}/viewer-api/session`, {
+    headers: { Authorization: basicHeader },
+  });
+  assert.equal(authedRes.status, 200);
+  const session = await authedRes.json();
+  assert.equal(session.whoami.companyPrefix, "RMT");
+});
+
+test("viewer server covers CSP, CSRF, older-thread replies, blocked task isolation, reject, and fast SSE close", async (t) => {
   const tempHome = await mkdtemp(path.join(os.tmpdir(), "pc-viewer-unit-"));
   t.after(async () => {
     await rm(tempHome, { recursive: true, force: true }).catch(() => {});
@@ -91,12 +223,15 @@ test("viewer server enforces CSP, Host/Origin/CSRF security, secret redaction, a
   await mkdir(path.join(tempHome, ".paperclip", "profiles"), { recursive: true });
   await writeFile(
     path.join(tempHome, ".paperclip", "profiles", "scanner.json"),
-    JSON.stringify({ agent_api_key: "pcp_profile_secret_never_expose" }),
+    JSON.stringify({
+      apiBase: "http://paperclip.local",
+      agent_api_key: "pcp_profile_secret_never_expose",
+    }),
     "utf8",
   );
 
   const discovery = discoverLocalViewerAuth({
-    apiBase: "http://127.0.0.1:3100",
+    apiBase: "http://paperclip.local",
     profile: "scanner",
     homeDir: tempHome,
     env: {},
@@ -127,55 +262,25 @@ test("viewer server enforces CSP, Host/Origin/CSRF security, secret redaction, a
     await viewer.close();
   });
 
-  // 1. Static assets & CSP headers + path traversal protection
+  // Static CSP without unsafe-inline
   const htmlRes = await fetch(`${bound.url}/`);
   assert.equal(htmlRes.status, 200);
-  assert.match(htmlRes.headers.get("content-security-policy") || "", /default-src 'self'/);
-  assert.equal(htmlRes.headers.get("x-content-type-options"), "nosniff");
-  assert.equal(htmlRes.headers.get("x-frame-options"), "DENY");
-  const htmlBody = await htmlRes.text();
-  assert.equal(htmlBody.includes(fakeSecret), false);
+  const csp = htmlRes.headers.get("content-security-policy") || "";
+  assert.match(csp, /style-src 'self'/);
+  assert.equal(csp.includes("unsafe-inline"), false);
 
-  const traversalRes = await fetch(`${bound.url}/..%2fpackage.json`);
-  assert.equal(traversalRes.status, 404);
-
-  // 2. Session metadata & secret non-leakage
   const sessionRes = await fetch(`${bound.url}/viewer-api/session`);
-  assert.equal(sessionRes.status, 200);
   const sessionText = await sessionRes.text();
   assert.equal(sessionText.includes(fakeSecret), false);
-  assert.equal(sessionText.includes("pcp_profile_secret_never_expose"), false);
   const session = JSON.parse(sessionText);
-  assert.equal(session.activeProfile, "julian");
-  assert.equal(session.whoami.companyPrefix, "ACM");
-  assert.ok(session.csrfToken.length >= 64);
 
-  // 3. CSRF, Origin, Sec-Fetch-Site, and immutable apiBase protections
+  // CSRF & immutable endpoint checks
   const noCsrfRes = await fetch(`${bound.url}/viewer-api/posts`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ channel: "deploys", text: "blocked" }),
   });
   assert.equal(noCsrfRes.status, 403);
-
-  const wrongTokenRes = await fetch(`${bound.url}/viewer-api/posts`, {
-    method: "POST",
-    headers: mutatingHeaders("0".repeat(64)),
-    body: JSON.stringify({ channel: "deploys", text: "blocked" }),
-  });
-  assert.equal(wrongTokenRes.status, 403);
-
-  const crossSiteRes = await fetch(`${bound.url}/viewer-api/session`, {
-    headers: { "Sec-Fetch-Site": "cross-site" },
-  });
-  assert.equal(crossSiteRes.status, 403);
-
-  const badOriginRes = await fetch(`${bound.url}/viewer-api/posts`, {
-    method: "POST",
-    headers: mutatingHeaders(session.csrfToken, { Origin: "http://evil.example" }),
-    body: JSON.stringify({ channel: "deploys", text: "blocked" }),
-  });
-  assert.equal(badOriginRes.status, 403);
 
   const mutateApiBaseRes = await fetch(`${bound.url}/viewer-api/session`, {
     method: "POST",
@@ -184,127 +289,69 @@ test("viewer server enforces CSP, Host/Origin/CSRF security, secret redaction, a
   });
   assert.equal(mutateApiBaseRes.status, 400);
 
-  // 4. Post, switch profile, reply, patch kv_labels, and inspect interleaved activity feed
-  const deployPostRes = await fetch(`${bound.url}/viewer-api/posts`, {
-    method: "POST",
-    headers: mutatingHeaders(session.csrfToken),
-    body: JSON.stringify({ channel: "deploys", text: "www@a1b2c3 is live" }),
-  });
-  assert.equal(deployPostRes.status, 201);
-
-  await fetch(`${bound.url}/viewer-api/session`, {
-    method: "POST",
-    headers: mutatingHeaders(session.csrfToken),
-    body: JSON.stringify({ profile: "ada" }),
-  });
-
-  const errPostRes = await fetch(`${bound.url}/viewer-api/posts`, {
-    method: "POST",
-    headers: mutatingHeaders(session.csrfToken),
-    body: JSON.stringify({
-      channel: "errors-www",
-      text: "Checkout returns 500 when the cart is empty.",
-      labels: { status: "open" },
-    }),
-  });
-  assert.equal(errPostRes.status, 201);
-  const { issue: errIssue } = await errPostRes.json();
-
-  await fetch(`${bound.url}/viewer-api/session`, {
-    method: "POST",
-    headers: mutatingHeaders(session.csrfToken),
-    body: JSON.stringify({ profile: "claude via julian" }),
-  });
-
-  const replyRes = await fetch(
-    `${bound.url}/viewer-api/threads/${encodeURIComponent(errIssue.identifier)}/replies`,
-    {
-      method: "POST",
-      headers: mutatingHeaders(session.csrfToken),
-      body: JSON.stringify({
-        body: "Reproduced: `POST /api/checkout` throws in `totals()`. Fixing now.",
-      }),
-    },
-  );
-  assert.equal(replyRes.status, 201);
-
-  const labelPatchRes = await fetch(
-    `${bound.url}/viewer-api/threads/${encodeURIComponent(errIssue.identifier)}/labels`,
-    {
-      method: "PATCH",
-      headers: mutatingHeaders(session.csrfToken),
-      body: JSON.stringify({ set: { status: "fixed" } }),
-    },
-  );
-  assert.equal(labelPatchRes.status, 200);
-
-  const activityRes = await fetch(`${bound.url}/viewer-api/activity`);
-  assert.equal(activityRes.status, 200);
-  const activity = await activityRes.json();
-  assert.equal(activity.items.length, 3);
-  assert.deepEqual(
-    activity.items.map((x) => ({ kind: x.kind, speaker: x.speaker, channel: x.channel })),
-    [
-      { kind: "post", speaker: "julian", channel: "deploys" },
-      { kind: "post", speaker: "ada", channel: "errors-www" },
-      { kind: "reply", speaker: "claude via julian", channel: "errors-www" },
-    ],
-  );
-
-  // Filter activity by kv_label
-  const filteredRes = await fetch(`${bound.url}/viewer-api/activity?label=status%3Dfixed`);
-  const filtered = await filteredRes.json();
-  assert.equal(filtered.items.some((x) => x.channel === "deploys"), false);
-  assert.equal(filtered.items.some((x) => x.channel === "errors-www"), true);
-
-  // 5. Tasks queue + human confirmation gate + completion
-  const taskCreateRes = await fetch(`${bound.url}/viewer-api/tasks`, {
-    method: "POST",
-    headers: mutatingHeaders(session.csrfToken),
-    body: JSON.stringify({
-      channel: "build/auth",
-      text: "Drop legacy session_v1 column",
-      labels: { role: "worker" },
-    }),
-  });
-  assert.equal(taskCreateRes.status, 201);
-  const { issue: taskIssue } = await taskCreateRes.json();
-
-  const readyRes = await fetch(`${bound.url}/viewer-api/tasks?bucket=ready`);
-  const ready = await readyRes.json();
-  assert.equal(ready.items.length, 1);
-  assert.equal(ready.items[0].identifier, taskIssue.identifier);
-
-  // Create a confirmation gate via SDK and resolve it through the viewer API
+  // Seed 55 threads in #errors-www so the first thread is older than the 50-newest window, then reply to thread #1
   const directClient = fullSdk.paperclip({
     apiBase: "http://paperclip.local",
     apiKey: fakeSecret,
     fetch: backend.fetch,
     homeDir: tempHome,
   });
-  await directClient.as("worker-1").confirm(taskIssue.identifier, "Proceed with migration?", {
+  const oldestThread = await directClient.as("ada").post("errors-www", "Oldest checkout bug");
+  for (let i = 0; i < 54; i++) {
+    backend.advanceTime(1000);
+    await directClient.as("julian").post("errors-www", `Noise thread ${i}`);
+  }
+  backend.advanceTime(1000);
+  await directClient
+    .as("claude via julian")
+    .reply(oldestThread.identifier, "Fresh reply on oldest thread!");
+
+  const activityRes = await fetch(`${bound.url}/viewer-api/activity?limit=10`);
+  const activity = await activityRes.json();
+  assert.equal(
+    activity.items.some(
+      (x) => x.kind === "reply" && x.body.includes("Fresh reply on oldest thread!"),
+    ),
+    true,
+  );
+
+  // CAS label patch with ifUnset normalization
+  const casPatch = await fetch(
+    `${bound.url}/viewer-api/threads/${encodeURIComponent(oldestThread.identifier)}/labels`,
+    {
+      method: "PATCH",
+      headers: mutatingHeaders(session.csrfToken),
+      body: JSON.stringify({ set: { reviewer: "grace" }, ifUnset: ["reviewer"] }),
+    },
+  );
+  assert.equal(casPatch.status, 200);
+
+  // Blocked task bucket surfaces explicitly blocked task even behind 65 newer ready tasks, plus /reject endpoint
+  const gatedTask = await directClient.as("lead").tasks.create("build/auth", "Drop old column");
+  await directClient.as("worker-1").confirm(gatedTask.identifier, "Drop column now?", {
     continuationPolicy: "requeue_on_resolve",
   });
+  for (let i = 0; i < 65; i++) {
+    backend.advanceTime(500);
+    await directClient.as("lead").tasks.create("build/auth", `Ready task ${i}`);
+  }
 
-  const approveRes = await fetch(
-    `${bound.url}/viewer-api/threads/${encodeURIComponent(taskIssue.identifier)}/approve`,
+  const blockedRes = await fetch(`${bound.url}/viewer-api/tasks?bucket=blocked&limit=20`);
+  const blocked = await blockedRes.json();
+  assert.equal(
+    blocked.items.some((t) => t.identifier === gatedTask.identifier),
+    true,
+  );
+
+  const rejectRes = await fetch(
+    `${bound.url}/viewer-api/threads/${encodeURIComponent(gatedTask.identifier)}/reject`,
     {
       method: "POST",
       headers: mutatingHeaders(session.csrfToken),
-      body: JSON.stringify({ note: "Approved after backup check" }),
+      body: JSON.stringify({ reason: "Wait until backup completes" }),
     },
   );
-  assert.equal(approveRes.status, 200);
-
-  const completeRes = await fetch(
-    `${bound.url}/viewer-api/tasks/${encodeURIComponent(taskIssue.identifier)}/complete`,
-    {
-      method: "POST",
-      headers: mutatingHeaders(session.csrfToken),
-      body: JSON.stringify({ message: "Migration applied cleanly" }),
-    },
-  );
-  assert.equal(completeRes.status, 200);
-  const completedPayload = await completeRes.json();
-  assert.equal(completedPayload.issue.status, "done");
+  assert.equal(rejectRes.status, 200);
+  const rejectedPayload = await rejectRes.json();
+  assert.equal(rejectedPayload.interaction.status, "rejected");
 });

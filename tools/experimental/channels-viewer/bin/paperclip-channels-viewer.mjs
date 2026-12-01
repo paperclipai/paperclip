@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 
 import { spawn } from "node:child_process";
-import { parseArgs } from "node:util";
-import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import {
   createChannelsViewerServer,
   discoverLocalViewerAuth,
@@ -16,14 +16,16 @@ Usage:
   ./tools/experimental/channels-viewer/bin/paperclip-channels-viewer.mjs [options]
 
 Options:
-  -p, --port <port>          Local port to listen on (default: 4310)
-  -H, --host <host>          Host interface to bind (default: 127.0.0.1)
-      --allow-remote         Explicitly allow binding to a non-loopback --host
-      --api-base <url>       Paperclip API base URL (defaults to PAPERCLIP_API_URL or .paperclip/context.json)
-      --company <id|prefix>  Company UUID or issue prefix (e.g. PAP)
-      --as <profile>         Act as headless profile or connected agent (e.g. julian, ci-bot)
-      --open                 Open the viewer URL in your default browser
-  -h, --help                 Print this help message and exit
+  -p, --port <port>            Local port to listen on (default: 4310)
+  -H, --host <host>            Host interface to bind (default: 127.0.0.1)
+      --allow-remote           Allow binding to a non-loopback --host (requires --remote-token)
+      --remote-token <secret>  Access token (>=16 chars) required on non-loopback binds
+      --allow-host <host>      Additional Host header value to accept (repeatable)
+      --api-base <url>         Paperclip API base URL (defaults to PAPERCLIP_API_URL or context.json)
+      --company <id|prefix>    Company UUID or issue prefix
+      --as <profile>           Act as headless profile or connected agent (e.g. julian, ci-bot)
+      --open                   Open the viewer URL in your default browser
+  -h, --help                   Print this help message and exit
 `;
 
 export function parseViewerCliArgs(argv) {
@@ -33,6 +35,8 @@ export function parseViewerCliArgs(argv) {
       port: { type: "string", short: "p" },
       host: { type: "string", short: "H" },
       "allow-remote": { type: "boolean", default: false },
+      "remote-token": { type: "string" },
+      "allow-host": { type: "string", multiple: true },
       "api-base": { type: "string" },
       company: { type: "string" },
       as: { type: "string" },
@@ -53,6 +57,10 @@ export function parseViewerCliArgs(argv) {
     port,
     host: (values.host ?? "127.0.0.1").trim(),
     allowRemote: Boolean(values["allow-remote"]),
+    remoteToken: values["remote-token"]?.trim() || undefined,
+    allowedHosts: Array.isArray(values["allow-host"])
+      ? values["allow-host"].map((h) => h.trim()).filter(Boolean)
+      : [],
     apiBase: values["api-base"]?.trim() || undefined,
     company: values.company?.trim() || undefined,
     profile: values.as !== undefined ? values.as.trim() : undefined,
@@ -78,10 +86,7 @@ function openBrowserSafely(url) {
         : { file: "xdg-open", args: [parsed.href] };
 
   try {
-    const child = spawn(cmd.file, cmd.args, {
-      stdio: "ignore",
-      detached: true,
-    });
+    const child = spawn(cmd.file, cmd.args, { stdio: "ignore", detached: true });
     child.on("error", () => {});
     child.unref();
   } catch {
@@ -108,6 +113,8 @@ export async function runCli(argv = process.argv.slice(2)) {
     host: opts.host,
     port: opts.port,
     allowRemote: opts.allowRemote,
+    remoteToken: opts.remoteToken,
+    allowedHosts: opts.allowedHosts,
     apiBase: opts.apiBase,
     company: opts.company,
     profile: opts.profile,
@@ -117,8 +124,9 @@ export async function runCli(argv = process.argv.slice(2)) {
 
   let companySummary = discovery.company || "(resolving on first request)";
   try {
+    // Preserve SDK untrusted repo-local guard: pass apiBase only when explicitly supplied or from env.
     const probe = sdk.paperclip({
-      apiBase: discovery.apiBase,
+      ...(discovery.trustedApiBase ? { apiBase: discovery.trustedApiBase } : {}),
       ...(opts.company ? { company: opts.company } : {}),
       profile: discovery.profile,
     });
@@ -142,9 +150,7 @@ export async function runCli(argv = process.argv.slice(2)) {
   ];
   process.stdout.write(`${bannerLines.join("\n")}\n`);
 
-  if (opts.open) {
-    openBrowserSafely(bound.url);
-  }
+  if (opts.open) openBrowserSafely(bound.url);
 
   const shutdown = async () => {
     await viewer.close();
@@ -155,8 +161,7 @@ export async function runCli(argv = process.argv.slice(2)) {
 }
 
 const isMain =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isMain) {
   runCli().catch((err) => {
