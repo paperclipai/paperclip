@@ -220,8 +220,6 @@ export function errorHandler(
       );
       // An unreachable public provider catalog still answers 503 with its
       // retry guidance, but it is the provider's outage, not a server fault.
-      // An OAuth provider refusing Paperclip's callback URL is its redirect
-      // policy; the person still gets the 502 and its remediation.
       reportCrash(
         reportableError,
         req,
