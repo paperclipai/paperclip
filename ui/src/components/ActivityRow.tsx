@@ -31,10 +31,11 @@ export interface ActivityRowProps {
   className?: string;
   appearance?: "default" | "refreshed";
   density?: "comfortable" | "compact";
+  presentation?: { verb: string; target: string | undefined };
 }
 
-export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, entityTitleMap, className, appearance = "default", density = "comfortable" }: ActivityRowProps) {
-  const verb = formatActivityVerb(event.action, event.details, { agentMap, userProfileMap });
+export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, entityTitleMap, className, appearance = "default", density = "comfortable", presentation }: ActivityRowProps) {
+  const verb = presentation?.verb ?? formatActivityVerb(event.action, event.details, { agentMap, userProfileMap });
 
   const isHeartbeatEvent = event.entityType === "heartbeat_run";
   const heartbeatAgentId = isHeartbeatEvent
@@ -66,7 +67,8 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
   );
 
   if (appearance === "refreshed") {
-    const subject = event.entityType === "issue" ? entityTitle || name || "Task" : [name, entityTitle].filter(Boolean).join(" — ");
+    const subject = presentation ? presentation.target ?? ""
+      : event.entityType === "issue" ? entityTitle || name || "Task" : [name, entityTitle].filter(Boolean).join(" — ");
     return <RefreshedActivityRow event={event} avatar={avatar} actorName={actorName} verb={verb} subject={subject} identifier={event.entityType === "issue" ? name ?? undefined : undefined} link={link} density={density} className={className} />;
   }
 
@@ -81,7 +83,9 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
                 <span>{actorName}</span>{" "}
                 <span className="text-muted-foreground">{verb}</span>
               </span>
-              {event.entityType === "issue" ? (
+              {presentation ? (
+                <span className="min-w-0 flex-1 truncate" title={presentation.target}>{presentation.target}</span>
+              ) : event.entityType === "issue" ? (
                 <span className="min-w-0 flex-1 truncate" title={entityTitle}>{entityTitle}</span>
               ) : (
                 <span className="min-w-0 flex-1 truncate">
@@ -91,7 +95,7 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
               )}
             </p>
             <span className="ml-auto shrink-0 truncate text-right font-mono text-(length:--text-micro) text-muted-foreground @xl:w-(--dashboard-list-id-width)">
-              {event.entityType === "issue" ? name : null}
+              {event.entityType === "issue" && (!presentation || presentation.target !== name) ? name : null}
             </span>
           </div>
           <div className="flex min-h-6 min-w-0 items-center @xl:contents">

@@ -57,6 +57,7 @@ export interface OverviewDoneTask {
   completedAt: Date;
   /** From the first start of work to done; null when the task never recorded a start. */
   durationMs: number | null;
+  costUnpriced?: boolean;
   assigneeAgentId: string | null;
   projectId: string | null;
   /** The task carried a review policy, so it went through review before done. */
@@ -86,6 +87,7 @@ export function toDoneTask(issue: CompactIssue): OverviewDoneTask | null {
     title: issue.title,
     completedAt,
     durationMs,
+    costUnpriced: issue.costUnpriced,
     assigneeAgentId: issue.assigneeAgentId ?? null,
     projectId: issue.projectId ?? null,
     reviewed: issue.reviewPolicy != null,

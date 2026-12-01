@@ -1328,6 +1328,11 @@ export const storybookSidebarBadges: SidebarBadges = {
   joinRequests: 1,
 };
 
+export const storybookEmptyCostSummary = {
+  companyId: "company-storybook", eventCount: 0, pendingRunCount: 0, unpricedEventCount: 0,
+  pricingComplete: true, spendCents: 0, budgetCents: 0, utilizationPercent: 0,
+};
+
 export const storybookDashboardSummary: DashboardSummary = {
   companyId: "company-storybook",
   agents: {

@@ -121,7 +121,7 @@ function CompanyDashboard({ companyId }: { companyId: string }) {
     <div className="flex min-w-0 flex-col gap-5">
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div className="flex flex-col gap-1.5">
-          <h1 className="text-3xl font-semibold tracking-tight text-foreground">Dashboard</h1>
+          <h1 className="text-3xl font-semibold tracking-tight text-foreground">Overview</h1>
           <p className="text-sm text-muted-foreground">What's running, what needs you, and what got done.</p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
@@ -166,7 +166,7 @@ export default function CombinedDashboard() {
   const { openOnboarding } = useDialogActions();
   const { setBreadcrumbs } = useBreadcrumbs();
   useEffect(() => {
-    setBreadcrumbs([{ label: "Dashboard" }]);
+    setBreadcrumbs([{ label: "Overview" }]);
   }, [setBreadcrumbs]);
 
   return selectedCompanyId ? <CompanyDashboard key={selectedCompanyId} companyId={selectedCompanyId} /> : (

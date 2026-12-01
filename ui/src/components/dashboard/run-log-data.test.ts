@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { currentWeekStart, matchesRunFilter, runTaskId, summarizeWeekRuns } from "./run-log-data";
+import { currentWeekStart, matchesRunFilter, numberTaskRuns, runTaskId, runTaskTitle, summarizeWeekRuns } from "./run-log-data";
 
 describe("run log filters", () => {
   it("includes queued work and scheduled retries in Running", () => {
@@ -39,5 +39,33 @@ describe("run task reference", () => {
     expect(runTaskId(run)).toBe("older-task");
     expect(runTaskId({ ...run, issueId: "current-task" })).toBe("current-task");
     expect(runTaskId({ ...run, redacted: true })).toBeUndefined();
+  });
+});
+
+describe("run titles", () => {
+  it("uses the task title or identifier, then falls back to the agent and run kind", () => {
+    const uuid = "ff57da93-f015-437a-9eb1-361f5fe93e24";
+    const run = { invocationSource: "timer" as const, contextSnapshot: { taskKey: uuid } };
+    expect(runTaskTitle(run, { title: "Fix permissions", identifier: "VET-123", scope: "board" }, "Engineer")).toBe("Fix permissions");
+    expect(runTaskTitle(run, { title: uuid, identifier: "VET-123", scope: "board" }, "Engineer")).toBe("VET-123");
+    expect(runTaskTitle(run, undefined, "Engineer")).toBe("Engineer · heartbeat");
+    expect(runTaskTitle(run, { title: "", identifier: null, scope: "chat" }, "Engineer")).toBe("Engineer · chat run");
+    expect(runTaskTitle({ ...run, redacted: true }, undefined, "Engineer")).toBe("Private task");
+  });
+});
+
+describe("run numbers", () => {
+  it("numbers all loaded runs per task in start order, including retries and queued runs", () => {
+    const createdAt = new Date("2026-12-01T09:00:00Z");
+    const later = new Date("2026-12-01T10:00:00Z");
+    const queuedAt = new Date("2026-12-01T11:00:00Z");
+    const runs = [
+      { id: "retry", issueId: "a", startedAt: later, createdAt, contextSnapshot: null },
+      { id: "another", issueId: "b", startedAt: createdAt, createdAt, contextSnapshot: null },
+      { id: "first", issueId: "a", startedAt: createdAt, createdAt: later, contextSnapshot: null },
+      { id: "queued", issueId: null, startedAt: null, createdAt: queuedAt, contextSnapshot: { taskId: "a" } },
+      { id: "standalone", issueId: null, startedAt: later, createdAt, contextSnapshot: null },
+    ];
+    expect(numberTaskRuns(runs)).toEqual(new Map([["first", 1], ["another", 1], ["retry", 2], ["queued", 3]]));
   });
 });

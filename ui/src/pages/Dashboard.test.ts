@@ -1,7 +1,7 @@
-import type { Agent, AttentionItem, CompactIssue } from "@paperclipai/shared";
+import type { Agent, AttentionItem } from "@paperclipai/shared";
 import type { LiveRunForIssue } from "../api/heartbeats";
 import { describe, expect, it } from "vitest";
-import { derivePausedAgentBanner, doneTodayCount, needsYouItems, runLatestLine, workingRuns } from "./Dashboard";
+import { derivePausedAgentBanner, needsYouItems, runLatestLine, workingRuns } from "./Dashboard";
 
 function agent(overrides: Partial<Agent>): Agent {
   return {
@@ -73,21 +73,6 @@ describe("home needs you", () => {
     ]);
     expect(rows.map(row => row.id)).toEqual(["lead", "plain"]);
     expect(needsYouItems(undefined)).toEqual([]);
-  });
-});
-
-describe("overview done today", () => {
-  const row = (id: string, status: string, completedAt: string | null, updatedAt = "2026-01-01T00:00:00Z") =>
-    ({ id, status, completedAt, updatedAt }) as unknown as CompactIssue;
-
-  it("counts tasks finished since local midnight", () => {
-    const now = new Date(2026, 11, 1, 15, 0, 0);
-    const rows = [
-      row("today", "done", new Date(2026, 11, 1, 9, 0, 0).toISOString()),
-      row("yesterday", "done", new Date(2026, 10, 30, 23, 0, 0).toISOString()),
-      row("open", "todo", null, new Date(2026, 11, 1, 10, 0, 0).toISOString()),
-    ];
-    expect(doneTodayCount(rows, now)).toBe(1);
   });
 });
 

@@ -3,7 +3,7 @@ import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { afterAll, afterEach, beforeAll } from "vitest";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, ne } from "drizzle-orm";
 import {
   createDb,
   companies,
@@ -15,7 +15,7 @@ import {
   issues,
   projects,
 } from "@paperclipai/db";
-import { costService } from "../services/costs.ts";
+import { costService, readUnpricedIssueTrees } from "../services/costs.ts";
 import { financeService } from "../services/finance.ts";
 import {
   getEmbeddedPostgresTestSupport,
@@ -740,12 +740,22 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       includeDescendants: true,
       costCents: 600,
       costCentsExact: "600.0000000",
+      unpricedEventCount: 0,
       inputTokens: 54,
       cachedInputTokens: 6,
       outputTokens: 12,
       runCount: 0,
       runtimeMs: 0,
     });
+
+    const taskIds = [rootIssueId, childIssueId, grandchildIssueId, siblingIssueId];
+    await db.update(costEvents).set({ costCents: 0 }).where(eq(costEvents.companyId, companyId));
+    await db.update(costEvents).set({ costStatus: "unpriced" }).where(eq(costEvents.issueId, grandchildIssueId));
+    expect((await costs.issueTreeSummary(companyId, rootIssueId)).unpricedEventCount).toBe(1);
+    expect(await readUnpricedIssueTrees(db, companyId, taskIds)).toEqual(
+      new Set([rootIssueId, childIssueId, grandchildIssueId]),
+    );
+    expect(await readUnpricedIssueTrees(db, companyId, taskIds, ne(issues.id, grandchildIssueId))).toEqual(new Set());
   });
 
   it("aggregates run wall-clock duration across the recursive issue tree", async () => {

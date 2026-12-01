@@ -25,6 +25,13 @@ describe("company routes", () => {
     expect(applyCompanyPrefix("/tasks", "PAP")).toBe("/PAP/tasks");
   });
 
+  it("recognizes the legacy dashboard preview as a board route", () => {
+    expect(isBoardPathWithoutPrefix("/dashboard-preview")).toBe(true);
+    expect(extractCompanyPrefixFromPath("/dashboard-preview")).toBeNull();
+    expect(extractCompanyPrefixFromPath("/VET/dashboard-preview")).toBe("VET");
+    expect(applyCompanyPrefix("/overview?done=all#finished", "VET")).toBe("/VET/overview?done=all#finished");
+  });
+
   it("treats execution workspace paths as board routes that need a company prefix", () => {
     expect(isBoardPathWithoutPrefix("/execution-workspaces/workspace-123")).toBe(true);
     expect(isBoardPathWithoutPrefix("/execution-workspaces/workspace-123/routines")).toBe(true);

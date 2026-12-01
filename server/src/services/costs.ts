@@ -40,6 +40,40 @@ function currentUtcMonthWindow(now = new Date()) {
   };
 }
 
+/** Mark authorized task trees whose recorded usage has no price. */
+export async function readUnpricedIssueTrees(
+  db: Db,
+  companyId: string,
+  rootIds: readonly string[],
+  readCondition?: ReturnType<typeof sql>,
+): Promise<Set<string>> {
+  if (rootIds.length === 0) return new Set();
+  const rows = await db.execute<{ id: string }>(sql`
+    WITH RECURSIVE tree(root_id, issue_id) AS (
+      SELECT ${issues.id}, ${issues.id}
+      FROM ${issues}
+      WHERE ${issues.companyId} = ${companyId}
+        AND ${inArray(issues.id, rootIds)}
+        AND ${visibleIssueCondition()}
+        AND ${readCondition ?? sql`true`}
+      UNION
+      SELECT tree.root_id, ${issues.id}
+      FROM tree
+      JOIN ${issues} ON ${issues.parentId} = tree.issue_id
+      WHERE ${issues.companyId} = ${companyId}
+        AND ${visibleIssueCondition()}
+        AND ${readCondition ?? sql`true`}
+    )
+    SELECT tree.root_id AS id
+    FROM tree
+    JOIN ${costEvents} ON ${costEvents.issueId} = tree.issue_id AND ${costEvents.companyId} = ${companyId}
+    GROUP BY tree.root_id
+    HAVING sum(${costEvents.costCents}) = 0
+      AND bool_or(${costEvents.costStatus} = 'unpriced' AND ${costEvents.billingType} <> 'subscription_included')
+  `);
+  return new Set(Array.from(rows, (row) => row.id));
+}
+
 export async function getMonthlySpendTotal(
   db: Db,
   scope: { companyId: string; agentId?: string | null },
@@ -301,7 +335,8 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           .select({
             issueCount: sql<number>`count(distinct ${issues.id})::int`,
             costCents: sumAsNumber(costEvents.costCents),
-          costCentsExact: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
+            costCentsExact: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
+            unpricedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included')::int`,
             inputTokens: sumAsNumber(ordinaryInputTokens),
             cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
             outputTokens: sumAsNumber(costEvents.outputTokens),
@@ -335,6 +370,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         includeDescendants: true,
         costCents: Number(costRow?.costCents ?? 0),
         costCentsExact: normalizeCents(costRow?.costCentsExact ?? 0),
+        unpricedEventCount: Number(costRow?.unpricedEventCount ?? 0),
         inputTokens: Number(costRow?.inputTokens ?? 0),
         cachedInputTokens: Number(costRow?.cachedInputTokens ?? 0),
         outputTokens: Number(costRow?.outputTokens ?? 0),

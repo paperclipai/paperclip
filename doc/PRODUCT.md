@@ -12,6 +12,10 @@ workflow information and history.
 
 Paperclip is the control plane for autonomous AI companies. One instance of Paperclip can run multiple companies. A **company** is a first-order object.
 
+The company Overview brings live work, items that need attention, recent activity,
+and run history together with finished-task metrics. The Finished table and
+Time per task tile both measure elapsed time from task start to completion.
+
 ## Core Concepts
 
 ### Company

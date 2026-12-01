@@ -196,6 +196,7 @@ export type IssueListFilters = {
   ids?: readonly string[];
   parentIds?: readonly string[];
   oneChildPerParent?: boolean;
+  includeCostPricing?: boolean;
   projection?: "index" | "rows";
   attention?: "blocked";
   status?: string;
@@ -353,6 +354,7 @@ export const issuesApi = {
   ) => {
     const params = issueListSearchParams(filters);
     params.set("view", filters?.projection ?? "compact");
+    if (filters?.includeCostPricing) params.set("includeCostPricing", "true");
     if (filters?.ids) params.set("ids", filters.ids.join(","));
     const path = `/companies/${companyId}/issues?${params.toString()}`;
     return options

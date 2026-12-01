@@ -6,6 +6,7 @@ import { Card } from "./ui/card";
 interface MetricCardProps {
   icon: LucideIcon;
   value: string | number;
+  valueTitle?: string;
   label: string;
   description?: ReactNode;
   to?: string;
@@ -14,14 +15,14 @@ interface MetricCardProps {
   appearance?: "plain" | "card";
 }
 
-export function MetricCard({ value, label, description, to, onClick, appearance = "plain" }: MetricCardProps) {
+export function MetricCard({ value, valueTitle, label, description, to, onClick, appearance = "plain" }: MetricCardProps) {
   const isClickable = !!(to || onClick);
 
   const content = (
     // The number first, then what it counts, then what it means. The icon prop
     // is kept for callers but not drawn: it repeated the label.
     <div className="flex min-w-0 flex-col gap-1">
-      <p className="text-3xl font-semibold leading-tight tracking-tight tabular-nums text-foreground">
+      <p title={valueTitle} className="text-3xl font-semibold leading-tight tracking-tight tabular-nums text-foreground">
         {value}
       </p>
       <p className="text-sm text-muted-foreground">{label}</p>

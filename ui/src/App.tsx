@@ -79,7 +79,6 @@ const Agents = lazy(() => import("./pages/Agents").then((module) => ({ default: 
 const Cases = lazy(() => import("./pages/Cases").then((module) => ({ default: module.Cases })));
 const CaseDetail = lazy(() => import("./pages/CaseDetail").then((module) => ({ default: module.CaseDetail })));
 const Home = lazy(() => import("./pages/Home").then((module) => ({ default: module.Home })));
-const Overview = lazy(() => import("./pages/Overview").then((module) => ({ default: module.Overview })));
 const CombinedDashboard = lazy(() => import("./pages/CombinedDashboard"));
 const Responsibilities = lazy(() => import("./pages/Responsibilities").then((module) => ({ default: module.Responsibilities })));
 const ResponsibilityDetail = lazy(() => import("./pages/ResponsibilityDetail").then((module) => ({ default: module.ResponsibilityDetail })));
@@ -178,8 +177,8 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="home" element={<Home />} />
       {/* The dashboard's content now opens the Overview page; links to /dashboard mean "home". */}
       <Route path="dashboard" element={<CompanyHomeRedirect />} />
-      <Route path="overview" element={<Overview />} />
-      <Route path="dashboard-preview" element={<CombinedDashboard />} />
+      <Route path="overview" element={<CombinedDashboard />} />
+      <Route path="dashboard-preview" element={<DashboardPreviewRedirect />} />
       {/* Areas of responsibility (experimental): home when the flag is on. */}
       <Route element={<ResponsibilitiesGate />}>
         <Route path="responsibilities" element={<Responsibilities />} />
@@ -737,6 +736,11 @@ function AuditCompatibilityRedirect({
   return <Navigate to={`${to}${search ? `?${search}` : ""}${location.hash}`} replace />;
 }
 
+function DashboardPreviewRedirect() {
+  const { search, hash } = useLocation();
+  return <Navigate to={{ pathname: "/overview", search, hash }} replace />;
+}
+
 function UnprefixedBoardRedirect() {
   const location = useLocation();
   const { companies, selectedCompany, loading } = useCompany();
@@ -918,6 +922,7 @@ export function App() {
           <Route path="home" element={<UnprefixedBoardRedirect />} />
           <Route path="dashboard" element={<UnprefixedBoardRedirect />} />
           <Route path="overview" element={<UnprefixedBoardRedirect />} />
+          <Route path="dashboard-preview" element={<DashboardPreviewRedirect />} />
           <Route path="apps" element={<UnprefixedBoardRedirect />} />
           <Route path="apps/connect" element={<UnprefixedBoardRedirect />} />
           <Route path="chats" element={<UnprefixedBoardRedirect />} />

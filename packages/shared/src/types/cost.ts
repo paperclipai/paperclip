@@ -75,6 +75,8 @@ export interface IssueCostSummary {
   includeDescendants: boolean;
   costCents: number;
   costCentsExact?: string;
+  /** Ledger events whose price is still missing, excluding subscription-included usage. */
+  unpricedEventCount?: number;
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;

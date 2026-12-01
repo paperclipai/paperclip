@@ -196,10 +196,6 @@ vi.mock("@/components/ActiveAgentsPanel", () => ({
   ActiveAgentsPanel: () => null,
 }));
 
-vi.mock("@/components/SmokeLabDashboardCard", () => ({
-  SmokeLabDashboardCard: () => null,
-}));
-
 vi.mock("@/components/primary-agent/PrimaryAgentPresentation", () => ({
   PrimaryAgentIndicator: () => null,
 }));

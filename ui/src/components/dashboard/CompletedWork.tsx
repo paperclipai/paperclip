@@ -1,13 +1,13 @@
 import { useMemo, useState } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { CheckCircle2, Clock3, DollarSign } from "lucide-react";
+import type { CompactIssue } from "@paperclipai/shared";
 import { costsApi } from "@/api/costs";
 import { issuesApi } from "@/api/issues";
 import { Link, useSearchParams } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import { timeAgo } from "@/lib/timeAgo";
 import { cn, formatCents } from "@/lib/utils";
-import { fetchDoneIssuesSince, overviewQueryKeys } from "@/pages/Overview";
 import { MetricCard } from "@/components/MetricCard";
 import { Panel, panelColumnHeaderClassName } from "@/components/Panel";
 import { QueryView } from "@/components/QueryView";
@@ -25,6 +25,37 @@ import {
   type OverviewFilter,
   type OverviewRange,
 } from "@/components/overview/overview-data";
+import { dashboardCostLabel, NO_PRICE_YET, taskCost } from "./dashboard-cost";
+
+/** Done tasks are read newest-updated first, a page at a time, until the window is covered. */
+const DONE_PAGE_SIZE = 500;
+const DONE_MAX_PAGES = 6;
+
+const overviewQueryKeys = {
+  done: (companyId: string, range: OverviewRange) => ["overview", companyId, "done", range] as const,
+  costs: (companyId: string, range: OverviewRange) => [...queryKeys.costs(companyId, "overview", range)] as const,
+};
+
+/**
+ * Every done task whose last update falls on or after `since`. A task's
+ * completion is never later than its last update, so reading by update time,
+ * newest first, covers every task completed since then.
+ */
+async function fetchDoneIssuesSince(companyId: string, since: Date, signal?: AbortSignal): Promise<CompactIssue[]> {
+  const issues: CompactIssue[] = [];
+  for (let page = 0; page < DONE_MAX_PAGES; page += 1) {
+    const rows = await issuesApi.listCompact(
+      companyId,
+      { status: "done", projection: "index", includeCostPricing: true, sortField: "updated", sortDir: "desc", limit: DONE_PAGE_SIZE, offset: page * DONE_PAGE_SIZE },
+      { signal },
+    );
+    issues.push(...rows);
+    if (rows.length < DONE_PAGE_SIZE) break;
+    const last = rows[rows.length - 1];
+    if (!last || new Date(last.updatedAt).getTime() < since.getTime()) break;
+  }
+  return issues;
+}
 
 const DONE_ROW_LIMIT = 8;
 const SORT_COLUMNS = [
@@ -85,8 +116,11 @@ export function CompletedWorkTiles({ work }: { work: CompletedWork }) {
   const spend = costs ? (
     filtered ? filteredSpendCents(filter, costs.byAgent, costs.byProject) : costs.current.spendCents
   ) : null;
-  const perTask = spend !== null && doneCount > 0 ? spend / doneCount : null;
+  const unpriced = doneCount > 0 && summary.current.every((task) => task.costUnpriced === true);
+  const pricingIncomplete = unpriced || (costs ? !costs.current.pricingComplete : false);
+  const perTask = spend !== null && doneCount > 0 && !unpriced ? spend / doneCount : null;
   const previousPerTask = costs && !filtered && summary.previousCount > 0
+    && (costs.previous.spendCents > 0 || costs.previous.pricingComplete)
     ? costs.previous.spendCents / summary.previousCount
     : null;
   const timeChange = previousMedian === null || summary.medianDurationMs === null
@@ -123,20 +157,23 @@ export function CompletedWorkTiles({ work }: { work: CompletedWork }) {
       />
       <MetricCard
         icon={DollarSign}
-        value={perTask === null ? "–" : formatCents(perTask)}
+        value={dashboardCostLabel({ cents: perTask, unpriced })}
+        valueTitle={unpriced ? NO_PRICE_YET : undefined}
         label="Cost per task"
         description={(
           <span className="flex flex-col gap-0.5">
             {perTask !== null && previousPerTask !== null && (
               <span>{costComparison(perTask, previousPerTask, range)}</span>
             )}
-            <span>
-              {!costs ? (costsQuery.isError ? "Spend could not be read." : "Reading spend…")
-                : spend === null ? "Choose agents or projects to see their spend."
-                : filtered ? `${formatCents(spend)} spent by the chosen ${filter.agentIds.length > 0 ? "agents" : "projects"}, divided by their tasks done.`
-                : `${formatCents(spend)} spent in this range, divided by tasks done, so unfinished work counts.`}
-            </span>
-            {costs && !costs.current.pricingComplete && <span>Some usage has no price yet.</span>}
+            {!unpriced && (
+              <span>
+                {!costs ? (costsQuery.isError ? "Spend could not be read." : "Reading spend…")
+                  : spend === null ? "Choose agents or projects to see their spend."
+                  : filtered ? `${formatCents(spend)} spent by the chosen ${filter.agentIds.length > 0 ? "agents" : "projects"}, divided by their tasks done.`
+                  : `${formatCents(spend)} spent in this range, divided by tasks done, so unfinished work counts.`}
+              </span>
+            )}
+            {pricingIncomplete && <span>Some usage has no price yet.</span>}
           </span>
         )}
       />
@@ -167,13 +204,15 @@ export function DonePanel({ work }: { work: CompletedWork }) {
       refetchInterval: 60_000,
     })),
   });
-  const costsById = new Map(latest.map((task, index) => [task.id, costQueries[index]?.data]));
+  const costsById = new Map(latest.map((task, index) => {
+    const cost = costQueries[index]?.data;
+    return [task.id, { ...taskCost(cost), runCount: cost?.runCount }] as const;
+  }));
   const costCentsById = new Map<string, number>();
-  for (const [id, cost] of costsById) if (cost) costCentsById.set(id, cost.costCents);
-  const rows = sortDoneRows(latest.map((task) => ({
-    ...task,
-    durationMs: costsById.get(task.id)?.runtimeMs || null,
-  })), sort, costCentsById);
+  for (const [id, cost] of costsById) {
+    if (!cost.unpriced && cost.cents !== null) costCentsById.set(id, cost.cents);
+  }
+  const rows = sortDoneRows(latest, sort, costCentsById);
   const nextParams = new URLSearchParams(params);
   if (showAll) nextParams.delete("done");
   else nextParams.set("done", "all");
@@ -224,7 +263,7 @@ export function DonePanel({ work }: { work: CompletedWork }) {
                 </thead>
                 <tbody className="divide-y divide-border">
                   {rows.map((row) => {
-                    const cost = costsById.get(row.id);
+                    const cost = costsById.get(row.id)!;
                     return (
                       <tr key={row.id} className="align-top transition-colors hover:bg-accent/50">
                         <td className="px-3 py-3 sm:px-4">
@@ -232,7 +271,7 @@ export function DonePanel({ work }: { work: CompletedWork }) {
                             {row.identifier ? `${row.identifier} · ${row.title}` : row.title}
                           </Link>
                           <div className="text-xs text-muted-foreground">
-                            {cost ? `${cost.runCount} ${cost.runCount === 1 ? "run" : "runs"}` : "—"}
+                            {cost.runCount === undefined ? "—" : `${cost.runCount} ${cost.runCount === 1 ? "run" : "runs"}`}
                           </div>
                         </td>
                         <td className="px-2 py-3 text-right font-mono text-xs tabular-nums text-muted-foreground">
@@ -241,8 +280,8 @@ export function DonePanel({ work }: { work: CompletedWork }) {
                         <td className="hidden px-2 py-3 text-right font-mono text-xs tabular-nums sm:table-cell">
                           {row.durationMs === null ? "—" : formatDuration(row.durationMs)}
                         </td>
-                        <td className="px-2 py-3 pr-3 text-right font-mono text-xs tabular-nums sm:pr-4">
-                          {cost && cost.costCents > 0 ? formatCents(cost.costCents) : "—"}
+                        <td className="px-2 py-3 pr-3 text-right font-mono text-xs tabular-nums sm:pr-4" title={cost.unpriced ? NO_PRICE_YET : undefined}>
+                          {dashboardCostLabel(cost)}
                         </td>
                       </tr>
                     );

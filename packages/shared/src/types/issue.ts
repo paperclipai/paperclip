@@ -1093,6 +1093,8 @@ export type CompactIssue = Pick<
   | "createdAt"
   | "updatedAt"
 > & {
+  /** Present on finished-task index reads that request cost pricing. */
+  costUnpriced?: boolean;
   interruption?: TaskInterruptionPresentation | null;
   labelIds?: string[];
   labels?: IssueLabel[];

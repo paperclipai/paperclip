@@ -369,6 +369,7 @@ import {
   issueReadSqlCondition,
   projectReadSqlCondition,
 } from "../services/authorization.js";
+import { readUnpricedIssueTrees } from "../services/costs.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
@@ -8616,7 +8617,7 @@ export function issueRoutes(
     companyId: string,
     listFilters: IssueFilters,
     view: string | undefined,
-    options: { reportPagination?: boolean; listOptions?: IssueListOptions } = {},
+    options: { reportPagination?: boolean; listOptions?: IssueListOptions; includeCostPricing?: boolean } = {},
   ): Promise<IssueListPreparedResponse> {
     const compactView = view === "compact" || view === "index" || view === "rows";
     const canReadCompanyScope = await actorCanReadCompanyScope(req, companyId);
@@ -8651,7 +8652,14 @@ export function issueRoutes(
       : await filterIssuesForActor(req, rawResult);
     const result = await redactIssueRelationEdgesOnRows(req, companyId, visibleRows);
     if (view === "index") {
-      const body = result.map((issue) => ({ ...toCompactIssue(issue), listProjection: "index" as const }));
+      const unpriced = options.includeCostPricing && canReadCompanyScope
+        ? await readUnpricedIssueTrees(db, companyId, result.map((issue) => issue.id), listFilters.readCondition)
+        : undefined;
+      const body = result.map((issue) => ({
+        ...toCompactIssue(issue),
+        listProjection: "index" as const,
+        ...(unpriced ? { costUnpriced: unpriced.has(issue.id) } : {}),
+      }));
       return { kind: "compact", body, etag: compactIssueListEtag(body), cacheControl: "private, must-revalidate", pagination };
     }
     const issueIds = result.map((issue) => issue.id);
@@ -8854,6 +8862,12 @@ export function issueRoutes(
     const sortField = req.query.sortField as string | undefined;
     const sortDir = req.query.sortDir as string | undefined;
     const view = req.query.view as string | undefined;
+    const includeCostPricing = parseOptionalBooleanQuery(req.query.includeCostPricing);
+    if (includeCostPricing === null
+      || (includeCostPricing && (view !== "index" || req.query.status !== "done" || parsedLimit === null))) {
+      res.status(400).json({ error: "includeCostPricing requires view=index, status=done and a limit" });
+      return;
+    }
     const issueIds = typeof req.query.ids === "string" ? [...new Set(req.query.ids.split(","))] : undefined;
     const parentIds = typeof req.query.parentIds === "string" ? [...new Set(req.query.parentIds.split(","))] : undefined;
     const oneChildPerParent = parseOptionalBooleanQuery(req.query.oneChildPerParent);
@@ -9118,6 +9132,7 @@ export function issueRoutes(
       normalizedQuery: {
         ...requestKeyFilters,
         view,
+        includeCostPricing,
       },
     });
     const coordinated = await coordinateIssueListGet({
@@ -9129,7 +9144,7 @@ export function issueRoutes(
       allowTtlCache: view === "compact" && !inboxArchive,
       diagnostics: opts.issueListDiagnostics,
       compute: async () => {
-        return prepareIssueListForActor(req, companyId, listFilters, view, { reportPagination: true });
+        return prepareIssueListForActor(req, companyId, listFilters, view, { reportPagination: true, includeCostPricing: includeCostPricing === true });
       },
     });
 

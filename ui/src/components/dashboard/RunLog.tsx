@@ -12,7 +12,8 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { timeAgo } from "@/lib/timeAgo";
 import { cn, formatCents } from "@/lib/utils";
-import { currentWeekStart, matchesRunFilter, RUN_FILTERS, runTaskId, summarizeWeekRuns, type RunFilter } from "./run-log-data";
+import { dashboardCostLabel, NO_PRICE_YET, runCost } from "./dashboard-cost";
+import { currentWeekStart, matchesRunFilter, numberTaskRuns, RUN_FILTERS, runStartTime, runTaskId, runTaskTitle, summarizeWeekRuns, type RunFilter } from "./run-log-data";
 
 const RUN_LIMIT = 200;
 const PAGE_SIZE = 12;
@@ -49,9 +50,9 @@ export function RunLog({ companyId, runs, issueById, agentNames }: {
   });
   const rows = useMemo(() => (runs.data ?? [])
     .filter((run) => matchesRunFilter(run.status, filter))
-    .sort((a, b) => new Date(b.startedAt ?? b.createdAt).getTime() - new Date(a.startedAt ?? a.createdAt).getTime()),
+    .sort((a, b) => runStartTime(b) - runStartTime(a)),
   [runs.data, filter]);
-  const hasAttempts = rows.some((run) => runTaskId(run) && (run.scheduledRetryAttempt ?? 0) > 0);
+  const numbers = useMemo(() => numberTaskRuns(runs.data ?? []), [runs.data]);
   const week = useMemo(() => summarizeWeekRuns(runs.data ?? [], new Date(weekStart), RUN_LIMIT), [runs.data, weekStart]);
 
   return (
@@ -81,7 +82,7 @@ export function RunLog({ companyId, runs, issueById, agentNames }: {
             <thead className={panelColumnHeaderClassName}>
               <tr>
                 <th scope="col" className="px-3 py-2 font-medium sm:px-4">Task</th>
-                {hasAttempts && <th scope="col" className="hidden w-12 px-2 text-right font-medium xl:table-cell">Run</th>}
+                <th scope="col" className="hidden w-12 px-2 text-right font-medium xl:table-cell">Run</th>
                 <th scope="col" className="w-20 px-1.5 text-right font-medium sm:w-24">Result</th>
                 <th scope="col" aria-sort="descending" className="w-18 px-1.5 text-right font-medium text-foreground sm:w-24">Started ↓</th>
                 <th scope="col" className="hidden w-20 px-2 text-right font-medium sm:table-cell">Time</th>
@@ -92,7 +93,7 @@ export function RunLog({ companyId, runs, issueById, agentNames }: {
               {rows.slice(0, limit).map((run) => {
                 const taskId = runTaskId(run);
                 return <RunRow key={run.id} run={run} issue={taskId ? issueById.get(taskId) : undefined}
-                  agentName={agentNames.get(run.agentId)} hasAttempts={hasAttempts} />;
+                  agentName={agentNames.get(run.agentId)} runNumber={numbers.get(run.id)} />;
               })}
             </tbody>
           </table>
@@ -107,23 +108,21 @@ export function RunLog({ companyId, runs, issueById, agentNames }: {
   );
 }
 
-function RunRow({ run, issue, agentName, hasAttempts }: {
+function RunRow({ run, issue, agentName, runNumber }: {
   run: HeartbeatRun;
   issue: CompactIssue | undefined;
   agentName: string | undefined;
-  hasAttempts: boolean;
+  runNumber: number | undefined;
 }) {
   const failed = matchesRunFilter(run.status, "Failed");
   const presentation = failed ? failure :
     statusPresentation[run.status as keyof typeof statusPresentation];
   const error = failed ? run.error ?? run.errorCode : null;
-  const taskKey = run.contextSnapshot?.taskKey;
-  const title = run.redacted ? "Private task" : issue?.title
-    ?? (typeof taskKey === "string" ? taskKey : agentName ?? "Agent run");
+  const title = runTaskTitle(run, issue, agentName);
   const duration = run.durationMs ?? (run.startedAt && (run.finishedAt || run.status === "running")
     ? Math.max(0, (run.finishedAt ? new Date(run.finishedAt).getTime() : Date.now()) - new Date(run.startedAt).getTime())
     : null);
-  const cost = run.costUsd == null ? null : Number(run.costUsd);
+  const cost = runCost(run);
   const started = run.startedAt;
 
   return (
@@ -134,9 +133,9 @@ function RunRow({ run, issue, agentName, hasAttempts }: {
         )}
         {error && <div className="truncate text-xs text-(--rf-failed)" title={error}>{error}</div>}
       </td>
-      {hasAttempts && <td className={cn(numeric, "hidden text-muted-foreground xl:table-cell")}>
-        {runTaskId(run) && (run.scheduledRetryAttempt ?? 0) > 0 ? `#${run.scheduledRetryAttempt! + 1}` : "—"}
-      </td>}
+      <td className={cn(numeric, "hidden text-muted-foreground xl:table-cell")}>
+        {runNumber === undefined ? "—" : `#${runNumber}`}
+      </td>
       <td className="px-1.5 text-right">
         <StatusBadge status={presentation ? "dashboard-run" : run.status} label={presentation?.label}
           className={cn("px-1.5", presentation?.color)} />
@@ -145,7 +144,7 @@ function RunRow({ run, issue, agentName, hasAttempts }: {
         {started ? <time dateTime={new Date(started).toISOString()}>{timeAgo(started)}</time> : "—"}
       </td>
       <td className={cn(numeric, "hidden sm:table-cell")}>{duration === null ? "—" : formatDuration(duration)}</td>
-      <td className={cn(numeric, "pr-3 sm:pr-4")}>{cost !== null && Number.isFinite(cost) ? formatCents(cost * 100) : "—"}</td>
+      <td className={cn(numeric, "pr-3 sm:pr-4")} title={cost.unpriced ? NO_PRICE_YET : undefined}>{dashboardCostLabel(cost)}</td>
     </tr>
   );
 }
