@@ -112,6 +112,8 @@ const Standup = lazy(() => import("./pages/Standup").then((module) => ({ default
 const AgentRooms = lazy(() => import("./pages/AgentRooms").then((module) => ({ default: module.AgentRooms })));
 const Channels = lazy(() => import("./pages/Channels").then((module) => ({ default: module.Channels })));
 const CompanySettings = lazy(() => import("./pages/CompanySettings").then((module) => ({ default: module.CompanySettings })));
+const AiAccountsSettings = lazy(() => import("./pages/AiAccountsSettings").then((module) => ({ default: module.AiAccountsSettings })));
+const AiProviderSettings = lazy(() => import("./pages/AiAccountsSettings").then((module) => ({ default: module.AiProviderSettings })));
 const CompanyConnections = lazy(() => import("./pages/CompanyConnections").then((module) => ({ default: module.CompanyConnections })));
 const CompanyInstructions = lazy(() => import("./pages/CompanyInstructions").then((module) => ({ default: module.CompanyInstructions })));
 const CompanyEnvironments = lazy(() => import("./pages/CompanyEnvironments").then((module) => ({ default: module.CompanyEnvironments })));
@@ -184,6 +186,8 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="onboarding" element={<OnboardingRoutePage />} />
       <Route path="companies" element={<Companies />} />
       <Route path="company/settings" element={<CompanySettings />} />
+      <Route path="company/settings/ai-accounts" element={<AiAccountsSettings />} />
+      <Route path="company/settings/agents/:providerSlug" element={<AiProviderSettings />} />
       <Route path="company/settings/connections" element={<CompanyConnections />} />
       <Route path="company/settings/notifications" element={<NotificationSettings />} />
       <Route path="company/settings/instructions" element={<CompanyInstructions />} />

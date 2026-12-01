@@ -196,6 +196,18 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
       });
       return;
     }
+    // ORG-1406: a card retired because the agent's AI connection works again
+    // reopens its blocked task exactly like an accepted repair.
+    if (retiredForAvailableConnection && payload?.purpose === "ai" && loaded.issue.status === "blocked") {
+      const restored = await restoreAiBlockedTask(loaded);
+      if (!restored) {
+        await db.update(connectionIntentDeliveries).set({ deliveredAt: new Date() }).where(and(eq(connectionIntentDeliveries.interactionId, interactionId),
+          eq(connectionIntentDeliveries.companyId, claimed.companyId),
+          eq(connectionIntentDeliveries.nextAttemptAt, claimed.nextAttemptAt), isNull(connectionIntentDeliveries.deliveredAt)));
+        return;
+      }
+      loaded.issue = restored;
+    }
     if (retiredForAvailableConnection) {
       const publications: ActivityPublication[] = [];
       const current = await db.transaction(async tx => {
@@ -266,6 +278,12 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
         FROM issue_thread_interactions card LEFT JOIN issues task ON task.id = card.issue_id AND task.company_id = card.company_id
         WHERE card.kind = 'connection_intent' AND card.status = 'pending'
           AND (task.id IS NULL OR (task.status IN ('in_progress', 'in_review') AND task.assignee_user_id IS NULL))
+        UNION ALL
+        -- A blocked task's AI card waits passively for its connection to work again.
+        SELECT TRUE AS passive
+        FROM issue_thread_interactions card JOIN issues task ON task.id = card.issue_id AND task.company_id = card.company_id
+        WHERE card.kind = 'connection_intent' AND card.status = 'pending' AND card.payload->>'purpose' = 'ai'
+          AND task.status = 'blocked' AND task.assignee_user_id IS NULL
       ) SELECT EXISTS (SELECT 1 FROM pending_deliveries WHERE NOT passive
         UNION ALL SELECT 1 FROM pending_intents WHERE NOT passive) AS active,
         EXISTS (SELECT 1 FROM pending_deliveries UNION ALL SELECT 1 FROM pending_intents) AS present`);

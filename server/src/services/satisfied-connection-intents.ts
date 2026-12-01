@@ -4,8 +4,8 @@ import { enqueueTerminalIssueInteractionChatPublications } from "./chat-interact
 import { connectionManagementService } from "./connection-management.js";
 import { chatCredentialEntryGenerations } from "./chat-channels/credentials.js";
 import { and, asc, eq, gt, inArray, isNull, notInArray, or } from "drizzle-orm";
-import { approvals, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, toolConnections, companyMemberships, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
-import { connectionIntentPayloadSchema } from "@paperclipai/shared";
+import { agents, approvals, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, toolConnections, companyMemberships, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { aiConnectionBindingSchema, connectionIntentPayloadSchema } from "@paperclipai/shared";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { chatCredentialRotationId, connectionIntentService } from "./connection-intents.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -13,7 +13,7 @@ import { logger } from "../middleware/logger.js";
 import { createToolGatewayService } from "./tool-gateway.js";
 
 type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "projectId" | "status" | "assigneeAgentId" | "assigneeUserId">;
-type Intent = Pick<typeof issueThreadInteractions.$inferSelect, "id" | "companyId" | "issueId" | "kind" | "status" | "payload" | "addresseeUserId"> & Partial<Pick<typeof issueThreadInteractions.$inferSelect, "sourceRunId">>;
+type Intent = Pick<typeof issueThreadInteractions.$inferSelect, "id" | "companyId" | "issueId" | "kind" | "status" | "payload" | "addresseeUserId"> & Partial<Pick<typeof issueThreadInteractions.$inferSelect, "sourceRunId">> & { createdAt?: Date | string | null };
 
 /** Verify existing access only. This never installs tools, grants access, or adopts an identity. */
 async function findAvailableToolConnection(db: Db, task: Task, intent: Intent, policyRunId?: string | null) {
@@ -65,8 +65,9 @@ async function findAvailableToolConnection(db: Db, task: Task, intent: Intent, p
     });
     return capability.allowed ? connection : null;
   }
-  // Additional permissions, provider authentication and inbox setup still need
-  // their governed completion paths. Aggregator cards also name an upstream app.
+  if (payload.purpose === "ai") return findRepairedAiConnection(db, task, intent, payload);
+  // Additional permissions and inbox setup still need their governed
+  // completion paths. Aggregator cards also name an upstream app.
   if (payload.purpose || payload.accessRequest || payload.upstreamService
     || payload.requestingAgentId !== task.assigneeAgentId || !intent.addresseeUserId) return null;
   if (intent.addresseeUserId !== "local-board") {
@@ -87,6 +88,36 @@ async function findAvailableToolConnection(db: Db, task: Task, intent: Intent, p
     issueId: task.id, projectId: task.projectId,
   });
   return access.allowedCount + access.askFirstCount > 0 ? connection : null;
+}
+
+/**
+ * ORG-1406: an AI authentication card is satisfied once the agent's saved AI
+ * binding selects a working account again, whether it was reconnected here,
+ * in Settings → AI accounts, or the agent was switched to another account.
+ * Only a change made after the card was raised counts, so an unchanged
+ * binding can never loop a task through the same failure.
+ */
+async function findRepairedAiConnection(db: Db, task: Task, intent: Intent,
+  payload: { requestingAgentId: string; serviceSlug: string; agentSetup?: true; accessRequest?: unknown }) {
+  // Agent-setup repair and first-time adoption keep their governed paths.
+  if (payload.agentSetup || payload.accessRequest || payload.requestingAgentId !== task.assigneeAgentId
+    || !intent.addresseeUserId || !intent.createdAt) return null;
+  if (intent.addresseeUserId !== "local-board") {
+    const [membership] = await db.select().from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, task.companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, intent.addresseeUserId),
+    ));
+    if (membership?.status !== "active" || !membership.membershipRole || membership.membershipRole === "viewer") return null;
+  }
+  const [agent] = await db.select({ runtimeConfig: agents.runtimeConfig, updatedAt: agents.updatedAt }).from(agents)
+    .where(and(eq(agents.id, payload.requestingAgentId), eq(agents.companyId, task.companyId)));
+  if (!agent || !aiConnectionBindingSchema.safeParse((agent.runtimeConfig as { aiConnection?: unknown } | null)?.aiConnection).success) return null;
+  const connection = await connectionIntentService(db).usableConnectionForAgent({ companyId: task.companyId,
+    agentId: payload.requestingAgentId, responsibleUserId: intent.addresseeUserId, serviceSlug: payload.serviceSlug,
+    purpose: "ai", sourceRunId: intent.sourceRunId ?? null });
+  if (!connection) return null;
+  const changedAt = Math.max(new Date(connection.updatedAt).getTime(), agent.updatedAt.getTime());
+  return changedAt > new Date(intent.createdAt).getTime() ? connection : null;
 }
 
 export async function findSatisfiedToolConnection(db: Db, task: Task, intent: Intent, policyRunId?: string | null) {
@@ -171,7 +202,9 @@ export function satisfiedConnectionIntentService(db: Db) {
             const interaction = await issueThreadInteractionService(txDb).getById(retired.id);
             if (interaction) await enqueueTerminalIssueInteractionChatPublications(txDb, interaction);
             await tx.update(issues).set({ updatedAt: now }).where(and(eq(issues.id, task.id), eq(issues.companyId, task.companyId)));
-            if (continues) {
+            // A repaired AI card also reopens its blocked task through delivery.
+            const repairsBlockedAi = task.status === "blocked" && (intent.payload as { purpose?: string } | null)?.purpose === "ai";
+            if (continues || repairsBlockedAi) {
               await tx.insert(connectionIntentDeliveries).values({ interactionId: intent.id, companyId: task.companyId }).onConflictDoNothing();
               await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection);
             }

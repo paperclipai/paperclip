@@ -21,7 +21,7 @@ const meta = {
   ...reviewLifecycle,
   decorators: [
     (Story) => (
-      <ReviewFrame location="Task thread → existing connection request card → inline Fix connection. Reuses ConnectionIntentInteractionBody and its completion/focus behavior; the gateway credential fields are proposed.">
+      <ReviewFrame location="Task thread → existing connection request card → inline Reconnect. Reuses ConnectionIntentInteractionBody and its completion/focus behavior; the gateway credential fields are proposed.">
         <Story />
       </ReviewFrame>
     ),
@@ -43,7 +43,7 @@ export const ReconnectWalkthrough: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await userEvent.click(
-      canvas.getByRole("button", { name: "Fix connection" }),
+      canvas.getByRole("button", { name: /^Reconnect / }),
     );
     const dialog = within(
       await canvas.findByRole("region", { name: "Gateway credential repair" }),
@@ -62,7 +62,7 @@ export const ReconnectWalkthrough: Story = {
 export const CancelRestoresFocus: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    const trigger = canvas.getByRole("button", { name: "Fix connection" });
+    const trigger = canvas.getByRole("button", { name: /^Reconnect / });
     await userEvent.click(trigger);
     const dialog = within(
       await canvas.findByRole("region", { name: "Gateway credential repair" }),
