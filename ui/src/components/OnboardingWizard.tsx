@@ -174,6 +174,7 @@ import {
   resolveRouteOnboardingOptions,
 } from "../lib/onboarding-route";
 import { useCloudInstance } from "../hooks/useCloudInstance";
+import { useCompanyCreationAccess } from "../hooks/useCompanyCreationAccess";
 import { PillGuy } from "./onboarding/PillGuy";
 import { SleepingZs } from "./onboarding/SleepingZs";
 import {
@@ -473,11 +474,22 @@ function OnboardingWizardInner({
           companies,
           cloudManaged: Boolean(cloudInstance),
         });
-  const effectiveOnboardingOpen =
-    onboardingOpen || (routeOnboardingOptions !== null && !routeDismissed);
   const effectiveOnboardingOptions = onboardingOpen
     ? onboardingOptions
     : routeOnboardingOptions ?? {};
+  const existingCompanyId = effectiveOnboardingOptions.companyId;
+  const [createdCompanyId, setCreatedCompanyId] = useState<string | null>(
+    existingCompanyId ?? (saved?.createdCompanyId as string) ?? null
+  );
+  const onboardingRequested = onboardingOpen || (routeOnboardingOptions !== null && !routeDismissed);
+  const { canCreateCompany } = useCompanyCreationAccess(onboardingRequested && !cloudInstance);
+  const effectiveOnboardingOpen =
+    onboardingRequested &&
+    Boolean(
+      effectiveOnboardingOptions.companyId ||
+      createdCompanyId ||
+      canCreateCompany,
+    );
 
   // Sync disabled adapter types only when the wizard is visible. The wizard is
   // mounted globally, including on /auth, where protected adapter routes are
@@ -489,7 +501,6 @@ function OnboardingWizardInner({
   // front door and its own step 0 are gone: there is one path now, so the
   // wizard drops the customer straight onto the first real question.
   const initialStep = effectiveOnboardingOptions.initialStep ?? 1;
-  const existingCompanyId = effectiveOnboardingOptions.companyId;
 
   const [step, setStep] = useState<Step>((saved?.step as Step) ?? initialStep);
   // The step this run *entered* on, which bounds how far back it can walk.
@@ -633,10 +644,6 @@ function OnboardingWizardInner({
   const [claudeOAuthStatus, setClaudeOAuthStatus] =
     useState<ClaudeOAuthTokenStatusResponse | null>(null);
 
-  // Created entity IDs — pre-populate from existing company when skipping step 1
-  const [createdCompanyId, setCreatedCompanyId] = useState<string | null>(
-    existingCompanyId ?? (saved?.createdCompanyId as string) ?? null
-  );
   const savedKeys = useSavedProviderKeys(
     createdCompanyId,
     apiKeyEnvKeyFor(adapterType),
@@ -874,6 +881,12 @@ function OnboardingWizardInner({
       clearCompanyScopedState();
     }
   }, [effectiveOnboardingOpen, effectiveOnboardingOptions.companyId]);
+
+  useEffect(() => {
+    if (effectiveOnboardingOpen && createdCompanyId && !canCreateCompany && step === 1) {
+      setStep(3);
+    }
+  }, [effectiveOnboardingOpen, createdCompanyId, canCreateCompany, step]);
 
   // Backfill issue prefix for an existing company once companies are loaded.
   useEffect(() => {
@@ -2950,7 +2963,9 @@ function OnboardingWizardInner({
     }
   }
 
-  if (!effectiveOnboardingOpen) return null;
+  if (!effectiveOnboardingOpen || (step === 1 && !canCreateCompany)) return null;
+
+  const navigationEntryStep = canCreateCompany ? entryStep : Math.max(entryStep, 3);
 
   // The arc strip stands in for the full-length bar only when the run began on
   // the arc — the Cloud-first path, where the company already exists and step 1
@@ -3083,7 +3098,7 @@ function OnboardingWizardInner({
                     canJumpToOnboardingStep({
                       targetStep: ONBOARDING_WIZARD_STEPS[target - 1]!,
                       currentStep: step,
-                      entryStep,
+                      entryStep: navigationEntryStep,
                     })
                   }
                   onJumpToStep={(target) =>
@@ -3102,7 +3117,7 @@ function OnboardingWizardInner({
                     canJumpToOnboardingStep({
                       targetStep: AGENT_ARC_WIZARD_STEPS[target - 1]!,
                       currentStep: step,
-                      entryStep,
+                      entryStep: navigationEntryStep,
                     })
                   }
                   onJumpToStep={(target) => setStep(AGENT_ARC_WIZARD_STEPS[target - 1]! as Step)}
@@ -3824,7 +3839,7 @@ function OnboardingWizardInner({
                     // only means "the previous step" once nothing is running.
                     step === 4 && connectPhase !== "idle"
                       ? unwindConnectStep
-                      : canGoBackFromOnboardingStep({ currentStep: step, entryStep })
+                      : canGoBackFromOnboardingStep({ currentStep: step, entryStep: navigationEntryStep })
                         ? () => setStep(backStepFrom(step))
                         : undefined
                   }
