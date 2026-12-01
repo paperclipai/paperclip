@@ -58,7 +58,7 @@ test("repair the selected AI account inside the task and continue without anothe
   await page.getByRole("textbox", { name: "editable markdown" }).fill(`Inline repair acceptance: calculate 31 * 37. Post exactly ${proof}, then mark Done. This first attempt should block on my revoked default; I will reconnect it inside this task. Do not change configuration, create subtasks, or modify files.`);
   await page.getByRole("button", { name: "Send", exact: true }).click();
   }
-  const fix = page.getByRole("button", { name: "Fix connection", exact: true });
+  const fix = page.getByRole("button", { name: /^Reconnect / });
   await expect(fix).toBeVisible({ timeout: 60_000 });
   await fix.click();
   const inline = page.getByTestId("ai-connection-inline-repair");

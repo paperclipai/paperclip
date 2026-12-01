@@ -257,5 +257,5 @@ test('withdrawn setup requests remain terminal on a narrow light layout', async 
   await page.goto('/iframe.html?id=connections-in-task-connections--ai-withdrawn&viewMode=story&globals=theme:light');
   await expect(page.getByTestId('connection-intent-terminal')).toBeVisible();
   await expect(page.getByText('Connection request withdrawn', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Fix connection', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^Reconnect / })).toHaveCount(0);
 });

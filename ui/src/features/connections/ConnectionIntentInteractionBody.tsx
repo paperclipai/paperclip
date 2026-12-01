@@ -19,6 +19,8 @@ import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnec
 import { AiProviderSetup } from "@/components/ai-connections/AiProviderSetup";
 import { defaultAiConnectionName } from "@/components/ai-connections/model";
 import { AppLogo } from "@/pages/apps/AppLogo";
+import { aiAccountsSettingsHref } from "@/pages/ai-accounts-href";
+import { Link } from "@/lib/router";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { Button } from "@/components/ui/button";
 import {
@@ -290,6 +292,14 @@ export function ConnectionIntentInteractionBody({
             title: accessRequest ? "Access declined" : "Connection declined",
             body: accessRequest ? null : isAi ? "The task still needs a working AI connection before it can run." : `${interaction.payload.requestingAgentName} was notified and can continue without it.`,
           }
+        : interaction.status === "expired" && isAi && resultOutcome === "expired" && interaction.result && "connectionId" in interaction.result
+          ? {
+              // Retired by the server because the agent's AI connection works
+              // again (reconnected, or switched outside this card).
+              icon: CheckCircle2,
+              title: `${serviceName} connected`,
+              body: "The agent’s AI connection works again. The task resumes automatically.",
+            }
         : interaction.status === "expired"
           ? {
               icon: Clock,
@@ -487,10 +497,37 @@ export function ConnectionIntentInteractionBody({
         allAgents={false}
         onComplete={(result) => selectAiAccountMutation.mutate({ ...result, generation })}
         onCancel={() => { closeSetup(); returnFocusToCard(); }}
-      /> : <p role="status" className={cn("text-sm text-muted-foreground", ANALYTICS_MASK_CLASS)}>
-        {repair.connection.ownership === "personal" ? `${repair.connection.ownerName ?? "The account owner"} must reconnect ${repair.connection.name}.` : `The account owner must reconnect ${repair.connection.name}.`}
-        {" "}You can continue here once it is restored.
-      </p>
+      /> : <div className="space-y-4">
+        {/* Only the person who saved an account can sign it in again (server
+            rule). Connecting a fresh account and switching this agent to it
+            is the same repair, so the card never dead-ends here. */}
+        <p role="status" className={cn("text-sm text-muted-foreground", ANALYTICS_MASK_CLASS)}>
+          {repair.connection.name} was saved by {repair.connection.ownership === "personal" ? repair.connection.ownerName ?? "someone else" : "someone else"}, so it can’t be signed in again from here.
+          {" "}Connect another {aiProviderName} account below and {interaction.payload.requestingAgentName} switches to it.
+          {" "}<Link to={aiAccountsSettingsHref()} className="underline underline-offset-2 hover:text-foreground">Manage AI accounts</Link>
+        </p>
+        {repair.connection.routing ? <AiProviderSetup
+          companyId={interaction.companyId}
+          agentId={interaction.payload.requestingAgentId}
+          initialProvider={repair.connection.routing.kind}
+          initialProtocol={repair.connection.routing.protocol}
+          onComplete={(binding) => selectAiAccountMutation.mutate({ connectionId: binding.connectionId, grantId: binding.grantId, method: binding.method ?? "api_key", generation })}
+          onCancel={() => { closeSetup(); returnFocusToCard(); }}
+        /> : <AiConnectionCredentialStep
+          companyId={interaction.companyId}
+          provider={repair.connection.provider}
+          initialMethod={repair.connection.method}
+          fixedMethod={false}
+          name={defaultAiConnectionName(addresseeName ?? addresseeLabel, repair.connection.provider, repair.connection.method)}
+          nameForMethod={(method) => defaultAiConnectionName(addresseeName ?? addresseeLabel, repair.connection.provider, method)}
+          hideName
+          ownership={repair.connection.ownership}
+          agentIds={[interaction.payload.requestingAgentId]}
+          allAgents={false}
+          onComplete={(result) => selectAiAccountMutation.mutate({ ...result, generation })}
+          onCancel={() => { closeSetup(); returnFocusToCard(); }}
+        />}
+      </div>
     : aiConnection && aiConnection.mode !== "responsible_user"
       ? <p role="status" className="text-sm text-muted-foreground">The selected account is no longer available to you. Ask its owner to restore access, or choose an available AI connection in the agent’s settings.</p>
       : aiConnection ? <AiConnectionCredentialStep
@@ -587,8 +624,10 @@ export function ConnectionIntentInteractionBody({
             >
               Not now
             </Button>}
-            {isAi ? <Button type="button" disabled={completeMutation.isPending || adoptMutation.isPending || selectAiAccountMutation.isPending} onClick={() => open ? closeSetup() : setOpen(true)}>
-              <Plug className="h-4 w-4" />{open ? "Close setup" : readyForAdoption ? "Continue setup" : needsOwnAiConnection ? `Connect ${aiProviderName}` : "Fix connection"}
+            {isAi ? open ? (readyForAdoption || selectedReady) && <Button type="button" variant="ghost" disabled={completeMutation.isPending || adoptMutation.isPending || selectAiAccountMutation.isPending} onClick={() => { closeSetup(); returnFocusToCard(); }}>
+              Cancel
+            </Button> : <Button type="button" disabled={completeMutation.isPending || adoptMutation.isPending || selectAiAccountMutation.isPending} onClick={() => setOpen(true)}>
+              <Plug className="h-4 w-4" />{readyForAdoption ? "Continue setup" : needsOwnAiConnection ? `Connect ${aiProviderName}` : `Reconnect ${aiProviderName}`}
             </Button> : <Dialog open={open} onOpenChange={setOpen}>
               <DialogTrigger asChild>
                 <Button type="button">

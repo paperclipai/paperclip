@@ -326,7 +326,7 @@ const aiRepair: Story = {
   render: () => <Host><Card interaction={aiPending} /></Host>,
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByRole("button", { name: "Fix connection" }));
+    await userEvent.click(await canvas.findByRole("button", { name: "Reconnect OpenRouter" }));
     await expect(await canvas.findByLabelText("Connection name")).toBeDisabled();
     await expect(within(document.body).queryByRole("dialog")).not.toBeInTheDocument();
   },
@@ -336,7 +336,7 @@ export const AiWithdrawn: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(await canvas.findByText("Connection request withdrawn")).toBeVisible();
-    await expect(canvas.queryByRole("button", { name: "Fix connection" })).not.toBeInTheDocument();
+    await expect(canvas.queryByRole("button", { name: "Reconnect OpenRouter" })).not.toBeInTheDocument();
   },
 };
 export const AiInlineRepair = aiRepair;
@@ -362,12 +362,19 @@ export const AiRepairInvalidKey: Story = { ...aiRepair, parameters: { connection
   await userEvent.click(canvas.getByRole("button", { name: "Connect" }));
   await expect(await canvas.findByRole("alert")).toHaveTextContent("This key could not be verified. Check it and try again.");
 }};
+// ORG-1406: an account saved by someone else can't be signed in again here,
+// so the card connects a fresh account and switches the agent to it.
 export const AiRepairOwnerRequired: Story = { ...aiRepair, parameters: { connectionScenario: { ai: true, ownerOnly: true } }, play: async ({canvasElement}) => {
   const canvas = within(canvasElement);
-  await userEvent.click(await canvas.findByRole("button", { name: "Fix connection" }));
-  await expect(await canvas.findByText(/Alex must reconnect/)).toBeVisible();
-  await expect(canvas.queryByPlaceholderText("Enter API key here")).not.toBeInTheDocument();
+  await userEvent.click(await canvas.findByRole("button", { name: "Reconnect OpenRouter" }));
+  await expect(await canvas.findByText(/can’t be signed in again from here/)).toBeVisible();
+  await expect(canvas.getByRole("link", { name: "Manage AI accounts" })).toBeVisible();
+  await expect(await canvas.findByPlaceholderText("Enter API key here")).toBeVisible();
+  await expect(canvas.queryByRole("button", { name: "Close setup" })).not.toBeInTheDocument();
 }};
+export const AiRepairOwnerRequiredClosed: Story = { ...card(aiPending, { ai: true, ownerOnly: true }) };
+export const AiRetiredAfterSwitch: Story = { ...card({ ...aiPending, status: "expired", resolvedAt: new Date("2026-12-01T09:00:00Z"),
+  result: { version: 1, outcome: "expired", connectionId: connection.id, reason: "An already authorized connection is available to the requesting agent." } }, { ai: true }) };
 
 function missingAiInteraction(provider: "anthropic" | "openai"): ConnectionIntentInteraction {
   return { ...aiPending, payload: { ...aiPending.payload, serviceSlug: provider, serviceName: provider === "anthropic" ? "Claude" : "OpenAI", serviceLogoUrl: `/brands/${provider === "anthropic" ? "claude" : "codex"}-color.svg`, serviceDarkLogoUrl: null } };
@@ -376,7 +383,7 @@ const missingAi = (provider: "anthropic" | "openai"): Story => ({
   ...card(missingAiInteraction(provider), { ai: true, missingAiAccount: provider }),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByRole("button", { name: "Fix connection" }));
+    await userEvent.click(await canvas.findByRole("button", { name: `Connect ${provider === "anthropic" ? "Claude" : "OpenAI"}` }));
     await expect(await canvas.findByLabelText("Connection name")).toBeEnabled();
     await expect(within(document.body).queryByRole("dialog")).not.toBeInTheDocument();
     await expect(await canvas.findByRole("radio", { name: `${provider === "anthropic" ? "Claude" : "OpenAI"} Subscription` })).toBeVisible();
