@@ -26,6 +26,13 @@ describe("plugin Runner provider credential names", () => {
     expect(rustAcpxCredentialNames("antigravity")).toContain("PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET");
     expect(rustCandidateAgents).toContain("antigravity");
     expect(rustOpenCodeNames).toContain("OPENROUTER_API_KEY");
+    expect(rustOpenCodeNames).toContain("GEMINI_API_KEY");
+    expect(rustOpenCodeNames).toContain("GOOGLE_GENERATIVE_AI_API_KEY");
+    expect(OPEN_CODE_RUNNER_ENVIRONMENT_KEYS.has("OPENROUTER_API_KEY")).toBe(true);
+    expect(OPEN_CODE_RUNNER_ENVIRONMENT_KEYS.has("GEMINI_API_KEY")).toBe(true);
+    expect(OPEN_CODE_RUNNER_ENVIRONMENT_KEYS.has("GOOGLE_GENERATIVE_AI_API_KEY")).toBe(true);
+    expect(OPEN_CODE_RUNNER_ENVIRONMENT_KEYS.has("UNRELATED_SECRET")).toBe(false);
+    expect(rustOpenCodeNames).not.toContain("UNRELATED_SECRET");
   });
 
   it.each(providers)("routes every %s credential variable through the Runner", (provider, sets) => {

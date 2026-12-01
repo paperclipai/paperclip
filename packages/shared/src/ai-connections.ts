@@ -97,7 +97,7 @@ export const AI_CONNECTION_CAPABILITIES: Record<
     methods: { api_key: { adapters: ["copilot_runtime"], envKey: "COPILOT_GITHUB_TOKEN" } },
   },
   google: { name: "Google", methods: {
-    api_key: { adapters: ["gemini_local", "pi_local", "antigravity_runtime"], envKey: "GEMINI_API_KEY" },
+    api_key: { adapters: ["gemini_local", "pi_local", "opencode_local", "antigravity_runtime"], envKey: "GEMINI_API_KEY" },
     subscription: { adapters: ["antigravity_runtime"], envKey: "GEMINI_HOME" },
   } },
   anthropic: {
@@ -150,6 +150,10 @@ export function isAiConnectionCompatible(
   if (adapterType === "pi_local") return (requirement.method === "api_key" || ("mode" in requirement && requirement.mode === "responsible_user"))
     && ["openrouter", "openai", "anthropic", "google"].includes(requirement.provider)
     && typeof model === "string" && model.startsWith(`${requirement.provider}/`);
+  if (adapterType === "opencode_local" && (requirement.provider === "google" || requirement.provider === "openrouter")) {
+    return (requirement.method === "api_key" || ("mode" in requirement && requirement.mode === "responsible_user"))
+      && typeof model === "string" && model.startsWith(`${requirement.provider}/`);
+  }
   if ("mode" in requirement && requirement.mode !== "responsible_user" && requirement.method === "api_key")
     return ["claude_local", "codex_local", "opencode_local", "hermes_local", "gemini_local", "grok_local", "copilot_runtime"].includes(adapterType);
   const methods = AI_CONNECTION_CAPABILITIES[requirement.provider].methods;

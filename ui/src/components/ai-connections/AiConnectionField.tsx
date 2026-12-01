@@ -108,10 +108,15 @@ export function AiConnectionField({
   routerAdapterType?: string;
   onUseHarnessAuth?: () => void;
 }) {
-  const piProvider = adapterType === "pi_local" ? model?.split("/")[0] : undefined;
-  const provider = adapterType === "pi_local" && ["anthropic", "openai", "google", "openrouter"].includes(piProvider ?? "")
-    ? piProvider as AiProvider
-    : adapterType === "pi_local" && value && value.mode !== "router" ? value.provider : aiProviderForAdapter(adapterType);
+  const multiProviders: Record<string, readonly string[]> = {
+    pi_local: ["anthropic", "openai", "google", "openrouter"],
+    opencode_local: ["google", "openrouter"],
+  };
+  const allowedProviders = multiProviders[adapterType];
+  const modelProvider = allowedProviders ? model?.split("/")[0] : undefined;
+  const provider = modelProvider && allowedProviders.includes(modelProvider)
+    ? modelProvider as AiProvider
+    : allowedProviders && value && value.mode !== "router" ? value.provider : aiProviderForAdapter(adapterType);
   const returnFocus = useRef<HTMLElement | null>(null);
   const restoreFocus = (event: Event) => { event.preventDefault(); returnFocus.current?.focus(); };
   const [adopting, setAdopting] = useState(false);
