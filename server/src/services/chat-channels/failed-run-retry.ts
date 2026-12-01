@@ -99,7 +99,7 @@ import {
 import { CHAT_CONVERSATION_ID_KEY } from "../../modules/run-dispatch/index.js";
 
 
-type DbOrTransaction = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
+import type { DbOrTransaction } from "./runtime-types.js";
 type DeliveryRow = typeof chatDeliveries.$inferSelect;
 type RetryRuntimeFence = { credentialFingerprint: string; generation: number };
 const FAILED_RUN_RETRY_IDENTITY_CONTENTION_MS = 60_000;
