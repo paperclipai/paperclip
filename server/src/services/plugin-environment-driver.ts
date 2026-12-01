@@ -149,32 +149,23 @@ export function pluginSupportsLoginPty(
   ].every(method => methods.includes(method));
 }
 
+const TASK_WORKER_METHODS = ["environmentTask", "environmentAcquireLease", "environmentReleaseLease"] as const;
+
 type AdapterSupportDeclaration = Pick<PluginEnvironmentDriverDeclaration,
   "supportedAdapters" | "supportsTasks" | "supportsLoginPty" | "creationOperationVersion">;
 
-/**
- * The adapters a running worker supports end to end, or undefined for a driver
- * that predates `supportedAdapters`. An adapter stays only when the worker
- * implements its whole lifecycle: Runner tasks and, when Paperclip has a sign-in
- * for the adapter, the login pseudo-terminal plus credential read-back for a
- * sign-in that saves a file. A missing method removes the adapter, never only
- * its sign-in.
- */
 export function pluginDriverSupportedAdapters(driver: AdapterSupportDeclaration, methods: readonly string[]): string[] | undefined {
   if (!driver.supportedAdapters) return undefined;
-  if (driver.supportsTasks !== true || !methods.includes("environmentTask")) return [];
+  if (driver.supportsTasks !== true || !TASK_WORKER_METHODS.every((method) => methods.includes(method))) return [];
   return driver.supportedAdapters.filter((adapter) => {
     const key = adapterLoginCommandKey(adapter);
     return !key || pluginSupportsLoginPty(driver, methods, ADAPTER_LOGIN_CREDENTIAL_SOURCE[key] === "file");
   });
 }
 
-/** The adapters whose Paperclip sign-in a running worker hosts. */
 export function pluginDriverLoginAdapters(driver: AdapterSupportDeclaration, methods: readonly string[]): string[] {
   const supported = pluginDriverSupportedAdapters(driver, methods);
   if (supported) return supported.filter((adapter) => adapterLoginCommandKey(adapter) !== undefined);
-  // A driver without the list keeps its earlier sign-ins: Claude, and Codex
-  // when its worker reads the saved credential back.
   if (!pluginSupportsLoginPty(driver, methods)) return [];
   return ["claude_local", ...(pluginSupportsLoginPty(driver, methods, true) ? ["codex_local"] : [])];
 }
@@ -218,9 +209,7 @@ export interface ReadyPluginEnvironmentDriver {
    * matches the acquisition guard, which also verifies the same methods live.
    */
   reusableLeaseMethodsVerified: boolean;
-  /** Adapters the running worker supports end to end; undefined when the driver predates the list. */
   supportedAdapters?: string[];
-  /** Adapters whose Paperclip sign-in the running worker hosts. */
   loginAdapters: string[];
   supportsInteractiveSetup?: PluginEnvironmentDriverDeclaration["supportsInteractiveSetup"];
   interactiveSetupConnectionTypes?: PluginEnvironmentDriverDeclaration["interactiveSetupConnectionTypes"];

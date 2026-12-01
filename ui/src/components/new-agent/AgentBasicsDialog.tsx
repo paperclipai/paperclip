@@ -88,7 +88,6 @@ export function AgentBasicsDialog({
   const adaptersView = useQueryView(adaptersQuery);
   const adapters = adaptersView.data;
   const nativeRunner = adapters?.find(adapter => adapter.type === "paperclip_runner" && adapter.loaded && !adapter.disabled && adapter.supportedRunners?.length !== 0);
-  // A Runner task driver that lists its adapters offers only those wrapper choices.
   const wrapperSupports = (harness: string) => Boolean(nativeRunner) && (!nativeRunner?.supportedAdapters || nativeRunner.supportedAdapters.includes(harness));
   const copilotAvailable = (!cloud || harnessPolicy.isCloudRunnerProviderAllowed("copilot")) && wrapperSupports("copilot_runtime") && PAPERCLIP_RUNNER_ACPX_PROFILES.some(profile => profile.value === "copilot" && profile.qualified);
   const kimiAvailable = (!cloud || harnessPolicy.isCloudRunnerProviderAllowed("kimi")) && wrapperSupports("kimi_local") && experimental.data?.enableNativeRunner === true

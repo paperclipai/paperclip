@@ -778,7 +778,6 @@ describe("Runner-only plugin environments", () => {
     expect(target).toEqual({ driver: "plugin", runnerTasks: true, supportedAdapters: ["claude_local", "copilot_runtime"] });
     expect(agentRunnerAvailability("claude_local", target)).toEqual({ supportedRunners: ["paperclip"], defaultRunner: "paperclip" });
     expect(agentRunnerAvailability("grok_local", target)).toEqual({ supportedRunners: [], defaultRunner: "legacy" });
-    // The wrapper stays offered for its listed choices, such as Copilot, and only an empty list removes it.
     expect(agentRunnerAvailability("paperclip_runner", { ...target, supportedAdapters: ["copilot_runtime"] }).supportedRunners).not.toEqual([]);
     expect(agentRunnerAvailability("paperclip_runner", { ...target, supportedAdapters: [] })).toEqual({ supportedRunners: [], defaultRunner: "legacy" });
     const copilot = { provider: "acpx", acpxAgent: "copilot", model: "gpt-5" };

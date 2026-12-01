@@ -26,7 +26,6 @@ export type RunnerTarget = {
   runnerTasks?: boolean;
   managedCloudImage?: boolean;
   warmTaskVersion?: 1;
-  /** Adapters a Runner task driver declares. Others are unavailable on it; undefined keeps every Runner harness. */
   supportedAdapters?: string[];
   executionMode?: ExecutionPolicy["executionMode"];
 };
@@ -67,8 +66,6 @@ export function agentRunnerAvailability(harness: string, target: RunnerTarget = 
       defaultRunner: legacy || !supported ? "legacy" : "paperclip" };
   }
   if (target.driver === "unavailable") return { supportedRunners: [], defaultRunner: "legacy" };
-  // The paperclip_runner wrapper carries the ACPX choices that have no adapter
-  // of their own, such as Copilot. Each choice checks the list itself.
   if (target.runnerTasks && target.supportedAdapters && (harness === "paperclip_runner"
     ? target.supportedAdapters.length === 0 : !target.supportedAdapters.includes(harness))) {
     return { supportedRunners: [], defaultRunner: "legacy" };
@@ -386,20 +383,13 @@ function resolveAgentRunner(input: AgentRunnerSelection): { adapterType: string;
   return { adapterType: "paperclip_runner", adapterConfig: config };
 }
 
-/**
- * A Runner task driver that declares its supported adapters runs only those.
- * Saving an agent with another harness on it fails here, before any run.
- */
 export async function assertRunnerTaskEnvironmentSupportsHarness(db: Db, companyId: string, input: {
   adapterType: string; adapterConfig?: Record<string, unknown>; defaultEnvironmentId?: string | null;
   pluginWorkers?: PluginRunnerTaskWorkers;
 }) {
   if (input.adapterType !== "paperclip_runner") return;
   const harness = agentHarnessName(input.adapterType, input.adapterConfig ?? {});
-  // Cursor Cloud runs through its provider API placement, never on the environment.
   if (harness === "cursor_cloud") return;
-  // Read only the saved environment. Forced execution modes run elsewhere, and
-  // their own environment resolution stays with the run.
   const { instanceSettingsService } = await import("./instance-settings.js");
   const { environmentService } = await import("./environments.js");
   const settings = await instanceSettingsService(db).get();
@@ -415,7 +405,6 @@ export async function assertRunnerTaskEnvironmentSupportsHarness(db: Db, company
 
 export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string, input: AgentRunnerSelection & {
   defaultEnvironmentId?: string | null;
-  /** The running plugin workers. With them, a plugin driver offers only the adapters its worker supports end to end. */
   pluginWorkers?: PluginRunnerTaskWorkers;
 }) {
   const disabledTypes = await adapterSettingsService(db).getDisabledTypes();
@@ -453,8 +442,6 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
   }
   const target = await resolveAgentRunnerTargetForCompany(db, companyId, input.defaultEnvironmentId, input.disabledTypes, input.pluginWorkers);
   const selected = resolveNewAgentRunner({ ...input, target });
-  // A saved Paperclip Runner agent can skip the availability check above, so
-  // check its harness against the target's supported adapters here too.
   assertRunnerTargetSupportsHarness(target, selected);
   return selected;
 }

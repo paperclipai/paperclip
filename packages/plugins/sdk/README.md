@@ -1609,9 +1609,11 @@ not agent-facing tools or UI. Never expose or persist it. See
 
 ## Supported adapters
 
-A Runner task driver (`supportsTasks: true`) declares the adapters it runs in
-`supportedAdapters`, for example `["claude_local", "codex_local", "grok_local"]`.
-Support is all or nothing. Listing an adapter means the driver runs it and, when
+A Runner task driver (`kind: "environment_driver"` with `supportsTasks: true`)
+declares the adapters it runs in `supportedAdapters`, for example
+`["claude_local", "codex_local", "grok_local"]`. Support is all or nothing.
+Listing an adapter means the driver runs it, with the `onEnvironmentTask`,
+`onEnvironmentAcquireLease` and `onEnvironmentReleaseLease` hooks, and, when
 Paperclip has a sign-in for that adapter, hosts the whole sign-in: the login PTY
 hooks, plus `onLoginPtyReadCredential` when the sign-in saves a credential file
 (Codex and Grok today). The manifest is rejected when it lists such an adapter

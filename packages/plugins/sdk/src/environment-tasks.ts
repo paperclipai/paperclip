@@ -76,11 +76,6 @@ const providerCredential = z.object({
   }
 });
 
-/**
- * Providers whose subscription sign-in saves a credential file. The task installs
- * the file as written in the provider's home and exports its refreshed copy.
- * A Codex API-key account uses the same file form.
- */
 export const ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS = ["codex", "grok"] as const;
 export type PluginEnvironmentTaskAuthFileProvider = typeof ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS[number];
 

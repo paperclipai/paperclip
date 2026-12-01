@@ -6,7 +6,6 @@ import { managedAiCredentialWritebackBindingSchema, syncManagedAiCredentials, sy
 
 const handoffSchema = z.object({
   accountIdentity: z.string().min(1),
-  /** The provider whose saved sign-in file returns; absent on handoffs recorded before Grok, which are Codex. */
   provider: z.enum(ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS).optional(),
   binding: managedAiCredentialWritebackBindingSchema,
   state: z.enum(["pending", "complete"]),

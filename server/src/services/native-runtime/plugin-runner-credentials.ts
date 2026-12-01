@@ -48,8 +48,6 @@ export async function preparePluginRunnerCredentials(input: {
     };
   }
   if (input.provider === "grok" && !input.environment.XAI_API_KEY) {
-    // A Grok subscription travels as the saved sign-in file. Its refreshed copy
-    // always returns through the managed account writeback.
     if (input.environment.XAI_BASE_URL) throw new Error("Plugin Runner does not support the selected provider routing");
     if (!input.home) throw new Error("Plugin Runner selected credential home unavailable");
     const content = await readLocalAiCredentialFile(join(await realpath(input.home), "auth.json"));

@@ -1164,12 +1164,7 @@ export interface PluginLoginPtyInputParams {
   data: string;
 }
 
-/**
- * Read the credential file that a completed sign-in saved in its bound login
- * allocation; never an arbitrary path. The host asks only for sign-ins that save
- * a file (Codex and Grok today), using the same command key that opened the
- * allocation. The worker returns the provider's file as written.
- */
+/** Read the fixed result of a bound login allocation; never an arbitrary path. */
 export interface PluginLoginPtyReadCredentialParams {
   driverKey: string;
   companyId: string;

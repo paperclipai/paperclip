@@ -81,7 +81,6 @@ function SubscriptionConnectionStep({ defaultAccountDialog, onOtherModels, advan
   } catch (error) {
     if (!hostedGoogleSignIn) environmentError = describeError(error).body;
   }
-  // The adapter whose Paperclip sign-in saves this provider's subscription.
   const subscriptionAdapter = AI_CONNECTION_CAPABILITIES[provider].methods.subscription?.adapters[0];
   const loginAdapter = subscriptionAdapter && adapterLoginCommandKey(subscriptionAdapter) ? subscriptionAdapter : undefined;
   const loginEnvironments = (envs.data ?? []).filter((env) =>

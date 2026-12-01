@@ -140,6 +140,13 @@ describe("declared adapter support", () => {
     expect(pluginDriverLoginAdapters(declaration, methods)).toEqual(["claude_local"]);
     expect(pluginDriverSupportedAdapters(declaration, [...login, "loginPtyReadCredential"])).toEqual([]);
   });
+  it("removes every adapter when the worker cannot acquire or release a task lease", () => {
+    const methods = ["environmentTask", ...login, "loginPtyReadCredential"];
+    for (const missing of ["environmentAcquireLease", "environmentReleaseLease"]) {
+      expect(pluginDriverSupportedAdapters({ ...declaration, supportedAdapters: ["copilot_runtime"] },
+        methods.filter((method) => method !== missing))).toEqual([]);
+    }
+  });
   it("keeps the earlier sign-ins for a driver without the list", () => {
     const legacy = { supportsLoginPty: true, creationOperationVersion: 1 as const };
     expect(pluginDriverSupportedAdapters(legacy, login)).toBeUndefined();

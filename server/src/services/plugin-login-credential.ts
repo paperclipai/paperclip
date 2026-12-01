@@ -5,11 +5,7 @@ import { pluginRegistryService } from "./plugin-registry.js";
 import { pluginSupportsLoginPty } from "./plugin-environment-driver.js";
 
 const MAX_LOGIN_CREDENTIAL_BYTES = 64 * 1024;
-/**
- * Read only the saved credential file of the exact durable login allocation. The
- * command key comes from the allocation the host created, and only a sign-in that
- * saves a file is read back.
- */
+/** Read only the fixed artifact of the exact durable login allocation. */
 export async function readPluginLoginCredential(input: {
   db: Db; workerManager?: PluginWorkerManager; environment: Environment; lease: EnvironmentLease;
 }): Promise<Buffer> {

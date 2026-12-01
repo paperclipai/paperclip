@@ -115,7 +115,6 @@ interface AdapterCapabilities {
 
 interface AdapterInfo extends AgentRunnerAvailability {
   candidateHarnesses?: Array<{ agent: "antigravity"; model: string }>;
-  /** On paperclip_runner: the adapters the target's Runner task driver lists, which bound the wrapper's choices. */
   supportedAdapters?: string[];
   type: string;
   label: string;

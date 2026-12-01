@@ -4474,7 +4474,6 @@ export function agentRoutes(
     }
 
     const rollbackEnvironmentId = typeof rollbackConfig.defaultEnvironmentId === "string" ? rollbackConfig.defaultEnvironmentId : null;
-    // A restored Runner harness must still be one its environment supports.
     await assertRunnerTaskEnvironmentSupportsHarness(db, existing.companyId, {
       adapterType: rollbackAdapterType, adapterConfig: rollbackAdapterConfig,
       defaultEnvironmentId: rollbackEnvironmentId, pluginWorkers: options.pluginWorkerManager,

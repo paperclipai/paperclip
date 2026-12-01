@@ -207,11 +207,9 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
     if (new Set(adapters).size !== adapters.length) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Supported adapters must be unique", path: ["supportedAdapters"] });
     }
-    if (driver.kind === "sandbox_provider" || driver.supportsTasks !== true) {
+    if (driver.kind !== "environment_driver" || driver.supportsTasks !== true) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Only a Runner task environment driver declares supported adapters", path: ["supportedAdapters"] });
     }
-    // Support includes sign-in wherever Paperclip offers one, so a driver that
-    // lists such an adapter must host the login pseudo-terminal.
     const signIns = adapters.filter((adapter) => adapterLoginCommandKey(adapter) !== undefined);
     if (signIns.length > 0 && ((driver.supportsLoginPty ?? driver.supportsSetupTokenLogin) !== true || driver.creationOperationVersion !== 1)) {
       ctx.addIssue({

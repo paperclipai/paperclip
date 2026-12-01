@@ -24,13 +24,8 @@ export function pluginRunnerAiConnectionRequiredMessage(preconfiguredHome: boole
 // The plugin's manifest declaration decides whether its environment runs
 // Runner tasks. Run admission separately verifies a ready plugin and a live
 // worker, so a plugin that is down still selects the Runner and fails its run.
-/** The running plugin workers, for the methods each worker implements. */
 export type PluginRunnerTaskWorkers = { getWorker(pluginId: string): { supportedMethods: readonly string[] } | undefined };
 
-// With the running workers, a driver that lists its supported adapters returns
-// only the adapters its worker supports end to end, the same list that sign-in
-// and task submission use. A worker that is not running keeps the declared list:
-// its runs fail at admission.
 export async function pluginEnvironmentRunnerTaskDriver(db: Db, environment: Parameters<typeof parseEnvironmentDriverConfig>[0], workers?: PluginRunnerTaskWorkers) {
   let config: { pluginKey: string; driverKey: string };
   try {

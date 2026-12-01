@@ -411,10 +411,6 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       JSON.stringify([...proof.projectIds].sort()) !== JSON.stringify([...operation.projectIds].sort()))
       throw new Error("Plugin Runner file scope unavailable");
   }
-  // A listed adapter runs only while the worker can also finish its sign-in.
-  // A resumed warm task starts new work too, so it is checked by the harness
-  // its submit saved. A lease saved before the harness was recorded keeps its
-  // earlier behaviour.
   const gatedHarness = operation.kind === "submit" ? operation.runner.harness
     : operation.kind === "resume" ? [metadata.runnerTaskHarness, savedIdentity?.harness].find(value => typeof value === "string") as string | undefined
     : undefined;

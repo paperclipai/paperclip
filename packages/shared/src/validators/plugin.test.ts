@@ -585,7 +585,9 @@ describe("supported adapters", () => {
       supportedAdapters: ["copilot_runtime", "opencode_local"] })).success).toBe(true);
   });
   it("rejects the list outside a Runner task environment driver, and duplicates", () => {
-    expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, kind: "sandbox_provider", supportedAdapters: ["copilot_runtime"] })).success).toBe(false);
+    for (const kind of ["sandbox_provider", undefined]) {
+      expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, kind, supportedAdapters: ["copilot_runtime"] })).success).toBe(false);
+    }
     expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportsTasks: false, supportedAdapters: ["copilot_runtime"] })).success).toBe(false);
     expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportedAdapters: ["claude_local", "claude_local"] })).success).toBe(false);
   });

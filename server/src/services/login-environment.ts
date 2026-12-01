@@ -29,8 +29,6 @@ export async function resolveLoginEnvironmentTarget(
     if (input.agentId) throw badRequest("A temporary sandbox login does not take an agent computer target.");
     return { environment, agentId: undefined };
   }
-  // Which adapters a computer signs in is the driver's declared support, checked
-  // against its running worker by the provider capability gate.
   if (input.adapterType && !adapterLoginCommandKey(input.adapterType)) throw badRequest("This provider login is not supported on agent computers.", { code: "login_adapter_unsupported" });
   if (!input.agentId) {
     if (!input.selectComputer) throw badRequest("Select an agent computer for sign-in.", { code: "login_agent_required" });

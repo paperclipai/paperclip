@@ -624,14 +624,16 @@ back to reading remote paths on the server. Existing artifact uploads are unchan
 
 ## Supported adapters
 
-A task driver lists the adapters it runs in `supportedAdapters`. Support is all
-or nothing: a listed adapter that has a Paperclip sign-in (Claude, Codex and
-Grok today) must also be signed in on the driver, so the manifest must declare
-`supportsLoginPty` and `creationOperationVersion: 1`. Core checks the running
-worker for every method each listed adapter needs, including
-`loginPtyReadCredential` for a sign-in that saves a file. It removes an adapter
-whose methods are missing and logs it. Core refuses to save an agent whose
-harness the environment's driver does not list, and the adapter list shows
+A task driver (`kind: "environment_driver"` with `supportsTasks: true`) lists
+the adapters it runs in `supportedAdapters`. Support is all or nothing: a listed
+adapter that has a Paperclip sign-in (Claude, Codex and Grok today) must also be
+signed in on the driver, so the manifest must declare `supportsLoginPty` and
+`creationOperationVersion: 1`. Core checks the running worker for every method
+each listed adapter needs: `environmentTask`, `environmentAcquireLease` and
+`environmentReleaseLease` for every adapter, the login methods for a sign-in,
+and `loginPtyReadCredential` for a sign-in that saves a file. It removes an
+adapter whose methods are missing and logs it. Core refuses to save an agent
+whose harness the environment's driver does not list, and the adapter list shows
 that harness as unavailable there. A driver without `supportedAdapters` keeps
 the earlier behavior: every Runner harness, Claude sign-in, and Codex sign-in
 when the worker reads credentials back.

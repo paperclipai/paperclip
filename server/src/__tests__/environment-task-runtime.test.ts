@@ -390,8 +390,8 @@ describe("plugin-provided Runner execution", () => {
         operation: { ...submit, runner: { ...submit.runner, harness } } }) };
     };
     await expect(run("codex", [...login, "loginPtyReadCredential"]).result).resolves.toMatchObject({ kind: "accepted" });
-    await expect(run("copilot", []).result).resolves.toMatchObject({ kind: "accepted" });
-    for (const [harness, methods] of [["grok", [...login, "loginPtyReadCredential"]], ["codex", login]] as const) {
+    await expect(run("copilot", ["environmentAcquireLease", "environmentReleaseLease"]).result).resolves.toMatchObject({ kind: "accepted" });
+    for (const [harness, methods] of [["grok", [...login, "loginPtyReadCredential"]], ["codex", login], ["copilot", []]] as const) {
       const { workers, result } = run(harness, [...methods]);
       await expect(result).rejects.toThrow("harness is unavailable");
       expect(workers.call).not.toHaveBeenCalled();
@@ -718,7 +718,6 @@ describe("plugin-provided Runner execution", () => {
       return { workers, result: executeEnvironmentTask(database(value).db, workers as never, { companyId: "company", leaseId, operation }) };
     };
     await expect(resume({ runnerTaskHarness: "codex" }).result).resolves.toEqual(result);
-    // A lease saved before the harness was recorded keeps resuming.
     await expect(resume({}).result).resolves.toEqual(result);
     for (const [saved, methods] of [[{ runnerTaskHarness: "grok" }, undefined], [{ runnerTaskHarness: "codex" }, ["environmentTask"]]] as const) {
       const { workers, result: resumed } = resume(saved, methods ? [...methods] : undefined);

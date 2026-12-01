@@ -59,10 +59,7 @@ export interface EnvironmentProviderCapability {
 }
 
 export interface EnvironmentCapabilities {
-  /**
-   * Namespaced plugin driver keys that can host a login on a saved agent, with
-   * the adapters whose Paperclip sign-in each running driver hosts.
-   */
+  /** Namespaced plugin driver keys that can host a login on a saved agent. */
   loginPtyDrivers?: Record<string, { supportsLoginPty: boolean; loginAdapters: string[] }>;
   adapters: AdapterEnvironmentSupport[];
   drivers: Record<EnvironmentDriver, EnvironmentSupportStatus>;
