@@ -7,10 +7,17 @@ import {
 } from "@paperclipai/db";
 import {
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
+  DEFAULT_ONBOARDING_VARIANT,
+  FREE_INFERENCE_ONBOARDING_VARIANT,
   isAgentUsingCloudTrialInference,
+  isFreeInferenceOnboardingVariant,
+  normalizeOnboardingVariant,
   type CloudTrialBlockedRunSummary,
+  type CloudTrialGateReason,
+  type CloudTrialHeldIssueSummary,
   type CloudTrialInferenceState,
   type CloudTrialInferenceStatus,
+  type OnboardingVariant,
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -18,7 +25,18 @@ import { accessService } from "./access.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
 import { instanceSettingsService } from "./instance-settings.js";
-import type { CloudTrialKeyStore } from "./cloud-trial-key-store.js";
+import {
+  setResolvedCloudTrialInferenceEnabled,
+  setResolvedOnboardingVariant,
+} from "./cloud-posthog-cohort.js";
+import { resolveOnboardingVariant } from "./cloud-posthog-config.js";
+import { publishLiveEvent } from "./live-events.js";
+import { trackCloudPostHogEvent } from "../telemetry.js";
+import {
+  CloudTrialExhaustedError,
+  CloudTrialWorkRequiresModelError,
+  type CloudTrialKeyStore,
+} from "./cloud-trial-key-store.js";
 
 const EXHAUSTION_ERROR_CODES = new Set([
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
@@ -62,17 +80,72 @@ export async function canActorConfigureTrialAgent(
   return updateDecision.allowed;
 }
 
+export interface EffectiveOnboardingConfig {
+  onboardingVariant: OnboardingVariant;
+  trialInferenceEnabled: boolean;
+}
+
+/**
+ * Resolves the effective onboarding variant and whether starter trial inference
+ * is enabled, combining the Cloud control-plane `/v1/tenant/onboarding-config`
+ * response with `PAPERCLIP_ONBOARDING_VARIANT`, `PAPERCLIP_MANAGED_CONFIG`, and
+ * the instance's `enableCloudTrialInference` experimental flag.
+ */
+export async function resolveEffectiveOnboardingConfig(
+  db: Db,
+  keyStore?: CloudTrialKeyStore,
+  options: { forceRefresh?: boolean } = {},
+): Promise<EffectiveOnboardingConfig> {
+  const [experimental, remote] = await Promise.all([
+    instanceSettingsService(db)
+      .getExperimental()
+      .catch(() => null),
+    keyStore ? keyStore.fetchOnboardingConfig(Boolean(options.forceRefresh)) : Promise.resolve(null),
+  ]);
+
+  const legacyFlagEnabled = experimental?.enableCloudTrialInference === true;
+  let onboardingVariant: OnboardingVariant;
+  let trialInferenceEnabled: boolean;
+
+  if (remote && (remote.source === "cloud" || remote.source === "env")) {
+    onboardingVariant = normalizeOnboardingVariant(remote.onboardingVariant);
+    trialInferenceEnabled =
+      remote.trialInferenceEnabled ||
+      isFreeInferenceOnboardingVariant(onboardingVariant) ||
+      legacyFlagEnabled;
+  } else if (legacyFlagEnabled) {
+    onboardingVariant = FREE_INFERENCE_ONBOARDING_VARIANT;
+    trialInferenceEnabled = true;
+  } else if (remote) {
+    onboardingVariant = normalizeOnboardingVariant(remote.onboardingVariant);
+    trialInferenceEnabled =
+      remote.trialInferenceEnabled || isFreeInferenceOnboardingVariant(onboardingVariant);
+  } else {
+    onboardingVariant = resolveOnboardingVariant(process.env);
+    trialInferenceEnabled = isFreeInferenceOnboardingVariant(onboardingVariant);
+  }
+
+  if (!keyStore || keyStore.env === process.env) {
+    setResolvedOnboardingVariant(onboardingVariant);
+    setResolvedCloudTrialInferenceEnabled(trialInferenceEnabled);
+  }
+
+  return { onboardingVariant, trialInferenceEnabled };
+}
+
 /**
  * Enforces server-side eligibility before any route permits setting
- * `runtimeConfig.cloudTrialInference: true`: the instance flag must be
- * enabled and the company must not already have an active AI connection.
+ * `runtimeConfig.cloudTrialInference: true`: either the instance flag or the
+ * assigned onboarding variant must enable trial inference, and the company
+ * must not already have an active AI connection.
  */
 export async function assertCloudTrialInferenceEligible(
   db: Db,
   companyId: string,
+  keyStore?: CloudTrialKeyStore,
 ): Promise<void> {
-  const experimental = await instanceSettingsService(db).getExperimental();
-  if (!experimental.enableCloudTrialInference) {
+  const effective = await resolveEffectiveOnboardingConfig(db, keyStore);
+  if (!effective.trialInferenceEnabled) {
     throw unprocessable("Cloud starter inference is not enabled on this instance.", {
       code: "cloud_trial_disabled",
     });
@@ -95,6 +168,153 @@ export async function assertCloudTrialInferenceEligible(
       { code: "cloud_trial_ineligible_existing_connection" },
     );
   }
+}
+
+export async function isCompanyOnTrialOnlyInference(
+  db: Db,
+  companyId: string,
+): Promise<{ trialOnly: boolean; trialAgentIds: string[] }> {
+  const companyAgents = await db
+    .select({
+      id: agents.id,
+      runtimeConfig: agents.runtimeConfig,
+    })
+    .from(agents)
+    .where(
+      and(
+        eq(agents.companyId, companyId),
+        ne(agents.status, "terminated"),
+        ne(agents.status, "pending_approval"),
+      ),
+    );
+  const trialAgentIds = companyAgents
+    .filter((a) => isAgentUsingCloudTrialInference(a.runtimeConfig))
+    .map((a) => a.id);
+  if (trialAgentIds.length === 0) {
+    return { trialOnly: false, trialAgentIds: [] };
+  }
+  const [existingAiConnection] = await db
+    .select({ id: toolConnections.id })
+    .from(toolConnections)
+    .where(
+      and(
+        eq(toolConnections.companyId, companyId),
+        eq(toolConnections.connectionPurpose, "ai"),
+        eq(toolConnections.enabled, true),
+        eq(toolConnections.status, "active"),
+      ),
+    )
+    .limit(1);
+  return {
+    trialOnly: !existingAiConnection,
+    trialAgentIds,
+  };
+}
+
+/**
+ * Trigger B: when a subtask or manual task is created while the company only
+ * has trial-only inference (active trial agents, no connected AI provider),
+ * hold execution before heartbeat dispatch, flip the company gate to
+ * `work_requires_model`, and broadcast `cloud_trial.status.updated` so the UI
+ * immediately prompts the user to connect a model.
+ */
+export async function holdIssueForCloudTrialWorkGate(
+  db: Db,
+  companyId: string,
+  issue: {
+    id: string;
+    identifier: string | null;
+    title: string;
+    assigneeAgentId: string | null;
+  },
+  keyStore: CloudTrialKeyStore,
+): Promise<{
+  held: boolean;
+  heldIssueIds: string[];
+  heldIssues: CloudTrialHeldIssueSummary[];
+}> {
+  const { trialOnly } = await isCompanyOnTrialOnlyInference(db, companyId);
+  if (!trialOnly) {
+    return { held: false, heldIssueIds: [], heldIssues: [] };
+  }
+
+  const { heldIssues, newlyHeld } = keyStore.holdIssue(companyId, issue);
+  const heldIssueIds = heldIssues.map((h) => h.id);
+  const cached = keyStore.getCached();
+  const gateReason: CloudTrialGateReason =
+    cached?.status === "exhausted" ? "exhausted" : "work_requires_model";
+
+  publishLiveEvent({
+    companyId,
+    type: "cloud_trial.status.updated",
+    payload: {
+      status: cached?.status ?? "active",
+      gateReason,
+      llmBlocked: true,
+      heldIssueIds,
+      heldIssues,
+      issueId: issue.id,
+    },
+  });
+
+  if (newlyHeld) {
+    trackCloudPostHogEvent(
+      "cloud_trial.work_gated",
+      {
+        gate_reason: gateReason,
+        issue_id: issue.id,
+        held_issue_count: heldIssueIds.length,
+      },
+      { companyId },
+    );
+  }
+
+  return { held: true, heldIssueIds, heldIssues };
+}
+
+/**
+ * Enforces the "dismissible modal, LLM-blocked until connected" rule:
+ * whenever `gateReason !== null` ("exhausted" OR "work_requires_model") and
+ * the target agent is still a trial-only agent, refuse new chat/LLM turns
+ * with a typed HTTP 402 error.
+ */
+export async function assertCompanyTrialLlmNotBlocked(
+  db: Db,
+  companyId: string,
+  agentId: string,
+  keyStore: CloudTrialKeyStore,
+): Promise<void> {
+  const gateReason = keyStore.getGateReason(companyId);
+  if (gateReason === null) {
+    return;
+  }
+
+  const [agent] = await db
+    .select({
+      id: agents.id,
+      runtimeConfig: agents.runtimeConfig,
+    })
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)))
+    .limit(1);
+  if (!agent || !isAgentUsingCloudTrialInference(agent.runtimeConfig)) {
+    return;
+  }
+
+  if (gateReason === "exhausted") {
+    throw new CloudTrialExhaustedError(undefined, {
+      companyId,
+      agentId,
+      gateReason: "exhausted",
+    });
+  }
+  const heldIssueIds = keyStore.getHeldIssues(companyId).map((h) => h.id);
+  throw new CloudTrialWorkRequiresModelError(undefined, {
+    companyId,
+    agentId,
+    gateReason: "work_requires_model",
+    heldIssueIds,
+  });
 }
 
 /**
@@ -151,8 +371,11 @@ export async function getCompanyCloudTrialStatus(
   keyStore: CloudTrialKeyStore,
   options: { refreshUsage?: boolean; actor?: AuthorizationActor } = {},
 ): Promise<CloudTrialInferenceStatus> {
-  const experimental = await instanceSettingsService(db).getExperimental();
-  const enabled = experimental.enableCloudTrialInference === true;
+  const effective = await resolveEffectiveOnboardingConfig(db, keyStore, {
+    forceRefresh: Boolean(options.refreshUsage),
+  });
+  const enabled = effective.trialInferenceEnabled;
+  const onboardingVariant = effective.onboardingVariant;
 
   const companyAgents = await db
     .select({
@@ -211,13 +434,20 @@ export async function getCompanyCloudTrialStatus(
   }
 
   const blockedRun = await findLatestExhaustedTrialRun(db, companyId, trialAgentIds);
+  const heldIssues = trialAgentIds.length > 0 ? keyStore.getHeldIssues(companyId) : [];
+  const heldIssueIds = heldIssues.map((h) => h.id);
 
   if (!enabled) {
     return {
       enabled: false,
+      onboardingVariant,
       provider: "openrouter",
       status: "unavailable",
       reason: "feature_disabled",
+      gateReason: null,
+      llmBlocked: false,
+      heldIssueIds: [],
+      heldIssues: [],
       limitUsdCents: 0,
       spentUsdCents: 0,
       remainingUsdCents: 0,
@@ -261,11 +491,25 @@ export async function getCompanyCloudTrialStatus(
         ? "exhausted"
         : state.status;
 
+  const gateReason: CloudTrialGateReason | null =
+    trialAgentIds.length === 0
+      ? null
+      : effectiveStatus === "exhausted"
+        ? "exhausted"
+        : heldIssues.length > 0
+          ? "work_requires_model"
+          : null;
+
   return {
     enabled: true,
+    onboardingVariant,
     provider: "openrouter",
     status: effectiveStatus,
     ...(state.reason ? { reason: state.reason } : {}),
+    gateReason,
+    llmBlocked: gateReason !== null,
+    heldIssueIds,
+    heldIssues,
     limitUsdCents: state.limitUsdCents,
     spentUsdCents: state.spentUsdCents,
     remainingUsdCents: effectiveStatus === "exhausted" ? 0 : state.remainingUsdCents,

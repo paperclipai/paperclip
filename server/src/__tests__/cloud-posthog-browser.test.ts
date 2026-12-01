@@ -52,6 +52,7 @@ describe("browser analytics config exposure", () => {
       replayWorkContentEnabled: false,
       consentRequired: false,
       cloudTrialInferenceEnabled: false,
+      onboardingVariant: "baseline",
     });
   });
 

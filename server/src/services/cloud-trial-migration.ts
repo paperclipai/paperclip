@@ -256,23 +256,27 @@ export async function migrateCloudTrialAgents(
     });
   }
 
-  // Resume the most recent blocked turn/issue if requested (only when latest run was exhausted).
+  // Clear any held issues queued while on trial-only inference and auto-resume
+  // both held subtasks and any run blocked by trial exhaustion.
+  const heldIssues = keyStore.clearHeldIssues(companyId);
   const resumedRunIds: string[] = [];
+  const resumedIssueIds: string[] = [];
   let resumedIssueId: string | null = null;
   if (input.resumeBlockedWork && migratedAgentIds.length > 0) {
-    const blocked = await findLatestExhaustedTrialRun(db, companyId, migratedAgentIds);
-    if (blocked) {
-      resumedIssueId = blocked.issueId;
+    const fallbackAgentId = migratedAgentIds[0]!;
+    for (const held of heldIssues) {
+      const targetAgentId = held.assigneeAgentId ?? fallbackAgentId;
       try {
-        const woke = await heartbeatService(db).wakeup(blocked.agentId, {
-          source: "on_demand",
+        const woke = await heartbeatService(db).wakeup(targetAgentId, {
+          source: "assignment",
           triggerDetail: "manual",
           reason: "cloud_trial_migrated_resume",
           requestedByActorType: "user",
           requestedByActorId: actorCtx.userId,
-          payload: resumedIssueId ? { issueId: resumedIssueId } : undefined,
+          payload: { issueId: held.id, mutation: "cloud_trial_migration" },
           contextSnapshot: {
-            ...(resumedIssueId ? { issueId: resumedIssueId, taskId: resumedIssueId } : {}),
+            issueId: held.id,
+            taskId: held.id,
             wakeReason: "cloud_trial_migrated_resume",
             source: "cloud_trial_migration",
           },
@@ -280,9 +284,42 @@ export async function migrateCloudTrialAgents(
         if (woke?.id) {
           resumedRunIds.push(woke.id);
         }
+        resumedIssueIds.push(held.id);
+        resumedIssueId ??= held.id;
       } catch (err) {
         logger.warn(
-          { err, companyId, agentId: blocked.agentId, issueId: resumedIssueId },
+          { err, companyId, agentId: targetAgentId, issueId: held.id },
+          "Migrated trial agents succeeded, but auto-resuming held issue failed",
+        );
+      }
+    }
+
+    const blocked = await findLatestExhaustedTrialRun(db, companyId, migratedAgentIds);
+    if (blocked && (!blocked.issueId || !resumedIssueIds.includes(blocked.issueId))) {
+      resumedIssueId ??= blocked.issueId;
+      try {
+        const woke = await heartbeatService(db).wakeup(blocked.agentId, {
+          source: "on_demand",
+          triggerDetail: "manual",
+          reason: "cloud_trial_migrated_resume",
+          requestedByActorType: "user",
+          requestedByActorId: actorCtx.userId,
+          payload: blocked.issueId ? { issueId: blocked.issueId } : undefined,
+          contextSnapshot: {
+            ...(blocked.issueId ? { issueId: blocked.issueId, taskId: blocked.issueId } : {}),
+            wakeReason: "cloud_trial_migrated_resume",
+            source: "cloud_trial_migration",
+          },
+        });
+        if (woke?.id) {
+          resumedRunIds.push(woke.id);
+        }
+        if (blocked.issueId) {
+          resumedIssueIds.push(blocked.issueId);
+        }
+      } catch (err) {
+        logger.warn(
+          { err, companyId, agentId: blocked.agentId, issueId: blocked.issueId },
           "Migrated trial agents succeeded, but auto-resuming the blocked run failed",
         );
       }
@@ -294,10 +331,15 @@ export async function migrateCloudTrialAgents(
     type: "cloud_trial.status.updated",
     payload: {
       status: "migrated",
+      gateReason: null,
+      llmBlocked: false,
+      heldIssueIds: [],
+      heldIssues: [],
       migratedCount: migrated.length,
       provider: input.provider,
       resumedRunIds,
       resumedIssueId,
+      resumedIssueIds,
     },
   });
 
@@ -314,6 +356,7 @@ export async function migrateCloudTrialAgents(
       ownership: input.ownership,
       migrated_agent_count: migrated.length,
       resumed_run_count: resumedRunIds.length,
+      resumed_issue_count: resumedIssueIds.length,
       target_adapter_type: targetSpec.adapterType,
       target_model: targetSpec.model,
       ...(secondsSinceExhausted !== undefined
@@ -328,5 +371,6 @@ export async function migrateCloudTrialAgents(
     agents: migrated,
     resumedRunIds,
     resumedIssueId,
+    resumedIssueIds,
   };
 }

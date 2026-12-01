@@ -299,6 +299,12 @@ describe("server telemetry sender selection", () => {
           environment: "staging",
           cloud_trial_inference_enabled: false,
           cloud_trial_inference_cohort: "control",
+          onboarding_variant: "baseline",
+          "$feature/onboarding-flow": "baseline",
+          $group_set_once: {
+            initial_onboarding_variant: "baseline",
+            onboarding_variant: "baseline",
+          },
         },
       },
     ]);
@@ -635,25 +641,38 @@ describe("server telemetry sender selection", () => {
     expect(posthog.groups[0]?.properties).toMatchObject({
       cloud_trial_inference_enabled: true,
       cloud_trial_inference_cohort: "treatment",
+      onboarding_variant: "free_inference_1",
+      "$feature/onboarding-flow": "free_inference_1",
+      $group_set_once: {
+        initial_onboarding_variant: "free_inference_1",
+        onboarding_variant: "free_inference_1",
+      },
     });
 
     const routine = posthog.captured.find((message) => message.event === "routine.created")!;
     expect(routine.properties).toMatchObject({
       cloud_trial_inference_enabled: true,
       "$feature/cloud-trial-inference": "treatment",
+      onboarding_variant: "free_inference_1",
+      "$feature/onboarding-flow": "free_inference_1",
     });
 
     const exposures = posthog.captured.filter((message) => message.event === "$feature_flag_called");
     expect(exposures).toHaveLength(1);
     expect(exposures[0]!.distinctId).toBe("user-42");
     expect(exposures[0]!.properties).toMatchObject({
-      $feature_flag: "cloud-trial-inference",
-      $feature_flag_response: "treatment",
+      $feature_flag: "onboarding-flow",
+      $feature_flag_response: "free_inference_1",
       surface: "onboarding_wizard",
       company_id: "co-1",
       cloud_trial_inference_enabled: true,
       "$feature/cloud-trial-inference": "treatment",
-      $set_once: { cloud_trial_inference_cohort: "treatment" },
+      onboarding_variant: "free_inference_1",
+      "$feature/onboarding-flow": "free_inference_1",
+      $set_once: {
+        initial_onboarding_variant: "free_inference_1",
+        cloud_trial_inference_cohort: "treatment",
+      },
     });
 
     const migrated = posthog.captured.find((message) => message.event === "cloud_trial.migrated")!;
@@ -664,6 +683,12 @@ describe("server telemetry sender selection", () => {
       migrated_agent_count: 1,
       cloud_trial_inference_enabled: true,
       "$feature/cloud-trial-inference": "treatment",
+      onboarding_variant: "free_inference_1",
+      "$feature/onboarding-flow": "free_inference_1",
+      $set_once: {
+        initial_onboarding_variant: "free_inference_1",
+        cloud_trial_inference_cohort: "treatment",
+      },
     });
   });
 
