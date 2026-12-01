@@ -710,6 +710,55 @@ describe("captured event shape against the real @sentry/browser SDK", () => {
     }
   });
 
+  it("names what kind of value an uncaught global error threw, and whether the browser is automated", async () => {
+    const captured: Record<string, unknown>[] = [];
+    const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
+    const report = (thrown: unknown) => window.onerror?.call(
+      window,
+      `Uncaught ${String(thrown)}`,
+      "https://tenant.example/assets/index-private.js",
+      449,
+      141515,
+      thrown as Error,
+    );
+    const stackless = new Error("stackless failure");
+    stackless.stack = "Error: stackless failure";
+    Object.defineProperty(navigator, "webdriver", { configurable: true, get: () => true });
+    try {
+      expect(window.onerror).toBeTypeOf("function");
+      report("844g8");
+      report(new Error("ordinary failure"));
+      report(stackless);
+      await Sentry.flush(2000);
+      expect(captured).toHaveLength(3);
+      expect(captured.map((event) => (event.tags as Record<string, unknown>).browser_thrown_kind))
+        .toEqual(["string", "error", "error_stackless"]);
+      expect(captured[0]).toMatchObject({
+        contexts: { browser_state: { automation: true } },
+        exception: { values: [{ value: "844g8", mechanism: { type: "auto.browser.global_handlers.onerror" } }] },
+      });
+      for (const event of captured) expect(event).not.toHaveProperty("request");
+    } finally {
+      delete (navigator as unknown as Record<string, unknown>).webdriver;
+      await Sentry.close();
+    }
+  });
+
+  it("does not tag a rejection or a caught exception with a thrown-value kind", async () => {
+    const captured: Record<string, unknown>[] = [];
+    const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
+    try {
+      window.onunhandledrejection?.call(window, { reason: "rejected text" } as PromiseRejectionEvent);
+      Sentry.captureException(new Error("caught by app code"));
+      await Sentry.flush(2000);
+      expect(captured).toHaveLength(2);
+      for (const event of captured) expect(event).not.toHaveProperty("tags.browser_thrown_kind");
+      expect(captured[1]).toHaveProperty("contexts.browser_state.automation", false);
+    } finally {
+      await Sentry.close();
+    }
+  });
+
   describe("posthog-js request timeouts", () => {
     function postHogTimeoutError(message = "PostHog request timed out after 3000ms"): Error {
       const error = new Error(message);

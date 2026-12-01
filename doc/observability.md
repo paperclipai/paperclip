@@ -473,10 +473,19 @@ All browser error reports, including global promise rejections, include:
 - `browser_build_mode`: `development` or `production`, from the loaded bundle.
 - `browser_rejection_kind`: the primitive type of an unhandled rejected value
   (or `null`). The diagnostic does not read object properties or copy the value.
+- `browser_thrown_kind`: for an uncaught error that reaches `window.onerror`,
+  `error` (an `Error` with stack frames), `error_stackless` (an `Error` with no
+  frames), or the primitive type of a thrown non-`Error` value. A thrown string
+  has no stack, so Sentry shows only the frame where the browser reported it,
+  such as React's event dispatch. The diagnostic does not copy the value.
 - `browser_state`: document readiness, visibility, and a boolean indicating
   the `translated-ltr` or `translated-rtl` root class used by browser translation.
   The marker is evidence of DOM translation, not proof of the error's cause;
   its absence does not exclude other translators or DOM-changing extensions.
+  `automation` is `true` when `navigator.webdriver` reports a WebDriver-controlled
+  browser. A value of `false` does not prove that a person was using the page.
+  `error` means at least one stack line has the shape of a V8, Firefox, or
+  Safari frame; message text alone does not count.
 
 Boundary state is captured at the failure, before asynchronous reporting.
 Global reports without that snapshot read document state before sending.
