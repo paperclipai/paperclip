@@ -1918,6 +1918,23 @@ describeEmbeddedPostgres("tool access policy service", () => {
     expect(await db.select().from(toolInvocations)).toHaveLength(3);
   });
 
+  it.each(["preview", "complete"])("runs a failed keyless gateway call saved under a legacy %s key again", async (identityKind) => {
+    const { call } = await updateNoteGateway();
+    const rejected = { noteId: " ", body: "ship" };
+    await expect(call(rejected)).rejects.toMatchObject({ reasonCode: "invalid_parameters" });
+    const [saved] = await db.select().from(toolInvocations);
+    const currentKey = saved.idempotencyKey!;
+    const oldHash = identityKind === "preview" ? saved.argumentsSummary!.sha256! : saved.argumentsHash!;
+    await db.update(toolInvocations).set({ argumentsHash: oldHash, idempotencyKey: legacySideEffectKey(saved, oldHash) })
+      .where(eq(toolInvocations.id, saved.id));
+
+    await expect(call(rejected)).rejects.toMatchObject({ reasonCode: "invalid_parameters" });
+    await expect(call(rejected)).rejects.toMatchObject({ reasonCode: "invalid_parameters" });
+    const [, second, third] = await db.select().from(toolInvocations).orderBy(toolInvocations.createdAt);
+    expect(second.idempotencyKey).toBe(`${currentKey}:after:${saved.id}`);
+    expect(third.idempotencyKey).toBe(`${currentKey}:after:${second.id}`);
+  });
+
   it("decides a denied side-effecting gateway call again when the caller gave no idempotency key", async () => {
     const { call, grant } = await updateNoteGateway({ granted: false });
     const parameters = { noteId: "n1", body: "ship" };

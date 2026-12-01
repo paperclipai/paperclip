@@ -1920,20 +1920,27 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const idempotencyKey = unscopedIdempotencyKey && sessionOpener
       ? `${unscopedIdempotencyKey}:opened_by:${sha256(sessionOpener)}`
       : unscopedIdempotencyKey;
+    // A keyless call repeated after a finished one is saved as `${key}:after:${id}`, whether
+    // the finished one was found by the current key or a legacy one. Replay the newest in
+    // that chain, unless it is the call the caller asked to repeat.
+    const replayLatest = async (row: typeof toolInvocations.$inferSelect) => {
+      while (input.request.idempotencyKey == null) {
+        const [next] = await db.select().from(toolInvocations).where(and(
+          eq(toolInvocations.companyId, input.companyId),
+          eq(toolInvocations.idempotencyKey, `${idempotencyKey}:after:${row.id}`),
+        ));
+        if (!next) break;
+        row = next;
+      }
+      return row.id === recordOptions?.repeatAfter ? null : { invocation: row, replayed: true, actionRequest: null };
+    };
     if (idempotencyKey) {
-      let [existing] = await db.select().from(toolInvocations).where(and(
+      const [existing] = await db.select().from(toolInvocations).where(and(
         eq(toolInvocations.companyId, input.companyId),
         eq(toolInvocations.idempotencyKey, idempotencyKey),
       ));
-      while (existing && input.request.idempotencyKey == null) {
-        const [next] = await db.select().from(toolInvocations).where(and(
-          eq(toolInvocations.companyId, input.companyId),
-          eq(toolInvocations.idempotencyKey, `${idempotencyKey}:after:${existing.id}`),
-        ));
-        if (!next) break;
-        existing = next;
-      }
-      if (existing && existing.id !== recordOptions?.repeatAfter) return { invocation: existing, replayed: true, actionRequest: null };
+      const replay = existing && await replayLatest(existing);
+      if (replay) return replay;
     }
     const unattributedEarlierOperation = () => conflict(
       "An earlier operation with this request cannot be attributed to the person who opened this session. Reconcile it before retrying; use a new explicit idempotency key only for an intentional new operation.",
@@ -1946,7 +1953,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       ));
       if (unscoped) {
         const opener = invocationOpener(unscoped);
-        if (opener === sessionOpener) return { invocation: unscoped, replayed: true, actionRequest: null };
+        const replay = opener === sessionOpener && await replayLatest(unscoped);
+        if (replay) return replay;
         if (opener === null) throw unattributedEarlierOperation();
       }
     }
@@ -1976,7 +1984,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         // Its digest covers the full request when it differs from its preview.
         if (legacy.argumentsSummary?.sha256 && legacy.argumentsHash === requestIdentityHash
             && legacy.argumentsHash !== legacy.argumentsSummary.sha256) {
-          return { invocation: legacy, replayed: true, actionRequest: null };
+          const replay = await replayLatest(legacy);
+          if (replay) return replay;
+          continue;
         }
         const [actionRequest] = await db.select({ signedArguments: toolActionRequests.signedArguments })
           .from(toolActionRequests).where(and(eq(toolActionRequests.companyId, input.companyId),
@@ -1990,7 +2000,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           { reasonCode: "legacy_tool_idempotency_unverifiable", invocationId: legacy.id },
         );
         if (canonicalToolArguments(original.arguments) === canonicalToolArguments(input.request.arguments)) {
-          return { invocation: legacy, replayed: true, actionRequest: null };
+          const replay = await replayLatest(legacy);
+          if (replay) return replay;
         }
       }
     }
