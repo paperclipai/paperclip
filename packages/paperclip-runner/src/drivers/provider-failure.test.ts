@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { readProviderFailure } from "../contracts/provider-failure.generated.js";
 import { acpxProviderFailure, acpxTerminalResult } from "./acpx/provider-failure.js";
 import { codexProviderFailure } from "./codex/provider-failure.js";
@@ -56,31 +56,33 @@ describe("provider failure boundary", () => {
     expect(acpxProviderFailure(new Error(""), "claude", "startup", {}, true)).toBeNull();
   });
 
-  it("keeps a typed ACP session limit's provider title and classifies an exhausted allowance", () => {
+  it("classifies typed ACP session limits and passes reset timestamps without provider text", ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-01T21:00:00.000Z"));
+    onTestFinished(() => { vi.useRealTimers(); });
     const generic = "ACP agent reported a terminal limit failure.";
     const failed = { status: "failed", error: { code: "RUNTIME", message: generic } };
-    const terminal = (title: string, category = "limit") =>
-      acpxTerminalResult(failed, "claude", { ANTHROPIC_API_KEY: "fixture-secret" }, { category, title, details: "private stack fixture-secret" });
-    expect(terminal("You've hit your session limit · resets 2am (UTC)")).toMatchObject({ status: "failed", error: { providerFailure: {
+    const terminal = (title: string, category = "limit", details = "private stack fixture-secret") =>
+      acpxTerminalResult(failed, "claude", { ANTHROPIC_API_KEY: "fixture-secret" }, { category, title, details });
+    const reset = terminal("You've hit your 5-hour limit", "limit", "resets 3pm (America/Los_Angeles) · private stack fixture-secret");
+    expect(reset).toMatchObject({ status: "failed", error: { message: generic, providerFailure: {
       provider: "anthropic", phase: "turn", category: "quota_exhausted", retryability: "requires_action",
-      message: `${generic}\nYou've hit your session limit · resets 2am (UTC)` } } });
+      message: generic, retryAt: "2026-12-01T23:00:00.000Z" } } });
+    expect(JSON.stringify(reset)).not.toMatch(/You've hit|fixture-secret|private stack/);
     expect(terminal("The Claude account has no available quota.")).toMatchObject({ error: { providerFailure: { category: "quota_exhausted" } } });
     // Claude's hyphenated and multi-word allowance names are the same exhausted allowance.
     for (const title of ["You've hit your 5-hour limit · resets 3:30pm (America/Los_Angeles)", "You've hit your weekly limit", "You’ve hit your Opus weekly limit"]) {
       expect(terminal(title)).toMatchObject({ error: { providerFailure: { category: "quota_exhausted" } } });
     }
-    expect(terminal("Claude is temporarily rate limited.")).toMatchObject({ error: { providerFailure: { category: "rate_limit" } } });
-    // Context, turn and configured budget limits are not an account allowance.
-    for (const title of ["This Claude turn reached its configured limit.", "This Claude session reached its configured budget.", "Context window limit exceeded"]) {
-      expect(terminal(title)).toMatchObject({ error: { providerFailure: { category: "unknown", message: `${generic}\n${title}` } } });
-    }
+    expect(terminal("Temporarily unavailable.", "limit", "Claude is temporarily rate limited."))
+      .toMatchObject({ error: { providerFailure: { category: "rate_limit" } } });
+    expect(terminal("Limit reached.")).toMatchObject({ error: { providerFailure: { category: "quota_exhausted", message: generic } } });
     expect(terminal("You've hit your session limit", "request")).toMatchObject({ error: { providerFailure: { category: "unknown" } } });
-    expect(JSON.stringify(terminal("You've hit your session limit"))).not.toMatch(/fixture-secret|private stack/);
     // Without the typed callback the generic terminal stays unclassified.
     expect(acpxTerminalResult(failed, "claude")).toMatchObject({ error: { providerFailure: { category: "unknown", message: generic } } });
     // The thrown form of the same terminal is classified the same way.
     expect(acpxProviderFailure(new Error(generic), "claude", "turn", {}, false, { category: "limit", title: "Claude is temporarily rate limited." }))
-      .toMatchObject({ category: "rate_limit", message: `${generic}\nClaude is temporarily rate limited.` });
+      .toMatchObject({ category: "rate_limit", message: generic });
   });
 
   it("classifies Claude's rejection of the selected model as an unavailable model", () => {

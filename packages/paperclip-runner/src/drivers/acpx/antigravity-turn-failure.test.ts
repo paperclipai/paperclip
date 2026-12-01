@@ -16,7 +16,7 @@ function nativeFailure(kind: string, title: string, extra: Record<string, unknow
 function settle(meta: Record<string, unknown>) {
   let observed: AcpxTerminalSessionFailure | undefined;
   // 1.5.2 ends a failed turn with stopReason end_turn after streaming the error as text.
-  const result = typedTerminalTurnResult({ status: "completed", stopReason: "end_turn", _meta: meta }, failure => { observed = failure; });
+  const result = typedTerminalTurnResult({ status: "completed", stopReason: "end_turn", _meta: meta }, "antigravity", failure => { observed = failure; });
   return { result, terminal: acpxTerminalResult(result, "antigravity", { GEMINI_API_KEY: "fixture-secret" }, observed) };
 }
 
@@ -54,7 +54,7 @@ describe("Antigravity managed-turn failures", () => {
     expect(acpxTypedTerminalSessionFailure({ jetbrains: meta.jetbrains })?.provider).toBeUndefined();
     expect(acpxTypedTerminalSessionFailure({ ...meta, paperclipAntigravityFailure: { schema: "other", kind: "rate_limit" } })?.provider).toBeUndefined();
     // A completed turn without any failure stays completed.
-    expect(typedTerminalTurnResult({ status: "completed", stopReason: "end_turn", _meta: {} })).toMatchObject({ status: "completed" });
+    expect(typedTerminalTurnResult({ status: "completed", stopReason: "end_turn", _meta: {} }, "antigravity")).toMatchObject({ status: "completed" });
   });
 
   it("keeps question and permission claims withheld while the declaration is pending", () => {

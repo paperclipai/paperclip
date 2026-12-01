@@ -1,5 +1,6 @@
-import type { ProviderFailure } from "../../contracts/provider-failure.generated.js";
+import { readProviderFailure, type ProviderFailure } from "../../contracts/provider-failure.generated.js";
 import { createProviderFailure } from "../provider-failure.js";
+import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { boundedSidecarValue } from "./sidecar-protocol.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -106,14 +107,9 @@ export function acpxTypedTerminalSessionFailure(meta: unknown): AcpxTerminalSess
   };
 }
 
-/**
- * AIR's `limit` category also covers context, turn and configured budget
- * limits. Only an exhausted account allowance is a provider limit; the
- * provider's own title distinguishes it.
- */
-function sessionLimitCategory(failure: AcpxTerminalSessionFailure | undefined): ProviderFailure["category"] | undefined {
-  if (failure?.category !== "limit") return undefined;
-  const text = [failure.title, failure.details].filter(value => typeof value === "string").join("\n");
+export const ACPX_SESSION_LIMIT = "acpx_session_limit";
+
+function sessionLimitCategory(text: string): ProviderFailure["category"] | undefined {
   if (/\brate[- ]limit/i.test(text)) return "rate_limit";
   if (/no available quota|usage limit|you(?:'|’)ve hit your (?:[\w-]+ ){0,2}limit|out of (?:extra )?usage|quota (?:limit )?exceeded/i.test(text)) {
     return "quota_exhausted";
@@ -141,6 +137,14 @@ function sessionModelCategory(agent: string, failure: AcpxTerminalSessionFailure
  */
 export function acpxProviderFailure(error: unknown, agent: string, phase: ProviderFailure["phase"],
   environment: NodeJS.ProcessEnv = {}, ownMessage = false, sessionFailure?: AcpxTerminalSessionFailure): ProviderFailure | null {
+  const provider = agent === "claude" ? "anthropic" : agent === "codex" ? "openai" : agent;
+  if (sessionFailure?.category === "limit" && !sessionFailure.provider) {
+    const text = [sessionFailure.title, sessionFailure.details].join("\n");
+    return createProviderFailure({ provider, phase,
+      message: "ACP agent reported a terminal limit failure.", providerCode: ACPX_SESSION_LIMIT,
+      category: sessionLimitCategory(text) ?? "quota_exhausted",
+      retryAt: parseProviderQuotaClockReset(text, new Date())?.toISOString(), environment });
+  }
   const acp = acpError(error);
   const data = record(acp?.data);
   const detail = record(data.error);
@@ -170,18 +174,19 @@ export function acpxProviderFailure(error: unknown, agent: string, phase: Provid
   const code = detail.type ?? detail.code ?? data.errorType ?? data.errorKind;
   const category = (typeof code === "string" ? CATEGORIES.get(code) : undefined)
     ?? (acp?.code === ACP_AUTH_REQUIRED ? "authentication" : undefined)
-    ?? sessionLimitCategory(sessionFailure)
     ?? sessionModelCategory(agent, sessionFailure);
-  return createProviderFailure({ provider: agent === "claude" ? "anthropic" : agent === "codex" ? "openai" : agent,
+  return createProviderFailure({ provider,
     phase, message, httpStatus: status, providerCode: code, requestId: data.request_id, category, environment });
 }
 
 export function acpxTerminalResult(result: unknown, agent: string, environment: NodeJS.ProcessEnv = {},
   sessionFailure?: AcpxTerminalSessionFailure): Record<string, unknown> {
   const raw = record(result);
-  const providerFailure = raw.status === "failed"
-    ? acpxProviderFailure(raw.error, agent, "turn", environment, true, sessionFailure) : null;
   const terminal = boundedSidecarValue(result);
+  if (raw.status !== "failed") return terminal;
+  const attached = readProviderFailure(record(raw.error).providerFailure);
+  const providerFailure = attached?.providerCode === ACPX_SESSION_LIMIT && attached.phase === "turn" ? attached
+    : acpxProviderFailure(raw.error, agent, "turn", environment, true, sessionFailure);
   if (providerFailure) {
     terminal.status = "failed";
     terminal.error = { ...record(terminal.error), providerFailure };
