@@ -3,7 +3,6 @@ use serde_json::json;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 
-/// 2027-01-15T08:00:00Z.
 const NOW: f64 = 1_800_000_000_000.0;
 const IDENTITY: &str = "https://issuer.example::12345678-1234-4234-8234-123456789abc";
 const OTHER: &str = "https://issuer.example::87654321-4321-4321-4321-cba987654321";
@@ -100,13 +99,11 @@ fn replacement_is_atomic_and_keeps_the_file_mode() {
         WriteBack::Written
     );
     let after = fs::metadata(&host).unwrap();
-    // A new inode was renamed into place; the old one was never truncated.
     assert_ne!(after.ino(), before.ino());
     assert_eq!(after.mode() & 0o7777, 0o400);
-    assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+    assert_eq!(after.uid(), before.uid());
     assert_eq!(fs::read(&host).unwrap(), refreshed);
     assert_eq!(directory.entries(), 1, "no temporary file remains");
-    // A second pass is a tie and leaves the file alone, tied to that file.
     assert_eq!(
         write_back("codex", &refreshed, &host, NOW).unwrap(),
         WriteBack::Kept(host_stamp(&host))
@@ -153,7 +150,6 @@ fn abandons_the_replacement_when_the_host_file_changes() {
         0o600,
     );
     let (_, decided) = read_host_credential(&host).unwrap();
-    // The host replaces its file after the decision read.
     let rewritten = directory.write(
         "next.json",
         &codex("account-1", "2027-01-15T07:59:30Z"),
@@ -173,5 +169,27 @@ fn abandons_the_replacement_when_the_host_file_changes() {
         directory.entries(),
         1,
         "the abandoned replacement is removed"
+    );
+}
+
+#[test]
+fn an_oversized_refresh_never_replaces_the_host_file() {
+    let directory = Directory::new();
+    let original = codex("account-1", "2027-01-15T07:59:00Z");
+    let host = directory.write("auth.json", &original, 0o600);
+    let mut padded = bytes(&codex("account-1", "2027-01-15T07:59:59Z"));
+    padded.extend(std::iter::repeat_n(
+        b' ',
+        MAX_BYTES as usize + 1 - padded.len(),
+    ));
+    assert_eq!(
+        write_back("codex", &padded, &host, NOW).unwrap(),
+        WriteBack::Kept(None)
+    );
+    assert_eq!(fs::read(&host).unwrap(), bytes(&original));
+    padded.pop();
+    assert_eq!(
+        write_back("codex", &padded, &host, NOW).unwrap(),
+        WriteBack::Written
     );
 }

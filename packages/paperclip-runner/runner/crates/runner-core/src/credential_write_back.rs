@@ -1,29 +1,14 @@
-//! Writes a refreshed ACPX credential from the isolated provider home back to
-//! the execution host's credential file.
-//!
-//! The decision rules match Core's local adapters: Codex compares
-//! `tokens.account_id` and `last_refresh`, Grok compares the `<issuer>::<uuid>`
-//! identity key and `expires_at`. The host file is replaced only by a strictly
-//! fresher credential for the same identity, never by a different account.
-//! Both providers rotate the refresh token on refresh and refuse a rotated one,
-//! so an older credential must never replace a newer one.
-
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
 
 use serde_json::Value;
 
-/// Absolute path of an execution-host `auth.json` for an ACPX Codex or Grok
-/// session: the file whose fresher refreshes this module writes back.
 pub(crate) const ACPX_AUTH_JSON_FILE_ENV: &str = "PAPERCLIP_ACPX_AUTH_JSON_FILE";
 
 const MAX_BYTES: u64 = 256 * 1024;
-/// A Codex `last_refresh` records a past event. Allow only clock skew.
 const MAX_FUTURE_LAST_REFRESH_SKEW_MS: f64 = 5.0 * 60.0 * 1000.0;
-/// A Grok `expires_at` further ahead than this is not a plausible token expiry.
 const MAX_PLAUSIBLE_EXPIRY_MS: f64 = 400.0 * 24.0 * 60.0 * 60.0 * 1000.0;
-/// Below this magnitude a numeric `expires_at` is epoch seconds.
 const EPOCH_SECONDS_MAX: f64 = 1e12;
 
 #[derive(Debug, PartialEq)]
@@ -47,7 +32,6 @@ enum Freshness {
     },
 }
 
-/// The identity and change stamp of a host file, as one decision read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HostStamp {
     dev: u64,
@@ -71,7 +55,6 @@ impl HostStamp {
     }
 }
 
-/// The current stamp of the host file, without reading its contents.
 #[cfg(unix)]
 pub(crate) fn host_stamp(path: &Path) -> Option<HostStamp> {
     fs::symlink_metadata(path)
@@ -84,18 +67,10 @@ pub(crate) fn host_stamp(_path: &Path) -> Option<HostStamp> {
     None
 }
 
-/// Outcome of one write-back attempt.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WriteBack {
-    /// The host file now holds the refreshed credential.
     Written,
-    /// Nothing was written. With a stamp, the host file it carries was at
-    /// least as fresh, held another identity, or was not a usable credential;
-    /// the decision holds only while the host file keeps that stamp. Without
-    /// one, the refreshed credential itself is not usable.
     Kept(Option<HostStamp>),
-    /// The host file changed while the replacement was prepared. Decide again
-    /// against the new contents.
     Raced,
 }
 
@@ -107,6 +82,9 @@ fn nonempty(value: &Value) -> Option<&str> {
 }
 
 fn freshness(provider: &str, bytes: &[u8]) -> Freshness {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Freshness::Unusable;
+    }
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         return Freshness::Unusable;
     };
@@ -170,7 +148,6 @@ fn freshness(provider: &str, bytes: &[u8]) -> Freshness {
     }
 }
 
-/// `^.+::<uuid>$`, where `.` excludes line terminators as in JavaScript.
 fn is_grok_identity(key: &str) -> bool {
     let bytes = key.as_bytes();
     if bytes.len() < 39 {
@@ -191,7 +168,6 @@ fn is_grok_identity(key: &str) -> bool {
     &suffix[..2] == b"::" && uuid_valid && !prefix.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
 }
 
-/// Whether `source` should replace `destination`, under Core's adapter rules.
 fn prefer_source(source: &Freshness, destination: &Freshness, now_ms: f64) -> bool {
     match (source, destination) {
         (
@@ -228,8 +204,6 @@ fn prefer_source(source: &Freshness, destination: &Freshness, now_ms: f64) -> bo
     }
 }
 
-/// RFC 3339 to epoch milliseconds, truncated like `Date.parse`. Anything the
-/// parser rejects is unparseable, which keeps the host file.
 fn parse_rfc3339_ms(value: &str) -> Option<f64> {
     let instant =
         time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()?;
@@ -240,8 +214,6 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
 }
 
-/// Read the host credential file: a bounded, private regular file owned by
-/// the Runner user, opened without following a final symlink.
 #[cfg(unix)]
 pub(crate) fn read_host_credential(path: &Path) -> io::Result<(Vec<u8>, fs::Metadata)> {
     use rustix::fs::{open, Mode, OFlags};
@@ -289,10 +261,6 @@ pub(crate) fn read_host_credential(_path: &Path) -> io::Result<(Vec<u8>, fs::Met
     ))
 }
 
-/// Replace `destination` with `source` when `source` is strictly fresher for
-/// the same identity. The replacement is a synced temporary file in the same
-/// directory, renamed over the host file, with the host file's mode and group
-/// carried over. A missing or invalid host file is never created or replaced.
 #[cfg(unix)]
 pub(crate) fn write_back(
     provider: &str,
@@ -313,9 +281,6 @@ pub(crate) fn write_back(
     replace_if_unchanged(source, destination, &metadata)
 }
 
-/// Rename a synced copy of `source` over `destination`, unless the host file
-/// no longer matches `metadata` from the decision read. The caller then
-/// decides again against the new contents.
 #[cfg(unix)]
 fn replace_if_unchanged(
     source: &[u8],
@@ -345,11 +310,6 @@ fn replace_if_unchanged(
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(&temporary)?;
         file.set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o7777))?;
-        if file.metadata()?.gid() != metadata.gid() {
-            // Keep the host file's group when the Runner user may set it.
-            let _ =
-                rustix::fs::fchown(&file, None, Some(rustix::fs::Gid::from_raw(metadata.gid())));
-        }
         file.write_all(source)?;
         file.sync_all()?;
         drop(file);
