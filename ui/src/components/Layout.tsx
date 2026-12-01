@@ -45,7 +45,6 @@ import { useCompany } from "../context/CompanyContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { SidebarRailProvider, useSidebarRailState, type SidebarRailValue } from "../hooks/useSidebarRail";
-import { useResponsibilitiesEnabled } from "../hooks/useResponsibilitiesEnabled";
 import { resolveNavShortcutPath, type NavShortcutId, OPEN_SHORTCUTS_EVENT } from "../lib/nav-shortcuts";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { useCompanyPageMemory } from "../hooks/useCompanyPageMemory";
@@ -109,7 +108,6 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     () => ({ ...sidebarRailState, collapsed: railCollapsed }),
     [sidebarRailState, railCollapsed],
   );
-  const { enabled: responsibilitiesHome } = useResponsibilitiesEnabled();
   const { openOnboarding, openQuickAdd, toggleQuickAdd } = useDialogActions();
   const { panelContent, panelVisible, panelShowsArtifact, togglePanelVisible, setPanelVisible } = usePanel();
   // Optional: Layout also renders in harnesses without a ToastProvider.
@@ -444,8 +442,8 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     }
   }, [isMobile, sidebarOpen, setSidebarOpen, toggleSidebar, setRailCollapsed, toggleRailCollapsed]);
   const handleGoTo = useCallback((destination: NavShortcutId) => {
-    navigate(resolveNavShortcutPath(destination, { responsibilitiesHome }));
-  }, [navigate, responsibilitiesHome]);
+    navigate(resolveNavShortcutPath(destination));
+  }, [navigate]);
 
   useKeyboardShortcuts({
     onNewIssue: () => openQuickAdd(),
@@ -454,6 +452,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     onToggleSidebar: handleToggleSidebar,
     onTogglePanel: togglePanel,
     onShowShortcuts: () => setShortcutsOpen(true),
+    onNavigateHistory: navigate,
     onGoToInbox: () => navigate("/inbox"),
     onGoTo: handleGoTo,
   });

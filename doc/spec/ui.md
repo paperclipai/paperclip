@@ -877,6 +877,8 @@ Global search accessible via `Cmd+K` or the sidebar search icon.
 | `Escape` | Close modal / deselect |
 | `[` | Toggle sidebar collapsed |
 | `]` | Toggle properties panel |
+| `Cmd+[` (`Ctrl+[` on other platforms) | Go back in page history |
+| `Cmd+]` (`Ctrl+]` on other platforms) | Go forward in page history |
 | `J` / `K` | Navigate up/down in lists |
 | `Enter` | Open selected item |
 | `Backspace` | Go back |

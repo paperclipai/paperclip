@@ -339,6 +339,7 @@ export function Layout() {
     onToggleSidebar: toggleSidebar,
     onTogglePanel: togglePanel,
     onShowShortcuts: () => setShortcutsOpen(true),
+    onNavigateHistory: navigate,
     onGoToInbox: () => navigate("/inbox"),
   });
 

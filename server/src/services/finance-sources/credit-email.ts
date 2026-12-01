@@ -7,8 +7,9 @@ import { parseGogJson, runGog, type GogRunner } from "../external-inbox/gog.js";
  * reads through gog. Read-only: this only runs `gog --readonly gmail messages
  * search`; it never labels, archives, marks read or replies.
  *
- * Each sender is one parser in CREDIT_EMAIL_PARSERS. To add Experian or
- * Credit Karma later, add a parser with its own Gmail query and matcher.
+ * Each sender is one parser in CREDIT_EMAIL_PARSERS: Capital One CreditWise,
+ * Credit Karma and Experian, all free and none needing a bank account there.
+ * To add another sender, add a parser with its own Gmail query and matcher.
  */
 
 export interface CreditEmail {
@@ -82,7 +83,10 @@ export function parseScoreText(text: string): ParsedCreditScore | null {
   return { bureau: bureauIn(flat), score, change };
 }
 
-/** Capital One CreditWise: TransUnion and Experian alerts. */
+/**
+ * Capital One CreditWise: TransUnion and Experian alerts. Free for anyone at
+ * creditwise.capitalone.com; it doesn't need a Capital One account or card.
+ */
 export const creditWiseParser: CreditEmailParser = {
   id: "creditwise",
   gmailQuery: "from:capitalone.com (creditwise OR \"credit score\") newer_than:180d",
@@ -99,7 +103,40 @@ export const creditWiseParser: CreditEmailParser = {
   },
 };
 
-export const CREDIT_EMAIL_PARSERS: readonly CreditEmailParser[] = [creditWiseParser];
+/** Credit Karma: free TransUnion and Equifax (VantageScore) alerts. */
+export const creditKarmaParser: CreditEmailParser = {
+  id: "creditkarma",
+  gmailQuery: "from:creditkarma.com (\"credit score\" OR \"your score\" OR transunion OR equifax) newer_than:180d",
+  matches(email) {
+    const from = (email.from ?? "").toLowerCase();
+    const all = `${email.subject ?? ""} ${email.text}`.toLowerCase();
+    return from.includes("creditkarma") && /\bscore\b/.test(all);
+  },
+  parse(email) {
+    const all = `${email.subject ?? ""}. ${email.text}`;
+    if (!/\b(?:credit|transunion|equifax|vantagescore)\b/i.test(all)) return null;
+    return parseScoreText(all);
+  },
+};
+
+/** Experian's free account: Experian FICO score alerts. */
+export const experianParser: CreditEmailParser = {
+  id: "experian",
+  gmailQuery: "from:experian.com (FICO OR \"credit score\" OR \"your score\") newer_than:180d",
+  matches(email) {
+    const from = (email.from ?? "").toLowerCase();
+    const all = `${email.subject ?? ""} ${email.text}`.toLowerCase();
+    return from.includes("experian") && /\bscore\b/.test(all);
+  },
+  parse(email) {
+    const all = `${email.subject ?? ""}. ${email.text}`;
+    const parsed = parseScoreText(all);
+    // Experian's own alerts are about the Experian report even when they don't name it.
+    return parsed ? { ...parsed, bureau: parsed.bureau ?? "Experian" } : null;
+  },
+};
+
+export const CREDIT_EMAIL_PARSERS: readonly CreditEmailParser[] = [creditWiseParser, creditKarmaParser, experianParser];
 
 type Json = Record<string, unknown>;
 const asRecord = (v: unknown): Json | null => (v && typeof v === "object" && !Array.isArray(v) ? v as Json : null);

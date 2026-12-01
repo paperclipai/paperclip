@@ -38,18 +38,29 @@ const NO_RECENT_TASKS: never[] = [];
 const TASK_PIN_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const taskPinKey = (companyId: string, id: string) => `task:${companyId}:${id}`;
 
-const moreDestinations = [
-  { label: "Search", to: "/search", icon: Search },
-  { label: "Projects", to: "/projects", icon: Folder },
-  { label: "Rooms", to: "/rooms", icon: UsersRound },
-  { label: "Loops", to: "/routines", icon: Repeat },
-  { label: "Files", to: "/artifacts", icon: Boxes },
-  { label: "All agents", to: "/agents/all", icon: Network },
-  { label: "Skills", to: "/skills", icon: Boxes },
-  { label: "Plugins", to: "/apps", icon: Unplug },
-  { label: "Audit", to: "/activity", icon: History },
-  { label: "Settings", to: "/settings", icon: Settings },
-] as const;
+type MoreDestination = { label: string; to: string; icon: LucideIcon; group: "work" | "org" | "admin" };
+
+/** The More menu, in groups: the work itself, the agent team, then admin. */
+const moreDestinations: readonly MoreDestination[] = [
+  { label: "Search", to: "/search", icon: Search, group: "work" },
+  { label: "Projects", to: "/projects", icon: Folder, group: "work" },
+  { label: "Rooms", to: "/rooms", icon: UsersRound, group: "work" },
+  { label: "Loops", to: "/routines", icon: Repeat, group: "work" },
+  { label: "Files", to: "/artifacts", icon: Boxes, group: "work" },
+  { label: "All agents", to: "/agents/all", icon: Network, group: "org" },
+  { label: "Skills", to: "/skills", icon: Boxes, group: "org" },
+  { label: "Plugins", to: "/apps", icon: Unplug, group: "org" },
+  { label: "Audit", to: "/activity", icon: History, group: "admin" },
+  { label: "Settings", to: "/settings", icon: Settings, group: "admin" },
+];
+
+const casesDestination: MoreDestination = { label: "Cases", to: "/cases", icon: Boxes, group: "work" };
+
+/** Cases (experimental) joins the work group, after Files. */
+function withCases(destinations: readonly MoreDestination[]): MoreDestination[] {
+  const lastWork = destinations.map(item => item.group).lastIndexOf("work");
+  return [...destinations.slice(0, lastWork + 1), casesDestination, ...destinations.slice(lastWork + 1)];
+}
 
 export function buildPinnedNavigationItems(
   pins: readonly string[],
@@ -137,11 +148,11 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
   });
-  // Responsibilities (experimental) is home, named Dashboard, and leads Chat,
-  // Tasks and Inbox in place of Home.
-  const { enabled: responsibilitiesHome } = useResponsibilitiesEnabled();
+  // Responsibilities (experimental) is its own page beside Overview; Home is
+  // always the task composer.
+  const { enabled: showResponsibilities } = useResponsibilitiesEnabled();
   const destinations = useMemo(
-    () => (experimental?.enableCases ? [...moreDestinations, { label: "Cases", to: "/cases", icon: Boxes }] : moreDestinations),
+    () => (experimental?.enableCases ? withCases(moreDestinations) : moreDestinations),
     [experimental?.enableCases],
   );
   const [moreOpen, setMoreOpen] = useState(false);
@@ -192,25 +203,25 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       <div className="design-sidebar-primary">
         {newTaskButton}
         <div className="design-sidebar-primary my-2">
-          {responsibilitiesHome
-            ? <SidebarNavItem className="design-sidebar-item" to="/responsibilities" label="Dashboard" icon={Compass} />
-            : <SidebarNavItem className="design-sidebar-item" to="/home" label="Home" icon={House} />}
-          <SidebarNavItem className="design-sidebar-item" to="/chats" label="Agents" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" />
-          <SidebarNavItem className="design-sidebar-item" to="/sessions" label="Sessions" icon={MessagesSquare} />
+          {/* Your day first, then conversations, then the dashboards. */}
+          <SidebarNavItem className="design-sidebar-item" to="/home" label="Home" icon={House} />
+          <SidebarNavItem className="design-sidebar-item" to="/inbox/mine" active={/\/inbox(\/|$)/.test(location.pathname)} label="Inbox" icon={Inbox} badge={attentionCount} badgeLabel="decisions" />
           <div className="group/coordinator-new relative">
             <SidebarNavItem to="/issues" label="Tasks" icon={CircleCheck} className="design-sidebar-item pr-9" />
             <button type="button" aria-label="New task" title="New task" onClick={() => openNewIssue()}
               className="absolute right-3 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover/coordinator-new:opacity-100 group-focus-within/coordinator-new:opacity-100 pointer-coarse:opacity-100 hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring"><Plus className="size-4" /></button>
           </div>
-          <SidebarNavItem className="design-sidebar-item" to="/inbox/mine" active={/\/inbox(\/|$)/.test(location.pathname)} label="Inbox" icon={Inbox} badge={attentionCount} badgeLabel="decisions" />
+          <SidebarNavItem className="design-sidebar-item" to="/chats" label="Agents" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" />
+          <SidebarNavItem className="design-sidebar-item" to="/sessions" label="Sessions" icon={MessagesSquare} />
+          {showResponsibilities ? <SidebarNavItem className="design-sidebar-item" to="/responsibilities" label="Responsibilities" icon={Compass} /> : null}
           <SidebarNavItem className="design-sidebar-item" to="/overview" label="Overview" icon={ChartNoAxesColumn} />
           {orderedPins.length > 0 && <PinnedNavigationList key={`${companyId}:${userId}`} items={orderedPins} userId={userId} onReorder={pinnedNavigation.reorder} onUnpin={pinnedNavigation.toggle} />}
         </div>
         <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
           <FlyoutTrigger asChild><button type="button" aria-label="More workspace pages" className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring"><MoreHorizontal className="size-4 shrink-0" /><span>More</span></button></FlyoutTrigger>
           <FlyoutContent ref={moreContentRef} tabIndex={-1} onOpenAutoFocus={(event) => { event.preventDefault(); moreContentRef.current?.focus(); }} side={isMobile ? "bottom" : "right"} align="start" className="w-56 p-1" aria-label="More workspace pages">
-            {destinations.map(({ label, to, icon: Icon }, index) => <div key={to}>
-                {index === 6 || index === 10 ? <div role="separator" className="my-1 border-t border-border" /> : null}
+            {destinations.map(({ label, to, icon: Icon, group }, index) => <div key={to}>
+                {index > 0 && destinations[index - 1]!.group !== group ? <div role="separator" className="my-1 border-t border-border" /> : null}
                 <div className="group/navigation-pin relative flex items-center rounded-sm transition-colors hover:bg-accent">
                   <Link to={to} onClick={() => { setMoreOpen(false); if (isMobile) setSidebarOpen(false); }} className="flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1.5 pr-10 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring">
                     <Icon className="size-4 shrink-0 text-muted-foreground" />{label}

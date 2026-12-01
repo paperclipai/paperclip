@@ -5,7 +5,7 @@ import {
   isKeyboardShortcutTextInputTarget,
   isModifierOnlyKey,
 } from "../lib/keyboardShortcuts";
-import { findNavShortcutByKey, type NavShortcutId } from "../lib/nav-shortcuts";
+import { findNavShortcutByKey, HISTORY_SHORTCUTS, type NavShortcutId } from "../lib/nav-shortcuts";
 
 export interface QuickAddShortcut {
   mode: "type" | "ramble";
@@ -21,6 +21,7 @@ interface ShortcutHandlers {
   onToggleSidebar?: () => void;
   onTogglePanel?: () => void;
   onShowShortcuts?: () => void;
+  onNavigateHistory?: (delta: -1 | 1) => void;
   onGoToInbox?: () => void;
   /**
    * G then a letter from NAV_SHORTCUTS (g h, g b, g l...). G I goes to
@@ -49,6 +50,7 @@ export function useKeyboardShortcuts({
   onToggleSidebar,
   onTogglePanel,
   onShowShortcuts,
+  onNavigateHistory,
   onGoToInbox,
   onGoTo,
 }: ShortcutHandlers) {
@@ -152,6 +154,16 @@ export function useKeyboardShortcuts({
         return;
       }
 
+      if (onNavigateHistory && e.metaKey !== e.ctrlKey && !e.altKey && !e.shiftKey) {
+        const shortcut = HISTORY_SHORTCUTS.find(({ key }) => key === e.key);
+        if (shortcut) {
+          e.preventDefault();
+          disarmGoChord();
+          onNavigateHistory(shortcut.delta);
+          return;
+        }
+      }
+
       const bare = !e.metaKey && !e.ctrlKey && !e.altKey;
 
       // / → Page search when available, otherwise quick search
@@ -212,5 +224,5 @@ export function useKeyboardShortcuts({
       document.removeEventListener("focusin", handleFocusIn, true);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [onNewIssue, onQuickAdd, onSearch, onToggleSidebar, onTogglePanel, onShowShortcuts, onGoToInbox, onGoTo]);
+  }, [onNewIssue, onQuickAdd, onSearch, onToggleSidebar, onTogglePanel, onShowShortcuts, onNavigateHistory, onGoToInbox, onGoTo]);
 }
