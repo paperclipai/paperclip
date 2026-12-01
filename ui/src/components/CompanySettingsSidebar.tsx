@@ -27,6 +27,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { usePluginSlots } from "@/plugins/slots";
+import { SidebarSection } from "./SidebarSection";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { primarySidebarStyles } from "./primary-sidebar-styles";
@@ -102,104 +103,114 @@ export function CompanySettingsSidebar() {
         data-slot="contextual-sidebar-nav"
         className={primarySidebarStyles.nav}
       >
-        <div data-slot="contextual-sidebar-group" className={primarySidebarStyles.group}>
-          <SidebarNavItem to="/company/settings" label="General" icon={SlidersHorizontal} end />
-          {showPage("instance.profile") && (
-            <SidebarNavItem
-              to={`${INSTANCE_SETTINGS_PATH_PREFIX}/profile`}
-              label="Profile"
-              icon={UserRoundPen}
-              end
-            />
-          )}
-          <SidebarNavItem to="/company/settings/notifications" label="Notifications" icon={Bell} end />
-          {showPage("company.members") && (
-            <SidebarNavItem
-              to="/company/settings/members"
-              label="Members"
-              icon={Users}
-              badge={badges?.joinRequests ?? 0}
-              end
-            />
-          )}
-          {companySettingsPluginSlots
-            .filter((slot) => slot.routePath)
-            .map((slot) => (
+        <div data-slot="settings-sidebar-sections" className="flex flex-col gap-3">
+          <SidebarSection label="Organization">
+            <SidebarNavItem to="/company/settings" label="General" icon={SlidersHorizontal} end />
+            {showPage("company.members") && (
               <SidebarNavItem
-                key={`${slot.pluginKey}:${slot.id}`}
-                to={`/company/settings/${slot.routePath}`}
-                label={slot.displayName}
-                icon={Puzzle}
+                to="/company/settings/members"
+                label="Members"
+                icon={Users}
+                badge={badges?.joinRequests ?? 0}
                 end
               />
-            ))}
-          {showPage("company.secrets") && (
-            <SidebarNavItem to="/company/settings/secrets" label="Secrets" icon={KeyRound} end />
-          )}
-          {showPage("instance.environments") && (
-            <SidebarNavItem
-              to={`${INSTANCE_SETTINGS_PATH_PREFIX}/environments`}
-              label="Environments"
-              icon={MonitorCog}
-              end
-            />
-          )}
-          <SidebarNavItem to="/company/settings/connections" label="Connections" icon={Link2} end />
-          {showPage("instance.access") && (
-            <SidebarNavItem
-              to={`${INSTANCE_SETTINGS_PATH_PREFIX}/access`}
-              label="Access"
-              icon={Shield}
-              end
-            />
-          )}
-          {showPage("company.export") && (
-            <SidebarNavItem to="/company/export" label="Export" icon={Download} />
-          )}
-          {!isCloud && showPage("company.import") && (
-            <SidebarNavItem to="/company/import" label="Import" icon={Upload} end />
-          )}
-          {showPage("instance.experimental") && (
-            <SidebarNavItem
-              to={`${INSTANCE_SETTINGS_PATH_PREFIX}/experimental`}
-              label="Experimental"
-              icon={FlaskConical}
-            />
-          )}
-          {showPlugins && (
-            <SidebarNavItem
-              to={`${INSTANCE_SETTINGS_PATH_PREFIX}/plugins`}
-              label="System plugins"
-              icon={Puzzle}
-            />
-          )}
-          {showPlugins && sidebarPlugins.length > 0 ? (
-            <div className="ml-4 mt-1 flex flex-col gap-0.5 border-l border-border/70 pl-3">
-              {sidebarPlugins.map((plugin) => (
-                <NavLink
-                  key={plugin.id}
-                  to={`${INSTANCE_SETTINGS_PATH_PREFIX}/plugins/${plugin.id}`}
-                  state={SIDEBAR_SCROLL_RESET_STATE}
-                  className={({ isActive }) =>
-                    [
-                      "rounded-md px-2 py-1.5 text-xs transition-colors",
-                      isActive
-                        ? "bg-accent text-foreground"
-                        : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-                    ].join(" ")
-                  }
-                >
-                  {plugin.manifestJson.displayName ?? plugin.packageName}
-                </NavLink>
+            )}
+            {companySettingsPluginSlots
+              .filter((slot) => slot.routePath)
+              .map((slot) => (
+                <SidebarNavItem
+                  key={`${slot.pluginKey}:${slot.id}`}
+                  to={`/company/settings/${slot.routePath}`}
+                  label={slot.displayName}
+                  icon={Puzzle}
+                  end
+                />
               ))}
-            </div>
-          ) : null}
-          {showPage("instance.adapters") && (
-            <SidebarNavItem
-              to={`${INSTANCE_SETTINGS_PATH_PREFIX}/adapters`}
-              label="Adapters"
-              icon={Cpu}
-            />
+            {showPage("company.secrets") && (
+              <SidebarNavItem to="/company/settings/secrets" label="Secrets" icon={KeyRound} end />
+            )}
+            <SidebarNavItem to="/company/settings/connections" label="Connections" icon={Link2} end />
+          </SidebarSection>
+          <SidebarSection label="Personal">
+            {showPage("instance.profile") && (
+              <SidebarNavItem
+                to={`${INSTANCE_SETTINGS_PATH_PREFIX}/profile`}
+                label="Profile"
+                icon={UserRoundPen}
+                end
+              />
+            )}
+            <SidebarNavItem to="/company/settings/notifications" label="Notifications" icon={Bell} end />
+          </SidebarSection>
+          <SidebarSection label="Instance">
+            {showPage("instance.environments") && (
+              <SidebarNavItem
+                to={`${INSTANCE_SETTINGS_PATH_PREFIX}/environments`}
+                label="Environments"
+                icon={MonitorCog}
+                end
+              />
+            )}
+            {showPage("instance.access") && (
+              <SidebarNavItem
+                to={`${INSTANCE_SETTINGS_PATH_PREFIX}/access`}
+                label="Access"
+                icon={Shield}
+                end
+              />
+            )}
+            {showPage("instance.experimental") && (
+              <SidebarNavItem
+                to={`${INSTANCE_SETTINGS_PATH_PREFIX}/experimental`}
+                label="Experimental"
+                icon={FlaskConical}
+              />
+            )}
+            {showPlugins && (
+              <SidebarNavItem
+                to={`${INSTANCE_SETTINGS_PATH_PREFIX}/plugins`}
+                label="System plugins"
+                icon={Puzzle}
+              />
+            )}
+            {showPlugins && sidebarPlugins.length > 0 ? (
+              <div className="ml-4 mt-1 flex flex-col gap-0.5 border-l border-border/70 pl-3">
+                {sidebarPlugins.map((plugin) => (
+                  <NavLink
+                    key={plugin.id}
+                    to={`${INSTANCE_SETTINGS_PATH_PREFIX}/plugins/${plugin.id}`}
+                    state={SIDEBAR_SCROLL_RESET_STATE}
+                    className={({ isActive }) =>
+                      [
+                        "rounded-md px-2 py-1.5 text-xs transition-colors",
+                        isActive
+                          ? "bg-accent text-foreground"
+                          : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                      ].join(" ")
+                    }
+                  >
+                    {plugin.manifestJson.displayName ?? plugin.packageName}
+                  </NavLink>
+                ))}
+              </div>
+            ) : null}
+            {showPage("instance.adapters") && (
+              <SidebarNavItem
+                to={`${INSTANCE_SETTINGS_PATH_PREFIX}/adapters`}
+                label="Adapters"
+                icon={Cpu}
+              />
+            )}
+          </SidebarSection>
+          {(showPage("company.export") || (!isCloud && showPage("company.import"))) && (
+            <SidebarSection label="Data">
+              {showPage("company.export") && (
+                <SidebarNavItem to="/company/export" label="Export" icon={Download} />
+              )}
+              {!isCloud && showPage("company.import") && (
+                <SidebarNavItem to="/company/import" label="Import" icon={Upload} end />
+              )}
+            </SidebarSection>
           )}
         </div>
       </nav>
