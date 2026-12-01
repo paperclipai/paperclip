@@ -28,6 +28,7 @@ import {
   Users,
   Compass,
   ChartNoAxesColumn,
+  Hash,
   UsersRound,
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
@@ -254,6 +255,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
             <SidebarNavItem to="/board-chat" label="Conference Room" icon={MessagesSquare} />
           ) : null}
           <SidebarNavItem to="/rooms" label="Rooms" icon={UsersRound} />
+          <SidebarNavItem to="/channels" label="Channels" icon={Hash} />
         </div>
 
         <SidebarSection label="Work" collapsible={{ open: workOpen, onOpenChange: setWorkOpen }}>

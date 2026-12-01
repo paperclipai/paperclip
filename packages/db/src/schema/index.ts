@@ -316,3 +316,4 @@ export {
 export { agentRooms, agentRoomMembers } from "./agent_rooms.js";
 export { standupUpdates } from "./standup_updates.js";
 export { externalInboxItems, externalInboxSources } from "./external_inbox_items.js";
+export { channels, channelMembers, channelThreads, channelThreadStates } from "./channels.js";
