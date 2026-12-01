@@ -1,3 +1,4 @@
+import { WorkspaceWallpaper } from "./wallpaper/WorkspaceWallpaper";
 import { CoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
 import { CoordinatorChatReferencesProvider } from "./coordinator/CoordinatorChatReferences";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
@@ -631,6 +632,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
         ) : null}
 
         <div className={cn("app-content-column flex min-w-0 flex-col", isMobile ? "w-full" : "h-full flex-1")}>
+          <WorkspaceWallpaper />
           <div
             className={cn(
               "app-breadcrumb",

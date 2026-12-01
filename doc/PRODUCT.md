@@ -666,3 +666,9 @@ actual bill. A background worker applies threshold holds and scoped Stop intent.
 Manual Stop and authorization remain independently enforced. Unknown charges
 remain visible, and stale unevaluated accounting blocks new limited-budget work
 until reconciliation catches up.
+
+## Workspace appearance
+
+Settings → Appearance saves the wallpaper on the current computer. Wallpaper
+variants follow the color mode. Dither is the default, and Blank restores the
+plain workspace background.

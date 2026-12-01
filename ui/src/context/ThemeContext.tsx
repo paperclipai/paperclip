@@ -8,14 +8,19 @@ import {
   type ReactNode,
 } from "react";
 
+import { DEFAULT_WALLPAPER_ID, getSelectableWallpaper, type WallpaperId } from "@/components/wallpaper/wallpapers";
+
 type Theme = "light" | "dark";
 
 interface ThemeContextValue {
   theme: Theme;
   setTheme: (theme: Theme) => void;
   toggleTheme: () => void;
+  wallpaperId: WallpaperId;
+  setWallpaperId: (id: WallpaperId) => void;
 }
 
+const WALLPAPER_STORAGE_KEY = "paperclip.wallpaper";
 const THEME_STORAGE_KEY = "paperclip.theme";
 const DARK_THEME_COLOR = "#18181b";
 const LIGHT_THEME_COLOR = "#ffffff";
@@ -50,6 +55,23 @@ function applyTheme(theme: Theme) {
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<Theme>(() => resolveThemeFromDocument());
+  const [wallpaperId, setWallpaperIdState] = useState<WallpaperId>(() => {
+    try {
+      return getSelectableWallpaper(localStorage.getItem(WALLPAPER_STORAGE_KEY)).id;
+    } catch {
+      return DEFAULT_WALLPAPER_ID;
+    }
+  });
+
+  const setWallpaperId = useCallback((id: WallpaperId) => {
+    setWallpaperIdState(id);
+    try {
+      localStorage.setItem(WALLPAPER_STORAGE_KEY, id);
+    } catch {
+      // Keep the in-session choice if local storage is unavailable.
+    }
+  }, []);
+
   // Track whether the user has explicitly chosen a theme. If false, the
   // theme is being derived from the OS `prefers-color-scheme` and should
   // follow OS-level changes mid-session without being persisted.
@@ -93,8 +115,10 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       theme,
       setTheme,
       toggleTheme,
+      wallpaperId,
+      setWallpaperId,
     }),
-    [theme, setTheme, toggleTheme],
+    [theme, setTheme, toggleTheme, wallpaperId, setWallpaperId],
   );
 
   return (
@@ -118,4 +142,9 @@ export function useTheme() {
  */
 export function useResolvedTheme(): Theme {
   return useContext(ThemeContext)?.theme ?? resolveThemeFromDocument();
+}
+
+/** Isolated layout previews can render without a theme provider. */
+export function useWorkspaceWallpaper() {
+  return useContext(ThemeContext);
 }

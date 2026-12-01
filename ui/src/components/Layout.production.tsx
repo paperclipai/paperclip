@@ -1,3 +1,4 @@
+import { WorkspaceWallpaper } from "./wallpaper/WorkspaceWallpaper";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
 import { DesignSandboxSidebar } from "./DesignSandboxSidebar";
 import { BoardDialogs } from "./BoardDialogs";
@@ -537,6 +538,7 @@ export function Layout() {
               isMobile ? "w-full" : "h-full flex-1",
             )}
           >
+            <WorkspaceWallpaper />
             <div
               className={cn(
                 "app-breadcrumb",

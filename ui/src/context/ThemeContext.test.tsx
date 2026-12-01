@@ -5,6 +5,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ThemeProvider, useTheme } from "./ThemeContext";
 
+const WALLPAPER_STORAGE_KEY = "paperclip.wallpaper";
 const THEME_STORAGE_KEY = "paperclip.theme";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -52,12 +53,14 @@ function installMatchMedia(initialMatches: boolean): FakeMediaQueryList {
 
 describe("ThemeContext", () => {
   let container: HTMLDivElement;
+  let wallpaperPreference: Pick<ReturnType<typeof useTheme>, "wallpaperId" | "setWallpaperId"> | null = null;
   let observedTheme: "light" | "dark" | null = null;
   let setTheme: ((theme: "light" | "dark") => void) | null = null;
   let toggleTheme: (() => void) | null = null;
 
   function Probe() {
     const ctx = useTheme();
+    wallpaperPreference = ctx;
     observedTheme = ctx.theme;
     setTheme = ctx.setTheme;
     toggleTheme = ctx.toggleTheme;
@@ -68,6 +71,7 @@ describe("ThemeContext", () => {
     window.localStorage.clear();
     document.documentElement.className = "";
     document.documentElement.style.colorScheme = "";
+    wallpaperPreference = null;
     observedTheme = null;
     setTheme = null;
     toggleTheme = null;
@@ -77,6 +81,25 @@ describe("ThemeContext", () => {
 
   afterEach(() => {
     document.body.innerHTML = "";
+  });
+
+  it("defaults retired wallpaper IDs to Dither and restores a saved selection", () => {
+    window.localStorage.setItem(WALLPAPER_STORAGE_KEY, "custom");
+    installMatchMedia(false);
+
+    const probe = <ThemeProvider><Probe /></ThemeProvider>;
+    const root = createRoot(container);
+    act(() => root.render(probe));
+    expect(wallpaperPreference?.wallpaperId).toBe("dither");
+
+    act(() => wallpaperPreference?.setWallpaperId("blank"));
+    expect(window.localStorage.getItem(WALLPAPER_STORAGE_KEY)).toBe("blank");
+    act(() => root.unmount());
+
+    const reloadedRoot = createRoot(container);
+    act(() => reloadedRoot.render(probe));
+    expect(wallpaperPreference?.wallpaperId).toBe("blank");
+    act(() => reloadedRoot.unmount());
   });
 
   it("follows OS prefers-color-scheme changes while no explicit choice has been made", () => {

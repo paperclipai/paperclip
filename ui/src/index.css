@@ -531,6 +531,7 @@
   --plan-pane-attention-duration: 520ms;
   --motion-pane-reveal: var(--motion-duration-slow);
   --motion-ease-pane-reveal: var(--motion-ease-out-expo);
+  --wallpaper-dither-fallback-opacity: 0.55;
   --motion-pane-width-reset: 200ms;
   --motion-ease-pane-width-reset: ease-in-out;
   --motion-side-panel-tab: var(--motion-duration-fast);
@@ -1580,6 +1581,24 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   transition: width var(--motion-pane-reveal) var(--motion-ease-pane-reveal),
     opacity var(--motion-pane-reveal) var(--motion-ease-pane-reveal);
 }
+.app-content-column:has(> [data-workspace-wallpaper]) {
+  position: relative;
+  isolation: isolate;
+}
+
+[data-workspace-wallpaper] [data-rendering="live"] + .workspace-wallpaper-fallback {
+  display: none;
+}
+
+[data-workspace-wallpaper="dither"] .workspace-wallpaper-fallback {
+  mix-blend-mode: multiply;
+  opacity: var(--wallpaper-dither-fallback-opacity);
+}
+
+.dark [data-workspace-wallpaper="dither"] .workspace-wallpaper-fallback {
+  mix-blend-mode: screen;
+}
+
 .sidebar-shell[data-width-resetting="true"],
 .sidebar-shell[data-width-resetting="true"] > .sidebar-shell-panel { transition: width var(--motion-pane-width-reset) var(--motion-ease-pane-width-reset); }
 .design-page-aside[data-width-resetting="true"] { transition: flex-basis var(--motion-pane-width-reset) var(--motion-ease-pane-width-reset); }
