@@ -18,22 +18,22 @@ export type ConnectableSource = "gmail" | "calendar" | "linear";
 const SOURCES: ReadonlyArray<{ key: ConnectableSource; label: string; accountLabel: string; placeholder: string }> = [
   { key: "gmail", label: "Gmail", accountLabel: "Google account", placeholder: "you@example.com" },
   { key: "calendar", label: "Google Calendar", accountLabel: "Google account", placeholder: "you@example.com" },
-  { key: "linear", label: "Linear", accountLabel: "Keychain account", placeholder: "you@example.com" },
+  { key: "linear", label: "Linear", accountLabel: "account", placeholder: "you@example.com" },
 ];
 
-/** The one command that fixes a missing sign-in or key, from the fetcher code comments. */
-export function setupCommand(source: ConnectableSource, account: string) {
-  const who = account.trim() || "<account>";
-  return source === "linear"
-    ? `security add-generic-password -s paperclip-linear -a ${who} -w`
-    : `gog auth add ${who}`;
+export const LINEAR_KEY_HINT =
+  "Paste a Linear personal API key (Linear → Settings → Security & access). Stored in this Mac's Keychain.";
+
+/** The one Terminal command that fixes a missing Google sign-in. Linear needs none: its key is pasted here. */
+export function setupCommand(account: string) {
+  return `gog auth add ${account.trim() || "<account>"}`;
 }
 
 /** What is missing, when the last sync error says so. Null when the error is something else. */
 export function missingSetup(source: ConnectableSource, lastError: string | null): string | null {
   if (!lastError) return null;
   if (source === "linear") {
-    return /no linear api key/i.test(lastError) ? "No Linear API key in the Keychain for this account." : null;
+    return /no linear api key/i.test(lastError) ? "No Linear API key saved for this account." : null;
   }
   if (/ENOENT|not found: gog|command not found/i.test(lastError)) return "gog isn't installed on this Mac.";
   if (/^gog .* failed/i.test(lastError) && /auth|token|credential|keyring|account|login|unauthori[sz]ed|invalid_grant/i.test(lastError)) {
@@ -57,6 +57,36 @@ function Command({ text }: { text: string }) {
   );
 }
 
+export interface SetSourceInput {
+  source: ConnectableSource;
+  account: string;
+  enabled: boolean;
+  /** Linear only: a pasted API key for the server to save in the Keychain. */
+  apiKey?: string;
+}
+
+function withKey(input: Omit<SetSourceInput, "apiKey">, key: string | undefined): SetSourceInput {
+  const apiKey = key?.trim();
+  return apiKey ? { ...input, apiKey } : input;
+}
+
+function LinearKeyInput({ label, value, disabled, onChange }: {
+  label: string; value: string; disabled?: boolean; onChange: (value: string) => void;
+}) {
+  return (
+    <Input
+      type="password"
+      autoComplete="off"
+      aria-label={label}
+      placeholder="lin_api_…"
+      value={value}
+      disabled={disabled}
+      onChange={(event) => onChange(event.target.value)}
+      className="h-8 flex-1 text-sm"
+    />
+  );
+}
+
 export interface ConnectedSourcesPanelProps {
   sources: ExternalInboxSourceStatus[];
   loading?: boolean;
@@ -65,7 +95,7 @@ export interface ConnectedSourcesPanelProps {
   /** "source:account" of the toggle being saved. */
   pendingKey?: string | null;
   syncing?: boolean;
-  onSetSource: (input: { source: ConnectableSource; account: string; enabled: boolean }) => void;
+  onSetSource: (input: SetSourceInput) => void;
   onSync: () => void;
 }
 
@@ -79,6 +109,10 @@ export function ConnectedSourcesPanel({
   onSync,
 }: ConnectedSourcesPanelProps) {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  // Pasted Linear keys, by "new" (the connect form) or "source:account" (a row's fix form).
+  const [keys, setKeys] = useState<Record<string, string>>({});
+  const setKey = (slot: string, value: string) => setKeys((k) => ({ ...k, [slot]: value }));
+  const clearKey = (slot: string) => setKeys((k) => ({ ...k, [slot]: "" }));
   const anyOn = sources.some((s) => s.enabled);
 
   return (
@@ -129,10 +163,34 @@ export function ConnectedSourcesPanel({
                     {row.enabled && row.lastError ? (
                       <div className="space-y-1.5 rounded-lg border border-border bg-muted/40 px-3 py-2">
                         <p className="text-xs text-foreground">{missing ?? row.lastError}</p>
-                        {missing ? (
+                        {missing && def.key === "linear" ? (
+                          <form
+                            className="space-y-1.5"
+                            onSubmit={(event) => {
+                              event.preventDefault();
+                              const pasted = keys[key]?.trim();
+                              if (!pasted) return;
+                              onSetSource({ source: def.key, account: row.account, enabled: true, apiKey: pasted });
+                              clearKey(key);
+                            }}
+                          >
+                            <div className="flex items-center gap-2">
+                              <LinearKeyInput
+                                label={`Linear API key for ${row.account}`}
+                                value={keys[key] ?? ""}
+                                disabled={pendingKey === key || Boolean(notice)}
+                                onChange={(value) => setKey(key, value)}
+                              />
+                              <Button type="submit" size="sm" disabled={!keys[key]?.trim() || pendingKey === key || Boolean(notice)}>
+                                Save key
+                              </Button>
+                            </div>
+                            <p className="text-xs text-muted-foreground">{LINEAR_KEY_HINT} Then Sync now.</p>
+                          </form>
+                        ) : missing ? (
                           <>
                             <p className="text-xs text-muted-foreground">Run this in Terminal, then Sync now:</p>
-                            <Command text={setupCommand(def.key, row.account)} />
+                            <Command text={setupCommand(row.account)} />
                           </>
                         ) : null}
                       </div>
@@ -147,7 +205,11 @@ export function ConnectedSourcesPanel({
                   onSubmit={(event) => {
                     event.preventDefault();
                     if (!draft.trim()) return;
-                    onSetSource({ source: def.key, account: draft.trim(), enabled: true });
+                    onSetSource(withKey(
+                      { source: def.key, account: draft.trim(), enabled: true },
+                      def.key === "linear" ? keys.new : undefined,
+                    ));
+                    if (def.key === "linear") clearKey("new");
                   }}
                 >
                   <div className="flex items-center gap-2">
@@ -159,6 +221,14 @@ export function ConnectedSourcesPanel({
                       onChange={(event) => setDrafts((d) => ({ ...d, [def.key]: event.target.value }))}
                       className="h-8 flex-1 text-sm"
                     />
+                    {def.key === "linear" ? (
+                      <LinearKeyInput
+                        label="Linear API key"
+                        value={keys.new ?? ""}
+                        disabled={loading || Boolean(notice)}
+                        onChange={(value) => setKey("new", value)}
+                      />
+                    ) : null}
                     <Button
                       type="submit"
                       size="sm"
@@ -167,12 +237,16 @@ export function ConnectedSourcesPanel({
                       Connect
                     </Button>
                   </div>
-                  <p className="text-xs text-muted-foreground">
-                    {def.key === "linear"
-                      ? "Needs your Linear API key in the Keychain under this account name:"
-                      : "Needs gog signed in as this Google account:"}
-                  </p>
-                  <Command text={setupCommand(def.key, draft)} />
+                  {def.key === "linear" ? (
+                    <p className="text-xs text-muted-foreground">
+                      {LINEAR_KEY_HINT} Leave it blank to use a key this Mac already has.
+                    </p>
+                  ) : (
+                    <>
+                      <p className="text-xs text-muted-foreground">Needs gog signed in as this Google account:</p>
+                      <Command text={setupCommand(draft)} />
+                    </>
+                  )}
                 </form>
               ) : null}
             </div>
@@ -192,7 +266,7 @@ export function ConnectedSources({ companyId }: { companyId: string }) {
 
   const [forbidden, setForbidden] = useState(false);
   const setSource = useMutation({
-    mutationFn: (input: { source: ConnectableSource; account: string; enabled: boolean }) =>
+    mutationFn: (input: SetSourceInput) =>
       externalInboxApi.setSource(companyId, input),
     onSuccess: (_row, input) => {
       toasts?.pushToast({ title: `${input.enabled ? "Connected" : "Disconnected"} ${input.account}`, tone: "success" });
