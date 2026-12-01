@@ -1,5 +1,5 @@
 import type { Request } from "express";
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, eq, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { channels, issueComments } from "@paperclipai/db";
 import {
@@ -14,6 +14,7 @@ import {
 import { badRequest, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import type { ActivityPublication } from "./activity-log.js";
 import {
+  assertChannelPathWritePreconditions,
   ensureChannel,
   normalizeChannelPathOrThrow,
   validateWritableKvLabelsOrThrow,
@@ -21,7 +22,6 @@ import {
 import {
   assertChannelAccess,
   channelSubtreeCondition,
-  enforceHeadlessScopes,
   findInaccessibleChannelIds,
   resolveHeadlessActor,
   type DbOrTx,
@@ -105,50 +105,18 @@ export async function prepareCanonicalChannelForWrite(
     };
   }
 
-  const normalized = normalizeChannelPathOrThrow(trimmed, {
-    allowSubtreePrefix: false,
-  });
-  enforceHeadlessScopes(headlessActor, { channelPath: normalized.path });
-
-  const [existingByPath] = await dbOrTx
-    .select()
-    .from(channels)
-    .where(and(eq(channels.companyId, companyId), eq(channels.path, normalized.path)))
-    .limit(1);
-  if (existingByPath) {
-    if (existingByPath.archivedAt !== null) {
-      throw notFound(`Channel '${normalized.path}' not found`);
-    }
-    if (existingByPath.visibility === "private") {
-      await assertChannelAccess(dbOrTx, existingByPath, headlessActor);
-    }
+  const { normalizedPath, existingChannel } =
+    await assertChannelPathWritePreconditions(
+      dbOrTx,
+      companyId,
+      headlessActor,
+      trimmed,
+    );
+  if (existingChannel) {
     return {
-      existingChannel: existingByPath,
-      materialize: async () => existingByPath,
+      existingChannel,
+      materialize: async () => existingChannel,
     };
-  }
-
-  const parts = normalized.path.split("/");
-  if (parts.length > 1) {
-    const ancestorPaths: string[] = [];
-    for (let i = 1; i < parts.length; i += 1) {
-      ancestorPaths.push(parts.slice(0, i).join("/"));
-    }
-    const ancestors = await dbOrTx
-      .select()
-      .from(channels)
-      .where(
-        and(
-          eq(channels.companyId, companyId),
-          inArray(channels.path, ancestorPaths),
-          isNull(channels.archivedAt),
-        ),
-      );
-    for (const anc of ancestors) {
-      if (anc.visibility === "private") {
-        await assertChannelAccess(dbOrTx, anc, headlessActor);
-      }
-    }
   }
 
   return {
@@ -158,7 +126,7 @@ export async function prepareCanonicalChannelForWrite(
         dbOrTx,
         companyId,
         headlessActor,
-        { path: normalized.path },
+        { path: normalizedPath },
         { allowUpdateExisting: false, publications: opts.publications },
       ),
   };
