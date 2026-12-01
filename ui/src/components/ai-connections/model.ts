@@ -20,6 +20,7 @@ export const AI_PROVIDERS: Record<
     logo: "/brands/codex-color.svg",
   },
   openrouter: { name: "OpenRouter", logo: "/brands/apps/openrouter.svg" },
+  typesafe: { name: "TypeSafe", logo: "/brands/apps/typesafe.svg" },
   xai: {
     name: "Grok",
     subscriptionName: "Grok subscription",

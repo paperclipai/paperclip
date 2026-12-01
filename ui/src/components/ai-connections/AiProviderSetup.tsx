@@ -107,7 +107,7 @@ export function AiProviderSetup({
         reconnect.routing?.kind === "local" ||
         reconnect.routing?.kind === "bedrock"
         ? reconnect.routing.kind
-        : reconnect.provider
+        : reconnect.provider === "typesafe" ? undefined : reconnect.provider
       : initialProvider,
   );
   const [step, setStep] = useState(

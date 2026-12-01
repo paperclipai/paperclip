@@ -63,7 +63,8 @@ export const migrateCloudTrialAgentsSchema = z
   .object({
     connectionId: z.string().uuid(),
     grantId: z.string().uuid(),
-    provider: z.enum(AI_PROVIDERS),
+    // TypeSafe keys serve company decisions only and cannot run agents.
+    provider: z.enum(AI_PROVIDERS).refine((provider) => provider !== "typesafe", "TypeSafe cannot run agents"),
     method: z.enum(CLOUD_TRIAL_AUTH_METHODS),
     ownership: z.enum(["personal", "shared"]).default("personal"),
     model: z.string().trim().min(1).max(200).optional(),
@@ -210,6 +211,8 @@ export function defaultMigrationTargetForProvider(
         model: "gpt-5.6-luna",
       };
       break;
+    case "typesafe":
+      throw new Error("TypeSafe connections serve company decisions only");
   }
 
   const merged: CloudTrialMigrationTarget = {

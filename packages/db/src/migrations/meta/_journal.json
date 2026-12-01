@@ -3571,6 +3571,13 @@
       "when": 1796075417353,
       "tag": "0511_simple_the_hunter",
       "breakpoints": true
+    },
+    {
+      "idx": 512,
+      "version": "7",
+      "when": 1796099911210,
+      "tag": "0512_careful_paper_doll",
+      "breakpoints": true
     }
   ]
 }

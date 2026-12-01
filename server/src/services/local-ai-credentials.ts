@@ -23,6 +23,7 @@ export async function readVerifiedLocalAiCredentialDetails(provider: AiProvider,
 /** Read and verify a connection-specific login home. */
 export async function readVerifiedLocalAiCredential(provider: AiProvider, loginHome?: string): Promise<string> {
   if (provider === "openrouter") throw unprocessable("OpenRouter requires an API key.");
+  if (provider === "typesafe") throw unprocessable("TypeSafe requires an API key.");
   if (!loginHome) throw unprocessable(provider === "xai"
     ? "Start local sign-in for this connection before connecting."
     : "Start browser sign-in for this connection before connecting.");

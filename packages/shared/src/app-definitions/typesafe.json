@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "slug": "typesafe",
+  "name": "TypeSafe",
+  "description": "Let Jev answer company decisions with your TypeSafe API key.",
+  "categories": [
+    "ai"
+  ],
+  "branding": {
+    "logoUrl": "/brands/apps/typesafe.svg"
+  },
+  "urlPatterns": [
+    "https://api.typesafe.ai/*"
+  ],
+  "methods": [
+    {
+      "key": "ai-api_key",
+      "label": "TypeSafe API key",
+      "purpose": "ai",
+      "transport": "runtime_auth",
+      "auth": "api_key",
+      "ai": {
+        "provider": "typesafe",
+        "method": "api_key"
+      },
+      "grantKinds": [
+        "user",
+        "organization"
+      ],
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Let Jev answer company decisions with your TypeSafe API key.",
+      "guidanceMd": "Use your personal account or an explicitly shared company account.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Enter API key",
+          "secret": true
+        }
+      ],
+      "keyPlacement": {
+        "location": "env",
+        "name": "TYPESAFE_API_KEY"
+      }
+    }
+  ],
+  "tags": [
+    "model-provider"
+  ]
+}

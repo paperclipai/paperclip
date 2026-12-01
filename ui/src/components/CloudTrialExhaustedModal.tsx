@@ -81,15 +81,18 @@ export function CloudTrialExhaustedModal({
   }, [open, phase, companyId, status.trialAgents.length]);
 
   const migrateMutation = useMutation({
-    mutationFn: (binding: Exclude<AiConnectionBinding, { mode: "responsible_user" }>) =>
-      cloudInferenceApi.migrate(companyId, {
+    mutationFn: (binding: Exclude<AiConnectionBinding, { mode: "responsible_user" }>) => {
+      // TypeSafe keys serve company decisions only and cannot run agents.
+      if (binding.provider === "typesafe") throw new Error("TypeSafe connections cannot run agents.");
+      return cloudInferenceApi.migrate(companyId, {
         connectionId: binding.connectionId,
         grantId: binding.grantId,
         provider: binding.provider,
         method: binding.method,
         ownership: binding.mode === "shared" ? "shared" : "personal",
         resumeBlockedWork: true,
-      }),
+      });
+    },
     onMutate: (binding) => {
       onMigrationStart?.();
       setLastBinding(binding);

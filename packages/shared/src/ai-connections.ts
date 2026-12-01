@@ -34,6 +34,7 @@ export const AI_PROVIDERS = [
   "xai",
   "github",
   "google",
+  "typesafe",
 ] as const;
 export const aiProviderSchema = z.enum(AI_PROVIDERS);
 export const aiAuthMethodSchema = z.enum(["subscription", "api_key"]);
@@ -130,6 +131,11 @@ export const AI_CONNECTION_CAPABILITIES: Record<
       api_key: { adapters: ["grok_local"], envKey: "XAI_API_KEY" },
     },
   },
+  // Decision-only: Jev answers typed questions and never runs an agent harness.
+  typesafe: {
+    name: "TypeSafe",
+    methods: { api_key: { adapters: [], envKey: "TYPESAFE_API_KEY" } },
+  },
 };
 export function isAiConnectionCompatible(
   requirement: AiConnectionMetadata | AiConnectionBinding,
@@ -139,6 +145,8 @@ export function isAiConnectionCompatible(
   acpxAgent?: unknown,
 ): boolean {
   adapterType = aiRoutingHarness(adapterType, runnerProvider, acpxAgent);
+  // TypeSafe keys serve company decisions only; no agent harness can use them.
+  if (requirement.provider === "typesafe") return false;
   // Antigravity uses its own Google runtime sign-in or a Gemini API key.
   // Tool OAuth and API-compatible endpoints cannot authenticate this harness.
   if (adapterType === "antigravity_runtime") return requirement.provider === "google"

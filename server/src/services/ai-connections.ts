@@ -504,7 +504,8 @@ export function aiConnectionService(db: Db) {
     if (!row || row.grant.kind !== "organization") throw unprocessable("Shared AI connection unavailable", { code: "connection_unavailable" });
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
     const provider = metadata.success && metadata.data.method === "api_key" ? metadata.data.provider : null;
-    if (!provider) throw unprocessable("Connection does not support fast responses", { code: "incompatible_connection" });
+    // TypeSafe answers typed decisions only; it has no chat model for fast responses.
+    if (!provider || provider === "typesafe") throw unprocessable("Connection does not support fast responses", { code: "incompatible_connection" });
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" || row.connection.healthStatus !== "ok")
       throw unprocessable("Reconnect or enable this connection", { code: "connection_unavailable" });
     // Only internal fast responses may sponsor background use; ordinary AI selection never bypasses an audience.

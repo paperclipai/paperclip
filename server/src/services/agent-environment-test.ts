@@ -638,6 +638,12 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       }
       return finishManagedConnectionTest(adapterType, context, result);
     }
+    if (binding.provider === "typesafe") {
+      // TypeSafe keys serve company decisions only; no agent harness can use them.
+      result.status = "fail";
+      result.checks.push({ code: "ai_connection_verification_failed", level: "error", message: "TypeSafe connections serve company decisions only and cannot run agents." });
+      return finishManagedConnectionTest(adapterType, context, result);
+    }
     let providerTestPassed = false;
     if (!result.checks.some(check => check.code.includes("hello_probe"))) {
       const providerAdapter = context.config.managedAiRouting ? aiRoutingHarness(adapterType, context.config.provider, context.config.acpxAgent) : { anthropic: "claude_local", openai: "codex_local", openrouter: "opencode_local", xai: "grok_local", google: "gemini_local" }[binding.provider];
