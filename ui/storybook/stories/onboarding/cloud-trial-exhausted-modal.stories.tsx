@@ -8,9 +8,14 @@ const COMPANY_ID = "company-storybook";
 
 const singleAgentExhaustedStatus: CloudTrialInferenceStatus = {
   enabled: true,
+  onboardingVariant: "free_inference_1",
   provider: "openrouter",
   status: "exhausted",
   reason: "openrouter_http_402",
+  gateReason: "exhausted",
+  llmBlocked: true,
+  heldIssueIds: [],
+  heldIssues: [],
   limitUsdCents: 100,
   spentUsdCents: 100,
   remainingUsdCents: 0,
@@ -264,6 +269,7 @@ export const MigrationSucceeded: Story = {
       ],
       resumedRunIds: ["99999999-9999-4999-8999-999999999999"],
       resumedIssueId: "33333333-3333-4333-8333-333333333333",
+      resumedIssueIds: ["33333333-3333-4333-8333-333333333333"],
     },
   },
   play: async () => {

@@ -104,12 +104,12 @@ describe("cloud-trial-gate helpers", () => {
     expect(getCloudTrialGateReason(baseStatus)).toBe("work_requires_model");
     expect(isCloudTrialLlmBlocked(baseStatus)).toBe(true);
 
-    const legacyExhausted: CloudTrialInferenceStatusCompat = {
+    const legacyExhausted = {
       ...baseStatus,
       status: "exhausted",
-      gateReason: undefined,
-      llmBlocked: undefined,
-    };
+      gateReason: null,
+      llmBlocked: false,
+    } as CloudTrialInferenceStatusCompat;
     expect(getCloudTrialGateReason(legacyExhausted)).toBe("exhausted");
     expect(isCloudTrialLlmBlocked(legacyExhausted)).toBe(true);
 

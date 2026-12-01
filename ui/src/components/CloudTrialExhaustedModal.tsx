@@ -79,11 +79,12 @@ export function CloudTrialExhaustedModal({
       .trackTelemetry(companyId, {
         event: "modal_shown",
         trialAgentCount: status.trialAgents.length,
+        gateReason: getCloudTrialGateReason(status) ?? "exhausted",
       })
       .catch(() => {
         // Best-effort analytics must never interrupt connecting a provider.
       });
-  }, [open, phase, companyId, status.trialAgents.length]);
+  }, [open, phase, companyId, status]);
 
   const migrateMutation = useMutation({
     mutationFn: (binding: Exclude<AiConnectionBinding, { mode: "responsible_user" }>) =>
@@ -338,7 +339,10 @@ export function CloudTrialExhaustedModal({
                 </div>
               )}
 
-              {migrationResult && (migrationResult.resumedRunIds.length > 0 || heldCount > 0) && (
+              {migrationResult &&
+                (migrationResult.resumedRunIds.length > 0 ||
+                  migrationResult.resumedIssueIds.length > 0 ||
+                  heldCount > 0) && (
                 <div className="flex items-center gap-2 rounded-lg border border-(--status-task-icon-done)/30 bg-(--diff-add-bg) px-3.5 py-2.5 text-xs text-(--diff-add-fg)">
                   <Sparkles className="size-3.5 shrink-0" />
                   <span>

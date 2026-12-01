@@ -412,6 +412,7 @@ function FirstChatShell({
                 ],
                 resumedRunIds: ["99999999-9999-4999-8999-999999999999"],
                 resumedIssueId: "issue-held-1",
+                resumedIssueIds: ["issue-held-1"],
               }
             : null
         }
