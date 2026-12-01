@@ -19,7 +19,6 @@ mod codex_startup_trust;
 mod codex_usage;
 mod configured_environment;
 mod credential_observer;
-#[allow(dead_code)]
 mod credential_write_back;
 mod cursor_cloud_proxy;
 pub mod dot_provider_backend;
