@@ -45,6 +45,7 @@ import {
 } from "./task-chat-attachments";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { TaskChatSystemNotice } from "./TaskChatSystemNotice";
+import { TaskChatWaitNotice, splitTrailingWaitNotice } from "./TaskChatWaitNotice";
 import { RunFileCardsContext } from "./RunFileCardsContext";
 import type { TaskChatMessageItem } from "./task-chat-model";
 import { safeNavigableUrl } from "@/lib/safe-url";
@@ -227,8 +228,13 @@ function TaskChatBubbleContent({
   );
   // Non-image file references ("[name](/api/attachments/…/content)") render as
   // attachment chips under the bubble; link-only lines leave the body text.
+  // An agent's trailing wait label ("Waiting for Connect OpenAI.") is a
+  // system notice, not reply prose.
+  const { body: replyText, notice: waitNotice } = isHuman
+    ? { body: item.text, notice: null }
+    : splitTrailingWaitNotice(stripSuggestedReplies(item.text));
   const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } =
-    extractAttachmentRefs(isHuman ? item.text : stripSuggestedReplies(item.text));
+    extractAttachmentRefs(replyText);
   const embeddedImageRefs = extractImageRefs(bodyWithoutAttachmentLinks);
   const bodyText = stripStandaloneImageEmbeds(bodyWithoutAttachmentLinks);
   const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, attachments);
@@ -322,6 +328,7 @@ function TaskChatBubbleContent({
           </MarkdownBody>
         </div>
       ) : null}
+      {waitNotice ? <TaskChatWaitNotice text={waitNotice} className="mx-1" /> : null}
       {!artifactsV1 && imageRefs.length > 0 ? (
         <div
           className="flex max-w-(--pct-85) flex-col gap-2"

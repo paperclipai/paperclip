@@ -12,6 +12,7 @@ import type {
 } from "./task-chat-model";
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
 import { TaskChatAgentIdentity } from "./TaskChatBubble";
+import { TaskChatWaitNotice, splitTrailingWaitNotice } from "./TaskChatWaitNotice";
 
 interface TaskChatTurnProps {
   item: TaskChatTurnItem;
@@ -80,6 +81,11 @@ export function TaskChatTurn({
 }: TaskChatTurnProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const parentRow = !item.settled && item.liveStatus != null;
+  // A trailing wait label ("Waiting for Connect OpenAI.") reads as a system
+  // notice, not as reply prose.
+  const finalReply = item.finalResponse
+    ? splitTrailingWaitNotice(stripSuggestedReplies(item.finalResponse.text))
+    : null;
   // The new Paperclip Runner task surface owns one durable chronological
   // timeline. The Worked/Stopped row is its stable header, so it stays directly
   // below the preceding human bubble and above commentary, activity phases,
@@ -130,16 +136,17 @@ export function TaskChatTurn({
             ))}
           </div>
         ) : null}
-        {item.finalResponse ? (
+        {finalReply ? (
           <div className="w-full" data-testid="task-chat-final-response">
-            <div
+            {finalReply.body.trim() ? <div
               className="break-words px-1 py-2 text-sm text-foreground"
               data-testid="task-chat-agent-bubble"
             >
               <MarkdownBody softBreaks linkIssueReferences>
-                {stripSuggestedReplies(item.finalResponse.text)}
+                {finalReply.body}
               </MarkdownBody>
-            </div>
+            </div> : null}
+            {finalReply.notice ? <TaskChatWaitNotice text={finalReply.notice} className="mx-1" /> : null}
           </div>
         ) : null}
       </div>
