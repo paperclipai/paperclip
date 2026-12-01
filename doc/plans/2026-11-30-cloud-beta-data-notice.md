@@ -42,6 +42,13 @@ Made by Michael on 2026-11-30.
    whole organization. A user who was in the beta before the switch and
    objects gets session replay turned off for their organization.
 9. Wording: "product analytics, including session replay", not "we record".
+10. The notice in the product is the announcement card (see below).
+
+Answered by Devin on 2026-11-30: "detailed telemetry", which the Terms and the
+Privacy Policy describe, is not built yet. When it ships it is opt-in for
+self-hosted users. "AI feedback sharing" in instance settings is a separate
+opt-in that exists today. The policy edit names both as the ways that content
+from a self-hosted installation can reach Paperclip.
 
 ## What users are told, and where
 
@@ -49,7 +56,7 @@ Made by Michael on 2026-11-30.
 | --- | --- | --- | --- |
 | Sign-up screen | New users | `paperclip-cloud` | Beta sentences under the sign-in buttons |
 | Teammate invite email | Invited users | `paperclip-cloud` | One paragraph |
-| Notice in the product | Existing users | See "The notice in the product" | One-time notice |
+| Notice in the product | Hosted users | None (announcement feed) | One announcement card |
 | Email | Existing users | None (email tool) | One email, sent before the switch |
 | Organization settings | Everyone | `paperclip-cloud` | "Data and privacy" card |
 | Privacy Policy and Terms | Everyone | `paperclip-website` | Beta section and related edits |
@@ -57,9 +64,10 @@ Made by Michael on 2026-11-30.
 
 ## The notice in the product
 
-The form is not decided. Two options:
+Decided on 2026-11-30: Option A, the announcement card. Option B is kept here
+for the record.
 
-**Option A: the announcement card (recommended).** The board already shows a
+**Option A: the announcement card (chosen).** The board already shows a
 dismissible card from the announcement feed
 ([doc/ANNOUNCEMENTS.md](../ANNOUNCEMENTS.md)). It has an eyebrow, a title, a
 description of up to 400 characters, one or two actions and a dismissal that
@@ -79,9 +87,12 @@ needs a new generic "deployment notice" in the board (the text comes from the
 deployment, not from this repository), a place to store each user's
 acknowledgment, and a release to every stack. It interrupts the user.
 
-Recommendation: Option A. It is smaller, it does not interrupt, it reuses a
+Reason for Option A: it is smaller, it does not interrupt, it reuses a
 mechanism users have already seen, and it removes a board pull request and a
-release from the path.
+release from the path. The card on a desktop sits in the sidebar, which is
+narrow, so the text stays near 160 characters. The objection route (deletion,
+turning replay off) is in the email and in the policy behind the card's
+button.
 
 ## Code changes, in priority order
 
@@ -93,12 +104,11 @@ first.
 | 1 | `paperclip` | #22820: work content in replays, behind the switch. Review and merge with the switch off. | Open, checks green | Review by Dotta or Devin |
 | 2 | `paperclip-website` | Privacy Policy and Terms: beta section, connected-account rule, retention, no sale and no training for beta data, self-hosted wording | Medium | Legal advisor |
 | 3 | `paperclip-cloud` | Sign-up line and teammate invite email | Small, copy only | Final wording |
-| 4 | Announcement feed and fleet setting | The notice in the product, Option A: publish a hosted-only manifest and set `PAPERCLIP_ANNOUNCEMENTS_FEED_URL` on hosted stacks | Small, no pull request | Decision on the form |
+| 4 | Announcement feed and fleet setting | The notice in the product: publish a hosted-only manifest and set `PAPERCLIP_ANNOUNCEMENTS_FEED_URL` on hosted stacks | Small, no pull request | Final wording |
 | 5 | `paperclip-cloud` | "Data and privacy" card in organization settings | Small | Final wording |
 | 6 | `paperclip` | README Telemetry paragraph and `doc/cloud-browser-analytics.md` | Small, docs only | None |
 
-Count: three repositories and five pull requests (one already open). Option B
-adds one board pull request and a release.
+Count: three repositories and five pull requests (one already open).
 
 Later, not needed for the switch:
 
@@ -118,8 +128,10 @@ Later, not needed for the switch:
 - **The email to existing users.** One send from the email tool.
 - **Analytics provider settings.** AI features that send data to other
   providers, and the provider's own training on customer data, stay off.
-- **Saved clips.** Someone clears clips and screenshots saved from replays at
-  30 days. The provider does not do this by itself.
+- **Saved clips.** A daily check deletes clips and screenshots saved from
+  replays before they are 30 days old. The provider does not do this by
+  itself. A monthly sweep is not enough: a clip saved just after a sweep would
+  last almost 60 days.
 - **Deletion requests.** Test one full deletion (replays, usage events, profile
   and saved clips) before the policy promises 30 days. The privacy mailbox
   must exist and be read.
@@ -127,8 +139,7 @@ Later, not needed for the switch:
 ## Order of work
 
 1. **Gates, before any merge to a public surface.** Legal advisor review of
-   the policy changes. The form of the notice is decided. The switch date is
-   set.
+   the policy changes. The switch date is set.
 2. **Build in parallel.** Priorities 2, 3, 5 and 6. Merge #22820 with the
    switch off.
 3. **Release.** #22820 must be in a release that every hosted stack runs.
@@ -138,18 +149,15 @@ Later, not needed for the switch:
    card. Send the email. Publish the notice in the product.
 5. **The switch.** Set it on staging. Check one ordinary company and one with
    a Google or Slack connection in a real replay. Then set it for production.
-6. **After.** Handle objections and deletion requests. Clear saved clips each
-   month.
+6. **After.** Handle objections and deletion requests. Keep the daily check
+   on saved clips running.
 
 ## Open questions
 
-- **Form of the notice.** Option A or Option B. Owner: Michael.
 - **Per-stack settings.** Does a later fleet-wide setting overwrite
   `PAPERCLIP_POSTHOG_REPLAY_ENABLED=0` on one stack? Owner: Devin.
-- **"Detailed telemetry".** The Terms and the Privacy Policy describe an
-  opt-in "detailed telemetry". The matching feature in this repository appears
-  to be "AI feedback sharing" in instance settings. Is that the same feature?
-  The policy edit for self-hosted users waits on the answer. Owner: Devin.
+- **AI feedback sharing in the policies.** The Terms and the Privacy Policy do
+  not describe it today. The advisor decides the wording. Owner: Michael.
 - **Notice period.** At least 7 days is a recommendation, not a decision.
   Owner: Michael.
 - **Users in the EU, the UK and Switzerland.** The consent banner was removed
