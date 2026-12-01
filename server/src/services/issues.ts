@@ -3434,13 +3434,15 @@ async function withIssueLabels(
   ]);
   return rows.map((row) => {
     const issueLabels = labelsByIssueId.get(row.id) ?? [];
+    const { claimTokenHash: _claimTokenHash, ...safeRow } = row as IssueRow & {
+      claimTokenHash?: unknown;
+    };
     return {
-      ...row,
-      ...("claimTokenHash" in row ? { claimTokenHash: null } : {}),
+      ...safeRow,
       labels: issueLabels,
       labelIds: issueLabels.map((label) => label.id),
       watchdog: watchdogByIssueId.get(row.id) ?? null,
-    };
+    } as unknown as IssueWithLabels;
   });
 }
 

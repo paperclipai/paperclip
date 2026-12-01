@@ -219,14 +219,18 @@ describe("SchemaBlockCard and MarkdownBody schema fences", () => {
     );
     expect(dom.querySelectorAll('[data-testid="schema-block-card"]')).toHaveLength(2);
 
-    // Ensure deeply nested objects do not blow the stack during canonical deduplication
-    let deepNested: Record<string, unknown> = { leaf: true };
+    // Ensure deeply nested objects neither blow the stack nor collide when leaf values differ
+    let deepNestedA: Record<string, unknown> = { leaf: "alpha" };
+    let deepNestedB: Record<string, unknown> = { leaf: "beta" };
     for (let i = 0; i < 40; i += 1) {
-      deepNested = { child: deepNested };
+      deepNestedA = { child: deepNestedA };
+      deepNestedB = { child: deepNestedB };
     }
-    const deepBlock = { schema: "deep-test", version: 1, data: deepNested };
-    const deepMd = `\`\`\`json schema=deep-test@1\n${JSON.stringify(deepNested)}\n\`\`\``;
-    expect(getUnfencedSchemaBlocks(deepMd, [deepBlock])).toHaveLength(0);
+    const deepBlockA = { schema: "deep-test", version: 1, data: deepNestedA };
+    const deepBlockB = { schema: "deep-test", version: 1, data: deepNestedB };
+    const deepMd = `\`\`\`json schema=deep-test@1\n${JSON.stringify(deepNestedA)}\n\`\`\``;
+    expect(getUnfencedSchemaBlocks(deepMd, [deepBlockA])).toHaveLength(0);
+    expect(getUnfencedSchemaBlocks(deepMd, [deepBlockB])).toEqual([deepBlockB]);
   });
 });
 

@@ -22,7 +22,7 @@ import { Badge } from "@/components/ui/badge";
 import { ApiError } from "../../api/client";
 import { issuesApi } from "../../api/issues";
 import { queryKeys } from "../../lib/queryKeys";
-import { hasMatchingSchemaBlock } from "../SchemaBlockCard";
+import { hasMatchingSchemaBlock } from "../../lib/schema-block-utils";
 import { PropertyRow } from "./primitives";
 
 export interface KvLabelMutationPayload {
@@ -617,13 +617,23 @@ export function IssueClaimLeaseRow({
       return;
     }
     const msUntilExpiry = validExpiresAtMs - currentNow;
-    const tickIntervalMs = msUntilExpiry <= 60_000 ? 1_000 : 15_000;
-    const delayMs = Math.min(msUntilExpiry + 25, tickIntervalMs);
-    const timer = setTimeout(() => {
+    const tickIntervalMs = msUntilExpiry <= 120_000 ? 1_000 : 15_000;
+    const interval = setInterval(() => {
+      const nextNow = Date.now();
+      setClockNowMs(nextNow);
+      if (nextNow >= validExpiresAtMs) {
+        clearInterval(interval);
+      }
+    }, tickIntervalMs);
+    const expiryTimer = setTimeout(() => {
       setClockNowMs(Date.now());
-    }, delayMs);
-    return () => clearTimeout(timer);
-  }, [nowMs, validExpiresAtMs, clockNowMs]);
+      clearInterval(interval);
+    }, msUntilExpiry + 10);
+    return () => {
+      clearInterval(interval);
+      clearTimeout(expiryTimer);
+    };
+  }, [nowMs, validExpiresAtMs]);
 
   const holder =
     issue.claimHolderProfile?.trim() ||

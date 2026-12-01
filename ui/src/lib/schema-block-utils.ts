@@ -9,34 +9,105 @@ export const EMPTY_SCHEMA_BLOCKS: readonly SchemaBlock[] = [];
 
 const SCHEMA_META_TOKEN_RE = /(?:^|\s)schema=([a-z0-9][a-z0-9_-]{0,63}@[1-9][0-9]*)(?=\s|$)/i;
 const FENCED_JSON_BLOCK_RE = /^(`{3,}|~{3,})[ \t]*json(?:[ \t]+([^\r\n]*))?\r?\n([\s\S]*?)\r?\n\1[ \t]*$/gim;
-const MAX_CANONICAL_DEPTH = 20;
 
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function canonicalizeValue(value: unknown, depth = 0): unknown {
-  if (depth >= MAX_CANONICAL_DEPTH) {
-    return "[MaxDepth]";
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => canonicalizeValue(item, depth + 1));
-  }
-  if (isPlainRecord(value)) {
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort()) {
-      const entry = value[key];
-      if (entry !== undefined) {
-        sorted[key] = canonicalizeValue(entry, depth + 1);
-      }
+type CanonicalStackItem =
+  | { kind: "token"; text: string }
+  | { kind: "exit"; ref: object }
+  | { kind: "value"; value: unknown };
+
+/**
+ * Iteratively serializes arbitrary JSON-like values with sorted object keys
+ * using an explicit heap stack so deeply nested payloads neither overflow the
+ * call stack nor collide under depth truncation.
+ */
+function serializeCanonicalJson(root: unknown): string {
+  const parts: string[] = [];
+  const activeAncestors = new Set<object>();
+  const stack: CanonicalStackItem[] = [{ kind: "value", value: root }];
+
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (current.kind === "token") {
+      parts.push(current.text);
+      continue;
     }
-    return sorted;
+    if (current.kind === "exit") {
+      activeAncestors.delete(current.ref);
+      continue;
+    }
+
+    const value = current.value;
+    if (value === null || value === undefined) {
+      parts.push("null");
+      continue;
+    }
+    if (typeof value === "boolean" || typeof value === "number") {
+      parts.push(Number.isFinite(value as number) || typeof value === "boolean" ? String(value) : "null");
+      continue;
+    }
+    if (typeof value === "string") {
+      parts.push(JSON.stringify(value));
+      continue;
+    }
+    if (Array.isArray(value)) {
+      if (activeAncestors.has(value)) {
+        parts.push('"[Circular]"');
+        continue;
+      }
+      if (value.length === 0) {
+        parts.push("[]");
+        continue;
+      }
+      activeAncestors.add(value);
+      stack.push({ kind: "exit", ref: value });
+      stack.push({ kind: "token", text: "]" });
+      for (let idx = value.length - 1; idx >= 0; idx -= 1) {
+        stack.push({ kind: "value", value: value[idx] });
+        if (idx > 0) {
+          stack.push({ kind: "token", text: "," });
+        }
+      }
+      stack.push({ kind: "token", text: "[" });
+      continue;
+    }
+    if (isPlainRecord(value)) {
+      if (activeAncestors.has(value)) {
+        parts.push('"[Circular]"');
+        continue;
+      }
+      const keys = Object.keys(value)
+        .filter((key) => value[key] !== undefined)
+        .sort();
+      if (keys.length === 0) {
+        parts.push("{}");
+        continue;
+      }
+      activeAncestors.add(value);
+      stack.push({ kind: "exit", ref: value });
+      stack.push({ kind: "token", text: "}" });
+      for (let idx = keys.length - 1; idx >= 0; idx -= 1) {
+        const key = keys[idx]!;
+        stack.push({ kind: "value", value: value[key] });
+        stack.push({ kind: "token", text: `${JSON.stringify(key)}:` });
+        if (idx > 0) {
+          stack.push({ kind: "token", text: "," });
+        }
+      }
+      stack.push({ kind: "token", text: "{" });
+      continue;
+    }
+    parts.push(JSON.stringify(String(value)));
   }
-  return value;
+
+  return parts.join("");
 }
 
 export function canonicalSchemaBlockKey(block: SchemaBlock): string {
-  return `${block.schema.toLowerCase()}@${block.version}:${JSON.stringify(canonicalizeValue(block.data))}`;
+  return `${block.schema.toLowerCase()}@${block.version}:${serializeCanonicalJson(block.data)}`;
 }
 
 export function parseSchemaFenceMeta(meta: string | null | undefined): ParsedSchemaRef | null {
