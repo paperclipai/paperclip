@@ -123,6 +123,10 @@ const TRUSTED_OPENCODE_EXECUTABLE_ARG: &str = "--paperclip-trusted-opencode-exec
 const MAX_PROVIDER_STDERR_LINES: usize = 32;
 const MAX_PROVIDER_STDERR_BYTES: usize = 8 * 1024;
 const MAX_INSTRUCTIONS_BYTES: usize = 1024 * 1024;
+const MAX_CODEX_ARGUMENTS: usize = 64;
+/// Linux MAX_ARG_STRLEN; macOS has no smaller per-argument limit.
+const MAX_CODEX_ARGUMENT_BYTES: usize = 128 * 1024;
+const MAX_CODEX_ARGUMENT_TOTAL_BYTES: usize = 512 * 1024;
 const MAX_PENDING_TOOL_REQUESTS: usize = 4_096;
 const MAX_PENDING_TOOL_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COMPLETED_TOOL_CALL_IDS: usize = 4_096;
@@ -629,9 +633,16 @@ impl CodexProviderConfig {
                 "Codex cwd must be an existing absolute directory",
             ));
         }
-        if self.args.len() > 64
+        // Codex receives its filesystem permission profiles as single `-c`
+        // arguments that list one read root per assigned skill bundle, so an
+        // agent with many skills needs arguments far longer than a path.
+        // Bound each argument by Linux's per-argument limit and the whole set
+        // well under the platform argv limit.
+        if self.args.len() > MAX_CODEX_ARGUMENTS
+            || self.args.iter().map(String::len).sum::<usize>() > MAX_CODEX_ARGUMENT_TOTAL_BYTES
             || self.args.iter().any(|argument| {
-                argument.len() > 4096 || argument.chars().any(|character| character == '\0')
+                argument.len() > MAX_CODEX_ARGUMENT_BYTES
+                    || argument.chars().any(|character| character == '\0')
             })
         {
             return Err(LocalRunnerError::invalid(
@@ -6277,6 +6288,48 @@ done
         assert!(config.validate().is_err());
         config.driver = "opencode_server".to_owned();
         config.model = Some("unqualified".to_owned());
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn admits_permission_profiles_for_agents_with_many_skills() {
+        let mut config = CodexProviderConfig {
+            provider: "codex".to_owned(),
+            driver: "codex_app_server".to_owned(),
+            provider_version: "codex-app-server-v1".to_owned(),
+            command: PathBuf::from("codex"),
+            args: Vec::new(),
+            cwd: std::env::current_dir()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            model: Some("gpt-test".to_owned()),
+            provider_session_id: None,
+            instructions: String::new(),
+            approval_policy: "never".to_owned(),
+            externally_sandboxed: false,
+            read_only: false,
+            include_skill_instructions: None,
+            conversation_mode: None,
+        };
+        // 150 skill bundle read roots, as runnerd lists them in one profile.
+        let root = "/Users/example/Library/Application Support/PPC/instances/default/runtime-context-assets/bundles/";
+        let rules = (0..150)
+            .map(|index| format!("\"{root}{index:064}\"=\"read\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let profile = format!("permissions.paperclip.filesystem={{{rules}}}");
+        assert!(profile.len() > 4096);
+        config.args = vec!["-c".to_owned(), profile.clone(), "-c".to_owned(), profile, "app-server".to_owned()];
+        config.validate().unwrap();
+
+        config.args = vec!["x".repeat(MAX_CODEX_ARGUMENT_BYTES + 1)];
+        assert!(config.validate().is_err());
+        config.args = vec!["x".repeat(MAX_CODEX_ARGUMENT_BYTES); 5];
+        assert!(config.validate().is_err());
+        config.args = vec!["x".to_owned(); MAX_CODEX_ARGUMENTS + 1];
+        assert!(config.validate().is_err());
+        config.args = vec!["a\0b".to_owned()];
         assert!(config.validate().is_err());
     }
 
