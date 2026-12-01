@@ -89,6 +89,7 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       agentId: string;
       runId: string;
       model?: string;
+      probeOnly?: boolean;
     },
   ): Promise<PreparedCloudTrialRuntime> {
     const effective = await resolveEffectiveOnboardingConfig(db, keyStore);
@@ -149,7 +150,9 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
     const serverOrigin = (env.PAPERCLIP_API_URL?.trim() || "http://127.0.0.1:3100").replace(/\/+$/, "");
     const proxyUrl = `${serverOrigin}/api/internal/cloud-inference/v1`;
     const token = `${RUN_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
-    keyStore.recordRunPrepared();
+    if (!input.probeOnly) {
+      keyStore.recordRunPrepared();
+    }
 
     activeRunTokens.set(token, {
       token,
