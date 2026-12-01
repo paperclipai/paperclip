@@ -1,3 +1,5 @@
+const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function formatIssueBody(issue) {
   const title = typeof issue?.title === "string" ? issue.title.trim() : "";
   const rawDesc = typeof issue?.description === "string" ? issue.description.trim() : "";
@@ -19,10 +21,31 @@ export function stripRedundantSchemaFences(bodyText, blocks) {
   return stripped || text;
 }
 
-export function resolveSpeakerLabel(actorProfile, fallbackType, fallbackAgentId) {
-  if (typeof actorProfile === "string" && actorProfile.trim()) return actorProfile.trim();
+function normalizeHumanHandle(rawUserId) {
+  if (typeof rawUserId !== "string") return "";
+  const trimmed = rawUserId.trim();
+  if (!trimmed || trimmed === "local-board" || UUID_LIKE_RE.test(trimmed)) return "";
+  return trimmed;
+}
+
+export function resolveSpeakerLabel(actorProfile, fallbackType, fallbackAgentId, humanUserId) {
+  const human = normalizeHumanHandle(humanUserId);
+  if (typeof actorProfile === "string" && actorProfile.trim()) {
+    const profile = actorProfile.trim();
+    if (
+      human &&
+      !fallbackAgentId &&
+      fallbackType !== "agent" &&
+      !profile.toLowerCase().includes(" via ") &&
+      profile.toLowerCase() !== human.toLowerCase()
+    ) {
+      return `${profile} via ${human}`;
+    }
+    return profile;
+  }
   if (fallbackType === "agent" || fallbackAgentId) return "agent";
   if (fallbackType === "system") return "system";
+  if (human) return human;
   return "board";
 }
 

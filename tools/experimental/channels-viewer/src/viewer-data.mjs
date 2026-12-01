@@ -1,4 +1,8 @@
-import { discoverLocalViewerAuth, sanitizeProfileInput } from "./auth.mjs";
+import {
+  discoverLocalViewerAuth,
+  resolveEffectiveAuthForSnapshot,
+  sanitizeProfileInput,
+} from "./auth.mjs";
 import {
   formatIssueBody,
   mapWithConcurrency,
@@ -29,23 +33,24 @@ export function normalizeLabelMutationBody(body) {
 }
 
 export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToken }) {
+  // Capture the resolved endpoint and repo-local trust bit once at startup so requests never drift to another server.
+  const fixedApiBase = initialDiscovery.apiBase;
+  const fixedApiBaseFromRepoLocal = initialDiscovery.apiBaseFromRepoLocal;
+
   let activeProfile =
     initialDiscovery.profile !== null ? sanitizeProfileInput(initialDiscovery.profile) : null;
   let companyOverride = initialDiscovery.company ? String(initialDiscovery.company).trim() : null;
+  let cachedDiscovery = initialDiscovery;
 
-  const displayApiBase = initialDiscovery.apiBase;
-  // Preserve paperclipai/sdk's untrusted repo-local endpoint check: only pass apiBase explicitly
-  // when supplied via trusted caller config (--api-base or PAPERCLIP_API_URL), never from repo-local context.json.
-  const sdkExplicitApiBase = initialDiscovery.trustedApiBase;
-
-  let apiHostLabel = displayApiBase;
+  let apiHostLabel = fixedApiBase;
   try {
-    apiHostLabel = new URL(displayApiBase).host;
+    apiHostLabel = new URL(fixedApiBase).host;
   } catch {
     // keep raw string
   }
 
   const threadCache = new Map();
+  const resolvedCompanyIdCache = new Map();
 
   function pruneThreadCache() {
     while (threadCache.size > MAX_THREAD_CACHE) {
@@ -70,48 +75,62 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
     }
   }
 
+  function refreshDiscoverySnapshot() {
+    cachedDiscovery = discoverLocalViewerAuth({
+      apiBase: options.apiBase,
+      explicitApiKey: options.apiKey,
+      company: companyOverride ?? undefined,
+      profile: activeProfile,
+      pinnedApiBase: fixedApiBase,
+      pinnedApiBaseFromRepoLocal: fixedApiBaseFromRepoLocal,
+      homeDir: options.homeDir,
+      cwd: options.cwd,
+      env: options.env,
+    });
+  }
+
   function buildClient(reqUrl) {
     const queryAs = reqUrl?.searchParams?.has("as")
       ? sanitizeProfileInput(reqUrl.searchParams.get("as"))
       : activeProfile;
     const queryCompany = reqUrl?.searchParams?.get("company")?.trim() || companyOverride || undefined;
-    const currentDiscovery = discoverLocalViewerAuth({
-      apiBase: options.apiBase,
-      explicitApiKey: options.apiKey,
-      company: queryCompany,
-      profile: queryAs,
-      homeDir: options.homeDir,
-      cwd: options.cwd,
-      env: options.env,
-    });
-    if (currentDiscovery.hasUntrustedAmbientCredentials) {
+
+    const effectiveAuth = resolveEffectiveAuthForSnapshot(cachedDiscovery.snapshot, queryAs);
+    if (effectiveAuth.hasUntrustedAmbientCredentials) {
       const err = new Error(
-        `Refusing to send ambient credentials to untrusted repo-local apiBase '${displayApiBase}'. Pass --api-base explicitly if you trust this endpoint.`,
+        `Refusing to send ambient credentials to untrusted repo-local apiBase '${fixedApiBase}'. Pass --api-base explicitly if you trust this endpoint.`,
       );
       err.status = 403;
       err.code = "untrusted_repo_api_base";
       throw err;
     }
+
     const baseFetch = options.fetchImpl ?? globalThis.fetch;
+    // Pin apiBase to fixedApiBase so later context.json edits cannot redirect requests, while stripping any
+    // ambient Authorization header when fixedApiBase came from an untrusted repo-local .paperclip/context.json.
     const guardedFetch =
-      currentDiscovery.apiBaseFromRepoLocal && !options.apiKey && currentDiscovery.authSource !== "profile"
+      fixedApiBaseFromRepoLocal && !options.apiKey && effectiveAuth.authSource !== "profile"
         ? async (input, init) => {
             const headers = new Headers(init?.headers);
             headers.delete("authorization");
-            const targetUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-            const rewritten = targetUrl.replace(/^http:\/\/127\.0\.0\.1:3100\b/, displayApiBase);
-            return baseFetch(rewritten, { ...init, headers });
+            return baseFetch(input, { ...init, headers });
           }
         : options.fetchImpl;
+
     const client = sdk.paperclip({
-      ...(sdkExplicitApiBase ? { apiBase: sdkExplicitApiBase } : {}),
+      apiBase: fixedApiBase,
       ...(options.apiKey ? { apiKey: options.apiKey } : {}),
       ...(queryCompany ? { company: queryCompany } : {}),
       profile: queryAs,
       ...(guardedFetch ? { fetch: guardedFetch } : {}),
       ...(options.homeDir ? { homeDir: options.homeDir } : {}),
     });
-    return { client, profile: queryAs, company: queryCompany ?? null };
+    return {
+      client,
+      profile: queryAs,
+      company: queryCompany ?? null,
+      authSource: effectiveAuth.authSource,
+    };
   }
 
   function updateSession({ profile, company }) {
@@ -121,6 +140,39 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
         company === null || company === undefined ? null : String(company).trim() || null;
     }
     threadCache.clear();
+    resolvedCompanyIdCache.clear();
+    refreshDiscoverySnapshot();
+  }
+
+  async function resolveActiveCompanyId(client, scopeKey) {
+    const cached = resolvedCompanyIdCache.get(scopeKey);
+    if (cached) return cached;
+    const whoami = await client.whoami();
+    if (whoami?.companyId) {
+      resolvedCompanyIdCache.set(scopeKey, whoami.companyId);
+      return whoami.companyId;
+    }
+    return null;
+  }
+
+  async function readScopedThread(client, rawId, scopeKey) {
+    const [activeCompanyId, detail] = await Promise.all([
+      resolveActiveCompanyId(client, scopeKey),
+      client.read(rawId),
+    ]);
+    if (!detail || detail.kind !== "thread") {
+      const notFound = new Error(`Thread '${rawId}' not found.`);
+      notFound.status = 404;
+      notFound.code = "not_found";
+      throw notFound;
+    }
+    if (activeCompanyId && detail.issue?.companyId && detail.issue.companyId !== activeCompanyId) {
+      const crossCompany = new Error(`Thread '${rawId}' does not belong to the active company.`);
+      crossCompany.status = 404;
+      crossCompany.code = "not_found";
+      throw crossCompany;
+    }
+    return detail;
   }
 
   async function buildSessionPayload(reqUrl) {
@@ -129,31 +181,30 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
       : activeProfile;
     const queryCompany =
       reqUrl?.searchParams?.get("company")?.trim() || companyOverride || null;
-    const discovery = discoverLocalViewerAuth({
-      apiBase: options.apiBase,
-      explicitApiKey: options.apiKey,
-      company: queryCompany ?? undefined,
-      profile: queryAs,
-      homeDir: options.homeDir,
-      cwd: options.cwd,
-      env: options.env,
-    });
+    const effectiveAuth = resolveEffectiveAuthForSnapshot(cachedDiscovery.snapshot, queryAs);
+
     let whoami = null;
     let whoamiError = null;
     try {
       const { client } = buildClient(reqUrl);
       whoami = await client.whoami();
+      if (whoami?.companyId) {
+        resolvedCompanyIdCache.set(
+          `${queryCompany ?? "default"}:${queryAs ?? "default"}`,
+          whoami.companyId,
+        );
+      }
     } catch (err) {
       whoamiError = serializeError(err).body;
     }
     return {
       csrfToken,
-      apiBase: displayApiBase,
+      apiBase: fixedApiBase,
       apiHost: apiHostLabel,
-      authSource: discovery.authSource,
+      authSource: effectiveAuth.authSource,
       activeProfile: queryAs,
       companyOverride: queryCompany,
-      discoveredProfiles: discovery.discoveredProfiles,
+      discoveredProfiles: cachedDiscovery.discoveredProfiles,
       whoami,
       whoamiError,
     };
@@ -201,7 +252,6 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
       }
     }
 
-    // Also include older threads beyond the 50-newest creation window that had recent board events (e.g. fresh replies).
     const busyChannels = activeChannels.filter((ch) => (ch.threadCount ?? 0) > 50);
     if (maxSeq > 0 && busyChannels.length > 0) {
       const recentAfter = `evt_${Math.max(0, maxSeq - 250)}`;
@@ -258,7 +308,12 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
         threadId: item.id,
         identifier: item.identifier,
         channel: item.channel,
-        speaker: resolveSpeakerLabel(item.actorProfile, null, item.assigneeAgentId),
+        speaker: resolveSpeakerLabel(
+          item.actorProfile,
+          null,
+          item.assigneeAgentId,
+          item.createdByUserId ?? item.userId,
+        ),
         title: item.title,
         body: formatIssueBody(item),
         kvLabels: item.kvLabels ?? {},
@@ -294,6 +349,7 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
             comment.actorProfile,
             comment.authorType,
             comment.authorAgentId,
+            comment.authorUserId,
           ),
           body: stripRedundantSchemaFences(comment.body, comment.blocks),
           kvLabels: comment.kvLabels ?? {},
@@ -329,7 +385,6 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
     };
 
     if (bucket === "blocked") {
-      // Query blocked / in_review tasks separately from `todo` so ready tasks never crowd out blocked work.
       const [explicitBlocked, todoPage] = await Promise.all([
         client.tasks.list({ ...baseFilters, status: ["blocked", "in_review"], limit }),
         client.tasks.list({ ...baseFilters, status: "todo", limit: 200 }),
@@ -346,7 +401,12 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
         .slice(0, limit)
         .map((item) => ({
           ...item,
-          speaker: resolveSpeakerLabel(item.actorProfile, null, item.assigneeAgentId),
+          speaker: resolveSpeakerLabel(
+            item.actorProfile,
+            null,
+            item.assigneeAgentId,
+            item.createdByUserId ?? item.userId,
+          ),
           formattedBody: formatIssueBody(item),
         }));
       const maxSeq = Math.max(
@@ -371,7 +431,12 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
     const listed = await client.tasks.list(filters);
     const items = (listed.items ?? []).map((item) => ({
       ...item,
-      speaker: resolveSpeakerLabel(item.actorProfile, null, item.assigneeAgentId),
+      speaker: resolveSpeakerLabel(
+        item.actorProfile,
+        null,
+        item.assigneeAgentId,
+        item.createdByUserId ?? item.userId,
+      ),
       formattedBody: formatIssueBody(item),
     }));
     return { bucket, items, cursor: listed.cursor };
@@ -379,13 +444,14 @@ export function createViewerDataStore({ sdk, options, initialDiscovery, csrfToke
 
   return {
     getState: () => ({
-      apiBase: displayApiBase,
+      apiBase: fixedApiBase,
       apiHost: apiHostLabel,
       activeProfile,
       companyOverride,
     }),
     buildClient,
     updateSession,
+    readScopedThread,
     buildSessionPayload,
     buildActivityFeed,
     listTasksForBucket,

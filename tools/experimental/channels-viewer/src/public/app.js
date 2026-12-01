@@ -351,15 +351,25 @@ function updateComposerButtonStates() {
 }
 
 function resetCompanyScopedState() {
+  if (state.eventSource) {
+    state.eventSource.close();
+    state.eventSource = null;
+  }
   state.selectedThreadId = null;
   state.threadDetail = null;
   state.threadClosedByUser = false;
   state.activeChannel = null;
+  state.labelFilters = [];
   state.view = "activity";
   state.latestCursor = null;
   state.channels = [];
   state.feedItems = [];
   el.composerChannel.value = "";
+  el.replyBody.value = "";
+  el.replyLabels.value = "";
+  renderSidebarChannels(state, el, uiActions);
+  renderCenterHeader(state, el, uiActions);
+  renderFeedItems(state, el, uiActions);
   renderThreadPane(state, el, uiActions);
   updateComposerButtonStates();
 }

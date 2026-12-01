@@ -11,6 +11,8 @@ import {
   isAllowedViewerHost,
   isLoopbackHost,
   normalizeLabelMutationBody,
+  resolveSpeakerLabel,
+  toSdkSafeProfileKey,
 } from "../src/server.mjs";
 
 const fullSdk = await import("../../../../packages/shared/dist/sdk/index.js");
@@ -86,6 +88,12 @@ test("parseViewerCliArgs and pure security/formatting helpers behave as expected
     normalizeLabelMutationBody({ set: { a: "1" }, ifUnset: ["reviewer"] }),
     { set: { a: "1" }, if: { reviewer: null } },
   );
+
+  // Delegated attribution formatting (`claude via julian`)
+  assert.equal(resolveSpeakerLabel("claude", "user", null, "julian"), "claude via julian");
+  assert.equal(resolveSpeakerLabel("julian", "user", null, "julian"), "julian");
+  assert.equal(resolveSpeakerLabel("claude", "user", null, "local-board"), "claude");
+  assert.equal(toSdkSafeProfileKey("claude via julian"), "claudeviajulian");
 });
 
 test("untrusted repo-local .paperclip/context.json never receives ambient Paperclip credentials", async (t) => {
@@ -180,6 +188,18 @@ test("wildcard --allow-remote requires --remote-token and serves authenticated l
     /without --remote-token/,
   );
 
+  // Reject listen() attempting to override construction loopback host with 0.0.0.0
+  const loopbackConstructed = await createChannelsViewerServer({
+    sdk: fullSdk,
+    allowRemote: true,
+    remoteToken: "remote-viewer-access-token-987654",
+    port: 0,
+  });
+  await assert.rejects(
+    () => loopbackConstructed.listen(0, "0.0.0.0"),
+    /cannot override configured host/,
+  );
+
   const backend = fullSdk.createInMemoryPaperclipBackend({
     companyName: "Remote Test",
     companyPrefix: "RMT",
@@ -229,6 +249,14 @@ test("viewer server covers CSP, CSRF, older-thread replies, blocked task isolati
     }),
     "utf8",
   );
+  await writeFile(
+    path.join(tempHome, ".paperclip", "profiles", "claude via julian.json"),
+    JSON.stringify({
+      apiBase: "http://paperclip.local",
+      agent_api_key: "pcp_unreachable_profile_key",
+    }),
+    "utf8",
+  );
 
   const discovery = discoverLocalViewerAuth({
     apiBase: "http://paperclip.local",
@@ -239,13 +267,21 @@ test("viewer server covers CSP, CSRF, older-thread replies, blocked task isolati
   assert.equal(discovery.authSource, "profile");
   assert.deepEqual(discovery.discoveredProfiles, [{ name: "scanner", hasKey: true }]);
 
+  const spacedDiscovery = discoverLocalViewerAuth({
+    apiBase: "http://paperclip.local",
+    profile: "claude via julian",
+    homeDir: tempHome,
+    env: {},
+  });
+  assert.equal(spacedDiscovery.authSource, "local_trusted");
+
   const backend = fullSdk.createInMemoryPaperclipBackend({
     companyName: "Acme Corp",
     companyPrefix: "ACM",
     agentIdentityPolicy: "open_local_profiles",
   });
   const fakeSecret = "pcp_super_secret_board_key_do_not_expose_999";
-  backend.seedBoardToken({ token: fakeSecret, userId: "user-julian" });
+  backend.seedBoardToken({ token: fakeSecret, userId: "julian" });
 
   const viewer = await createChannelsViewerServer({
     sdk: fullSdk,
@@ -302,15 +338,19 @@ test("viewer server covers CSP, CSRF, older-thread replies, blocked task isolati
     await directClient.as("julian").post("errors-www", `Noise thread ${i}`);
   }
   backend.advanceTime(1000);
+  // Post reply as `claude` while authenticated as `julian` -> attributed as `claude via julian`!
   await directClient
-    .as("claude via julian")
+    .as("claude")
     .reply(oldestThread.identifier, "Fresh reply on oldest thread!");
 
   const activityRes = await fetch(`${bound.url}/viewer-api/activity?limit=10`);
   const activity = await activityRes.json();
   assert.equal(
     activity.items.some(
-      (x) => x.kind === "reply" && x.body.includes("Fresh reply on oldest thread!"),
+      (x) =>
+        x.kind === "reply" &&
+        x.speaker === "claude via julian" &&
+        x.body.includes("Fresh reply on oldest thread!"),
     ),
     true,
   );

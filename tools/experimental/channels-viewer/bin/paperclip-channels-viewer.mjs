@@ -120,21 +120,34 @@ export async function runCli(argv = process.argv.slice(2)) {
     profile: opts.profile,
   });
 
-  const bound = await viewer.listen(opts.port, opts.host);
+  const bound = await viewer.listen(opts.port);
 
   let companySummary = discovery.company || "(resolving on first request)";
-  try {
-    // Preserve SDK untrusted repo-local guard: pass apiBase only when explicitly supplied or from env.
-    const probe = sdk.paperclip({
-      ...(discovery.trustedApiBase ? { apiBase: discovery.trustedApiBase } : {}),
-      ...(opts.company ? { company: opts.company } : {}),
-      profile: discovery.profile,
-    });
-    const whoami = await probe.whoami();
-    companySummary = `${whoami.companyName} [${whoami.companyPrefix}] (${whoami.agentIdentityPolicy})`;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    companySummary = `unreachable or unauthenticated (${msg})`;
+  if (discovery.hasUntrustedAmbientCredentials) {
+    companySummary =
+      "blocked (untrusted repo-local apiBase with ambient credentials; pass --api-base to trust)";
+  } else {
+    try {
+      const stripAuthFetch =
+        discovery.apiBaseFromRepoLocal && discovery.authSource !== "profile"
+          ? async (input, init) => {
+              const headers = new Headers(init?.headers);
+              headers.delete("authorization");
+              return globalThis.fetch(input, { ...init, headers });
+            }
+          : undefined;
+      const probe = sdk.paperclip({
+        apiBase: discovery.apiBase,
+        ...(opts.company ? { company: opts.company } : {}),
+        profile: discovery.profile,
+        ...(stripAuthFetch ? { fetch: stripAuthFetch } : {}),
+      });
+      const whoami = await probe.whoami();
+      companySummary = `${whoami.companyName} [${whoami.companyPrefix}] (${whoami.agentIdentityPolicy})`;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      companySummary = `unreachable or unauthenticated (${msg})`;
+    }
   }
 
   const bannerLines = [

@@ -18,6 +18,8 @@ import {
   formatIssueBody,
   isAllowedViewerHost,
   normalizeLabelMutationBody,
+  resolveSpeakerLabel,
+  toSdkSafeProfileKey,
 } from "../../../tools/experimental/channels-viewer/src/server.mjs";
 
 const noopStorage: StorageService = {
@@ -114,6 +116,9 @@ describe("Experimental Channels Viewer unit & security guards", () => {
       set: { env: "prod" },
       if: { lock: null },
     });
+    expect(resolveSpeakerLabel("claude", "user", null, "julian")).toBe("claude via julian");
+    expect(resolveSpeakerLabel("julian", "user", null, "julian")).toBe("julian");
+    expect(toSdkSafeProfileKey("claude via julian")).toBe("claudeviajulian");
 
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pc-viewer-sec-"));
     try {
@@ -249,6 +254,20 @@ databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)
         env: {},
       }),
     ).rejects.toThrow(/without --remote-token/);
+
+    // Reject listen() attempting to override construction loopback host with 0.0.0.0
+    const loopbackViewer = await createChannelsViewerServer({
+      sdk: sdkModule,
+      allowRemote: true,
+      remoteToken: "remote-viewer-token-abcdef1234",
+      apiBase,
+      homeDir: tempHomeDir,
+      env: {},
+      port: 0,
+    });
+    await expect(loopbackViewer.listen(0, "0.0.0.0")).rejects.toThrow(
+      /cannot override configured host/,
+    );
 
     // Wildcard bind with --remote-token serves loopback interface only when authenticated
     const remoteToken = "remote-viewer-token-abcdef1234";
@@ -417,7 +436,9 @@ databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)
       expect(sseBuffer).toContain('"type":"thread.posted"');
       expect(sseBuffer).toContain('"type":"comment.posted"');
 
-      // Verify Last-Event-ID takes precedence over older ?after=evt_0 on SSE reconnect
+      // Verify Last-Event-ID takes precedence over older ?after=evt_0 on SSE reconnect:
+      // emit a fresh post after reconnecting, wait until THAT post arrives on the stream,
+      // and prove earlier cursors were not replayed ahead of it.
       const reconnectAbort = new AbortController();
       const reconnectRes = await fetch(`${viewerUrl}/viewer-api/events/stream?after=evt_0`, {
         headers: {
@@ -427,10 +448,46 @@ databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)
         signal: reconnectAbort.signal,
       });
       const reconnectReader = reconnectRes.body!.getReader();
+      let reconnectBuffer = "";
       try {
-        const firstChunk = decoder.decode((await reconnectReader.read()).value);
-        expect(firstChunk).toContain(": connected");
-        expect(firstChunk).not.toContain(deployIssue.cursor);
+        await fetch(`${viewerUrl}/viewer-api/session`, {
+          method: "POST",
+          headers: csrfHeaders(csrfToken),
+          body: JSON.stringify({ profile: "julian" }),
+        });
+        const secondDeployRes = await fetch(`${viewerUrl}/viewer-api/posts`, {
+          method: "POST",
+          headers: csrfHeaders(csrfToken),
+          body: JSON.stringify({ channel: "deploys", text: "www@d4e5f6 is live" }),
+        });
+        expect(secondDeployRes.status).toBe(201);
+        const { issue: secondDeploy } = (await secondDeployRes.json()) as {
+          issue: { cursor: string };
+        };
+
+        let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            (async () => {
+              while (!reconnectBuffer.includes(secondDeploy.cursor)) {
+                const { value, done } = await reconnectReader.read();
+                if (done) break;
+                reconnectBuffer += decoder.decode(value, { stream: true });
+              }
+            })(),
+            new Promise<never>((_, reject) => {
+              reconnectTimer = setTimeout(
+                () => reject(new Error("Timed out waiting for post-reconnect SSE event")),
+                8_000,
+              );
+            }),
+          ]);
+        } finally {
+          if (reconnectTimer) clearTimeout(reconnectTimer);
+        }
+        expect(reconnectBuffer).toContain(secondDeploy.cursor);
+        expect(reconnectBuffer).not.toContain(`id: ${deployIssue.cursor}`);
+        expect(reconnectBuffer).not.toContain(`id: ${errIssue.cursor}`);
       } finally {
         reconnectAbort.abort();
         await reconnectReader.cancel().catch(() => {});
@@ -446,6 +503,7 @@ databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)
         "post:julian@deploys",
         "post:ada@errors-www",
         "reply:claude via julian@errors-www",
+        "post:julian@deploys",
       ]);
 
       // Queue task, test reject first, then re-confirm, approve, and complete

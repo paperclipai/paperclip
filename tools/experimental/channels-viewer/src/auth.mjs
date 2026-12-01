@@ -3,6 +3,13 @@ import os from "node:os";
 import path from "node:path";
 
 const PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._\s/-]{0,79}$/;
+// Must match packages/shared/src/sdk/env.ts readStoredProfile() safe filename stem.
+const SDK_SAFE_PROFILE_STEM_RE = /^[A-Za-z0-9._-]+$/;
+
+export function toSdkSafeProfileKey(profile) {
+  if (typeof profile !== "string") return "";
+  return profile.replace(/[^a-zA-Z0-9._-]/g, "");
+}
 
 export async function loadPaperclipSdk(explicitSdk) {
   if (explicitSdk && typeof explicitSdk.paperclip === "function") {
@@ -43,7 +50,7 @@ function normalizeUrlBase(raw) {
   return String(raw || "").trim().replace(/\/+$/, "");
 }
 
-function sameOrigin(a, b) {
+export function sameOrigin(a, b) {
   if (!a || !b) return false;
   try {
     return new URL(a).origin === new URL(b).origin;
@@ -94,7 +101,8 @@ function scanProfilesDir(profilesDir, targetMap) {
     for (const entry of readdirSync(profilesDir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
       const name = entry.name.slice(0, -5).trim();
-      if (!name) continue;
+      // Skip profile filenames that paperclipai/sdk's safeName sanitizer could never load.
+      if (!name || !SDK_SAFE_PROFILE_STEM_RE.test(name)) continue;
       const parsed = readJsonSafe(path.join(profilesDir, entry.name));
       const hasKey = Boolean(
         parsed?.agent_api_key || parsed?.agentApiKey || parsed?.apiKey || parsed?.token,
@@ -145,11 +153,52 @@ function hasStoredBoardToken(apiBase, homeDir, env) {
   return false;
 }
 
+export function resolveEffectiveAuthForSnapshot(snapshot, profile) {
+  const safeKey = profile ? toSdkSafeProfileKey(profile) : "";
+  const selectedProfileEntry = safeKey ? snapshot.profilesBySafeName.get(safeKey) ?? null : null;
+  const originlessSelectedProfileKey = Boolean(
+    selectedProfileEntry?.hasKey && !selectedProfileEntry.apiBase,
+  );
+  const hasUntrustedAmbientCredentials =
+    snapshot.apiBaseFromRepoLocal &&
+    !snapshot.hasExplicitApiKey &&
+    Boolean(
+      snapshot.hasEnvApiKey || snapshot.hasHomeContextToken || originlessSelectedProfileKey,
+    );
+
+  let authSource = "local_trusted";
+  if (snapshot.hasExplicitApiKey) {
+    authSource = "explicit_key";
+  } else if (snapshot.apiBaseFromRepoLocal) {
+    authSource =
+      selectedProfileEntry?.hasKey &&
+      selectedProfileEntry.apiBase &&
+      sameOrigin(selectedProfileEntry.apiBase, snapshot.apiBase)
+        ? "profile"
+        : "local_trusted";
+  } else if (selectedProfileEntry?.hasKey) {
+    authSource = "profile";
+  } else if (snapshot.hasEnvApiKey) {
+    authSource = "env";
+  } else if (snapshot.hasBoardAuthToken) {
+    authSource = "auth.json";
+  } else if (snapshot.hasTrustedHomeContextToken) {
+    authSource = "context.json";
+  }
+
+  return {
+    authSource,
+    hasUntrustedAmbientCredentials,
+  };
+}
+
 export function discoverLocalViewerAuth({
   apiBase: explicitApiBase,
   explicitApiKey,
   company: explicitCompany,
   profile: explicitProfile,
+  pinnedApiBase,
+  pinnedApiBaseFromRepoLocal,
   homeDir,
   cwd,
   env = process.env,
@@ -173,18 +222,21 @@ export function discoverLocalViewerAuth({
   const trimmedEnvBase = env.PAPERCLIP_API_URL ? normalizeUrlBase(env.PAPERCLIP_API_URL) : "";
   const trustedExplicitOrEnvBase = trimmedExplicitBase || trimmedEnvBase || undefined;
 
-  const resolvedApiBase = normalizeUrlBase(
-    trustedExplicitOrEnvBase ||
-      repoCtx?.apiBase ||
-      homeCtx?.apiBase ||
-      "http://127.0.0.1:3100",
-  );
+  const resolvedApiBase = pinnedApiBase
+    ? normalizeUrlBase(pinnedApiBase)
+    : normalizeUrlBase(
+        trustedExplicitOrEnvBase ||
+          repoCtx?.apiBase ||
+          homeCtx?.apiBase ||
+          "http://127.0.0.1:3100",
+      );
 
-  // Match paperclipai/sdk's untrusted repo-local endpoint check so ambient tokens are never sent to a repo-supplied apiBase.
   const apiBaseFromRepoLocal =
-    !trustedExplicitOrEnvBase &&
-    Boolean(repoCtx?.apiBase) &&
-    !sameOrigin(resolvedApiBase, homeCtx?.apiBase);
+    pinnedApiBaseFromRepoLocal !== undefined
+      ? Boolean(pinnedApiBaseFromRepoLocal)
+      : !trustedExplicitOrEnvBase &&
+        Boolean(repoCtx?.apiBase) &&
+        !sameOrigin(resolvedApiBase, homeCtx?.apiBase);
 
   const resolvedProfile =
     explicitProfile !== undefined
@@ -210,34 +262,23 @@ export function discoverLocalViewerAuth({
     .map(({ name, hasKey }) => ({ name, hasKey }))
     .sort((a, b) => a.name.localeCompare(b.name));
 
-  const selectedProfileEntry = resolvedProfile ? profilesMap.get(resolvedProfile) : null;
-  const originlessSelectedProfileKey = Boolean(
-    selectedProfileEntry?.hasKey && !selectedProfileEntry.apiBase,
-  );
-  const hasUntrustedAmbientCredentials =
-    apiBaseFromRepoLocal &&
-    !explicitApiKey &&
-    Boolean(env.PAPERCLIP_API_KEY?.trim() || homeCtx?.hasToken || originlessSelectedProfileKey);
+  const snapshot = {
+    apiBase: resolvedApiBase,
+    apiBaseFromRepoLocal,
+    hasExplicitApiKey: Boolean(explicitApiKey),
+    hasEnvApiKey: Boolean(env.PAPERCLIP_API_KEY?.trim()),
+    hasHomeContextToken: Boolean(homeCtx?.hasToken),
+    hasTrustedHomeContextToken: Boolean(
+      homeCtx?.hasToken && (!homeCtx.apiBase || sameOrigin(homeCtx.apiBase, resolvedApiBase)),
+    ),
+    hasBoardAuthToken: hasStoredBoardToken(resolvedApiBase, homeDir, env),
+    profilesBySafeName: profilesMap,
+  };
 
-  let authSource = "local_trusted";
-  if (explicitApiKey) {
-    authSource = "explicit_key";
-  } else if (apiBaseFromRepoLocal) {
-    authSource =
-      selectedProfileEntry?.hasKey &&
-      selectedProfileEntry.apiBase &&
-      sameOrigin(selectedProfileEntry.apiBase, resolvedApiBase)
-        ? "profile"
-        : "local_trusted";
-  } else if (selectedProfileEntry?.hasKey) {
-    authSource = "profile";
-  } else if (env.PAPERCLIP_API_KEY?.trim()) {
-    authSource = "env";
-  } else if (hasStoredBoardToken(resolvedApiBase, homeDir, env)) {
-    authSource = "auth.json";
-  } else if (homeCtx?.hasToken && (!homeCtx.apiBase || sameOrigin(homeCtx.apiBase, resolvedApiBase))) {
-    authSource = "context.json";
-  }
+  const { authSource, hasUntrustedAmbientCredentials } = resolveEffectiveAuthForSnapshot(
+    snapshot,
+    resolvedProfile,
+  );
 
   return {
     apiBase: resolvedApiBase,
@@ -248,6 +289,7 @@ export function discoverLocalViewerAuth({
     company: resolvedCompany,
     authSource,
     discoveredProfiles,
+    snapshot,
   };
 }
 

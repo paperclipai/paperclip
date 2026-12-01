@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { discoverLocalViewerAuth, loadPaperclipSdk } from "./auth.mjs";
+import { discoverLocalViewerAuth, loadPaperclipSdk, toSdkSafeProfileKey } from "./auth.mjs";
 import {
   formatIssueBody,
   resolveSpeakerLabel,
@@ -29,7 +29,9 @@ export {
   isLoopbackHost,
   loadPaperclipSdk,
   normalizeLabelMutationBody,
+  resolveSpeakerLabel,
   stripRedundantSchemaFences,
+  toSdkSafeProfileKey,
 };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -137,7 +139,12 @@ function buildApiRoutes(store) {
               .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
               .map((item) => ({
                 ...item,
-                speaker: resolveSpeakerLabel(item.actorProfile, null, item.assigneeAgentId),
+                speaker: resolveSpeakerLabel(
+                  item.actorProfile,
+                  null,
+                  item.assigneeAgentId,
+                  item.createdByUserId ?? item.userId,
+                ),
                 formattedBody: formatIssueBody(item),
               }))
           : [];
@@ -150,18 +157,20 @@ function buildApiRoutes(store) {
     {
       method: "GET",
       pattern: /^\/viewer-api\/threads\/([^/]+)$/,
-      handler: async ({ client, params }) => {
+      handler: async ({ client, params, scopeKey }) => {
         const rawId = decodeURIComponent(params[0]);
-        const detail = await client.read(rawId);
-        if (!detail || detail.kind !== "thread") {
-          return { status: 404, body: { code: "not_found", message: `Thread '${rawId}' not found.` } };
-        }
+        const detail = await store.readScopedThread(client, rawId, scopeKey);
         const issue = detail.issue;
         const comments = (detail.comments ?? [])
           .filter((c) => !c.internal)
           .map((c) => ({
             ...c,
-            speaker: resolveSpeakerLabel(c.actorProfile, c.authorType, c.authorAgentId),
+            speaker: resolveSpeakerLabel(
+              c.actorProfile,
+              c.authorType,
+              c.authorAgentId,
+              c.authorUserId,
+            ),
             formattedBody: stripRedundantSchemaFences(c.body, c.blocks),
           }));
         return {
@@ -170,7 +179,12 @@ function buildApiRoutes(store) {
             kind: "thread",
             issue: {
               ...issue,
-              speaker: resolveSpeakerLabel(issue.actorProfile, null, issue.assigneeAgentId),
+              speaker: resolveSpeakerLabel(
+                issue.actorProfile,
+                null,
+                issue.assigneeAgentId,
+                issue.createdByUserId ?? issue.userId,
+              ),
               formattedBody: formatIssueBody(issue),
             },
             comments,
@@ -204,8 +218,9 @@ function buildApiRoutes(store) {
     {
       method: "POST",
       pattern: /^\/viewer-api\/threads\/([^/]+)\/replies$/,
-      handler: async ({ req, client, params }) => {
+      handler: async ({ req, client, params, scopeKey }) => {
         const rawId = decodeURIComponent(params[0]);
+        await store.readScopedThread(client, rawId, scopeKey);
         const body = await readJsonBody(req);
         const comment = await client.reply(rawId, {
           body:
@@ -226,8 +241,9 @@ function buildApiRoutes(store) {
     {
       method: "PATCH",
       pattern: /^\/viewer-api\/threads\/([^/]+)\/labels$/,
-      handler: async ({ req, client, params }) => {
+      handler: async ({ req, client, params, scopeKey }) => {
         const rawId = decodeURIComponent(params[0]);
+        await store.readScopedThread(client, rawId, scopeKey);
         const body = await readJsonBody(req);
         const result = await client.label(rawId, normalizeLabelMutationBody(body));
         store.invalidateThreadCache(rawId);
@@ -237,8 +253,9 @@ function buildApiRoutes(store) {
     {
       method: "POST",
       pattern: /^\/viewer-api\/threads\/([^/]+)\/approve$/,
-      handler: async ({ req, client, params }) => {
+      handler: async ({ req, client, params, scopeKey }) => {
         const rawId = decodeURIComponent(params[0]);
+        await store.readScopedThread(client, rawId, scopeKey);
         const body = await readJsonBody(req);
         const interaction = await client.approve(rawId, {
           ...(typeof body.answer === "string" ? { answer: body.answer } : {}),
@@ -252,8 +269,9 @@ function buildApiRoutes(store) {
     {
       method: "POST",
       pattern: /^\/viewer-api\/threads\/([^/]+)\/reject$/,
-      handler: async ({ req, client, params }) => {
+      handler: async ({ req, client, params, scopeKey }) => {
         const rawId = decodeURIComponent(params[0]);
+        await store.readScopedThread(client, rawId, scopeKey);
         const body = await readJsonBody(req);
         const interaction = await client.reject(rawId, {
           ...(typeof body.reason === "string" ? { reason: body.reason } : {}),
@@ -307,8 +325,9 @@ function buildApiRoutes(store) {
     {
       method: "POST",
       pattern: /^\/viewer-api\/tasks\/([^/]+)\/complete$/,
-      handler: async ({ req, client, params }) => {
+      handler: async ({ req, client, params, scopeKey }) => {
         const rawId = decodeURIComponent(params[0]);
+        await store.readScopedThread(client, rawId, scopeKey);
         const body = await readJsonBody(req);
         const claimed = await client.tasks.claim(rawId, { lease: "2m" });
         if (!claimed) {
@@ -399,7 +418,6 @@ export async function createChannelsViewerServer(options = {}) {
     const ac = new AbortController();
     const channel = reqUrl.searchParams.get("channel")?.trim() || undefined;
     const issueId = reqUrl.searchParams.get("issueId")?.trim() || undefined;
-    // Prefer the browser's newer Last-Event-ID header on reconnect so old history is not replayed.
     const lastEventId =
       typeof req.headers["last-event-id"] === "string" ? req.headers["last-event-id"].trim() : "";
     const after = lastEventId || reqUrl.searchParams.get("after")?.trim() || undefined;
@@ -570,8 +588,12 @@ export async function createChannelsViewerServer(options = {}) {
         boundPort: getBoundPort(),
       };
     },
-    async listen(port = requestedPort, host = boundHost) {
-      validateBindPolicy(host, allowRemote, !isLoopbackHost(host) ? String(remoteTokenRaw).trim() : "");
+    async listen(port = requestedPort, host) {
+      if (host !== undefined && String(host).trim() !== boundHost) {
+        throw new Error(
+          `listen() cannot override configured host "${boundHost}" with "${host}". Pass host to createChannelsViewerServer() instead.`,
+        );
+      }
       await new Promise((resolve, reject) => {
         const onError = (err) => {
           server.off("listening", onListening);
@@ -583,12 +605,13 @@ export async function createChannelsViewerServer(options = {}) {
         };
         server.once("error", onError);
         server.once("listening", onListening);
-        server.listen(port, host);
+        server.listen(port, boundHost);
       });
       const addr = server.address();
       const actualPort = typeof addr === "object" && addr ? addr.port : port;
-      const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-      return { host, port: actualPort, url: `http://${urlHost}:${actualPort}` };
+      const urlHost =
+        boundHost.includes(":") && !boundHost.startsWith("[") ? `[${boundHost}]` : boundHost;
+      return { host: boundHost, port: actualPort, url: `http://${urlHost}:${actualPort}` };
     },
     async close() {
       for (const closeStream of [...activeStreamClosers]) {
