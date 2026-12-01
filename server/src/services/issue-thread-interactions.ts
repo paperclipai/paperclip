@@ -2728,6 +2728,11 @@ export function issueThreadInteractionService(
     return ch?.path ?? null;
   }
 
+  const hasRelationalBoardEventStore = Boolean(
+    (db as unknown as { $client?: unknown; _?: unknown })?.$client ||
+      (db as unknown as { _?: unknown })?._,
+  );
+
   async function appendInteractionResolvedBoardEvent(
     tx: Db,
     args: {
@@ -2742,7 +2747,8 @@ export function issueThreadInteractionService(
       actor: InteractionActor;
       note?: string | null;
     },
-  ): Promise<BoardEventView> {
+  ): Promise<BoardEventView | null> {
+    if (!hasRelationalBoardEventStore) return null;
     const channelPath = await resolveChannelPathForIssue(tx, args.issue.channelId);
     const trimmedNote = args.note?.trim();
     return appendBoardEvent(tx, {
@@ -3006,14 +3012,18 @@ export function issueThreadInteractionService(
         tx,
         acceptedInteraction,
       );
-      postCommitBoardEvents.push(
-        await appendInteractionResolvedBoardEvent(tx as unknown as Db, {
+      const acceptedBoardEvent = await appendInteractionResolvedBoardEvent(
+        tx as unknown as Db,
+        {
           issue: issueContext,
           interaction: updated,
           decision: "approve",
           actor: args.actor,
-        }),
+        },
       );
+      if (acceptedBoardEvent) {
+        postCommitBoardEvents.push(acceptedBoardEvent);
+      }
 
       let continuationIssue: IssueWakeTarget | null = null;
       const acceptedPlanTarget = readAcceptedPlanConfirmationTarget(
@@ -3344,15 +3354,19 @@ export function issueThreadInteractionService(
         tx,
         rejectedInteraction,
       );
-      rejectPostCommitBoardEvents.push(
-        await appendInteractionResolvedBoardEvent(tx as unknown as Db, {
+      const rejectedBoardEvent = await appendInteractionResolvedBoardEvent(
+        tx as unknown as Db,
+        {
           issue: issueContext,
           interaction: resolved,
           decision: "reject",
           actor: args.actor,
           note: reason || null,
-        }),
+        },
       );
+      if (rejectedBoardEvent) {
+        rejectPostCommitBoardEvents.push(rejectedBoardEvent);
+      }
       const rejectedPlanNeedsRevision =
         lockedCurrent.kind === "request_confirmation" &&
         readAcceptedPlanConfirmationTarget(
@@ -7112,8 +7126,9 @@ export function issueThreadInteractionService(
           await tx
             .insert(issueQuestionResponseDeliveries)
             .values(questionResponseDeliveryValues(answered));
-          postCommitBoardEvents.push(
-            await appendInteractionResolvedBoardEvent(tx as unknown as Db, {
+          const answeredBoardEvent = await appendInteractionResolvedBoardEvent(
+            tx as unknown as Db,
+            {
               issue: {
                 id: issue.id,
                 companyId: issue.companyId,
@@ -7124,8 +7139,11 @@ export function issueThreadInteractionService(
               decision: "approve",
               actor,
               note: input.summaryMarkdown ?? null,
-            }),
+            },
           );
+          if (answeredBoardEvent) {
+            postCommitBoardEvents.push(answeredBoardEvent);
+          }
           const eventsBeforeRequeue = postCommitBoardEvents.length;
           await requeuePoolTaskOnResolve(tx as unknown as Db, {
             issueId: issue.id,

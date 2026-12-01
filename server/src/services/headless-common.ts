@@ -22,6 +22,7 @@ import {
   isUuidLike,
   normalizeChannelPath,
   normalizeIssueIdentifier,
+  type AgentApiKeyScope,
   type AgentIdentityPolicy,
   type BoardEventType,
   type BoardEventView,
@@ -95,6 +96,8 @@ export interface HeadlessActorContext {
   agentRole: string | null;
   actorProfile: string | null;
   scopes: ClientScopes | null;
+  keyId?: string | null;
+  keyScope?: AgentApiKeyScope | null;
   isInstanceAdmin: boolean;
   responsibleUserId: string | null;
 }
@@ -280,6 +283,12 @@ export async function resolveHeadlessActor(
   const isReadAction = isReadOnlyHeadlessAction(opts.requiredAction);
 
   if (req.actor.type === "agent") {
+    if (req.actor.keyScope && req.actor.keyScope.kind !== "standard") {
+      throw forbidden(
+        `Scoped '${req.actor.keyScope.kind}' agent keys cannot access headless channel or queue endpoints`,
+        { code: "scope_denied" },
+      );
+    }
     const actorAgentId = req.actor.agentId;
     if (!actorAgentId || req.actor.companyId !== companyId) {
       throw forbidden("Agent does not belong to this company");
@@ -339,6 +348,8 @@ export async function resolveHeadlessActor(
       agentRole: agentRow.role,
       actorProfile: agentRow.name,
       scopes: headerScopes,
+      keyId: req.actor.keyId ?? null,
+      keyScope: req.actor.keyScope ?? null,
       isInstanceAdmin: false,
       responsibleUserId:
         req.actor.onBehalfOfUserId ?? company.defaultResponsibleUserId ?? null,
@@ -800,6 +811,8 @@ export function buildAuthActorFromHeadless(
       agentId: actor.agentId,
       companyId: actor.companyId,
       source: "agent_key",
+      ...(actor.keyId ? { keyId: actor.keyId } : {}),
+      ...(actor.keyScope ? { keyScope: actor.keyScope } : {}),
       ...(actor.userId ? { onBehalfOfUserId: actor.userId } : {}),
     };
   }

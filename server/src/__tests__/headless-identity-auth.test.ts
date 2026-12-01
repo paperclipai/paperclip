@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
@@ -9,6 +9,7 @@ import {
   agents,
   authUsers,
   boardApiKeys,
+  channels,
   cliAuthChallenges,
   companies,
   companyMemberships,
@@ -61,6 +62,7 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
     await db.delete(boardApiKeys);
     await db.delete(agentApiKeys);
     await db.delete(issues);
+    await db.delete(channels);
     await db.delete(projects);
     await db.delete(agents);
     await db.delete(principalPermissionGrants);
@@ -986,5 +988,114 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
       .post("/api/cli-auth/revoke-current")
       .set("Authorization", `Bearer ${companyKeyRes.body.token}`)
       .expect(200);
+  });
+
+  it("blocks skill_test and task_bridge agent API keys across headless channel, queue, and identity endpoints", async () => {
+    const companyId = randomUUID();
+    const adminId = randomUUID();
+    await db.insert(authUsers).values({
+      id: adminId,
+      name: "Admin",
+      email: "admin-scope@example.invalid",
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Scoped Agent Key Corp",
+      issuePrefix: "SAK",
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: adminId,
+      membershipRole: "owner",
+      status: "active",
+    });
+    await db.insert(channels).values({
+      companyId,
+      path: "general",
+      visibility: "open",
+    });
+    const [agent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "scoped-runner",
+        role: "engineer",
+        adapterType: "headless",
+        status: "idle",
+      })
+      .returning();
+
+    const allowedIssueId = randomUUID();
+    const skillToken = "pcp_skill_test_token_12345";
+    const bridgeToken = "pcp_task_bridge_token_67890";
+    await db.insert(agentApiKeys).values([
+      {
+        agentId: agent!.id,
+        companyId,
+        name: "skill-test-key",
+        keyHash: createHash("sha256").update(skillToken).digest("hex"),
+        responsibleUserId: adminId,
+        scopeConfig: {
+          kind: "skill_test",
+          issueId: allowedIssueId,
+        },
+      },
+      {
+        agentId: agent!.id,
+        companyId,
+        name: "task-bridge-key",
+        keyHash: createHash("sha256").update(bridgeToken).digest("hex"),
+        responsibleUserId: adminId,
+        scopeConfig: {
+          kind: "task_bridge",
+          parentIssueId: allowedIssueId,
+          projectIds: [],
+          allowedAssigneeAgentIds: [],
+        },
+      },
+    ]);
+
+    const app = buildAuthenticatedApp(new Set([adminId]), [
+      headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }),
+      headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated" }),
+    ]);
+
+    for (const token of [skillToken, bridgeToken]) {
+      const chRes = await request(app)
+        .get(`/api/companies/${companyId}/channels`)
+        .set("Authorization", `Bearer ${token}`)
+        .expect(403);
+      expect(chRes.body.code).toBe("scope_denied");
+
+      const threadsRes = await request(app)
+        .get(`/api/companies/${companyId}/channels/threads?channel=general`)
+        .set("Authorization", `Bearer ${token}`)
+        .expect(403);
+      expect(threadsRes.body.code).toBe("scope_denied");
+
+      const postRes = await request(app)
+        .post(`/api/companies/${companyId}/channels/posts`)
+        .set("Authorization", `Bearer ${token}`)
+        .send({ channel: "general", message: "Bypass attempt" })
+        .expect(403);
+      expect(postRes.body.code).toBe("scope_denied");
+
+      const claimRes = await request(app)
+        .post(`/api/companies/${companyId}/tasks/claim`)
+        .set("Authorization", `Bearer ${token}`)
+        .send({ channel: "general", wait: 0 })
+        .expect(403);
+      expect(claimRes.body.code).toBe("scope_denied");
+
+      const whoRes = await request(app)
+        .get(`/api/whoami?companyId=${companyId}`)
+        .set("Authorization", `Bearer ${token}`)
+        .expect(403);
+      expect(whoRes.body.code).toBe("scope_denied");
+    }
   });
 });

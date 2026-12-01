@@ -20,6 +20,7 @@ import {
   companyMemberships,
   companySchemas,
   createDb,
+  executionWorkspaces,
   issueAccessGrants,
   issueComments,
   issueRelations,
@@ -31,6 +32,7 @@ import {
   projects,
   reconcileDatabaseWork,
   scheduledBoardPosts,
+  workspaceOperations,
   type Db,
 } from "@paperclipai/db";
 import {
@@ -53,6 +55,7 @@ import {
 import { createScheduledBoardPostsWorker } from "../services/headless-events-schedules-interactions.js";
 import { createClaimLeaseExpiryWorker } from "../services/headless-task-queue.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { recoveryService } from "../services/recovery/service.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -1447,5 +1450,116 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     const resolvedEv = (await waitEvRes.json()) as BoardEventView;
     expect(resolvedEv.type).toBe("interaction.resolved");
     expect(resolvedEv.payload.interactionId).toBe(askView.id);
+
+    // 5. Completing a blocker with an unfinalized workspace withholds task.ready, then workspace_finalize backstop wakes waiting pool workers
+    const [finalizeChannel] = await db
+      .insert(channels)
+      .values({
+        companyId: company.id,
+        path: "finalize-wake",
+        visibility: "open",
+      })
+      .returning();
+    const [execWs] = await db
+      .insert(executionWorkspaces)
+      .values({
+        companyId: company.id,
+        mode: "isolated_worktree",
+        strategyType: "git_worktree",
+        name: "blocker-ws",
+      })
+      .returning();
+    const finalizeBlocker = await seedTask(company.id, company.issuePrefix, {
+      title: "Finalize gated blocker",
+      channelId: finalizeChannel!.id,
+    });
+    await db
+      .update(issues)
+      .set({ executionWorkspaceId: execWs!.id })
+      .where(eq(issues.id, finalizeBlocker.id));
+    await db.insert(workspaceOperations).values({
+      companyId: company.id,
+      executionWorkspaceId: execWs!.id,
+      issueId: finalizeBlocker.id,
+      phase: "workspace_prepare",
+      status: "succeeded",
+      startedAt: new Date(Date.now() - 2_000),
+    });
+    const poolDep = await seedTask(company.id, company.issuePrefix, {
+      title: "Pool dependent waiting on finalize",
+      channelId: finalizeChannel!.id,
+    });
+    await db.insert(issueRelations).values({
+      companyId: company.id,
+      issueId: finalizeBlocker.id,
+      relatedIssueId: poolDep.id,
+      type: "blocks",
+    });
+
+    const fbClaimRes = await fetch(
+      `${baseUrl}/api/companies/${company.id}/tasks/claim`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ issueId: finalizeBlocker.id }),
+      },
+    );
+    expect(fbClaimRes.status).toBe(200);
+    const fbClaim = (await fbClaimRes.json()) as TaskClaimView;
+
+    const fbCompleteRes = await fetch(
+      `${baseUrl}/api/issues/${finalizeBlocker.id}/claim/complete`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-paperclip-claim-token": fbClaim.claimToken,
+        },
+        body: JSON.stringify({ claimEpoch: fbClaim.claimEpoch }),
+      },
+    );
+    expect(fbCompleteRes.status).toBe(200);
+
+    // Still unready while workspace_finalize has not succeeded
+    const stillUnreadyClaim = await fetch(
+      `${baseUrl}/api/companies/${company.id}/tasks/claim`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ channel: finalizeChannel!.path, wait: 0 }),
+      },
+    );
+    expect(stillUnreadyClaim.status).toBe(204);
+
+    // Blocking pool worker waits while workspace_finalize completes and backstop runs
+    const waitingWorkerClaim = fetch(
+      `${baseUrl}/api/companies/${company.id}/tasks/claim`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ channel: finalizeChannel!.path, wait: "3s" }),
+      },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await db.insert(workspaceOperations).values({
+      companyId: company.id,
+      executionWorkspaceId: execWs!.id,
+      issueId: finalizeBlocker.id,
+      phase: "workspace_finalize",
+      status: "succeeded",
+      startedAt: new Date(Date.now() - 500),
+      finishedAt: new Date(),
+    });
+    await recoveryService(db, {
+      enqueueWakeup: async () => null,
+    }).reconcileResolvedDependencyWakeBackstop({
+      blockerIssueId: finalizeBlocker.id,
+      source: "workspace.finalize",
+    });
+
+    const wokenClaimRes = await waitingWorkerClaim;
+    expect(wokenClaimRes.status).toBe(200);
+    const wokenClaim = (await wokenClaimRes.json()) as TaskClaimView;
+    expect(wokenClaim.issue.id).toBe(poolDep.id);
   });
 });

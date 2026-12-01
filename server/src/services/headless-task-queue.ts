@@ -1,8 +1,9 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
+  boardEvents,
   channels,
   companySchemas,
   issueComments,
@@ -1316,28 +1317,13 @@ export async function completeTaskClaim(
 
     for (const item of pendingUnblockEvents) {
       eventsToPublish.push(
-        await appendBoardEvent(tx, {
+        ...(await appendPoolDependentUnblockBoardEvents(tx, {
           companyId: issue.companyId,
-          type: "task.unblocked",
-          channelId: item.dep.channelId,
+          dep: item.dep,
           channelPath: item.depChannelPath,
-          issueId: item.dep.id,
-          identifier: item.dep.identifier ?? item.dep.id,
           actor,
           payload: item.unblockPayload,
-        }),
-      );
-      eventsToPublish.push(
-        await appendBoardEvent(tx, {
-          companyId: issue.companyId,
-          type: "task.ready",
-          channelId: item.dep.channelId,
-          channelPath: item.depChannelPath,
-          issueId: item.dep.id,
-          identifier: item.dep.identifier ?? item.dep.id,
-          actor,
-          payload: item.unblockPayload,
-        }),
+        })),
       );
     }
 
@@ -1353,6 +1339,191 @@ export async function completeTaskClaim(
     publishCommittedBoardEvent(ev);
   }
   return committed.issueView;
+}
+
+async function appendPoolDependentUnblockBoardEvents(
+  tx: DbOrTx,
+  args: {
+    companyId: string;
+    dep: typeof issues.$inferSelect;
+    channelPath: string | null;
+    actor: HeadlessActorContext | { principalType: "system"; actorProfile?: string | null };
+    payload: Record<string, unknown>;
+  },
+): Promise<BoardEventView[]> {
+  const unblockedEvent = await appendBoardEvent(tx, {
+    companyId: args.companyId,
+    type: "task.unblocked",
+    channelId: args.dep.channelId,
+    channelPath: args.channelPath,
+    issueId: args.dep.id,
+    identifier: args.dep.identifier ?? args.dep.id,
+    actor: args.actor,
+    payload: args.payload,
+  });
+  const readyEvent = await appendBoardEvent(tx, {
+    companyId: args.companyId,
+    type: "task.ready",
+    channelId: args.dep.channelId,
+    channelPath: args.channelPath,
+    issueId: args.dep.id,
+    identifier: args.dep.identifier ?? args.dep.id,
+    actor: args.actor,
+    payload: args.payload,
+  });
+  return [unblockedEvent, readyEvent];
+}
+
+export async function wakeReadyPoolDependentsForBlocker(
+  db: Db,
+  blockerIssueId: string,
+): Promise<number> {
+  const events = await db.transaction(async (tx) => {
+    const [blocker] = await tx
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        identifier: issues.identifier,
+        status: issues.status,
+        completedAt: issues.completedAt,
+        updatedAt: issues.updatedAt,
+      })
+      .from(issues)
+      .where(eq(issues.id, blockerIssueId))
+      .limit(1);
+    if (!blocker || blocker.status !== "done") {
+      return [] as BoardEventView[];
+    }
+
+    const dependentLinks = await tx
+      .select({ relatedIssueId: issueRelations.relatedIssueId })
+      .from(issueRelations)
+      .where(
+        and(
+          eq(issueRelations.companyId, blocker.companyId),
+          eq(issueRelations.issueId, blocker.id),
+          eq(issueRelations.type, "blocks"),
+        ),
+      );
+    if (dependentLinks.length === 0) {
+      return [] as BoardEventView[];
+    }
+
+    const dependentIds = Array.from(
+      new Set(dependentLinks.map((d) => d.relatedIssueId)),
+    ).sort();
+    await tx.execute(
+      sql`SELECT id FROM issues WHERE company_id = ${blocker.companyId} AND id IN (${sql.join(
+        dependentIds.map((id) => sql`${id}`),
+        sql`, `,
+      )}) ORDER BY id FOR UPDATE`,
+    );
+
+    const dependentRows = await tx
+      .select()
+      .from(issues)
+      .where(
+        and(
+          eq(issues.companyId, blocker.companyId),
+          inArray(issues.id, dependentIds),
+          eq(issues.status, "todo"),
+          isNull(issues.assigneeAgentId),
+          isNull(issues.assigneeUserId),
+          isNull(issues.conversationAgentId),
+          isNull(issues.hiddenAt),
+        ),
+      );
+    if (dependentRows.length === 0) {
+      return [] as BoardEventView[];
+    }
+
+    const readinessMap = await listIssueDependencyReadinessMap(
+      tx as unknown as Db,
+      blocker.companyId,
+      dependentRows.map((d) => d.id),
+      false,
+    );
+    const readyDeps = dependentRows.filter((dep) => {
+      const readiness = readinessMap.get(dep.id);
+      return !readiness || readiness.isDependencyReady;
+    });
+    if (readyDeps.length === 0) {
+      return [] as BoardEventView[];
+    }
+
+    const cycleStart = blocker.completedAt ?? blocker.updatedAt;
+    const alreadyNotifiedRows = await tx
+      .select({ issueId: boardEvents.issueId })
+      .from(boardEvents)
+      .where(
+        and(
+          eq(boardEvents.companyId, blocker.companyId),
+          inArray(
+            boardEvents.issueId,
+            readyDeps.map((d) => d.id),
+          ),
+          eq(boardEvents.eventType, "task.ready"),
+          sql`${boardEvents.payload}->>'unblockedByIssueId' = ${blocker.id}`,
+          gte(boardEvents.createdAt, cycleStart),
+        ),
+      );
+    const notifiedIds = new Set(
+      alreadyNotifiedRows
+        .map((r) => r.issueId)
+        .filter((id): id is string => Boolean(id)),
+    );
+
+    const pendingDeps = readyDeps.filter((dep) => !notifiedIds.has(dep.id));
+    if (pendingDeps.length === 0) {
+      return [] as BoardEventView[];
+    }
+
+    const depChannelIds = Array.from(
+      new Set(
+        pendingDeps
+          .map((d) => d.channelId)
+          .filter((id): id is string => Boolean(id)),
+      ),
+    );
+    const depChannelRows =
+      depChannelIds.length > 0
+        ? await tx
+            .select({ id: channels.id, path: channels.path })
+            .from(channels)
+            .where(inArray(channels.id, depChannelIds))
+        : [];
+    const depChannelMap = new Map(depChannelRows.map((c) => [c.id, c.path]));
+    const systemActor = {
+      principalType: "system" as const,
+      actorProfile: "workspace-finalize",
+    };
+
+    const emitted: BoardEventView[] = [];
+    for (const dep of pendingDeps) {
+      emitted.push(
+        ...(await appendPoolDependentUnblockBoardEvents(tx, {
+          companyId: blocker.companyId,
+          dep,
+          channelPath: dep.channelId
+            ? depChannelMap.get(dep.channelId) ?? null
+            : null,
+          actor: systemActor,
+          payload: {
+            unblockedByIssueId: blocker.id,
+            unblockedByIdentifier: blocker.identifier ?? blocker.id,
+            kvLabels: dep.kvLabels ?? {},
+            source: "workspace.finalize",
+          },
+        })),
+      );
+    }
+    return emitted;
+  });
+
+  for (const ev of events) {
+    publishCommittedBoardEvent(ev);
+  }
+  return events.length / 2;
 }
 
 export async function failTaskClaim(
