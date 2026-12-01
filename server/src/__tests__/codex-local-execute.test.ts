@@ -119,7 +119,7 @@ function createLocalSandboxRunner() {
 }
 
 describe("codex execute", () => {
-  it("uses a Paperclip-managed CODEX_HOME outside worktree mode while preserving shared auth and config", async () => {
+  it.each([false, true])("uses a Paperclip-managed CODEX_HOME outside worktree mode while preserving shared auth and config (RTK enabled: %s)", async (rtk) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-execute-default-"));
     const workspace = path.join(root, "workspace");
     const commandPath = path.join(root, "codex");
@@ -139,12 +139,15 @@ describe("codex execute", () => {
     await fs.writeFile(path.join(sharedCodexHome, "auth.json"), `${fakeCodexAuthJson}\n`, "utf8");
     await fs.writeFile(path.join(sharedCodexHome, "config.toml"), 'model = "codex-mini-latest"\n', "utf8");
     await writeFakeCodexCommand(commandPath);
+    await fs.writeFile(path.join(root, process.platform === "win32" ? "rtk.exe" : "rtk"), "", { mode: 0o700 });
 
     const previousHome = process.env.HOME;
     const previousPaperclipHome = process.env.PAPERCLIP_HOME;
     const previousPaperclipInstanceId = process.env.PAPERCLIP_INSTANCE_ID;
     const previousPaperclipInWorktree = process.env.PAPERCLIP_IN_WORKTREE;
     const previousCodexHome = process.env.CODEX_HOME;
+    const previousRtk = process.env.PAPERCLIP_CODEX_RTK;
+    process.env.PAPERCLIP_CODEX_RTK = rtk ? "1" : "0";
     process.env.HOME = root;
     process.env.PAPERCLIP_HOME = paperclipHome;
     delete process.env.PAPERCLIP_INSTANCE_ID;
@@ -174,6 +177,7 @@ describe("codex execute", () => {
           cwd: workspace,
           env: {
             PAPERCLIP_TEST_CAPTURE_PATH: capturePath,
+            PATH: [root, process.env.PATH].join(path.delimiter),
           },
           promptTemplate: "Follow the paperclip heartbeat.",
         },
@@ -192,6 +196,15 @@ describe("codex execute", () => {
 
       const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as CapturePayload;
       expect(capture.codexHome).toBe(managedCodexHome);
+      expect(capture.argv.includes("features.hooks=true")).toBe(rtk);
+      const hookConfig = capture.argv.filter(value => value.startsWith("hooks="));
+      if (rtk) {
+        expect(hookConfig).toEqual([expect.stringContaining("hook codex")]);
+        expect(hookConfig[0]).toContain("trusted_hash");
+        expect(capture.argv.join(" ")).toContain("RTK_DB_PATH");
+      } else {
+        expect(hookConfig).toEqual([]);
+      }
 
       const managedAuth = path.join(managedCodexHome, "auth.json");
       const managedConfig = path.join(managedCodexHome, "config.toml");
@@ -207,6 +220,8 @@ describe("codex execute", () => {
         }),
       );
     } finally {
+      if (previousRtk === undefined) delete process.env.PAPERCLIP_CODEX_RTK;
+      else process.env.PAPERCLIP_CODEX_RTK = previousRtk;
       if (previousHome === undefined) delete process.env.HOME;
       else process.env.HOME = previousHome;
       if (previousPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;

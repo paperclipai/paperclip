@@ -1498,6 +1498,9 @@ export function buildNativeProviderEnvironment(
     }),
   );
   const environment = { ...inherited, ...configured };
+  // An adapter environment can set its PATH, but only the instance may opt in.
+  delete environment.PAPERCLIP_CODEX_RTK;
+  if (host.PAPERCLIP_CODEX_RTK === "1") environment.PAPERCLIP_CODEX_RTK = "1";
   if (assignedWorkspaceCwd?.trim()) {
     environment.PAPERCLIP_WORKSPACE_CWD = assignedWorkspaceCwd;
   }
@@ -18527,6 +18530,9 @@ async function createRunnerdBackendWithinSessionClaim(
             caBundleMapping: remoteCaBundleMapping,
             stageFile: asset => stageRemoteRunnerFile({ target: remoteTarget, runner: remoteCommandRunner, ...asset }),
             stageDirectory: asset => stageRemoteRunnerDirectory({ target: remoteTarget, runner: remoteCommandRunner, ...asset }),
+            codexRtk: input.execution.provider.kind === "codex" && !preconfiguredHome
+              ? { path: effectiveRunnerEnvironment.PATH, onLog: input.onLog ?? ((_, message) => logger.warn(message.trim())) }
+              : undefined,
             isolatedCodexSkills: input.execution.provider.kind === "codex"
               && !("homeMode" in input.execution && input.execution.homeMode === "preconfigured")
               ? { workspaceRoot: remoteTarget.remoteCwd } : undefined,
@@ -18888,6 +18894,9 @@ async function createRunnerdBackendWithinSessionClaim(
   delete effectiveRunnerEnvironmentBase.PAPERCLIP_NATIVE_MCP_NAME;
   delete effectiveRunnerEnvironmentBase.PAPERCLIP_NATIVE_MCP_URL;
   delete effectiveRunnerEnvironmentBase.PAPERCLIP_NATIVE_MCP_TOKEN;
+
+  delete effectiveRunnerEnvironmentBase.PAPERCLIP_CODEX_RTK;
+  if (process.env.PAPERCLIP_CODEX_RTK === "1") effectiveRunnerEnvironmentBase.PAPERCLIP_CODEX_RTK = "1";
   // This authority bit is derived only from the selected execution target.
   // Never let an agent, environment binding, or host variable disable the
   // Codex sandbox for a local runner by supplying the same key.
