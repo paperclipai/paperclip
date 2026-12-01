@@ -37,7 +37,7 @@ try {
 }`;
 
 export function createNativeCredentialStore(input: {
-  filename: "auth.json" | "acp_token.json";
+  filename: "auth.json" | "acp_token.json" | "antigravity-oauth-token";
   localHome: string;
   remoteHome?: string;
   runner?: Pick<CommandManagedRuntimeRunner, "execute">;
@@ -58,7 +58,7 @@ export function createNativeCredentialStore(input: {
     read: async () => {
       try { return await read(input.filename); }
       catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        if (input.filename === "antigravity-oauth-token" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         return read("auth-refresh.json");
       }
     },

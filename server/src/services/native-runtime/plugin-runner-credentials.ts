@@ -83,8 +83,8 @@ export async function preparePluginRunnerCredentials(input: {
         } catch {
           throw new Error("The selected Google Antigravity account is unavailable. Reconnect the Google account, then retry.");
         }
-        const credential = environmentTaskCredentialSchema.parse({ type: "provider-env", provider, environment: { [ANTIGRAVITY_SIGN_IN_ENV]: authJson } });
-        return { ...github, accountIdentity, credential, writeback: { mode: "on_stop", requiresGoogleGeneration: true } };
+        const credential = environmentTaskCredentialSchema.parse({ type: "auth-file", provider, content: authJson });
+        return { ...github, accountIdentity, credential, writeback: { mode: "live", requiresGoogleGeneration: true } };
       }
     }
     const names = new Set(provider === "antigravity" ? ["GEMINI_API_KEY"] : ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS[provider].flat());

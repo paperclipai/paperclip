@@ -19047,7 +19047,7 @@ async function createRunnerdBackendWithinSessionClaim(
   const diagnosticLease = diagnostics.activate(diagnosticOwner, input.onLog);
   input.onDiagnosticLease?.(diagnosticLease);
   const credentials = prepareNativeCredentialWriteback({
-    db: input.db, companyId: input.execution.binding.companyId, binding: input.managedAiCredentialWriteback,
+    runId: input.execution.binding.runId, db: input.db, companyId: input.execution.binding.companyId, binding: input.managedAiCredentialWriteback,
     provider: input.execution.provider, sessionId: nativeSessionKey(input.execution), root, preconfiguredHome,
     destinationHome: grokCredential ? grokCredential.home : input.managedAiCredentialHome, antigravityCredential,
     remote: remoteRunnerFilesystemRoot && remoteCommandRunner ? { root: remoteRunnerFilesystemRoot, runner: remoteCommandRunner } : undefined,

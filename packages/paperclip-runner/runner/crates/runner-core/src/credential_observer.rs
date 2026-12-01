@@ -111,12 +111,15 @@ impl CredentialObserver {
             |value: &str| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit());
         if state.schema != SCHEMA
             || state.session_id != self.session_id
-            || !matches!(state.provider.as_str(), "codex" | "grok")
+            || !matches!(state.provider.as_str(), "codex" | "grok" | "antigravity")
             || !state.path.is_absolute()
-            || state
-                .path
-                .file_name()
-                .is_none_or(|name| name != "auth.json")
+            || state.path.file_name().is_none_or(|name| {
+                name != if state.provider == "antigravity" {
+                    "acp_token.json"
+                } else {
+                    "auth.json"
+                }
+            })
             || state.revision > MAX_REVISION
             || state
                 .snapshot
@@ -153,7 +156,7 @@ impl CredentialObserver {
         }
         if host_file.is_some() && !is_acpx_credential_path(&state.provider, &state.path) {
             return Err(observer_error(
-                "credential file requires a Codex or Grok ACPX session",
+                "credential file requires a supported ACPX session",
             ));
         }
         let mut next = state.clone();
@@ -187,11 +190,14 @@ impl CredentialObserver {
             .get("kind")
             .or_else(|| provider.get("provider"))
             .and_then(Value::as_str);
-        let acpx_file_agent =
-            kind == Some("acpx") && (provider["agent"] == "grok" || provider["agent"] == "codex");
+        let acpx_file_agent = kind == Some("acpx")
+            && matches!(
+                provider["agent"].as_str(),
+                Some("grok" | "codex" | "antigravity")
+            );
         if host_file.is_some() && kind.is_some() && !acpx_file_agent {
             return Err(observer_error(
-                "credential file requires a Codex or Grok ACPX session",
+                "credential file requires a supported ACPX session",
             ));
         }
         let (name, path, mut seed) = match kind {
@@ -207,7 +213,7 @@ impl CredentialObserver {
                     .map_err(|_| observer_error("credential home is unavailable"))?;
                 ("codex", home.join("auth.json"), None)
             }
-            Some("acpx") if provider["agent"] == "grok" || provider["agent"] == "codex" => {
+            Some("acpx") if acpx_file_agent => {
                 let Some(root) = provider["runtimeDirectory"].as_str() else {
                     return Ok(());
                 };
@@ -230,15 +236,23 @@ impl CredentialObserver {
                     .join("acpx")
                     .join(acpx_session_directory(session))
                     .join(format!("{name}-home"))
-                    .join("auth.json");
+                    .join(if name == "antigravity" {
+                        "antigravity-acp/acp_token.json"
+                    } else {
+                        "auth.json"
+                    });
                 let seed = if let Some(file) = host_file.as_deref() {
                     credential_write_back::read_host_credential(file)
                         .ok()
                         .map(|(bytes, _)| bytes)
-                } else if name == "grok" {
-                    std::env::var("PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET")
-                        .ok()
-                        .map(String::into_bytes)
+                } else if name == "grok" || name == "antigravity" {
+                    std::env::var(if name == "grok" {
+                        "PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET"
+                    } else {
+                        "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET"
+                    })
+                    .ok()
+                    .map(String::into_bytes)
                 } else {
                     None
                 };
@@ -249,12 +263,21 @@ impl CredentialObserver {
         if !path.is_absolute() {
             return Err(observer_error("credential home is not absolute"));
         }
+        if name == "antigravity" && seed.is_none() {
+            if host_file.is_some() {
+                return Err(observer_error("bound Google credential unavailable"));
+            }
+            return Ok(());
+        }
         let snapshot = seed
             .as_ref()
             .and_then(|bytes| parse_snapshot(name, bytes))
             .or_else(|| read_snapshot(name, &path));
         if let Some(bytes) = seed.as_mut() {
             bytes.fill(0);
+        }
+        if name == "antigravity" && snapshot.is_none() {
+            return Err(observer_error("invalid Google credential seed"));
         }
         let state = State {
             schema: SCHEMA.to_owned(),
@@ -285,7 +308,15 @@ impl CredentialObserver {
         if let Ok(mut watcher) = notify::recommended_watcher(move |_| {
             dirty.store(true, Ordering::Relaxed);
         }) {
-            if watcher.watch(parent, RecursiveMode::NonRecursive).is_ok() {
+            let cli = self
+                .state
+                .as_ref()
+                .filter(|state| state.provider == "antigravity")
+                .and_then(|_| parent.parent())
+                .map(|home| home.join("antigravity-cli"));
+            let watching_cli =
+                cli.is_some_and(|dir| watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok());
+            if watcher.watch(parent, RecursiveMode::NonRecursive).is_ok() || watching_cli {
                 self.watcher = Some(watcher);
             }
         }
@@ -307,6 +338,9 @@ impl CredentialObserver {
         self.last_scan = Instant::now();
         self.watch_directory();
         let state = self.state.as_ref().expect("configured observer");
+        if state.provider == "antigravity" {
+            return self.poll_antigravity();
+        }
         let auth = read_private_credential(&state.path);
         let auth_missing = auth.is_none()
             && fs::symlink_metadata(&state.path)
@@ -349,6 +383,90 @@ impl CredentialObserver {
                 .filter(|n| *n <= MAX_REVISION)
                 .ok_or_else(|| observer_error("revision exhausted"))?;
             next.pending = Some(update_event(&next.provider, next.revision));
+        }
+        next.snapshot = Some(snapshot);
+        self.save(&next)?;
+        self.state = Some(next);
+        Ok(())
+    }
+
+    // The CLI stores a nested token and the ACP server stores a canonical Google credential.
+    // Only the refresh token crosses back into the originally seeded document.
+    fn poll_antigravity(&mut self) -> Result<(), DurableRunnerError> {
+        let state = self.state.as_ref().expect("configured observer");
+        if state.pending.is_some() {
+            return Ok(());
+        }
+        let acp = state
+            .path
+            .parent()
+            .ok_or_else(|| observer_error("missing credential directory"))?;
+        let home = acp
+            .parent()
+            .ok_or_else(|| observer_error("missing harness home"))?;
+        let cli = home.join("antigravity-cli/antigravity-oauth-token");
+        let mut bytes = None;
+        for path in [&cli, &state.path, &acp.join("auth-refresh.json")] {
+            if fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
+            bytes = read_private_credential(path);
+            break;
+        }
+        let Some(mut bytes) = bytes else {
+            return Ok(());
+        };
+        let candidate = serde_json::from_slice::<Value>(&bytes).ok();
+        bytes.fill(0);
+        let Some(token) = candidate.as_ref().and_then(antigravity_refresh_token) else {
+            return Ok(());
+        };
+        let snapshot = antigravity_snapshot(token);
+        if state.snapshot.as_ref() == Some(&snapshot) {
+            return Ok(());
+        }
+        let mut next = state.clone();
+        if let Some(previous) = &state.snapshot {
+            if let Some(file) = &state.host_file {
+                let (mut content, metadata) = credential_write_back::read_host_credential(file)
+                    .map_err(|_| observer_error("cannot read the bound Google credential"))?;
+                let doc = serde_json::from_slice::<Value>(&content);
+                content.fill(0);
+                let mut doc = doc.map_err(|_| observer_error("invalid bound Google credential"))?;
+                let current = doc
+                    .get("refresh_token")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| observer_error("missing bound Google token"))?;
+                if current != token {
+                    if antigravity_snapshot(current) != *previous {
+                        // The file owner replaced the seed. This session no longer owns it.
+                        return Ok(());
+                    }
+                    doc["refresh_token"] = Value::String(token.to_owned());
+                    let mut output = serde_json::to_vec(&doc)
+                        .map_err(|_| observer_error("invalid Google credential"))?;
+                    let written =
+                        credential_write_back::replace_if_unchanged(&output, file, &metadata);
+                    output.fill(0);
+                    match written {
+                        Ok(WriteBack::Written) => {}
+                        Ok(_) => return Ok(()),
+                        Err(_) => {
+                            return Err(observer_error("cannot save the bound Google credential"))
+                        }
+                    }
+                }
+            }
+            if !state.silent {
+                next.revision = next
+                    .revision
+                    .checked_add(1)
+                    .filter(|n| *n <= MAX_REVISION)
+                    .ok_or_else(|| observer_error("revision exhausted"))?;
+                next.pending = Some(update_event(&next.provider, next.revision));
+            }
         }
         next.snapshot = Some(snapshot);
         self.save(&next)?;
@@ -460,7 +578,11 @@ fn update_event(provider: &str, revision: u64) -> PolledEvent {
 }
 
 fn is_acpx_credential_path(provider: &str, path: &Path) -> bool {
-    let home = path.parent();
+    let home = if provider == "antigravity" {
+        path.parent().and_then(Path::parent)
+    } else {
+        path.parent()
+    };
     home.and_then(Path::file_name)
         .is_some_and(|name| name == format!("{provider}-home").as_str())
         && home
@@ -499,11 +621,32 @@ fn acpx_session_directory(session: &str) -> String {
     )
 }
 
+fn antigravity_refresh_token(value: &Value) -> Option<&str> {
+    value
+        .get("token")
+        .unwrap_or(value)
+        .get("refresh_token")?
+        .as_str()
+        .filter(|token| {
+            !token.is_empty() && token.len() <= 16384 && !token.bytes().any(|b| b <= 32 || b == 127)
+        })
+}
+
+fn antigravity_snapshot(token: &str) -> Snapshot {
+    Snapshot {
+        identity: format!("{:x}", Sha256::digest(b"antigravity")),
+        fingerprint: format!("{:x}", Sha256::digest(token.as_bytes())),
+    }
+}
+
 fn parse_snapshot(provider: &str, bytes: &[u8]) -> Option<Snapshot> {
     if bytes.len() as u64 > MAX_BYTES {
         return None;
     }
     let value: Value = serde_json::from_slice(bytes).ok()?;
+    if provider == "antigravity" {
+        return antigravity_refresh_token(&value).map(antigravity_snapshot);
+    }
     let nonempty = |v: &Value| {
         v.as_str()
             .filter(|s| !s.trim().is_empty())

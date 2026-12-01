@@ -72,9 +72,9 @@ describe("plugin Runner Google Antigravity credentials", () => {
     const directory = await googleHome(JSON.stringify({ ...JSON.parse(saved), access_token: "fixture-access", expiry: "2020-01-01T00:00:00Z", email: "alice@example.test" }));
     const transfer = await preparePluginRunnerCredentials({ provider: "antigravity", identity: "revision", accountIdentity: "account",
       home: directory, environment: blankManagedEnvironment });
-    expect(transfer).toEqual({ accountIdentity: "account", writeback: { mode: "on_stop", requiresGoogleGeneration: true },
-      credential: { type: "provider-env", provider: "antigravity", environment: { PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: saved } } });
-    const delivered = transfer.credential!.type === "provider-env" ? transfer.credential!.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET : "";
+    expect(transfer).toEqual({ accountIdentity: "account", writeback: { mode: "live", requiresGoogleGeneration: true },
+      credential: { type: "auth-file", provider: "antigravity", content: saved } });
+    const delivered = transfer.credential!.type === "auth-file" ? transfer.credential!.content : "";
     expect(delivered).not.toContain("fixture-access");
     expect(delivered).not.toContain("alice@example.test");
     expect(transfer.onCredentials).toBeUndefined();

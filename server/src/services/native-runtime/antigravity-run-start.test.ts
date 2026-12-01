@@ -152,8 +152,9 @@ describe("Antigravity run start once the profile is released", () => {
         runnerExecutionTarget: pluginTarget() });
       await backend.options!.codexTransportFactory!();
       expect(ownerFactory).toHaveBeenCalledOnce();
-      expect(ownerFactory).toHaveBeenCalledWith(expect.objectContaining({ credential: { type: "provider-env", provider: "antigravity",
-        environment: method === "api_key" ? { GEMINI_API_KEY: "fixture-gemini" } : { PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: signIn } } }));
+      expect(ownerFactory).toHaveBeenCalledWith(expect.objectContaining({ credential: method === "api_key"
+        ? { type: "provider-env", provider: "antigravity", environment: { GEMINI_API_KEY: "fixture-gemini" } }
+        : { type: "auth-file", provider: "antigravity", content: signIn } }));
       expect(handoff).toHaveBeenCalledTimes(method === "sign_in" ? 1 : 0);
     } finally {
       handoff.mockRestore();
