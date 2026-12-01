@@ -9,6 +9,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -740,7 +741,8 @@ export function computeMentionMenuPosition(
   // If it would overflow below, flip above so the menu's bottom hugs the line.
   const desiredTop = viewport.offsetTop + anchor.viewportTop;
   let top: number;
-  if (desiredTop > maxTop) {
+  // Flip with the same breathing room the top edge gets, not flush to the bottom.
+  if (desiredTop > maxTop - MENTION_MENU_PADDING) {
     const flipped = viewport.offsetTop + anchor.viewportBottom - menuSize.height;
     top = Math.max(minTop, Math.min(flipped, maxTop));
   } else {
@@ -1053,6 +1055,10 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   const mentionStateRef = useRef<MentionState | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const autocompleteOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  // Rendered menu height. The row estimate runs short for two-line rows, so
+  // placement uses the measured height to flip above the caret near the bottom.
+  const mentionMenuRef = useRef<HTMLDivElement | null>(null);
+  const [measuredMentionMenuHeight, setMeasuredMentionMenuHeight] = useState(0);
   const skillEnterArmedRef = useRef(false);
   const autocompleteSelectionHandledRef = useRef(false);
   const mentionActive = mentionState !== null && (
@@ -1641,9 +1647,18 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     setRichEditorError({ code: "MDE-PARSE", message: richEditorErrorMessage(error) });
   }, []);
 
-  const mentionMenuPosition: { top: number; left: number; maxWidth: number } | null = mentionState && triggerMenu
-    ? computeMentionMenuPosition(mentionState, getMentionMenuViewport(), getMentionMenuSize(triggerMenu))
+  const mentionMenuSize = triggerMenu ? getMentionMenuSize(triggerMenu) : null;
+  const mentionMenuPosition: { top: number; left: number; maxWidth: number } | null = mentionState && mentionMenuSize
+    ? computeMentionMenuPosition(mentionState, getMentionMenuViewport(), {
+        width: mentionMenuSize.width,
+        height: Math.max(mentionMenuSize.height, measuredMentionMenuHeight),
+      })
     : null;
+
+  useLayoutEffect(() => {
+    const height = mentionMenuRef.current?.offsetHeight ?? 0;
+    if (height !== measuredMentionMenuHeight) setMeasuredMentionMenuHeight(height);
+  });
 
   if (richEditorError) {
     return (
@@ -1940,6 +1955,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       {menuVisible && triggerMenu && mentionMenuPosition &&
         createPortal(
           <div
+            ref={mentionMenuRef}
             data-paperclip-floating-ui=""
             data-testid="mention-autocomplete-menu"
             data-menu-mode={triggerMenu.mode}
