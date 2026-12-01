@@ -512,15 +512,23 @@ fn recovery_rejects_a_host_file_for_a_native_codex_home() {
     assert!(error.to_string().contains("Codex or Grok ACPX"), "{error}");
 }
 
+static CLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn controlled_now_ms() -> f64 {
+    CLOCK_MS.load(Ordering::Relaxed) as f64
+}
+
 #[test]
 fn a_kept_refresh_is_decided_again_once_its_decision_expires() {
     let identity = "https://issuer.example::12345678-1234-1234-1234-123456789abc";
     let grok_at = |marker: &str, expires_at: u64| json!({ identity: {"key":format!("access-{marker}"), "refresh_token":format!("refresh-{marker}"), "expires_at": expires_at}});
+    let now_s: u64 = 1_800_000_000;
+    CLOCK_MS.store(now_s * 1000, Ordering::Relaxed);
     let bound_s = 400 * 24 * 60 * 60;
-    let now_s = (credential_write_back::now_ms() / 1000.0) as u64;
     let seed = grok_at("seed", now_s);
-    let ahead = grok_at("ahead", now_s + bound_s + 2);
+    let ahead = grok_at("ahead", now_s + bound_s + 60);
     let mut f = Fixture::new("grok", &seed);
+    f.observer.now_ms = controlled_now_ms;
     let host = with_host_file(&mut f, true);
     f.write("host/auth.json", &seed);
     f.write("auth.json", &seed);
@@ -528,9 +536,7 @@ fn a_kept_refresh_is_decided_again_once_its_decision_expires() {
     f.write("auth.json", &ahead);
     f.observer.poll(true).unwrap();
     assert_eq!(fs::read(&host).unwrap(), bytes(&seed));
-    while credential_write_back::now_ms() / 1000.0 <= (now_s + 3) as f64 {
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    CLOCK_MS.store((now_s + 120) * 1000, Ordering::Relaxed);
     f.observer.poll(true).unwrap();
     assert_eq!(fs::read(&host).unwrap(), bytes(&seed));
     f.observer.written.as_mut().unwrap().2 -= KEPT_DECISION_TTL;

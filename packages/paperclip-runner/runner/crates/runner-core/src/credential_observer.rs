@@ -58,6 +58,7 @@ pub(crate) struct CredentialObserver {
     watcher: Option<RecommendedWatcher>,
     dirty: Arc<AtomicBool>,
     last_scan: Instant,
+    now_ms: fn() -> f64,
     written: Option<(String, Option<credential_write_back::HostStamp>, Instant)>,
 }
 
@@ -71,6 +72,7 @@ impl CredentialObserver {
             watcher: None,
             dirty: Arc::new(AtomicBool::new(true)),
             last_scan: Instant::now() - SCAN_INTERVAL,
+            now_ms: credential_write_back::now_ms,
             written: None,
         }
     }
@@ -360,12 +362,7 @@ impl CredentialObserver {
             return Ok(());
         }
         for _ in 0..WRITE_BACK_ATTEMPTS {
-            match credential_write_back::write_back(
-                provider,
-                bytes,
-                host_file,
-                credential_write_back::now_ms(),
-            ) {
+            match credential_write_back::write_back(provider, bytes, host_file, (self.now_ms)()) {
                 Ok(WriteBack::Kept(stamp)) => {
                     self.written = Some((digest, stamp, Instant::now()));
                     return Ok(());
