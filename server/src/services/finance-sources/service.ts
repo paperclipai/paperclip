@@ -12,8 +12,11 @@ import type {
   FinanceTransaction,
 } from "@paperclipai/shared";
 import { FINANCE_PROVIDERS } from "@paperclipai/shared";
-import { conflict, notFound } from "../../errors.js";
+import { conflict, notFound, unprocessable } from "../../errors.js";
 import { getConfiguredSecretProvider } from "../../secrets/configured-provider.js";
+import { INFISICAL_SETUP_STEPS } from "../../secrets/infisical-provider.js";
+import { getSecretProvider } from "../../secrets/provider-registry.js";
+import type { SecretProviderModule } from "../../secrets/types.js";
 import { secretService } from "../secrets.js";
 import type { GogRunner } from "../external-inbox/gog.js";
 import { fetchCreditScoreEmails } from "./credit-email.js";
@@ -44,9 +47,18 @@ export const MAX_TRANSACTION_PAGE = 500;
 
 type FinanceSecrets = Pick<ReturnType<typeof secretService>, "createSystemSecret" | "resolveSystemSecretValue" | "remove">;
 
+/** What the Mercury card's "Link from Infisical" picker shows: names and paths, never values. */
+export interface FinanceInfisicalOptions {
+  configured: boolean;
+  setupSteps: string[];
+  secrets: Array<{ externalRef: string; name: string; path: string }>;
+}
+
 export interface FinanceDeps {
   fetchImpl?: FinanceFetch;
   secrets?: FinanceSecrets;
+  /** The Infisical provider; defaults to the registered one. */
+  infisical?: Pick<SecretProviderModule, "descriptor" | "listRemoteSecrets">;
   runGog?: GogRunner;
   now?: () => Date;
 }
@@ -72,6 +84,7 @@ type ConnectionRow = typeof bankConnections.$inferSelect;
 export function financeService(db: Db, deps: FinanceDeps = {}) {
   const now = () => deps.now?.() ?? new Date();
   const secrets = deps.secrets ?? secretService(db);
+  const infisical = () => deps.infisical ?? getSecretProvider("infisical");
   const SECRET_PURPOSE = "finance_credential" as const;
 
   async function getConnection(companyId: string, provider: ConnectionRow["provider"]) {
@@ -114,6 +127,15 @@ export function financeService(db: Db, deps: FinanceDeps = {}) {
       value,
       description: `Read-only ${label} for Finance. Server-only.`,
     }, SECRET_PURPOSE, { userId });
+    return attachCredential(companyId, userId, provider, secret.id);
+  }
+
+  /**
+   * Points the connection at a stored secret, then removes the secret it
+   * replaces. If the connection can't be saved, the new secret is removed.
+   */
+  async function attachCredential(companyId: string, userId: string, provider: FinanceProvider, secretId: string) {
+    const secret = { id: secretId };
     const previous = await getConnection(companyId, provider);
     let row: ConnectionRow;
     try {
@@ -146,6 +168,60 @@ export function financeService(db: Db, deps: FinanceDeps = {}) {
   async function connectMercury(input: { companyId: string; userId: string; apiKey: string }) {
     await listMercuryAccounts(input.apiKey, deps.fetchImpl);
     const row = await saveCredential(input.companyId, input.userId, "mercury", input.apiKey);
+    await syncConnection(row);
+    return (await listConnections(input.companyId)).find(c => c.provider === "mercury")!;
+  }
+
+  /**
+   * Names of secrets in the instance's Infisical project, for picking the
+   * Mercury token. Names and paths only: values are never read here. When the
+   * INFISICAL_* settings are missing, says so with the setup steps.
+   */
+  async function listInfisicalSecrets(query?: string): Promise<FinanceInfisicalOptions> {
+    const provider = infisical();
+    if (!provider.descriptor().configured || !provider.listRemoteSecrets) {
+      return { configured: false, setupSteps: [...INFISICAL_SETUP_STEPS], secrets: [] };
+    }
+    const listed = await provider.listRemoteSecrets({ providerConfig: null, query: query ?? null, pageSize: 100 });
+    return {
+      configured: true,
+      setupSteps: [],
+      secrets: listed.secrets.map(secret => ({
+        externalRef: secret.externalRef,
+        name: secret.name,
+        path: typeof secret.metadata?.displayPath === "string" ? secret.metadata.displayPath : secret.name,
+      })),
+    };
+  }
+
+  /**
+   * Links Mercury to a token kept in Infisical. Paperclip stores only the
+   * reference; the value is read from Infisical when a sync runs. The token
+   * is checked with GET /accounts before the connection is saved.
+   */
+  async function linkMercuryFromInfisical(input: { companyId: string; userId: string; externalRef: string }) {
+    if (!infisical().descriptor().configured) {
+      throw unprocessable("Infisical isn't set up on this Paperclip yet.");
+    }
+    if (!input.externalRef.startsWith("infisical://")) throw unprocessable("Pick a secret from Infisical");
+    const secret = await secrets.createSystemSecret(input.companyId, {
+      name: `Finance Mercury API token (Infisical) ${randomBytes(4).toString("hex")}`,
+      provider: "infisical",
+      managedMode: "external_reference",
+      externalRef: input.externalRef,
+      description: "Read-only Mercury API token for Finance, read from Infisical. Server-only.",
+    }, SECRET_PURPOSE, { userId: input.userId });
+    let row: ConnectionRow;
+    try {
+      const token = await secrets.resolveSystemSecretValue(
+        input.companyId, secret.id, "latest", SECRET_PURPOSE, "finance-connect:mercury",
+      );
+      await listMercuryAccounts(token, deps.fetchImpl);
+      row = await attachCredential(input.companyId, input.userId, "mercury", secret.id);
+    } catch (error) {
+      await secrets.remove(secret.id).catch(() => null);
+      throw error;
+    }
     await syncConnection(row);
     return (await listConnections(input.companyId)).find(c => c.provider === "mercury")!;
   }
@@ -412,6 +488,8 @@ export function financeService(db: Db, deps: FinanceDeps = {}) {
     listConnections,
     connectSimplefin,
     connectMercury,
+    listInfisicalSecrets,
+    linkMercuryFromInfisical,
     disconnect,
     syncConnection,
     syncCreditScores,

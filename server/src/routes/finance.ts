@@ -12,7 +12,8 @@ import { assertBoard, assertCompanyAccess, assertInstanceAdmin } from "./authz.j
  * Finance: read-only balances, transactions and credit scores.
  *
  * Board routes connect a source (paste a SimpleFIN Setup Token or a Mercury
- * read-only token), sync, and disconnect. Disconnecting forgets the
+ * read-only token, or link Mercury to a token kept in Infisical), sync, and
+ * disconnect. Disconnecting forgets the
  * credential and the synced data in Paperclip only; it changes nothing at
  * any institution.
  *
@@ -84,6 +85,30 @@ export function financeRoutes(db: Db, deps: FinanceDeps = {}) {
     const parsed = mercurySchema.safeParse(req.body);
     if (!parsed.success) throw badRequest("Paste the Mercury read-only API token");
     const connection = await svc.connectMercury({ companyId, userId, apiKey: parsed.data.apiKey })
+      .catch(error => { throw badRequestFrom(error); });
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ connection });
+  });
+
+  // Names of Infisical secrets to link Mercury to. Names and paths only.
+  router.get("/companies/:companyId/finance/mercury/infisical", async (req, res) => {
+    boardUser(req);
+    assertInstanceAdmin(req);
+    const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 200) : undefined;
+    const options = await svc.listInfisicalSecrets(q || undefined).catch(error => { throw badRequestFrom(error); });
+    res.setHeader("Cache-Control", "no-store");
+    res.json(options);
+  });
+
+  const mercuryInfisicalSchema = z.object({ externalRef: z.string().trim().min(12).max(1000) }).strict();
+
+  // Links Mercury to a token kept in Infisical: Paperclip stores the reference, not the value.
+  router.put("/companies/:companyId/finance/mercury/infisical", async (req, res) => {
+    const { companyId, userId } = boardUser(req);
+    assertInstanceAdmin(req);
+    const parsed = mercuryInfisicalSchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest("Pick the Mercury token in Infisical");
+    const connection = await svc.linkMercuryFromInfisical({ companyId, userId, externalRef: parsed.data.externalRef })
       .catch(error => { throw badRequestFrom(error); });
     res.setHeader("Cache-Control", "no-store");
     res.json({ connection });

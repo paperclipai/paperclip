@@ -23,6 +23,7 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { HTTP_LOG_REDACT_PATHS } from "../middleware/http-log-redaction.js";
 import { createHttpLogger } from "../middleware/logger.js";
 import { financeRoutes } from "../routes/finance.js";
+import { infisicalProvider } from "../secrets/infisical-provider.js";
 import { agentMayReadFinance, assertFinanceSwitchChange } from "../services/finance-access.js";
 import { creditWiseParser, fetchCreditScoreEmails, parseScoreText } from "../services/finance-sources/credit-email.js";
 import { fetchMercury, mapMercuryAccount, mapMercuryTransaction } from "../services/finance-sources/mercury.js";
@@ -42,6 +43,9 @@ const ACCESS_USER = "invented-user";
 const ACCESS_PASS = "invented-pass-canary";
 const ACCESS_URL = `https://${ACCESS_USER}:${ACCESS_PASS}@beta-bridge.simplefin.org/simplefin`;
 const MERCURY_TOKEN = "secret-token:mercury_invented_readonly_canary";
+const INFISICAL_ENV_NAMES = [
+  "INFISICAL_SITE_URL", "INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET", "INFISICAL_PROJECT_ID", "INFISICAL_ENVIRONMENT",
+] as const;
 
 const DAY = 86_400;
 const T0 = Date.UTC(2026, 10, 20) / 1000; // 2026-11-20
@@ -288,6 +292,8 @@ describe("Finance routes are read-only", () => {
       { path: "/companies/:companyId/finance/connections", methods: ["get"] },
       { path: "/companies/:companyId/finance/simplefin", methods: ["put"] },
       { path: "/companies/:companyId/finance/mercury", methods: ["put"] },
+      { path: "/companies/:companyId/finance/mercury/infisical", methods: ["get"] },
+      { path: "/companies/:companyId/finance/mercury/infisical", methods: ["put"] },
       { path: "/companies/:companyId/finance/:provider", methods: ["delete"] },
       { path: "/companies/:companyId/finance/sync", methods: ["post"] },
       { path: "/companies/:companyId/finance/accounts", methods: ["get"] },
@@ -446,6 +452,108 @@ describeEmbeddedPostgres("Finance service and routes", () => {
     const [secret] = await db.select().from(companySecrets).where(eq(companySecrets.id, row!.credentialSecretId!));
     expect(secret?.status ?? "deleted").toBe("deleted");
     expect(logs.join("")).not.toContain(MERCURY_TOKEN);
+  });
+
+  it("shows the Infisical setup steps when INFISICAL_* is missing", async () => {
+    const companyId = await company();
+    for (const name of INFISICAL_ENV_NAMES) vi.stubEnv(name, "");
+    const app = buildAppAs(board(companyId), mercuryFetch().fn);
+    const options = await request(app).get(`/api/companies/${companyId}/finance/mercury/infisical`);
+    expect(options.status).toBe(200);
+    expect(options.body).toMatchObject({ configured: false, secrets: [] });
+    expect(options.body.setupSteps.join(" ")).toMatch(/INFISICAL_CLIENT_ID/);
+    const link = await request(app).put(`/api/companies/${companyId}/finance/mercury/infisical`)
+      .send({ externalRef: "infisical://proj-invented/prod/finance/MERCURY_API_TOKEN" });
+    expect(link.status).toBe(422);
+    expect(await db.select().from(companySecrets)).toEqual([]);
+  });
+
+  it("links Mercury to a token in Infisical, storing only the reference", async () => {
+    const companyId = await company();
+    vi.stubEnv("INFISICAL_SITE_URL", "https://infisical.invented.test");
+    vi.stubEnv("INFISICAL_CLIENT_ID", "invented-client");
+    vi.stubEnv("INFISICAL_CLIENT_SECRET", "invented-client-secret");
+    vi.stubEnv("INFISICAL_PROJECT_ID", "proj-invented");
+    vi.stubEnv("INFISICAL_ENVIRONMENT", "prod");
+    infisicalProvider.clearCache();
+    const infisicalCalls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      const url = new URL(input);
+      infisicalCalls.push(`${url.pathname}?${url.searchParams.toString()}`);
+      if (url.pathname === "/api/v1/auth/universal-auth/login") return json({ accessToken: "invented-access", expiresIn: 600 });
+      if (url.pathname === "/api/v3/secrets/raw") {
+        return json({ secrets: [
+          { secretKey: "MERCURY_API_TOKEN", secretPath: "/finance", secretValue: "should-never-be-copied" },
+          { secretKey: "OTHER_KEY", secretPath: "/" },
+        ] });
+      }
+      if (url.pathname === "/api/v3/secrets/raw/MERCURY_API_TOKEN") return json({ secret: { secretValue: MERCURY_TOKEN } });
+      return new Response("not found", { status: 404 });
+    }));
+    try {
+      const { fn, calls } = mercuryFetch();
+      const logs: string[] = [];
+      const app = buildAppAs(board(companyId), fn, logs);
+
+      const options = await request(app).get(`/api/companies/${companyId}/finance/mercury/infisical`);
+      expect(options.status).toBe(200);
+      expect(options.body.configured).toBe(true);
+      expect(options.body.secrets).toEqual([
+        { externalRef: "infisical://proj-invented/prod/OTHER_KEY", name: "OTHER_KEY", path: "/OTHER_KEY" },
+        { externalRef: "infisical://proj-invented/prod/finance/MERCURY_API_TOKEN", name: "MERCURY_API_TOKEN", path: "/finance/MERCURY_API_TOKEN" },
+      ]);
+      expect(JSON.stringify(options.body)).not.toContain("should-never-be-copied");
+
+      const link = await request(app).put(`/api/companies/${companyId}/finance/mercury/infisical`)
+        .send({ externalRef: "infisical://proj-invented/prod/finance/MERCURY_API_TOKEN" });
+      expect(link.status).toBe(200);
+      expect(link.body.connection).toMatchObject({ provider: "mercury", connected: true, accountCount: 1 });
+      // Mercury was called with the token read from Infisical, and only with GET.
+      expect(calls.every(c => c.method === "GET")).toBe(true);
+      expect(calls[0]!.headers).toMatchObject({ authorization: `Bearer ${MERCURY_TOKEN}` });
+
+      const [row] = await db.select().from(bankConnections).where(eq(bankConnections.companyId, companyId));
+      const [secret] = await db.select().from(companySecrets).where(eq(companySecrets.id, row!.credentialSecretId!));
+      expect(secret).toMatchObject({
+        systemPurpose: "finance_credential",
+        provider: "infisical",
+        managedMode: "external_reference",
+        externalRef: "infisical://proj-invented/prod/finance/MERCURY_API_TOKEN",
+      });
+      expect(JSON.stringify(secret)).not.toContain(MERCURY_TOKEN);
+      expect(JSON.stringify(link.body)).not.toContain(MERCURY_TOKEN);
+      expect(logs.join("")).not.toContain(MERCURY_TOKEN);
+      // Paperclip never wrote to Infisical.
+      expect(infisicalCalls.some(c => c.includes("secrets/raw/") && !c.includes("MERCURY_API_TOKEN"))).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+      for (const name of INFISICAL_ENV_NAMES) vi.stubEnv(name, "");
+      infisicalProvider.clearCache();
+    }
+  });
+
+  it("refuses an Infisical secret Mercury doesn't accept, and keeps nothing", async () => {
+    const companyId = await company();
+    const removed: string[] = [];
+    const fakeSecrets = {
+      createSystemSecret: vi.fn(async () => ({ id: "sec-invented" })),
+      resolveSystemSecretValue: vi.fn(async () => "not-a-mercury-token"),
+      remove: vi.fn(async (id: string) => { removed.push(id); }),
+    };
+    const svc = financeService(db, {
+      fetchImpl: mockFetch(() => new Response("unauthorized", { status: 401 })).fn,
+      secrets: fakeSecrets as never,
+      infisical: { descriptor: () => ({ configured: true }) as never, listRemoteSecrets: vi.fn() },
+      now: () => clock,
+    });
+    await expect(svc.linkMercuryFromInfisical({
+      companyId, userId: "board-owner", externalRef: "infisical://proj-invented/prod/finance/WRONG",
+    })).rejects.toThrow();
+    expect(removed).toEqual(["sec-invented"]);
+    expect(await db.select().from(bankConnections)).toEqual([]);
+    await expect(svc.linkMercuryFromInfisical({
+      companyId, userId: "board-owner", externalRef: "/finance/WRONG",
+    })).rejects.toThrow(/Pick a secret/);
   });
 
   it("lets only granted agents read, and never lets an agent connect or sync", async () => {
