@@ -136,9 +136,17 @@ function channelPolicyActor(
       companyId: ch.companyId,
     };
   }
+  if (ch.createdByUserId && ch.createdByUserId !== "local-board") {
+    return {
+      type: "board",
+      userId: ch.createdByUserId,
+      source: "session",
+      isInstanceAdmin: false,
+    };
+  }
   return {
     type: "board",
-    userId: ch.createdByUserId ?? "local-board",
+    userId: "local-board",
     source: "local_implicit",
     isInstanceAdmin: true,
   };

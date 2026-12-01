@@ -14,6 +14,7 @@ import {
   activityLog,
   agents,
   companies,
+  companyMemberships,
   createDb,
   type Db,
 } from "@paperclipai/db";
@@ -121,6 +122,14 @@ describeEmbeddedPostgres("headless task workflows, claim filters, and channel ad
       id: companyId,
       name: "Workflow Test Co",
       issuePrefix: "WFL",
+    });
+
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: "board-user",
+      membershipRole: "owner",
+      status: "active",
     });
 
     agentAId = randomUUID();
