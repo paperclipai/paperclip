@@ -324,7 +324,8 @@ import {
   prepareManagedAiRuntime,
   assertManagedAiProjectAuth,
 } from "./ai-connection-runtime.js";
-import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, type AiConnectionRouterSelection } from "@paperclipai/shared";
+import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, parseModelRouterPolicy, type AiConnectionRouterSelection, type ModelRouterDecisionRecord } from "@paperclipai/shared";
+import { modelRouterService } from "./model-router.js";
 import { aiConnectionRouterService, AiConnectionPoolExhausted, applyAiConnectionRouterTaskSettings } from "./ai-connection-router.js";
 import {
   getExecutionBlocker,
@@ -2856,6 +2857,63 @@ export function heartbeatService(
             return;
           }
           throw new ConfigurationIncompleteFailure(error instanceof Error ? error.message : "Configure this connection pool", { configurationIncomplete: { reason: "ai_connection_unavailable", companyId: agent.companyId, agentId: agent.id, responsibleUserId, actionUrl: `/agents/${agent.id}/runtime`, fingerprint: `ai-router:${requestedAiBinding.connectionId}` } });
+        }
+      }
+      // Per-task model routing on the agent's own connection. A pool router
+      // already chose a member's model, so the two never stack.
+      const modelRouterPolicy = requestedAiBinding?.mode === "router" ? null : parseModelRouterPolicy(parseObject(agent.runtimeConfig).modelRouter);
+      if (modelRouterPolicy && issueContext && taskKey) {
+        try {
+          const persistedDecision = parseObject(context.modelRouterDecision);
+          const taskOverrideConfig = parseObject(issueAssigneeOverrides?.adapterConfig);
+          const outcome = routerHasPersistedInput && Object.keys(persistedDecision).length > 0
+            ? null
+            : await modelRouterService(db).decide({
+              companyId: agent.companyId, agentId: agent.id, adapterType: agent.adapterType, config,
+              policy: modelRouterPolicy, taskKey, issueId: issueContext.id,
+              task: {
+                title: issueContext.title, description: issueContext.description, status: issueContext.status,
+                priority: issueContext.priority, workMode: issueContext.workMode, isConversation: isConversation(issueContext),
+              },
+              humanModelOverride: typeof taskOverrideConfig.model === "string",
+              current: {
+                model: readNonEmptyString(taskOverrideConfig.model) ?? readNonEmptyString(config.model),
+                effort: readNonEmptyString(taskOverrideConfig.modelReasoningEffort) ?? readNonEmptyString(config.modelReasoningEffort),
+              },
+              hasSessionFromBeforeRouting: Boolean(taskSession?.sessionDisplayId),
+            });
+          // A restarted run replays the decision it already recorded.
+          const decision = outcome?.status === "decided" ? outcome : routerHasPersistedInput && persistedDecision.version === 1
+            ? { record: persistedDecision as unknown as ModelRouterDecisionRecord, overrides: {} as Record<string, string> }
+            : null;
+          if (decision) {
+            const record = decision.record;
+            const overrides = outcome ? decision.overrides
+              : record.applied || (record.mode === "auto" && !record.held)
+                ? { model: record.chosen.model, ...(record.chosen.effort ? { modelReasoningEffort: record.chosen.effort } : {}) }
+                : {};
+            if (Object.keys(overrides).length > 0) {
+              issueAssigneeOverrides = {
+                adapterConfig: { ...(issueAssigneeOverrides?.adapterConfig ?? {}), ...overrides },
+                useProjectWorkspace: issueAssigneeOverrides?.useProjectWorkspace ?? null,
+              };
+            }
+            if (outcome) {
+              context.modelRouterDecision = record;
+              await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ modelRouterDecision: record })}::jsonb` }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, agent.companyId)));
+              await appendRunEvent(run, {
+                eventType: "lifecycle", stream: "system", level: "info",
+                message: record.applied ? `Model router chose ${record.chosen.model}${record.chosen.effort ? ` at ${record.chosen.effort} effort` : ""}`
+                  : `Model router would choose ${record.recommended.model}${record.recommended.effort ? ` at ${record.recommended.effort} effort` : ""}; running ${record.chosen.model}`,
+                payload: { ...record },
+              });
+            }
+          } else if (outcome?.status === "skipped") {
+            await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: `Model router skipped: ${outcome.reason}`, payload: { reason: outcome.reason } });
+          }
+        } catch (error) {
+          // Routing is an optimisation; a failure leaves the run on its configured model.
+          logger.warn({ runId: run.id, err: error }, "Model router failed; using the configured model");
         }
       }
       if (isConversation(issueContext)) {
