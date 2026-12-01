@@ -77,6 +77,10 @@ describe("provider failure boundary", () => {
     expect(terminal("Temporarily unavailable.", "limit", "Claude is temporarily rate limited."))
       .toMatchObject({ error: { providerFailure: { category: "rate_limit" } } });
     expect(terminal("Limit reached.")).toMatchObject({ error: { providerFailure: { category: "quota_exhausted", message: generic } } });
+    // Context, turn and configured budget limits are not an account allowance.
+    for (const title of ["This Claude turn reached its configured limit.", "This Claude session reached its configured budget.", "Context window limit exceeded"]) {
+      expect(terminal(title, "limit", "")).toMatchObject({ error: { providerFailure: { category: "unknown", message: `${generic}\n${title}` } } });
+    }
     expect(terminal("You've hit your session limit", "request")).toMatchObject({ error: { providerFailure: { category: "unknown" } } });
     // Without the typed callback the generic terminal stays unclassified.
     expect(acpxTerminalResult(failed, "claude")).toMatchObject({ error: { providerFailure: { category: "unknown", message: generic } } });

@@ -138,12 +138,17 @@ function sessionModelCategory(agent: string, failure: AcpxTerminalSessionFailure
 export function acpxProviderFailure(error: unknown, agent: string, phase: ProviderFailure["phase"],
   environment: NodeJS.ProcessEnv = {}, ownMessage = false, sessionFailure?: AcpxTerminalSessionFailure): ProviderFailure | null {
   const provider = agent === "claude" ? "anthropic" : agent === "codex" ? "openai" : agent;
-  if (sessionFailure?.category === "limit" && !sessionFailure.provider) {
-    const text = [sessionFailure.title, sessionFailure.details].join("\n");
+  // AIR's `limit` category also covers context, turn and configured budget
+  // limits; those stay ordinary terminals. An account allowance waits for its reset.
+  const limitText = sessionFailure?.category === "limit" && !sessionFailure.provider
+    ? [sessionFailure.title, sessionFailure.details].filter(value => typeof value === "string").join("\n") : null;
+  const limitCategory = limitText === null ? undefined : sessionLimitCategory(limitText)
+    ?? (/context|token|too long|configured|max(?:imum)?[_ -]?turns?|turn limit|budget/i.test(limitText) ? undefined : "quota_exhausted");
+  if (limitText !== null && limitCategory) {
     return createProviderFailure({ provider, phase,
       message: "ACP agent reported a terminal limit failure.", providerCode: ACPX_SESSION_LIMIT,
-      category: sessionLimitCategory(text) ?? "quota_exhausted",
-      retryAt: parseProviderQuotaClockReset(text, new Date())?.toISOString(), environment });
+      category: limitCategory,
+      retryAt: parseProviderQuotaClockReset(limitText, new Date())?.toISOString(), environment });
   }
   const acp = acpError(error);
   const data = record(acp?.data);

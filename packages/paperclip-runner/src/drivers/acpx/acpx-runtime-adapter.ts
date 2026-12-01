@@ -8,7 +8,7 @@ import { createGrokSessionOpenGuard } from "./grok-session-rules.js";
 import { resolveClaudeEffort, createClaudeEffortAdmission } from "./claude-effort.js";
 import { CLAUDE_ASYNC_TASKS_CAPABILITY } from "./claude-background-tasks.js";
 import { ClaudeProviderCycles } from "./claude-provider-turns.js";
-import { ANTIGRAVITY_MODEL_UNAVAILABLE, acpxProviderFailure, acpxTypedSessionFailureClientCapabilities, acpxTypedTerminalSessionFailure, type AcpxTerminalSessionFailure } from "./provider-failure.js";
+import { ACPX_SESSION_LIMIT, ANTIGRAVITY_MODEL_UNAVAILABLE, acpxProviderFailure, acpxTypedSessionFailureClientCapabilities, acpxTypedTerminalSessionFailure, type AcpxTerminalSessionFailure } from "./provider-failure.js";
 import type { ProviderFailure } from "../../contracts/provider-failure.generated.js";
 import { createPiThinkingAdmission, resolvePiThinkingLevel } from "./pi-thinking.js";
 import { usesPreconfiguredHome } from "../preconfigured-home.js";
@@ -2618,8 +2618,9 @@ export function typedTerminalTurnResult(
       ...(provider.model ? { model: provider.model } : {}), ...(provider.route ? { route: provider.route } : {}) };
     return { status: "failed", error };
   }
-  const providerFailure = failure.category === "limit" && !provider
+  const limitFailure = failure.category === "limit" && !provider
     ? acpxProviderFailure(undefined, agent, "turn", {}, false, failure) : null;
+  const providerFailure = limitFailure?.providerCode === ACPX_SESSION_LIMIT ? limitFailure : null;
   const error = { message: `ACP agent reported a terminal ${failure.category} failure.`, code: "RUNTIME",
     ...(providerFailure ? { providerFailure } : {}) };
   return { status: "failed", error };
