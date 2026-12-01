@@ -220,8 +220,12 @@ impl CredentialObserver {
                 let name = provider["agent"].as_str().expect("matched agent");
                 crate::acpx_provider_backend::secure_directory(Path::new(root), "ACPX runtime")
                     .map_err(|_| observer_error("runtime home is unavailable"))?;
-                let root = fs::canonicalize(root)
-                    .map_err(|_| observer_error("runtime home is unavailable"))?;
+                let root = match provider["harnessStateDirectory"].as_str() {
+                    Some(directory) => fs::canonicalize(directory)
+                        .map_err(|_| observer_error("harness state home is unavailable"))?,
+                    None => fs::canonicalize(root)
+                        .map_err(|_| observer_error("runtime home is unavailable"))?,
+                };
                 let path = root
                     .join("acpx")
                     .join(acpx_session_directory(session))

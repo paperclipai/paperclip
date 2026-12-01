@@ -23,8 +23,9 @@ function Probe(props: Parameters<typeof useAgentComputerLogin>[0]) {
   return null;
 }
 
-function render(agent: Agent) {
-  flushSync(() => root.render(<Probe required agent={agent} environmentId={computer} instanceDefaultEnvironmentId={null} />));
+function render(agent: Agent, { settled = true, holdKey = "claude_local" } = {}) {
+  flushSync(() => root.render(<Probe required agent={agent} environmentId={computer} instanceDefaultEnvironmentId={null}
+    settled={settled} holdKey={holdKey} />));
 }
 
 beforeEach(() => {
@@ -49,6 +50,19 @@ describe("useAgentComputerLogin", () => {
     expect(login).toEqual({ ready: true, ownComputer: true });
     render(draft("preparing", "agent-2"));
     expect(login).toEqual({ ready: false, ownComputer: false });
+  });
+
+  it("waits for the draft to settle on a newly chosen source before starting another sign-in", () => {
+    render(draft("verifying"));
+    expect(login).toEqual({ ready: true, ownComputer: true });
+    render(draft("verifying"), { settled: false, holdKey: "codex_local" });
+    expect(login).toEqual({ ready: false, ownComputer: false });
+    render(draft("preparing"), { holdKey: "codex_local" });
+    expect(login).toEqual({ ready: false, ownComputer: false });
+    render(draft("preparing"), { holdKey: "claude_local" });
+    expect(login).toEqual({ ready: false, ownComputer: false });
+    render(draft("verifying"), { holdKey: "claude_local" });
+    expect(login).toEqual({ ready: true, ownComputer: true });
   });
 
   it("does not wait for a draft held until its hire is approved", () => {

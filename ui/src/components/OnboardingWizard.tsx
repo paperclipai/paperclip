@@ -6,6 +6,8 @@ import { useQueryView } from "@/components/QueryView";
 import type { AgentRunner, AgentRunnerChoice } from "@paperclipai/shared";
 import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualify-claude-setup";
 import { blocksAgentCreate, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
+import { normalizeApiKeyInput } from "../lib/onboarding-login-helpers";
+import { OnboardingApiKeyField } from "./onboarding/OnboardingApiKeyField";
 import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin } from "../lib/agent-computer-login";
 import { agentHarnessType, agentRunner } from "@paperclipai/shared";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
@@ -627,6 +629,7 @@ function OnboardingWizardInner({
    * `localStorage`, and a provider key does not belong there.
    */
   const [apiKey, setApiKey] = useState("");
+  const [apiKeyRejected, setApiKeyRejected] = useState(false);
   // The owner's stored Claude subscription login, read right before the hire
   // (see handleGiveHeartbeat). Onboarding applies it with no extra control,
   // so nothing else reads this state yet.
@@ -1163,6 +1166,9 @@ function OnboardingWizardInner({
       loginProviderSupportsPty,
   );
   const loginRequiresAgent = canShowAdapterLogin && environmentLoginRequiresAgent(resolvedLoginEnvironment, loginEnvironmentCapabilities);
+  const agentSettledOnChoice = (agent: Pick<Agent, "adapterType" | "adapterConfig">) =>
+    agentHarnessType(agent.adapterType, agent.adapterConfig) === adapterType
+    && (!model.trim() || agent.adapterConfig?.model === model.trim());
   const loginAgentId = createdAgentId ?? setupAgentId;
   const loginAgentQuery = useQuery({
     queryKey: queryKeys.agents.detail(loginAgentId ?? "none"),
@@ -1173,16 +1179,20 @@ function OnboardingWizardInner({
       const agent = query.state.data;
       if (query.state.status === "error") return false;
       const instanceDefault = instanceSettingsForLogin?.defaultEnvironmentId ?? null;
-      return agent && (agent.lifecycleError || agentComputerHostsLogin(agent, resolvedLoginEnvironmentId, instanceDefault)
-        || agentComputerAwaitsHire(agent, resolvedLoginEnvironmentId, instanceDefault)) ? false : 1000;
+      return agent && (agent.lifecycleError || (agentSettledOnChoice(agent)
+        && (agentComputerHostsLogin(agent, resolvedLoginEnvironmentId, instanceDefault)
+          || agentComputerAwaitsHire(agent, resolvedLoginEnvironmentId, instanceDefault)))) ? false : 500;
     },
   });
   const loginAgent = loginAgentQuery.data?.id === loginAgentId ? loginAgentQuery.data : null;
+  const loginAgentSettled = Boolean(loginAgent && agentSettledOnChoice(loginAgent));
   const loginComputer = useAgentComputerLogin({
     required: loginRequiresAgent,
     agent: loginAgent,
     environmentId: resolvedLoginEnvironmentId,
     instanceDefaultEnvironmentId: instanceSettingsForLogin?.defaultEnvironmentId ?? null,
+    settled: loginAgentSettled,
+    holdKey: adapterType,
   });
   const loginComputerReady = loginComputer.ready;
   const loginOnOwnComputer = loginRequiresAgent && loginComputer.ownComputer;
@@ -2145,11 +2155,12 @@ function OnboardingWizardInner({
    * the only thing left to do with it would be to embed it.
    */
   async function storeApiKeyUserSecret(companyId: string, isCurrent = () => true): Promise<boolean> {
-    const key = apiKey.trim();
+    const key = normalizeApiKeyInput(apiKey);
     const envKey = apiKeyEnvKeyFor(adapterType);
     const stored = apiKeySecretRef.current?.key === key && apiKeySecretRef.current.companyId === companyId && apiKeySecretRef.current.envKey === envKey
       ? apiKeySecretRef.current : null;
     if (stored?.binding) return true;
+    setApiKeyRejected(false);
     try {
       if (managedProvider) {
         const grantId = stored?.grantId ?? (await aiConnectionsApi.create(companyId, { provider: managedProvider, method: "api_key", name: `My ${CONNECT_SOURCE_NAMES[adapterType] ?? managedProvider} API`, ownership: "personal", apiKey: key, agentIds: [], allAgents: true })).grantId;
@@ -2170,9 +2181,14 @@ function OnboardingWizardInner({
           provider: managedProvider ?? adapterType,
           method: "api_key",
         });
+        const errorBody = err instanceof Error ? describeError(err).body : "";
+        const rejected =
+          (err instanceof ApiError && err.code === "ai_connection_api_key_rejected") ||
+          errorBody.toLowerCase().includes("rejected this api key");
+        setApiKeyRejected(rejected);
         setError(
           err instanceof Error
-            ? `Could not store the API key: ${describeError(err).body}`
+            ? `Could not store the API key: ${errorBody}`
             : "Could not store the API key.",
         );
       }
@@ -2343,7 +2359,10 @@ function OnboardingWizardInner({
     const save = () => {
       setupSave.current = setupSave.current.catch(() => {}).then(async () => {
         if (!stillTheSameCompany(companyId) || hiringAgentRef.current !== null) return;
-        await agentsApi.update(id, JSON.parse(setupSnapshot), companyId);
+        const saved = await agentsApi.update(id, JSON.parse(setupSnapshot), companyId);
+        if (!stillTheSameCompany(companyId)) return;
+        await queryClient.cancelQueries({ queryKey: queryKeys.agents.detail(id) });
+        queryClient.setQueryData(queryKeys.agents.detail(id), saved);
       });
       void setupSave.current.catch(cause => {
         if (stillTheSameCompany(companyId)) setError(cause instanceof Error ? cause.message : "Could not save agent setup.");
@@ -3350,6 +3369,7 @@ function OnboardingWizardInner({
                         autoConnectStartedRef.current = false;
                         setSourcePicked(true);
                         setAdapterType(id);
+                        setApiKeyRejected(false);
                         if (id !== adapterType) setRunner("auto");
                         // Older drafts may already pair OpenAI with the Claude
                         // model retained by a previous source switch.
@@ -3457,23 +3477,33 @@ function OnboardingWizardInner({
                           setSelectedSavedKey(createdCompanyId ? { companyId: createdCompanyId, envKey: apiKeyEnvKeyFor(adapterType), id } : null);
                           setApiKey("");
                         }} />}
-                        {!selectedApiKey && !hasGatewaySelection && !connectionModels && <OnboardingCardField
-                          label="API key"
-                          describedBy={showApiAccountNote ? "onboarding-api-account-note" : undefined}
-                          description={!showApiAccountNote && managedProvider ? `This will be your default ${CONNECT_SOURCE_NAMES[adapterType] ?? managedProvider} account.` : undefined}
-                          placeholder="Enter API key here"
-                          masked
-                          // The card is the answer to the tile just pressed, so
-                          // the field is unambiguously the next thing. Carried
-                          // over from the key field this card replaced.
-                          autoFocus
-                          value={apiKey}
-                          onChange={(value) => {
-                            setSelectedSavedKey(createdCompanyId ? { companyId: createdCompanyId, envKey: apiKeyEnvKeyFor(adapterType), id: "" } : null);
-                            setApiKey(value);
-                          }}
-                          onSubmit={() => handleConnectStepPrimary()}
-                        />}
+                        {!selectedApiKey && !hasGatewaySelection && !connectionModels && (
+                          <OnboardingApiKeyField
+                            adapterType={adapterType}
+                            value={apiKey}
+                            describedBy={showApiAccountNote ? "onboarding-api-account-note" : undefined}
+                            description={!showApiAccountNote && managedProvider ? `This will be your default ${CONNECT_SOURCE_NAMES[adapterType] ?? managedProvider} account.` : undefined}
+                            rejected={apiKeyRejected}
+                            onChange={(value) => {
+                              setSelectedSavedKey(createdCompanyId ? { companyId: createdCompanyId, envKey: apiKeyEnvKeyFor(adapterType), id: "" } : null);
+                              setApiKeyRejected(false);
+                              setApiKey(value);
+                            }}
+                            onSubmit={() => handleConnectStepPrimary()}
+                            onSwitchProvider={(targetAdapterType) => {
+                              setAdapterType(targetAdapterType);
+                              setRunner("auto");
+                              setModel("");
+                              setSelectedSavedKey(
+                                createdCompanyId
+                                  ? { companyId: createdCompanyId, envKey: apiKeyEnvKeyFor(targetAdapterType), id: "" }
+                                  : null,
+                              );
+                              setApiKeyRejected(false);
+                              setError(null);
+                            }}
+                          />
+                        )}
                         {hasGatewaySelection && (gatewayLookupFailed ? <>
                           <p role="alert" className="text-sm text-destructive">Your saved gateway connection could not be loaded. Retry to choose a model and connect your agent.</p>
                           <Button type="button" variant="outline" disabled={loading || adapterEnvLoading} onClick={() => { void connectionModelState.refresh(); }}>
