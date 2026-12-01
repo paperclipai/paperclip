@@ -11,6 +11,8 @@ export function externalInboxActions(source: ExternalInboxSource): ExternalInbox
       return ["comment"];
     case "slack":
     case "agentmail":
+    // Texts are read-only: archive and snooze come from the inbox row itself.
+    case "sms":
       return [];
   }
 }
@@ -31,6 +33,7 @@ export const EXTERNAL_SOURCE_LABELS: Record<ExternalInboxSource, string> = {
   calendar: "Calendar",
   slack: "Slack",
   agentmail: "AgentMail",
+  sms: "Texts",
 };
 
 /** What a fetched outside item looks like before it is stored. */

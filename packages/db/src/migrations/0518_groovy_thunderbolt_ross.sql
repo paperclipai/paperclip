@@ -1,0 +1,1 @@
+ALTER TABLE "external_inbox_sources" ADD COLUMN "webhook_secret_hash" text;

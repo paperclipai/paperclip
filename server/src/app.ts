@@ -196,6 +196,7 @@ import { inboxDismissalRoutes } from "./routes/inbox-dismissals.js";
 import { feedbackRoutes } from "./routes/feedback.js";
 import { ideaRoutes } from "./routes/ideas.js";
 import { externalInboxRoutes } from "./routes/external-inbox.js";
+import { externalInboxSmsRoutes, SMS_WEBHOOK_MOUNT, smsWebhookBodyParser } from "./routes/external-inbox-sms.js";
 import { instanceSettingsRoutes } from "./routes/instance-settings.js";
 import { ephemeralEnrollmentRoutes } from "./routes/ephemeral-enrollment.js";
 import { instanceSettingsService } from "./services/instance-settings.js";
@@ -585,6 +586,8 @@ export async function createApp(
     createChatWebhookDiagnostics(),
     chatWebhookBodyParser,
   );
+  // Texts forwarded from a phone: any content type is read as JSON, capped at 16 KB.
+  app.use(SMS_WEBHOOK_MOUNT, smsWebhookBodyParser);
   let dotPrincipalOAuth: ReturnType<typeof createPublicMcpOAuth> | null = null;
   const dotPrincipalHttp = createDotPrincipalHttp(() => dotPrincipalOAuth);
   app.use(dotPrincipalHttp.bodyParser);
@@ -972,6 +975,7 @@ export async function createApp(
   api.use(feedbackRoutes(db));
   api.use(ideaRoutes(db));
   api.use(externalInboxRoutes(db));
+  api.use(externalInboxSmsRoutes(db));
   api.use(instanceSettingsRoutes(db, workerManager, opts.prepareIdleDatabaseBackup, opts.idleDeadlineOwners,
     input => resourceLifecycleDelivery.prepareForIdleSleep(input)));
   api.use(ephemeralEnrollmentRoutes(db));

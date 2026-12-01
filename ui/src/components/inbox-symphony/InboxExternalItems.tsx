@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { AttentionItem, ExternalInboxSource } from "@paperclipai/shared";
-import { CalendarDays, Inbox as InboxIcon, Mail, MessageSquare, SquareKanban, type LucideIcon } from "lucide-react";
+import { CalendarDays, Inbox as InboxIcon, Mail, MessageSquare, Smartphone, SquareKanban, type LucideIcon } from "lucide-react";
 import { AttentionCloseMenu } from "../AttentionCloseMenu";
 import { ExternalItemActions } from "../ExternalItemActions";
 import { timeAgo } from "../../lib/timeAgo";
@@ -13,6 +13,7 @@ const SOURCE: Record<ExternalInboxSource, { label: string; icon: LucideIcon }> =
   linear: { label: "Linear", icon: SquareKanban },
   slack: { label: "Slack", icon: MessageSquare },
   agentmail: { label: "AgentMail", icon: InboxIcon },
+  sms: { label: "Texts", icon: Smartphone },
 };
 
 /** Outside items (Gmail, Calendar, Linear) from the attention feed. */
