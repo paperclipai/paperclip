@@ -102,9 +102,12 @@ reconciliation for the same task.
 
 ## Credentials and tools
 
-Core can transfer a selected Codex account, a direct Claude credential, or the
-API credential of a Grok, Copilot or OpenCode connection. See
+Core can transfer a selected Codex account, a direct Claude credential, the
+API credential of a Grok, Copilot, OpenCode or Google Antigravity connection,
+or the Google sign-in of a Google Antigravity connection. See
 [typed credentials](PLUGIN_ENVIRONMENT_TASKS.md#typed-credentials).
+Codex and Google sign-in refreshes come back through the `credentials`
+snapshot. See [credential writeback](PLUGIN_ENVIRONMENT_TASKS.md#credential-writeback).
 Other managed routes fail closed until they have a typed credential contract.
 A Grok subscription login, Claude provider routing, and an OpenCode gateway
 without a key also fail closed.
@@ -153,6 +156,16 @@ receipts before it supplies `resumeFrom`. Historical controller recovery without
 the durable journal first stops and releases the old task. A failed stop prevents replacement.
 A new run prepares its current assignments. Provider compatibility checks remain
 in the existing backends. Missing or incompatible retained state fails closed.
+
+A driver can refuse a `submit` with `admission_rejected`. Core records the
+reason on the lease and fails the run. When the run supplied `resumeFrom`, the
+saved session cannot be resumed: the account changed after it started
+(`account_binding_mismatch`), or its saved state is unavailable
+(`session_state_unavailable`). Core then schedules one continuation in a fresh
+provider session in the same workspace, and tells the agent which reason
+applied. That run supplies no `resumeFrom`. If the driver refuses it too, or
+refuses a run that did not supply `resumeFrom`, the run fails and automatic
+retries stop.
 
 ## Setup verification
 

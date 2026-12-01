@@ -254,7 +254,7 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
     expect(built!.indisunique).toBe(false);
     expect(built!.definition).toContain("ON public.heartbeat_runs USING btree (wakeup_request_id)");
 
-    const hash = await migrationHash("0506_heartbeat_runs_wakeup_request_index.sql");
+    const hash = await migrationHash("0513_heartbeat_runs_wakeup_request_index.sql");
     await sql`DELETE FROM drizzle.__drizzle_migrations WHERE hash=${hash}`;
     await applyPendingMigrations(connectionString);
     const [history] = await sql`SELECT count(*)::int count FROM drizzle.__drizzle_migrations WHERE hash=${hash}`;

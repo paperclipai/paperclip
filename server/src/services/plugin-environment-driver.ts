@@ -23,6 +23,8 @@ import type {
   PluginEnvironmentRealizeWorkspaceResult,
 } from "@paperclipai/plugin-sdk";
 import { unprocessable } from "../errors.js";
+import { logger } from "../middleware/logger.js";
+import { ADAPTER_LOGIN_CREDENTIAL_SOURCE, adapterLoginCommandKey } from "@paperclipai/shared";
 import {
   collectSecretRefPaths,
   parseSecretRefBindingObject,
@@ -147,6 +149,49 @@ export function pluginSupportsLoginPty(
   ].every(method => methods.includes(method));
 }
 
+const TASK_WORKER_METHODS = ["environmentTask", "environmentAcquireLease", "environmentReleaseLease"] as const;
+
+type AdapterSupportDeclaration = Pick<PluginEnvironmentDriverDeclaration,
+  "supportedAdapters" | "supportsTasks" | "supportsLoginPty" | "creationOperationVersion">;
+
+export function pluginDriverSupportedAdapters(driver: AdapterSupportDeclaration, methods: readonly string[]): string[] | undefined {
+  if (!driver.supportedAdapters) return undefined;
+  if (driver.supportsTasks !== true || !TASK_WORKER_METHODS.every((method) => methods.includes(method))) return [];
+  return driver.supportedAdapters.filter((adapter) => {
+    const key = adapterLoginCommandKey(adapter);
+    return !key || pluginSupportsLoginPty(driver, methods, ADAPTER_LOGIN_CREDENTIAL_SOURCE[key] === "file");
+  });
+}
+
+export function pluginDriverLoginAdapters(driver: AdapterSupportDeclaration, methods: readonly string[]): string[] {
+  const supported = pluginDriverSupportedAdapters(driver, methods);
+  if (supported) return supported.filter((adapter) => adapterLoginCommandKey(adapter) !== undefined);
+  if (!pluginSupportsLoginPty(driver, methods)) return [];
+  return ["claude_local", ...(pluginSupportsLoginPty(driver, methods, true) ? ["codex_local"] : [])];
+}
+
+function supportedAdapterFields(pluginKey: string, driver: AdapterSupportDeclaration & { driverKey: string; kind?: string }, methods: readonly string[]) {
+  if (driver.kind !== "environment_driver") return { loginAdapters: [] };
+  const supportedAdapters = pluginDriverSupportedAdapters(driver, methods);
+  if (supportedAdapters) reportUnsupportedAdapters(pluginKey, driver, supportedAdapters);
+  return { ...(supportedAdapters ? { supportedAdapters } : {}), loginAdapters: pluginDriverLoginAdapters(driver, methods) };
+}
+
+const reportedUnsupportedAdapters = new Set<string>();
+function reportUnsupportedAdapters(pluginKey: string, driver: AdapterSupportDeclaration & { driverKey: string }, supported: readonly string[]) {
+  for (const adapter of driver.supportedAdapters ?? []) {
+    const key = `${pluginKey}:${driver.driverKey}:${adapter}`;
+    if (supported.includes(adapter) || reportedUnsupportedAdapters.has(key)) continue;
+    reportedUnsupportedAdapters.add(key);
+    logger.warn({ pluginKey, driverKey: driver.driverKey, adapter },
+      "Plugin environment driver lists an adapter its worker cannot fully support; the adapter is unavailable");
+  }
+}
+
+export function sandboxProviderSupportsLoginPty(driver: Pick<PluginEnvironmentDriverDeclaration, "supportsLoginPty">): boolean {
+  return driver.supportsLoginPty === true;
+}
+
 export interface ReadyPluginEnvironmentDriver {
   pluginId: string;
   pluginKey: string;
@@ -164,7 +209,9 @@ export interface ReadyPluginEnvironmentDriver {
    * matches the acquisition guard, which also verifies the same methods live.
    */
   reusableLeaseMethodsVerified: boolean;
-  supportsCodexLogin?: boolean;
+  supportedAdapters?: string[];
+  loginAdapters: string[];
+  supportsAgentlessLogin?: boolean;
   supportsInteractiveSetup?: PluginEnvironmentDriverDeclaration["supportsInteractiveSetup"];
   interactiveSetupConnectionTypes?: PluginEnvironmentDriverDeclaration["interactiveSetupConnectionTypes"];
   supportsTemplateCapture?: PluginEnvironmentDriverDeclaration["supportsTemplateCapture"];
@@ -424,8 +471,9 @@ export async function listReadyPluginEnvironmentDrivers(input: {
           templateRefKind: driver.templateRefKind,
           templateConfigBinding: driver.templateConfigBinding,
           supportsTemplateDelete: driver.supportsTemplateDelete,
-          supportsLoginPty: driver.kind === "environment_driver" ? pluginSupportsLoginPty(driver, [...workerMethods]) : driver.supportsLoginPty,
-          supportsCodexLogin: pluginSupportsLoginPty(driver, [...workerMethods], true),
+          supportsLoginPty: driver.kind === "environment_driver" ? pluginSupportsLoginPty(driver, [...workerMethods]) : sandboxProviderSupportsLoginPty(driver),
+          ...(driver.supportsAgentlessLogin ? { supportsAgentlessLogin: true } : {}),
+          ...supportedAdapterFields(plugin.pluginKey, driver, [...workerMethods]),
         })),
     );
   }

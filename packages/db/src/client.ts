@@ -916,12 +916,16 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0469_zippy_photon.sql",
   "0495_tiny_rage.sql",
   "0499_numerous_whizzer.sql",
-  "0506_heartbeat_runs_wakeup_request_index.sql",
+  "0513_heartbeat_runs_wakeup_request_index.sql",
 
 
   "0384_funny_adam_warlock.sql",
   "0383_tool_review_company_expiry.sql",
   "0505_nice_rawhide_kid.sql",
+  "0508_normal_riptide.sql",
+  "0507_special_kang.sql",
+  "0511_simple_the_hunter.sql",
+  "0512_stormy_the_hood.sql",
 ]);
 
 async function applyPendingMigrationsManually(
