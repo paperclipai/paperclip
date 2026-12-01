@@ -61,13 +61,16 @@ interface DraftSelection {
 const KEY_PATTERN = /^[a-z0-9_.-]+$/;
 const PAGE_SIZE = 50;
 
-function isAwsSelectable(config: CompanySecretProviderConfig) {
-  if (config.provider !== "aws_secrets_manager") return false;
+/** Providers whose vaults can list existing secrets for linking. */
+const LINKABLE_PROVIDERS = new Set(["aws_secrets_manager", "infisical"]);
+
+function isLinkableSelectable(config: CompanySecretProviderConfig) {
+  if (!LINKABLE_PROVIDERS.has(config.provider)) return false;
   return config.status === "ready" || config.status === "warning";
 }
 
 function eligibleVaults(configs: CompanySecretProviderConfig[]): CompanySecretProviderConfig[] {
-  return configs.filter(isAwsSelectable);
+  return configs.filter(isLinkableSelectable);
 }
 
 function pickDefaultVault(
@@ -82,8 +85,8 @@ function pickDefaultVault(
   return (eligible.find((vault) => vault.isDefault) ?? eligible[0]).id;
 }
 
-function awsVaultOptions(configs: CompanySecretProviderConfig[]): CompanySecretProviderConfig[] {
-  return configs.filter((vault) => vault.provider === "aws_secrets_manager");
+function linkableVaultOptions(configs: CompanySecretProviderConfig[]): CompanySecretProviderConfig[] {
+  return configs.filter((vault) => LINKABLE_PROVIDERS.has(vault.provider));
 }
 
 function formatRelativeShort(value: string | null | undefined): string {
@@ -262,7 +265,7 @@ export function ImportFromVaultDialog({
 }: ImportFromVaultDialogProps) {
   const queryClient = useQueryClient();
   const toast = useToastActions();
-  const awsVaults = useMemo(() => awsVaultOptions(providerConfigs), [providerConfigs]);
+  const linkableVaults = useMemo(() => linkableVaultOptions(providerConfigs), [providerConfigs]);
   const eligible = useMemo(() => eligibleVaults(providerConfigs), [providerConfigs]);
   const noEligibleVaults = eligible.length === 0;
 
@@ -395,8 +398,9 @@ export function ImportFromVaultDialog({
   }, [draftList, existingSecrets]);
 
   const blockedReviewCount = reviewErrors.size;
-  const vaultName =
-    awsVaults.find((vault) => vault.id === vaultId)?.displayName ?? "your vault";
+  const selectedVault = linkableVaults.find((vault) => vault.id === vaultId) ?? null;
+  const vaultName = selectedVault?.displayName ?? "your vault";
+  const isInfisical = selectedVault?.provider === "infisical";
 
   const importMutation = useMutation({
     mutationFn: (input: RemoteImportInput) => secretsApi.remoteImport(companyId, input),
@@ -603,7 +607,9 @@ export function ImportFromVaultDialog({
 
   const title =
     step === "select"
-      ? "Import secrets from a vault"
+      ? isInfisical
+        ? "Link from Infisical"
+        : "Import secrets from a vault"
       : step === "review"
         ? `Name ${draftList.length} ${secretNoun(draftList.length)}`
         : importedTotal > 0
@@ -611,7 +617,9 @@ export function ImportFromVaultDialog({
           : "Nothing new was imported";
   const description =
     step === "select"
-      ? "Paperclip links to the secrets you pick. Their values stay in your vault."
+      ? isInfisical
+        ? "Pick the keys Paperclip should use. Values stay in Infisical, and Paperclip reads them when an agent needs them."
+        : "Paperclip links to the secrets you pick. Their values stay in your vault."
       : step === "review"
         ? "These are the names your team and agents will see in Paperclip."
         : importedTotal > 0
@@ -654,7 +662,8 @@ export function ImportFromVaultDialog({
           {step === "select" && (
             <SelectStep
               eligible={eligible}
-              hasOtherVaults={awsVaults.length > 0}
+              hasOtherVaults={linkableVaults.length > 0}
+              isInfisical={isInfisical}
               vaultId={vaultId}
               vaultName={vaultName}
               onVaultChange={handleVaultChange}
@@ -767,6 +776,8 @@ const linkClass = "underline underline-offset-4 hover:text-foreground";
 interface SelectStepProps {
   eligible: CompanySecretProviderConfig[];
   hasOtherVaults: boolean;
+  /** The selected vault is Infisical: list key names and their folders. */
+  isInfisical?: boolean;
   vaultId: string | null;
   vaultName: string;
   onVaultChange: (id: string) => void;
@@ -797,6 +808,7 @@ function SelectStep(props: SelectStepProps) {
   const {
     eligible,
     hasOtherVaults,
+    isInfisical = false,
     vaultId,
     vaultName,
     onVaultChange,
@@ -871,7 +883,7 @@ function SelectStep(props: SelectStepProps) {
           <Input
             value={searchInput}
             onChange={(event) => onSearchInput(event.target.value)}
-            placeholder="Search by name"
+            placeholder={isInfisical ? "Search key names" : "Search by name"}
             className="pl-9 pr-9"
             aria-label="Search the vault"
             data-testid="vault-search"
@@ -911,7 +923,12 @@ function SelectStep(props: SelectStepProps) {
       )}
 
       {previewError ? (
-        <PreviewError error={previewError} onRetry={onRefresh} onManageVaults={onManageVaults} />
+        <PreviewError
+          error={previewError}
+          onRetry={onRefresh}
+          onManageVaults={onManageVaults}
+          isInfisical={isInfisical}
+        />
       ) : previewLoading && candidates.length === 0 ? (
         <SkeletonRows rows={8} />
       ) : candidates.length === 0 ? (
@@ -934,7 +951,7 @@ function SelectStep(props: SelectStepProps) {
               data-testid="vault-select-all"
             />
             <span className="min-w-0 flex-1 truncate">Secret in {vaultName}</span>
-            <span className="w-24">Last changed</span>
+            <span className={isInfisical ? "w-32" : "w-24"}>{isInfisical ? "Folder" : "Last changed"}</span>
           </div>
           <ul className="divide-y divide-border" data-testid="vault-list">
             {visibleCandidates.map((candidate) => {
@@ -978,9 +995,15 @@ function SelectStep(props: SelectStepProps) {
                   {!candidate.importable && (
                     <span className="shrink-0 text-xs">Already in Paperclip</span>
                   )}
-                  <span className="w-24 shrink-0 text-sm tabular-nums text-muted-foreground">
-                    {formatRelativeShort(lastChanged)}
-                  </span>
+                  {isInfisical ? (
+                    <span className="w-32 shrink-0 truncate font-mono text-xs text-muted-foreground">
+                      {typeof meta.secretPath === "string" ? meta.secretPath : "/"}
+                    </span>
+                  ) : (
+                    <span className="w-24 shrink-0 text-sm tabular-nums text-muted-foreground">
+                      {formatRelativeShort(lastChanged)}
+                    </span>
+                  )}
                 </li>
               );
             })}
@@ -1012,13 +1035,39 @@ function PreviewError({
   error,
   onRetry,
   onManageVaults,
+  isInfisical = false,
 }: {
   error: unknown;
   onRetry: () => void;
   onManageVaults?: () => void;
+  isInfisical?: boolean;
 }) {
   const isPermission = isPermissionError(error);
   const isThrottling = isThrottlingError(error);
+  if (isInfisical) {
+    return (
+      <div role="alert" className="flex flex-col gap-2" data-testid="preview-error-banner">
+        <p className="flex items-start gap-2 text-sm text-destructive">
+          <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+          <span>
+            {isPermission
+              ? "Infisical denied access. The Machine Identity can't read this project and environment."
+              : isThrottling
+                ? "Infisical is limiting requests right now. Wait a moment, then try again."
+                : "Paperclip couldn't load the keys from Infisical."}
+          </span>
+        </p>
+        <p className="text-xs text-muted-foreground">
+          {isPermission
+            ? "In Infisical, give the Machine Identity read access to this project and environment, then try again."
+            : readableErrorMessage(error)}
+        </p>
+        <Button type="button" variant="outline" size="sm" className="self-start" onClick={onRetry}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
   return (
     <div role="alert" className="flex flex-col gap-2" data-testid="preview-error-banner">
       <p className="flex items-start gap-2 text-sm text-destructive">

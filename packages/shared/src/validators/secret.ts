@@ -341,11 +341,18 @@ export const vaultProviderConfigSchema = z.object({
   secretPathPrefix: optionalSafeShortText,
 }).strict();
 
+export const infisicalProviderConfigSchema = z.object({
+  projectId: z.string().trim().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/, "Invalid Infisical project id").optional().nullable(),
+  environment: z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/, "Invalid Infisical environment slug").optional().nullable(),
+  secretPath: z.string().trim().min(1).max(256).regex(/^\/[A-Za-z0-9_\-/.]*$/, "Secret path must start with /").optional().nullable(),
+}).strict();
+
 export const secretProviderConfigPayloadSchema = z.discriminatedUnion("provider", [
   z.object({ provider: z.literal("local_encrypted"), config: localEncryptedProviderConfigSchema }),
   z.object({ provider: z.literal("aws_secrets_manager"), config: awsSecretsManagerProviderConfigSchema }),
   z.object({ provider: z.literal("gcp_secret_manager"), config: gcpSecretManagerProviderConfigSchema }),
   z.object({ provider: z.literal("vault"), config: vaultProviderConfigSchema }),
+  z.object({ provider: z.literal("infisical"), config: infisicalProviderConfigSchema }),
 ]);
 
 export const createSecretProviderConfigSchema = z.object({
