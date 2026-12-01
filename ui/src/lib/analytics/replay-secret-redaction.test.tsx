@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MarkdownBody } from "@/components/MarkdownBody";
+import { ThemeProvider } from "@/context/ThemeContext";
 import {
   ANALYTICS_WORK_CONTENT_CLASS,
   REPLAY_WORK_CONTENT_ATTRIBUTE,
@@ -161,6 +164,20 @@ describe("secret redaction in session replay text", () => {
       expect(recordedTextOf(html, "horse")).toBe("*****");
       expect(recordedTextOf(html, "battery")).toBe(" *******");
       expect(recordedTextOf(html, "Next line")).toBe("Next line");
+    }));
+
+    it("masks URL credentials split by Markdown bold formatting", () => withVisibleWorkContent(() => {
+      const html = renderToStaticMarkup(
+        <ThemeProvider>
+          <MarkdownBody replayContent="work">
+            {"Connect with postgres://admin:**pa55word**@db.internal today"}
+          </MarkdownBody>
+        </ThemeProvider>,
+      );
+      expect(html).toContain("<strong>pa55word</strong>");
+      expect(recordedTextOf(html, "pa55word")).toBe("********");
+      expect(recordedTextOf(html, "postgres://")).toBe("Connect with postgres://******");
+      expect(recordedTextOf(html, "@db.internal")).toBe("@db.internal today");
     }));
 
     it("masks a value split across syntax highlight spans", () => withVisibleWorkContent(() => {

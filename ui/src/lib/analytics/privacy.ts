@@ -270,10 +270,12 @@ function redactSecretsInLine(text: string, nodeStart: number, continues: (offset
     .replace(RANDOM_TOKEN, (token) => (looksRandom(token) ? maskCharacters(token) : token));
 }
 
-/** Text that sits before a text node on its line, for `redactReplaySecrets`. */
+/** Text around a text node on its line, for `redactReplaySecrets`. */
 export type ReplayLineContext = {
   /** The text before the node on the same line. */
   before: string;
+  /** The rest of the current non-whitespace token after the node on the same line. */
+  after?: string;
   /**
    * Whether a secret value that starts at this offset of `before` runs on
    * into the node. A value runs to the end of its line (or its closing quote)
@@ -296,16 +298,22 @@ const never = () => false;
  *
  * rrweb records one text node at a time, and Markdown and syntax highlighting
  * split a line into several nodes (`**Password:** hunter2`, a value in inline
- * code, a value with bold text inside). `context` carries the text before the
- * node on its line, so a label or an unfinished value in an earlier node
- * still masks this one. Context only adds masking: whatever the text masks by
- * itself stays masked.
+ * code, a value with bold text inside, `postgres://admin:**pa55word**@host`).
+ * `context` carries the text before the node on its line and the rest of its
+ * token after it, so a label, an unfinished value, or a URL credential split
+ * across nodes still masks this one. Context only adds masking: whatever the
+ * text masks by itself stays masked.
  */
 export function redactReplaySecrets(text: string, context?: ReplayLineContext): string {
   const alone = redactSecretsInLine(text, 0, never);
-  if (!context?.before) return alone;
-  const { before } = context;
-  const inLine = redactSecretsInLine(before + text, before.length, context.continues).slice(before.length);
+  const before = context?.before ?? "";
+  const after = context?.after ?? "";
+  if (!before && !after) return alone;
+  const inLine = redactSecretsInLine(
+    before + text + after,
+    before.length,
+    context?.continues ?? never,
+  ).slice(before.length, before.length + text.length);
   return mergeMasks(text, alone, inLine);
 }
 
@@ -331,6 +339,13 @@ function startsNewLine(node: Node): boolean {
 /** Decoration that is not part of the line's text, such as a line-number gutter. */
 function isHiddenFromText(node: Node): boolean {
   return node.nodeType === ELEMENT_NODE && (node as Element).getAttribute("aria-hidden") === "true";
+}
+
+/** The first child that counts as text of the line, skipping decoration. */
+function firstTextChild(node: Node): Node | null {
+  let child = node.firstChild;
+  while (child && isHiddenFromText(child)) child = child.nextSibling;
+  return child;
 }
 
 /** The last child that counts as text of the line, skipping decoration. */
@@ -389,6 +404,48 @@ function lineBefore(node: Text, root: Element): LineBefore {
     return { end, node: part.node };
   });
   return { text: found.map((part) => part.data).join("").slice(dropped), parts };
+}
+
+/**
+ * The rest of the current non-whitespace token after `node` on its line inside
+ * `root`: later text nodes up to whitespace, a block element, or `root`.
+ * Bounded, so recording a long line stays linear while split URL credentials
+ * (such as `postgres://admin:**pa55word**@db.internal`) still see `@`.
+ */
+function lineAfter(node: Text, root: Element): string {
+  const found: string[] = [];
+  let length = 0;
+  let current: Node = node;
+  for (let visited = 0; visited < LINE_CONTEXT_MAX_NODES && length < LINE_CONTEXT_MAX_LENGTH; visited += 1) {
+    let next: Node | null = current.nextSibling;
+    if (!next) {
+      const parent = current.parentNode;
+      if (!parent || parent === root || startsNewLine(parent)) break;
+      current = parent;
+      continue;
+    }
+    current = next;
+    if (isHiddenFromText(next)) continue;
+    if (startsNewLine(next)) break;
+    let reachedBlock = false;
+    for (let child = firstTextChild(next); child; child = firstTextChild(next)) {
+      next = child;
+      if (startsNewLine(next)) {
+        reachedBlock = true;
+        break;
+      }
+    }
+    if (reachedBlock) break;
+    current = next;
+    if (next.nodeType !== TEXT_NODE) continue;
+    const data = (next as Text).data;
+    const space = data.search(/\s/);
+    const onToken = space >= 0 ? data.slice(0, space) : data;
+    found.push(onToken);
+    length += onToken.length;
+    if (space >= 0) break;
+  }
+  return found.join("").slice(0, LINE_CONTEXT_MAX_LENGTH);
 }
 
 /**
@@ -521,11 +578,12 @@ function redactWorkContentText(text: string, parent: HTMLElement, root: Element)
       result = mergeMasks(text, result, maskCharacters(text.slice(0, keyBodyLength)) + text.slice(keyBodyLength));
     }
     const line = lineBefore(child, root);
-    if (!line.text) continue;
+    const after = /\s$/.test(text) ? "" : lineAfter(child, root);
+    if (!line.text && !after) continue;
     // Elsewhere a value runs on only inside the element it starts in.
     const continues = (offset: number) => preformatted
       || (line.parts.find((part) => offset < part.end)?.node.parentNode?.contains(child) ?? false);
-    result = mergeMasks(text, result, redactReplaySecrets(text, { before: line.text, continues }));
+    result = mergeMasks(text, result, redactReplaySecrets(text, { before: line.text, after, continues }));
   }
   return result;
 }
