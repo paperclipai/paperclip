@@ -3,13 +3,10 @@
 Audience: internal engineers and product contributors working on integrations.
 
 Start here when adding a provider:
-[Connection authoring runbook](./CONNECTOR-PLAYBOOK.md). It is the canonical
-agent tutorial from provider research and protocol classification through
-manifest generation, branding, secrets, deterministic tests, real-account
-proof, and PR submission.
+[Connection authoring playbook](./CONNECTOR-PLAYBOOK.md) (or invoke the [`create-connector`](../../.agents/skills/create-connector/SKILL.md) skill). It routes every new integration through primary-source research, a product alignment interview, and the matching implementation track ([Remote MCP](./tracks/remote-mcp.md), [REST Adapter](./tracks/rest-adapter.md), [Managed OAuth Suite](./tracks/managed-oauth-suite.md), [Connector Skills](./tracks/connector-skills.md), [Chat Channel](./tracks/chat-channel.md), or [Local/Aggregator](./tracks/local-and-aggregators.md)).
 
-Chat and email channels: [conversation-channel contract](./CONNECTOR-PLAYBOOK.md#chat-channel-connectors),
-[question inventory and quality bar](./CONNECTOR-PLAYBOOK.md#question-experience-inventory),
+Chat and email channels: [conversation-channel contract](./tracks/chat-channel.md),
+[question inventory and quality bar](./tracks/chat-channel.md#question-experience-inventory-q01q11),
 and [per-provider question coverage index](./CHAT-QUESTION-COVERAGE.md).
 
 Runtime authentication: [AI Connections](./AI-CONNECTIONS.md).
@@ -31,7 +28,7 @@ organization connections where no person signs in).
 
 Long-term memory: [Experimental memory connectors](./MEMORY.md).
 
-Provider notes: [AWS](./AWS.md), [Google Workspace](./GOOGLE-WORKSPACE.md),
+Provider notes: [Google Workspace](./GOOGLE-WORKSPACE.md),
 [Gmail](./GMAIL.md), [Asana](./ASANA.md), [Sentry](./SENTRY.md), [PostHog](./POSTHOG.md), [Braintrust](./BRAINTRUST.md), [Neon](./NEON.md), [Superagent](./SUPERAGENT.md), [Gauge](./GAUGE.md), [Ditto](./DITTO.md), [Circleback](./CIRCLEBACK.md),
 [1Password](./1PASSWORD.md), [Unikraft](./UNIKRAFT.md), [AgentMail](./AGENTMAIL.md), [Telem.AI](./TELEM.md), [iMessage Photon](./IMESSAGE-PHOTON.md),
 [Enterpret](./ENTERPRET.md), [Supabase](./SUPABASE.md), and
