@@ -1366,6 +1366,11 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
    components only add class names.
    ──────────────────────────────────────────────────────────────────────── */
 @media (prefers-reduced-motion: no-preference) {
+  .connect-account-dialog .onboarding-subscription-reveal {
+    animation: none;
+  }
+
+  .connect-account-dialog[data-state="open"],
   .onboarding-subscription-reveal {
     animation: tc-fade-rise var(--onboarding-motion-card-enter) ease-out;
   }
