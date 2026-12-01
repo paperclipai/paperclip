@@ -411,7 +411,9 @@ export function headlessQueuesEventsRoutes(
     });
     const target =
       typeof req.query.target === "string" ? req.query.target : undefined;
-    const items = await listSchedules(db, companyId, actor, { target });
+    const items = await listSchedules(db, companyId, actor, { target }, {
+      authActor: req.actor,
+    });
     res.json({ items });
   });
 
@@ -426,6 +428,7 @@ export function headlessQueuesEventsRoutes(
       companyId,
       actor,
       req.params.id as string,
+      { authActor: req.actor },
     );
     res.json(result);
   });
@@ -448,13 +451,20 @@ export function headlessQueuesEventsRoutes(
     res.on("close", onClose);
 
     try {
+      let resolvedCursor: string | undefined;
       const event = await waitForBoardEvent(db, companyId, actor, filters, {
         timeoutMs,
         signal: ac.signal,
         authActor: req.actor,
+        onResolvedCursor: (cursor) => {
+          resolvedCursor = cursor;
+        },
       });
       if (res.writableFinished || ac.signal.aborted) return;
       if (!event) {
+        if (resolvedCursor) {
+          res.setHeader("X-Paperclip-Cursor", resolvedCursor);
+        }
         res.status(204).end();
         return;
       }

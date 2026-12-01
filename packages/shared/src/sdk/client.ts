@@ -890,6 +890,7 @@ function createHandle(state: InternalClientState): PaperclipHandle {
         timeoutInput !== undefined ? parseDurationMs(timeoutInput) : 60_000;
       const deadline = Date.now() + Math.max(0, totalTimeoutMs);
       const SERVER_MAX_WAIT_MS = 120_000;
+      let currentAfter = filters.after;
 
       while (true) {
         if (opts?.signal?.aborted) {
@@ -902,6 +903,9 @@ function createHandle(state: InternalClientState): PaperclipHandle {
             ? 0
             : Math.min(Math.max(1, remainingMs), SERVER_MAX_WAIT_MS);
         const hopParams = new URLSearchParams(params);
+        if (currentAfter) {
+          hopParams.set("after", currentAfter);
+        }
         hopParams.set("timeoutMs", String(hopMs));
 
         const res = await requestRaw(
@@ -913,6 +917,10 @@ function createHandle(state: InternalClientState): PaperclipHandle {
         );
         if (res.status !== 204) {
           return (await res.json()) as BoardEventView;
+        }
+        const nextCursor = res.headers.get("x-paperclip-cursor")?.trim();
+        if (!currentAfter && nextCursor) {
+          currentAfter = nextCursor;
         }
         if (totalTimeoutMs <= 0 || Date.now() >= deadline) {
           return null;

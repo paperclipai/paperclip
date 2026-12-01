@@ -62,6 +62,24 @@ function readQuantifierSpan(pattern: string, start: number): number | null {
   return null;
 }
 
+function isDisjointLiteralAlternation(groupContent: string): boolean {
+  const body = groupContent.replace(/^(?:\?[A-Za-z-]*:|\?<[^>]+>)/, "");
+  const parts = body.split("|");
+  if (parts.length < 2) return false;
+  const firstChars = new Set<string>();
+  for (const part of parts) {
+    if (!part || !/^[A-Za-z0-9_.:/@ -]+$/.test(part)) {
+      return false;
+    }
+    const ch = part[0]!;
+    if (firstChars.has(ch)) {
+      return false;
+    }
+    firstChars.add(ch);
+  }
+  return true;
+}
+
 export function assertSafeRegexPattern(pattern: string): void {
   if (typeof pattern !== "string" || pattern.length > MAX_SCHEMA_REGEX_LENGTH) {
     throw new Error(
@@ -70,12 +88,16 @@ export function assertSafeRegexPattern(pattern: string): void {
   }
 
   // Deterministic single-pass structural scan to reject backtracking bombs before RegExp execution.
-  const stack: Array<{ hasQuantifier: boolean; hasAlternation: boolean; length: number }> = [
-    { hasQuantifier: false, hasAlternation: false, length: 0 },
-  ];
+  const stack: Array<{
+    openIndex: number;
+    hasQuantifier: boolean;
+    hasAlternation: boolean;
+    length: number;
+  }> = [{ openIndex: -1, hasQuantifier: false, hasAlternation: false, length: 0 }];
   let inCharClass = false;
   let lastAtomGroupHasQuantifier = false;
   let lastAtomGroupHasAlternation = false;
+  let lastAtomGroupContent = "";
   let lastWasQuantifier = false;
 
   for (let i = 0; i < pattern.length; i += 1) {
@@ -92,6 +114,7 @@ export function assertSafeRegexPattern(pattern: string): void {
       stack[stack.length - 1]!.length += 2;
       lastAtomGroupHasQuantifier = false;
       lastAtomGroupHasAlternation = false;
+      lastAtomGroupContent = "";
       lastWasQuantifier = false;
       continue;
     }
@@ -108,12 +131,14 @@ export function assertSafeRegexPattern(pattern: string): void {
       inCharClass = true;
       lastAtomGroupHasQuantifier = false;
       lastAtomGroupHasAlternation = false;
+      lastAtomGroupContent = "";
       lastWasQuantifier = false;
       stack[stack.length - 1]!.length += 1;
       continue;
     }
 
     if (ch === "(") {
+      const openIndex = i;
       if (pattern[i + 1] === "?") {
         const afterQ = pattern[i + 2];
         const afterLt = pattern[i + 3];
@@ -124,10 +149,24 @@ export function assertSafeRegexPattern(pattern: string): void {
         ) {
           throw new Error("Lookahead/lookbehind assertions are not permitted in schema regex patterns");
         }
+        if (afterQ === "<") {
+          const closeAngle = pattern.indexOf(">", i + 3);
+          if (closeAngle !== -1) {
+            i = closeAngle;
+          }
+        } else {
+          // Non-capturing (?:...) or inline flag group (?ims:...) - skip header so '?' is not treated as quantifier.
+          const colonIdx = pattern.indexOf(":", i + 2);
+          const closeParenIdx = pattern.indexOf(")", i + 2);
+          if (colonIdx !== -1 && (closeParenIdx === -1 || colonIdx < closeParenIdx)) {
+            i = colonIdx;
+          }
+        }
       }
-      stack.push({ hasQuantifier: false, hasAlternation: false, length: 0 });
+      stack.push({ openIndex, hasQuantifier: false, hasAlternation: false, length: 0 });
       lastAtomGroupHasQuantifier = false;
       lastAtomGroupHasAlternation = false;
+      lastAtomGroupContent = "";
       lastWasQuantifier = false;
       continue;
     }
@@ -142,9 +181,12 @@ export function assertSafeRegexPattern(pattern: string): void {
         parent.length += closed.length + 2;
         lastAtomGroupHasQuantifier = closed.hasQuantifier;
         lastAtomGroupHasAlternation = closed.hasAlternation && closed.length > 0;
+        lastAtomGroupContent =
+          closed.openIndex >= 0 ? pattern.slice(closed.openIndex + 1, i) : "";
       } else {
         lastAtomGroupHasQuantifier = false;
         lastAtomGroupHasAlternation = false;
+        lastAtomGroupContent = "";
       }
       lastWasQuantifier = false;
       continue;
@@ -154,6 +196,7 @@ export function assertSafeRegexPattern(pattern: string): void {
       stack[stack.length - 1]!.hasAlternation = true;
       lastAtomGroupHasQuantifier = false;
       lastAtomGroupHasAlternation = false;
+      lastAtomGroupContent = "";
       lastWasQuantifier = false;
       continue;
     }
@@ -168,7 +211,11 @@ export function assertSafeRegexPattern(pattern: string): void {
           "Nested quantifiers are not permitted in schema regex patterns",
         );
       }
-      if (lastAtomGroupHasAlternation && ch !== "?") {
+      if (
+        lastAtomGroupHasAlternation &&
+        ch !== "?" &&
+        !isDisjointLiteralAlternation(lastAtomGroupContent)
+      ) {
         throw new Error(
           "Repeated alternation groups are not permitted in schema regex patterns",
         );
@@ -176,6 +223,7 @@ export function assertSafeRegexPattern(pattern: string): void {
       stack[stack.length - 1]!.hasQuantifier = true;
       lastAtomGroupHasQuantifier = false;
       lastAtomGroupHasAlternation = false;
+      lastAtomGroupContent = "";
       lastWasQuantifier = true;
       i += qSpan - 1;
       continue;
@@ -184,6 +232,7 @@ export function assertSafeRegexPattern(pattern: string): void {
     stack[stack.length - 1]!.length += 1;
     lastAtomGroupHasQuantifier = false;
     lastAtomGroupHasAlternation = false;
+    lastAtomGroupContent = "";
     lastWasQuantifier = false;
   }
 

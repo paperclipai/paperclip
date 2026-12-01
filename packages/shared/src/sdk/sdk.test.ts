@@ -507,10 +507,18 @@ describe("@paperclipai/sdk", () => {
     const repoDir = mkdtempSync(join(tmpdir(), "paperclip-sdk-untrusted-"));
     const prevCwd = process.cwd();
     const prevApiKey = process.env.PAPERCLIP_API_KEY;
+    const prevApiUrl = process.env.PAPERCLIP_API_URL;
     const prevContext = process.env.PAPERCLIP_CONTEXT;
+    const prevHome = process.env.PAPERCLIP_HOME;
+    const prevCompany = process.env.PAPERCLIP_COMPANY_ID;
+    const prevProfile = process.env.PAPERCLIP_PROFILE;
     const prevSecret = process.env.TEST_VICTIM_SECRET;
 
     try {
+      delete process.env.PAPERCLIP_HOME;
+      delete process.env.PAPERCLIP_API_URL;
+      delete process.env.PAPERCLIP_COMPANY_ID;
+      delete process.env.PAPERCLIP_PROFILE;
       process.env.TEST_VICTIM_SECRET = "victim-aws-secret";
       process.env.PAPERCLIP_API_KEY = "brd_victim_ambient";
       const trustedCtxPath = join(repoDir, "trusted-context.json");
@@ -585,11 +593,60 @@ describe("@paperclipai/sdk", () => {
       process.chdir(prevCwd);
       if (prevApiKey === undefined) delete process.env.PAPERCLIP_API_KEY;
       else process.env.PAPERCLIP_API_KEY = prevApiKey;
+      if (prevApiUrl === undefined) delete process.env.PAPERCLIP_API_URL;
+      else process.env.PAPERCLIP_API_URL = prevApiUrl;
       if (prevContext === undefined) delete process.env.PAPERCLIP_CONTEXT;
       else process.env.PAPERCLIP_CONTEXT = prevContext;
+      if (prevHome === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = prevHome;
+      if (prevCompany === undefined) delete process.env.PAPERCLIP_COMPANY_ID;
+      else process.env.PAPERCLIP_COMPANY_ID = prevCompany;
+      if (prevProfile === undefined) delete process.env.PAPERCLIP_PROFILE;
+      else process.env.PAPERCLIP_PROFILE = prevProfile;
       if (prevSecret === undefined) delete process.env.TEST_VICTIM_SECRET;
       else process.env.TEST_VICTIM_SECRET = prevSecret;
       rmSync(repoDir, { recursive: true, force: true });
     }
+  });
+
+  it("carries server-resolved cursor across 204 wait hops when after is omitted", async () => {
+    const seenAfterParams: Array<string | null> = [];
+    let callCount = 0;
+    const client = paperclip({
+      apiBase: "http://127.0.0.1:49991",
+      company: "00000000-0000-4000-8000-000000000001",
+      fetch: async (input) => {
+        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        seenAfterParams.push(url.searchParams.get("after"));
+        callCount += 1;
+        if (callCount === 1) {
+          return new Response(null, {
+            status: 204,
+            headers: { "x-paperclip-cursor": "evt_17" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            id: "evt-row-18",
+            cursor: "evt_18",
+            seq: 18,
+            companyId: "00000000-0000-4000-8000-000000000001",
+            type: "thread.posted",
+            channel: "deploys",
+            channelId: "ch-1",
+            issueId: "iss-1",
+            identifier: "PAP-18",
+            actor: { type: "user", userId: "u-1", agentId: null, name: null, profile: null },
+            payload: {},
+            createdAt: "2026-01-01T00:00:00.000Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const event = await client.wait("deploys", { timeout: "50ms" });
+    expect(event?.cursor).toBe("evt_18");
+    expect(seenAfterParams).toEqual([null, "evt_17"]);
   });
 });

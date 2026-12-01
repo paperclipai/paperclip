@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
-import { createServer, type Server as HttpServer } from "node:http";
+import { createServer, type IncomingMessage, type Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -422,16 +422,41 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
 
     // `pc wait` WITHOUT --after ignores historical `posted` in #deploys and blocks for the next new event!
     const livePoster = paperclip({ apiBase, homeDir: tempHomeDir }).as("cron-bot");
-    const delayedPostTimer = setTimeout(() => {
-      void livePoster.post("deploys", "Scheduled live ping");
-    }, 1_400);
+    let waitRequestSeen = false;
+    let notifyWaitRequest: (() => void) | null = null;
+    const waitRequestArrived = new Promise<void>((resolve) => {
+      notifyWaitRequest = resolve;
+    });
+    const onServerRequest = (req: IncomingMessage) => {
+      if (!waitRequestSeen && req.url?.includes("/events/wait")) {
+        waitRequestSeen = true;
+        notifyWaitRequest?.();
+      }
+    };
+    server.on("request", onServerRequest);
+    let postInterval: ReturnType<typeof setInterval> | null = null;
     let waitedPing: { identifier: string | null; actor: { profile: string | null } };
     try {
-      waitedPing = JSON.parse(
-        await runCli(["wait", "deploys", "--event", "thread.posted", "--timeout", "6s", "--json"]),
-      ) as { identifier: string | null; actor: { profile: string | null } };
+      const waitPromise = runCli([
+        "wait",
+        "deploys",
+        "--event",
+        "thread.posted",
+        "--timeout",
+        "15s",
+        "--json",
+      ]);
+      await waitRequestArrived;
+      postInterval = setInterval(() => {
+        void livePoster.post("deploys", "Scheduled live ping");
+      }, 250);
+      waitedPing = JSON.parse(await waitPromise) as {
+        identifier: string | null;
+        actor: { profile: string | null };
+      };
     } finally {
-      clearTimeout(delayedPostTimer);
+      server.off("request", onServerRequest);
+      if (postInterval) clearInterval(postInterval);
     }
     expect(waitedPing.actor.profile).toBe("cron-bot");
     expect(waitedPing.identifier).not.toBe(posted.identifier);

@@ -20,12 +20,14 @@ import {
   companyMemberships,
   companySchemas,
   createDb,
+  issueAccessGrants,
   issueComments,
   issueRelations,
   issues,
   issueThreadInteractions,
   issueTreeHolds,
   issueWorkProducts,
+  projectAccessMembers,
   projects,
   reconcileDatabaseWork,
   scheduledBoardPosts,
@@ -1227,6 +1229,90 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
       await reader.cancel();
       const text = Buffer.from(firstChunk.value ?? []).toString("utf8");
       expect(text).not.toContain("Secret Project Title Leak Test");
+
+      // 4. listSchedules & cancelSchedule hide/deny private-issue schedules from non-granted company members
+      const memberId = randomUUID();
+      await db.insert(authUsers).values({
+        id: memberId,
+        name: "Priv NonMember",
+        email: `${memberId}@example.test`,
+        emailVerified: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      await db.insert(companyMemberships).values({
+        companyId: company.id,
+        principalType: "user",
+        principalId: memberId,
+        status: "active",
+        membershipRole: "member",
+      });
+      await db
+        .update(issues)
+        .set({ privacyRootIssueId: privIssue.id })
+        .where(eq(issues.id, privIssue.id));
+      await db.insert(projectAccessMembers).values({
+        companyId: company.id,
+        projectId: privProject!.id,
+        subjectType: "user",
+        subjectId: ownerId,
+      });
+      await db.insert(issueAccessGrants).values({
+        issueId: privIssue.id,
+        subjectType: "user",
+        subjectId: ownerId,
+        source: "explicit",
+      });
+
+      const ownerSchedRes = await fetch(
+        `${authBase}/api/companies/${company.id}/schedules`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-test-user-id": ownerId },
+          body: JSON.stringify({
+            target: privIssue.identifier,
+            message: "Confidential schedule ping",
+            in: "10m",
+            post: false,
+          }),
+        },
+      );
+      expect(ownerSchedRes.status).toBe(201);
+      const ownerSched = (await ownerSchedRes.json()) as ScheduleView;
+
+      const memberListAll = await fetch(
+        `${authBase}/api/companies/${company.id}/schedules`,
+        { headers: { "x-test-user-id": memberId } },
+      );
+      expect(memberListAll.status).toBe(200);
+      const memberListBody = (await memberListAll.json()) as { items: ScheduleView[] };
+      expect(memberListBody.items.some((s) => s.id === ownerSched.id)).toBe(false);
+
+      const memberListTarget = await fetch(
+        `${authBase}/api/companies/${company.id}/schedules?target=${encodeURIComponent(privIssue.identifier!)}`,
+        { headers: { "x-test-user-id": memberId } },
+      );
+      expect(memberListTarget.status).toBe(404);
+
+      const memberCancel = await fetch(
+        `${authBase}/api/companies/${company.id}/schedules/${ownerSched.id}`,
+        { method: "DELETE", headers: { "x-test-user-id": memberId } },
+      );
+      expect(memberCancel.status).toBe(404);
+
+      const ownerList = await fetch(
+        `${authBase}/api/companies/${company.id}/schedules?target=${encodeURIComponent(privIssue.identifier!)}`,
+        { headers: { "x-test-user-id": ownerId } },
+      );
+      expect(ownerList.status).toBe(200);
+      const ownerListBody = (await ownerList.json()) as { items: ScheduleView[] };
+      expect(ownerListBody.items.some((s) => s.id === ownerSched.id)).toBe(true);
+
+      const ownerCancel = await fetch(
+        `${authBase}/api/companies/${company.id}/schedules/${ownerSched.id}`,
+        { method: "DELETE", headers: { "x-test-user-id": ownerId } },
+      );
+      expect(ownerCancel.status).toBe(200);
     } finally {
       await new Promise<void>((resolve) => authSrv.close(() => resolve()));
     }

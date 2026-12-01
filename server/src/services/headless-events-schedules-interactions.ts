@@ -54,6 +54,7 @@ import { ensureChannel } from "./headless-channels.js";
 import { heartbeatService } from "./heartbeat.js";
 import { logger } from "../middleware/logger.js";
 import {
+  allowsUnchanneledScope,
   appendBoardEvent,
   assertChannelAccess,
   buildAuthActorFromHeadless,
@@ -1595,6 +1596,7 @@ export async function waitForBoardEvent(
     timeoutMs?: number;
     signal?: AbortSignal;
     authActor?: AuthorizationActor;
+    onResolvedCursor?: (cursor: string) => void;
   } = {},
 ): Promise<BoardEventView | null> {
   const parsed = parseBoardEventFilters(filters);
@@ -1639,6 +1641,7 @@ export async function waitForBoardEvent(
 
   try {
     if (parsed.hasExplicitAfter) {
+      opts.onResolvedCursor?.(formatEventCursor(parsed.afterSeq));
       const existing = await queryBoardEventsAfter(db, companyId, actor, parsed, {
         limit: 1,
         authActor: effectiveAuthActor,
@@ -1648,6 +1651,7 @@ export async function waitForBoardEvent(
       }
     } else {
       parsed.afterSeq = await getCurrentCompanyMaxEventSeq(db, companyId);
+      opts.onResolvedCursor?.(formatEventCursor(parsed.afterSeq));
     }
 
     // Drain any events buffered during the initial query while keeping
@@ -1846,14 +1850,37 @@ export async function listSchedules(
   companyId: string,
   actor: HeadlessActorContext,
   filters: { target?: string } = {},
+  opts: { authActor?: AuthorizationActor } = {},
 ): Promise<ScheduleView[]> {
   enforceHeadlessScopes(actor, { action: "schedules.read" });
+  const effectiveAuthActor = opts.authActor ?? buildAuthActorFromHeadless(actor);
+  const readCondition = await issueReadSqlCondition(db, effectiveAuthActor);
 
   const conditions = [eq(scheduledBoardPosts.companyId, companyId)];
   if (filters.target?.trim()) {
     const trimmed = filters.target.trim();
     if (isIssueReferenceTarget(trimmed)) {
       const issue = await resolveIssueByIdOrIdentifier(db, trimmed, companyId);
+      const [readable] = await db
+        .select({ id: issues.id })
+        .from(issues)
+        .where(and(eq(issues.id, issue.id), readCondition))
+        .limit(1);
+      if (!readable) {
+        throw notFound(`Issue '${trimmed}' not found`);
+      }
+      if (issue.channelId) {
+        const [ch] = await db
+          .select()
+          .from(channels)
+          .where(eq(channels.id, issue.channelId))
+          .limit(1);
+        if (ch) {
+          await assertChannelAccess(db, ch, actor);
+        }
+      } else if (!allowsUnchanneledScope(actor)) {
+        throw notFound(`Issue '${trimmed}' not found`);
+      }
       conditions.push(eq(scheduledBoardPosts.issueId, issue.id));
     } else {
       const path = normalizeChannelPath(trimmed, {
@@ -1869,10 +1896,33 @@ export async function listSchedules(
     .where(and(...conditions))
     .orderBy(asc(scheduledBoardPosts.nextRunAt));
 
-  const channelIds = Array.from(
+  const issueIds = Array.from(
     new Set(
-      rows.map((r) => r.channelId).filter((id): id is string => Boolean(id)),
+      rows.map((r) => r.issueId).filter((id): id is string => Boolean(id)),
     ),
+  );
+  const readableIssueRows =
+    issueIds.length > 0
+      ? await db
+          .select({ id: issues.id, channelId: issues.channelId })
+          .from(issues)
+          .where(
+            and(
+              eq(issues.companyId, companyId),
+              inArray(issues.id, issueIds),
+              readCondition,
+            ),
+          )
+      : [];
+  const readableIssueMap = new Map(readableIssueRows.map((i) => [i.id, i]));
+
+  const channelIds = Array.from(
+    new Set([
+      ...rows.map((r) => r.channelId).filter((id): id is string => Boolean(id)),
+      ...readableIssueRows
+        .map((i) => i.channelId)
+        .filter((id): id is string => Boolean(id)),
+    ]),
   );
   const channelRows =
     channelIds.length > 0
@@ -1887,9 +1937,20 @@ export async function listSchedules(
   for (const row of rows) {
     if (row.channelId) {
       const ch = channelMap.get(row.channelId);
-      if (ch) {
-        if (!isChannelAllowedByScopes(actor, ch.path)) continue;
-        if (!(await canAccessChannel(db, ch, actor))) continue;
+      if (!ch) continue;
+      if (!isChannelAllowedByScopes(actor, ch.path)) continue;
+      if (!(await canAccessChannel(db, ch, actor))) continue;
+    }
+    if (row.issueId) {
+      const targetIssue = readableIssueMap.get(row.issueId);
+      if (!targetIssue) continue;
+      if (targetIssue.channelId) {
+        const issueChannel = channelMap.get(targetIssue.channelId);
+        if (!issueChannel) continue;
+        if (!isChannelAllowedByScopes(actor, issueChannel.path)) continue;
+        if (!(await canAccessChannel(db, issueChannel, actor))) continue;
+      } else if (!allowsUnchanneledScope(actor)) {
+        continue;
       }
     }
     visible.push(serializeScheduleRow(row));
@@ -1903,8 +1964,10 @@ export async function cancelSchedule(
   companyId: string,
   actor: HeadlessActorContext,
   scheduleId: string,
+  opts: { authActor?: AuthorizationActor } = {},
 ): Promise<{ cancelled: boolean }> {
   enforceHeadlessScopes(actor, { action: "schedules.cancel" });
+  const effectiveAuthActor = opts.authActor ?? buildAuthActorFromHeadless(actor);
 
   await db.transaction(async (tx) => {
     const [row] = await tx
@@ -1924,8 +1987,42 @@ export async function cancelSchedule(
         .select()
         .from(channels)
         .where(eq(channels.id, row.channelId));
-      if (ch) {
+      if (!ch) {
+        throw notFound("Schedule not found");
+      }
+      await assertChannelAccess(tx, ch, actor);
+    }
+    if (row.issueId) {
+      const readCondition = await issueReadSqlCondition(
+        tx as unknown as Db,
+        effectiveAuthActor,
+      );
+      const [readableIssue] = await tx
+        .select({ id: issues.id, channelId: issues.channelId })
+        .from(issues)
+        .where(
+          and(
+            eq(issues.id, row.issueId),
+            eq(issues.companyId, companyId),
+            readCondition,
+          ),
+        )
+        .limit(1);
+      if (!readableIssue) {
+        throw notFound("Schedule not found");
+      }
+      if (readableIssue.channelId) {
+        const [ch] = await tx
+          .select()
+          .from(channels)
+          .where(eq(channels.id, readableIssue.channelId))
+          .limit(1);
+        if (!ch) {
+          throw notFound("Schedule not found");
+        }
         await assertChannelAccess(tx, ch, actor);
+      } else if (!allowsUnchanneledScope(actor)) {
+        throw notFound("Schedule not found");
       }
     }
 

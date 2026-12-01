@@ -303,8 +303,13 @@ describe("headless contracts", () => {
   it("rejects catastrophic or overly complex regex patterns in JSON schemas", () => {
     expect(() => assertSafeRegexPattern("^[a-z0-9_-]+$")).not.toThrow();
     expect(() => assertSafeRegexPattern("^(foo|bar)?$")).not.toThrow();
+    expect(() => assertSafeRegexPattern("^(?:ab)+$")).not.toThrow();
+    expect(() => assertSafeRegexPattern("^(red|blue)+$")).not.toThrow();
+    expect(() => assertSafeRegexPattern("(?<kind>foo|bar)*")).not.toThrow();
     expect(() => assertSafeRegexPattern("^(a+)+$")).toThrow();
-    expect(() => assertSafeRegexPattern("(foo|bar)+")).toThrow();
+    expect(() => assertSafeRegexPattern("(a|a)+")).toThrow();
+    expect(() => assertSafeRegexPattern("(ab|ac)+")).toThrow();
+    expect(() => assertSafeRegexPattern("(|a)+")).toThrow();
     expect(() => assertSafeRegexPattern("(a)\\1+")).toThrow();
     expect(() => assertSafeRegexPattern("(?=a)a")).toThrow();
 
