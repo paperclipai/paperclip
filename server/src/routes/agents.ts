@@ -9,6 +9,7 @@ import { latestFailedRunsByAgent } from "@paperclipai/shared";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import { assertOutsideEmailSwitchChange } from "../services/email-outside-recipients.js";
 import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionManagementService, continuingConnectionManagement } from "../services/connection-management.js";
@@ -5182,6 +5183,7 @@ export function agentRoutes(
       // Hiring authority is granted only by an actor that holds it. A CEO the
       // board denied hiring must not restore it for itself or pass it to
       // another agent to hire through.
+      assertOutsideEmailSwitchChange(existing.permissions, req.body, true);
       const savedCanCreateAgents = normalizeAgentPermissions(existing.permissions, { role: existing.role }).canCreateAgents;
       if (typeof req.body.canCreateAgents === "boolean" && req.body.canCreateAgents !== savedCanCreateAgents) {
         await assertCanCreateAgentsForCompany(req, existing.companyId, { hiring: true });
@@ -5239,6 +5241,7 @@ export function agentRoutes(
         canCreateSkills: agent.permissions?.canCreateSkills ?? true,
         canAssignTasks: effectiveCanAssignTasks,
         trustPreset: agent.permissions?.trustPreset ?? "standard",
+        canEmailOutsideCompany: agent.permissions?.canEmailOutsideCompany === true,
       },
     });
 

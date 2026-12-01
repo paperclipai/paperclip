@@ -88,6 +88,7 @@ export interface AgentPermissionUpdate {
   canAssignTasks: boolean;
   trustPreset?: AgentPermissions["trustPreset"];
   authorizationPolicy?: AgentPermissions["authorizationPolicy"];
+  canEmailOutsideCompany?: boolean;
 }
 
 export interface AgentWakeRequest {
