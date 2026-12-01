@@ -11,7 +11,7 @@ import {
   ActorProfileIdentity,
   CommentKvLabelsBar,
   resolveActorProfileAttribution,
-} from "./HeadlessCommentMeta";
+} from "./CommentStructuredMeta";
 import { MarkdownBody } from "./MarkdownBody";
 import {
   getUnfencedSchemaBlocks,
@@ -234,7 +234,7 @@ describe("SchemaBlockCard and MarkdownBody schema fences", () => {
   });
 });
 
-describe("Headless comment attribution and kv_labels chips", () => {
+describe("Comment profile attribution and key-value chips", () => {
   it("renders --as profile attribution (delegated user vs local-board) and comment kv_labels chips", async () => {
     const userLabelMap = new Map([["user-julian", "julian"]]);
     const delegated = resolveActorProfileAttribution({

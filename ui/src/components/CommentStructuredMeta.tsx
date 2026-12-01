@@ -20,7 +20,7 @@ export interface ResolvedActorProfileAttribution {
 }
 
 /**
- * Resolves `--as <profile>` comment attribution so headless profile comments
+ * Resolves `--as <profile>` comment attribution so profile-attributed comments
  * render `<actorProfile> via <user>` (delegated human session) or
  * `<actorProfile>` + `profile` pill (`local-board` / unauthenticated local mode)
  * instead of `local-board`, `You`, or `User`.

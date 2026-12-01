@@ -46,7 +46,7 @@ import {
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { TaskChatSystemNotice } from "./TaskChatSystemNotice";
 import { RunFileCardsContext } from "./RunFileCardsContext";
-import { ActorProfileIdentity, CommentKvLabelsBar } from "../HeadlessCommentMeta";
+import { ActorProfileIdentity, CommentKvLabelsBar } from "../CommentStructuredMeta";
 import { StandaloneSchemaBlockList } from "../SchemaBlockCard";
 import type { TaskChatMessageItem } from "./task-chat-model";
 import { safeNavigableUrl } from "@/lib/safe-url";

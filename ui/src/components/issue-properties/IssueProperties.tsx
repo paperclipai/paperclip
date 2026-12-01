@@ -109,13 +109,13 @@ import {
 } from "../WorkspaceRuntimeControls";
 import { ExternalObjectRows } from "./external-object-rows";
 import {
-  HeadlessChannelScopeRows,
-  HeadlessCreatorAttributionRow,
+  IssueChannelRow,
   IssueClaimLeaseRow,
   IssueKvLabelsRow,
+  IssueProfileAttributionRow,
   IssueResultSchemaRow,
   type KvLabelMutationPayload,
-} from "./headless-rows";
+} from "./structured-task-rows";
 import {
   asRecord,
   compactRecord,
@@ -2492,7 +2492,7 @@ export function IssueProperties({
           {labelsContent}
         </PropertyPicker>
 
-        <HeadlessChannelScopeRows issue={issue} />
+        <IssueChannelRow issue={issue} />
 
         <IssueKvLabelsRow
           issue={issue}
@@ -2991,7 +2991,7 @@ export function IssueProperties({
 
       <PropertySection title="About" streamlined={streamlinedPropertiesEnabled}>
         {issue.createdByProfile?.trim() && !issue.createdByAgentId ? (
-          <HeadlessCreatorAttributionRow
+          <IssueProfileAttributionRow
             createdByProfile={issue.createdByProfile}
             createdByUserId={issue.createdByUserId}
             resolvedHumanLabel={creatorUserLabel ?? originatingUserProfile?.label ?? null}

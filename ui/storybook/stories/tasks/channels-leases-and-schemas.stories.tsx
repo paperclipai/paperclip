@@ -103,7 +103,7 @@ function applyStoryKvMutation(
 function makeStoryIssue(overrides: Partial<Issue>): Issue {
   return {
     ...baseTemplateIssue,
-    id: "issue-headless-story",
+    id: "issue-structured-story",
     companyId: STORY_COMPANY_ID,
     identifier: "PAP-408",
     issueNumber: 408,
@@ -135,7 +135,7 @@ function ChannelTaskPropertiesActiveLeaseScene() {
   const queryClient = useQueryClient();
   const [issue, setIssue] = useState<Issue>(() =>
     makeStoryIssue({
-      id: "issue-headless-active-lease",
+      id: "issue-channel-active-lease",
       identifier: "PAP-412",
       title: "Fix session cookie SameSite attribute on token refresh",
       scope: "channel",
@@ -189,11 +189,11 @@ function ChannelTaskPropertiesActiveLeaseScene() {
             </Badge>
           </div>
           <p className="text-xs text-muted-foreground">
-            Click any <code className="font-mono">key=value</code> pill in the properties panel to edit its value, click <code className="font-mono">×</code> to remove, or click <code className="font-mono">+ Add</code> to append a new label via CAS mutation.
+            Click any <code className="font-mono">key=value</code> pill in the properties panel to edit its value, click <code className="font-mono">×</code> to remove, or click <code className="font-mono">+ Add</code> to append a new key-value via CAS mutation.
           </p>
           <div className="rounded-sm border border-border bg-background p-3">
             <div className="mb-1.5 text-xs font-medium text-muted-foreground">
-              Live kv_labels state
+              Live key-values state
             </div>
             <pre className="font-mono text-xs text-foreground">
               {JSON.stringify(issue.kvLabels ?? {}, null, 2)}
@@ -205,11 +205,11 @@ function ChannelTaskPropertiesActiveLeaseScene() {
   );
 }
 
-function ExpiredLeaseAndAgentScopePropertiesScene() {
+function ExpiredLeasePropertiesScene() {
   const queryClient = useQueryClient();
-  const [issue, setIssue] = useState<Issue>(() =>
+  const [expiredIssue, setExpiredIssue] = useState<Issue>(() =>
     makeStoryIssue({
-      id: "issue-headless-expired-lease",
+      id: "issue-expired-lease",
       identifier: "PAP-419",
       title: "Audit stale OAuth refresh grants in worker pool",
       status: "todo",
@@ -232,27 +232,77 @@ function ExpiredLeaseAndAgentScopePropertiesScene() {
     }),
   );
 
-  seedIssueSupportQueries(queryClient, issue);
+  const [standardIssue, setStandardIssue] = useState<Issue>(() =>
+    makeStoryIssue({
+      id: "issue-standard-unset",
+      identifier: "PAP-420",
+      title: "Standard board task with unset channel, key-values, lease, and schema",
+      status: "todo",
+      displayStatus: "todo",
+      scope: "board",
+      channelId: null,
+      channelPath: null,
+      createdByUserId: "user-ada",
+      createdByProfile: null,
+      kvLabels: {},
+      resultSchemaRef: null,
+      claimEpoch: 0,
+      claimAttemptCount: 0,
+      claimHolderProfile: null,
+      claimHolderAgentId: null,
+      claimHolderUserId: null,
+      claimLeasedAt: null,
+      claimLeaseExpiresAt: null,
+    }),
+  );
+
+  seedIssueSupportQueries(queryClient, expiredIssue);
+  seedIssueSupportQueries(queryClient, standardIssue);
 
   return (
     <div className="min-h-screen bg-background p-6 text-foreground">
-      <div className="mx-auto flex max-w-3xl flex-col gap-6 md:flex-row md:items-start">
-        <div className="w-80 shrink-0 rounded-md border border-border bg-card p-4">
-          <IssueProperties
-            issue={issue}
-            onUpdate={(patch) => setIssue((prev) => ({ ...prev, ...(patch as Partial<Issue>) }))}
-            sidePanelContentOnly
-            contextUsage={null}
-            leaseNowMs={FIXED_LEASE_NOW_MS}
-            canEditKvLabels={false}
-          />
+      <div className="mx-auto grid max-w-5xl grid-cols-1 gap-6 md:grid-cols-2 md:items-start">
+        <div className="space-y-3">
+          <div className="rounded-md border border-border bg-muted/20 p-3">
+            <div className="font-mono text-xs text-muted-foreground">{expiredIssue.identifier}</div>
+            <h2 className="text-sm font-semibold text-foreground">{expiredIssue.title}</h2>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Expired claim lease (<code className="font-mono">attempt 3</code>), read-only key-values, <code className="font-mono">finding@1</code> result schema, and profile attribution (<code className="font-mono">triage-bot (profile)</code>) — <code className="font-mono">Channel</code> is omitted because <code className="font-mono">channelPath</code> is unset.
+            </p>
+          </div>
+          <div className="w-80 rounded-md border border-border bg-card p-4">
+            <IssueProperties
+              issue={expiredIssue}
+              onUpdate={(patch) =>
+                setExpiredIssue((prev) => ({ ...prev, ...(patch as Partial<Issue>) }))
+              }
+              sidePanelContentOnly
+              contextUsage={null}
+              leaseNowMs={FIXED_LEASE_NOW_MS}
+              canEditKvLabels={false}
+            />
+          </div>
         </div>
-        <div className="min-w-0 flex-1 space-y-2 rounded-md border border-border bg-muted/20 p-4">
-          <div className="font-mono text-xs text-muted-foreground">{issue.identifier}</div>
-          <h2 className="text-base font-semibold text-foreground">{issue.title}</h2>
-          <p className="text-xs text-muted-foreground">
-            Shows an expired worker claim lease (<code className="font-mono">attempt 3</code>), <code className="font-mono">agent</code> task scope without a channel, read-only <code className="font-mono">kv_labels</code>, and ephemeral local profile creator attribution (<code className="font-mono">triage-bot (profile)</code>).
-          </p>
+
+        <div className="space-y-3">
+          <div className="rounded-md border border-border bg-muted/20 p-3">
+            <div className="font-mono text-xs text-muted-foreground">{standardIssue.identifier}</div>
+            <h2 className="text-sm font-semibold text-foreground">{standardIssue.title}</h2>
+            <p className="mt-1 text-xs text-muted-foreground">
+              When <code className="font-mono">Channel</code>, <code className="font-mono">Key-values</code>, <code className="font-mono">Lease</code>, and <code className="font-mono">Result schema</code> are unset, none of those rows appear in the properties panel.
+            </p>
+          </div>
+          <div className="w-80 rounded-md border border-border bg-card p-4">
+            <IssueProperties
+              issue={standardIssue}
+              onUpdate={(patch) =>
+                setStandardIssue((prev) => ({ ...prev, ...(patch as Partial<Issue>) }))
+              }
+              sidePanelContentOnly
+              contextUsage={null}
+              leaseNowMs={FIXED_LEASE_NOW_MS}
+            />
+          </div>
         </div>
       </div>
     </div>
@@ -279,15 +329,15 @@ const SCHEMA_GALLERY_MARKDOWN = `### Security finding (\`finding@1\`)
 {
   "passed": false,
   "total": 48,
+  "passedCount": 46,
   "failed": 1,
-  "skipped": 2,
+  "skipped": 1,
   "durationMs": 2840,
   "command": "pnpm --filter @paperclipai/server test auth-refresh",
-  "summary": "45 passed, 1 failed, 2 skipped in auth-refresh.test.ts",
   "failures": [
     {
-      "name": "rotates refresh cookie with SameSite=Lax",
-      "message": "Expected Set-Cookie header to include SameSite=Lax, received None"
+      "name": "rotates refresh token with SameSite=Lax on subdomain",
+      "message": "Expected Set-Cookie header to include SameSite=Lax"
     }
   ]
 }
@@ -382,7 +432,7 @@ const END_TO_END_DESCRIPTION = `Investigate refresh-cookie rotation on \`#build/
 - Verify \`SameSite=Lax\` and \`HttpOnly\` flags on token rotation
 - Run the focused \`auth-refresh\` Vitest suite`;
 
-function HeadlessTaskThreadEndToEndScene() {
+function ChannelTaskThreadEndToEndScene() {
   const queryClient = useQueryClient();
   const userLabelMap = useMemo(
     () =>
@@ -395,9 +445,9 @@ function HeadlessTaskThreadEndToEndScene() {
 
   const [comments, setComments] = useState<IssueComment[]>(() => [
     {
-      id: "comment-headless-1",
+      id: "comment-channel-1",
       companyId: STORY_COMPANY_ID,
-      issueId: "issue-headless-e2e",
+      issueId: "issue-channel-e2e",
       authorType: "user",
       authorAgentId: null,
       authorUserId: "user-julian",
@@ -423,9 +473,9 @@ function HeadlessTaskThreadEndToEndScene() {
       updatedAt: new Date("2026-12-01T14:32:00.000Z"),
     },
     {
-      id: "comment-headless-2",
+      id: "comment-channel-2",
       companyId: STORY_COMPANY_ID,
-      issueId: "issue-headless-e2e",
+      issueId: "issue-channel-e2e",
       authorType: "user",
       authorAgentId: null,
       authorUserId: "local-board",
@@ -456,7 +506,7 @@ function HeadlessTaskThreadEndToEndScene() {
 
   const [issue, setIssue] = useState<Issue>(() =>
     makeStoryIssue({
-      id: "issue-headless-e2e",
+      id: "issue-channel-e2e",
       identifier: "PAP-424",
       title: "Harden refresh cookie flags across #build/auth worker pipeline",
       description: END_TO_END_DESCRIPTION,
@@ -521,7 +571,7 @@ function HeadlessTaskThreadEndToEndScene() {
               setComments((prev) => [
                 ...prev,
                 {
-                  id: `comment-headless-${prev.length + 1}`,
+                  id: `comment-channel-${prev.length + 1}`,
                   companyId: STORY_COMPANY_ID,
                   issueId: issue.id,
                   authorType: "user",
@@ -558,8 +608,8 @@ function HeadlessTaskThreadEndToEndScene() {
 }
 
 const meta = {
-  id: "tasks-headless-elements",
-  title: "Tasks and conversations/Task creation and lifecycle/Headless task elements",
+  id: "tasks-channels-leases-and-schemas",
+  title: "Tasks and conversations/Task creation and lifecycle/Channels, leases, and schemas",
   parameters: {
     layout: "fullscreen",
     paperclip: {
@@ -567,7 +617,7 @@ const meta = {
       status: "current",
       implementation: "production",
       boundary: "fixtures",
-      notes: "Demonstrates channel provenance, kv_labels editing, claim lease indicators, resultSchema badges, --as profile attribution, and structured schema=<name>@<ver> block cards on existing task surfaces.",
+      notes: "Demonstrates channel provenance, key-values editing, claim lease indicators, result schema badges, profile attribution, and structured schema=<name>@<ver> block cards on existing task surfaces.",
     },
   },
 } satisfies Meta;
@@ -579,14 +629,14 @@ export const ChannelTaskPropertiesActiveLease: Story = {
   render: () => <ChannelTaskPropertiesActiveLeaseScene />,
 };
 
-export const ExpiredLeaseAndAgentScopeProperties: Story = {
-  render: () => <ExpiredLeaseAndAgentScopePropertiesScene />,
+export const ExpiredLeaseProperties: Story = {
+  render: () => <ExpiredLeasePropertiesScene />,
 };
 
 export const BuiltInAndCustomSchemaBlocks: Story = {
   render: () => <BuiltInAndCustomSchemaBlocksScene />,
 };
 
-export const HeadlessTaskThreadEndToEnd: Story = {
-  render: () => <HeadlessTaskThreadEndToEndScene />,
+export const ChannelTaskThreadEndToEnd: Story = {
+  render: () => <ChannelTaskThreadEndToEndScene />,
 };

@@ -283,7 +283,7 @@ import {
   ActorProfileIdentity,
   CommentKvLabelsBar,
   resolveActorProfileAttribution,
-} from "./HeadlessCommentMeta";
+} from "./CommentStructuredMeta";
 import { StandaloneSchemaBlockList } from "./SchemaBlockCard";
 import type { SchemaBlock } from "@paperclipai/shared";
 import { resolveCommentAttribution } from "../lib/comment-attribution";

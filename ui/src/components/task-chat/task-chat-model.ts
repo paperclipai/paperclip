@@ -134,7 +134,7 @@ export interface TaskChatMessageItem {
   authorUserId?: string | null;
   authorAvatarUrl?: string | null;
   isCurrentUser?: boolean;
-  actorProfileAttribution?: import("../HeadlessCommentMeta").ResolvedActorProfileAttribution | null;
+  actorProfileAttribution?: import("../CommentStructuredMeta").ResolvedActorProfileAttribution | null;
   kvLabels?: Record<string, string> | null;
   schemaBlocks?: readonly import("@paperclipai/shared").SchemaBlock[] | null;
   text: string;

@@ -101,7 +101,10 @@ function readCachedIssueComments(
     });
     for (const [, data] of entries) {
       for (const comment of unwrapCachedIssueComments(data)) {
-        const key = typeof comment.id === "string" && comment.id ? comment.id : `${collected.length}:${comment.body}`;
+        const key =
+          typeof comment.id === "string" && comment.id
+            ? comment.id
+            : `${collected.length}:${comment.body}`;
         if (seenIds.has(key)) continue;
         seenIds.add(key);
         collected.push(comment);
@@ -129,55 +132,26 @@ export function formatLeaseRemaining(remainingMs: number): string {
   return remMinutes > 0 ? `${hours}h ${remMinutes}m left` : `${hours}h left`;
 }
 
-export function HeadlessChannelScopeRows({
+export function IssueChannelRow({
   issue,
 }: {
-  issue: Pick<Issue, "channelPath" | "scope">;
+  issue: Pick<Issue, "channelPath">;
 }) {
   const channelPath = issue.channelPath?.trim().replace(/^#/, "") || null;
-  const nonBoardScope =
-    issue.scope && issue.scope !== "board" ? issue.scope : null;
-
-  if (!channelPath && !nonBoardScope) {
+  if (!channelPath) {
     return null;
   }
 
-  if (channelPath) {
-    return (
-      <PropertyRow label="Channel" wrap>
-        <div
-          className="flex flex-wrap items-center gap-1.5"
-          data-testid="issue-channel-provenance"
-        >
-          <Badge
-            variant="outline"
-            className="max-w-full gap-0.5 font-mono text-xs font-normal text-foreground"
-            title={`#${channelPath}`}
-          >
-            <Hash className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span className="truncate">{channelPath}</span>
-          </Badge>
-          {nonBoardScope ? (
-            <Badge
-              variant="secondary"
-              className="px-1.5 py-0 font-mono text-(length:--text-nano) font-normal text-muted-foreground"
-            >
-              {nonBoardScope}
-            </Badge>
-          ) : null}
-        </div>
-      </PropertyRow>
-    );
-  }
-
   return (
-    <PropertyRow label="Scope">
+    <PropertyRow label="Channel">
       <Badge
-        variant="secondary"
-        data-testid="issue-scope-pill"
-        className="font-mono text-xs font-normal text-foreground"
+        variant="outline"
+        data-testid="issue-channel-provenance"
+        className="max-w-full gap-0.5 font-mono text-xs font-normal text-foreground"
+        title={`#${channelPath}`}
       >
-        {nonBoardScope}
+        <Hash className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <span className="truncate">{channelPath}</span>
       </Badge>
     </PropertyRow>
   );
@@ -251,11 +225,11 @@ export function IssueKvLabelsRow({
     } catch (err) {
       setLabelsState(previous);
       if (err instanceof ApiError && err.status === 409) {
-        setErrorMessage("Label changed concurrently. Refresh and retry.");
+        setErrorMessage("Key-value changed concurrently. Refresh and retry.");
       } else if (err instanceof Error && err.message) {
         setErrorMessage(err.message);
       } else {
-        setErrorMessage("Unable to update key-value labels.");
+        setErrorMessage("Unable to update key-values.");
       }
       return false;
     } finally {
@@ -347,36 +321,26 @@ export function IssueKvLabelsRow({
       setEditingKey(null);
       setEditingValue("");
     }
-    await applyMutation(
+    const ok = await applyMutation(
       {
         delete: [key],
         ifMatch: { [key]: currentValue },
       },
       next,
     );
+    if (ok && Object.keys(next).length === 0) {
+      setAdding(false);
+    }
   };
 
+  // Only show Key-values when at least one key-value is set (or while an active
+  // inline add initiated from a populated row is still open).
   if (entries.length === 0 && !adding) {
-    if (!canEdit) return null;
-    return (
-      <div className="flex items-center py-0.5">
-        <button
-          type="button"
-          onClick={() => {
-            setErrorMessage(null);
-            setAdding(true);
-          }}
-          className="inline-flex items-center gap-1 rounded-sm px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
-        >
-          <Plus className="h-3 w-3 shrink-0" aria-hidden="true" />
-          Key-value label
-        </button>
-      </div>
-    );
+    return null;
   }
 
   return (
-    <PropertyRow label="Key-value labels" wrap>
+    <PropertyRow label="Key-values" wrap>
       <div
         className="flex w-full min-w-0 flex-col items-start gap-1.5"
         data-testid="issue-kv-labels-row"
@@ -453,7 +417,7 @@ export function IssueKvLabelsRow({
                         setEditingValue(value);
                       }}
                       className="inline-flex max-w-full min-w-0 flex-wrap items-baseline gap-0.5 text-left hover:underline disabled:opacity-50"
-                      aria-label={`Edit ${key} label`}
+                      aria-label={`Edit ${key} key-value`}
                     >
                       <span className="break-all text-muted-foreground">{key}</span>
                       <span className="text-muted-foreground/70">=</span>
@@ -471,7 +435,7 @@ export function IssueKvLabelsRow({
                       type="button"
                       disabled={saving}
                       onClick={() => void handleDelete(key)}
-                      aria-label={`Remove ${key} label`}
+                      aria-label={`Remove ${key} key-value`}
                       className="ml-0.5 rounded p-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
                     >
                       <X className="h-2.5 w-2.5" aria-hidden="true" />
@@ -487,7 +451,7 @@ export function IssueKvLabelsRow({
                   setErrorMessage(null);
                   setAdding(true);
                 }}
-                aria-label="Add key-value label"
+                aria-label="Add key-value"
                 className="inline-flex items-center gap-0.5 rounded-sm border border-dashed border-border px-1.5 py-0.5 font-mono text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
               >
                 <Plus className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -502,7 +466,7 @@ export function IssueKvLabelsRow({
             <div className="flex items-center gap-1">
               <input
                 type="text"
-                aria-label="Label key"
+                aria-label="Key"
                 placeholder="key"
                 value={newKey}
                 onChange={(e) => handleKeyInputChange(e.target.value)}
@@ -523,7 +487,7 @@ export function IssueKvLabelsRow({
               <span className="font-mono text-xs text-muted-foreground">=</span>
               <input
                 type="text"
-                aria-label="Label value"
+                aria-label="Value"
                 placeholder="value"
                 value={newValue}
                 onChange={(e) => setNewValue(e.target.value)}
@@ -676,19 +640,19 @@ export function IssueClaimLeaseRow({
 
     return (
       <PropertyRow label="Lease" wrap>
-        <div
+        <span
           data-testid="issue-claim-lease"
           data-lease-state="active"
-          className="inline-flex max-w-full flex-wrap items-center gap-1.5 text-xs"
+          className="min-w-0 break-words font-mono text-xs leading-relaxed text-foreground"
           title={summary}
         >
           <span
-            className="status-fill h-2 w-2 shrink-0 animate-pulse rounded-full"
+            className="status-fill mr-1.5 inline-block h-2 w-2 shrink-0 animate-pulse rounded-full align-middle"
             style={scStyle("--status-task-in_progress")}
             aria-hidden="true"
           />
-          <span className="font-mono text-foreground">{summary}</span>
-        </div>
+          {summary}
+        </span>
       </PropertyRow>
     );
   }
@@ -722,21 +686,19 @@ export function IssueClaimLeaseRow({
 
   return (
     <PropertyRow label="Lease" wrap>
-      <div
+      <span
         data-testid="issue-claim-lease"
         data-lease-state="expired"
-        className="inline-flex max-w-full flex-wrap items-center gap-1.5 text-xs"
+        className="min-w-0 break-words font-mono text-xs leading-relaxed text-(--status-task-icon-todo)"
         title={expiredSummary}
       >
         <span
-          className="status-fill h-2 w-2 shrink-0 rounded-full"
+          className="status-fill mr-1.5 inline-block h-2 w-2 shrink-0 rounded-full align-middle"
           style={scStyle("--status-task-todo")}
           aria-hidden="true"
         />
-        <span className="font-mono text-(--status-task-icon-todo)">
-          {expiredSummary}
-        </span>
-      </div>
+        {expiredSummary}
+      </span>
     </PropertyRow>
   );
 }
@@ -855,7 +817,7 @@ export function IssueResultSchemaRow({
   );
 }
 
-export function HeadlessCreatorAttributionRow({
+export function IssueProfileAttributionRow({
   createdByProfile,
   createdByUserId,
   resolvedHumanLabel,

@@ -8,13 +8,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "../../lib/queryKeys";
 import {
   formatLeaseRemaining,
-  HeadlessChannelScopeRows,
-  HeadlessCreatorAttributionRow,
+  IssueChannelRow,
   IssueClaimLeaseRow,
   IssueKvLabelsRow,
+  IssueProfileAttributionRow,
   IssueResultSchemaRow,
   type KvLabelMutationPayload,
-} from "./headless-rows";
+} from "./structured-task-rows";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -65,38 +65,63 @@ afterEach(async () => {
   container = null;
 });
 
-describe("HeadlessChannelScopeRows", () => {
-  it("renders nothing on an ordinary manual board task", async () => {
+describe("Unset task rows on standard tasks", () => {
+  it("renders nothing for Channel, Key-values, Lease, and Result schema when unset (even when canEdit is true)", async () => {
+    const fixedNow = new Date("2026-12-01T15:00:00.000Z").getTime();
     const { container: dom } = await renderWithQuery(
-      <HeadlessChannelScopeRows issue={{ channelPath: null, scope: "board" }} />,
+      <>
+        <IssueChannelRow issue={{ channelPath: null }} />
+        <IssueKvLabelsRow issue={{ id: "issue-standard", kvLabels: {} }} canEdit={true} />
+        <IssueKvLabelsRow issue={{ id: "issue-standard-undef", kvLabels: undefined }} canEdit={true} />
+        <IssueClaimLeaseRow
+          issue={{
+            status: "todo",
+            claimEpoch: 0,
+            claimAttemptCount: 0,
+            claimHolderProfile: null,
+            claimHolderAgentId: null,
+            claimHolderUserId: null,
+            claimLeasedAt: null,
+            claimLeaseExpiresAt: null,
+          }}
+          nowMs={fixedNow}
+        />
+        <IssueResultSchemaRow
+          issue={{
+            id: "issue-standard",
+            status: "todo",
+            resultSchemaRef: null,
+            description: "Ordinary manual board task",
+            schemaBlocks: [],
+          }}
+        />
+      </>,
+    );
+    expect(dom.innerHTML).toBe("");
+  });
+});
+
+describe("IssueChannelRow", () => {
+  it("renders nothing when channelPath is absent (regardless of scope)", async () => {
+    const { container: dom } = await renderWithQuery(
+      <IssueChannelRow issue={{ channelPath: null }} />,
     );
     expect(dom.textContent).toBe("");
   });
 
-  it("renders #channelPath badge and non-board scope pill", async () => {
+  it("renders only the single #channelPath badge without a redundant scope badge", async () => {
     const { container: dom } = await renderWithQuery(
-      <HeadlessChannelScopeRows
-        issue={{ channelPath: "build/auth", scope: "channel" }}
-      />,
+      <IssueChannelRow issue={{ channelPath: "build/auth" }} />,
     );
-    expect(dom.querySelector('[data-testid="issue-channel-provenance"]')?.textContent).toContain(
-      "build/auth",
-    );
-    expect(dom.textContent).toContain("channel");
-  });
-
-  it("renders agent scope pill when channelPath is absent", async () => {
-    const { container: dom } = await renderWithQuery(
-      <HeadlessChannelScopeRows issue={{ channelPath: null, scope: "agent" }} />,
-    );
-    expect(dom.querySelector('[data-testid="issue-scope-pill"]')?.textContent).toBe(
-      "agent",
-    );
+    const badge = dom.querySelector('[data-testid="issue-channel-provenance"]');
+    expect(badge?.textContent).toBe("build/auth");
+    expect(dom.querySelectorAll('[data-slot="badge"]')).toHaveLength(1);
+    expect(dom.textContent).not.toContain("channel");
   });
 });
 
 describe("IssueKvLabelsRow", () => {
-  it("supports inline add, click-to-edit value, and remove with CAS preconditions", async () => {
+  it("renders the Key-values label and supports inline add, click-to-edit value, and remove with CAS preconditions", async () => {
     const calls: KvLabelMutationPayload[] = [];
     const { container: dom } = await renderWithQuery(
       <IssueKvLabelsRow
@@ -114,14 +139,15 @@ describe("IssueKvLabelsRow", () => {
       />,
     );
 
+    expect(dom.querySelector('[data-property-label="Key-values"]')?.textContent).toBe("Key-values");
     expect(dom.textContent).toContain("role=worker");
     expect(dom.textContent).toContain("env=staging");
     expect(dom.textContent).toContain("paperclip.internal=1");
-    expect(dom.querySelector('[aria-label="Remove paperclip.internal label"]')).toBeNull();
+    expect(dom.querySelector('[aria-label="Remove paperclip.internal key-value"]')).toBeNull();
 
     // Edit `role` value
     const editRoleBtn = dom.querySelector(
-      '[aria-label="Edit role label"]',
+      '[aria-label="Edit role key-value"]',
     ) as HTMLButtonElement;
     await act(() => {
       editRoleBtn.click();
@@ -146,7 +172,7 @@ describe("IssueKvLabelsRow", () => {
 
     // Remove `env`
     const removeEnvBtn = dom.querySelector(
-      '[aria-label="Remove env label"]',
+      '[aria-label="Remove env key-value"]',
     ) as HTMLButtonElement;
     await act(async () => {
       removeEnvBtn.click();
@@ -159,12 +185,12 @@ describe("IssueKvLabelsRow", () => {
 
     // Add `step=verify` via key=value auto-split
     const addBtn = dom.querySelector(
-      '[aria-label="Add key-value label"]',
+      '[aria-label="Add key-value"]',
     ) as HTMLButtonElement;
     await act(() => {
       addBtn.click();
     });
-    const keyInput = dom.querySelector('[aria-label="Label key"]') as HTMLInputElement;
+    const keyInput = dom.querySelector('[aria-label="Key"]') as HTMLInputElement;
     await act(() => {
       setNativeInputValue(keyInput, "step=verify");
     });
@@ -181,11 +207,22 @@ describe("IssueKvLabelsRow", () => {
     expect(dom.textContent).toContain("step=verify");
   });
 
-  it("renders read-only pills when canEdit is false and hides empty state", async () => {
-    const emptyRender = await renderWithQuery(
-      <IssueKvLabelsRow issue={{ id: "issue-empty", kvLabels: {} }} canEdit={false} />,
+  it("hides completely when the last key-value is deleted and renders read-only pills when canEdit is false", async () => {
+    const singleRender = await renderWithQuery(
+      <IssueKvLabelsRow
+        issue={{ id: "issue-single", kvLabels: { tier: "canary" } }}
+        onUpdateKvLabels={() => undefined}
+      />,
     );
-    expect(emptyRender.container.textContent).toBe("");
+    expect(singleRender.container.textContent).toContain("tier=canary");
+
+    const removeTierBtn = singleRender.container.querySelector(
+      '[aria-label="Remove tier key-value"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      removeTierBtn.click();
+    });
+    expect(singleRender.container.innerHTML).toBe("");
 
     await act(() => {
       root?.unmount();
@@ -227,7 +264,7 @@ describe("IssueClaimLeaseRow", () => {
     expect(formatLeaseRemaining(14 * 60_000)).toBe("14m left");
   });
 
-  it("renders active lease with holder, epoch, and remaining duration", async () => {
+  it("renders active lease with inline status dot on the same text flow (no flex-wrap separating dot and text)", async () => {
     const { container: dom } = await renderWithQuery(
       <IssueClaimLeaseRow
         issue={{
@@ -240,12 +277,16 @@ describe("IssueClaimLeaseRow", () => {
         nowMs={fixedNow}
       />,
     );
-    const leaseEl = dom.querySelector('[data-testid="issue-claim-lease"]');
+    const leaseEl = dom.querySelector('[data-testid="issue-claim-lease"]') as HTMLElement;
     expect(leaseEl?.getAttribute("data-lease-state")).toBe("active");
     expect(leaseEl?.textContent).toBe("Claimed by worker-1 · epoch 2 · 14m left");
+    expect(leaseEl?.className).not.toContain("flex-wrap");
+    const dotEl = leaseEl?.querySelector(".status-fill") as HTMLElement;
+    expect(dotEl).not.toBeNull();
+    expect(dotEl.className).toContain("inline-block");
   });
 
-  it("renders expired lease state with holder and attempt count", async () => {
+  it("renders expired lease state with inline status dot, holder, and attempt count", async () => {
     const { container: dom } = await renderWithQuery(
       <IssueClaimLeaseRow
         issue={{
@@ -258,9 +299,13 @@ describe("IssueClaimLeaseRow", () => {
         nowMs={fixedNow}
       />,
     );
-    const leaseEl = dom.querySelector('[data-testid="issue-claim-lease"]');
+    const leaseEl = dom.querySelector('[data-testid="issue-claim-lease"]') as HTMLElement;
     expect(leaseEl?.getAttribute("data-lease-state")).toBe("expired");
     expect(leaseEl?.textContent).toBe("Expired · scanner-2 · attempt 3");
+    expect(leaseEl?.className).not.toContain("flex-wrap");
+    const dotEl = leaseEl?.querySelector(".status-fill") as HTMLElement;
+    expect(dotEl).not.toBeNull();
+    expect(dotEl.className).toContain("inline-block");
   });
 
   it("hides the lease row when a claim was released or requeued and only prior attempts remain", async () => {
@@ -298,9 +343,9 @@ describe("IssueClaimLeaseRow", () => {
           }}
         />,
       );
-      expect(dom.querySelector('[data-testid="issue-claim-lease"]')?.getAttribute("data-lease-state")).toBe(
-        "active",
-      );
+      expect(
+        dom.querySelector('[data-testid="issue-claim-lease"]')?.getAttribute("data-lease-state"),
+      ).toBe("active");
       expect(dom.textContent).toContain("2s left");
 
       await act(() => {
@@ -316,7 +361,7 @@ describe("IssueClaimLeaseRow", () => {
   });
 });
 
-describe("IssueResultSchemaRow and HeadlessCreatorAttributionRow", () => {
+describe("IssueResultSchemaRow and IssueProfileAttributionRow", () => {
   it("unwraps InfiniteData and identifier-keyed recent comment caches and reacts to cache updates", async () => {
     const qc = new QueryClient();
     qc.setQueryData(queryKeys.issues.comments("issue-res-1"), {
@@ -396,12 +441,12 @@ describe("IssueResultSchemaRow and HeadlessCreatorAttributionRow", () => {
   it("formats createdByProfile with via human user or (profile) badge instead of local-board", async () => {
     const { container: dom } = await renderWithQuery(
       <>
-        <HeadlessCreatorAttributionRow
+        <IssueProfileAttributionRow
           createdByProfile="lead"
           createdByUserId="user-ada"
           resolvedHumanLabel="Ada"
         />
-        <HeadlessCreatorAttributionRow
+        <IssueProfileAttributionRow
           createdByProfile="triage-bot"
           createdByUserId="local-board"
           resolvedHumanLabel="Board"

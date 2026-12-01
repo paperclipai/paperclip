@@ -25,7 +25,7 @@ import {
   ActorProfileIdentity,
   CommentKvLabelsBar,
   resolveActorProfileAttribution,
-} from "./HeadlessCommentMeta";
+} from "./CommentStructuredMeta";
 import { StandaloneSchemaBlockList } from "./SchemaBlockCard";
 import { formatAssigneeUserLabel } from "../lib/assignees";
 import { formatTimelineWorkspaceLabel, type IssueTimelineAssignee, type IssueTimelineEvent } from "../lib/issue-timeline-events";
