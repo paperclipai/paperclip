@@ -95,6 +95,7 @@ export function buildSettingsNavGroups({
             end: true,
           })),
         { key: "connections", label: "Connections", to: "/company/settings/connections", end: true, keywords: "gmail slack github linear" },
+        { key: "finance", label: "Finance", to: "/company/settings/finance", end: true, keywords: "bank banks accounts money simplefin mercury creditwise connected sources balances" },
         showPage("company.secrets") && { key: "secrets", label: "Secrets", to: "/company/settings/secrets", end: true, keywords: "keys tokens" },
         showPage("instance.environments") && { key: "environments", label: "Environments", to: `${INSTANCE_SETTINGS_PATH_PREFIX}/environments`, end: true, keywords: "sandbox ssh" },
         showPage("instance.access") && { key: "access", label: "Access", to: `${INSTANCE_SETTINGS_PATH_PREFIX}/access`, end: true, keywords: "admins permissions" },

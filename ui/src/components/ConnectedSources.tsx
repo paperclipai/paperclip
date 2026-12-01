@@ -12,7 +12,6 @@ import { Card } from "./ui/card";
 import { Input } from "./ui/input";
 import { ToggleSwitch } from "./ui/toggle-switch";
 import { ConnectedTextsSource } from "./ConnectedTextsSource";
-import { ConnectedFinanceSources } from "./ConnectedFinanceSources";
 
 /** The sources the server can sync (SYNCABLE_SOURCES in server/src/services/external-inbox/service.ts). */
 export type ConnectableSource = "gmail" | "calendar" | "linear";
@@ -316,7 +315,6 @@ export function ConnectedSources({ companyId }: { companyId: string }) {
     >
       <ConnectedTextsSource companyId={companyId} />
     </ConnectedSourcesPanel>
-    <ConnectedFinanceSources companyId={companyId} />
     </div>
   );
 }
