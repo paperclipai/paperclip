@@ -713,8 +713,6 @@ describe("captured event shape against the real @sentry/browser SDK", () => {
   it("names what kind of value an uncaught global error threw, and whether the browser is automated", async () => {
     const captured: Record<string, unknown>[] = [];
     const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
-    // React's event dispatch reports a handler's throw through `window.onerror`
-    // with the dispatch location. A thrown string carries no stack of its own.
     const report = (thrown: unknown) => window.onerror?.call(
       window,
       `Uncaught ${String(thrown)}`,

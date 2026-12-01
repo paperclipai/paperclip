@@ -5,6 +5,7 @@ import {
   __resetPageDiagnostics,
   buildBrowserErrorContext,
   buildQueryErrorContext,
+  classifyThrownValue,
   queryKindFor,
   readPageLifecycle,
   sanitizeComponentStack,
@@ -105,7 +106,6 @@ unrecognized private content`;
     });
   });
 
-  // jsdom has no `navigator.webdriver`; define it on the instance for a test.
   function withWebdriver(get: () => unknown, run: () => void) {
     Object.defineProperty(navigator, "webdriver", { configurable: true, get });
     try {
@@ -127,6 +127,19 @@ unrecognized private content`;
       expect(state).not.toHaveProperty("automation");
       expect(state).toHaveProperty("translation_marker", false);
     });
+  });
+
+  it("classifies a thrown value by its kind and whether its stack has frames", () => {
+    const withStack = (stack: string) => Object.assign(new Error("failure"), { stack });
+    expect(classifyThrownValue("844g8")).toBe("string");
+    expect(classifyThrownValue(null)).toBe("null");
+    expect(classifyThrownValue(undefined)).toBe("undefined");
+    expect(classifyThrownValue(withStack("Error: failure\n    at handler (https://tenant.example/a.js:1:2)"))).toBe("error");
+    expect(classifyThrownValue(withStack("handler@https://tenant.example/a.js:1:2"))).toBe("error");
+    expect(classifyThrownValue(withStack("global code@https://tenant.example/a.js:3:4\n"))).toBe("error");
+    expect(classifyThrownValue(withStack("Error: failure"))).toBe("error_stackless");
+    expect(classifyThrownValue(withStack("Error: failed at 12:34:56"))).toBe("error_stackless");
+    expect(classifyThrownValue(withStack(""))).toBe("error_stackless");
   });
 
   it("does not require a browser document", () => {

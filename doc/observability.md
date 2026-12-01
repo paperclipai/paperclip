@@ -483,7 +483,9 @@ All browser error reports, including global promise rejections, include:
   The marker is evidence of DOM translation, not proof of the error's cause;
   its absence does not exclude other translators or DOM-changing extensions.
   `automation` is `true` when `navigator.webdriver` reports a WebDriver-controlled
-  browser, which separates scripted sessions from people without a user agent.
+  browser. A value of `false` does not prove that a person was using the page.
+  `error` means at least one stack line has the shape of a V8, Firefox, or
+  Safari frame; message text alone does not count.
 
 Boundary state is captured at the failure, before asynchronous reporting.
 Global reports without that snapshot read document state before sending.

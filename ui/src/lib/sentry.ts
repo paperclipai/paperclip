@@ -280,9 +280,6 @@ export function buildBrowserSentryInitOptions(
         const pluginModule = readPluginModuleOrigin(event.exception?.values);
         if (pluginModule) event.tags.browser_plugin_module = pluginModule;
         if (isGlobalOnError(event)) {
-          // A thrown string or a stackless Error reaches Sentry with only the
-          // frame where the browser reported it, such as React's event
-          // dispatch. Name which one it was, without the value.
           event.tags.browser_thrown_kind = classifyThrownValue(hint.originalException);
         }
         if (isUnhandledRejection) {

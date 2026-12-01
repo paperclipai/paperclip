@@ -48,10 +48,8 @@ export function readBrowserErrorState() {
       browserState.translation_marker = readPageTranslationMarker();
     } catch { /* diagnostic unavailable */ }
     try {
-      // A WebDriver-controlled browser sets this flag. It separates scripted
-      // sessions from people without sending the user agent.
       browserState.automation = navigator.webdriver === true;
-    } catch { /* diagnostic unavailable */ }
+    } catch {}
   }
   return browserState;
 }
@@ -119,18 +117,13 @@ export type ThrownValueKind =
   | "object"
   | "function";
 
-/**
- * Classify a value that reached `window.onerror`. A thrown primitive has no
- * stack of its own, so the SDK reports only the frame where the browser saw
- * it. Never coerce or copy the value. Read only the stack's presence.
- */
+const STACK_FRAME_LINE = /^\s+at \S|^[^@\n]*@\S+:\d+:\d+\r?$/m;
+
 export function classifyThrownValue(value: unknown): ThrownValueKind {
   try {
     if (value instanceof Error) {
-      // V8 frames start with "at "; Firefox and Safari frames end in a
-      // line:column location.
       const stack: unknown = value.stack;
-      return typeof stack === "string" && /\n\s*at |:\d+:\d+/.test(stack) ? "error" : "error_stackless";
+      return typeof stack === "string" && STACK_FRAME_LINE.test(stack) ? "error" : "error_stackless";
     }
   } catch {
     return "object";
