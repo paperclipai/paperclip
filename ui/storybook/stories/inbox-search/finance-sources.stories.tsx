@@ -30,7 +30,7 @@ const accounts: FinanceAccount[] = [
   account({ id: "2", provider: "simplefin", name: "Brokerage", institution: "Fidelity", mask: "9876", balance: "48250.00" }),
   account({ id: "3", provider: "simplefin", name: "CMA", institution: "Merrill", mask: "2231", balance: "12004.18" }),
   account({ id: "4", provider: "simplefin", name: "Individual", institution: "Schwab", mask: "0612", balance: "7300.00" }),
-  account({ id: "5", provider: "simplefin", name: "Quicksilver", institution: "Capital One", mask: "5521", balance: "-842.19" }),
+  account({ id: "5", provider: "simplefin", name: "Freedom Unlimited", institution: "Chase", mask: "5521", balance: "-842.19" }),
   account({ id: "6", provider: "mercury", name: "Veto Operating", institution: "Mercury", type: "checking", mask: "4321", balance: "50123.45", availableBalance: "50000.00" }),
   account({ id: "7", provider: "mercury", name: "Veto Treasury", institution: "Mercury", type: "savings", mask: "8890", balance: "120000.00" }),
 ];

@@ -27,7 +27,7 @@ import { Input } from "./ui/input";
 
 export const SIMPLEFIN_STEPS = [
   "Sign up at SimpleFIN Bridge (beta-bridge.simplefin.org). It's a small paid subscription.",
-  "In SimpleFIN Bridge, link Merrill, Bank of America, Fidelity, Schwab, Chase and Capital One.",
+  "In SimpleFIN Bridge, link Merrill, Bank of America, Fidelity, Schwab and Chase.",
   "Still in SimpleFIN Bridge, open Apps → New connection and copy the Setup Token.",
   "Paste it below. It works once: Paperclip swaps it for a private read-only link and keeps that encrypted.",
 ] as const;
@@ -51,7 +51,7 @@ const PROVIDERS: ReadonlyArray<{
   {
     key: "simplefin",
     title: "Personal (SimpleFIN)",
-    blurb: "Merrill, Bank of America, Fidelity, Schwab, Chase and Capital One, through SimpleFIN Bridge.",
+    blurb: "Merrill, Bank of America, Fidelity, Schwab and Chase, through SimpleFIN Bridge.",
     steps: SIMPLEFIN_STEPS,
     field: "SimpleFIN Setup Token",
     placeholder: "aHR0cHM6Ly9iZXRhLWJyaWRnZS5zaW1wbGVmaW4ub3Jn…",

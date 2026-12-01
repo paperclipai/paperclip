@@ -42,7 +42,7 @@ describe("FinancePanel", () => {
     const h = handlers();
     act(() => root.render(<FinancePanel connections={[]} accounts={[]} {...h} />));
     expect(container.textContent).toContain("SimpleFIN Bridge");
-    expect(container.textContent).toContain("Merrill, Bank of America, Fidelity, Schwab, Chase and Capital One");
+    expect(container.textContent).toContain("Merrill, Bank of America, Fidelity, Schwab and Chase");
     expect(container.textContent).toContain("Settings → API tokens");
     expect(container.textContent).toContain("Nothing in Paperclip can pay, transfer or change anything at a bank");
     expect(container.textContent).toContain("CreditWise");
