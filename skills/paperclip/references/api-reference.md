@@ -1783,8 +1783,9 @@ Every successful or failed value fetch writes both `secret_access_events` and `a
 
 **Run-scoped agent connection access.**
 
-`POST /api/runtime-tools/connections/request` uses the injected runtime tool
-capability, not a board session or ordinary agent key. Input:
+`POST /runtime-tools/connections/request` uses the injected runtime tool
+capability, not a board session or ordinary agent key. This route is mounted at
+the server root, outside `/api`. Input:
 `{service, connectionId?, toolNames?, selectionInteractionId?, targetService?}`.
 `toolNames` contains 1–20 unique indexed names; company, agent, user, and task
 identity come from the active run. Missing access to an eligible saved connection
