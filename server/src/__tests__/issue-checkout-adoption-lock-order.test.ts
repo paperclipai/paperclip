@@ -78,7 +78,10 @@ describeEmbeddedPostgres("checkout adoption lock order", () => {
 
     const adoption = svc.assertCheckoutOwner(issueId, agentId, executionRunId);
     void adoption.catch(() => undefined);
-    await reached;
+    // Surface an early failure of the adoption instead of waiting for a pause it never reaches.
+    await Promise.race([reached, adoption.then(() => {
+      throw new Error("adoption finished before it reached the paused notification");
+    })]);
 
     // Another request for the same task clears terminal locks first: it locks
     // the issue and then the execution run.
