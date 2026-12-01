@@ -137,10 +137,11 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       configurationIncomplete: { reason: "skill_unavailable", actionUrl: `/agents/${agent.id}/runtime` },
     });
   }
-  // A plugin Runner-task environment runs only managed AI connections. Refuse a new
-  // admission before secrets, leases, or provider calls. Resumed native input keeps
-  // the contract it was admitted under.
-  if (agent.adapterType === "paperclip_runner" && (preconfiguredHome || !input.config.aiBinding) && !persistedNativeExecutionInput
+  // A plugin Runner-task environment runs only managed AI connections or Cloud
+  // starter-trial inference. Refuse a new admission before secrets, leases, or
+  // provider calls. Resumed native input keeps the contract it was admitted under.
+  const usesCloudTrial = !input.config.aiBinding && isAgentUsingCloudTrialInference(agent.runtimeConfig);
+  if (agent.adapterType === "paperclip_runner" && (preconfiguredHome || (!input.config.aiBinding && !usesCloudTrial)) && !persistedNativeExecutionInput
     && selectedEnvironmentForConfig && await pluginEnvironmentRunnerTaskDriver(db, selectedEnvironmentForConfig)) {
     throw new ConfigurationIncompleteFailure(pluginRunnerAiConnectionRequiredMessage(preconfiguredHome), {
       configurationIncomplete: { reason: PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, actionUrl: `/agents/${agent.id}/runtime`,

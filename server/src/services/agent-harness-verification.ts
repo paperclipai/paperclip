@@ -5,13 +5,18 @@ import { createHmac } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 import { agents, companies, companySecrets, type Db } from "@paperclipai/db";
 import type { AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
-import { ADAPTER_AUTH_MISSING_CHECK_CODE, aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
+import {
+  ADAPTER_AUTH_MISSING_CHECK_CODE,
+  aiRuntimeConnectionBindingSchema,
+  isAgentUsingCloudTrialInference,
+} from "@paperclipai/shared";
 import { isForbiddenConfigEnvKey, parseObject } from "@paperclipai/adapter-utils/server-utils";
 import { requireServerAdapter } from "../adapters/index.js";
 import { agentEnvironmentTestService } from "./agent-environment-test.js";
 import { aiConnectionRouterService } from "./ai-connection-router.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { withManagedAiProbe, stripAiAuthBindings } from "./ai-connection-runtime.js";
+import { getDefaultCloudTrialInferenceController } from "./cloud-trial-inference.js";
 import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver, pluginRunnerAiConnectionRequiredFailure } from "./plugin-runner-ai-connection.js";
 import { environmentService } from "./environments.js";
 import { secretService } from "./secrets.js";
@@ -94,6 +99,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     const context = { consumerType: "agent" as const, consumerId: agent.id, actorType: "system" as const,
       actorId: "agent-lifecycle", responsibleUserId };
     let binding = agent.runtimeConfig.aiConnection ? aiRuntimeConnectionBindingSchema.parse(agent.runtimeConfig.aiConnection) : undefined;
+    const usesCloudTrial = !binding && isAgentUsingCloudTrialInference(agent.runtimeConfig);
     let config = agent.adapterConfig;
     if (binding?.mode === "router") {
       const selected = await aiConnectionRouterService(db, manager).resolve({ companyId: agent.companyId,
@@ -102,7 +108,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       binding = selected.binding;
       config = { ...config, ...selected.runtimeConfig };
     }
-    if (binding) config = { ...config, env: stripAiAuthBindings(config.env) };
+    if (binding || usesCloudTrial) config = { ...config, env: stripAiAuthBindings(config.env) };
     config = (await secrets.resolveAdapterConfigForRuntime(agent.companyId, config, context, { adapterType: agent.adapterType })).config;
     let runner: Record<string, unknown> | null = providerApi ? { kind: "provider_api" } : { kind: "local", version: serverVersion };
     const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId, agent.adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "copilot");
@@ -121,13 +127,28 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       }
       // Run admission refuses these agents before any lease, so verification must too.
       const preconfiguredHome = agent.adapterType === "paperclip_runner" && config.homeMode === "preconfigured";
-      if (agent.adapterType === "paperclip_runner" && environment && (preconfiguredHome || !binding)
+      if (agent.adapterType === "paperclip_runner" && environment && (preconfiguredHome || (!binding && !usesCloudTrial))
         && await pluginEnvironmentRunnerTaskDriver(db, environment)) throw pluginRunnerAiConnectionRequiredFailure(preconfiguredHome);
-      const env = Object.fromEntries(Object.entries(binding ? stripAiAuthBindings(environment?.envVars) : parseObject(environment?.envVars))
+      const env = Object.fromEntries(Object.entries(binding || usesCloudTrial ? stripAiAuthBindings(environment?.envVars) : parseObject(environment?.envVars))
         .filter(([key]) => !isForbiddenConfigEnvKey(key)));
       const resolved = await secrets.resolveEnvBindings(agent.companyId, env,
         { ...context, consumerType: "environment", consumerId: environmentId });
       config = { ...config, env: { ...resolved.env, ...parseObject(config.env) } };
+    }
+    // Cloud starter-trial agents use Paperclip Cloud's server-proxied OpenRouter
+    // starter key instead of a user AI connection. Verify eligibility, active
+    // starter key availability, and model restriction without spending tokens or
+    // requiring a user-managed AI connection.
+    if (usesCloudTrial) {
+      const trialRuntime = await getDefaultCloudTrialInferenceController().prepareCloudTrialRuntime(db, {
+        companyId: agent.companyId,
+        agentId: agent.id,
+        runId: `verify:${agent.id}:${agent.lifecycleVersion}`,
+        model: typeof config.model === "string" ? config.model : undefined,
+        probeOnly: true,
+      });
+      await trialRuntime.cleanup();
+      return "complete";
     }
     const selectAccount = () => aiConnectionService(db).select({
       companyId: agent.companyId, userId: responsibleUserId, agentId: agent.id,
