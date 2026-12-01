@@ -380,20 +380,20 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
             error instanceof HttpError &&
             asRecord(error.details).code === "oauth_reauthorization_required"
           ) {
-            const retainedCredentialSecretRefs =
-              grant.credentialSecretRefs.filter(
-                (ref) =>
-                  ref.configPath !== "oauth.access_token" &&
-                  ref.configPath !== "oauth.refresh_token",
-              );
             const accessEndedAtGoogle = asRecord(error.details).providerError === "invalid_grant";
             const [marked] = await db.transaction(async (tx) => {
+              const [current] = await tx.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
+                .where(and(eq(connectionGrants.id, grant.id), eq(connectionGrants.companyId, grant.companyId)))
+                .for("update");
+              if (!current) return [];
               const rows = await tx
               .update(connectionGrants)
               .set({
                 status: "needs_reauthorization",
                 providerTenant: sql`${connectionGrants.providerTenant} #- '{oauth,refreshLease}' #- '{oauth,accessTokenExpiresAt}'`,
-                credentialSecretRefs: retainedCredentialSecretRefs,
+                credentialSecretRefs: current.refs.filter(
+                  (ref) => ref.configPath !== "oauth.access_token" && ref.configPath !== "oauth.refresh_token",
+                ),
                 updatedAt: now(),
               })
               .where(
@@ -540,8 +540,8 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
         // its token is written only inside the commit that proves this refresh
         // still owns the lease (below). Other grants keep their existing order.
         const accessRef = machineSignIn ? null : await writeAccessToken();
-        const credentialSecretRefsWith = (access: ToolCredentialSecretRef) => [
-          ...grant.credentialSecretRefs.filter(
+        const credentialSecretRefsWith = (refs: ToolCredentialSecretRef[], access: ToolCredentialSecretRef) => [
+          ...refs.filter(
             (ref) =>
               ref.configPath !== "oauth.access_token" &&
               (!nextRefreshRef || ref.configPath !== "oauth.refresh_token"),
@@ -588,23 +588,29 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
             tokenType: token.tokenType,
             refreshedAt: now().toISOString(),
         };
-        const commitGrant = (tx: Db, access: ToolCredentialSecretRef) => tx
-          .update(connectionGrants)
-          .set({
-            providerTenant: sql`jsonb_set(coalesce(${connectionGrants.providerTenant}, '{}'::jsonb), '{oauth}', (coalesce(${connectionGrants.providerTenant}->'oauth', '{}'::jsonb) || ${JSON.stringify(oauthUpdates)}::jsonb) - 'refreshLease')`,
-            credentialSecretRefs: credentialSecretRefsWith(access),
-            status: "active",
-            updatedAt: now(),
-          })
-          .where(
-            and(
-              eq(connectionGrants.id, grant.id),
-              eq(connectionGrants.companyId, grant.companyId),
-              eq(connectionGrants.status, "active"),
-              sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
-            ),
-          )
-          .returning();
+        const commitGrant = async (tx: Db, access: ToolCredentialSecretRef) => {
+          const [current] = await tx.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
+            .where(and(eq(connectionGrants.id, grant.id), eq(connectionGrants.companyId, grant.companyId)))
+            .for("update");
+          if (!current) return [];
+          return tx
+            .update(connectionGrants)
+            .set({
+              providerTenant: sql`jsonb_set(coalesce(${connectionGrants.providerTenant}, '{}'::jsonb), '{oauth}', (coalesce(${connectionGrants.providerTenant}->'oauth', '{}'::jsonb) || ${JSON.stringify(oauthUpdates)}::jsonb) - 'refreshLease')`,
+              credentialSecretRefs: credentialSecretRefsWith(current.refs, access),
+              status: "active",
+              updatedAt: now(),
+            })
+            .where(
+              and(
+                eq(connectionGrants.id, grant.id),
+                eq(connectionGrants.companyId, grant.companyId),
+                eq(connectionGrants.status, "active"),
+                sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
+              ),
+            )
+            .returning();
+        };
         const [updated] = machineSignIn
           ? await withAccountHomeSecretMutationLock(undefined, connection.companyId, () =>
             writeToolConnectionHealthChange(db, connection, async (tx) => {

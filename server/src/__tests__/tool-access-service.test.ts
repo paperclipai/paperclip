@@ -3804,7 +3804,7 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(grant!.credentialSecretRefs).toEqual([{ secretId: token.id, configPath: "oauth.access_token" }]);
   });
 
-  it("supersedes an in-flight OAuth refresh when a remote connection's credentials change", async () => {
+  it("leaves an in-flight OAuth refresh lease in place when a remote connection's credentials change", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
     const secret = await secretService(db).create(company.id, {
@@ -3829,9 +3829,83 @@ describeEmbeddedPostgres("tool access service", () => {
 
     const [grant] = await db.select().from(connectionGrants)
       .where(eq(connectionGrants.connectionId, connection.id));
-    expect(grant!.providerTenant?.oauth?.refreshLease).toBeUndefined();
+    expect(grant!.providerTenant?.oauth?.refreshLease).toMatchObject({ id: "in-flight" });
     expect(grant!.providerTenant?.oauth?.strategy).toBe("direct_oauth");
   });
+
+  it.each(["succeeds", "is rejected"])(
+    "keeps a header saved while an OAuth refresh that %s is waiting on the provider",
+    async (outcome) => {
+      vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_ID", "slack-client-id");
+      vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_SECRET", "slack-client-secret");
+      const company = await createCompany(db);
+      const userId = `overlapping-save-${randomUUID()}`;
+      await grantBoardUser(db, company.id, userId, [], "owner");
+      const actor = { actorType: "user" as const, actorId: userId };
+      const service = createTestToolAccessService(db);
+      const header = await secretService(db).create(company.id, {
+        provider: "local_encrypted",
+        name: `Remote overlap ${randomUUID()}`,
+        key: `remote.overlap.${randomUUID()}`,
+        value: "overlap-value",
+      });
+      let providerCalled!: () => void;
+      const refreshing = new Promise<void>((resolve) => { providerCalled = resolve; });
+      let answer!: () => void;
+      const mayAnswer = new Promise<void>((resolve) => { answer = resolve; });
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+        const href = String(url);
+        if (href === "https://slack.com/api/oauth.v2.user.access") {
+          if ((init?.body as URLSearchParams).get("grant_type") !== "refresh_token") {
+            return mcpHttpResponse(oauthToken("first-access-token", "first-refresh-token"));
+          }
+          providerCalled();
+          await mayAnswer;
+          return outcome === "succeeds"
+            ? mcpHttpResponse(oauthToken("next-access-token", "next-refresh-token"))
+            : new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400, headers: { "content-type": "application/json" } });
+        }
+        if (href === "https://mcp.slack.com/mcp") return mcpHttpResponse(catalogResponse([]));
+        throw new Error(`unexpected fetch ${href}`);
+      });
+      const connected = await service.connectGalleryApp(company.id, { galleryKey: "slack", name: "Overlapping save", grantKind: "organization" }, actor);
+      const started = await service.startOAuth(company.id, connected.connectionId, { redirectUri: "https://paperclip.example/api/tools/oauth/callback", actor });
+      await service.completeOAuthCallback({
+        state: new URL(started.authorizationUrl).searchParams.get("state")!,
+        code: "organization-code",
+        redirectUri: "https://paperclip.example/api/tools/oauth/callback",
+        actor,
+      });
+      const readGrant = async () => (await db.select().from(connectionGrants).where(and(
+        eq(connectionGrants.connectionId, connected.connectionId),
+        eq(connectionGrants.kind, "organization"),
+      )))[0]!;
+      const grant = await readGrant();
+      const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connected.connectionId));
+
+      const refresh = Promise.allSettled([
+        service.refreshOAuthGrantCredentials({ companyId: company.id, connectionId: connected.connectionId, grantId: grant.id, forceRefresh: true, actor }),
+      ]);
+      try {
+        await refreshing;
+        const lease = (await readGrant()).providerTenant?.oauth?.refreshLease;
+        await service.updateConnection(connected.connectionId, {
+          credentialRefs: [...connection!.credentialRefs, { name: "headers.X-Key", placement: "header", key: "X-Key", secretId: header.id }],
+          credentialSecretRefs: [...connection!.credentialSecretRefs, { secretId: header.id, configPath: "headers.X-Key" }],
+        });
+        expect((await readGrant()).providerTenant?.oauth?.refreshLease).toEqual(lease);
+      } finally {
+        answer();
+      }
+      const [result] = await refresh;
+
+      expect(result.status).toBe(outcome === "succeeds" ? "fulfilled" : "rejected");
+      const after = await readGrant();
+      expect(after.status).toBe(outcome === "succeeds" ? "active" : "needs_reauthorization");
+      expect(after.credentialSecretRefs.map((ref) => ref.configPath)).toContain("headers.X-Key");
+      expect(after.providerTenant?.oauth?.refreshLease).toBeUndefined();
+    },
+  );
 
   it("saves a remote connection's credentials when the organization grant holds JSON null metadata", async () => {
     const company = await createCompany(db);
