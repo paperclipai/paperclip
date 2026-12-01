@@ -9,6 +9,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   vi.doUnmock("@sentry/node");
@@ -56,16 +57,13 @@ describe("slow warnings", () => {
     return { sentry, sdk };
   }
 
-  it("groups successful starts by their longest phase and enriches run links", async () => {
+  it("groups measured starts by their longest phase and enriches run links", async () => {
     vi.stubEnv("PAPERCLIP_SENTRY_SLOW_START_MS", "");
     vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://paperclip.example");
     const { sentry, sdk } = await enableSentry();
-    for (const status of ["failed", "cancelled", "interrupted", "timed_out", "running"] as const) {
-      sentry.captureSlowAgentStart(reference, status, startup);
-    }
-    sentry.captureSlowAgentStart(reference, "succeeded", { ...startup, totalMs: 60_000 });
+    sentry.captureSlowAgentStart(reference, { ...startup, totalMs: 60_000 });
     expect(sdk.captureMessage).not.toHaveBeenCalled();
-    sentry.captureSlowAgentStart(reference, "succeeded", startup);
+    sentry.captureSlowAgentStart(reference, startup);
     expect(sdk.captureMessage).toHaveBeenCalledExactlyOnceWith("Slow agent start: heartbeat.prepare.workspace", {
       level: "warning",
       fingerprint: ["slow-agent-start", "heartbeat.prepare.workspace"],
@@ -97,16 +95,70 @@ describe("slow warnings", () => {
     setSentryRunLinkResolver(null);
   });
 
+  it("reports an agent still starting after the threshold without waiting for a run result", async () => {
+    const { sentry, sdk } = await enableSentry();
+    vi.useFakeTimers();
+    const startedAt = Date.now();
+    const startupWarning = sentry.watchSlowAgentStart(reference, startedAt, () => "getting_ready")!;
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sdk.captureMessage).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sdk.captureMessage).toHaveBeenCalledExactlyOnceWith("Slow agent start: getting_ready", {
+      level: "warning",
+      fingerprint: ["slow-agent-start", "getting_ready"],
+      tags: {
+        run_id: reference.runId, company_id: reference.companyId, agent_id: reference.agentId, task_id: reference.taskId,
+        event_kind: "slow_agent_start", startup_stage: "getting_ready",
+      },
+      contexts: { slow_agent_start: { total_ms: 60_001 } },
+    });
+
+    startupWarning.agentWorking(Date.now(), startup.phases);
+    startupWarning.stop();
+    expect(sdk.captureMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears the warning when activity begins or the attempt ends within the threshold", async () => {
+    const { sentry, sdk } = await enableSentry();
+    vi.useFakeTimers();
+    const startedAt = Date.now();
+    const started = sentry.watchSlowAgentStart(reference, startedAt, () => "starting_agent")!;
+    const stopped = sentry.watchSlowAgentStart({ ...reference, runId: "other-run" }, startedAt, () => "getting_ready")!;
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    started.agentWorking(Date.now(), startup.phases);
+    stopped.stop();
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(sdk.captureMessage).not.toHaveBeenCalled();
+  });
+
+  it("uses recorded phases when first activity is handled before a delayed timer", async () => {
+    const { sentry, sdk } = await enableSentry();
+    vi.useFakeTimers();
+    const startedAt = Date.now();
+    const warning = sentry.watchSlowAgentStart(reference, startedAt, () => "getting_ready")!;
+
+    vi.setSystemTime(startedAt + 60_001);
+    warning.agentWorking(Date.now(), startup.phases);
+    await vi.runAllTimersAsync();
+
+    expect(sdk.captureMessage).toHaveBeenCalledExactlyOnceWith(
+      "Slow agent start: heartbeat.prepare.workspace",
+      expect.objectContaining({ tags: expect.objectContaining({ slowest_phase: "heartbeat.prepare.workspace" }) }),
+    );
+  });
+
   it("uses configurable thresholds and limits each fingerprint for ten minutes", async () => {
     const now = vi.spyOn(performance, "now").mockReturnValue(0);
     vi.stubEnv("PAPERCLIP_SENTRY_SLOW_START_MS", "10");
     vi.stubEnv("PAPERCLIP_SENTRY_SLOW_REQUEST_MS", "20");
     const { sentry, sdk } = await enableSentry();
-    sentry.captureSlowAgentStart(reference, "succeeded", { ...startup, totalMs: 10 });
+    sentry.captureSlowAgentStart(reference, { ...startup, totalMs: 10 });
     sentry.captureSlowApiRequest("GET", "/api/issues/:id", 20);
     expect(sdk.captureMessage).not.toHaveBeenCalled();
-    sentry.captureSlowAgentStart(reference, "succeeded", { ...startup, totalMs: 11 });
-    sentry.captureSlowAgentStart({ ...reference, runId: "another-run" }, "succeeded", startup);
+    sentry.captureSlowAgentStart(reference, { ...startup, totalMs: 11 });
+    sentry.captureSlowAgentStart({ ...reference, runId: "another-run" }, startup);
     sentry.captureSlowApiRequest("GET", "/api/issues/:id", 21);
     sentry.captureSlowApiRequest("POST", "/api/issues/:id", 21);
     now.mockReturnValue(599_999);
@@ -151,7 +203,7 @@ describe("slow warnings", () => {
     const sdk = mockSentryPackage();
     const sentry = await importFreshSentry();
     await sentry.sentryReady;
-    sentry.captureSlowAgentStart(reference, "succeeded", startup);
+    sentry.captureSlowAgentStart(reference, startup);
     sentry.captureSlowApiRequest("GET", "/api/issues/:id", 6_000);
     expect(sentry.sentrySlowWarningsEnabled()).toBe(false);
     expect(sdk.captureMessage).not.toHaveBeenCalled();

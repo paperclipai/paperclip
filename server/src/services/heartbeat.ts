@@ -48,8 +48,8 @@ import { hasStoppedLocalProcessTree, legacyAdapterNeedsLocalProcessSettlement } 
 import { dotRunnerBroker } from "./dot-runner-broker.js";
 import { withRunExecutionTiming, measureRunPhase, measureWorkspaceSyncPhase, isWorkspaceSyncDetailPhase } from "./execution-preparation-timing.js";
 import { createHeartbeatPreparationTiming } from "./heartbeat/preparation-timing.js";
-import { beginRunStartupStages, endRunStartup, finishRunStartupStages } from "./run-startup-stage.js";
-import { captureSlowAgentStart, sentrySlowWarningsEnabled, slowAgentStartThreshold } from "../sentry.js";
+import { beginRunStartupStages, endRunStartup, finishRunStartupStages, getRunStartupStage } from "./run-startup-stage.js";
+import { watchSlowAgentStart } from "../sentry.js";
 import { createHeartbeatInstructionCopyRelease, createHeartbeatInstructionWorkingCopy } from "./heartbeat/instruction-working-copy.js";
 import { AgentDirectoryPreparationDeferral, deferRunForBusyAgentDirectory, prepareWithAgentDirectoryDeferral, REATTACH_AGENT_DIRECTORY_WAIT_MS } from "./heartbeat/agent-directory-busy.js";
 import { preparePredecessorRetirementFallback } from "./heartbeat/predecessor-retirement-fallback.js";
@@ -2003,7 +2003,6 @@ export function heartbeatService(
       onNativeExecutionLeaseAcquired?: () => Promise<void> },
   ) {
     const attemptStartedAtMs = Date.now();
-    const slowStart: { measurement?: Parameters<typeof captureSlowAgentStart>[2] } = {};
     let attestedQuestionResponseAtMs: number | null = null;
     if ((await getSchedulingSuppression()).suppressed) {
       try {
@@ -2137,6 +2136,11 @@ export function heartbeatService(
       beginRunStartupStages({ id: run.id, companyId: run.companyId, agentId: run.agentId,
         issueId: run.issueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null) });
     } catch (error) { logger.warn({ runId: run.id, error }, "Could not start run startup status"); }
+    const slowStartup = watchSlowAgentStart(
+      { runId: run.id, companyId: run.companyId, agentId: run.agentId, taskId: run.issueId ?? cleanupGateIssueId },
+      runOptions.nativeRestartRecovery ? attemptStartedAtMs : Math.min(run.startedAt?.getTime() ?? attemptStartedAtMs, attemptStartedAtMs),
+      () => getRunStartupStage(run.id)?.stage ?? "awaiting_agent_activity",
+    );
     const timePreparation = createHeartbeatPreparationTiming(run.id);
     const executionControl = createAdapterExecutionControl();
     endStorageOutageWaitOn(executionControl.controller.signal);
@@ -3898,12 +3902,7 @@ export function heartbeatService(
             dispatchPendingNativeStatusWakeups,
           },
           effects: {
-            onAgentWorking: sentrySlowWarningsEnabled() ? (at, phases) => {
-              const startedAt = runOptions.nativeRestartRecovery ? attemptStartedAtMs
-                : Math.min(run.startedAt?.getTime() ?? attemptStartedAtMs, attemptStartedAtMs);
-              const totalMs = at - startedAt;
-              if (totalMs > slowAgentStartThreshold()) slowStart.measurement = { totalMs, phases };
-            } : undefined,
+            onAgentWorking: slowStartup?.agentWorking,
             onUsageCaptureReady: (value) => { persistUsageCaptureFailure = value; },
             onNativeDispatchStarted: () => { nativeDispatchStarted = true; },
             onLegacyAdapterEntered: () => {
@@ -3975,6 +3974,7 @@ export function heartbeatService(
           issueContext, onLog,
         }));
       } catch (err) {
+        slowStartup?.stop();
         await persistUsageCaptureFailure?.();
         const agentDirectoryDeferral = await deferRunForBusyAgentDirectory(db, {
           run, error: err, leaseOwner: runOptions.nativeLeaseOwner, restartRecovery: runOptions.nativeRestartRecovery,
@@ -4229,6 +4229,7 @@ export function heartbeatService(
             logger.warn({ err: error, runId: run.id }, "Failed native recovery preparation could not be settled"));
       }
     } finally {
+      slowStartup?.stop();
       let caseHandoffCleanupSettled = false;
       let failedProcessCancellationSeen = failedProcessRunCancellations.has(run.id);
       await instructionWorkingCopy?.nativeInstructionReservation?.release().catch(error => logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed"));
@@ -4465,10 +4466,6 @@ export function heartbeatService(
           inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"])));
 
         latestRun = await getRun(run.id).catch(() => null);
-        if (latestRun && slowStart.measurement) {
-          captureSlowAgentStart({ runId: latestRun.id, companyId: latestRun.companyId, agentId: latestRun.agentId,
-            taskId: latestRun.issueId ?? cleanupGateIssueId }, latestRun.status, slowStart.measurement);
-        }
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status) && !isNativeRunnerOwnershipHeld(latestRun)) {
           await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: "task.run.measured",
             payload: { phase: "task.run.measured", durationMs: Date.now() - (latestRun.startedAt ?? latestRun.createdAt).getTime(),
