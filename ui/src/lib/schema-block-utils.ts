@@ -330,40 +330,57 @@ function isMatchingFenceClose(
   return true;
 }
 
+export interface ExtractedFencedSchemaBlocksResult {
+  blocks: SchemaBlock[];
+  truncated: boolean;
+}
+
 /**
  * Single-pass O(N) CommonMark fence scanner with zero multi-line regexes or
  * backreferences. Unterminated fences consume to EOF once without rescanning
- * inner lines, and oversized bodies/fence counts are bounded.
+ * inner lines, ordinary non-schema JSON blocks do not consume the schema-parse
+ * budget, and truncated scans are flagged explicitly so callers do not confuse
+ * skipped content with a missing result block.
  */
-export function extractFencedSchemaBlocks(markdown: string | null | undefined): SchemaBlock[] {
-  if (
-    !markdown ||
-    markdown.length > MAX_SCANNED_MARKDOWN_CHARS ||
-    (!markdown.includes("```") && !markdown.includes("~~~"))
-  ) {
-    return EMPTY_SCHEMA_BLOCKS as SchemaBlock[];
+export function extractFencedSchemaBlocksWithStatus(
+  markdown: string | null | undefined,
+): ExtractedFencedSchemaBlocksResult {
+  if (!markdown) {
+    return { blocks: EMPTY_SCHEMA_BLOCKS as SchemaBlock[], truncated: false };
+  }
+
+  let truncated = false;
+  let scanLimit = markdown.length;
+  if (scanLimit > MAX_SCANNED_MARKDOWN_CHARS) {
+    truncated = true;
+    scanLimit = MAX_SCANNED_MARKDOWN_CHARS;
+  }
+
+  const boundedSlice =
+    scanLimit === markdown.length ? markdown : markdown.slice(0, scanLimit);
+  if (!boundedSlice.includes("```") && !boundedSlice.includes("~~~")) {
+    return { blocks: EMPTY_SCHEMA_BLOCKS as SchemaBlock[], truncated };
   }
 
   const found: SchemaBlock[] = [];
   let openFence: OpenMarkdownFence | null = null;
-  let scannedJsonFences = 0;
+  let parsedSchemaCandidates = 0;
   let lineStart = 0;
-  const totalLen = markdown.length;
 
-  while (lineStart <= totalLen) {
+  while (lineStart <= scanLimit) {
     const nlIdx = markdown.indexOf("\n", lineStart);
-    const rawLineEnd = nlIdx === -1 ? totalLen : nlIdx;
+    const rawLineEnd = nlIdx === -1 || nlIdx > scanLimit ? scanLimit : nlIdx;
     const lineEnd =
       rawLineEnd > lineStart && markdown.charCodeAt(rawLineEnd - 1) === 13
         ? rawLineEnd - 1
         : rawLineEnd;
-    const nextLineStart = nlIdx === -1 ? totalLen + 1 : nlIdx + 1;
+    const nextLineStart =
+      nlIdx === -1 || nlIdx >= scanLimit ? scanLimit + 1 : nlIdx + 1;
 
     if (openFence === null) {
       openFence = matchFenceOpening(markdown, lineStart, lineEnd, nextLineStart);
     } else if (isMatchingFenceClose(markdown, lineStart, lineEnd, openFence)) {
       if (openFence.isJson) {
-        scannedJsonFences += 1;
         let bodyEnd = lineStart;
         if (bodyEnd > openFence.bodyStart && markdown.charCodeAt(bodyEnd - 1) === 10) {
           bodyEnd -= 1;
@@ -372,25 +389,45 @@ export function extractFencedSchemaBlocks(markdown: string | null | undefined): 
           }
         }
         const bodyLen = bodyEnd - openFence.bodyStart;
-        if (bodyLen > 0 && bodyLen <= MAX_SCHEMA_FENCE_BODY_CHARS) {
+        const metaRef = parseSchemaFenceMeta(openFence.meta);
+        if (bodyLen > MAX_SCHEMA_FENCE_BODY_CHARS) {
+          if (metaRef) {
+            truncated = true;
+          }
+        } else if (bodyLen > 0) {
           const rawBody = markdown.slice(openFence.bodyStart, bodyEnd);
-          const metaRef = parseSchemaFenceMeta(openFence.meta);
-          const parsed = parseJsonSchemaBlock(rawBody, metaRef?.ref ?? null);
-          if (parsed) {
-            found.push(parsed.block);
+          const isCandidate =
+            Boolean(metaRef) ||
+            (rawBody.includes('"schema"') && rawBody.includes('"data"'));
+          if (isCandidate) {
+            if (parsedSchemaCandidates >= MAX_SCANNED_JSON_FENCES) {
+              truncated = true;
+              openFence = null;
+              break;
+            }
+            parsedSchemaCandidates += 1;
+            const parsed = parseJsonSchemaBlock(rawBody, metaRef?.ref ?? null);
+            if (parsed) {
+              found.push(parsed.block);
+            }
           }
         }
       }
       openFence = null;
-      if (scannedJsonFences >= MAX_SCANNED_JSON_FENCES) {
-        break;
-      }
     }
 
     lineStart = nextLineStart;
   }
 
-  return found;
+  if (truncated && openFence?.isJson) {
+    truncated = true;
+  }
+
+  return { blocks: found, truncated };
+}
+
+export function extractFencedSchemaBlocks(markdown: string | null | undefined): SchemaBlock[] {
+  return extractFencedSchemaBlocksWithStatus(markdown).blocks;
 }
 
 export function getUnfencedSchemaBlocks(
@@ -408,6 +445,44 @@ export function getUnfencedSchemaBlocks(
   return remaining.length > 0 ? remaining : EMPTY_SCHEMA_BLOCKS;
 }
 
+export type SchemaBlockMatchStatus = "matched" | "missing" | "unverified";
+
+export function checkMatchingSchemaBlock(
+  schemaRef: string | null | undefined,
+  sources: {
+    schemaBlocks?: readonly SchemaBlock[] | null;
+    markdownBodies?: ReadonlyArray<string | null | undefined>;
+    commentSchemaBlocks?: ReadonlyArray<readonly SchemaBlock[] | null | undefined>;
+  },
+): SchemaBlockMatchStatus {
+  if (!schemaRef) return "missing";
+  let target: ParsedSchemaRef;
+  try {
+    target = parseSchemaRef(schemaRef.trim().toLowerCase());
+  } catch {
+    return "missing";
+  }
+
+  const matches = (block: SchemaBlock) =>
+    block.schema.toLowerCase() === target.name && block.version === target.version;
+
+  if (sources.schemaBlocks?.some(matches)) return "matched";
+  if (sources.commentSchemaBlocks?.some((list) => list?.some(matches))) return "matched";
+
+  let anyTruncated = false;
+  if (sources.markdownBodies) {
+    for (const body of sources.markdownBodies) {
+      if (!body) continue;
+      const scanned = extractFencedSchemaBlocksWithStatus(body);
+      if (scanned.blocks.some(matches)) return "matched";
+      if (scanned.truncated) {
+        anyTruncated = true;
+      }
+    }
+  }
+  return anyTruncated ? "unverified" : "missing";
+}
+
 export function hasMatchingSchemaBlock(
   schemaRef: string | null | undefined,
   sources: {
@@ -416,26 +491,7 @@ export function hasMatchingSchemaBlock(
     commentSchemaBlocks?: ReadonlyArray<readonly SchemaBlock[] | null | undefined>;
   },
 ): boolean {
-  if (!schemaRef) return false;
-  let target: ParsedSchemaRef;
-  try {
-    target = parseSchemaRef(schemaRef.trim().toLowerCase());
-  } catch {
-    return false;
-  }
-
-  const matches = (block: SchemaBlock) =>
-    block.schema.toLowerCase() === target.name && block.version === target.version;
-
-  if (sources.schemaBlocks?.some(matches)) return true;
-  if (sources.commentSchemaBlocks?.some((list) => list?.some(matches))) return true;
-  if (sources.markdownBodies) {
-    for (const body of sources.markdownBodies) {
-      if (!body) continue;
-      if (extractFencedSchemaBlocks(body).some(matches)) return true;
-    }
-  }
-  return false;
+  return checkMatchingSchemaBlock(schemaRef, sources) === "matched";
 }
 
 export function safeHttpsUrl(raw: unknown): string | null {

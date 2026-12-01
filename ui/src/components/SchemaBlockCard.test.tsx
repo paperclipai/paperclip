@@ -248,6 +248,24 @@ describe("SchemaBlockCard and MarkdownBody schema fences", () => {
     expect(matched).toBe(false);
     expect(elapsedMs).toBeLessThan(100);
   });
+
+  it("matches schema fences after >64 ordinary JSON fences and marks oversized bodies unverified instead of missing", async () => {
+    const { checkMatchingSchemaBlock } = await import("../lib/schema-block-utils");
+    const ordinaryFences = '```json\n{"plain":true}\n```\n'.repeat(80);
+    const trailingResult = '```json schema=test-report@1\n{"passed":true}\n```';
+    expect(
+      checkMatchingSchemaBlock("test-report@1", {
+        markdownBodies: [`${ordinaryFences}\n${trailingResult}`],
+      }),
+    ).toBe("matched");
+
+    const hugePrefix = "x".repeat(600 * 1024);
+    expect(
+      checkMatchingSchemaBlock("test-report@1", {
+        markdownBodies: [`${hugePrefix}\n${trailingResult}`],
+      }),
+    ).toBe("unverified");
+  });
 });
 
 describe("Comment profile attribution and key-value chips", () => {

@@ -22,7 +22,7 @@ import { Badge } from "@/components/ui/badge";
 import { ApiError } from "../../api/client";
 import { issuesApi } from "../../api/issues";
 import { queryKeys } from "../../lib/queryKeys";
-import { hasMatchingSchemaBlock } from "../../lib/schema-block-utils";
+import { checkMatchingSchemaBlock } from "../../lib/schema-block-utils";
 import { PropertyRow } from "./primitives";
 
 export interface KvLabelMutationPayload {
@@ -768,7 +768,7 @@ export function IssueResultSchemaRow({
 
   if (!ref) return null;
 
-  const matched = hasMatchingSchemaBlock(ref, {
+  const matchState = checkMatchingSchemaBlock(ref, {
     schemaBlocks: issue.schemaBlocks,
     markdownBodies: [
       issue.description,
@@ -791,7 +791,7 @@ export function IssueResultSchemaRow({
           <Braces className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />
           {ref}
         </Badge>
-        {matched ? (
+        {matchState === "matched" ? (
           <Badge
             variant="outline"
             className="status-chip gap-1 font-mono text-(length:--text-nano) font-normal"
@@ -800,6 +800,8 @@ export function IssueResultSchemaRow({
             <CheckCircle2 className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
             Matched
           </Badge>
+        ) : matchState === "unverified" ? (
+          <span className="text-xs text-muted-foreground">Scan limit reached</span>
         ) : issue.status === "done" ? (
           <Badge
             variant="outline"
