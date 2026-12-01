@@ -2,6 +2,7 @@ import type { Db } from "@paperclipai/db";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { pluginRegistryService } from "./plugin-registry.js";
+import { pluginSupportsLoginPty } from "./plugin-environment-driver.js";
 
 const MAX_LOGIN_CREDENTIAL_BYTES = 64 * 1024;
 /** Read only the fixed artifact of the exact durable login allocation. */
@@ -14,8 +15,8 @@ export async function readPluginLoginCredential(input: {
         !input.lease.providerLeaseId || typeof metadata.pluginId !== "string" || typeof metadata.driverKey !== "string") throw new Error();
     const plugin = await pluginRegistryService(input.db).getById(metadata.pluginId);
     const driver = plugin?.manifestJson.environmentDrivers?.find(candidate => candidate.driverKey === metadata.driverKey);
-    if (!plugin || plugin.status !== "ready" || driver?.supportsLoginPty !== true ||
-        !input.workerManager?.getWorker(plugin.id)?.supportedMethods.includes("loginPtyReadCredential")) throw new Error();
+    if (!plugin || plugin.status !== "ready" || !driver || !input.workerManager ||
+        !pluginSupportsLoginPty(driver, input.workerManager.getWorker(plugin.id)?.supportedMethods ?? [], true)) throw new Error();
     const result = await input.workerManager.call(plugin.id, "loginPtyReadCredential", {
       driverKey: metadata.driverKey, companyId: input.lease.companyId, environmentId: input.environment.id,
       providerLeaseId: input.lease.providerLeaseId, loginCommandKey: "codex",

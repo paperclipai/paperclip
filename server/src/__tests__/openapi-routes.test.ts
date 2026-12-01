@@ -155,6 +155,7 @@ const explicitOpenApiOperationCoverageExclusions = new Set([
   "GET /api/customer-success/v1/run-authority",
   "POST /api/customer-success/v1/read",
   "POST /api/customer-success/v1/read-v2",
+  "POST /api/customer-success/v1/read-v3",
   "POST /api/customer-success/v1/run-liveness",
   // OAuth discovery and protocol endpoints have their own metadata contract;
   // browser connection-management operations remain documented in the board API.
@@ -1367,7 +1368,11 @@ describe("openapi routes", () => {
       expect(operation.responses["404"]).toBeDefined();
     }
     expect(spec.paths[`${base}/greeting`].post.responses["200"].content["application/json"].schema)
-      .toMatchObject({ type: "object", required: ["started"], properties: { started: { type: "boolean" } } });
+      .toMatchObject({
+        type: "object",
+        required: ["started", "runId"],
+        properties: { started: { type: "boolean" }, runId: { type: "string", nullable: true } },
+      });
   });
 
   it("documents bounded bulk keyed document reads for native discovery", () => {

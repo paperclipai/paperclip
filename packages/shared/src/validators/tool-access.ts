@@ -523,13 +523,6 @@ export const connectToolAppSchema = z.object({
   if (value.resumeConnectionId && value.reconnectConnectionId) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["reconnectConnectionId"], message: "Choose resume or reconnect, not both" });
   }
-  if (value.resumeConnectionId && !value.galleryKey) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ["resumeConnectionId"],
-      message: "Only gallery app setup can resume a draft connection",
-    });
-  }
   const source = value.credentialSource ?? "paperclip_vault";
   if (source === "vercel_connect") {
     if (!value.vercelConnect) {
