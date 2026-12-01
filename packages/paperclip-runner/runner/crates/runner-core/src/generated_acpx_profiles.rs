@@ -51,7 +51,7 @@ pub(crate) fn acpx_release_profile(agent: &str) -> Option<AcpxReleaseProfile> {
             agent_runtime_package: Some("@deepseek-ai/dsh"),
             agent_runtime_version: Some("0.2.1-rc.5"),
             command_digest:
-                "sha256:8e237622e1adcfe83b842115b3affdea260626694bca5f99e358c92a76978e02",
+                "sha256:395ba2b21206a6b80530015bb9925f6ac2acf557249f8b0d0ad479c8cf15a648",
             requires_provider_policy: true,
             qualification_pending: true,
         },

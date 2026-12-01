@@ -55,6 +55,11 @@ jobs:
           run-id: ${{ steps.cached.outputs.run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/macos-runner-runtime
+      # Candidate builds can change package manifests. Publishing still
+      # consumes the committed lockfile maintained by the lockfile workflow.
+      - name: Resolve the candidate lockfile
+        if: steps.cached.outputs.run_id == '' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+        run: pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
       - run: pnpm install --frozen-lockfile
         if: steps.cached.outputs.run_id == ''
       - run: pnpm --filter @paperclipai/paperclip-runner build:typescript

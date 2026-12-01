@@ -14,7 +14,7 @@ export const QUALIFIED_ACPX_PROFILE_DATA = {
     "agentServerVersion": "1",
     "agentRuntimePackage": "@deepseek-ai/dsh",
     "agentRuntimeVersion": "0.2.1-rc.5",
-    "commandDigest": "sha256:8e237622e1adcfe83b842115b3affdea260626694bca5f99e358c92a76978e02",
+    "commandDigest": "sha256:395ba2b21206a6b80530015bb9925f6ac2acf557249f8b0d0ad479c8cf15a648",
     "qualificationStatus": "pending",
     "permissionPolicy": "interactive"
   },

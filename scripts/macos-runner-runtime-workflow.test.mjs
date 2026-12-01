@@ -20,6 +20,17 @@ test("the macOS producer builds the pinned executable on its native target and t
   assert.equal(JSON.parse(read("packages/paperclip-runner/package.json")).dependencies["opencode-ai"], "1.18.34");
 });
 
+test("candidate builds resolve their lockfile before the frozen install", () => {
+  const { jobs } = YAML.parse(read(".github/workflows/macos-runner-runtime.yml"));
+  const steps = jobs.build.steps;
+  const resolve = steps.findIndex(step => step.name === "Resolve the candidate lockfile");
+  const install = steps.findIndex(step => step.run === "pnpm install --frozen-lockfile");
+  assert.ok(resolve >= 0 && resolve < install);
+  assert.match(steps[resolve].if, /github.event_name == 'pull_request'/);
+  assert.match(steps[resolve].if, /github.event_name == 'merge_group'/);
+  assert.match(steps[resolve].run, /--resolution-only --ignore-scripts --no-frozen-lockfile/);
+});
+
 test("downloaded runtime inputs keep the image checkout clean", () => {
   const paths = ["docker/remote-runtimes/darwin-arm64.json", "docker/remote-runtimes/darwin-arm64.tar.gz"];
   const ignored = execFileSync("git", ["check-ignore", "--no-index", ...paths], { cwd: new URL("..", import.meta.url), encoding: "utf8" });

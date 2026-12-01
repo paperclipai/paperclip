@@ -32,7 +32,7 @@ export const ACPX_RELEASE_ATTESTATIONS = Object.freeze({
     nodeVersion: ["kimi-closure-pins.ts", "KIMI_NODE_VERSION"],
     closure: ["kimi-closure-pins.ts", "KIMI_DISTRIBUTION_CLOSURE_SHA256"],
   } },
-  dsh: { kind: "closure", pins: {} },
+  dsh: { kind: "closure", pins: { npmClosure: ["dsh-release-pins.ts", "DSH_NPM_CLOSURE_SHA256"] } },
   cursor: { kind: "declaration", path: "cursor-contract.json", digestField: "commandDigest" },
   antigravity: { kind: "declaration", path: "antigravity-distributions.json" },
 });

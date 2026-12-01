@@ -16,7 +16,7 @@ const packageFiles = [
   "scripts/acpx-release-attestations.mjs", "scripts/generate-acpx-profiles.mjs",
   "src/providers/grok/launcher.cjs", "src/drivers/acpx/copilot-closure-pins.ts",
   "src/drivers/acpx/pi-closure-pins.ts", "src/drivers/acpx/pi-node-pins.ts",
-  "src/drivers/acpx/kimi-closure-pins.ts",
+  "src/drivers/acpx/kimi-closure-pins.ts", "src/drivers/acpx/dsh-release-pins.ts",
   "src/drivers/acpx/generated-profiles.ts", "runner/crates/runner-core/src/generated_acpx_profiles.rs",
 ];
 
@@ -91,6 +91,10 @@ for (const [name, agents, edit] of [
   ["a Kimi platform closure", ["kimi"], root => {
     const path = join(root, "src/drivers/acpx/kimi-closure-pins.ts");
     writeFileSync(path, readFileSync(path, "utf8").replace(/"linux-x64": "[a-f0-9]{64}"/u, `"linux-x64": "${"0".repeat(64)}"`));
+  }],
+  ["the DSH npm closure", ["dsh"], root => {
+    const path = join(root, "src/drivers/acpx/dsh-release-pins.ts");
+    writeFileSync(path, readFileSync(path, "utf8").replace(/[a-f0-9]{64}/u, "0".repeat(64)));
   }],
   ["the Grok launcher bytes", ["grok"], root => {
     const path = join(root, "src/providers/grok/launcher.cjs");

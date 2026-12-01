@@ -346,6 +346,7 @@ const SKIP_PATH_PREFIXES = [
   // Generated paid-run transcripts contain historical copies of instructions,
   // including escaped warning examples; they are not authored guidance.
   "tests/runner-e2e/results/",
+  "packages/paperclip-runner/runner/target/",
 ];
 
 const SCAN_EXTENSIONS = new Set([
@@ -486,7 +487,7 @@ function scanForBrokenExecForm(): string[] {
 }
 
 describe("paperclipai CLI invocation safety", () => {
-  it("excludes generated runner evidence while preserving authored runner guidance", () => {
+  it("excludes generated runner evidence and build output while preserving authored runner guidance", () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "paperclip-cli-guidance-"));
     const sourcePaths = [
       "doc/CLI.md",
@@ -498,6 +499,7 @@ describe("paperclipai CLI invocation safety", () => {
       for (const relPath of [
         ...sourcePaths,
         "tests/runner-e2e/results/campaign/attempt-1/snapshots/api-state.json",
+        "packages/paperclip-runner/runner/target/release/deps/generated.json",
       ]) {
         const absPath = path.join(root, relPath);
         mkdirSync(path.dirname(absPath), { recursive: true });
