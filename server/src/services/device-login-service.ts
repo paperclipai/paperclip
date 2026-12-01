@@ -56,8 +56,8 @@ import type { LoginPtyWorkerManagerLike } from "./setup-token-transport-binding.
 // The service keeps the one-time login prompt in memory and returns it only
 // through the owner read path.
 
-/** The host timeout for the sandbox login command. It is exactly five minutes. */
-export const DEVICE_LOGIN_TIMEOUT_MS = 300_000;
+/** The host timeout for the sandbox login command (15 minutes, matching provider device-code TTLs). */
+export const DEVICE_LOGIN_TIMEOUT_MS = 15 * 60_000;
 
 // The fixed error for a sandbox provider that does not advertise the login
 // pseudo-terminal capability. The Codex device login runs the login command on a
