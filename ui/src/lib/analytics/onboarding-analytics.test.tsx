@@ -3,15 +3,22 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { BrowserAnalyticsConfig } from "@paperclipai/shared";
+import { ADAPTER_AUTH_MISSING_CHECK_CODE, type BrowserAnalyticsConfig } from "@paperclipai/shared";
+import { blocksAgentCreate } from "@/lib/onboarding-connection-test";
+import { isReportableAdapterLoginFailure } from "@/components/AgentConfigForm";
 import {
   captureProductAnalyticsEvent,
   resetProductAnalyticsForTest,
   setProductAnalyticsUser,
-  syncProductAnalytics,
+  startProductAnalytics,
   type ProductAnalyticsClient,
 } from "./product-analytics";
-import { captureOnboardingStepCompleted, useOnboardingAnalytics } from "./onboarding-analytics";
+import {
+  captureAgentChatMessageSent,
+  captureOnboardingStepCompleted,
+  captureOnboardingStepFailed,
+  useOnboardingAnalytics,
+} from "./onboarding-analytics";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -75,7 +82,8 @@ const schedule = (start: () => void) => {
 };
 
 async function startAnalytics() {
-  syncProductAnalytics(config, "granted", { load, schedule, immediate: true });
+  startProductAnalytics(config, { load, schedule });
+  scheduled?.();
   await flush();
 }
 
@@ -100,17 +108,8 @@ describe("browser product events", () => {
     expect(client.capture).not.toHaveBeenCalled();
   });
 
-  it.each(["denied", "ask"] as const)("captures nothing when consent is %s", async (consent) => {
-    syncProductAnalytics(config, consent, { load, schedule, immediate: true });
-    await flush();
-    captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
-    await flush();
-    expect(client.init).not.toHaveBeenCalled();
-    expect(client.capture).not.toHaveBeenCalled();
-  });
-
   it("holds events from before posthog-js loads and sends them with their own time", async () => {
-    syncProductAnalytics(config, "granted", { load, schedule });
+    startProductAnalytics(config, { load, schedule });
     captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
     expect(client.capture).not.toHaveBeenCalled();
     scheduled!();
@@ -123,19 +122,21 @@ describe("browser product events", () => {
     );
   });
 
-  it("drops held events when consent is withdrawn before posthog-js loads", async () => {
-    syncProductAnalytics(config, "granted", { load, schedule });
-    captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
+  it("bounds the pre-load queue to 50 events", async () => {
+    startProductAnalytics(config, { load, schedule });
+    for (let index = 0; index < 50; index++) {
+      captureProductAnalyticsEvent("onboarding_step_viewed", { step: "create_agent" });
+    }
+    captureProductAnalyticsEvent("onboarding_step_viewed", { step: "review" });
     scheduled!();
-    syncProductAnalytics(config, "denied", { load, schedule });
     await flush();
-    captureProductAnalyticsEvent("onboarding_dismissed", { step: "create_agent" });
-    expect(client.capture).not.toHaveBeenCalled();
+    expect(client.capture).toHaveBeenCalledTimes(50);
+    expect(captured()).not.toContainEqual(["onboarding_step_viewed", { step: "review" }]);
   });
 
-  it("drops held events when the signed-in person changes before posthog-js loads", async () => {
+  it("drops held events on a person change before posthog-js loads", async () => {
     setProductAnalyticsUser({ id: "user-1", email: null, name: null });
-    syncProductAnalytics(config, "granted", { load, schedule });
+    startProductAnalytics(config, { load, schedule });
     captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
     setProductAnalyticsUser(null);
     setProductAnalyticsUser({ id: "user-2", email: null, name: null });
@@ -148,19 +149,12 @@ describe("browser product events", () => {
 
   it("keeps held events when the same person is set again before posthog-js loads", async () => {
     setProductAnalyticsUser({ id: "user-1", email: null, name: null });
-    syncProductAnalytics(config, "granted", { load, schedule });
+    startProductAnalytics(config, { load, schedule });
     captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
     setProductAnalyticsUser({ id: "user-1", email: "jane@example.com", name: null });
     scheduled!();
     await flush();
     expect(captured()).toEqual([["onboarding_opened", { step: "create_agent" }]]);
-  });
-
-  it("stops capturing after consent is withdrawn", async () => {
-    await startAnalytics();
-    syncProductAnalytics(config, "denied", { load, schedule });
-    captureProductAnalyticsEvent("onboarding_opened", {});
-    expect(client.capture).not.toHaveBeenCalled();
   });
 });
 
@@ -249,12 +243,98 @@ describe("onboarding funnel events", () => {
     ]);
   });
 
-  it("captures nothing in the wizard when consent is not granted", async () => {
-    syncProductAnalytics(config, "ask", { load, schedule, immediate: true });
+  it("sends queued wizard events once posthog-js loads without reopening the wizard", async () => {
+    startProductAnalytics(config, { load, schedule });
     const wizard = renderWizard({ open: true, step: 3 });
     act(() => wizard.result.current.opened(3, 3));
     wizard.rerender({ open: true, step: 4, connectOutcome: "subscription" });
     act(() => wizard.result.current.dismissed(4));
     expect(client.capture).not.toHaveBeenCalled();
+    expect(client.init).not.toHaveBeenCalled();
+
+    scheduled!();
+    await flush();
+    expect(captured()).toEqual([
+      ["onboarding_opened", { step: "create_agent" }],
+      ["onboarding_step_viewed", { step: "create_agent" }],
+      ["onboarding_step_completed", { step: "create_agent" }],
+      ["onboarding_step_viewed", { step: "connect_model" }],
+      ["onboarding_dismissed", { step: "connect_model" }],
+    ]);
+  });
+
+  it("captures structured onboarding failures and drops unsafe provider strings", async () => {
+    await startAnalytics();
+    captureOnboardingStepFailed({
+      step: "connect_model",
+      reason: "api_key_save_failed",
+      provider: "Anthropic",
+      method: "api_key",
+    });
+    captureOnboardingStepFailed({
+      step: "connect_model",
+      reason: "subscription_login_failed",
+      provider: "secret token=sk-123",
+      method: "subscription",
+    });
+    captureOnboardingStepFailed({
+      step: "launch",
+      reason: "greeting_failed",
+    });
+    expect(captured()).toEqual([
+      ["onboarding_step_failed", { step: "connect_model", reason: "api_key_save_failed", provider: "anthropic", method: "api_key" }],
+      ["onboarding_step_failed", { step: "connect_model", reason: "subscription_login_failed", method: "subscription" }],
+      ["onboarding_step_failed", { step: "launch", reason: "greeting_failed" }],
+    ]);
+  });
+
+  it("captures agent chat messages with onboarding_chat vs agent_chat surface only", async () => {
+    await startAnalytics();
+    captureAgentChatMessageSent("onboarding_chat");
+    captureAgentChatMessageSent("agent_chat");
+    expect(captured()).toEqual([
+      ["agent_chat_message_sent", { surface: "onboarding_chat" }],
+      ["agent_chat_message_sent", { surface: "agent_chat" }],
+    ]);
+  });
+
+  it("blocksAgentCreate flags fail results and warn/pass results with missing-auth checks", () => {
+    const base = {
+      adapterType: "codex_local",
+      testedAt: "2026-01-01T00:00:00.000Z",
+    };
+    expect(blocksAgentCreate({ ...base, status: "fail", checks: [] })).toBe(true);
+    expect(
+      blocksAgentCreate({
+        ...base,
+        status: "warn",
+        checks: [{ code: ADAPTER_AUTH_MISSING_CHECK_CODE, level: "warn", message: "Auth required" }],
+      }),
+    ).toBe(true);
+    expect(
+      blocksAgentCreate({
+        ...base,
+        status: "pass",
+        checks: [{ code: ADAPTER_AUTH_MISSING_CHECK_CODE, level: "warn", message: "Auth required" }],
+      }),
+    ).toBe(true);
+    expect(
+      blocksAgentCreate({
+        ...base,
+        status: "warn",
+        checks: [{ code: "other_warning", level: "warn", message: "Non-blocking warning" }],
+      }),
+    ).toBe(false);
+    expect(blocksAgentCreate({ ...base, status: "pass", checks: [] })).toBe(false);
+  });
+
+  it("isReportableAdapterLoginFailure covers start/poll/timeout failures and excludes cancellation and retries", () => {
+    expect(isReportableAdapterLoginFailure({ active: true, retrying: false, status: "failed", hasFailure: true })).toBe(true);
+    expect(isReportableAdapterLoginFailure({ active: true, retrying: false, status: "timed_out", hasFailure: true })).toBe(true);
+    expect(isReportableAdapterLoginFailure({ active: true, retrying: false, status: undefined, hasFailure: true })).toBe(true);
+    expect(isReportableAdapterLoginFailure({ active: true, retrying: false, status: "cancelled", hasFailure: true })).toBe(false);
+    expect(isReportableAdapterLoginFailure({ active: true, retrying: true, status: "failed", hasFailure: true })).toBe(false);
+    expect(isReportableAdapterLoginFailure({ active: false, retrying: false, status: "failed", hasFailure: true })).toBe(false);
+    expect(isReportableAdapterLoginFailure({ active: true, retrying: false, status: "waiting_for_user", hasFailure: false })).toBe(false);
   });
 });

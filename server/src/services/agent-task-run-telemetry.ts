@@ -1,18 +1,19 @@
 import { and, eq, sql } from "drizzle-orm";
 import { agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
-import { agentHarnessType, requiresExecutionReconciliation } from "@paperclipai/shared";
+import { agentHarnessName, requiresExecutionReconciliation } from "@paperclipai/shared";
 import { PERMANENT_FAILURE_CODES, RESTART_CLASS_FAILURE_CODES, SETUP_FAILURE_CODES } from "./continuation-cause.js";
-import { trackAgentTaskRun } from "@paperclipai/shared/telemetry";
+import { trackAgentTaskCompleted, trackAgentTaskRun } from "@paperclipai/shared/telemetry";
 import { parseObject } from "../adapters/utils.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
+import { reportFinalizedRunDiagnostics } from "./run-platform-diagnostics.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type TelemetryRun = Pick<HeartbeatRun,
   "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "usageJson" | "contextSnapshot"
   | "errorCode" | "resultJson">
-  & Partial<Pick<HeartbeatRun, "responsibleUserId">>;
+  & Partial<Pick<HeartbeatRun, "responsibleUserId" | "error" | "stderrExcerpt" | "driverKind" | "runtimeMode">>;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -41,6 +42,7 @@ const PLATFORM_FAILURE_CODES = new Set<string>([
   "native_execution_ownership_unverified",
   "lease_released_before_terminal",
   "plugin_worker_unavailable",
+  "workspace_storage_pending",
   "native_workspace_sync_out_retry_exhausted",
   "queued_run_claim_rejected",
 ]);
@@ -53,6 +55,8 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   user_secret_definition_missing: "missing_access",
   user_secret_definition_inactive: "missing_access",
   github_access_denied: "missing_access",
+  github_app_installation_suspended: "missing_access",
+  github_repo_outside_app_installations: "missing_access",
   github_repo_not_accessible: "missing_access",
   github_auth_required: "missing_access",
   project_access_denied: "missing_access",
@@ -144,7 +148,7 @@ export function agentRunFailureCause(input: {
 }
 
 export function telemetryAdapterType(agent: { adapterType: string; adapterConfig: unknown }): string {
-  return agentHarnessType(agent.adapterType, parseObject(agent.adapterConfig));
+  return agentHarnessName(agent.adapterType, parseObject(agent.adapterConfig));
 }
 
 function providerFailureCategory(resultJson: unknown): string | null {
@@ -203,6 +207,7 @@ function resolveDurationSeconds(
  * remove the delay.
  */
 export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void> {
+  void reportFinalizedRunDiagnostics(db, run);
   try {
     const client = getTelemetryClient();
     if (!client) return;
@@ -308,6 +313,10 @@ export async function emitAgentTaskRunById(
         responsibleUserId: heartbeatRuns.responsibleUserId,
         contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId')`,
         errorCode: heartbeatRuns.errorCode,
+        error: heartbeatRuns.error,
+        stderrExcerpt: heartbeatRuns.stderrExcerpt,
+        driverKind: heartbeatRuns.driverKind,
+        runtimeMode: heartbeatRuns.runtimeMode,
         resultJson: sql<Record<string, unknown> | null>`jsonb_build_object('providerFailure', jsonb_build_object('category', ${heartbeatRuns.resultJson}->'providerFailure'->'category'))`,
       })
       .from(heartbeatRuns)
@@ -316,5 +325,53 @@ export async function emitAgentTaskRunById(
     if (run) await emitAgentTaskRun(db, run);
   } catch (err) {
     logger.warn({ err, runId: input.runId }, "failed to load run for agent.task_run telemetry");
+  }
+}
+
+export async function emitAgentTaskCompleted(
+  db: Db,
+  input: {
+    companyId: string;
+    agentId: string;
+    issueId: string;
+    taskCreatedByUserId?: string | null;
+    taskAssignedByUserId?: string | null;
+    runOwnerUserId?: string | null;
+  },
+): Promise<void> {
+  try {
+    const client = getTelemetryClient();
+    if (!client) return;
+
+    const agent = await db
+      .select({
+        id: agents.id,
+        role: agents.role,
+        adapterType: agents.adapterType,
+        adapterConfig: agents.adapterConfig,
+      })
+      .from(agents)
+      .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)))
+      .then((rows) => rows[0] ?? null);
+    if (!agent) return;
+
+    const model = readNonEmptyString(parseObject(agent.adapterConfig).model) ?? undefined;
+    const person = resolveTelemetryPerson({
+      taskCreatedByUserId: input.taskCreatedByUserId,
+      taskAssignedByUserId: input.taskAssignedByUserId,
+      runOwnerUserId: input.runOwnerUserId,
+    });
+    withTelemetryActor({ companyId: input.companyId, person }, () => trackAgentTaskCompleted(client, {
+      agentRole: agent.role,
+      agentId: agent.id,
+      adapterType: telemetryAdapterType(agent),
+      ...(model ? { model } : {}),
+      taskId: input.issueId,
+    }));
+  } catch (err) {
+    logger.warn(
+      { err, issueId: input.issueId },
+      "failed to emit agent.task_completed telemetry",
+    );
   }
 }

@@ -1080,6 +1080,24 @@ describe("PaperclipRunnerToolAuthority", () => {
     }
   });
 
+  it("moves assigned tools on demand when the run's reserved attachment bytes leave no room for them", async () => {
+    const listToolsForNamedGateway = vi.fn().mockResolvedValue(Array.from({ length: 40 }, (_, i) => ({
+      name: `app.lookup_${i}`, displayName: `Lookup ${i}`, description: "Read a fixture",
+      parametersSchema: { type: "object", properties: { query: { type: "string", description: "Lookup field documentation. ".repeat(80) } } }, risk: "read",
+    })));
+    const assignedMcpTools = await createAssignedMcpTools({
+      gateway: { listToolsForNamedGateway } as unknown as ToolGatewayService,
+      gatewayPublicId: "fixture", bearerToken: "fixture-token",
+    });
+    const binding = { companyId, agentId, issueId, runId, assignedMcpTools };
+    const direct = new PaperclipRunnerToolAuthority(db, binding).definitions().map(tool => String(tool.name));
+    expect(direct.filter(name => name.includes("lookup"))).toHaveLength(40);
+    const reserved = new PaperclipRunnerToolAuthority(db, { ...binding, runAttachReservedBytes: 340 * 1024 })
+      .definitions().map(tool => String(tool.name));
+    expect(reserved.filter(name => name.includes("lookup"))).toEqual([]);
+    expect(reserved).toEqual(expect.arrayContaining(["paperclip_search_assigned_tools", "paperclip_call_assigned_tool"]));
+  });
+
   it("fits large assigned catalogs alongside workspace and completion tools without dropping task tools", async () => {
     const listToolsForNamedGateway = vi.fn().mockResolvedValue(Array.from({ length: 224 }, (_, i) => ({
       name: `app.action_${i}`, displayName: `Action ${i}`, description: "Read a fixture",
@@ -1338,6 +1356,35 @@ describe("PaperclipRunnerToolAuthority", () => {
         arguments: { ...call.arguments, body: "Conflicting retry." },
       }),
     ).rejects.toThrow("paperclip_runner_tool_idempotency_conflict");
+  });
+
+  it("honors the revision limit and returns a read too large to journal as a small named tool error", async () => {
+    // A Sentry case document accumulates many large revisions. Its full
+    // history once exceeded the PRP command bound, so the run disconnected
+    // and restart recovery reran the same read and failed the run.
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    let baseRevisionId: string | null = null;
+    for (let revision = 1; revision <= 5; revision += 1) {
+      const written = await authority.execute({ tool: "write_document", callId: `history-${revision}`, arguments: {
+        idempotencyKey: `history-${revision}`, key: "large-history", title: "Case", baseRevisionId,
+        body: `Revision ${revision}\n${"evidence ".repeat(18_000)}`, changeSummary: `Revision ${revision}`,
+      } }) as { document: { latestRevisionId: string } };
+      baseRevisionId = written.document.latestRevisionId;
+    }
+
+    const latest = await authority.execute({ tool: "list_document_revisions", callId: "latest-revision",
+      arguments: { key: "large-history", limit: 1 } }) as { revisions: Array<{ revisionNumber: number }> };
+    expect(latest.revisions.map(revision => revision.revisionNumber)).toEqual([5]);
+    const recent = await authority.execute({ tool: "list_document_revisions", callId: "recent-revisions",
+      arguments: { key: "large-history", limit: 2 } }) as { revisions: Array<{ revisionNumber: number }> };
+    expect(recent.revisions.map(revision => revision.revisionNumber)).toEqual([5, 4]);
+
+    const oversized = { tool: "list_document_revisions", callId: "whole-history", arguments: { key: "large-history" } };
+    await expect(authority.execute(oversized)).rejects.toThrow(/^paperclip_runner_read_result_too_large: The list_document_revisions result is \d+ bytes/);
+    const recovered = await authority.recover(oversized);
+    expect(recovered).toMatchObject({ isError: true, result: { success: false,
+      contentItems: [{ type: "inputText", text: expect.stringContaining("paperclip_runner_read_result_too_large") }] } });
+    expect(Buffer.byteLength(JSON.stringify(recovered))).toBeLessThan(1_000);
   });
 
   it("settles a write_document a restart orphaned from its transactional receipt, applying it at most once", async () => {

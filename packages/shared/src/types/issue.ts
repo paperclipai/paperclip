@@ -31,6 +31,7 @@ import type {
   IssueRecoveryActionOwnerType,
   IssueBlockerStallRelation,
   IssueRecoveryActionStatus,
+  IssueScope,
   IssueWorkMode,
   IssueThreadInteractionContinuationPolicy,
   IssueThreadInteractionCanonicalResolverPolicy,
@@ -957,6 +958,7 @@ export interface Issue {
   description: string | null;
   descriptionTruncated?: boolean;
   status: IssueStatus;
+  scope?: IssueScope;
   workMode: IssueWorkMode;
   priority: IssuePriority;
   reviewPolicy: IssueReviewPolicy | null;
@@ -1065,6 +1067,7 @@ export type CompactIssue = Pick<
   | "description"
   | "displayStatus"
   | "status"
+  | "scope"
   | "workMode"
   | "priority"
   | "reviewPolicy"
@@ -1158,6 +1161,12 @@ export interface IssueComment {
   deletedByRunId?: string | null;
   sourceTrust?: SourceTrustMetadata | null;
   followUpRequested?: boolean;
+  /**
+   * Server-derived and read-only: the user's message asked the assignee's
+   * native command (Google Antigravity's `/swarm`), as recorded by the server
+   * when it accepted the request. Never taken from comment text or metadata.
+   */
+  nativeCommand?: "swarm";
   createdAt: Date;
   updatedAt: Date;
 }
@@ -1269,6 +1278,7 @@ export interface IssueCommentMetadataSection {
 
 export interface IssueCommentMetadata {
   version: 1;
+  onboardingWelcomeAgentId?: string;
   chatMessage?: {
     sourceTaskId: string;
     sourceTaskIdentifier: string;
