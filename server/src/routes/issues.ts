@@ -326,7 +326,10 @@ import {
 } from "../attachment-types.js";
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
-import { getDefaultCloudTrialInferenceController } from "../services/cloud-trial-inference.js";
+import {
+  getDefaultCloudTrialInferenceController,
+  isCloudTrialWorkGateExemptOriginKind,
+} from "../services/cloud-trial-inference.js";
 import { shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import {
@@ -13859,19 +13862,11 @@ export function issueRoutes(
       // unless the company is on Cloud trial-only inference (Trigger B): allow
       // the task/subtask to be created in a held state without dispatching a
       // trial run and flip the connect-model gate.
-      const CLOUD_TRIAL_WORK_GATE_EXEMPT_ORIGIN_KINDS = new Set([
-        "onboarding_first_task",
-        "task_watchdog",
-        "harness_liveness_escalation",
-        "stale_active_run_evaluation",
-        "issue_productivity_review",
-        "stranded_issue_recovery",
-      ]);
       const cloudTrialWorkHeld =
         !isOnboardingFirstTask &&
         !issue.conversationAgentId &&
         !isClosedIssueStatus(issue.status) &&
-        !CLOUD_TRIAL_WORK_GATE_EXEMPT_ORIGIN_KINDS.has(issue.originKind ?? "")
+        !isCloudTrialWorkGateExemptOriginKind(issue.originKind)
           ? (
               await getDefaultCloudTrialInferenceController()
                 .holdIssueForWorkGate(db, companyId, {
