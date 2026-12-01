@@ -419,7 +419,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     const { companyId, skill, directory } = await linkedVersionedSkill();
     const outOfBand = "---\nname: release-review\ndescription: Review releases.\n---\n\n# Review\nCheck the signatures first.\n";
     await fs.writeFile(path.join(directory, "SKILL.md"), outOfBand, "utf8");
-    const afterRecord = vi.fn(async () => {});
+    const afterRecord = vi.fn(async (_version: { id: string }, _database: unknown) => {});
     const recorded = await svc.recordFileStateOutsideVersionHistory(companyId, skill.id, { afterRecord });
     expect(recorded).not.toBeNull();
     expect(afterRecord).toHaveBeenCalledTimes(1);
