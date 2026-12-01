@@ -67,3 +67,14 @@ test("a failed intent save stops submission after valid composer preparation", a
   expect(attempts).toBe(1);
   expect(await saved(page, "intent-save-failed")).toEqual([]);
 });
+
+test("page loss after intent persistence keeps the intent without replaying Send", async ({ page }) => {
+  await open(page, "page-loss-after-intent");
+  const intents: string[] = [];
+  await expect(sendHireHandoffMessage(page, message(true), references, Date.now() + 10_000, async () => {
+    intents.push("review");
+    await page.close();
+  })).rejects.toThrow(/closed/);
+  expect(intents).toEqual(["review"]);
+  expect(await saved(page, "page-loss-after-intent")).toEqual([]);
+});
