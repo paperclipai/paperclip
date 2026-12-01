@@ -88,7 +88,7 @@ unrecognized private content`;
     const result = buildBrowserErrorContext({ boundary: "app" });
     document.documentElement.classList.add("translated-ltr");
     expect(result.contexts.browser_state).toEqual({
-      ready_state: "interactive", visibility_state: "hidden", translation_marker: false,
+      ready_state: "interactive", visibility_state: "hidden", translation_marker: false, automation: false,
     });
   });
 
@@ -99,9 +99,33 @@ unrecognized private content`;
       tags: { react_error_boundary: "app" },
       contexts: {
         react: { componentStack: "\n    at TaskDetail" },
-        browser_state: { visibility_state: document.visibilityState },
+        browser_state: { visibility_state: document.visibilityState, automation: false },
         page_lifecycle: expect.objectContaining({ pagehide_seen: false }),
       },
+    });
+  });
+
+  // jsdom has no `navigator.webdriver`; define it on the instance for a test.
+  function withWebdriver(get: () => unknown, run: () => void) {
+    Object.defineProperty(navigator, "webdriver", { configurable: true, get });
+    try {
+      run();
+    } finally {
+      delete (navigator as unknown as Record<string, unknown>).webdriver;
+    }
+  }
+
+  it("records whether a WebDriver session controls the browser", () => {
+    withWebdriver(() => true, () => {
+      expect(buildBrowserErrorContext({ boundary: "app" }).contexts.browser_state).toHaveProperty("automation", true);
+    });
+  });
+
+  it("keeps other browser state when the automation flag cannot be read", () => {
+    withWebdriver(() => { throw new Error("unavailable"); }, () => {
+      const state = buildBrowserErrorContext({ boundary: "app" }).contexts.browser_state;
+      expect(state).not.toHaveProperty("automation");
+      expect(state).toHaveProperty("translation_marker", false);
     });
   });
 

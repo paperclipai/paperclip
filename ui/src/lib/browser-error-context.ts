@@ -29,6 +29,7 @@ export function readBrowserErrorState() {
     ready_state?: "loading" | "interactive" | "complete";
     visibility_state?: "visible" | "hidden";
     translation_marker?: boolean;
+    automation?: boolean;
   } = {};
   if (typeof document !== "undefined") {
     // Each read is optional. A DOM wrapper or extension must not prevent the
@@ -45,6 +46,11 @@ export function readBrowserErrorState() {
     } catch { /* diagnostic unavailable */ }
     try {
       browserState.translation_marker = readPageTranslationMarker();
+    } catch { /* diagnostic unavailable */ }
+    try {
+      // A WebDriver-controlled browser sets this flag. It separates scripted
+      // sessions from people without sending the user agent.
+      browserState.automation = navigator.webdriver === true;
     } catch { /* diagnostic unavailable */ }
   }
   return browserState;
@@ -98,6 +104,38 @@ function bucketElapsed(ms: number): ElapsedBucket {
 /** Classify without reading the rejected value or calling into the promise. */
 export function classifyRejectionReason(reason: unknown) {
   return reason === null ? "null" : typeof reason;
+}
+
+export type ThrownValueKind =
+  | "error"
+  | "error_stackless"
+  | "string"
+  | "number"
+  | "boolean"
+  | "bigint"
+  | "symbol"
+  | "undefined"
+  | "null"
+  | "object"
+  | "function";
+
+/**
+ * Classify a value that reached `window.onerror`. A thrown primitive has no
+ * stack of its own, so the SDK reports only the frame where the browser saw
+ * it. Never coerce or copy the value. Read only the stack's presence.
+ */
+export function classifyThrownValue(value: unknown): ThrownValueKind {
+  try {
+    if (value instanceof Error) {
+      // V8 frames start with "at "; Firefox and Safari frames end in a
+      // line:column location.
+      const stack: unknown = value.stack;
+      return typeof stack === "string" && /\n\s*at |:\d+:\d+/.test(stack) ? "error" : "error_stackless";
+    }
+  } catch {
+    return "object";
+  }
+  return value === null ? "null" : typeof value;
 }
 
 function classifyRejectionPromise(event: PromiseRejectionEvent): RejectionPromiseKind {
