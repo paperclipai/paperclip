@@ -45,7 +45,7 @@ import { useSidebar } from "../context/SidebarContext";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { SidebarRailProvider, useSidebarRailState, type SidebarRailValue } from "../hooks/useSidebarRail";
 import { useResponsibilitiesEnabled } from "../hooks/useResponsibilitiesEnabled";
-import { resolveNavShortcutPath, type NavShortcutId } from "../lib/nav-shortcuts";
+import { resolveNavShortcutPath, type NavShortcutId, OPEN_SHORTCUTS_EVENT } from "../lib/nav-shortcuts";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { useCompanyPageMemory } from "../hooks/useCompanyPageMemory";
 import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
@@ -109,7 +109,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     [sidebarRailState, railCollapsed],
   );
   const { enabled: responsibilitiesHome } = useResponsibilitiesEnabled();
-  const { openNewIssue, openOnboarding } = useDialogActions();
+  const { openOnboarding, openQuickAdd, toggleQuickAdd } = useDialogActions();
   const { panelContent, panelVisible, panelShowsArtifact, togglePanelVisible, setPanelVisible } = usePanel();
   // Optional: Layout also renders in harnesses without a ToastProvider.
   const pushToast = useOptionalToastActions()?.pushToast ?? null;
@@ -186,6 +186,11 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const mobileNavVisible = useMobileNavVisibility(isMobile, location.pathname);
   const mobileViewportRef = useMobileVisualViewport(true);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  useEffect(() => {
+    const open = () => setShortcutsOpen(true);
+    window.addEventListener(OPEN_SHORTCUTS_EVENT, open);
+    return () => window.removeEventListener(OPEN_SHORTCUTS_EVENT, open);
+  }, []);
   const matchedCompany = useMemo(() => {
     if (!companyPrefix) return null;
     const requestedPrefix = companyPrefix.toUpperCase();
@@ -440,7 +445,8 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   }, [navigate, responsibilitiesHome]);
 
   useKeyboardShortcuts({
-    onNewIssue: () => openNewIssue(),
+    onNewIssue: () => openQuickAdd(),
+    onQuickAdd: toggleQuickAdd,
     onSearch: openSearch,
     onToggleSidebar: handleToggleSidebar,
     onTogglePanel: togglePanel,

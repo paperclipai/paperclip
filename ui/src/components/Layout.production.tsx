@@ -45,6 +45,7 @@ import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
+import { OPEN_SHORTCUTS_EVENT } from "../lib/nav-shortcuts";
 import { useCompanyPageMemory } from "../hooks/useCompanyPageMemory";
 import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
 import { useMobileVisualViewport } from "../hooks/useMobileVisualViewport";
@@ -114,7 +115,7 @@ export function Layout() {
     toggleSidebar,
     isMobile,
   } = useSidebar();
-  const { openNewIssue, openOnboarding } = useDialogActions();
+  const { openOnboarding, openQuickAdd, toggleQuickAdd } = useDialogActions();
   const { togglePanelVisible } = usePanel();
   // Optional: Layout also renders in harnesses without a ToastProvider.
   const pushToast = useOptionalToastActions()?.pushToast ?? null;
@@ -159,6 +160,11 @@ export function Layout() {
   const mobileNavVisible = useMobileNavVisibility(isMobile, location.pathname);
   const mobileViewportRef = useMobileVisualViewport(true);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  useEffect(() => {
+    const open = () => setShortcutsOpen(true);
+    window.addEventListener(OPEN_SHORTCUTS_EVENT, open);
+    return () => window.removeEventListener(OPEN_SHORTCUTS_EVENT, open);
+  }, []);
   const matchedCompany = useMemo(() => {
     if (!companyPrefix) return null;
     const requestedPrefix = companyPrefix.toUpperCase();
@@ -327,7 +333,8 @@ export function Layout() {
   useCompanyPageMemory();
 
   useKeyboardShortcuts({
-    onNewIssue: () => openNewIssue(),
+    onNewIssue: () => openQuickAdd(),
+    onQuickAdd: toggleQuickAdd,
     onSearch: openSearch,
     onToggleSidebar: toggleSidebar,
     onTogglePanel: togglePanel,

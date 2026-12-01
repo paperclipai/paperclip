@@ -347,4 +347,35 @@ describe("useKeyboardShortcuts", () => {
     });
   });
 
+
+  it("opens the quick add on Q, Ramble on ⇧Q, and from anywhere on ⌥Space and ⌥⇧R", () => {
+    const root = createRoot(container);
+    const onQuickAdd = vi.fn();
+    function QuickHarness() {
+      useKeyboardShortcuts({ onNewIssue: vi.fn(), onQuickAdd });
+      return <input aria-label="field" />;
+    }
+    act(() => {
+      root.render(<QuickHarness />);
+    });
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "q", bubbles: true, cancelable: true }));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Q", shiftKey: true, bubbles: true, cancelable: true }));
+    // While typing in a field, bare Q is just a letter but ⌥Space and ⌥⇧R still open the quick add.
+    const input = container.querySelector("input")!;
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "q", bubbles: true, cancelable: true }));
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: " ", code: "Space", altKey: true, bubbles: true, cancelable: true }));
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "R", code: "KeyR", altKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+
+    expect(onQuickAdd.mock.calls.map(([shortcut]) => shortcut)).toEqual([
+      { mode: "type", anywhere: false },
+      { mode: "ramble", anywhere: false },
+      { mode: "type", anywhere: true },
+      { mode: "ramble", anywhere: true },
+    ]);
+
+    act(() => {
+      root.unmount();
+    });
+  });
 });

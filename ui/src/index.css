@@ -3244,6 +3244,8 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --sz-calc-34: clamp(14rem,45vh,28rem); /* Extracted from ui/src/pages/CompanySkills.tsx (h-[clamp(14rem,45vh,28rem)]). */
   --sz-400px: 400px; /* Extracted from ui/src/pages/CompanySkills.tsx (min-h-[400px]). */
   --sz-calc-35: min(34rem,55vw); /* Extracted from ui/src/pages/CompanySkills.tsx (max-w-[min(34rem,55vw)]). */
+  --sz-680px: 680px; /* The quick add and command menu width, from the Titan prototype. */
+  --sz-96px: 96px; /* The quick add's top offset when opened from anywhere (⌥Space). */
   --sz-640px: 640px; /* Extracted from ui/src/pages/DesignGuide.tsx (max-w-[640px]). */
   --sz-28rem: 28rem; /* Extracted from ui/src/pages/DesignGuide.tsx (w-[28rem]). */
   --sz-170px: 170px; /* Extracted from ui/src/pages/Inbox.tsx (w-[170px]). */

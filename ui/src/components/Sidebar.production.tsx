@@ -45,7 +45,7 @@ import { NotificationsBell } from "./NotificationsBell";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu.production";
 
 export function Sidebar() {
-  const { openNewIssue } = useDialogActions();
+  const { openQuickAdd } = useDialogActions();
   // Every labeled section is collapsible (session-scoped, default open) —
   // one policy across static nav groups and the data-driven sections.
   const [workOpen, setWorkOpen] = useState(true);
@@ -131,7 +131,8 @@ export function Sidebar() {
         <div className="flex flex-col gap-0.5">
           {/* New Task button aligned with nav items */}
           <button
-            onClick={() => openNewIssue()}
+            onClick={() => openQuickAdd()}
+            aria-keyshortcuts="Q"
             data-slot="icon-button"
             className="flex items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:py-1 text-(length:--text-compact) font-medium text-foreground/80 hover:bg-accent/50 hover:text-foreground transition-colors"
           >
