@@ -6,8 +6,9 @@ land. It covers section 2 of the
 
 Based on a read of master at `56654adecd`. Items marked **confirmed** were seen
 in the code. Items marked **to check** are suspected gaps that need a look
-before any change. Fixes 1 to 4 landed on November 17. Work on fixes 9 and
-10 has started. Fixes 5 to 8 are not started.
+before any change. Fixes 1 to 4 and 6 landed on November 17. Fix 9 has every
+tool built but no service switched on. Fix 10 is done in the app. Fixes 5, 7
+and 8 are not started.
 
 Each fix is its own pull request with a failing test first. For the scope
 change in fix 2, the deploy order is app first, then broker (see fix 10).
@@ -16,15 +17,15 @@ change in fix 2, the deploy order is app first, then broker (see fix 10).
 
 | # | Fix | Size | Blocks submission | Status |
 | --- | --- | --- | --- | --- |
-| 1 | Data-use disclosure in the picker | Small | Yes | Done, [#21998](https://github.com/paperclipai/paperclip/pull/21998) |
+| 1 | Data-use disclosure in the picker | Small | Yes | Done, [#21998](https://github.com/paperclipai/paperclip/pull/21998); removed Nov 24 by owner decision |
 | 2 | Lock the managed scope set to 14 | Small to medium | Yes | Done in the app, [#22001](https://github.com/paperclipai/paperclip/pull/22001) |
 | 3 | Take `gmail.modify` off the Paperclip-managed client | Small | Yes | Done, [#22001](https://github.com/paperclipai/paperclip/pull/22001) |
 | 4 | Confirm injection screening on Google results | Check, then small | Yes | Done, [#21999](https://github.com/paperclipai/paperclip/pull/21999) |
 | 5 | Revoke at Google on last disconnect | Medium | Likely | Not started |
-| 6 | Retention and deletion of Google content | Audit, then unknown | Yes | Audit reported; fix not started |
+| 6 | Retention and deletion of Google content | Audit, then unknown | Yes | Done with limits, [#22010](https://github.com/paperclipai/paperclip/pull/22010) |
 | 7 | Security scan findings | Unknown | Yes (assessment) | Not started |
 | 8 | Remove the experimental gate | Small | No, release step | Not started |
-| 9 | REST-backed tool set | Large | Yes | Part 1 merged Nov 17, [#22000](https://github.com/paperclipai/paperclip/pull/22000) |
+| 9 | REST-backed tool set | Large | Yes | All 36 tools and the switch merged; none switched on |
 | 10 | Scope cleanup across code, Cloud and Console | Medium | Yes | App done; broker and Console open |
 
 ## 1. Data-use disclosure in the picker
@@ -34,6 +35,9 @@ Every Google Workspace sign-in start now goes through the picker, including
 four sign-in paths on the app page. The Gmail read & write line says Google's
 screen also mentions sending and that Paperclip does not send. The plan below
 is kept for reference.
+
+**Removed** (Nov 24) by owner decision. The picker keeps only the privacy
+policy link, which names Google's Limited Use requirements.
 
 **Confirmed gap.** `ServicePicker` in
 `ui/src/features/connections/GoogleWorkspaceServices.tsx` shows three service
@@ -160,6 +164,18 @@ reasoning mostly goes away, and reviewers expect disconnect to end access.
 
 ## 6. Retention and deletion of Google content
 
+**Done, with limits** (Nov 17, [#22010](https://github.com/paperclipai/paperclip/pull/22010)).
+Any connection's page has "Delete data", and removing a connection offers the
+same. It clears previews, approval cards, results passed to later runs, app
+views and the whole transcript of each settled run that used the connection.
+It keeps call records without content. Deleting a task or a company runs
+the same cleanup, including run logs and saved files in storage. Limits:
+content agents wrote into tasks stays until the task is deleted; "Delete data"
+skips runs in progress. The help page is
+`docs/guides/board-operator/deleting-connection-data.md`. The inventory is in
+the working memory under "Where Google content is kept". Revoking at Google is
+fix 5. The plan below is kept for reference.
+
 **To check.** Email and file content returned by tools is stored in task
 comments, run history, tool results and attachments. Disconnecting does not
 delete any of it. Google requires that users can delete their data and that we
@@ -202,6 +218,35 @@ deleted cleanly. Part 1 is
 [#22000](https://github.com/paperclipai/paperclip/pull/22000) (merged Nov 17): the
 folder and Gmail `get_message`, `search_threads` and `create_draft`. Its README
 records the dispatch trace and the recommended in-process seam.
+
+Status (Nov 17, night):
+
+| Service | Implemented | Switched on | PRs |
+| --- | --- | --- | --- |
+| Gmail | 9 of 9 | No | [#22000](https://github.com/paperclipai/paperclip/pull/22000), [#22014](https://github.com/paperclipai/paperclip/pull/22014) |
+| Calendar | 9 of 9 | No | [#22017](https://github.com/paperclipai/paperclip/pull/22017) |
+| Drive | 8 of 8 | No | [#22028](https://github.com/paperclipai/paperclip/pull/22028) |
+| Docs | 2 of 2 | No | [#22029](https://github.com/paperclipai/paperclip/pull/22029) |
+| Sheets | 6 of 6 | No | [#22027](https://github.com/paperclipai/paperclip/pull/22027) |
+| Slides | 2 of 2 | No | [#22029](https://github.com/paperclipai/paperclip/pull/22029) |
+
+The per-service switch and in-process dispatch landed in
+[#22016](https://github.com/paperclipai/paperclip/pull/22016). Every service is
+still on Google's MCP. The gateway calls the REST tools in process, as the
+trace in #22000 recommended. The gateway also sets the size limit for REST
+results (999,885 bytes, matching what it accepts from Google's MCP servers);
+see "Result size" in the folder README.
+
+Remaining work:
+
+- Refuse inserting an image by public web address in Docs and Slides before
+  they are switched on (Google fetches an address the agent chose).
+- Create the staging tester and run live acceptance there.
+- Switch services to REST one at a time, each after its live test.
+- Record a `tools/list` and sample answers from Google's servers for the
+  contract test, and compare `read_doc` and `read_presentation` content.
+- Check `copy_file` under `drive.file` on a file the app never opened.
+- Removal test (step 4 below).
 
 ### The seam
 
@@ -275,7 +320,7 @@ server/src/google-workspace-rest-tools/
 2. Folder skeleton, `google-http.ts`, and Gmail `get_message`,
    `search_threads` and `create_draft` (#22000, merged). Then the switch, end to
    end on the staging tester. The demo depends on Gmail.
-3. Rest of Gmail, then Calendar, Drive, Docs, Sheets, Slides.
+3. Rest of Gmail, then Calendar, Drive, Docs, Sheets, Slides (done Nov 17).
 4. Contract and removal tests.
 
 Tools to build (36): Gmail 9, Drive 8, Docs 2, Sheets 6, Slides 2, Calendar 9.
@@ -284,7 +329,8 @@ Tools to build (36): Gmail 9, Drive 8, Docs 2, Sheets 6, Slides 2, Calendar 9.
 
 - Whether a Google client marked for AI agents may call the REST APIs.
 - Each Cloud project needs the six REST APIs enabled.
-- Speed: this sits in the tool-call path, so measure added time per call.
+- Speed: this sits in the tool-call path. Measured: the adapter adds about
+  15 µs per call; the result size check adds about 5 µs for a 4 KB result.
 
 ### Lessons
 
@@ -316,6 +362,10 @@ Also needed:
 - Compare the Console declaration for both Google apps with the 14 (needs the
   project owner's sign-in).
 - Keep the working memory's "Scopes" and "Cloud broker" sections current.
+
+Read & write Calendar now also requests `calendar.events.freebusy` (Nov 17).
+It is one of the 14 and the broker accepts any nonempty subset of
+`workspace.all`, so neither the broker nor the Console needs a change for it.
 
 ## Not code, but needed by these fixes
 

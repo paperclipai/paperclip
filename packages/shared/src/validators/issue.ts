@@ -2,7 +2,7 @@ import { CHAT_PROVIDERS } from "../types/chat-channels.js";
 import { taskWorkspaceSelectionSchema } from "./task-workspace.js";
 import { z } from "zod";
 import { maxStringLength } from "./text.js";
-import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS } from "../constants.js";
+import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_DOCUMENT_BATCH_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS } from "../constants.js";
 import { normalizeIssueIdentifier } from "../issue-references.js";
 
 import {
@@ -27,6 +27,7 @@ import {
   ISSUE_RECOVERY_ACTION_OWNER_TYPES,
   ISSUE_RECOVERY_ACTION_STATUSES,
   ISSUE_REVIEW_POLICIES,
+  ISSUE_SCOPES,
   ISSUE_WORK_MODES,
   clampIssueRequestDepth,
   ISSUE_STATUSES,
@@ -839,6 +840,7 @@ const createIssueBaseSchema = z.object({
   title: z.string().min(1),
   description: multilineTextSchema.optional().nullable(),
   status: z.enum(ISSUE_STATUSES),
+  scope: z.enum(ISSUE_SCOPES).optional(),
   workMode: z.enum(ISSUE_WORK_MODES).optional().default("standard"),
   harnessKind: z.enum(ISSUE_HARNESS_KINDS).optional().nullable(),
   priority: z.enum(ISSUE_PRIORITIES).optional().default("medium"),
@@ -1173,6 +1175,7 @@ export const issueCommentMetadataSchema = z
       contentHash: z.string().regex(/^[a-f0-9]{64}$/),
     }).strict().optional(),
     recoveryResponsibility: z.enum(["system", "user"]).optional(),
+    onboardingWelcomeAgentId: z.uuid().optional(),
     attachmentPreparation: z.object({ attachmentId: z.uuid() }).strict().optional(),
     sourceChannel: z.enum(CHAT_PROVIDERS).optional(),
     sourceRunId: z.string().guid().nullable().optional(),
@@ -1191,9 +1194,13 @@ export const issueCommentMetadataSchema = z
       reason: z.string().trim().min(1).max(160),
       assigneeAgentId: z.string().guid().nullable(),
     }).strict().optional(),
-    sections: z.array(issueCommentMetadataSectionSchema).min(1).max(20),
+    sections: z.array(issueCommentMetadataSectionSchema).max(20),
   })
-  .strict();
+  .strict()
+  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.sections.length > 0, {
+    path: ["sections"],
+    message: "Comment metadata requires at least one section",
+  });
 
 export type IssueCommentMetadata = z.infer<typeof issueCommentMetadataSchema>;
 
@@ -1215,9 +1222,25 @@ export const addIssueCommentSchema = z.object({
   reopen: z.boolean().optional(),
   resume: z.boolean().optional(),
   interrupt: z.boolean().optional(),
+  /**
+   * A native command the signed-in user started with the composer's leading
+   * `/name` (parseLeadingUserCommand). Only "swarm" (Google Antigravity) exists.
+   */
+  nativeCommand: z.literal("swarm").optional(),
 });
 
 export type AddIssueComment = z.infer<typeof addIssueCommentSchema>;
+
+/**
+ * A comment request that carries `nativeCommand: "swarm"`. Its body is the swarm's
+ * request, and an empty one passes validation so the route answers every request
+ * without one with the same documented refusal (422 `antigravity_swarm_unavailable`).
+ * Ordinary comments keep `addIssueCommentSchema` and its non-empty body.
+ */
+export const addIssueSwarmCommentSchema = addIssueCommentSchema.extend({
+  body: multilineTextSchema.pipe(z.string()),
+  nativeCommand: z.literal("swarm"),
+});
 
 export const issueThreadInteractionStatusSchema = z.enum(
   ISSUE_THREAD_INTERACTION_STATUSES,
@@ -1335,6 +1358,15 @@ export const issueDocumentKeySchema = z
     /^[a-z0-9][a-z0-9_-]*$/,
     "Document key must be lowercase letters, numbers, _ or -",
   );
+
+export const issueDocumentBatchQuerySchema = z.object({
+  key: z.string().trim().toLowerCase().pipe(issueDocumentKeySchema),
+  issueIds: z.string().max(ISSUE_DOCUMENT_BATCH_MAX_IDS * 40)
+    .transform(value => value.split(",").map(id => id.trim().toLowerCase()))
+    .pipe(z.array(z.string().guid()).min(1).max(ISSUE_DOCUMENT_BATCH_MAX_IDS))
+    .transform(ids => [...new Set(ids)]),
+  includeBody: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
+}).strict();
 
 export const suggestedTaskDraftSchema = z
   .object({
@@ -2331,7 +2363,7 @@ export type WithdrawIssueThreadInteraction = z.infer<
 >;
 
 export const respondIssueThreadInteractionSchema = z.object({
-  answers: z.array(askUserQuestionsAnswerSchema).max(20),
+  answers: z.array(askUserQuestionsAnswerSchema).max(64),
   summaryMarkdown: multilineTextSchema
     .pipe(z.string().max(20000))
     .nullable()

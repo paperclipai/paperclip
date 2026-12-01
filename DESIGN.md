@@ -147,14 +147,28 @@ recipient for a later draft must not change the response already starting.
 Runtime discovery must not replace the turn with a generic spinner or a
 "run started" receipt. Queued and running headers use the same spacing.
 
-A queued turn shows the same `Working` header and shimmering `Thinking` activity
-as a running turn, starting at message submission. Keep specific server holds,
-such as `Waiting for maintenance`, agent setup, or another open task of the same
-routine, visible during admission. Admission normally starts a run within seconds,
+A queued turn shows the same `Working` header as a running turn, with a
+shimmering `Getting ready` activity line, starting at message submission. Keep
+specific server holds, such as `Waiting for maintenance`, agent setup, or another
+open task of the same routine, visible during admission. Admission normally starts a run within seconds,
 so this startup feedback lasts at most 30 seconds: a turn still queued after that
 with no named hold says `Waiting to start`, without spinner or shimmer.
 A queued turn's hold is named once, in the turn header; the turn body adds no
 second line for it.
+Once the run is claimed and until its agent's turn starts, the
+current-activity slot names the run's startup stage. The claim continues
+`Getting ready` without a change, then the stage moves on to `Waking up`,
+`Preparing workspace`, `Restoring session`, `Connecting tools` or
+`Starting agent` (`Resuming session` when the provider resumed a saved
+session). The header keeps `Working`. A stage shimmers like `Thinking`, because
+work is in progress. Show a new stage only after it stays current for 300 ms, so
+a step too short to name never shows. Keep a shown stage for its reading time:
+50 ms per character, and at least 833 ms. When both times pass, show the
+latest stage; skip stages that came and went. When a task opens during startup,
+show its current stage at once: the stage can already be old, and `Thinking`
+would be wrong. The end of startup has no delay, but the last stage still stays
+for its reading time.
+`Thinking` begins when the agent's turn starts, and agent activity replaces it.
 A run that waits for one of its agent's concurrency slots is a hold too: show
 `Waiting for <agent> · N slots max · P of Q in line · Configure` (the shared
 `AgentQueueWait` component) with no spinner or elapsed timer, link Configure to the
@@ -235,6 +249,53 @@ messages while the card is open. Questions use their compact history entry as th
 reminder; dismissing one clears the composer and stays effective after reload for
 that person and task. Other inputs keep a pending indicator that can reopen them;
 resolving or skipping the input removes that indicator.
+
+A routine offer is not an input the agent waits on, so it stays in the
+conversation instead of above the composer. After an agent finishes a task that
+recurs, its offer appears directly after the completion message as a card from
+that agent: its name and avatar, its one-sentence offer, what would repeat and
+the cadence in plain words ("Every Monday at 9 AM"), with **No thanks** and
+**Make it a routine**. Accepting replaces the card with one line, "Routine set
+up:" and a link to the routine. Declining, a cancelled task, or a withdrawn
+offer leaves nothing in the conversation. Offers never appear in the inbox.
+
+A proposed bar is the same kind of card. On a responsibility's page, **Edit the
+bar** (or **Set the bar** when it has none) opens a conversation with an agent
+about how success is measured; **Edit by hand** stays beside it, and is the only
+action when no agent can hold the conversation. The conversation is a task,
+whose description links back to the responsibility. While it is open the page
+says so with a link into it. The agent's proposal appears in the conversation as
+a card from that agent, and also on the responsibility's page: the bar sentence,
+the kind of measure, what is measured, the bar itself ("At least 90%", "Yes",
+"Between 12 and 24 months"), the current reading when the agent counted one, and
+one line on how status is read ("On track at 90% or more; at risk from 68%"),
+with **Not right** and **Use this bar**. **Not right** asks what should change
+and sends it into the conversation, which carries on. Accepting leaves one line,
+"Bar set:" and the sentence; a declined or replaced proposal leaves one muted
+line. Proposed bars never appear in the inbox.
+
+The Dashboard's Outline v2 view carries an edit module for the same kind of
+conversation about the whole dashboard. An empty dashboard shows only the
+module: **Create your custom dashboard**, one line in the owner's words, one
+primary button naming the agent ("Start with Chief") and a quiet **Add an area
+yourself** (the only action, with a few words, when no agent can do it). A
+populated dashboard shows one quiet row below every area, **Edit your
+dashboard**, with a small **Versions** beside it, and nothing more until it is
+used. While the conversation is open the module says so with a link into it.
+Proposed changes appear in the module and in the conversation as one card,
+grouped by area: a new sentence plainly, a reworded one with the old sentence
+struck through above it, a move with where it came from, a removal struck
+through with "Let go" and the agent's reason. Any change can be dropped before
+**Apply changes**; dropping a new area drops what is filed under it, marked
+"Goes with" that area. After applying, one line says what changed with
+**Undo**. **Versions** lists when, who, the one-line summary and **Restore**,
+with no diff viewer. Applying and restoring never delete anything, and none of
+this appears in the inbox.
+
+Every view of a responsibility draws its metric through one helper and one
+meter. A volume or percentage fills toward its target, a range shows its bounds
+as a band with the reading as a marker on it, and a yes or no shows its answer
+with no bar.
 
 ## Proposed color foundation
 
@@ -477,7 +538,9 @@ width tokens and configurable column order. Review the complete composition in
 - Task combines the status icon and title under one header and one Columns-menu
   choice. Sorting Task uses the title. Status sorting is unavailable for now.
 - Parent Task refers to the structural parent; it can show its ID and title.
-- Last updated comes from `updatedAt`. Worktree shows the linked Git worktree's
+- Last updated shows the task's latest activity (`lastActivityAt`, then
+  `lastExternalCommentAt`, then `updatedAt`), the same time the Updated filter
+  and Last updated sort use. Worktree shows the linked Git worktree's
   branch name. Unassigned tasks say “Unassigned”; other missing values use “—”.
 - Default visibility is Task, Task ID, and Last updated. The All columns specimen
   starts with all nine visible for review. Widths are provisional: preserve
@@ -710,6 +773,13 @@ Its sidebar groups Chat, Tasks and Needs you with space after New task and
 before More, and keeps global search beside the organization menu (below it
 in the collapsed rail).
 Recents appears only when it contains entries, without an empty state.
+Task entries require the viewer's own participation under the Mine inbox rule,
+regardless of inbox archive state. Automated provenance, account ownership and
+read-only visits do not establish participation. A qualifying task's title and
+status stay current, but passive visits and background updates do not promote it
+above newer user activity. A first passive visit places a qualifying candidate
+below existing history. Readable subtasks remain contextual navigation under a
+qualifying parent.
 
 ### Reuse collection behavior as well as appearance
 
@@ -1050,6 +1120,13 @@ Further consolidation proposals, pending visual review:
   filters. Closable document tabs retain their additional behavior.
 
 ### Collection empty states and roster selection
+
+Center the empty-state artwork, labels and actions together in the space below
+the page controls. The default artwork is the 200px square Paperclip mark in
+the muted surface color. Collections with dedicated illustrations use their
+own artwork in the same position. In Goals, Routines, Secrets and Inbox, center
+the group horizontally and place its midpoint 35% down the available space.
+On short screens, keep the full group and its action accessible.
 
 Projects uses the large artifact stack with a dark grey Paperclip mark on an off-white
 image front. The empty-state action is “Create project”. Artwork, message and

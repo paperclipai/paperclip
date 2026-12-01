@@ -20,8 +20,12 @@ import {
   Loader2,
   MessageSquareQuote,
   Plug,
+  Repeat,
+  LayoutList,
   Search,
+  Target,
   X,
+  Zap,
 } from "lucide-react";
 import type { IssueDocument } from "@paperclipai/shared";
 import type {
@@ -32,6 +36,10 @@ import { InteractionPreparationNotice } from "@/components/InteractionPreparatio
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
 import { ToolActionAuditHashCopy } from "@/components/ToolActionAuditHashCopy";
 import { ConnectionIntentInteractionBody } from "@/features/connections/ConnectionIntentInteractionBody";
+import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
+import { BarProposalCard } from "@/components/responsibilities/BarProposalCard";
+import { AutomationProposalCard } from "@/components/responsibilities/AutomationProposalCard";
+import { DashboardChangesCard } from "@/components/responsibilities/DashboardChangesCard";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { Button } from "@/components/ui/button";
@@ -63,6 +71,7 @@ import {
 } from "@/lib/issue-thread-interactions";
 import { claimReviseDraftWork, clearReviseDraft, getReviseDraft, releaseReviseDraftWork, reviseDraftKey, updateReviseDraft, useReviseDraft } from "@/lib/revise-draft-store";
 import { cn } from "@/lib/utils";
+import { isOnboardingWelcomeChoice } from "@/lib/onboarding-chat";
 import { QuestionForm } from "./QuestionForm";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskCommitment } from "@/components/coordinator/CoordinatorTaskCommitment";
@@ -76,6 +85,7 @@ import {
 } from "./TaskChatComposerTakeoverContext";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { TaskChatRichInput } from "./TaskChatRichInput";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 const TAKEOVER_TEXTAREA_CLASS =
   "min-h-16 resize-y border-0 bg-muted/35 text-sm shadow-none focus-visible:ring-0 focus-visible:ring-offset-0";
@@ -124,6 +134,26 @@ const KIND_COPY = {
     fallbackTitle: "Connect service",
     label: "Connection",
     icon: Plug,
+  },
+  suggest_routine: {
+    fallbackTitle: "Routine offer",
+    label: "Routine",
+    icon: Repeat,
+  },
+  propose_responsibility_bar: {
+    fallbackTitle: "Proposed bar",
+    label: "Bar",
+    icon: Target,
+  },
+  propose_automation: {
+    fallbackTitle: "Proposed automation",
+    label: "Automation",
+    icon: Zap,
+  },
+  propose_dashboard_changes: {
+    fallbackTitle: "Proposed dashboard changes",
+    label: "Dashboard",
+    icon: LayoutList,
   },
 } as const;
 
@@ -548,6 +578,30 @@ function ReceiptDisclosure({
         {interaction.payload.serviceName}.
       </p>
     );
+  } else if (interaction.kind === "suggest_routine") {
+    request = (
+      <p className="text-sm text-foreground">
+        Repeat {interaction.payload.title}: {interaction.payload.cadenceLabel}.
+      </p>
+    );
+  } else if (interaction.kind === "propose_responsibility_bar") {
+    request = (
+      <p className="text-sm text-foreground">
+        {interaction.payload.bar.standard} ({interaction.payload.templateLabel}: {interaction.payload.targetLabel}).
+      </p>
+    );
+  } else if (interaction.kind === "propose_automation") {
+    request = (
+      <p className="text-sm text-foreground">
+        {interaction.payload.title}: {interaction.payload.startLabel}.
+      </p>
+    );
+  } else if (interaction.kind === "propose_dashboard_changes") {
+    request = (
+      <p className="text-sm text-foreground">
+        {interaction.payload.message ?? (interaction.payload.changes.length === 1 ? "1 change to the dashboard." : `${interaction.payload.changes.length} changes to the dashboard.`)}
+      </p>
+    );
   } else {
     request = (
       <div className="grid gap-2">
@@ -578,7 +632,7 @@ function ReceiptDisclosure({
                 {interaction.payload.toolAction.previewMarkdown}
               </MarkdownBody>
             </div>
-            <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs">
+            <pre className={cn("mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs", ANALYTICS_MASK_CLASS)}>
               {interaction.payload.toolAction.argumentsSummaryJson}
             </pre>
             <ToolActionAuditHashCopy hash={interaction.payload.toolAction.argumentsHash} />
@@ -773,6 +827,19 @@ function AskUserQuestionsCard({
   mentions?: MentionOption[];
 }) {
   const questionSet = questionSetForInteraction(interaction);
+  const [startingPoint, taskDescription] = questionSet.questions;
+  const taskOption = isOnboardingWelcomeChoice(interaction)
+    ? startingPoint?.options?.find(option => option.id === "do_task")
+    : undefined;
+  const inlineTask = startingPoint && taskOption && taskDescription?.id === "task_description";
+  const formSet = inlineTask ? {
+    ...questionSet,
+    questions: [{
+      ...startingPoint,
+      options: startingPoint.options?.filter(option => option.id !== taskOption.id),
+      customAnswer: { enabled: true as const, label: taskOption.label, placeholder: taskDescription.prompt },
+    }],
+  } : questionSet;
   const initialResponse = questionResponseForInteraction(
     interaction,
     questionSet,
@@ -780,7 +847,7 @@ function AskUserQuestionsCard({
   return (
     <QuestionForm
       id={interaction.id}
-      questionSet={questionSet}
+      questionSet={formSet}
       initialResponse={initialResponse}
       implicitCustomAnswer={interaction.payload.questionSet === undefined}
       draftKey={draftKey}
@@ -788,13 +855,19 @@ function AskUserQuestionsCard({
       imageUploadHandler={onUploadImage}
       mentions={mentions}
       onSubmit={async (response) => {
-        const answers: AskUserQuestionsAnswer[] = questionSet.questions.map(
+        const answers: AskUserQuestionsAnswer[] = formSet.questions.flatMap(
           (question) => {
             const answer = response.answers[question.id];
             const otherText =
               question.answerMode === "text"
                 ? (interaction.payload.questionSet ? answer?.text : answer?.text?.trim())
                 : answer?.customText?.trim();
+            if (inlineTask && otherText) {
+              return [
+                { questionId: question.id, optionIds: [taskOption.id] },
+                { questionId: taskDescription.id, optionIds: [], otherText },
+              ];
+            }
             return {
               questionId: question.id,
               optionIds:
@@ -954,7 +1027,7 @@ function ConfirmationCard({
             <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
               Arguments
             </summary>
-            <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-foreground">
+            <pre className={cn("mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>
               {interaction.payload.toolAction.argumentsSummaryJson}
             </pre>
             <ToolActionAuditHashCopy hash={interaction.payload.toolAction.argumentsHash} />
@@ -1995,6 +2068,20 @@ export function TaskChatCompactInteractionCard({
     && interaction.kind !== "request_item_verdicts"
     && !(interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.secretProposal || interaction.payload.connectionAuthorization))) {
     return <CoordinatorInteractionReceipt interaction={interaction} />;
+  }
+
+  if (interaction.kind === "suggest_routine") {
+    return <RoutineSuggestionCard interaction={interaction} />;
+  }
+
+  if (interaction.kind === "propose_responsibility_bar") {
+    return <BarProposalCard interaction={interaction} />;
+  }
+  if (interaction.kind === "propose_automation") {
+    return <AutomationProposalCard interaction={interaction} />;
+  }
+  if (interaction.kind === "propose_dashboard_changes") {
+    return <DashboardChangesCard interaction={interaction} />;
   }
 
   if (interaction.kind === "connection_intent") {

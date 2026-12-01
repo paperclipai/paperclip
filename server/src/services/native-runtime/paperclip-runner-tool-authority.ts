@@ -48,8 +48,10 @@ import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { normalizeIssueExecutionPolicy, redactIssueMonitorExternalRef } from "../issue-execution-policy.js";
 import { buildLowTrustSourceTrust, isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY, resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { handoffPlanContext } from "./handoff-plan-context.js";
-import { callCreateSkillTool, callUpdateSkillTool } from "../skill-tools.js";
+import { callCreateSkillTool, callUpdateSkillDetailsTool, callUpdateSkillTool } from "../skill-tools.js";
 import { callProjectTool } from "../project-tools.js";
+import { callResponsibilityTool, isResponsibilityTool, RESPONSIBILITY_TOOL_NAMES, responsibilityToolsDisabledError } from "../responsibility-tools.js";
+import { callRoutineTool, ROUTINE_TOOL_NAMES } from "../routine-tools.js";
 import { isConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
 import { resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 import { connectionIntentService } from "../connection-intents.js";
@@ -145,6 +147,9 @@ import { commentsArrivedDuringRun, recordTaskHistoryRead, taskHistoryHandlingGui
 import { recordChildTaskRead } from "./native-child-completion-delivery.js";
 import { logger } from "../../middleware/logger.js";
 
+// Artifacts are at most RUNNER_API_MAX_BYTES; a healthy read takes seconds.
+// Stay well inside the provider MCP client's five-minute request cutoff.
+const ARTIFACT_STORAGE_READ_TIMEOUT_MS = 60_000;
 const EXTERNAL_WORKSPACE_OPERATIONS = new Set(["get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "register_deliverable"]);
 const IMPLEMENTED_OPERATIONS = new Set([
   "send_chat_message",
@@ -153,9 +158,10 @@ const IMPLEMENTED_OPERATIONS = new Set([
   "search_api", "call_api", "hire_agent",
   "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor",
   "request_human_input", "handoff_case", ...NATIVE_CASE_OPERATIONS,
-  "get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "create_skill", "update_skill", "create_task", "reassign_task", "set_dependencies", "create_project", "list_project_repositories", "list_projects", "register_deliverable",
+  "get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "create_skill", "update_skill", "update_skill_details", "create_task", "reassign_task", "set_dependencies", "create_project", "list_project_repositories", "list_projects", "register_deliverable",
   "list_documents", "read_document", "list_document_revisions", "write_document",
   "list_agents", "get_agent", "list_approvals", "get_approval", "get_approval_context",
+  ...RESPONSIBILITY_TOOL_NAMES, ...ROUTINE_TOOL_NAMES,
 ]);
 
 /** Closed first-party native Muse profile. No connector, generic API, credential or workspace grants. */
@@ -198,7 +204,18 @@ function nativeToolAllowedInMode(operationId: string, workMode: string): boolean
 const RECOVERABLE_READ_ERRORS = new Set([
   "paperclip_runner_document_not_found", "paperclip_runner_agent_not_found",
   "paperclip_runner_approval_not_found", "paperclip_runner_tool_input_invalid",
+  "paperclip_runner_read_result_too_large",
 ]);
+// A tool result travels as one durable PRP command. A document read larger than
+// that bound cannot be journaled: it would disconnect the run, and restart
+// recovery would read it again and fail the run. Return a small named error.
+function boundedDocumentRead<T>(tool: string, result: T): T {
+  const bytes = Buffer.byteLength(JSON.stringify(result) ?? "");
+  if (bytes <= RUNNER_TOOL_RESULT_MAX_BYTES) return result;
+  throw new Error(`paperclip_runner_read_result_too_large: The ${tool} result is ${bytes} bytes, above the `
+    + `${RUNNER_TOOL_RESULT_MAX_BYTES}-byte limit for one tool result.`
+    + (tool === "list_document_revisions" ? " Request fewer revisions with a smaller limit, such as limit: 1." : ""));
+}
 const idSimilarity = (left: string, right: string) => {
   const a = left.toLowerCase(), b = right.toLowerCase();
   let prefix = 0;
@@ -227,12 +244,17 @@ type Binding = {
   /** Server-owned API origin and storage; never obtained from tool input. */
   apiUrl?: string;
   storage?: StorageService;
+  /** Deadline for one artifact read from storage; defaults to ARTIFACT_STORAGE_READ_TIMEOUT_MS. */
+  storageReadTimeoutMs?: number;
   /** Server-owned suppression for baseline evals; true never overrides operator opt-in. */
   connectorAssignments?: Pick<ConnectorAssignment, "tools">[];
   assignedMcpTools?: Awaited<ReturnType<typeof createAssignedMcpTools>>;
+  runAttachReservedBytes?: number;
   apiToolsEnabled?: boolean;
   workMode?: "standard" | "planning" | "ask" | "skill_test";
   casesEnabled?: boolean;
+  /** Instance `enableResponsibilities`, pinned when the turn opens; the routes still enforce it. */
+  responsibilitiesEnabled?: boolean;
   workspaceRoot?: string;
   workspaceBridge?: boolean;
   /** Pinned provider identity; configuration edits cannot remove API file guards. */
@@ -409,6 +431,7 @@ export class PaperclipRunnerToolAuthority {
         (descriptor) =>
           IMPLEMENTED_OPERATIONS.has(descriptor.operationId) &&
           (!(descriptor.operationId === "handoff_case" || NATIVE_CASE_OPERATIONS.has(descriptor.operationId)) || this.binding.casesEnabled === true) &&
+          (!isResponsibilityTool(descriptor.operationId) || this.binding.responsibilitiesEnabled === true) &&
           (!this.binding.firstPartyOnly || !EXTERNAL_WORKSPACE_OPERATIONS.has(descriptor.operationId)) &&
           (runnerApiToolsEnabled(
             this.binding.companyId,
@@ -470,7 +493,7 @@ export class PaperclipRunnerToolAuthority {
       ...(this.binding.connectorAssignments ?? []).flatMap((assignment) => assignment.tools)];
     if (!this.binding.firstPartyOnly && this.binding.assignedMcpTools) definitions.push(READ_TOOL_RESULT_DEFINITION);
     const assignedTools = this.binding.firstPartyOnly ? [] : this.binding.assignedMcpTools?.definitions((tools) =>
-      runnerCodexDynamicToolsFit([...connectionTools, ...tools, ...definitions])) ?? [];
+      runnerCodexDynamicToolsFit([...connectionTools, ...tools, ...definitions], this.binding.runAttachReservedBytes ?? 0)) ?? [];
     const all = [...connectionTools, ...assignedTools, ...definitions]
       .filter(tool => workMode !== "skill_test" || nativeSkillTestToolAllowed(String(tool.name)));
     return this.binding.museRuntime ? all.filter(definition => MUSE_NATIVE_OPERATIONS.has(String(definition.name))) : all;
@@ -931,6 +954,12 @@ export class PaperclipRunnerToolAuthority {
         if (!apiUrl || !token) throw new Error("Skill tool authentication is unavailable");
         return callUpdateSkillTool({ arguments: input, apiUrl, token, companyId: this.binding.companyId });
       }
+      case "update_skill_details": {
+        const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
+        const token = this.#apiToken(context);
+        if (!apiUrl || !token) throw new Error("Skill tool authentication is unavailable");
+        return callUpdateSkillDetailsTool({ arguments: input, apiUrl, token, companyId: this.binding.companyId });
+      }
       case "get_workspace":
       case "list_workspaces":
       case "select_workspace":
@@ -951,6 +980,34 @@ export class PaperclipRunnerToolAuthority {
           companyId: this.binding.companyId, issueId: this.binding.issueId, agentId: this.binding.agentId,
           conversation: Boolean(context.issue.conversationAgentId),
           companyPrefix: call.tool === "list_projects" ? await this.#companyPagePrefix() : null });
+      }
+      case "list_responsibilities":
+      case "get_responsibility":
+      case "find_responsibilities_for":
+      case "create_area":
+      case "update_area":
+      case "delete_area":
+      case "create_responsibility":
+      case "update_responsibility":
+      case "delete_responsibility":
+      case "file_under_responsibility":
+      case "remove_from_responsibility": {
+        // Hidden tools stay refused when called by name; the routes also re-check the live setting.
+        if (this.binding.responsibilitiesEnabled !== true) throw responsibilityToolsDisabledError();
+        const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
+        const token = this.#apiToken(context);
+        if (!apiUrl || !token) throw new Error("Responsibility tool authentication is unavailable");
+        return callResponsibilityTool({ name: call.tool, arguments: input, apiUrl, token,
+          companyId: this.binding.companyId, issueId: this.binding.issueId, agentId: this.binding.agentId,
+          companyPrefix: await this.#companyPagePrefix() });
+      }
+      case "list_routines":
+      case "update_routine": {
+        const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
+        const token = this.#apiToken(context);
+        if (!apiUrl || !token) throw new Error("Routine tool authentication is unavailable");
+        return callRoutineTool({ name: call.tool, arguments: input, apiUrl, token,
+          companyId: this.binding.companyId, companyPrefix: await this.#companyPagePrefix() });
       }
       case "search_api": return withCompanyPagePaths(searchRunnerApi(call.arguments), await this.#companyPagePrefix());
       case "hire_agent": {
@@ -1079,21 +1136,24 @@ export class PaperclipRunnerToolAuthority {
         };
       }
       case "list_documents":
-        return { documents: await this.#visibleMuseDocuments(context.issue,
-          await documentService(this.db).listIssueDocuments(this.binding.issueId)) };
+        return boundedDocumentRead(call.tool, { documents: await this.#visibleMuseDocuments(context.issue,
+          await documentService(this.db).listIssueDocuments(this.binding.issueId)) });
       case "read_document": {
         const document = await documentService(this.db).getIssueDocumentByKey(this.binding.issueId, requiredString(input.key));
         if (!document) throw new Error("paperclip_runner_document_not_found");
         const [visible] = await this.#visibleMuseDocuments(context.issue, [document]);
-        return { document: visible };
+        return boundedDocumentRead(call.tool, { document: visible });
       }
       case "list_document_revisions": {
         const key = requiredString(input.key);
         const service = documentService(this.db);
-        const revisions = await service.listIssueDocumentRevisions(this.binding.issueId, key);
-        if (!this.binding.museRuntime || revisions.length === 0) return { revisions };
+        // Honor the advertised limit (default 50, maximum 200), newest first.
+        const revisions = await service.listIssueDocumentRevisions(this.binding.issueId, key,
+          { limit: boundedLimit(input.limit, 50, 200) });
+        if (!this.binding.museRuntime || revisions.length === 0) return boundedDocumentRead(call.tool, { revisions });
         const document = await service.getIssueDocumentByKey(this.binding.issueId, key);
-        return { revisions: await this.#projectMuseDocumentContent(context.issue, revisions, document ? [document] : []) };
+        return boundedDocumentRead(call.tool,
+          { revisions: await this.#projectMuseDocumentContent(context.issue, revisions, document ? [document] : []) });
       }
       case "write_document": return this.#writeDocument(input);
       case "list_agents":
@@ -1726,17 +1786,41 @@ export class PaperclipRunnerToolAuthority {
       };
       await assertArtifactAccess();
       if (asset.byteSize > RUNNER_API_MAX_BYTES) throw badRequest("Artifact exceeds API transfer limit");
-      const object = await (this.binding.storage ?? getStorageService()).getObject(this.binding.companyId, asset.objectKey);
+      // A stalled storage read must fail well before the provider's MCP
+      // client gives up, so the call settles with a retryable error instead
+      // of an anonymous client timeout. Nothing is written before this read.
+      const timeoutMs = this.binding.storageReadTimeoutMs ?? ARTIFACT_STORAGE_READ_TIMEOUT_MS;
+      const signal = AbortSignal.timeout(timeoutMs);
+      let object: Awaited<ReturnType<StorageService["getObject"]>> | undefined;
+      let onAbort = () => {};
+      const aborted = new Promise<never>((_, reject) => {
+        onAbort = () => {
+          object?.stream.destroy();
+          reject(new HttpError(504, `Artifact storage read did not finish within ${Math.ceil(timeoutMs / 1000)} seconds. No file was written; retry the same download.`, { code: "artifact_storage_timeout" }));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
       const chunks: Buffer[] = [];
-      let length = 0;
       try {
-        for await (const chunk of object.stream) {
-          const bytes = Buffer.from(chunk);
-          length += bytes.length;
-          if (length > RUNNER_API_MAX_BYTES) throw badRequest("Artifact exceeds API transfer limit");
-          chunks.push(bytes);
-        }
-      } finally { object.stream.destroy(); }
+        await Promise.race([aborted, (async () => {
+          const opened = await (this.binding.storage ?? getStorageService()).getObject(this.binding.companyId, asset.objectKey, { signal });
+          // A reply after the deadline can carry a stream opened with the
+          // aborted signal. Its AbortError must never become uncaught.
+          opened.stream.on("error", () => undefined);
+          if (signal.aborted) { opened.stream.destroy(); return; }
+          object = opened;
+          let length = 0;
+          for await (const chunk of opened.stream) {
+            const bytes = Buffer.from(chunk);
+            length += bytes.length;
+            if (length > RUNNER_API_MAX_BYTES) throw badRequest("Artifact exceeds API transfer limit");
+            chunks.push(bytes);
+          }
+        })()]);
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+        object?.stream.destroy();
+      }
       await assertArtifactAccess();
       return { bytes: Buffer.concat(chunks), filename: asset.originalFilename ?? "file", contentType: asset.contentType };
     }
@@ -2217,6 +2301,7 @@ export class PaperclipRunnerToolAuthority {
         parentDepthPolicy,
         ...(parentIssueId ? { expectedParentId: placedParentId } : {}),
         ...(workspaceSourceIssueId ? { inheritExecutionWorkspaceFromIssueId: workspaceSourceIssueId } : {}),
+        ...(context.issue.conversationAgentId && !parentIssueId ? { scope: "board" as const, isExplicitBoardHandoff: true } : {}),
         createdByAgentId: this.binding.agentId,
         originKind: "manual" as const,
         originId: durableIdempotencyKey,
@@ -2545,7 +2630,7 @@ export class PaperclipRunnerToolAuthority {
     let replayed = false;
     let replayStatus: string | null = null;
     let replayMonitor: ReturnType<typeof summarizeIssueMonitor> | null = null;
-    const authorizeTarget = async (tx: Db, context: { run: typeof heartbeatRuns.$inferSelect }) => {
+    const authorizeTarget = async (tx: Db, context: { run: typeof heartbeatRuns.$inferSelect; actor: typeof agents.$inferSelect }) => {
       // A second owned task may itself be writing another task: fail on lock
       // contention instead of taking opposite issue/run locks and deadlocking.
       const [target] = await tx.select().from(issues).where(and(
@@ -2561,7 +2646,17 @@ export class PaperclipRunnerToolAuthority {
         } });
         if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
       }
-      await assertCanManageIssueMonitor(access, { actor }, target.companyId, target.assigneeAgentId, true);
+      const project = target.projectId
+        ? (await tx.select().from(projects).where(and(eq(projects.id, target.projectId), eq(projects.companyId, this.binding.companyId))))[0] ?? null
+        : null;
+      const taskSources = { companyId: this.binding.companyId, agent: context.actor, project, issue: target };
+      const taskTrust = resolveCoreTrustPreset(taskSources);
+      const runTrust = resolveCoreTrustPreset({ ...taskSources,
+        run: { companyId: this.binding.companyId, executionPolicy: context.run.contextSnapshot?.executionPolicy } });
+      const wakeKeepsTrust = taskTrust.kind === "low_trust_review" && runTrust.kind === "low_trust_review"
+        && canonicalJson(taskTrust.boundary) === canonicalJson(runTrust.boundary);
+      await assertCanManageIssueMonitor(access, { actor }, target.companyId, target.assigneeAgentId, true,
+        wakeKeepsTrust ? { monitor: input.monitor, existing: normalizeIssueExecutionPolicy(target.executionPolicy)?.monitor ?? null } : undefined);
       if (target.assigneeAgentId !== this.binding.agentId || target.assigneeUserId ||
           !["in_progress", "in_review"].includes(target.status)) {
         throw forbidden("Monitors require an in-progress or in-review task assigned to this agent");

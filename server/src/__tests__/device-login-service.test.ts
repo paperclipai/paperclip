@@ -1250,6 +1250,41 @@ describe("device login service", () => {
   });
 
   describe("five-minute host timeout", () => {
+    it.each([
+      [39_999, "failed"],
+      [40_000, "timed_out"],
+      [45_000, "timed_out"],
+    ] as const)("classifies a command ending %i ms after sandbox setup as %s", async (exitAfter, expected) => {
+      vi.useFakeTimers();
+      try {
+        const store = createMemoryStore();
+        const { runtime } = createFakeRuntime({
+          exec: () => new Promise(resolve => setTimeout(() => resolve({ exitCode: 1 }), exitAfter)),
+        });
+        const acquire = runtime.acquireLoginLease.bind(runtime);
+        runtime.acquireLoginLease = async input => {
+          await new Promise(resolve => setTimeout(resolve, 20_000));
+          const lease = await acquire(input);
+          lease.driver.dispose = () => new Promise(resolve => setTimeout(resolve, 1_000));
+          return lease;
+        };
+        const service = makeService({ store, runtime });
+        const started = service.start({
+          companyId: randomUUID(),
+          environmentId: randomUUID(),
+          adapterType: ADAPTER_TYPE,
+          startedByUserId: OWNER_A,
+          ttlSeconds: 60,
+        });
+        await vi.advanceTimersByTimeAsync(20_000);
+        const { completed } = await started;
+        await vi.advanceTimersByTimeAsync(41_000);
+        expect((await completed).status).toBe(expected);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("holds the session active until exactly five minutes, then times out and deletes", async () => {
       vi.useFakeTimers();
       try {
