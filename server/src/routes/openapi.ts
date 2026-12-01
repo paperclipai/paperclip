@@ -12,6 +12,8 @@ import {
 } from "./experimental-api-paths.js";
 import { Router } from "express";
 import { createIdeaSchema, updateIdeaSchema, updateIdeaGuidanceSchema } from "@paperclipai/shared";
+import { createAgentRoomSchema, updateAgentRoomSchema, postAgentRoomMessageSchema } from "@paperclipai/shared";
+import { listStandupsQuerySchema, postStandupSchema, scheduleStandupsSchema, EXTERNAL_INBOX_ACTION_KINDS } from "@paperclipai/shared";
 import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema } from "@paperclipai/shared";
 import { z } from "zod";
 import { getHiddenSettings } from "../services/settings-visibility.js";
@@ -7702,6 +7704,205 @@ registry.registerPath({
   tags: ["ideas"],
   summary: "Replace the idea guidance (board only). An empty prompt restores the default",
   request: { params: ideaParams, body: jsonBody(updateIdeaGuidanceSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+// ─── Agent rooms ─────────────────────────────────────────────────────────────
+
+const roomCompanyParams = z.object({ companyId: z.string() });
+const roomParams = z.object({ id: z.string() });
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/rooms",
+  tags: ["agent-rooms"],
+  summary: "List the company's agent rooms",
+  request: { params: roomCompanyParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/rooms",
+  tags: ["agent-rooms"],
+  summary: "Create an agent room",
+  request: { params: roomCompanyParams, body: jsonBody(createAgentRoomSchema) },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/rooms/{id}",
+  tags: ["agent-rooms"],
+  summary: "Get an agent room",
+  request: { params: roomParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/api/rooms/{id}",
+  tags: ["agent-rooms"],
+  summary: "Update an agent room",
+  request: { params: roomParams, body: jsonBody(updateAgentRoomSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/rooms/{id}",
+  tags: ["agent-rooms"],
+  summary: "Delete an agent room",
+  request: { params: roomParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/rooms/{id}/messages",
+  tags: ["agent-rooms"],
+  summary: "Post a message in an agent room",
+  request: { params: roomParams, body: jsonBody(postAgentRoomMessageSchema) },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+// ─── Standups ────────────────────────────────────────────────────────────────
+
+const standupParams = z.object({ companyId: z.string() });
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/standups",
+  tags: ["standups"],
+  summary: "List the company's agent standups",
+  request: { params: standupParams, query: listStandupsQuerySchema },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/standups",
+  tags: ["standups"],
+  summary: "Post a standup. Agents post their own; a person must name agentId",
+  request: { params: standupParams, body: jsonBody(postStandupSchema) },
+  responses: { 200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/standups/schedule",
+  tags: ["standups"],
+  summary: "Get the standup schedule status",
+  request: { params: standupParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/standups/schedule",
+  tags: ["standups"],
+  summary: "Create or update the standup schedule",
+  request: { params: standupParams, body: jsonBody(scheduleStandupsSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+// ─── Company instructions ────────────────────────────────────────────────────
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/instructions",
+  tags: ["company-instructions"],
+  summary: "Get the company instructions every agent reads, with the composed layer and system prompt",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/instructions",
+  tags: ["company-instructions"],
+  summary: "Replace the company instructions (board only)",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: jsonBody(z.object({ instructions: z.string().optional(), adhdMode: z.boolean().optional() })),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+// ─── Feedback ────────────────────────────────────────────────────────────────
+
+registry.registerPath({
+  method: "post",
+  path: "/api/feedback",
+  tags: ["feedback"],
+  summary: "Send product feedback (board user only); it is saved and filed in Linear",
+  request: {
+    body: jsonBody(z.object({
+      body: z.string().min(1).max(20_000),
+      pageUrl: z.string().max(4_000).optional(),
+      pageTitle: z.string().max(500).optional(),
+      userAgent: z.string().max(1_000).optional(),
+      viewport: z.string().max(40).optional(),
+      attachments: z.array(z.object({
+        name: z.string().min(1).max(200),
+        contentType: z.string().min(1).max(120),
+        dataBase64: z.string().min(1),
+      })).max(8).optional(),
+    })),
+  },
+  responses: { 201: r.ok(), 202: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+// ─── External inbox ──────────────────────────────────────────────────────────
+
+const externalInboxParams = z.object({ companyId: z.string() });
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/external-inbox/sources",
+  tags: ["inbox"],
+  summary: "List the board user's external inbox sources (Gmail, Calendar, Linear)",
+  request: { params: externalInboxParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/external-inbox/sources",
+  tags: ["inbox"],
+  summary: "Turn an external inbox source on or off (instance admin only)",
+  request: {
+    params: externalInboxParams,
+    body: jsonBody(z.object({
+      source: z.enum(["gmail", "calendar", "linear"]),
+      account: z.string().min(1).max(320),
+      enabled: z.boolean(),
+    }).strict()),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/external-inbox/sync",
+  tags: ["inbox"],
+  summary: "Sync the board user's enabled external inbox sources now",
+  request: { params: externalInboxParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/external-inbox/items/{itemId}/actions",
+  tags: ["inbox"],
+  summary: "Run an action on an external inbox item (board user only)",
+  request: {
+    params: z.object({ companyId: z.string(), itemId: z.string().uuid() }),
+    body: jsonBody(z.object({
+      action: z.enum(EXTERNAL_INBOX_ACTION_KINDS),
+      body: z.string().max(20_000).optional(),
+    }).strict()),
+  },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
