@@ -350,15 +350,17 @@ export function extractFencedSchemaBlocksWithStatus(
   }
 
   let truncated = false;
-  let scanLimit = markdown.length;
-  if (scanLimit > MAX_SCANNED_MARKDOWN_CHARS) {
+  let source = markdown;
+  if (markdown.length > MAX_SCANNED_MARKDOWN_CHARS) {
     truncated = true;
-    scanLimit = MAX_SCANNED_MARKDOWN_CHARS;
+    const lastNewline = markdown.lastIndexOf("\n", MAX_SCANNED_MARKDOWN_CHARS - 1);
+    if (lastNewline === -1) {
+      return { blocks: EMPTY_SCHEMA_BLOCKS as SchemaBlock[], truncated: true };
+    }
+    source = markdown.slice(0, lastNewline);
   }
 
-  const boundedSlice =
-    scanLimit === markdown.length ? markdown : markdown.slice(0, scanLimit);
-  if (!boundedSlice.includes("```") && !boundedSlice.includes("~~~")) {
+  if (!source.includes("```") && !source.includes("~~~")) {
     return { blocks: EMPTY_SCHEMA_BLOCKS as SchemaBlock[], truncated };
   }
 
@@ -366,25 +368,25 @@ export function extractFencedSchemaBlocksWithStatus(
   let openFence: OpenMarkdownFence | null = null;
   let parsedSchemaCandidates = 0;
   let lineStart = 0;
+  const totalLen = source.length;
 
-  while (lineStart <= scanLimit) {
-    const nlIdx = markdown.indexOf("\n", lineStart);
-    const rawLineEnd = nlIdx === -1 || nlIdx > scanLimit ? scanLimit : nlIdx;
+  while (lineStart <= totalLen) {
+    const nlIdx = source.indexOf("\n", lineStart);
+    const rawLineEnd = nlIdx === -1 ? totalLen : nlIdx;
     const lineEnd =
-      rawLineEnd > lineStart && markdown.charCodeAt(rawLineEnd - 1) === 13
+      rawLineEnd > lineStart && source.charCodeAt(rawLineEnd - 1) === 13
         ? rawLineEnd - 1
         : rawLineEnd;
-    const nextLineStart =
-      nlIdx === -1 || nlIdx >= scanLimit ? scanLimit + 1 : nlIdx + 1;
+    const nextLineStart = nlIdx === -1 ? totalLen + 1 : nlIdx + 1;
 
     if (openFence === null) {
-      openFence = matchFenceOpening(markdown, lineStart, lineEnd, nextLineStart);
-    } else if (isMatchingFenceClose(markdown, lineStart, lineEnd, openFence)) {
+      openFence = matchFenceOpening(source, lineStart, lineEnd, nextLineStart);
+    } else if (isMatchingFenceClose(source, lineStart, lineEnd, openFence)) {
       if (openFence.isJson) {
         let bodyEnd = lineStart;
-        if (bodyEnd > openFence.bodyStart && markdown.charCodeAt(bodyEnd - 1) === 10) {
+        if (bodyEnd > openFence.bodyStart && source.charCodeAt(bodyEnd - 1) === 10) {
           bodyEnd -= 1;
-          if (bodyEnd > openFence.bodyStart && markdown.charCodeAt(bodyEnd - 1) === 13) {
+          if (bodyEnd > openFence.bodyStart && source.charCodeAt(bodyEnd - 1) === 13) {
             bodyEnd -= 1;
           }
         }
@@ -395,7 +397,7 @@ export function extractFencedSchemaBlocksWithStatus(
             truncated = true;
           }
         } else if (bodyLen > 0) {
-          const rawBody = markdown.slice(openFence.bodyStart, bodyEnd);
+          const rawBody = source.slice(openFence.bodyStart, bodyEnd);
           const isCandidate =
             Boolean(metaRef) ||
             (rawBody.includes('"schema"') && rawBody.includes('"data"'));
@@ -417,10 +419,6 @@ export function extractFencedSchemaBlocksWithStatus(
     }
 
     lineStart = nextLineStart;
-  }
-
-  if (truncated && openFence?.isJson) {
-    truncated = true;
   }
 
   return { blocks: found, truncated };

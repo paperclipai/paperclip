@@ -265,6 +265,19 @@ describe("SchemaBlockCard and MarkdownBody schema fences", () => {
         markdownBodies: [`${hugePrefix}\n${trailingResult}`],
       }),
     ).toBe("unverified");
+
+    // Ensure a 512 KiB cutoff landing right after ``` on a line with trailing text
+    // does not accept an incomplete line as a closing fence.
+    const openFenceAndJson = '```json schema=test-report@1\n{"passed":true}\n';
+    const padBeforeCutLine =
+      "p".repeat(512 * 1024 - openFenceAndJson.length - 4) + "\n";
+    const cutNonClosingLine = `${padBeforeCutLine}${openFenceAndJson}\`\`\`not-a-closing-fence\n`;
+    expect(extractFencedSchemaBlocks(cutNonClosingLine)).toEqual([]);
+    expect(
+      checkMatchingSchemaBlock("test-report@1", {
+        markdownBodies: [cutNonClosingLine],
+      }),
+    ).toBe("unverified");
   });
 });
 
