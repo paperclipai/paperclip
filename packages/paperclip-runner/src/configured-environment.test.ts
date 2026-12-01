@@ -89,6 +89,17 @@ describe("configured environment authority", () => {
     expect(createSanitizedAcpxSpawnInput(selected, "pi").env.KIMI_API_KEY).toBe("selected-kimi-secret");
   });
 
+  it("reserves Google provider credentials from generic task projections", () => {
+    const projected = configuredEnvironmentProjection({
+      GEMINI_API_KEY: "selected-gemini-secret",
+      GOOGLE_GENERATIVE_AI_API_KEY: "selected-google-genai-secret",
+      CUSTOM_FLAG: "allowed",
+    });
+    expect(projected.GEMINI_API_KEY).toBeUndefined();
+    expect(projected.GOOGLE_GENERATIVE_AI_API_KEY).toBeUndefined();
+    expect(JSON.parse(projected[CONFIGURED_ENVIRONMENT_KEYS]!)).toEqual(["CUSTOM_FLAG"]);
+  });
+
   it("does not accept an ambient projection in the provider or shell policy", () => {
     vi.stubEnv(CONFIGURED_ENVIRONMENT_KEYS, JSON.stringify(["PAPERCLIP_PAGE_AWS_SECRET_ACCESS_KEY"]));
     vi.stubEnv("PAPERCLIP_PAGE_AWS_SECRET_ACCESS_KEY", "ambient-secret");

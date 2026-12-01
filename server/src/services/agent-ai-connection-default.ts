@@ -14,9 +14,18 @@ const PROVIDER_AUTH_ENV_KEYS: Record<AiProvider, readonly string[]> = {
   google: ["GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"],
   anthropic: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"],
   openai: ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME", "OPENAI_BASE_URL"],
-  openrouter: ["OPENROUTER_API_KEY", "OPENCODE_AUTH_JSON", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "PAPERCLIP_OPENCODE_PROVIDERS"],
+  openrouter: ["OPENROUTER_API_KEY"],
   xai: ["XAI_API_KEY", "GROK_API_KEY", "GROK_HOME", "XAI_BASE_URL"],
 };
+
+// OpenCode custom provider/config auth overrides apply across all OpenCode model providers.
+const OPENCODE_CUSTOM_AUTH_ENV_KEYS = [
+  "OPENCODE_AUTH_JSON",
+  "OPENCODE_CONFIG_CONTENT",
+  "OPENCODE_CONFIG",
+  "OPENCODE_CONFIG_DIR",
+  "PAPERCLIP_OPENCODE_PROVIDERS",
+] as const;
 
 /** A hire inherits a connection choice, never its manager's credentials or identity. */
 export function defaultAiConnectionForHire(
@@ -30,8 +39,12 @@ export function defaultAiConnectionForHire(
   // Unmanaged parents keep their existing login and credential-reference paths.
   if (!inherited.success) return undefined;
   const env = config.env && typeof config.env === "object" ? config.env as Record<string, unknown> : {};
+  const isOpenCode =
+    adapterType === "opencode_local"
+    || (adapterType === "paperclip_runner" && config.provider === "opencode");
   const hasChildAuth = (provider: AiProvider) =>
-    PROVIDER_AUTH_ENV_KEYS[provider].some((key) => env[key] !== undefined);
+    PROVIDER_AUTH_ENV_KEYS[provider].some((key) => env[key] !== undefined)
+    || (isOpenCode && OPENCODE_CUSTOM_AUTH_ENV_KEYS.some((key) => env[key] !== undefined));
   const withChildAuthPrecedence = (binding: AiConnectionBinding) =>
     hasChildAuth(binding.provider) ? undefined : binding;
   if (inherited.data.mode === "router") {
@@ -41,12 +54,7 @@ export function defaultAiConnectionForHire(
     // outside the managed OpenRouter catalog. Their auth still takes precedence.
     const matchedProvider = AI_PROVIDERS.find((provider) =>
       compatible({ provider, method: "api_key", mode: "responsible_user" }));
-    const childProvider = matchedProvider ?? (
-      adapterType === "opencode_local"
-        || (adapterType === "paperclip_runner" && config.provider === "opencode")
-        ? "openrouter"
-        : undefined
-    );
+    const childProvider = matchedProvider ?? (isOpenCode ? "openrouter" : undefined);
     return childProvider && hasChildAuth(childProvider) ? undefined : inherited.data;
   }
   if (inherited.data.mode !== "delegated" && compatible(inherited.data)) {

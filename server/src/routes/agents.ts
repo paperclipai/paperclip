@@ -2384,6 +2384,20 @@ export function agentRoutes(
     ],
   };
 
+  // Group OpenCode inheritable keys by provider so Google alias keys
+  // (GEMINI_API_KEY / GOOGLE_GENERATIVE_AI_API_KEY) behave as one credential
+  // and hire inheritance never mixes multiple provider keys (which fails closed
+  // under Plugin Runner single-provider credential-set validation).
+  const OPENCODE_INHERITABLE_PROVIDER_CREDENTIAL_GROUPS: Readonly<Record<string, readonly string[]>> = {
+    openrouter: ["OPENROUTER_API_KEY"],
+    openai: ["OPENAI_API_KEY"],
+    anthropic: ["ANTHROPIC_API_KEY"],
+    google: ["GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"],
+    xai: ["XAI_API_KEY"],
+    groq: ["GROQ_API_KEY"],
+    opencode: ["OPENCODE_API_KEY"],
+  };
+
   function isInheritableCredentialReference(value: unknown): value is Record<string, unknown> {
     const record = asRecord(value);
     return record !== null && (record.type === "secret_ref" || record.type === "user_secret_ref");
@@ -2433,10 +2447,50 @@ export function agentRoutes(
       claudeCredentialKeys.some((key) => existingEnv[key] !== undefined);
     if (childHasClaudeCredential) return noInheritance;
 
+    let keysToInherit: readonly string[] = credentialKeys;
+    if (harness === "opencode_local") {
+      // If the hire already supplies any OpenCode provider credential (including
+      // either Google alias key), inherit none so parent keys cannot override or
+      // conflict with the child's chosen provider.
+      const childHasOpenCodeCredential =
+        existingEnv !== null &&
+        credentialKeys.some((key) => existingEnv[key] !== undefined);
+      if (childHasOpenCodeCredential) return noInheritance;
+
+      const parentProviderGroups = Object.entries(OPENCODE_INHERITABLE_PROVIDER_CREDENTIAL_GROUPS)
+        .filter(([, keys]) => keys.some((key) => isInheritableCredentialReference(parentEnv[key])));
+      if (parentProviderGroups.length === 0) return noInheritance;
+
+      const childModelProvider = asNonEmptyString(adapterConfig.model)?.split("/")[0]?.trim().toLowerCase();
+      const parentModelProvider = asNonEmptyString(asRecord(parent.adapterConfig)?.model)?.split("/")[0]?.trim().toLowerCase();
+      const matchedChildGroup = childModelProvider
+        ? parentProviderGroups.find(([provider]) => provider === childModelProvider)
+        : undefined;
+      if (matchedChildGroup) {
+        keysToInherit = matchedChildGroup[1];
+      } else if (childModelProvider) {
+        // The hire explicitly chose a model provider the parent holds no
+        // credential for; do not copy an unrelated provider key.
+        return noInheritance;
+      } else {
+        const matchedParentGroup = parentModelProvider
+          ? parentProviderGroups.find(([provider]) => provider === parentModelProvider)
+          : undefined;
+        if (matchedParentGroup) {
+          keysToInherit = matchedParentGroup[1];
+        } else if (parentProviderGroups.length === 1) {
+          keysToInherit = parentProviderGroups[0]![1];
+        } else {
+          // Ambiguous multi-provider parent with no model to disambiguate.
+          return noInheritance;
+        }
+      }
+    }
+
     const nextEnv: Record<string, unknown> = { ...(existingEnv ?? {}) };
     let inheritedFixedClaudeOAuthBinding = false;
     let changed = false;
-    for (const key of credentialKeys) {
+    for (const key of keysToInherit) {
       if (existingEnv && existingEnv[key] !== undefined) continue;
       const parentValue = parentEnv[key];
       if (!isInheritableCredentialReference(parentValue)) continue;
@@ -2757,7 +2811,11 @@ export function agentRoutes(
     ...INHERITABLE_AGENT_CREDENTIAL_ENV_KEYS,
     gemini_local: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     kimi_local: ["KIMI_MODEL_API_KEY"],
-    opencode_local: ["PAPERCLIP_OPENCODE_PROVIDERS", "OPENCODE_AUTH_JSON"],
+    opencode_local: [
+      ...INHERITABLE_AGENT_CREDENTIAL_ENV_KEYS.opencode_local,
+      "PAPERCLIP_OPENCODE_PROVIDERS",
+      "OPENCODE_AUTH_JSON",
+    ],
   };
   const POOL_AUTH_OVERRIDE_ENV_KEYS = [
     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "PAPERCLIP_OPENCODE_PROVIDERS", "OPENCODE_AUTH_JSON",

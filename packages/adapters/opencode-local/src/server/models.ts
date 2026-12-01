@@ -160,15 +160,19 @@ export async function discoverOpenCodeModels(
     // image). Fall back to process.env.HOME.
   }
   // Prevent OpenCode from writing an opencode.json into the working directory.
-  const runtimeEnv = applyOpenCodeProviderEnvAliases(
-    normalizeEnv(
-      ensurePathInEnv({
-        ...process.env,
-        ...applyOpenCodeProviderEnvAliases(env),
-        ...(resolvedHome ? { HOME: resolvedHome } : {}),
-        OPENCODE_DISABLE_PROJECT_CONFIG: "true",
-      }),
-    ),
+  // Apply Google alias independently to host and explicit envs before merging so
+  // an explicit blank GOOGLE_GENERATIVE_AI_API_KEY cannot be repopulated by an
+  // ambient host GEMINI_API_KEY, while an explicit GEMINI_API_KEY still overrides
+  // an ambient host GOOGLE_GENERATIVE_AI_API_KEY.
+  const aliasedHostEnv = applyOpenCodeProviderEnvAliases(normalizeEnv(process.env));
+  const aliasedExplicitEnv = applyOpenCodeProviderEnvAliases(env);
+  const runtimeEnv = normalizeEnv(
+    ensurePathInEnv({
+      ...aliasedHostEnv,
+      ...aliasedExplicitEnv,
+      ...(resolvedHome ? { HOME: resolvedHome } : {}),
+      OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+    }),
   );
 
   const maxAttempts = MODELS_DISCOVERY_RETRY_DELAYS_MS.length + 1;

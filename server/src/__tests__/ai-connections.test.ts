@@ -24,6 +24,7 @@ import { quotaCredentialRecoveryPath, quotaCredentialRecovery, quotaCredentialHa
 import { reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "../services/retained-ai-credential-cleanup.js";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { defaultAiConnectionForHire } from "../services/agent-ai-connection-default.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { syncConnectionCredentialBindings } from "../services/connection-credential-bindings.js";
 import * as codexAdapter from "@paperclipai/adapter-codex-local/server";
@@ -145,6 +146,26 @@ describe("managed AI connections", () => {
     } finally {
       await runtime.cleanup();
     }
+  });
+
+  it("defaults OpenCode hires to the model-matching API-key connection while honoring direct and custom auth overrides", () => {
+    const manager = { provider: "openai", method: "api_key", mode: "responsible_user" } as const;
+    const router = { mode: "router", connectionId: randomUUID() } as const;
+
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash" }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("paperclip_runner", { provider: "opencode", model: "anthropic/claude-sonnet-4-5" }, manager)).toEqual({
+      provider: "anthropic",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: "explicit" } }, manager)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_GENERATIVE_AI_API_KEY: "explicit" } }, manager)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { PAPERCLIP_OPENCODE_PROVIDERS: "{}" } }, router)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { OPENCODE_AUTH_JSON: "{}" } }, router)).toBeUndefined();
   });
 
   it.each([200, 401])("reverifies native Pi OpenRouter keys without requiring the Legacy Pi CLI (HTTP %s)", async status => {

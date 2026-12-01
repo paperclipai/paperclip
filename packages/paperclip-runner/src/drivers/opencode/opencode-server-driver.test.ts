@@ -32,6 +32,7 @@ import {
 import { createCodexTaskEnvelope } from "../../contracts/codex.js";
 import { PRP_BLOCKER_ALREADY_REPORTED_MESSAGE, PRP_RESULT_ALREADY_ACCEPTED_MESSAGE } from "../../contracts/completion-result.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironmentProjection } from "../../configured-environment.js";
+import { createSanitizedOpenCodeRunnerEnvironment } from "../../live/runnerd-codex-transport.js";
 import { localIntegrityBoundaryGolden } from "../../../test-support/local-integrity-boundary-golden.js";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 import {
@@ -1274,6 +1275,82 @@ describe("OpenCodeServerDriver", () => {
       });
     } finally {
       await explicitSession.close({ reason: "test" });
+    }
+
+    // Omitting environment must never leak ambient host direct provider keys.
+    const previousGemini = process.env.GEMINI_API_KEY;
+    const previousGoogleGenAi = process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+    const previousOpenAi = process.env.OPENAI_API_KEY;
+    process.env.GEMINI_API_KEY = "ambient-host-gemini-key";
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY = "ambient-host-google-genai-key";
+    process.env.OPENAI_API_KEY = "ambient-host-openai-key";
+    try {
+      const ambientDriver = new OpenCodeServerDriver({
+        model: "google/gemini-2.5-flash",
+        command,
+        runtimeDirectory: root,
+      });
+      const ambientSession = await ambientDriver.openSession({
+        runId: "direct-google-no-ambient",
+        normalizedSessionId: "direct-google-no-ambient",
+        workingDirectory: root,
+      });
+      try {
+        const observed = JSON.parse(await readFile(join(root, "direct-google-no-ambient", "data", "direct-keys.json"), "utf8"));
+        expect(observed).toEqual({
+          gemini: null,
+          googleGenAi: null,
+          openai: null,
+          openrouter: null,
+        });
+      } finally {
+        await ambientSession.close({ reason: "test" });
+      }
+
+      // Runnerd environment sanitization must strip conflicting host Google keys
+      // so an explicit run GEMINI_API_KEY wins over an ambient host GOOGLE_GENERATIVE_AI_API_KEY.
+      const sanitizedConflicting = createSanitizedOpenCodeRunnerEnvironment({
+        PATH: process.env.PATH,
+        GEMINI_API_KEY: geminiKey,
+      });
+      expect(sanitizedConflicting.GEMINI_API_KEY).toBe(geminiKey);
+      expect(sanitizedConflicting.GOOGLE_GENERATIVE_AI_API_KEY).toBeUndefined();
+      expect(sanitizedConflicting.OPENAI_API_KEY).toBeUndefined();
+
+      const sanitizedAmbientOnly = createSanitizedOpenCodeRunnerEnvironment(undefined);
+      expect(sanitizedAmbientOnly.GEMINI_API_KEY).toBeUndefined();
+      expect(sanitizedAmbientOnly.GOOGLE_GENERATIVE_AI_API_KEY).toBeUndefined();
+      expect(sanitizedAmbientOnly.OPENAI_API_KEY).toBeUndefined();
+
+      const conflictingDriver = new OpenCodeServerDriver({
+        model: "google/gemini-2.5-flash",
+        command,
+        runtimeDirectory: root,
+        environment: sanitizedConflicting,
+      });
+      const conflictingSession = await conflictingDriver.openSession({
+        runId: "direct-google-host-conflict",
+        normalizedSessionId: "direct-google-host-conflict",
+        workingDirectory: root,
+      });
+      try {
+        const observed = JSON.parse(await readFile(join(root, "direct-google-host-conflict", "data", "direct-keys.json"), "utf8"));
+        expect(observed).toEqual({
+          gemini: geminiKey,
+          googleGenAi: geminiKey,
+          openai: null,
+          openrouter: null,
+        });
+      } finally {
+        await conflictingSession.close({ reason: "test" });
+      }
+    } finally {
+      if (previousGemini === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = previousGemini;
+      if (previousGoogleGenAi === undefined) delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+      else process.env.GOOGLE_GENERATIVE_AI_API_KEY = previousGoogleGenAi;
+      if (previousOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = previousOpenAi;
     }
   });
 

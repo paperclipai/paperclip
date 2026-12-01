@@ -4055,7 +4055,7 @@ export const OPEN_CODE_RUNNER_ENVIRONMENT_KEYS = new Set([
   "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
 ]);
 
-function createSanitizedOpenCodeRunnerEnvironment(
+export function createSanitizedOpenCodeRunnerEnvironment(
   source: NodeJS.ProcessEnv | undefined,
 ): NodeJS.ProcessEnv {
   const candidate = { ...process.env, ...source };
@@ -4065,6 +4065,13 @@ function createSanitizedOpenCodeRunnerEnvironment(
     "PAPERCLIP_AGENT_PRIVATE_KEY",
     "PAPERCLIP_OPENROUTER_PROXY_URL",
     "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "XAI_API_KEY",
+    "GROQ_API_KEY",
+    "OPENCODE_API_KEY",
   ]) {
     delete candidate[key];
     if (source?.[key] !== undefined) candidate[key] = source[key];

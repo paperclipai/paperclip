@@ -2733,7 +2733,7 @@ async function startRuntime(input: {
       : null;
   const directProviderEnvironment = providerRoute
     ? {}
-    : resolveDirectOpenCodeProviderEnvironment(modelProvider, providerEnvironment);
+    : resolveDirectOpenCodeProviderEnvironment(modelProvider, input.options.environment);
   const sensitiveValues = [
     ...identityValues,
     ...Object.entries(taskEnvironment).flatMap(([key, value]) =>
@@ -2744,7 +2744,7 @@ async function startRuntime(input: {
     providerEnvironment.OPENROUTER_API_KEY,
     providerEnvironment.PAPERCLIP_AI_PROVIDER_KEY,
     providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN,
-    ...OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS.map(key => providerEnvironment[key]),
+    ...OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS.map(key => input.options.environment?.[key]),
     ...Object.values(directProviderEnvironment),
   ].filter((value): value is string => Boolean(value));
   input.trace?.addSensitiveValues(sensitiveValues);
@@ -3435,9 +3435,9 @@ const OPENCODE_DIRECT_PROVIDER_ENV_MAP: Readonly<Record<string, readonly string[
 
 function resolveDirectOpenCodeProviderEnvironment(
   modelProvider: string | undefined,
-  source: NodeJS.ProcessEnv,
+  source: NodeJS.ProcessEnv | undefined,
 ): Record<string, string> {
-  if (!modelProvider) return {};
+  if (!modelProvider || !source) return {};
   const keys = OPENCODE_DIRECT_PROVIDER_ENV_MAP[modelProvider];
   if (!keys) return {};
   const resolved: Record<string, string> = {};
