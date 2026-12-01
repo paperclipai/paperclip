@@ -19,7 +19,7 @@ vi.mock("../services/tool-connection-health-notifications.js", () => ({
   writeToolConnectionHealthChange: (db: Db, _target: unknown, write: (tx: Db) => unknown) => write(db),
 }));
 
-type Endpoint = { status: string; healthMessage: string | null };
+type Endpoint = { status: string; healthMessage: string | null; lastError?: string | null };
 
 function fixture(endpoint?: Endpoint) {
   const connection = {
@@ -75,6 +75,37 @@ describe("manual chat connection health", () => {
     const result = await f.service.checkConnectionHealth(f.connection.id);
     expect(result.connection).toMatchObject({ healthStatus: "error", healthMessage: "Reconnect the chat account", lastError: "Reconnect the chat account" });
     expect(f.audit).toHaveBeenCalledWith(expect.objectContaining({ action: "tool_connection.health_check", outcome: "failure" }));
+  });
+
+  it.each(["attention", "revoked"])("preserves the operator recovery stop for a %s endpoint", async (status) => {
+    const f = fixture({ status, healthMessage: "Provider credentials need attention", lastError: "Invalid credentials" });
+    f.connection.healthStatus = "failed";
+    const result = await f.service.checkConnectionHealth(f.connection.id);
+    expect(result.connection.healthStatus).toBe("failed");
+    expect(f.set).toHaveBeenCalledWith(expect.objectContaining({ healthStatus: "failed" }));
+    expect(f.audit).toHaveBeenCalledWith(expect.objectContaining({ outcome: "failure" }));
+  });
+
+  it.each(["degraded", "error"] as const)("keeps an active endpoint outage visible from %s health", async (healthStatus) => {
+    const f = fixture({ status: "active", healthMessage: "Discord guild unavailable", lastError: "Guild outage" });
+    f.connection.healthStatus = healthStatus;
+    const result = await f.service.checkConnectionHealth(f.connection.id);
+    expect(result.connection).toMatchObject({ healthStatus: "degraded", healthMessage: "Discord guild unavailable", lastError: "Discord guild unavailable" });
+    expect(f.audit).toHaveBeenCalledWith(expect.objectContaining({ outcome: "failure" }));
+  });
+
+  it("keeps a failed connection stopped while its active endpoint still has an error", async () => {
+    const f = fixture({ status: "active", healthMessage: null, lastError: "Provider unavailable" });
+    f.connection.healthStatus = "failed";
+    const result = await f.service.checkConnectionHealth(f.connection.id);
+    expect(result.connection).toMatchObject({ healthStatus: "failed", lastError: "Provider unavailable" });
+  });
+
+  it("clears failed health after the endpoint recovers and clears its error", async () => {
+    const f = fixture({ status: "active", healthMessage: "Connected", lastError: null });
+    f.connection.healthStatus = "failed";
+    const result = await f.service.checkConnectionHealth(f.connection.id);
+    expect(result.connection).toMatchObject({ healthStatus: "ok", lastError: null });
   });
 
   it.each(["paused", "draft", "verifying", "archived"])("leaves health unchanged for %s", async (status) => {

@@ -205,6 +205,7 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
       const [endpoint] = await db.select({
         status: chatEndpoints.status,
         healthMessage: chatEndpoints.healthMessage,
+        lastError: chatEndpoints.lastError,
       }).from(chatEndpoints).where(and(
         eq(chatEndpoints.companyId, connection.companyId),
         eq(chatEndpoints.connectionId, connection.id),
@@ -212,8 +213,11 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
       if (!endpoint || !["active", "attention", "revoked"].includes(endpoint.status)) {
         return { connection: toConnection(connection), runtimeSlot: null };
       }
-      const status = endpoint.status === "active" ? "ok" : "error";
-      const updated = await updateConnectionHealth(connection, status, endpoint.healthMessage);
+      let status: ToolConnectionHealthStatus = endpoint.status === "active"
+        ? endpoint.lastError ? "degraded" : "ok"
+        : "error";
+      if (connection.healthStatus === "failed" && status !== "ok") status = "failed";
+      const updated = await updateConnectionHealth(connection, status, endpoint.healthMessage ?? endpoint.lastError);
       await audit({
         companyId: connection.companyId,
         connectionId: connection.id,
