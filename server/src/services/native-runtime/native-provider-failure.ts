@@ -158,6 +158,14 @@ export interface NativeOpenCodeTurnFailureDiagnostic {
   largestProcessName?: string;
   largestProcessRssBytes?: number;
   memorySampleAgeMs?: number;
+  /** Model traffic through Runner's provider proxy since `opencode serve` started, for a signal death. */
+  providerRequests?: number;
+  providerResponsesCompleted?: number;
+  providerRequestBytes?: number;
+  providerResponseBytes?: number;
+  providerInflightResponses?: number;
+  providerInflightResponseBytes?: number;
+  providerInflightMs?: number;
   /** The stream failure's HTTP status, or else the provider error's status. */
   httpStatus?: number;
   /** The provider error's category and retryability, when the turn carried one. */
@@ -179,7 +187,9 @@ function runnerFailureCodeField(value: unknown, codes: ReadonlySet<string> = NAT
 
 type OpenCodeMemoryCountKey =
   | "memoryLimitBytes" | "memoryPeakBytes" | "opencodeRssBytes" | "opencodePeakRssBytes"
-  | "cgroupAnonBytes" | "cgroupShmemBytes" | "cgroupFileBytes" | "largestProcessRssBytes" | "memorySampleAgeMs";
+  | "cgroupAnonBytes" | "cgroupShmemBytes" | "cgroupFileBytes" | "largestProcessRssBytes" | "memorySampleAgeMs"
+  | "providerRequests" | "providerResponsesCompleted" | "providerRequestBytes" | "providerResponseBytes"
+  | "providerInflightResponses" | "providerInflightResponseBytes" | "providerInflightMs";
 
 /** A kernel count: a safe integer, positive for a limit, otherwise zero or more. */
 function memoryCountField<K extends OpenCodeMemoryCountKey>(key: K, value: unknown, minimum = 0): { [P in K]?: number } {
@@ -208,6 +218,13 @@ function openCodeMemoryFields(
       ? { largestProcessName: largestProcessName as string } : {}),
     ...memoryCountField("largestProcessRssBytes", entry.largestProcessRssBytes),
     ...memoryCountField("memorySampleAgeMs", entry.memorySampleAgeMs),
+    ...memoryCountField("providerRequests", entry.providerRequests),
+    ...memoryCountField("providerResponsesCompleted", entry.providerResponsesCompleted),
+    ...memoryCountField("providerRequestBytes", entry.providerRequestBytes),
+    ...memoryCountField("providerResponseBytes", entry.providerResponseBytes),
+    ...memoryCountField("providerInflightResponses", entry.providerInflightResponses),
+    ...memoryCountField("providerInflightResponseBytes", entry.providerInflightResponseBytes),
+    ...memoryCountField("providerInflightMs", entry.providerInflightMs),
   };
 }
 
