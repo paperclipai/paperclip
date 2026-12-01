@@ -64,6 +64,7 @@ import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/comp
 import { useLocation } from "../lib/router";
 import { agentRouteRef } from "../lib/utils";
 import { markdownToPlainText } from "../lib/markdown-plain-text";
+import { recordNotification, type NotificationCategory } from "../lib/notifications";
 import { buildSameOriginWebSocketUrl } from "../lib/websocket-url";
 import { tryCreateWebSocket } from "../lib/websocket";
 
@@ -2139,6 +2140,27 @@ function recordToastHit(gate: ToastGate, category: string) {
   gate.cooldownHits.set(category, hits);
 }
 
+function runNotificationCategory(payload: Record<string, unknown>): NotificationCategory {
+  if (readString(payload.errorCode) === "low_trust_isolation_unavailable") return "chat_blocked";
+  return readString(payload.status) === "cancelled" ? "run_cancelled" : "run_failed";
+}
+
+function activityNotificationCategory(action: string | null): NotificationCategory | null {
+  switch (action) {
+    case "issue.created":
+      return "task_created";
+    case "issue.updated":
+      return "task_updated";
+    case "issue.comment_added":
+      return "comment";
+    case "join.requested":
+    case "join.request_replayed":
+      return "join_request";
+    default:
+      return null;
+  }
+}
+
 function gatedPushToast(
   gate: ToastGate,
   pushToast: (toast: ToastInput) => string | null,
@@ -2213,8 +2235,11 @@ function handleLiveEvent(
         void queryClient.invalidateQueries({ queryKey: queryKeys.attention(expectedCompanyId) }, { cancelRefetch: false });
       }
       const toast = buildRunStatusToast(payload, nameOf);
-      if (toast && event.toastEligible === true && !suppressRunToast) {
-        gatedPushToast(gate, pushToast, "run-status", toast);
+      if (toast && event.toastEligible === true) {
+        // The bell keeps it even when the toast is skipped; an outcome shown
+        // on the open task arrives already read.
+        recordNotification(expectedCompanyId, runNotificationCategory(payload), toast, { read: suppressRunToast });
+        if (!suppressRunToast) gatedPushToast(gate, pushToast, "run-status", toast);
       }
     }
     return;
@@ -2295,15 +2320,15 @@ function handleLiveEvent(
         payload,
         currentActor,
       ) : null) ?? buildJoinRequestToast(payload);
-    if (
-      toast &&
-      !shouldSuppressActivityToastForVisibleIssue(
+    if (toast) {
+      const visible = shouldSuppressActivityToastForVisibleIssue(
         queryClient,
         pathname,
         payload,
-      )
-    ) {
-      gatedPushToast(gate, pushToast, `activity:${action ?? "unknown"}`, toast);
+      );
+      const category = activityNotificationCategory(action);
+      if (category) recordNotification(expectedCompanyId, category, toast, { read: visible });
+      if (!visible) gatedPushToast(gate, pushToast, `activity:${action ?? "unknown"}`, toast);
     }
   }
 }
