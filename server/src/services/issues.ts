@@ -12027,18 +12027,6 @@ export function issueService(db: Db) {
           patch.privacyRootIssueId = existing.privacyRootIssueId ?? existing.id;
         }
       }
-      if (issueData.channelId) {
-        const selectedChannel = await dbOrTx
-          .select({ visibility: channels.visibility })
-          .from(channels)
-          .where(and(eq(channels.id, issueData.channelId), eq(channels.companyId, existing.companyId)))
-          .then((rows: Array<{ visibility: string }>) => rows[0] ?? null);
-        if (!selectedChannel) throw notFound("Channel not found");
-        if (selectedChannel.visibility === "private") {
-          patch.visibility = "private";
-          patch.privacyRootIssueId = existing.privacyRootIssueId ?? existing.id;
-        }
-      }
       if (existing.status !== "blocked" && issueData.status === "blocked") {
         patch.blockedTransitionAt = patch.updatedAt;
         patch.blockedOwnerNotifiedAt = null;

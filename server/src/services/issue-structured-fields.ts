@@ -1,5 +1,5 @@
 import type { Request } from "express";
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { channels, issueComments } from "@paperclipai/db";
 import {
@@ -21,6 +21,7 @@ import {
 import {
   assertChannelAccess,
   channelSubtreeCondition,
+  enforceHeadlessScopes,
   findInaccessibleChannelIds,
   resolveHeadlessActor,
   type DbOrTx,
@@ -63,13 +64,19 @@ export function validateIssueKvLabelsOrThrow(
   return validated;
 }
 
-export async function resolveCanonicalChannelForWrite(
+export interface PreparedCanonicalChannelWrite {
+  existingChannel: typeof channels.$inferSelect | null;
+  materialize: (opts?: {
+    publications?: ActivityPublication[];
+  }) => Promise<typeof channels.$inferSelect>;
+}
+
+export async function prepareCanonicalChannelForWrite(
   dbOrTx: DbOrTx,
   req: Request,
   companyId: string,
   rawChannel: string,
-  opts: { publications?: ActivityPublication[] } = {},
-): Promise<typeof channels.$inferSelect> {
+): Promise<PreparedCanonicalChannelWrite> {
   const headlessActor = await resolveHeadlessActor(dbOrTx as Db, req, companyId, {
     requiredAction: "write",
   });
@@ -92,16 +99,85 @@ export async function resolveCanonicalChannelForWrite(
       throw notFound(`Channel '${trimmed}' not found`);
     }
     await assertChannelAccess(dbOrTx, existing, headlessActor);
-    return existing;
+    return {
+      existingChannel: existing,
+      materialize: async () => existing,
+    };
   }
 
-  return ensureChannel(
+  const normalized = normalizeChannelPathOrThrow(trimmed, {
+    allowSubtreePrefix: false,
+  });
+  enforceHeadlessScopes(headlessActor, { channelPath: normalized.path });
+
+  const [existingByPath] = await dbOrTx
+    .select()
+    .from(channels)
+    .where(and(eq(channels.companyId, companyId), eq(channels.path, normalized.path)))
+    .limit(1);
+  if (existingByPath) {
+    if (existingByPath.archivedAt !== null) {
+      throw notFound(`Channel '${normalized.path}' not found`);
+    }
+    if (existingByPath.visibility === "private") {
+      await assertChannelAccess(dbOrTx, existingByPath, headlessActor);
+    }
+    return {
+      existingChannel: existingByPath,
+      materialize: async () => existingByPath,
+    };
+  }
+
+  const parts = normalized.path.split("/");
+  if (parts.length > 1) {
+    const ancestorPaths: string[] = [];
+    for (let i = 1; i < parts.length; i += 1) {
+      ancestorPaths.push(parts.slice(0, i).join("/"));
+    }
+    const ancestors = await dbOrTx
+      .select()
+      .from(channels)
+      .where(
+        and(
+          eq(channels.companyId, companyId),
+          inArray(channels.path, ancestorPaths),
+          isNull(channels.archivedAt),
+        ),
+      );
+    for (const anc of ancestors) {
+      if (anc.visibility === "private") {
+        await assertChannelAccess(dbOrTx, anc, headlessActor);
+      }
+    }
+  }
+
+  return {
+    existingChannel: null,
+    materialize: (opts = {}) =>
+      ensureChannel(
+        dbOrTx,
+        companyId,
+        headlessActor,
+        { path: normalized.path },
+        { allowUpdateExisting: false, publications: opts.publications },
+      ),
+  };
+}
+
+export async function resolveCanonicalChannelForWrite(
+  dbOrTx: DbOrTx,
+  req: Request,
+  companyId: string,
+  rawChannel: string,
+  opts: { publications?: ActivityPublication[] } = {},
+): Promise<typeof channels.$inferSelect> {
+  const prepared = await prepareCanonicalChannelForWrite(
     dbOrTx,
+    req,
     companyId,
-    headlessActor,
-    { path: trimmed },
-    { allowUpdateExisting: false, publications: opts.publications },
+    rawChannel,
   );
+  return prepared.materialize(opts);
 }
 
 export async function resolveCanonicalChannelListFilter(

@@ -257,8 +257,8 @@ import {
   assertAgentCannotModifyExistingResultSchemaRef,
   assertAgentResultSchemaSatisfiedOnDone,
   parseCanonicalKvLabelFilters,
+  prepareCanonicalChannelForWrite,
   prepareValidatedSchemaBlocks,
-  resolveCanonicalChannelForWrite,
   resolveCanonicalChannelListFilter,
   resolveStructuredIssueCreateFields,
   resolveValidatedResultSchemaRef,
@@ -15263,6 +15263,15 @@ export function issueRoutes(
       ) {
         throw unprocessable("Conversation issues cannot belong to a channel");
       }
+      const preparedPatchChannel =
+        typeof rawChannelPatch === "string"
+          ? await prepareCanonicalChannelForWrite(
+              db,
+              req,
+              existing.companyId,
+              rawChannelPatch,
+            )
+          : null;
       if (commentBody && req.actor.type === "agent") {
         await assertAgentInteraction(db, { companyId: existing.companyId, actorAgentId: req.actor.agentId,
           operation: "comment", issueId: existing.id, texts: [commentBody] });
@@ -16176,14 +16185,10 @@ export function issueRoutes(
         if (req.body.scope === undefined && existing.scope === "channel") {
           updateFields.scope = "board";
         }
-      } else if (typeof rawChannelPatch === "string") {
-        const resolvedPatchChannel = await resolveCanonicalChannelForWrite(
-          db,
-          req,
-          existing.companyId,
-          rawChannelPatch,
-          { publications: patchChannelPublications },
-        );
+      } else if (preparedPatchChannel) {
+        const resolvedPatchChannel = await preparedPatchChannel.materialize({
+          publications: patchChannelPublications,
+        });
         updateFields.channelId = resolvedPatchChannel.id;
         if (req.body.scope === undefined && existing.scope !== "chat") {
           updateFields.scope = "channel";

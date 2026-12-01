@@ -722,6 +722,21 @@ describeEmbeddedPostgres(
         .from(channels)
         .where(eq(channels.path, "orphan/never-created"));
       expect(orphanChannels).toHaveLength(0);
+
+      // Reassigning a running task with a nonexistent channel UUID fails with 404 BEFORE cancelling the active run
+      await request(app)
+        .patch(`/api/issues/${orphanGuardTask.body.id}`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          assigneeAgentId: reviewerAgentId,
+          channel: randomUUID(),
+        })
+        .expect(404);
+      const [stillRunningAfterBadChannel] = await db
+        .select({ status: heartbeatRuns.status })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, orphanGuardRun.id));
+      expect(stillRunningAfterBadChannel?.status).toBe("running");
     });
   },
 );
