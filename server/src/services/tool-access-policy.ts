@@ -879,6 +879,9 @@ function scopeAllowsTool(scope: Record<string, unknown> | null, ctx: ToolAccessC
   return selectorMatches(selectors, ctx);
 }
 
+/** How many times one keyless call may be repeated after it finished, per scope and request. */
+export const MAX_KEYLESS_REPEATS = 25;
+
 export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "update" | "delete" | "transaction">, options: { toolActionSigningSecret?: string } = {}) {
   // Policy administration includes authorized self-targeted changes. It cannot
   // resolve governed action requests or modify principal permission grants.
@@ -1920,19 +1923,26 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const idempotencyKey = unscopedIdempotencyKey && sessionOpener
       ? `${unscopedIdempotencyKey}:opened_by:${sha256(sessionOpener)}`
       : unscopedIdempotencyKey;
-    // A keyless call repeated after a finished one is saved as `${key}:after:${id}`, whether
-    // the finished one was found by the current key or a legacy one. Replay the newest in
-    // that chain, unless it is the call the caller asked to repeat.
+    // A keyless call repeated after a finished one is saved under `${key}:after:${n}`, n counting
+    // the repeats, whether the finished one was found by the current key or a legacy one. The
+    // newest is read with one lookup over the MAX_KEYLESS_REPEATS possible keys, so a call costs
+    // the same however often it was repeated. Replay the newest, unless it is the call the caller
+    // asked to repeat and the cap leaves room for another.
+    let nextRepeat = 1;
     const replayLatest = async (row: typeof toolInvocations.$inferSelect) => {
-      while (input.request.idempotencyKey == null) {
-        const [next] = await db.select().from(toolInvocations).where(and(
+      if (input.request.idempotencyKey == null) {
+        const prefix = `${idempotencyKey}:after:`;
+        const repeats = await db.select().from(toolInvocations).where(and(
           eq(toolInvocations.companyId, input.companyId),
-          eq(toolInvocations.idempotencyKey, `${idempotencyKey}:after:${row.id}`),
+          inArray(toolInvocations.idempotencyKey, Array.from({ length: MAX_KEYLESS_REPEATS }, (_, n) => `${prefix}${n + 1}`)),
         ));
-        if (!next) break;
-        row = next;
+        const made = (repeat: typeof row) => Number(repeat.idempotencyKey!.slice(prefix.length));
+        const newest = repeats.reduce<typeof row | null>((best, repeat) => !best || made(repeat) > made(best) ? repeat : best, null);
+        if (newest) row = newest;
+        nextRepeat = newest ? made(newest) + 1 : 1;
       }
-      return row.id === recordOptions?.repeatAfter ? null : { invocation: row, replayed: true, actionRequest: null };
+      return row.id === recordOptions?.repeatAfter && nextRepeat <= MAX_KEYLESS_REPEATS
+        ? null : { invocation: row, replayed: true, actionRequest: null };
     };
     if (idempotencyKey) {
       const [existing] = await db.select().from(toolInvocations).where(and(
@@ -2015,7 +2025,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const [invocation] = await db.insert(toolInvocations).values({
       companyId: ctx.companyId,
       idempotencyKey: recordOptions?.claimIdempotencyKey === false ? null
-        : recordOptions?.repeatAfter ? `${idempotencyKey}:after:${recordOptions.repeatAfter}` : idempotencyKey,
+        : recordOptions?.repeatAfter ? `${idempotencyKey}:after:${nextRepeat}` : idempotencyKey,
       actorType: ctx.actorType,
       actorId: ctx.actorId,
       agentId: ctx.agentId,

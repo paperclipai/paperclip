@@ -2596,7 +2596,7 @@ rl.on("line", (line) => {
     expect(lastAuthorization()).toBe("Bearer bob-personal-token");
     const [bobFirst] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, bobSameWrite.body.invocationId));
     const [bobAgain] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, bobRetry.body.invocationId));
-    expect(bobAgain.idempotencyKey).toBe(`${bobFirst.idempotencyKey}:after:${bobFirst.id}`);
+    expect(bobAgain.idempotencyKey).toBe(`${bobFirst.idempotencyKey}:after:1`);
 
     const savedBeforeUpgrade = async (parameters: Record<string, unknown>, recordedActor: { actorType: string; actorId: string } | null) => {
       expect((await callWith(bobToken, personal.connection.id, parameters)).body.status).toBe("completed");

@@ -34,7 +34,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { toolAccessPolicyService } from "../services/tool-access-policy.js";
+import { MAX_KEYLESS_REPEATS, toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { createToolGatewayService, ToolGatewayHttpError } from "../services/tool-gateway.js";
 import { canonicalToolArguments, signToolArguments } from "../services/tool-content-guards.js";
@@ -981,6 +981,38 @@ describeEmbeddedPostgres("tool access policy service", () => {
     expect(await db.select().from(toolInvocations)).toHaveLength(1);
   });
 
+  it("reads the newest repeat of a finished keyless call with the same number of lookups however often it was repeated", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection } = await createTool(db, company.id);
+    await db.insert(principalPermissionGrants).values(sendEmailGrantRow(company, agent));
+    let selects = 0;
+    const counting = new Proxy(db, { get: (target, key) => {
+      if (key === "select") selects += 1;
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const svc = toolAccessPolicyService(counting);
+    const input = { companyId: company.id, actor: { actorType: "agent" as const, actorId: agent.id, agentId: agent.id },
+      request: { connectionId: connection.id, toolName: "send_email", arguments: { to: "a@example.com" }, sideEffecting: true } };
+    const decision = await svc.decide(input);
+    const finish = (id: string) => db.update(toolInvocations).set({ status: "succeeded" }).where(eq(toolInvocations.id, id));
+    await finish((await svc.recordInvocation(input, decision)).invocation.id);
+
+    const cost: number[] = [];
+    for (let repeat = 1; repeat <= 12; repeat += 1) {
+      selects = 0;
+      const found = await svc.recordInvocation(input, decision);
+      expect(found.replayed).toBe(true);
+      const again = await svc.recordInvocation(input, decision, { repeatAfter: found.invocation.id });
+      expect(again.replayed).toBe(false);
+      expect(again.invocation.idempotencyKey).toMatch(new RegExp(`:after:${repeat}$`));
+      cost.push(selects);
+      await finish(again.invocation.id);
+    }
+    expect(new Set(cost.slice(1)).size).toBe(1);
+  });
+
   it("uses authenticated legacy arguments to distinguish an exact retry from a new secret operation", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
@@ -1908,7 +1940,7 @@ describeEmbeddedPostgres("tool access policy service", () => {
     const [first, second] = await db.select().from(toolInvocations).orderBy(toolInvocations.createdAt);
     expect([first.status, second.status]).toEqual(["failed", "failed"]);
     expect(first.idempotencyKey).toMatch(/^side_effect:v2:/);
-    expect(second.idempotencyKey).toBe(`${first.idempotencyKey}:after:${first.id}`);
+    expect(second.idempotencyKey).toBe(`${first.idempotencyKey}:after:1`);
 
     await db.update(toolInvocations).set({ status: "executing" }).where(eq(toolInvocations.id, second.id));
     await expect(call(rejected)).resolves.toMatchObject({ status: "replayed", invocationId: second.id });
@@ -1931,8 +1963,8 @@ describeEmbeddedPostgres("tool access policy service", () => {
     await expect(call(rejected)).rejects.toMatchObject({ reasonCode: "invalid_parameters" });
     await expect(call(rejected)).rejects.toMatchObject({ reasonCode: "invalid_parameters" });
     const [, second, third] = await db.select().from(toolInvocations).orderBy(toolInvocations.createdAt);
-    expect(second.idempotencyKey).toBe(`${currentKey}:after:${saved.id}`);
-    expect(third.idempotencyKey).toBe(`${currentKey}:after:${second.id}`);
+    expect(second.idempotencyKey).toBe(`${currentKey}:after:1`);
+    expect(third.idempotencyKey).toBe(`${currentKey}:after:2`);
   });
 
   it("decides a denied side-effecting gateway call again when the caller gave no idempotency key", async () => {
@@ -1960,7 +1992,21 @@ describeEmbeddedPostgres("tool access policy service", () => {
     expect(again.invocationId).not.toBe(first.invocationId);
     const rows = await db.select().from(toolInvocations).orderBy(toolInvocations.createdAt);
     expect(rows.map((row) => row.status)).toEqual(["succeeded", "succeeded"]);
-    expect(rows[1].idempotencyKey).toBe(`${rows[0].idempotencyKey}:after:${rows[0].id}`);
+    expect(rows[1].idempotencyKey).toBe(`${rows[0].idempotencyKey}:after:1`);
+  });
+
+  it("stops recording repeats of a finished keyless gateway call at the cap, so the lookups per call stay bounded", async () => {
+    const { call } = await updateNoteGateway();
+    const parameters = { noteId: "n1", body: "ship" };
+
+    for (let i = 0; i <= MAX_KEYLESS_REPEATS; i += 1) {
+      await expect(call(parameters)).resolves.toMatchObject({ status: "completed" });
+    }
+    const rows = await db.select().from(toolInvocations).orderBy(toolInvocations.createdAt);
+    expect(rows).toHaveLength(MAX_KEYLESS_REPEATS + 1);
+    await expect(call(parameters)).resolves.toMatchObject({ status: "replayed", invocationId: rows.at(-1)!.id });
+    await expect(call(parameters)).resolves.toMatchObject({ status: "replayed", invocationId: rows.at(-1)!.id });
+    expect(await db.select().from(toolInvocations)).toHaveLength(MAX_KEYLESS_REPEATS + 1);
   });
 
   it("keeps replaying a keyless side-effecting gateway call that is still open or has an uncertain outcome", async () => {
