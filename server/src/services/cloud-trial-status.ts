@@ -33,6 +33,7 @@ import {
   setResolvedCloudTrialInferenceEnabled,
   setResolvedOnboardingVariant,
 } from "./cloud-posthog-cohort.js";
+import { isCloudManagedInstance } from "./cloud-instance.js";
 import { resolveOnboardingVariant } from "./cloud-posthog-config.js";
 import { publishLiveEvent } from "./live-events.js";
 import { trackCloudPostHogEvent } from "../telemetry.js";
@@ -273,9 +274,11 @@ export async function holdIssueForCloudTrialWorkGate(
   heldIssueIds: string[];
   heldIssues: CloudTrialHeldIssueSummary[];
 }> {
-  // Fast-path skip on non-trial / self-hosted stacks and stubbed unit-test DBs
-  // so non-trial companies never pay an extra DB query or get stranded on errors.
+  // Fast-path skip on non-Cloud / self-hosted stacks without trial config and
+  // stubbed unit-test DBs. On any Cloud-managed stack, always check persisted
+  // trial agents in DB even after a cold restart before caches are warm.
   const trialMayBeActive =
+    isCloudManagedInstance(keyStore.env) ||
     keyStore.getGateReason(companyId) !== null ||
     keyStore.getCached() !== null ||
     (keyStore.env === process.env &&

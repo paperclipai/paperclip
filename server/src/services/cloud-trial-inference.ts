@@ -68,6 +68,24 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
       const status = keyStore.getCached()?.status;
       return status === "active" || status === "exhausted";
     },
+    recordFallbackTrialHold: (
+      companyId: string,
+      issue: {
+        id: string;
+        identifier: string | null;
+        title: string;
+        assigneeAgentId: string | null;
+      },
+    ): boolean => {
+      const status = keyStore.getCached()?.status;
+      const activeTrial =
+        keyStore.getGateReason(companyId) !== null ||
+        status === "active" ||
+        status === "exhausted";
+      if (!activeTrial) return false;
+      keyStore.holdIssue(companyId, issue);
+      return true;
+    },
     holdIssueForWorkGate: (
       db: Db,
       companyId: string,
