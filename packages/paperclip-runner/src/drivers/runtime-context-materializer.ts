@@ -1,3 +1,4 @@
+import { codexRtkConfigToml, resolveCodexRtk } from "./codex/rtk-config.js";
 import { isOpenRouterUrl, openRouterCodexHeaders } from "./openrouter-attribution.js";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
@@ -8,6 +9,7 @@ import {
   mkdir,
   open,
   readdir,
+  realpath,
   rename,
   rm,
   writeFile,
@@ -337,6 +339,7 @@ export async function prepareIsolatedCodexHome(input: {
   codexHome: string;
   sourceCodexHome?: string | null;
   apiKey?: string | null;
+  rtkEnvironment?: NodeJS.ProcessEnv;
 }): Promise<void> {
   await materializeNativeRuntimeSkills(
     input.context,
@@ -350,8 +353,10 @@ export async function prepareIsolatedCodexHome(input: {
 
 async function writeIsolatedCodexConfig(input: CodexAuthInput, providerConfig: string): Promise<void> {
   const configPath = join(input.codexHome, "config.toml");
+  const rtk = input.rtkEnvironment && await resolveCodexRtk(input.rtkEnvironment);
   await mkdir(input.codexHome, { recursive: true, mode: 0o700 });
   await chmod(input.codexHome, 0o700);
+  const rtkConfig = rtk ? codexRtkConfigToml(join(await realpath(input.codexHome), "config.toml"), rtk) : "";
   const temporaryConfig = join(input.codexHome, `.config-${randomUUID()}.tmp`);
   try {
     await writeFile(temporaryConfig, [
@@ -363,6 +368,7 @@ async function writeIsolatedCodexConfig(input: CodexAuthInput, providerConfig: s
       // snapshot would turn ephemeral credentials into durable session state.
       "[features]",
       "shell_snapshot = false",
+      ...(rtk ? ["hooks = true", rtkConfig] : []),
       "",
     ].join("\n"), { mode: 0o600, flag: "wx" });
     await rename(temporaryConfig, configPath);
@@ -372,6 +378,7 @@ async function writeIsolatedCodexConfig(input: CodexAuthInput, providerConfig: s
 
 type CodexAuthInput = {
   codexHome: string;
+  rtkEnvironment?: NodeJS.ProcessEnv;
   sourceCodexHome?: string | null;
   apiKey?: string | null;
   observability?: import("./agent-observability.js").ProviderObservabilityLaunch;

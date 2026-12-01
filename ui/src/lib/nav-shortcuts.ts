@@ -58,15 +58,8 @@ export function navShortcutKeys(id: NavShortcutId): string[] {
   return ["G", getNavShortcut(id).key.toUpperCase()];
 }
 
-/**
- * Where a go-to shortcut lands. Home follows the sidebar: with the
- * Responsibilities experiment on, that page is the dashboard.
- */
-export function resolveNavShortcutPath(
-  id: NavShortcutId,
-  options: { responsibilitiesHome?: boolean } = {},
-): string {
-  if (id === "home" && options.responsibilitiesHome) return "/responsibilities";
+/** Where a go-to shortcut lands. G H is always Home, the task composer. */
+export function resolveNavShortcutPath(id: NavShortcutId): string {
   return getNavShortcut(id).path;
 }
 
@@ -79,6 +72,11 @@ function isApplePlatform(): boolean {
 export function modKeyLabel(): string {
   return isApplePlatform() ? "⌘" : "Ctrl";
 }
+
+export const HISTORY_SHORTCUTS = [
+  { key: "[", delta: -1, label: "Go back" },
+  { key: "]", delta: 1, label: "Go forward" },
+] as const;
 
 /** Bare-key shortcuts shown on buttons. N, C and Q all open the quick add. */
 export const NEW_TASK_KEYS = ["N"] as const;

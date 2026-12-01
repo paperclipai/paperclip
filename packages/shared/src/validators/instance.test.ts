@@ -89,6 +89,14 @@ describe("instance experimental settings validators", () => {
     expect(settings.enableSandboxDuplexBridge).toBe(false);
   });
 
+  it("defaults the Slite integration off and accepts a toggle patch", () => {
+    expect(instanceExperimentalSettingsSchema.parse({}).enableSliteIntegration).toBe(false);
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableSliteIntegration: true }))
+      .toEqual({ enableSliteIntegration: true });
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableSliteIntegration: false }))
+      .toEqual({ enableSliteIntegration: false });
+  });
+
   it("accepts an explicit sandbox duplex bridge kill switch value", () => {
     expect(
       instanceExperimentalSettingsSchema.parse({ enableSandboxDuplexBridge: true })

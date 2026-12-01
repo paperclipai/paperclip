@@ -257,6 +257,7 @@ import {
 } from "./tool-access.js";
 import { assertGoogleChatToolArgumentsSupported, googleChatToolDescription } from "./google-chat-tool-policy.js";
 import { assertGmailArchiveToolArgumentsSupported, gmailArchiveToolDescription } from "./gmail-archive-tool-policy.js";
+import { targetsSliteIntegration } from "./slite-integration.js";
 import { parseRemoteHttpEndpoint } from "./remote-http-endpoint-guard.js";
 import {
   guardedRemoteHttpFetch,
@@ -8381,6 +8382,10 @@ export function createToolGatewayService(
     // and connections whose stored grant/catalog predates scope reduction.
     assertGoogleChatToolArgumentsSupported(connection, entry.toolName, parameters);
     assertGmailArchiveToolArgumentsSupported(connection, entry.toolName, parameters);
+    if (targetsSliteIntegration(tool.applicationKey, sourceTemplateKey, entry.toolName, parameters)
+      && !(await instanceSettingsService(db).getExperimentalReadOnly()).enableSliteIntegration) {
+      throw new ToolGatewayHttpError(403, "Slite integration is off in Settings → Feature flags → Custom.", "connector_unavailable");
+    }
     if (useDefaultTimeout) ms = DEFAULT_REMOTE_HTTP_RESPONSE_TIMEOUT_MS;
     if (useDefaultTimeout && isRailwayConnection(connection) && entry.toolName === `${RAILWAY_TOOL_PREFIX}run-command`) {
       ms = railwayCommandBudgetMs(parameters);

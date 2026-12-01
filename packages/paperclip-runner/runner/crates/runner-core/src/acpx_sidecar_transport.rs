@@ -369,6 +369,7 @@ impl AcpxSidecarTransport {
         if agent == "codex" {
             keys.extend_from_slice(&[
                 "PAPERCLIP_OBSERVABILITY_CODEX_CONFIG",
+                "PAPERCLIP_CODEX_RTK",
                 "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT",
                 "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT",
                 "OTEL_EXPORTER_OTLP_LOGS_HEADERS",

@@ -30,6 +30,26 @@ the local libc remains unknown and automatic GNU/Linux runner selection stays
 disabled. Qualified Linux targets still require GNU libc 2.39 or newer. Existing
 saved execution choices remain unchanged.
 
+## RTK for Codex agents
+
+Set `PAPERCLIP_CODEX_RTK=1` in the instance's `.env`. For the default local
+instance this is `~/.paperclip/instances/default/.env`. Restart Paperclip to
+load the setting. It applies when a Codex provider starts, so a retained
+provider picks it up at its next launch.
+
+Paperclip looks up RTK on the execution runner's PATH. Install RTK 1.3 or later
+in a directory already readable by the agent sandbox, such as
+`/opt/homebrew/bin` on macOS. If the lookup fails, Paperclip logs a warning and
+continues. Managed native Codex and ACPX homes receive a Bash PreToolUse hook.
+The legacy CLI, Codex app-server, and ACPX launches use a per-launch override
+for shared and caller-owned configurations.
+
+Paperclip computes Codex's SHA-256 trust entry for the exact hook definition
+and pins the hook executable found on PATH. Rewritten shell tools still run
+under their configured sandbox. RTK recall and telemetry are disabled, and
+RTK's best-effort history writes are directed to a path that cannot hold a
+database.
+
 ## OpenCode native runtime
 
 Paperclip Runner resolves the pinned OpenCode platform package installed with
