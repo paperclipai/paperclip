@@ -211,7 +211,7 @@ export function configChangeRequestService(db: Db) {
         const exists = record.exists === true;
         return {
           title: `${exists ? "Edit" : "Add"} ${change.path} for ${agentName}`,
-          summary: `${exists ? "Replaces" : "Creates"} ${agentName}'s instructions file \`${change.path}\` with the text below.`,
+          summary: `${exists ? "Replaces" : "Creates"} ${agentName}'s instructions file ${change.path} with the text below.`,
           label: `${agentName}: ${change.path}`,
           diff: { label: change.path, before: String(record.content ?? ""), after: change.content },
         };
