@@ -371,6 +371,14 @@ describeEmbeddedPostgres("headless task workflows, claim filters, and channel ad
       comment: "Actually still needed",
     });
     expect(reopened.status).toBe("todo");
+
+    // Adding a dependency with releaseLease: true on an UNCLAIMED todo task succeeds (no-op release)
+    const taskC = await board.tasks.create("ops/work", "Unclaimed waiting task");
+    const unclaimedDeps = await board.tasks.updateDependencies(taskC.identifier, {
+      add: [taskA.identifier],
+      releaseLease: true,
+    });
+    expect(unclaimedDeps.blockedBy.map((d) => d.id)).toContain(taskA.id);
   });
 
   it("supports channel update, private channel members, and managedPool auto-dispatch", async () => {

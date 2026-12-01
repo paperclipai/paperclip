@@ -272,31 +272,29 @@ export async function mutateTaskDependencies(
 
     const epochMatches =
       input.claimEpoch === undefined || Number(issue.claimEpoch ?? 0) === input.claimEpoch;
-    if (input.releaseLease) {
-      if (
-        issue.claimTokenHash === null ||
-        issue.status !== "in_progress" ||
-        !verifyClaimToken(issue.claimTokenHash, token) ||
-        !epochMatches
-      ) {
-        throw conflict("claim_lost", {
-          code: "claim_lost",
-          currentEpoch: Number(issue.claimEpoch ?? 0),
-          status: issue.status,
-        });
+    const hadActiveLease = issue.claimTokenHash !== null;
+    if (hadActiveLease) {
+      if (input.releaseLease || token !== undefined || input.claimEpoch !== undefined) {
+        if (
+          issue.status !== "in_progress" ||
+          !verifyClaimToken(issue.claimTokenHash, token) ||
+          !epochMatches
+        ) {
+          throw conflict("claim_lost", {
+            code: "claim_lost",
+            currentEpoch: Number(issue.claimEpoch ?? 0),
+            status: issue.status,
+          });
+        }
       }
     } else if (token !== undefined || !epochMatches) {
-      if (
-        issue.claimTokenHash === null ||
-        !verifyClaimToken(issue.claimTokenHash, token) ||
-        !epochMatches
-      ) {
-        throw conflict("claim_lost", {
-          code: "claim_lost",
-          currentEpoch: Number(issue.claimEpoch ?? 0),
-          status: issue.status,
-        });
-      }
+      // Reject stale supplied credentials even when no lease currently exists,
+      // while allowing `releaseLease: true` with no credentials on an unclaimed task.
+      throw conflict("claim_lost", {
+        code: "claim_lost",
+        currentEpoch: Number(issue.claimEpoch ?? 0),
+        status: issue.status,
+      });
     }
 
     const addIds: string[] = [];

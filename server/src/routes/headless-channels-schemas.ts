@@ -50,6 +50,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import {
   addChannelMember,
   dispatchManagedChannelPool,
+  dispatchManagedChannelPoolsForCompletedIssue,
   listChannelMembers,
   removeChannelMember,
   updateChannel,
@@ -1191,6 +1192,25 @@ export function headlessChannelsSchemasRoutes(
       }
       for (const evt of committedEvents) {
         publishCommittedBoardEvent(evt);
+      }
+      if (nextStatus === "done") {
+        await dispatchManagedChannelPoolsForCompletedIssue(
+          db,
+          targetIssue.companyId,
+          updatedView.id,
+          updatedView.channelId,
+          { heartbeat, actor },
+        );
+      } else if (
+        updatedView.channelId &&
+        (nextStatus === "todo" || nextStatus === "cancelled" || nextStatus === "blocked")
+      ) {
+        await dispatchManagedChannelPool(
+          db,
+          targetIssue.companyId,
+          updatedView.channelId,
+          { heartbeat, actor },
+        );
       }
 
       res.json(updatedView);

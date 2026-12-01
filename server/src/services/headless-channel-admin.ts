@@ -5,6 +5,7 @@ import {
   channelAccessMembers,
   channels,
   companyMemberships,
+  issueRelations,
   issues,
 } from "@paperclipai/db";
 import {
@@ -722,4 +723,45 @@ export async function dispatchManagedChannelPool(
   }
 
   return { dispatchedIssueIds: assignedInTx.items.map((i) => i.id) };
+}
+
+/**
+ * Dispatches managed pools for a completed issue's own channel (freeing a concurrency slot)
+ * AND for the distinct channels of any dependent issues that may now be unblocked.
+ */
+export async function dispatchManagedChannelPoolsForCompletedIssue(
+  db: Db,
+  companyId: string,
+  completedIssueId: string,
+  completedChannelId: string | null | undefined,
+  opts: {
+    heartbeat?: ReturnType<typeof heartbeatService>;
+    actor?: HeadlessActorContext;
+  },
+): Promise<void> {
+  const channelIds = new Set<string>();
+  if (completedChannelId) {
+    channelIds.add(completedChannelId);
+  }
+
+  const depChannels = await db
+    .select({ channelId: issues.channelId })
+    .from(issueRelations)
+    .innerJoin(issues, eq(issues.id, issueRelations.relatedIssueId))
+    .where(
+      and(
+        eq(issueRelations.companyId, companyId),
+        eq(issueRelations.issueId, completedIssueId),
+        eq(issueRelations.type, "blocks"),
+      ),
+    );
+  for (const row of depChannels) {
+    if (row.channelId) {
+      channelIds.add(row.channelId);
+    }
+  }
+
+  for (const chId of channelIds) {
+    await dispatchManagedChannelPool(db, companyId, chId, opts);
+  }
 }
