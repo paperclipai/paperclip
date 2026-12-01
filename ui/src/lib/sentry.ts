@@ -64,6 +64,7 @@ import {
 } from "./fetch-rejection-origin";
 import { isIntentionalAbortReason } from "./intentional-abort";
 import { readPluginModuleOrigin } from "./plugin-module-origins";
+import type { PageLoadMeasurement } from "./browser-tracing/page-load-recorder";
 
 let queue: Promise<void> = Promise.resolve();
 
@@ -86,6 +87,39 @@ type SentryBrowserModule = typeof import("@sentry/browser");
 type BrowserSentryInitOptions = NonNullable<Parameters<SentryBrowserModule["init"]>[0]>;
 
 let sentry: SentryBrowserModule | null = null;
+const slowPageWarnings = new Map<string, number>();
+const SLOW_PAGE_MS = 4_000;
+const SLOW_WARNING_INTERVAL_MS = 10 * 60_000;
+
+/** Report completed foreground page loads using the router's template. */
+export function captureSlowPageLoad(measurement: PageLoadMeasurement): void {
+  const { routeTemplate, loadType, startTime, endTime, outcome, wasHidden, suspended } = measurement;
+  if (endTime === null || wasHidden || suspended || (outcome !== "ready" && outcome !== "timeout")) return;
+  const totalMs = endTime - startTime;
+  if (totalMs <= SLOW_PAGE_MS) return;
+
+  // Queue behind initialization because the first page can finish while the SDK loads.
+  void enqueue(async () => {
+    if (!sentry) return;
+    const now = performance.now();
+    for (const [route, capturedAt] of slowPageWarnings) {
+      if (now - capturedAt < SLOW_WARNING_INTERVAL_MS) break;
+      slowPageWarnings.delete(route);
+    }
+    if (slowPageWarnings.has(routeTemplate)) return;
+    slowPageWarnings.set(routeTemplate, now);
+    try {
+      sentry.captureMessage(`Slow page load: ${routeTemplate}`, {
+        level: "warning",
+        fingerprint: ["slow-page-load", routeTemplate],
+        tags: { event_kind: "slow_page_load", route_pattern: routeTemplate, load_type: loadType },
+        contexts: { slow_page_load: { total_ms: Math.round(totalMs), outcome } },
+      });
+    } catch (err) {
+      console.error("[paperclip] Sentry slow page warning capture failed", err);
+    }
+  });
+}
 
 /**
  * Load `@sentry/browser` and start the client with the given DSN. Idempotent
@@ -300,6 +334,13 @@ export function buildBrowserSentryInitOptions(
     integrations: (defaults) =>
       defaults.filter(
         (integration) => integration.name !== "HttpContext" && integration.name !== "Breadcrumbs",
-      ),
+      ).map((integration) => integration.name === "Dedupe" ? {
+        ...integration,
+        // The SDK suppresses consecutive identical messages indefinitely.
+        // Slow loads already have a ten-minute limit.
+        processEvent: (event, hint, client) => event.tags?.event_kind !== "slow_page_load" && integration.processEvent
+          ? integration.processEvent(event, hint, client)
+          : event,
+      } : integration),
   };
 }
