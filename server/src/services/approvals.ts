@@ -190,8 +190,18 @@ export function approvalService(db: Db) {
     return result;
   }
 
-  async function decide(id: string, status: "approved" | "rejected", userId: string, note?: string | null) {
+  async function decide(id: string, status: "approved" | "rejected", userId: string, note?: string | null,
+    options: { actor?: Express.Request["actor"] | null } = {}) {
     const approval = await getExistingApproval(id);
+    if (approval.type === "config_change") {
+      // Approval applies the stored change with the approver's authority, so it
+      // needs the person's actor; a path without one cannot approve it.
+      const { configChangeRequestService } = await import("./config-change-requests.js");
+      const configChanges = configChangeRequestService(db);
+      return status === "approved"
+        ? configChanges.approve(id, options.actor ?? null, note)
+        : configChanges.reject(id, userId, note);
+    }
     if (approval.type === "hire_agent") {
       const result = await decideHire({ approvalId: id }, status, userId, note);
       return { approval: result!.approval!, applied: result!.applied };
@@ -201,7 +211,8 @@ export function approvalService(db: Db) {
   return { ...records,
     approveHire: (agentId: string, userId: string, note?: string | null) => decideHire(agentId, "approved", userId, note),
     rejectHire: (agentId: string, userId: string, note?: string | null) => decideHire(agentId, "rejected", userId, note),
-    approve: (id: string, userId: string, note?: string | null) => decide(id, "approved", userId, note),
+    approve: (id: string, userId: string, note?: string | null, options?: { actor?: Express.Request["actor"] | null }) =>
+      decide(id, "approved", userId, note, options),
     reject: (id: string, userId: string, note?: string | null) => decide(id, "rejected", userId, note),
   };
 }
