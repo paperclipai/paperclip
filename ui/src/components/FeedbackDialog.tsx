@@ -77,7 +77,6 @@ export function FeedbackDialogContent({ onClose }: { onClose: () => void }) {
   const [text, setText] = useState("");
   const [files, setFiles] = useState<Attachment[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
   const [dragging, setDragging] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -134,47 +133,67 @@ export function FeedbackDialogContent({ onClose }: { onClose: () => void }) {
   };
 
   const send = async () => {
-    if (sending) return;
     if (!text.trim()) {
       setError("Say what happened first");
       setPreview(false);
       textareaRef.current?.focus();
       return;
     }
-    setSending(true);
-    setError(null);
+    // Optimistic: close at once and file in the background, so the wait for
+    // Linear (screenshots can take ~10s) never blocks Sebastian.
+    const draft = {
+      body: text.trim(),
+      pageUrl: window.location.href,
+      pageTitle: document.title,
+      userAgent: navigator.userAgent,
+      viewport: `${window.innerWidth}x${window.innerHeight}`,
+      files: files.map((f) => f.file),
+    };
+    onClose();
+    void fileInBackground(draft);
+  };
+
+  const fileInBackground = async (draft: {
+    body: string; pageUrl: string; pageTitle: string; userAgent: string; viewport: string; files: File[];
+  }): Promise<void> => {
+    const pendingId = toasts?.pushToast({
+      title: draft.files.length ? "Sending feedback with your image…" : "Sending feedback…",
+      tone: "info",
+      ttlMs: 120_000,
+    }) ?? null;
     try {
-      const attachments: FeedbackAttachmentInput[] = await Promise.all(files.map(async (f, i) => ({
-        name: f.file.name || `pasted-${i + 1}.png`,
-        contentType: f.file.type || "application/octet-stream",
-        dataBase64: await readAsBase64(f.file),
+      const attachments: FeedbackAttachmentInput[] = await Promise.all(draft.files.map(async (file, i) => ({
+        name: file.name || `pasted-${i + 1}.png`,
+        contentType: file.type || "application/octet-stream",
+        dataBase64: await readAsBase64(file),
       })));
       const result = await feedbackApi.send({
-        body: text.trim(),
-        pageUrl: window.location.href,
-        pageTitle: document.title,
-        userAgent: navigator.userAgent,
-        viewport: `${window.innerWidth}x${window.innerHeight}`,
+        body: draft.body,
+        pageUrl: draft.pageUrl,
+        pageTitle: draft.pageTitle,
+        userAgent: draft.userAgent,
+        viewport: draft.viewport,
         attachments,
       });
+      if (pendingId) toasts?.dismissToast(pendingId);
       if (result.status === "filed") {
         toasts?.pushToast({
-          title: `Thanks. Filed in Linear as ${result.identifier}`,
-          body: files.length ? "With your attachments and this page's link." : "With this page's link.",
+          title: `Filed in Linear as ${result.identifier}`,
           tone: "success",
           action: { label: "Open", onClick: () => window.open(result.url, "_blank", "noopener,noreferrer") },
         });
       } else {
-        toasts?.pushToast({
-          title: "Saved, not in Linear yet",
-          body: result.message,
-          tone: "warn",
-        });
+        toasts?.pushToast({ title: "Saved, not in Linear yet", body: result.message, tone: "warn" });
       }
-      onClose();
     } catch (err) {
-      setError(`Couldn’t send it: ${err instanceof Error ? err.message : "unknown error"}`);
-      setSending(false);
+      if (pendingId) toasts?.dismissToast(pendingId);
+      toasts?.pushToast({
+        title: "Couldn’t send your feedback",
+        body: err instanceof Error ? err.message : "Unknown error. Your note is kept; try again.",
+        tone: "error",
+        ttlMs: 60_000,
+        action: { label: "Retry", onClick: () => void fileInBackground(draft) },
+      });
     }
   };
 
@@ -315,14 +334,9 @@ export function FeedbackDialogContent({ onClose }: { onClose: () => void }) {
             <button
               type="button"
               onClick={() => void send()}
-              disabled={sending}
               className="flex h-8 items-center gap-2 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             >
-              {sending
-                ? files.length
-                  ? `Uploading ${files.length === 1 ? "image" : `${files.length} images`}…`
-                  : "Sending…"
-                : "Send"}
+              Send
               <kbd className="font-sans text-xs opacity-70">⌘↵</kbd>
             </button>
           </div>
