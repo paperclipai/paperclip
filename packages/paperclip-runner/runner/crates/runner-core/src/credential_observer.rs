@@ -272,7 +272,13 @@ impl CredentialObserver {
         let snapshot = seed
             .as_ref()
             .and_then(|bytes| parse_snapshot(name, bytes))
-            .or_else(|| read_snapshot(name, &path));
+            .or_else(|| {
+                if name == "antigravity" {
+                    None
+                } else {
+                    read_snapshot(name, &path)
+                }
+            });
         if let Some(bytes) = seed.as_mut() {
             bytes.fill(0);
         }
@@ -623,9 +629,8 @@ fn acpx_session_directory(session: &str) -> String {
 
 fn antigravity_refresh_token(value: &Value) -> Option<&str> {
     value
-        .get("token")
-        .unwrap_or(value)
-        .get("refresh_token")?
+        .get("refresh_token")
+        .or_else(|| value.get("token")?.get("refresh_token"))?
         .as_str()
         .filter(|token| {
             !token.is_empty() && token.len() <= 16384 && !token.bytes().any(|b| b <= 32 || b == 127)
