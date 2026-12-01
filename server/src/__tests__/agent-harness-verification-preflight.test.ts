@@ -295,6 +295,13 @@ describePostgres("saved harness account preflight", () => {
       expect(allocate).not.toHaveBeenCalled();
       expect(probe).not.toHaveBeenCalled();
 
+      // Permanent model mismatch must map to harness_model_unavailable (not generic retry).
+      [agent] = await db.update(agents)
+        .set({ adapterConfig: { provider: "opencode", model: "openrouter/anthropic/claude-opus-4" } })
+        .where(eq(agents.id, agent.id))
+        .returning();
+      await expect(verify()).rejects.toMatchObject({ code: "harness_model_unavailable" });
+
       // Preconfigured home on a plugin Runner environment must STILL be rejected.
       [agent] = await db.update(agents)
         .set({ adapterConfig: { provider: "opencode", model: "openrouter/openai/gpt-6-luna", homeMode: "preconfigured" } })

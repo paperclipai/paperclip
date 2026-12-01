@@ -1,5 +1,6 @@
 import type { AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import type { Db } from "@paperclipai/db";
+import { isAgentUsingCloudTrialInference } from "@paperclipai/shared";
 import { parseEnvironmentDriverConfig } from "./environment-config.js";
 
 /**
@@ -19,6 +20,23 @@ export const PLUGIN_RUNNER_ISOLATED_HOME_REQUIRED_MESSAGE =
 
 export function pluginRunnerAiConnectionRequiredMessage(preconfiguredHome: boolean) {
   return preconfiguredHome ? PLUGIN_RUNNER_ISOLATED_HOME_REQUIRED_MESSAGE : PLUGIN_RUNNER_AI_CONNECTION_REQUIRED_MESSAGE;
+}
+
+/**
+ * Shared admission/verification policy for plugin Runner-task environments:
+ * a preconfigured Runner home is always refused, and an isolated home requires
+ * either a managed AI connection or Cloud starter-trial inference.
+ */
+export function requiresPluginRunnerAiConnection(input: {
+  adapterType: string;
+  preconfiguredHome: boolean;
+  hasAiBinding: boolean;
+  runtimeConfig: unknown;
+}): boolean {
+  if (input.adapterType !== "paperclip_runner") return false;
+  if (input.preconfiguredHome) return true;
+  if (input.hasAiBinding) return false;
+  return !isAgentUsingCloudTrialInference(input.runtimeConfig);
 }
 
 // The plugin's manifest declaration decides whether its environment runs

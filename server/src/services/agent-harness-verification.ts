@@ -7,9 +7,12 @@ import { agents, companies, companySecrets, type Db } from "@paperclipai/db";
 import type { AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import {
   ADAPTER_AUTH_MISSING_CHECK_CODE,
+  CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
+  CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
   aiRuntimeConnectionBindingSchema,
   isAgentUsingCloudTrialInference,
 } from "@paperclipai/shared";
+import { HttpError } from "../errors.js";
 import { isForbiddenConfigEnvKey, parseObject } from "@paperclipai/adapter-utils/server-utils";
 import { requireServerAdapter } from "../adapters/index.js";
 import { agentEnvironmentTestService } from "./agent-environment-test.js";
@@ -17,7 +20,12 @@ import { aiConnectionRouterService } from "./ai-connection-router.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { withManagedAiProbe, stripAiAuthBindings } from "./ai-connection-runtime.js";
 import { getDefaultCloudTrialInferenceController } from "./cloud-trial-inference.js";
-import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver, pluginRunnerAiConnectionRequiredFailure } from "./plugin-runner-ai-connection.js";
+import {
+  PLUGIN_RUNNER_AI_CONNECTION_REQUIRED,
+  pluginEnvironmentRunnerTaskDriver,
+  pluginRunnerAiConnectionRequiredFailure,
+  requiresPluginRunnerAiConnection,
+} from "./plugin-runner-ai-connection.js";
 import { environmentService } from "./environments.js";
 import { secretService } from "./secrets.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -127,8 +135,12 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       }
       // Run admission refuses these agents before any lease, so verification must too.
       const preconfiguredHome = agent.adapterType === "paperclip_runner" && config.homeMode === "preconfigured";
-      if (agent.adapterType === "paperclip_runner" && environment && (preconfiguredHome || (!binding && !usesCloudTrial))
-        && await pluginEnvironmentRunnerTaskDriver(db, environment)) throw pluginRunnerAiConnectionRequiredFailure(preconfiguredHome);
+      if (environment && requiresPluginRunnerAiConnection({
+        adapterType: agent.adapterType,
+        preconfiguredHome,
+        hasAiBinding: Boolean(binding),
+        runtimeConfig: agent.runtimeConfig,
+      }) && await pluginEnvironmentRunnerTaskDriver(db, environment)) throw pluginRunnerAiConnectionRequiredFailure(preconfiguredHome);
       const env = Object.fromEntries(Object.entries(binding || usesCloudTrial ? stripAiAuthBindings(environment?.envVars) : parseObject(environment?.envVars))
         .filter(([key]) => !isForbiddenConfigEnvKey(key)));
       const resolved = await secrets.resolveEnvBindings(agent.companyId, env,
@@ -140,15 +152,45 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     // starter key availability, and model restriction without spending tokens or
     // requiring a user-managed AI connection.
     if (usesCloudTrial) {
-      const trialRuntime = await getDefaultCloudTrialInferenceController().prepareCloudTrialRuntime(db, {
-        companyId: agent.companyId,
-        agentId: agent.id,
-        runId: `verify:${agent.id}:${agent.lifecycleVersion}`,
-        model: typeof config.model === "string" ? config.model : undefined,
-        probeOnly: true,
-      });
-      await trialRuntime.cleanup();
-      return "complete";
+      let trialRuntime: Awaited<
+        ReturnType<ReturnType<typeof getDefaultCloudTrialInferenceController>["prepareCloudTrialRuntime"]>
+      >;
+      try {
+        trialRuntime = await getDefaultCloudTrialInferenceController().prepareCloudTrialRuntime(db, {
+          companyId: agent.companyId,
+          agentId: agent.id,
+          runId: `verify:${agent.id}:${agent.lifecycleVersion}`,
+          model: typeof config.model === "string" ? config.model : undefined,
+          probeOnly: true,
+        });
+      } catch (error) {
+        const detailCode =
+          error instanceof HttpError && error.details && typeof error.details === "object"
+            ? (error.details as { code?: unknown }).code
+            : undefined;
+        if (detailCode === "cloud_trial_model_not_allowed") {
+          throw Object.assign(
+            new Error(error instanceof Error ? error.message : "The selected model is unavailable."),
+            { code: "harness_model_unavailable", cause: error },
+          );
+        }
+        if (
+          detailCode === "cloud_trial_disabled" ||
+          detailCode === CLOUD_TRIAL_EXHAUSTED_ERROR_CODE ||
+          detailCode === CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE
+        ) {
+          throw Object.assign(
+            new Error(error instanceof Error ? error.message : "Connect a model provider to continue."),
+            { code: PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, cause: error },
+          );
+        }
+        throw error;
+      }
+      try {
+        return "complete";
+      } finally {
+        await trialRuntime.cleanup();
+      }
     }
     const selectAccount = () => aiConnectionService(db).select({
       companyId: agent.companyId, userId: responsibleUserId, agentId: agent.id,

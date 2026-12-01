@@ -22,7 +22,12 @@ import { isAgentUsingCloudTrialInference } from "@paperclipai/shared";
 import { managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import type { companySkillService } from "../company-skills.js";
 import { connectionIntentService } from "../connection-intents.js";
-import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver, pluginRunnerAiConnectionRequiredMessage } from "../plugin-runner-ai-connection.js";
+import {
+  PLUGIN_RUNNER_AI_CONNECTION_REQUIRED,
+  pluginEnvironmentRunnerTaskDriver,
+  pluginRunnerAiConnectionRequiredMessage,
+  requiresPluginRunnerAiConnection,
+} from "../plugin-runner-ai-connection.js";
 import { prepareConnectionInstructionDelivery } from "../connection-instructions.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../connector-runtime.js";
 import { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
@@ -140,8 +145,12 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   // A plugin Runner-task environment runs only managed AI connections or Cloud
   // starter-trial inference. Refuse a new admission before secrets, leases, or
   // provider calls. Resumed native input keeps the contract it was admitted under.
-  const usesCloudTrial = !input.config.aiBinding && isAgentUsingCloudTrialInference(agent.runtimeConfig);
-  if (agent.adapterType === "paperclip_runner" && (preconfiguredHome || (!input.config.aiBinding && !usesCloudTrial)) && !persistedNativeExecutionInput
+  if (requiresPluginRunnerAiConnection({
+    adapterType: agent.adapterType,
+    preconfiguredHome,
+    hasAiBinding: Boolean(input.config.aiBinding),
+    runtimeConfig: agent.runtimeConfig,
+  }) && !persistedNativeExecutionInput
     && selectedEnvironmentForConfig && await pluginEnvironmentRunnerTaskDriver(db, selectedEnvironmentForConfig)) {
     throw new ConfigurationIncompleteFailure(pluginRunnerAiConnectionRequiredMessage(preconfiguredHome), {
       configurationIncomplete: { reason: PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, actionUrl: `/agents/${agent.id}/runtime`,
