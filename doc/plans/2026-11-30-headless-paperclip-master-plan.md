@@ -180,7 +180,7 @@ Because Cloud defaults to `strict_agent_keys`, getting a real `agent_api_key` mu
    pc agent login --name worker-1 --api-base https://acme.paperclip.app
    ```
    - Uses Paperclip's existing `cli_auth_challenges` browser-approval flow ([CLI.md](../CLI.md#L9-L44)), extended with `challengeKind: "agent_key"`.
-   - Prints a 1-click browser URL. The signed-in Cloud user clicks **Approve Headless Agent `worker-1`** (or triggers a `hire_agent` approval request if `requireBoardApprovalForNewAgents` is enabled and the user isn't an admin). Once clicked, the CLI receives and stores the `agent_api_key` automatically.
+   - Prints a 1-click browser URL. The signed-in Cloud user clicks **Approve Headless Agent `worker-1`** (or receives `409` requiring `/agent-hires` approval if `requireBoardApprovalForNewAgents` is enabled for a new agent). Once clicked, the CLI receives and stores the `agent_api_key` automatically.
 
 ---
 

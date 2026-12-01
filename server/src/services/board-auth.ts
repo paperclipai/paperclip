@@ -504,6 +504,18 @@ export function boardAuthService(db: Db) {
           throw notFound("No accessible active company found for agent approval");
         }
 
+        const [targetCompany] = await tx
+          .select({
+            id: companies.id,
+            requireBoardApprovalForNewAgents: companies.requireBoardApprovalForNewAgents,
+          })
+          .from(companies)
+          .where(eq(companies.id, targetCompanyId))
+          .limit(1);
+        if (!targetCompany) {
+          throw notFound("Company not found");
+        }
+
         const authActor = {
           type: "board" as const,
           userId,
@@ -542,6 +554,12 @@ export function boardAuthService(db: Db) {
         );
 
         if (agent) {
+          if (agent.status === "pending_approval") {
+            throw conflict(
+              "Agent is pending board approval and cannot receive an API key until approved.",
+              { code: "board_approval_required" },
+            );
+          }
           const configureDecision = await authz.decide({
             actor: authActor,
             action: "agent_config:update",
@@ -555,6 +573,12 @@ export function boardAuthService(db: Db) {
             );
           }
         } else {
+          if (targetCompany.requireBoardApprovalForNewAgents) {
+            throw conflict(
+              "Direct agent creation requires board approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
+              { code: "board_approval_required" },
+            );
+          }
           agent = await createHeadlessAgentInTransaction(tx as unknown as Db, {
             companyId: targetCompanyId,
             name: requestedName,

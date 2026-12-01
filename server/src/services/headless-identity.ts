@@ -329,6 +329,7 @@ export function headlessIdentityService(
         .select({
           id: companies.id,
           defaultResponsibleUserId: companies.defaultResponsibleUserId,
+          requireBoardApprovalForNewAgents: companies.requireBoardApprovalForNewAgents,
         })
         .from(companies)
         .where(eq(companies.id, companyId));
@@ -363,6 +364,12 @@ export function headlessIdentityService(
       );
 
       if (agent) {
+        if (agent.status === "pending_approval") {
+          throw conflict(
+            "Agent is pending board approval and cannot receive an API key until approved.",
+            { code: "board_approval_required" },
+          );
+        }
         const configureDecision = await authz.decide({
           actor: req.actor,
           action: "agent_config:update",
@@ -376,6 +383,12 @@ export function headlessIdentityService(
           );
         }
       } else {
+        if (company.requireBoardApprovalForNewAgents) {
+          throw conflict(
+            "Direct agent creation requires board approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
+            { code: "board_approval_required" },
+          );
+        }
         agent = await createHeadlessAgentInTransaction(tx as unknown as Db, {
           companyId,
           name: trimmedName,

@@ -1165,4 +1165,126 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
       expect(whoRes.body.code).toBe("scope_denied");
     }
   });
+
+  it("enforces requireBoardApprovalForNewAgents on connectAgent and agent_key CLI approval", async () => {
+    const ownerId = randomUUID();
+    const companyId = randomUUID();
+    const now = new Date();
+    await db.insert(authUsers).values({
+      id: ownerId,
+      name: "Approval Owner",
+      email: `${ownerId}@example.invalid`,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Approval Gate Org",
+      issuePrefix: "AGO",
+      agentIdentityPolicy: "strict_agent_keys",
+      requireBoardApprovalForNewAgents: true,
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: ownerId,
+      status: "active",
+      membershipRole: "owner",
+    });
+    await db.insert(principalPermissionGrants).values([
+      { companyId, principalType: "user", principalId: ownerId, permissionKey: "agents:create", grantedByUserId: ownerId },
+      { companyId, principalType: "user", principalId: ownerId, permissionKey: "agents:configure", grantedByUserId: ownerId },
+    ]);
+
+    const [approvedAgent, pendingAgent] = await db
+      .insert(agents)
+      .values([
+        {
+          companyId,
+          name: "approved-worker",
+          role: "engineer",
+          adapterType: "headless",
+          status: "idle",
+        },
+        {
+          companyId,
+          name: "pending-worker",
+          role: "engineer",
+          adapterType: "headless",
+          status: "pending_approval",
+        },
+      ])
+      .returning();
+
+    const app = buildAuthenticatedApp(new Set([ownerId]));
+
+    // 1. Direct new-agent creation via connectAgent returns 409 when requireBoardApprovalForNewAgents=true
+    const newConnectRes = await request(app)
+      .post(`/api/companies/${companyId}/agents/connect`)
+      .set("X-Test-Session", ownerId)
+      .send({ name: "unapproved-connect-bot", role: "engineer" })
+      .expect(409);
+    expect(newConnectRes.body.code).toBe("board_approval_required");
+
+    // 2. Direct new-agent creation via agent_key CLI challenge approval returns 409
+    const challengeRes = await request(app)
+      .post("/api/cli-auth/challenges")
+      .send({
+        command: "paperclipai agent login --name unapproved-cli-bot",
+        clientName: "paperclipai cli",
+        requestedAccess: "board",
+        requestedCompanyId: companyId,
+        challengeKind: "agent_key",
+        agentName: "unapproved-cli-bot",
+      })
+      .expect(201);
+    const approveNewRes = await request(app)
+      .post(`/api/cli-auth/challenges/${challengeRes.body.id}/approve`)
+      .set("X-Test-Session", ownerId)
+      .send({ token: challengeRes.body.token })
+      .expect(409);
+    expect(approveNewRes.body.code).toBe("board_approval_required");
+
+    // 3. Pending-approval agents cannot be issued keys before approval
+    await request(app)
+      .post(`/api/companies/${companyId}/agents/connect`)
+      .set("X-Test-Session", ownerId)
+      .send({ name: pendingAgent!.name })
+      .expect(409);
+
+    // 4. Existing approved agents can still mint keys via both connectAgent and agent_key approval
+    const existingConnectRes = await request(app)
+      .post(`/api/companies/${companyId}/agents/connect`)
+      .set("X-Test-Session", ownerId)
+      .send({ name: approvedAgent!.name })
+      .expect(201);
+    expect(existingConnectRes.body.agentId).toBe(approvedAgent!.id);
+
+    const existingChallengeRes = await request(app)
+      .post("/api/cli-auth/challenges")
+      .send({
+        command: `paperclipai agent login --name ${approvedAgent!.name}`,
+        clientName: "paperclipai cli",
+        requestedAccess: "board",
+        requestedCompanyId: companyId,
+        challengeKind: "agent_key",
+        agentName: approvedAgent!.name,
+      })
+      .expect(201);
+    const approveExistingRes = await request(app)
+      .post(`/api/cli-auth/challenges/${existingChallengeRes.body.id}/approve`)
+      .set("X-Test-Session", ownerId)
+      .send({ token: existingChallengeRes.body.token })
+      .expect(200);
+    expect(approveExistingRes.body.agentId).toBe(approvedAgent!.id);
+
+    const companyAgents = await db
+      .select({ name: agents.name })
+      .from(agents)
+      .where(eq(agents.companyId, companyId));
+    expect(companyAgents.map((a) => a.name).sort()).toEqual([
+      "approved-worker",
+      "pending-worker",
+    ]);
+  });
 });
