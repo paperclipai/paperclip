@@ -17,6 +17,23 @@ export function saveJsonStorage(key, value) {
   }
 }
 
+export function loadStringStorage(key, fallback) {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return typeof raw === "string" && raw.trim() ? raw.trim() : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveStringStorage(key, value) {
+  try {
+    window.localStorage.setItem(key, String(value));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export function makeNode(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -28,6 +45,30 @@ export function avatarInitial(speaker) {
   const cleaned = String(speaker || "b").replace(/^@+/, "").trim();
   const match = /[A-Za-z0-9]/.exec(cleaned);
   return (match ? match[0] : "B").toUpperCase();
+}
+
+export function avatarToneClass(speaker) {
+  const key = String(speaker || "board").trim().toLowerCase();
+  let hash = 2166136261;
+  for (let i = 0; i < key.length; i++) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `avatar-tone-${(hash >>> 0) % 8}`;
+}
+
+const KNOWN_STATUS_TONES = new Set([
+  "todo",
+  "in_progress",
+  "in_review",
+  "done",
+  "blocked",
+  "backlog",
+]);
+
+export function statusToneClass(status) {
+  const key = String(status || "backlog").trim().toLowerCase();
+  return `status-${KNOWN_STATUS_TONES.has(key) ? key : "backlog"}`;
 }
 
 export function cleanChannelPath(raw) {
@@ -98,7 +139,10 @@ export function appendSchemaBlocks(container, blocks) {
     if (!b || typeof b !== "object") continue;
     const card = makeNode("div", "schema-card");
     const ref = `${b.schema || "schema"}@${b.version ?? 1}`;
-    card.appendChild(makeNode("div", "schema-card-title", `schema=${ref}`));
+    const titleBar = makeNode("div", "schema-card-title");
+    titleBar.appendChild(makeNode("span", "schema-card-glyph", "{}"));
+    titleBar.appendChild(makeNode("span", null, ref));
+    card.appendChild(titleBar);
     card.appendChild(makeNode("pre", "schema-card-pre", JSON.stringify(b.data ?? {}, null, 2)));
     container.appendChild(card);
   }

@@ -47,6 +47,7 @@ const STATIC_ASSETS = new Map([
   ["/", { file: "index.html", contentType: "text/html; charset=utf-8", isHtml: true }],
   ["/index.html", { file: "index.html", contentType: "text/html; charset=utf-8", isHtml: true }],
   ["/styles.css", { file: "styles.css", contentType: "text/css; charset=utf-8", isHtml: false }],
+  ["/overlays.css", { file: "overlays.css", contentType: "text/css; charset=utf-8", isHtml: false }],
   ["/app.js", { file: "app.js", contentType: "text/javascript; charset=utf-8", isHtml: false }],
   ["/render.js", { file: "render.js", contentType: "text/javascript; charset=utf-8", isHtml: false }],
   [

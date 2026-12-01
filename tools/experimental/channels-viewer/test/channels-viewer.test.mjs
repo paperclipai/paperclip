@@ -423,12 +423,34 @@ test("viewer server covers CSP, CSRF, older-thread replies, blocked task isolati
     await viewer.close();
   });
 
-  // Static CSP without unsafe-inline
+  // Static CSP without unsafe-inline, Paperclip dark-mode default, and zero inline styles
   const htmlRes = await fetch(`${bound.url}/`);
   assert.equal(htmlRes.status, 200);
   const csp = htmlRes.headers.get("content-security-policy") || "";
   assert.match(csp, /style-src 'self'/);
   assert.equal(csp.includes("unsafe-inline"), false);
+  const htmlBody = await htmlRes.text();
+  assert.match(htmlBody, /<html[^>]+data-theme="dark"/);
+  assert.match(htmlBody, /class="brand-title">Paperclip</);
+  assert.equal(/\sstyle=/i.test(htmlBody), false);
+  assert.equal(/<style[\s>]/i.test(htmlBody), false);
+
+  const cssRes = await fetch(`${bound.url}/styles.css`);
+  assert.equal(cssRes.status, 200);
+  const cssBody = await cssRes.text();
+  assert.match(cssBody, /--bg-main:\s*#171717/);
+  assert.match(cssBody, /\[data-theme="light"\]/);
+  assert.match(cssBody, /\.avatar-tone-0\b/);
+
+  const overlaysRes = await fetch(`${bound.url}/overlays.css`);
+  assert.equal(overlaysRes.status, 200);
+
+  for (const jsAsset of ["/app.js", "/render.js", "/dom-helpers.js"]) {
+    const jsRes = await fetch(`${bound.url}${jsAsset}`);
+    assert.equal(jsRes.status, 200);
+    const jsBody = await jsRes.text();
+    assert.equal(/\bstyle\s*=|\.style\./.test(jsBody), false);
+  }
 
   const sessionRes = await fetch(`${bound.url}/viewer-api/session`);
   const sessionText = await sessionRes.text();

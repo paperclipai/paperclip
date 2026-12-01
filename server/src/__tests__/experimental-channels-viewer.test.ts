@@ -322,6 +322,16 @@ databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)
     expect(csp).toContain("style-src 'self'");
     expect(csp).not.toContain("unsafe-inline");
     expect(htmlRes.headers.get("x-content-type-options")).toBe("nosniff");
+    const htmlBody = await htmlRes.text();
+    expect(htmlBody).toContain('data-theme="dark"');
+    expect(htmlBody).toContain(">Paperclip<");
+    expect(htmlBody).not.toMatch(/\sstyle=/i);
+
+    const cssRes = await fetch(`${viewerUrl}/styles.css`);
+    expect(cssRes.status).toBe(200);
+    const cssBody = await cssRes.text();
+    expect(cssBody).toContain("--bg-main: #171717;");
+    expect(cssBody).toContain(".avatar-tone-0");
 
     const sessionRes = await fetch(`${viewerUrl}/viewer-api/session`);
     expect(sessionRes.status).toBe(200);

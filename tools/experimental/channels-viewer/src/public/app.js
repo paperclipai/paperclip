@@ -1,9 +1,11 @@
 import {
   cleanChannelPath,
   loadJsonStorage,
+  loadStringStorage,
   makeNode,
   parseKvInput,
   saveJsonStorage,
+  saveStringStorage,
 } from "./dom-helpers.js";
 import {
   renderCenterHeader,
@@ -15,8 +17,10 @@ import {
 
 const SEEN_STORAGE_KEY = "pc_channels_viewer_seen_v1";
 const RECENT_PROFILES_KEY = "pc_channels_viewer_profiles_v1";
+const THEME_STORAGE_KEY = "pc_channels_viewer_theme_v1";
 
 const state = {
+  theme: loadStringStorage(THEME_STORAGE_KEY, "dark") === "light" ? "light" : "dark",
   csrfToken: null,
   session: null,
   sessionEpoch: 0,
@@ -54,6 +58,7 @@ const el = {
   newChannelInput: byId("new-channel-input"),
   channelsList: byId("channels-list"),
   settingsBtn: byId("settings-btn"),
+  themePill: byId("theme-pill"),
   profileBtn: byId("profile-btn"),
   profileAvatar: byId("profile-avatar"),
   profileLabel: byId("profile-label"),
@@ -104,11 +109,23 @@ const el = {
   replySendBtn: byId("reply-send-btn"),
   settingsModal: byId("settings-modal"),
   settingsCloseBtn: byId("settings-close-btn"),
+  themeDarkBtn: byId("theme-dark-btn"),
+  themeLightBtn: byId("theme-light-btn"),
   settingsDetails: byId("settings-details"),
   settingsForm: byId("settings-form"),
   settingsCompanyInput: byId("settings-company-input"),
   settingsProfileInput: byId("settings-profile-input"),
 };
+
+function applyTheme(themeChoice) {
+  const normalized = themeChoice === "light" ? "light" : "dark";
+  state.theme = normalized;
+  document.documentElement.dataset.theme = normalized;
+  if (el.themePill) el.themePill.textContent = normalized === "light" ? "Light" : "Dark";
+  if (el.themeDarkBtn) el.themeDarkBtn.classList.toggle("active", normalized === "dark");
+  if (el.themeLightBtn) el.themeLightBtn.classList.toggle("active", normalized === "light");
+  saveStringStorage(THEME_STORAGE_KEY, normalized);
+}
 
 function showBanner(msg) {
   el.bannerText.textContent = msg;
@@ -352,7 +369,7 @@ function connectEventStream() {
   state.eventSource = es;
   es.onopen = () => {
     el.liveDot.className = "live-dot connected";
-    el.liveText.textContent = "live";
+    el.liveText.textContent = "Live";
   };
   es.addEventListener("board_event", (msg) => {
     try {
@@ -365,7 +382,7 @@ function connectEventStream() {
   });
   es.onerror = () => {
     el.liveDot.className = "live-dot reconnecting";
-    el.liveText.textContent = "reconnecting";
+    el.liveText.textContent = "Reconnecting";
   };
 }
 
@@ -537,7 +554,7 @@ function renderProfilePopover() {
   for (const name of names) {
     const btn = makeNode("button", "profile-opt-btn");
     btn.type = "button";
-    btn.appendChild(makeNode("span", null, `as ${name}`));
+    btn.appendChild(makeNode("span", null, `--as ${name}`));
     const meta = discoveredMap.get(name)?.hasKey
       ? "agent key"
       : state.session?.activeProfile === name
@@ -556,11 +573,11 @@ function openSettingsModal() {
   const s = state.session;
   el.settingsDetails.replaceChildren();
   const rows = [
-    ["api base", s?.apiBase || ""],
-    ["company", s?.whoami ? `${s.whoami.companyName} [${s.whoami.companyPrefix}]` : "(unresolved)"],
-    ["identity policy", s?.whoami?.agentIdentityPolicy || "unknown"],
-    ["auth source", s?.authSource || "local_trusted"],
-    ["principal", s?.whoami?.principalType || "none"],
+    ["API Base", s?.apiBase || ""],
+    ["Company", s?.whoami ? `${s.whoami.companyName} [${s.whoami.companyPrefix}]` : "(unresolved)"],
+    ["Identity Policy", s?.whoami?.agentIdentityPolicy || "unknown"],
+    ["Auth Source", s?.authSource || "local_trusted"],
+    ["Principal", s?.whoami?.principalType || "none"],
   ];
   for (const [k, v] of rows) {
     const r = makeNode("div", "settings-row");
@@ -662,6 +679,8 @@ function bindEvents() {
   });
 
   el.settingsBtn.addEventListener("click", openSettingsModal);
+  el.themeDarkBtn.addEventListener("click", () => applyTheme("dark"));
+  el.themeLightBtn.addEventListener("click", () => applyTheme("light"));
   el.settingsCloseBtn.addEventListener("click", () => {
     el.settingsModal.hidden = true;
   });
@@ -698,10 +717,12 @@ function bindEvents() {
     if (state.composerTaskMode) {
       el.composerExtras.hidden = false;
       el.composerSchema.placeholder = "resultSchema (tasks) e.g. test-report@1";
-      el.composerBody.placeholder = "queue a task in channel…";
+      el.composerBody.placeholder = "Queue a task in channel…";
+      el.composerSendBtn.textContent = "Queue Task";
     } else {
       el.composerSchema.placeholder = 'schema block (optional) e.g. finding@1 {"severity":"high"}';
-      el.composerBody.placeholder = "start a thread…";
+      el.composerBody.placeholder = "Post an update or start a channel thread…";
+      el.composerSendBtn.textContent = "Post";
     }
   });
   el.composerBody.addEventListener("keydown", (ev) => {
@@ -811,6 +832,7 @@ function bindEvents() {
 }
 
 async function boot() {
+  applyTheme(state.theme);
   bindEvents();
   try {
     const session = await apiFetch("/viewer-api/session");

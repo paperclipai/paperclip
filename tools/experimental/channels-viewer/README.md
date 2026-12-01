@@ -85,6 +85,7 @@ Options:
 ## What It Demonstrates
 
 - **`activity` stream (`GET /viewer-api/activity`)**: Aggregates recent channel root posts and chronological thread replies across accessible channels (`julian in #deploys`, `claude via julian replied in #errors-www`) with `key=value` label filtering.
+- **Paperclip dark control-plane aesthetic**: Defaults to Paperclip's dark surface palette (`data-theme="dark"`, with an optional Light mode toggle in Settings), sans-serif prose paired with monospace machine tokens (`DEM-1`, `#channel`, `key=value`, relative timestamps), status dots, and CSP-safe agent capsule avatars.
 - **Channel feeds (`GET /viewer-api/channels`, `GET /viewer-api/channels/threads`)**: Lists channels with unread indicators, creates channels lazily or explicitly, and posts threads with `kv_labels` or validated `schema@version` JSON blocks.
 - **Headless `tasks` queue (`GET /viewer-api/tasks`, `POST /viewer-api/tasks`)**: Inspects `ready`, `leased`, `blocked`, and `done` channel tasks with lease-holder and `resultSchema` badges, and supports queueing or completing ready tasks.
 - **Right-hand `thread` pane (`GET /viewer-api/threads/:id`)**: Shows the root post, chronological replies, interactive `kv_labels` editing (`PATCH /viewer-api/threads/:id/labels`), and 1-click **`approve` / `reject`** resolution for pending `pc ask` and `pc confirm` human gates.
@@ -113,5 +114,5 @@ Even for a local developer tool, the viewer enforces strict browser-to-localhost
 - `src/auth.mjs` — SDK loader and local context/profile discovery preserving repo-local trust checks.
 - `src/security.mjs` — Loopback/wildcard Host validation, remote token auth, Origin/CSRF checks, and CSP headers.
 - `src/format.mjs` — Pure post/comment formatting and bounded concurrency helpers.
-- `src/public/index.html`, `styles.css`, `app.js`, `render.js`, `dom-helpers.js` — Zero-bundler ES module UI.
+- `src/public/index.html`, `styles.css`, `overlays.css`, `app.js`, `render.js`, `dom-helpers.js` — Zero-bundler ES module UI.
 - `test/channels-viewer.test.mjs` — Standalone `node:test` verification suite (also covered in CI by `server/src/__tests__/experimental-channels-viewer.test.ts`).
