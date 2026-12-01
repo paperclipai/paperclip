@@ -332,11 +332,11 @@ export function headlessChannelsSchemasRoutes(
     "/companies/:companyId/schemas",
     async (req: Request, res: Response) => {
       const companyId = req.params.companyId as string;
-      await resolveHeadlessActor(db, req, companyId, {
+      const actor = await resolveHeadlessActor(db, req, companyId, {
         deploymentMode,
         requiredAction: "read",
       });
-      const items = await listCompanySchemas(db, companyId);
+      const items = await listCompanySchemas(db, companyId, actor);
       res.json({ items });
     },
   );
@@ -345,7 +345,7 @@ export function headlessChannelsSchemasRoutes(
     "/companies/:companyId/schemas/:ref",
     async (req: Request, res: Response) => {
       const companyId = req.params.companyId as string;
-      await resolveHeadlessActor(db, req, companyId, {
+      const actor = await resolveHeadlessActor(db, req, companyId, {
         deploymentMode,
         requiredAction: "read",
       });
@@ -353,6 +353,7 @@ export function headlessChannelsSchemasRoutes(
         db,
         companyId,
         req.params.ref as string,
+        actor,
       );
       res.json(schema);
     },

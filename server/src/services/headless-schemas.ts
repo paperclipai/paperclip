@@ -16,7 +16,7 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
-import type { DbOrTx, HeadlessActorContext } from "./headless-common.js";
+import { enforceHeadlessScopes, type DbOrTx, type HeadlessActorContext } from "./headless-common.js";
 
 const BUILT_IN_CREATED_AT = "1970-01-01T00:00:00.000Z";
 
@@ -106,7 +106,11 @@ export function formatBlocksAsFencedJson(blocks: SchemaBlock[]): string {
 export async function listCompanySchemas(
   dbOrTx: DbOrTx,
   companyId: string,
+  actor?: HeadlessActorContext,
 ): Promise<CompanySchemaView[]> {
+  if (actor) {
+    enforceHeadlessScopes(actor, { action: "read" });
+  }
   const rows = await dbOrTx
     .select()
     .from(companySchemas)
@@ -135,7 +139,11 @@ export async function getCompanySchema(
   dbOrTx: DbOrTx,
   companyId: string,
   ref: string,
+  actor?: HeadlessActorContext,
 ): Promise<CompanySchemaView> {
+  if (actor) {
+    enforceHeadlessScopes(actor, { action: "read" });
+  }
   let parsed: ReturnType<typeof parseSchemaRef>;
   try {
     parsed = parseSchemaRef(ref);
@@ -203,6 +211,7 @@ export async function createCompanySchema(
   actor: HeadlessActorContext,
   rawInput: unknown,
 ): Promise<{ schema: CompanySchemaView; created: boolean }> {
+  enforceHeadlessScopes(actor, { action: "post" });
   const parsedInput = createCompanySchemaInputSchema.safeParse(rawInput);
   if (!parsedInput.success) {
     throw badRequest(

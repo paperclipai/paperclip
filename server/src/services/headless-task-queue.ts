@@ -766,6 +766,7 @@ export async function renewTaskClaim(
   rawInput: unknown,
   headerToken?: string,
 ): Promise<TaskClaimView> {
+  enforceHeadlessScopes(actor, { action: "tasks.claim_renew" });
   const input = TaskRenewSchema.parse(rawInput ?? {});
   const token = extractClaimToken(input.claimToken, headerToken);
 
@@ -871,6 +872,7 @@ export async function releaseTaskClaim(
   rawInput: unknown,
   headerToken?: string,
 ): Promise<{ released: boolean; cursor: string }> {
+  enforceHeadlessScopes(actor, { action: "tasks.claim_release" });
   const input = TaskReleaseSchema.parse(rawInput ?? {});
   const token = extractClaimToken(input.claimToken, headerToken);
 
@@ -993,6 +995,7 @@ export async function completeTaskClaim(
   rawInput: unknown,
   headerToken?: string,
 ): Promise<HeadlessIssueView> {
+  enforceHeadlessScopes(actor, { action: "tasks.complete" });
   const input = TaskCompleteSchema.parse(rawInput ?? {});
   const token = extractClaimToken(input.claimToken, headerToken);
 
@@ -1533,6 +1536,7 @@ export async function failTaskClaim(
   rawInput: unknown,
   headerToken?: string,
 ): Promise<HeadlessIssueView> {
+  enforceHeadlessScopes(actor, { action: "tasks.fail" });
   const input = TaskFailSchema.parse(rawInput ?? {});
   const token = extractClaimToken(input.claimToken, headerToken);
 

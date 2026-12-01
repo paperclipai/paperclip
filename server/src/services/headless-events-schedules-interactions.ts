@@ -251,6 +251,7 @@ export async function askOnIssue(
   rawInput: unknown,
   headerToken?: string,
 ): Promise<InteractionView> {
+  enforceHeadlessScopes(actor, { action: "interactions.create" });
   const input = OneLineAskSchema.parse(rawInput ?? {});
   const token = extractClaimToken(input.claimToken, headerToken);
 
@@ -490,6 +491,7 @@ export async function confirmOnIssue(
   rawInput: unknown,
   headerToken?: string,
 ): Promise<InteractionView> {
+  enforceHeadlessScopes(actor, { action: "interactions.create" });
   const input = OneLineConfirmSchema.parse(rawInput ?? {});
   const token = extractClaimToken(input.claimToken, headerToken);
 
@@ -728,6 +730,7 @@ async function resolveInteractionOnIssue(
     }) => Promise<void>;
   } = {},
 ): Promise<InteractionView> {
+  enforceHeadlessScopes(actor, { action: "interactions.resolve" });
   const input = ResolveInteractionInputSchema.parse(rawInput ?? {});
 
   const committed = await db.transaction(async (tx) => {
@@ -1480,6 +1483,7 @@ export async function queryBoardEventsAfter(
   filtersOrParsed: BoardEventFilterInput | ParsedBoardEventFilters,
   opts: { limit?: number; authActor?: AuthorizationActor } = {},
 ): Promise<BoardEventView[]> {
+  enforceHeadlessScopes(actor, { action: "events.read" });
   const parsed =
     "afterSeq" in filtersOrParsed
       ? filtersOrParsed
@@ -1577,6 +1581,7 @@ export async function waitForBoardEvent(
     onResolvedCursor?: (cursor: string) => void;
   } = {},
 ): Promise<BoardEventView | null> {
+  enforceHeadlessScopes(actor, { action: "events.read" });
   const parsed = parseBoardEventFilters(filters);
   const timeoutMs = Math.min(Math.max(0, opts.timeoutMs ?? 30_000), 120_000);
   const effectiveAuthActor = opts.authActor ?? buildAuthActorFromHeadless(actor);

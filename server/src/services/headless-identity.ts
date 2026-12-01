@@ -95,6 +95,12 @@ export function headlessIdentityService(
     let keyCompanyId: string | null = null;
 
     if (req.actor.type === "agent") {
+      if (req.actor.keyScope && req.actor.keyScope.kind !== "standard") {
+        throw forbidden(
+          `Scoped '${req.actor.keyScope.kind}' agent keys cannot access headless company resolution`,
+          { code: "scope_denied" },
+        );
+      }
       if (req.actor.companyId) {
         accessible = await db
           .select({

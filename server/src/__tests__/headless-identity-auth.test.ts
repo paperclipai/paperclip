@@ -1030,6 +1030,14 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
       .returning();
 
     const allowedIssueId = randomUUID();
+    await db.insert(issues).values({
+      id: allowedIssueId,
+      companyId,
+      title: "Scoped harness issue",
+      status: "in_progress",
+      issueNumber: 1,
+      identifier: "SAK-1",
+    });
     const skillToken = "pcp_skill_test_token_12345";
     const bridgeToken = "pcp_task_bridge_token_67890";
     await db.insert(agentApiKeys).values([
@@ -1059,12 +1067,39 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
       },
     ]);
 
+    expect(() =>
+      enforceHeadlessScopes(
+        { scopes: null, keyScope: { kind: "skill_test", issueId: allowedIssueId } },
+        { action: "read" },
+      ),
+    ).toThrow(/cannot access headless/);
+    expect(() =>
+      enforceHeadlessScopes(
+        {
+          scopes: null,
+          keyScope: {
+            kind: "task_bridge",
+            parentIssueId: allowedIssueId,
+            projectIds: [],
+            allowedAssigneeAgentIds: [],
+          },
+        },
+        { action: "tasks.claim" },
+      ),
+    ).toThrow(/cannot access headless/);
+
     const app = buildAuthenticatedApp(new Set([adminId]), [
       headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }),
       headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated" }),
     ]);
 
     for (const token of [skillToken, bridgeToken]) {
+      const resolveRes = await request(app)
+        .get("/api/companies/resolve-default")
+        .set("Authorization", `Bearer ${token}`)
+        .expect(403);
+      expect(resolveRes.body.code).toBe("scope_denied");
+
       const chRes = await request(app)
         .get(`/api/companies/${companyId}/channels`)
         .set("Authorization", `Bearer ${token}`)
@@ -1084,12 +1119,44 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
         .expect(403);
       expect(postRes.body.code).toBe("scope_denied");
 
+      const schemasRes = await request(app)
+        .get(`/api/companies/${companyId}/schemas`)
+        .set("Authorization", `Bearer ${token}`)
+        .expect(403);
+      expect(schemasRes.body.code).toBe("scope_denied");
+
+      const issuesRes = await request(app)
+        .get(`/api/companies/${companyId}/issues?ready=true`)
+        .set("Authorization", `Bearer ${token}`)
+        .expect(403);
+      expect(issuesRes.body.code).toBe("scope_denied");
+
+      const waitRes = await request(app)
+        .get(`/api/companies/${companyId}/events/wait?timeoutMs=0`)
+        .set("Authorization", `Bearer ${token}`)
+        .expect(403);
+      expect(waitRes.body.code).toBe("scope_denied");
+
+      const scheduleRes = await request(app)
+        .post(`/api/companies/${companyId}/schedules`)
+        .set("Authorization", `Bearer ${token}`)
+        .send({ target: "general", message: "Bypass ping", in: "1m" })
+        .expect(403);
+      expect(scheduleRes.body.code).toBe("scope_denied");
+
       const claimRes = await request(app)
         .post(`/api/companies/${companyId}/tasks/claim`)
         .set("Authorization", `Bearer ${token}`)
         .send({ channel: "general", wait: 0 })
         .expect(403);
       expect(claimRes.body.code).toBe("scope_denied");
+
+      const askRes = await request(app)
+        .post(`/api/issues/${allowedIssueId}/ask`)
+        .set("Authorization", `Bearer ${token}`)
+        .send({ question: "Bypass ask?" })
+        .expect(403);
+      expect(askRes.body.code).toBe("scope_denied");
 
       const whoRes = await request(app)
         .get(`/api/whoami?companyId=${companyId}`)

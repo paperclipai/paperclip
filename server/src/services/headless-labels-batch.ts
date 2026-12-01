@@ -103,6 +103,7 @@ export async function mutateIssueKvLabels(
   actor: HeadlessActorContext,
   rawMutation: unknown,
 ): Promise<{ id: string; kvLabels: Record<string, string>; cursor: string }> {
+  enforceHeadlessScopes(actor, { action: "label" });
   assertNoReservedLabelKeys(rawMutation);
 
   const parsed = KvLabelMutationSchema.safeParse(rawMutation);

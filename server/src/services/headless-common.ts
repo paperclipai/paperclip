@@ -192,9 +192,15 @@ function mergeClientScopes(
 }
 
 export function enforceHeadlessScopes(
-  actor: Pick<HeadlessActorContext, "scopes">,
+  actor: Pick<HeadlessActorContext, "scopes" | "keyScope">,
   check: { action?: string; channelPath?: string },
 ): void {
+  if (actor.keyScope && actor.keyScope.kind !== "standard") {
+    throw forbidden(
+      `Scoped '${actor.keyScope.kind}' agent keys cannot access headless channel or queue endpoints`,
+      { code: "scope_denied" },
+    );
+  }
   if (!actor.scopes) return;
   if (check.action && actor.scopes.actions) {
     const allowed = actor.scopes.actions.some((pattern) =>
@@ -717,6 +723,13 @@ export async function assertCanonicalIssueAccess(
 }
 
 export async function resolveHeadlessIssueReadCondition(db: Db, req: Request) {
+  if (
+    req.actor.type === "agent" &&
+    req.actor.keyScope &&
+    req.actor.keyScope.kind !== "standard"
+  ) {
+    return sql<boolean>`false`;
+  }
   return issueReadSqlCondition(db, req.actor);
 }
 
