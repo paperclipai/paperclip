@@ -61,7 +61,7 @@ import { SidebarCollapseToggle, SidebarRail, openCommandMenu } from "./SidebarRa
 import { Kbd } from "./Kbd";
 import { useSidebarRail } from "@/hooks/useSidebarRail";
 import { useSidebar } from "../context/SidebarContext";
-import { NEW_TASK_KEYS, commandMenuKeys, navShortcutKeys } from "@/lib/nav-shortcuts";
+import { QUICK_ADD_KEYS, commandMenuKeys, navShortcutKeys } from "@/lib/nav-shortcuts";
 
 export function Sidebar({ children }: { children?: ReactNode }) {
   const { enabled } = useCoordinatorWorkspaceEnabled();
@@ -73,7 +73,7 @@ export function Sidebar({ children }: { children?: ReactNode }) {
 }
 
 function ClassicSidebar({ children }: { children?: ReactNode }) {
-  const { openNewIssue } = useDialogActions();
+  const { openQuickAdd } = useDialogActions();
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
   const chatNavigation = useAgentChatNavigation();
   const unreadChatCount = chatNavigation.chats.data?.filter(chat => chat.isUnreadForMe).length ?? 0;
@@ -205,8 +205,8 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
           {/* New task and Search share the nav row rhythm; each shows its hotkey. */}
           <button
             type="button"
-            onClick={() => openNewIssue()}
-            aria-keyshortcuts="N"
+            onClick={() => openQuickAdd()}
+            aria-keyshortcuts="Q"
             data-slot="icon-button"
             className="flex min-h-8 items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:min-h-10 text-(length:--text-compact) font-medium text-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
           >
@@ -215,7 +215,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
               <Plus className="size-3" />
             </span>
             <span className="min-w-0 flex-1 truncate text-left">New task</span>
-            <Kbd keys={NEW_TASK_KEYS} className="ml-0 pointer-coarse:hidden" />
+            <Kbd keys={QUICK_ADD_KEYS} className="ml-0 pointer-coarse:hidden" />
           </button>
           <button
             type="button"

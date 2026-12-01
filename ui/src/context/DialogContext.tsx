@@ -21,6 +21,20 @@ interface NewIssueDefaults {
   navigateOnCreate?: boolean;
 }
 
+/**
+ * The quick add: the small composer that opens over any page.
+ * "type" starts in the task name, "ramble" starts listening through Hex.
+ * "anywhere" is the global shortcut (⌥Space / ⌥⇧R): same composer, compact,
+ * with the hint line above it.
+ */
+export type QuickAddMode = "type" | "ramble";
+
+export interface QuickAddOptions {
+  mode?: QuickAddMode;
+  anywhere?: boolean;
+  projectId?: string;
+}
+
 interface NewGoalDefaults {
   parentId?: string;
 }
@@ -35,6 +49,11 @@ interface DialogContextValue {
   newIssueDefaults: NewIssueDefaults;
   openNewIssue: (defaults?: NewIssueDefaults) => void;
   closeNewIssue: () => void;
+  quickAdd: QuickAddOptions | null;
+  openQuickAdd: (options?: QuickAddOptions) => void;
+  /** The shortcut path: pressing the same shortcut again closes it, another one switches to it. */
+  toggleQuickAdd: (options: QuickAddOptions) => void;
+  closeQuickAdd: () => void;
   newProjectOpen: boolean;
   openNewProject: () => void;
   closeNewProject: () => void;
@@ -60,6 +79,7 @@ type DialogStateValue = Pick<
   DialogContextValue,
   | "newIssueOpen"
   | "newIssueDefaults"
+  | "quickAdd"
   | "newProjectOpen"
   | "newGoalOpen"
   | "newGoalDefaults"
@@ -77,6 +97,7 @@ const DialogActionsContext = createContext<DialogActionsValue | null>(null);
 export function DialogProvider({ children }: { children: ReactNode }) {
   const [newIssueOpen, setNewIssueOpen] = useState(false);
   const [newIssueDefaults, setNewIssueDefaults] = useState<NewIssueDefaults>({});
+  const [quickAdd, setQuickAdd] = useState<QuickAddOptions | null>(null);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [newGoalOpen, setNewGoalOpen] = useState(false);
   const [newGoalDefaults, setNewGoalDefaults] = useState<NewGoalDefaults>({});
@@ -93,6 +114,21 @@ export function DialogProvider({ children }: { children: ReactNode }) {
   const closeNewIssue = useCallback(() => {
     setNewIssueOpen(false);
     setNewIssueDefaults({});
+  }, []);
+
+  const openQuickAdd = useCallback((options: QuickAddOptions = {}) => {
+    setQuickAdd({ mode: "type", ...options });
+  }, []);
+
+  const toggleQuickAdd = useCallback((options: QuickAddOptions) => {
+    const next = { mode: "type" as const, ...options };
+    setQuickAdd((current) =>
+      current && current.mode === next.mode && Boolean(current.anywhere) === Boolean(next.anywhere) ? null : next,
+    );
+  }, []);
+
+  const closeQuickAdd = useCallback(() => {
+    setQuickAdd(null);
   }, []);
 
   const openNewProject = useCallback(() => {
@@ -135,6 +171,7 @@ export function DialogProvider({ children }: { children: ReactNode }) {
     () => ({
       newIssueOpen,
       newIssueDefaults,
+      quickAdd,
       newProjectOpen,
       newGoalOpen,
       newGoalDefaults,
@@ -146,6 +183,7 @@ export function DialogProvider({ children }: { children: ReactNode }) {
     [
       newIssueOpen,
       newIssueDefaults,
+      quickAdd,
       newProjectOpen,
       newGoalOpen,
       newGoalDefaults,
@@ -160,6 +198,9 @@ export function DialogProvider({ children }: { children: ReactNode }) {
     () => ({
       openNewIssue,
       closeNewIssue,
+      openQuickAdd,
+      toggleQuickAdd,
+      closeQuickAdd,
       openNewProject,
       closeNewProject,
       openNewGoal,
@@ -173,6 +214,9 @@ export function DialogProvider({ children }: { children: ReactNode }) {
     [
       openNewIssue,
       closeNewIssue,
+      openQuickAdd,
+      toggleQuickAdd,
+      closeQuickAdd,
       openNewProject,
       closeNewProject,
       openNewGoal,

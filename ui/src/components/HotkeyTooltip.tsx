@@ -24,7 +24,7 @@ export function HotkeyTooltip({
       <TooltipContent
         side={side}
         sideOffset={8}
-        className="flex items-center gap-2 rounded-md border border-border bg-(--rf-raised) px-2 py-1 text-xs text-foreground shadow-(--rf-overlay-shadow) [&_svg]:hidden"
+        className="flex items-center gap-2"
       >
         <span>{label}</span>
         {keys && keys.length > 0 ? <Kbd keys={keys} className="ml-0" /> : null}

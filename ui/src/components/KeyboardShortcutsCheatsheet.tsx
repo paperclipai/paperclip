@@ -21,8 +21,10 @@ function buildSections(): ShortcutSection[] {
       shortcuts: [
         { keys: [modKeyLabel(), "K"], label: "Command menu", combo: true },
         { keys: ["/"], label: "Search current page or quick search" },
-        { keys: ["n"], label: "New task" },
-        { keys: ["c"], label: "New task" },
+        { keys: ["q"], label: "Quick add a task (n and c work too)" },
+        { keys: ["⇧", "q"], label: "Ramble tasks out loud", combo: true },
+        { keys: ["⌥", "Space"], label: "Quick add from anywhere, even mid-typing", combo: true },
+        { keys: ["⌥", "⇧", "R"], label: "Quick Ramble from anywhere", combo: true },
         { keys: [modKeyLabel(), "\\"], label: "Collapse or expand sidebar", combo: true },
         { keys: ["["], label: "Collapse or expand sidebar" },
         { keys: ["]"], label: "Toggle panel" },

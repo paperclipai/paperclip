@@ -142,7 +142,8 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
                   <MutationErrorToastBridge />
                   <PrimaryAgentProvider>
                   <LiveUpdatesProvider>
-                    <TooltipProvider>
+                    {/* Hover tips wait half a second, then the next one shows at once (the prototype's warm rail). */}
+                    <TooltipProvider delayDuration={500} skipDelayDuration={400}>
                       <CompanyAwareBreadcrumbProvider>
                         <SidebarProvider>
                           <PanelProvider>

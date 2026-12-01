@@ -80,8 +80,15 @@ export function modKeyLabel(): string {
   return isApplePlatform() ? "⌘" : "Ctrl";
 }
 
-/** Bare-key shortcuts shown on buttons. */
+/** Bare-key shortcuts shown on buttons. N, C and Q all open the quick add. */
 export const NEW_TASK_KEYS = ["N"] as const;
+
+/** The quick add, from the Titan prototype: Q types a task, ⇧Q rambles one. */
+export const QUICK_ADD_KEYS = ["Q"] as const;
+export const QUICK_RAMBLE_KEYS = ["⇧", "Q"] as const;
+/** The same composer from anywhere in Paperclip, even while typing in a field. */
+export const QUICK_ADD_ANYWHERE_KEYS = ["⌥", "Space"] as const;
+export const QUICK_RAMBLE_ANYWHERE_KEYS = ["⌥", "⇧", "R"] as const;
 
 /** Folds the sidebar to its icon rail and back. Bare [ still works too. */
 export function sidebarToggleKeys(): string[] {
@@ -91,3 +98,6 @@ export function sidebarToggleKeys(): string[] {
 export function commandMenuKeys(): string[] {
   return [modKeyLabel(), "K"];
 }
+
+/** Asks the shortcuts cheatsheet to open (from the command menu); the layout that owns it listens. */
+export const OPEN_SHORTCUTS_EVENT = "paperclip:open-shortcuts";
