@@ -81,7 +81,7 @@ export const FRESH_CONTINUATION_CHECK_KEY = "freshContinuationCheck" as const;
 /** The restart lane's bound, reused: continuations per task per rolling hour. */
 // Literal values (an import would be undefined under the heartbeat module's
 // import cycle); a test pins them to SERVER_RESTART_RETRY_MAX_ATTEMPTS/_WINDOW_MS.
-export const FRESH_CONTINUATIONS_PER_HOUR = 6;
+export const FRESH_CONTINUATIONS_PER_HOUR = 3;
 export const FRESH_CONTINUATION_WINDOW_MS = 60 * 60_000;
 const PERSON_RECHECK_MS = 60 * 60_000;
 /** Consecutive pending checks (about 12 minutes) before the fallback stops waiting. */
@@ -555,10 +555,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
   }
 
-  // (c) Bounded per task: the restart lane's hourly cap, then back off.
+  // (c) Bounded per task: at most FRESH_CONTINUATIONS_PER_HOUR automatic attempts since the last success or person action.
   const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);
   if (attempts.length >= FRESH_CONTINUATIONS_PER_HOUR) {
-    return { kind: "backoff", retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) };
+    // The cap counts since the last success or person action, so waiting cannot
+    // lift it: the task stays stopped until a person sends a message or Retry.
+    return { kind: "person_owned", reason: "retry_needed" };
   }
 
   // Saved user input (a message or a Retry the person pressed) continues the

@@ -1266,7 +1266,7 @@ suite("fresh-continuation fallback", () => {
       .toMatchObject({ kind: "continued", isolation: "fresh_isolated_workspace", delivery: "recorded" });
   }, 60_000);
 
-  it("backs off instead of blocking once a task used its hourly continuations", async () => {
+  it("stops at the cap and stays stopped until a person acts, even after an hour", async () => {
     const f = await unfinishedRun({ runtime: "native", errorCode: "process_lost" });
     for (let index = 0; index < FRESH_CONTINUATIONS_PER_HOUR; index++) {
       await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog", status: "resolved",
@@ -1275,28 +1275,15 @@ suite("fresh-continuation fallback", () => {
           freshContinuation: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: randomUUID(),
             recordedAt: new Date(Date.now() - (index + 1) * 60_000).toISOString() } } });
     }
-    await settleUnrecoverableExecutions(db);
-    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
-    // Not blocked for a person: the hold stays with the system and is checked again when the window frees a slot.
-    expect(hold).toMatchObject({ status: "active" });
-    expect(hold!.evidence.freshContinuationCheck).toMatchObject({ kind: "backoff", nextCheckAt: expect.any(Number) });
+    expect(FRESH_CONTINUATIONS_PER_HOUR).toBe(3);
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "person_owned", reason: "retry_needed" });
     expect(await continueHeldExecutions(db)).toMatchObject({ continued: 0 });
-    // With no other event, the disposition worker is scheduled for exactly the
-    // moment the window has room again.
-    const retryAt = (hold!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt;
-    expect(retryAt).toBeGreaterThan(Date.now());
-    expect(await nextFreshContinuationCheckAt(db)).toBe(retryAt);
-    expect(await executionControlSchedule(db).disposition()).toBe(retryAt);
-    // The hour passes (the window's records age out and the check falls due);
-    // the scheduled pass alone continues the task.
+    // Waiting does not lift the cap: the attempts age past an hour and the task still does not restart.
     await db.execute(sql`update issue_recovery_actions set evidence = jsonb_set(evidence, '{freshContinuation,recordedAt}',
       to_jsonb((now() - interval '2 hours')::text)) where evidence ? 'freshContinuation'`);
-    await db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
-      '{freshContinuationCheck,nextCheckAt}', to_jsonb(${Date.now() - 1_000}::bigint))` }).where(eq(issueRecoveryActions.id, f.actionId!));
-    expect(await executionControlSchedule(db).disposition()).toBeLessThanOrEqual(Date.now() + 60_000);
-    await settleUnrecoverableExecutions(db);
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
-      .toMatchObject({ kind: "already_continued" });
+      .toMatchObject({ kind: "person_owned", reason: "retry_needed" });
     expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)).toHaveLength(0);
   }, 60_000);
 
