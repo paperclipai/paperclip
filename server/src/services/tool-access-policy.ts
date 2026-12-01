@@ -1905,7 +1905,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   async function recordInvocation(
     input: ToolAccessDecisionInput,
     accessDecision: ToolAccessDecision,
-    recordOptions?: { claimIdempotencyKey?: boolean },
+    recordOptions?: { claimIdempotencyKey?: boolean; repeatAfter?: string },
   ) {
     const loaded = await loadContext(input);
     if (!loaded.ok) throw new Error("Cannot record invocation for invalid tool access context");
@@ -1921,11 +1921,19 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       ? `${unscopedIdempotencyKey}:opened_by:${sha256(sessionOpener)}`
       : unscopedIdempotencyKey;
     if (idempotencyKey) {
-      const [existing] = await db.select().from(toolInvocations).where(and(
+      let [existing] = await db.select().from(toolInvocations).where(and(
         eq(toolInvocations.companyId, input.companyId),
         eq(toolInvocations.idempotencyKey, idempotencyKey),
       ));
-      if (existing) return { invocation: existing, replayed: true, actionRequest: null };
+      while (existing && input.request.idempotencyKey == null) {
+        const [next] = await db.select().from(toolInvocations).where(and(
+          eq(toolInvocations.companyId, input.companyId),
+          eq(toolInvocations.idempotencyKey, `${idempotencyKey}:after:${existing.id}`),
+        ));
+        if (!next) break;
+        existing = next;
+      }
+      if (existing && existing.id !== recordOptions?.repeatAfter) return { invocation: existing, replayed: true, actionRequest: null };
     }
     const unattributedEarlierOperation = () => conflict(
       "An earlier operation with this request cannot be attributed to the person who opened this session. Reconcile it before retrying; use a new explicit idempotency key only for an intentional new operation.",
@@ -1995,7 +2003,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           : "denied";
     const [invocation] = await db.insert(toolInvocations).values({
       companyId: ctx.companyId,
-      idempotencyKey: recordOptions?.claimIdempotencyKey === false ? null : idempotencyKey,
+      idempotencyKey: recordOptions?.claimIdempotencyKey === false ? null
+        : recordOptions?.repeatAfter ? `${idempotencyKey}:after:${recordOptions.repeatAfter}` : idempotencyKey,
       actorType: ctx.actorType,
       actorId: ctx.actorId,
       agentId: ctx.agentId,

@@ -1872,6 +1872,80 @@ describeEmbeddedPostgres("tool access policy service", () => {
     });
   });
 
+  async function updateNoteGateway({ granted = true } = {}) {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const run = await createRun(db, company.id, agent.id);
+    const grant = () => db.insert(principalPermissionGrants).values({
+      companyId: company.id,
+      principalType: "agent",
+      principalId: agent.id,
+      permissionKey: "tools:use",
+      scope: { toolName: "mcp-remote-fixture:update_note" },
+    });
+    if (granted) await grant();
+    const gateway = createToolGatewayService(db);
+    const session = await gateway.createSession({
+      companyId: company.id,
+      agentId: agent.id,
+      runId: run.id,
+    });
+    const call = (parameters: Record<string, unknown>, idempotencyKey?: string) => gateway.executeTool({
+      sessionToken: session.token,
+      tool: "mcp-remote-fixture:update_note",
+      parameters,
+      idempotencyKey,
+    });
+    return { call, grant };
+  }
+
+  it("runs a failed side-effecting gateway call again when the caller gave no idempotency key", async () => {
+    const { call } = await updateNoteGateway();
+    const rejected = { noteId: " ", body: "ship" };
+
+    await expect(call(rejected)).rejects.toMatchObject({ reasonCode: "invalid_parameters" });
+    await expect(call(rejected)).rejects.toMatchObject({ reasonCode: "invalid_parameters" });
+    const [first, second] = await db.select().from(toolInvocations).orderBy(toolInvocations.createdAt);
+    expect([first.status, second.status]).toEqual(["failed", "failed"]);
+    expect(first.idempotencyKey).toMatch(/^side_effect:v2:/);
+    expect(second.idempotencyKey).toBe(`${first.idempotencyKey}:after:${first.id}`);
+
+    await db.update(toolInvocations).set({ status: "executing" }).where(eq(toolInvocations.id, second.id));
+    await expect(call(rejected)).resolves.toMatchObject({ status: "replayed", invocationId: second.id });
+
+    await expect(call(rejected, "note-update-failed")).rejects.toMatchObject({ reasonCode: "invalid_parameters" });
+    await expect(call(rejected, "note-update-failed")).resolves.toMatchObject({ status: "replayed" });
+    expect(await db.select().from(toolInvocations)).toHaveLength(3);
+  });
+
+  it("decides a denied side-effecting gateway call again when the caller gave no idempotency key", async () => {
+    const { call, grant } = await updateNoteGateway({ granted: false });
+    const parameters = { noteId: "n1", body: "ship" };
+
+    await expect(call(parameters)).rejects.toMatchObject({ status: 403 });
+    await expect(call(parameters)).rejects.toMatchObject({ status: 403 });
+    await grant();
+    await expect(call(parameters)).resolves.toMatchObject({ status: "completed" });
+
+    const rows = await db.select().from(toolInvocations).orderBy(toolInvocations.createdAt);
+    expect(rows.map((row) => row.status)).toEqual(["denied", "denied", "succeeded"]);
+  });
+
+  it("keeps replaying a keyless side-effecting gateway call that is still open or has an uncertain outcome", async () => {
+    const { call } = await updateNoteGateway();
+    const parameters = { noteId: "n1", body: "ship" };
+    const first = await call(parameters);
+
+    for (const status of ["pending", "authorized", "executing", "awaiting_approval", "timed_out"] as const) {
+      await db.update(toolInvocations).set({ status }).where(eq(toolInvocations.id, first.invocationId));
+      await expect(call(parameters)).resolves.toMatchObject({ status: "replayed", invocationId: first.invocationId });
+    }
+    await db.update(toolInvocations).set({ status: "failed", errorCode: "provider_task_pending" })
+      .where(eq(toolInvocations.id, first.invocationId));
+    await expect(call(parameters)).resolves.toMatchObject({ status: "replayed", invocationId: first.invocationId });
+    expect(await db.select().from(toolInvocations)).toHaveLength(1);
+  });
+
   it("rejects cross-company owner agents and credential secret refs before persisting tool access records", async () => {
     const company = await createCompany(db);
     const otherCompany = await createCompany(db);
