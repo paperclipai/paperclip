@@ -209,21 +209,6 @@ function enqueueCapture(
   });
 }
 
-/**
- * Script URLs that belong to a browser extension, not to Paperclip. Passed to
- * Sentry's built-in `denyUrls` option, which compares only the innermost
- * frame that has a real file name (it skips `<anonymous>` and
- * `[native code]`). An error is dropped only when extension code threw it; an
- * error thrown by Paperclip code is still sent when an extension frame sits
- * lower on the same stack.
- *
- * - The standard extension URL schemes of Chrome/Edge, Firefox, Safari, and
- *   legacy Edge.
- * - The Jam bug-capture extension, whose page scripts report the bundler URL
- *   `webpack://jam-extension/...` instead of an extension URL. Its `navigate`
- *   listener can throw `RangeError: Invalid string length` while it serializes
- *   its recorded network events.
- */
 export const BROWSER_EXTENSION_SCRIPT_URLS: readonly RegExp[] = [
   /^(?:chrome|moz|safari|safari-web|ms-browser)-extension:\/\//i,
   /^webpack:\/\/jam-extension\//,

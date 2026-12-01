@@ -487,7 +487,6 @@ describe("unhandled rejection attribution through the gate", () => {
   });
 });
 
-/** An error with a fixed V8 stack, innermost frame first. */
 function errorWithStack(type: "Error" | "RangeError", message: string, frames: string[]): Error {
   const error = type === "RangeError" ? new RangeError(message) : new Error(message);
   error.stack = [`${type}: ${message}`, ...frames.map((frame) => `    at ${frame}`)].join("\n");
@@ -520,8 +519,6 @@ describe("browser extension script errors with the real SDK", () => {
     const gate = await importFreshSentry();
     await gate.initBrowserErrorMonitoring(DSN, "staging");
     try {
-      // The reported failure: Jam's `navigate` listener serializes its
-      // recorded network events during a React Router push.
       gate.captureBrowserException(errorWithStack("RangeError", "Invalid string length", [
         "JSON.stringify (<anonymous>)",
         `re.addMany (${JAM_SCRIPT}:2:13452)`,
