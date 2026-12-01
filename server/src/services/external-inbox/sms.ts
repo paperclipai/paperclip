@@ -90,12 +90,15 @@ export type ParsedPhoneEvent = { ok: true; event: ParsedText } | { ok: false; er
 
 /** MacroDroid leaves unfilled magic-text tags in place, e.g. "[call_duration]". */
 const UNFILLED_TAG = /\[[a-z0-9_]+\]/gi;
+/** MacroDroid's newer magic text ({sms_number}) is left as-is when the trigger didn't fill it. */
+const UNFILLED_CURLY_TAG = /\{[a-z][a-z0-9]*(?:_[a-z0-9]+)+\}/g;
 
 function cleanValue(value: unknown, stripTags: boolean): string | null {
   let text: string | null = null;
   if (typeof value === "string") text = value;
   else if (typeof value === "number" && Number.isFinite(value)) text = String(value);
   if (text === null) return null;
+  text = text.replace(UNFILLED_CURLY_TAG, "");
   // A value that is only a tag was never filled in.
   if (/^\s*\[[^\]]*\]\s*$/.test(text)) return null;
   if (stripTags) text = text.replace(UNFILLED_TAG, "");

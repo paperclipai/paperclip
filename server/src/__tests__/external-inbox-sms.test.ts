@@ -137,6 +137,14 @@ describe("Phone events", () => {
     expect(ok({ type: "CALL_MISSED", from: "+1555" })).toMatchObject({ type: "call_missed", sender: "+1555", text: "", durationSeconds: null });
   });
 
+  it("drops MacroDroid {magic_text} the trigger didn't fill", () => {
+    expect(ok({ event: "Notification Received", number: "{sms_number}{call_number}Mom", text: "{sms_message}see you at 5", name: "{sms_name}{call_name}Mom" }))
+      .toMatchObject({ type: "sms_in", sender: "Mom", text: "see you at 5" });
+    expect(ok({ event: "Call Incoming", number: "{sms_number}+15550001111{not_title}", text: "{sms_message}{notification}" }))
+      .toMatchObject({ type: "call_in", sender: "+15550001111", text: "" });
+    expect(ok({ from: "Mom", text: "use {curly} braces" }).text).toBe("use {curly} braces");
+  });
+
   it("treats a body with no type as an incoming text, as before", () => {
     expect(ok({ from: "Mom", text: "call me" })).toMatchObject({ type: "sms_in", sender: "Mom", text: "call me" });
     const missing = parsePhoneEvent({ from: "Mom" }, NOW);
