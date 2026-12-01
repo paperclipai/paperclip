@@ -162,8 +162,6 @@ it("releases a stalled cooperative abort before governed shutdown without invent
   try {
     await opened;
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    // Node's AbortSignal.timeout uses internal timers. Control that clock,
-    // while still requiring the driver to abort its actual request signal.
     vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
       const controller = new AbortController();
       setTimeout(() => controller.abort(new DOMException("Deadline exceeded", "TimeoutError")), ms);
@@ -174,8 +172,6 @@ it("releases a stalled cooperative abort before governed shutdown without invent
     const interruption = session.interrupt!({ turnId: turn.turnId });
     void interruption.catch(() => undefined);
     await aborting;
-    // Leave the existing ten-second shutdown budget for definitive process
-    // stop, accounting drain and exact durable suspension proof.
     await vi.advanceTimersByTimeAsync(5_001);
     expect(abortSignal?.aborted).toBe(true);
     await expect(interruption).rejects.toThrow(/abort request failed: TimeoutError/);
@@ -183,11 +179,17 @@ it("releases a stalled cooperative abort before governed shutdown without invent
     expect(prompts).toBe(1);
     expect((await session.snapshot()).activeTurnId).toBe(turn.turnId);
   } finally {
-    await vi.advanceTimersByTimeAsync(20_001);
-    vi.restoreAllMocks();
-    vi.useRealTimers();
-    await session.close({ reason: "controlled test complete" });
-    await collecting;
-    await rm(root, { recursive: true, force: true });
+    try {
+      if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(20_001);
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+      try {
+        await session.close({ reason: "controlled test complete" });
+        await collecting;
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    }
   }
 }, 15_000);

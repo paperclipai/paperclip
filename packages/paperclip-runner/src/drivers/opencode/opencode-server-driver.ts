@@ -986,12 +986,8 @@ class OpenCodeHarnessSession implements HarnessSession {
       this.#fetch,
       this.#runtime,
       `/session/${encodeURIComponent(this.#providerSessionId)}/abort`,
-      // This is a courtesy interruption, not shutdown proof. The ordinary
-      // HTTP deadline (20s) can keep runnerd's command loop occupied beyond
-      // the governed drain and leave no time for definitive turn.stop and
-      // durable suspension. Release it within the existing cleanup budgets;
-      // a timeout still rejects and never synthesizes a provider terminal.
-      { method: "POST", signal: AbortSignal.timeout(5_000) },
+      { method: "POST" },
+      5_000,
     );
   }
 
@@ -3181,8 +3177,9 @@ async function api(
   runtime: OpenCodeRuntime,
   path: string,
   init: RequestInit = {},
+  timeoutMs = 20_000,
 ): Promise<unknown> {
-  const timeout = AbortSignal.timeout(20_000);
+  const timeout = AbortSignal.timeout(timeoutMs);
   const signal = init.signal
     ? AbortSignal.any([init.signal, timeout])
     : timeout;
