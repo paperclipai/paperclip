@@ -61,6 +61,46 @@ describe("startOpenCodeMemoryKillProbe", () => {
     expect(startOpenCodeMemoryKillProbe(42, v1.paths)).toBeNull();
   });
 
+  it("reports which memory filled the limit at the last sample before the death", async () => {
+    const { paths } = await fixture();
+    const status = (name: string, rssKb: number, hwmKb = rssKb) =>
+      `Name:\t${name}\nVmHWM:\t${hwmKb} kB\nVmRSS:\t${rssKb} kB\n`;
+    await writeFile(join(paths.procRoot, "42", "status"), status("opencode", 7_000_000, 7_500_000));
+    for (const [pid, name, rssKb] of [["7", "node", 300_000], ["8", "bun runner/../x", 900_000], ["9", "git", 100]] as const) {
+      await mkdir(join(paths.procRoot, pid), { recursive: true });
+      await writeFile(join(paths.procRoot, pid, "status"), status(name, rssKb));
+    }
+    await writeFile(join(paths.cgroupRoot, "memory.stat"), "anon 7600000000\nfile 500000000\nshmem 20000000\nshmem_thp 0\n");
+    let clock = 1_000;
+    const probe = startOpenCodeMemoryKillProbe(42, paths, { sampleIntervalMs: 0, now: () => clock });
+    expect(probe?.evidence()).toEqual({
+      memoryKill: "not_observed", memoryLimitBytes: 8_589_934_592, memoryPeakBytes: 8_400_000_000,
+    });
+    probe?.sample();
+    // OpenCode is gone: a later sample keeps what it saw while OpenCode ran.
+    await rm(join(paths.procRoot, "42", "status"));
+    probe?.sample();
+    clock = 1_750;
+    expect(probe?.evidence()).toEqual({
+      memoryKill: "not_observed", memoryLimitBytes: 8_589_934_592, memoryPeakBytes: 8_400_000_000,
+      opencodeRssBytes: 7_168_000_000, opencodePeakRssBytes: 7_680_000_000,
+      cgroupAnonBytes: 7_600_000_000, cgroupShmemBytes: 20_000_000, cgroupFileBytes: 500_000_000,
+      // A name outside the kernel task-name vocabulary is reported as `other`.
+      largestProcessName: "other", largestProcessRssBytes: 921_600_000,
+      memorySampleAgeMs: 750,
+    });
+    probe?.stop();
+  });
+
+  it("does not sample memory without a cgroup memory limit", async () => {
+    const { paths } = await fixture();
+    await writeFile(join(paths.cgroupRoot, "memory.max"), "max\n");
+    await writeFile(join(paths.procRoot, "42", "status"), "Name:\topencode\nVmHWM:\t10 kB\nVmRSS:\t10 kB\n");
+    const probe = startOpenCodeMemoryKillProbe(42, paths, { sampleIntervalMs: 0 });
+    probe?.sample();
+    expect(probe?.evidence()).toEqual({ memoryKill: "not_observed" });
+  });
+
   it("never reads outside the cgroup root", async () => {
     const { paths } = await fixture("0::/../../proc\n");
     expect(startOpenCodeMemoryKillProbe(42, paths)).toBeNull();
