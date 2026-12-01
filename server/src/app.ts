@@ -193,6 +193,7 @@ import { resourceMembershipRoutes } from "./routes/resource-memberships.js";
 import { inboxDismissalRoutes } from "./routes/inbox-dismissals.js";
 import { feedbackRoutes } from "./routes/feedback.js";
 import { ideaRoutes } from "./routes/ideas.js";
+import { externalInboxRoutes } from "./routes/external-inbox.js";
 import { instanceSettingsRoutes } from "./routes/instance-settings.js";
 import { ephemeralEnrollmentRoutes } from "./routes/ephemeral-enrollment.js";
 import { instanceSettingsService } from "./services/instance-settings.js";
@@ -966,6 +967,7 @@ export async function createApp(
   api.use(inboxDismissalRoutes(db));
   api.use(feedbackRoutes(db));
   api.use(ideaRoutes(db));
+  api.use(externalInboxRoutes(db));
   api.use(instanceSettingsRoutes(db, workerManager, opts.prepareIdleDatabaseBackup, opts.idleDeadlineOwners,
     input => resourceLifecycleDelivery.prepareForIdleSleep(input)));
   api.use(ephemeralEnrollmentRoutes(db));

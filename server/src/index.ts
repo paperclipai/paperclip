@@ -147,6 +147,7 @@ import { drainHttpRequestWork } from "./middleware/idle-admission.js";
 import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js";
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
+import { startExternalInboxSync } from "./services/external-inbox/scheduler.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
@@ -1577,6 +1578,11 @@ async function startServerWithDatabaseTeardown(
     isPaused: () => isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped,
   });
   server.on("close", stopAgentRoomEngine);
+  // Outside items (Gmail, Calendar, Linear) for accounts the user switched on.
+  const stopExternalInboxSync = startExternalInboxSync(db as any, {
+    isPaused: () => isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped,
+  });
+  server.on("close", stopExternalInboxSync);
   const cleanupInspectionRuntime = environmentRuntimeService(db as any, { pluginWorkerManager });
   const environmentCustomImages = environmentCustomImageService(db as any, { pluginWorkerManager });
   const historicalCleanup = historicalCleanupVerificationService(db as any, {

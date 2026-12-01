@@ -18,6 +18,8 @@ export const ATTENTION_SOURCE_KINDS = [
   "failed_run",
   "budget_alert",
   "agent_error_alert",
+  // Items pulled in from outside Paperclip (Gmail, Linear, Calendar...).
+  "external_item",
 ] as const;
 
 export type AttentionSourceKind = (typeof ATTENTION_SOURCE_KINDS)[number];
@@ -31,7 +33,8 @@ export type AttentionSubjectKind =
   | "recovery_action"
   | "run"
   | "budget_incident"
-  | "agent";
+  | "agent"
+  | "external";
 
 export type AttentionSeverity = "critical" | "high" | "medium" | "low";
 
@@ -186,10 +189,57 @@ export type AttentionItemDetail =
       images: AttentionDetailImage[];
     }
   | {
+      kind: "external";
+      source: ExternalInboxSource;
+      account: string;
+      from: string | null;
+      snippet: string | null;
+      url: string | null;
+      actions: ExternalInboxActionKind[];
+      images: AttentionDetailImage[];
+    }
+  | {
       kind: "generic";
       summaryExcerpt: string | null;
       images: AttentionDetailImage[];
     };
+
+export const EXTERNAL_INBOX_SOURCES = ["gmail", "linear", "calendar", "slack", "agentmail"] as const;
+export type ExternalInboxSource = (typeof EXTERNAL_INBOX_SOURCES)[number];
+
+export const EXTERNAL_INBOX_ACTION_KINDS = [
+  "reply",
+  "archive",
+  "mark_read",
+  "accept",
+  "decline",
+  "tentative",
+  "comment",
+] as const;
+export type ExternalInboxActionKind = (typeof EXTERNAL_INBOX_ACTION_KINDS)[number];
+
+export interface ExternalInboxActionRequest {
+  action: ExternalInboxActionKind;
+  /** Plain-text body for reply or comment. */
+  body?: string;
+}
+
+export interface ExternalInboxActionResult {
+  ok: boolean;
+  action: ExternalInboxActionKind;
+  itemId: string;
+  status: "open" | "done";
+  message: string | null;
+}
+
+export interface ExternalInboxSourceStatus {
+  source: ExternalInboxSource;
+  account: string;
+  enabled: boolean;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  openCount: number;
+}
 
 /**
  * Who may resolve an issue-thread interaction, as the server evaluated it

@@ -315,3 +315,4 @@ export {
 } from "./agent_setup_progress.js";
 export { agentRooms, agentRoomMembers } from "./agent_rooms.js";
 export { standupUpdates } from "./standup_updates.js";
+export { externalInboxItems, externalInboxSources } from "./external_inbox_items.js";
