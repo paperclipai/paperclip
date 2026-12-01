@@ -543,11 +543,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       previousLegacySessionId: runtimeForAdapter.sessionId,
     });
     const rawUsage = normalizeUsageTotals(adapterResult.usage);
+    const usageSessionId = adapterResult.usageSessionId ?? nextSessionState.displayId ?? nextSessionState.legacySessionId;
     const sessionUsageResolution = await resolveNormalizedUsageForSession({
       agentId: agent.id,
       runId: run.id,
-      sessionId:
-        nextSessionState.displayId ?? nextSessionState.legacySessionId,
+      sessionId: usageSessionId,
       rawUsage,
       usageBasis: adapterResult.usageBasis ?? null,
     });
@@ -678,6 +678,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             rawInputIncludesCached: false,
             rawCachedInputTokens: rawUsage.cachedInputTokens,
             rawOutputTokens: rawUsage.outputTokens,
+            ...(adapterResult.usageSessionId ? { rawUsageSessionId: adapterResult.usageSessionId } : {}),
           }
         : {}),
       ...(sessionUsageResolution.derivedFromSessionTotals

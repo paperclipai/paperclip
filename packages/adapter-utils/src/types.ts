@@ -127,6 +127,7 @@ export interface AdapterExecutionResult {
    * reused session ID.
    */
   usageBasis?: "per_run" | "session_cumulative" | null;
+  usageSessionId?: string | null;
   /**
    * Legacy single session id output. Prefer `sessionParams` + `sessionDisplayId`.
    */

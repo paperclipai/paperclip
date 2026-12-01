@@ -636,6 +636,21 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       usageJson: { usageSource: "session_delta", rawInputTokens: 5_000_000, rawCachedInputTokens: 10_000_000, rawOutputTokens: 500_000 } });
   });
 
+  it("charges a timed-out fresh Codex thread against its own baseline, not the resumed session's", async () => {
+    const f = await fixture();
+    await db.insert(heartbeatRuns).values({ companyId: f.run.companyId, agentId: f.agent.id, status: "succeeded", sessionIdAfter: "old-thread",
+      createdAt: new Date(Date.now() - 60_000), usageJson: { rawInputTokens: 4_000_000, rawInputIncludesCached: false, rawCachedInputTokens: 9_000_000, rawOutputTokens: 400_000 } });
+    const parsed = parseCodexJsonl(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 15_000_000, cached_input_tokens: 10_000_000, output_tokens: 500_000 } }));
+    await f.completion.completeRun({ ...f.input,
+      session: { ...f.input.session, runtimeForAdapter: { sessionId: "old-thread", sessionDisplayId: "old-thread" }, previousSessionParams: { sessionId: "old-thread" } },
+      adapterResult: { ...f.input.adapterResult, exitCode: null, timedOut: true, errorMessage: "Timed out", provider: "openai", biller: "openai", billingType: "api",
+        model: "gpt-6-sol", costUsd: null, usage: parsed.usage, usageBasis: parsed.usageBasis, usageSessionId: "fresh-thread" } });
+    expect(await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, f.run.id))).toMatchObject([
+      { inputTokens: 5_000_000, cachedInputTokens: 10_000_000, outputTokens: 500_000 },
+    ]);
+    expect(await read(f.run.id)).toMatchObject({ usageJson: { rawUsageSessionId: "fresh-thread" } });
+  });
+
   it.each([
     { timedOut: true, expected: "timed_out", errorCode: "timeout" },
     { signal: "SIGTERM", expected: "failed", errorCode: "adapter_failed" },
