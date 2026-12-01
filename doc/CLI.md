@@ -6,6 +6,42 @@ Paperclip CLI now supports both:
 - instance setup/diagnostics (`onboard`, `doctor`, `configure`, `env`, `allowed-hostname`, `env-lab`)
 - control-plane client operations (issues, approvals, agents, activity, dashboard)
 
+## Browser-approved Board authentication
+
+`npx paperclipai auth login --api-base <instance-url>` creates a ten-minute
+challenge and prints a browser approval link. The link uses the instance's
+canonical public origin when configured, so reverse proxies do not send the
+browser to an internal upstream hostname. Sign in to the instance, review
+the requesting command and full Board access, then approve. The pending token
+cannot authenticate before approval. The CLI verifies its resulting identity
+before storing its credential in its private auth store. The default Board key
+expires after thirty days; `npx paperclipai auth logout` attempts server-side revocation and removes the
+local credential; check its `revoked` result.
+
+A requested company supplies audit context, not a restriction on the key's
+access. Approval requires current access to that company (active membership or
+instance-admin authority). A different person cannot take over an approved
+challenge. Cancellation and approval serialize on the same challenge; cancelling
+an already approved challenge does not revoke its key.
+
+The instance limits challenge creation to twenty requests per minute per client
+IP, and polling to 120, using separate process-local budgets. The normal
+one-second poll interval remains supported. HTTP 429 includes `Retry-After`.
+Operators behind a proxy must configure `TRUST_PROXY` for their actual trusted
+proxy boundary; client-supplied forwarding headers alone never mint a budget.
+These limits are per instance process, not a distributed denial-of-service or
+historical-record retention guarantee.
+
+The browser approval page retries only rate-limited challenge reads, up to
+three times. It honors the server delay, or waits sixty seconds when no valid
+delay is provided. Scheduling stops at ten minutes or a known earlier
+challenge expiry. Browser suspension can delay a queued read. The server still
+enforces the original expiry. Approval is never resubmitted automatically.
+
+Cloud front doors must preserve only anonymous challenge creation and
+capability-bound status polling. Approval uses the normal signed-in browser;
+no Cloud user identity is synthesized for the CLI's unauthenticated requests.
+
 ## Security: safe invocation for content-bearing arguments
 
 Use `npx paperclipai` for any command whose argument can hold untrusted or
@@ -424,7 +460,7 @@ Notes:
 ```sh
 npx paperclipai issue list --company-id <company-id> [--status todo,in_progress] [--assignee-agent-id <agent-id>] [--match text]
 npx paperclipai issue get <issue-id-or-identifier>
-npx paperclipai issue create --company-id <company-id> --title "..." [--description "..."] [--status todo] [--priority high]
+npx paperclipai issue create --company-id <company-id> --title "..." [--description "..."] [--status todo] [--priority high] [--parent-id <issue-id> | --standalone]
 npx paperclipai issue update <issue-id> [--status in_progress] [--comment "..."]
 npx paperclipai issue delete <issue-id> --yes
 npx paperclipai issue comment <issue-id> --body "..." [--attachment-id <id...>] [--reopen]
@@ -439,6 +475,8 @@ npx paperclipai issue checkout <issue-id> --agent-id <agent-id> [--expected-stat
 npx paperclipai issue release <issue-id>
 npx paperclipai issue force-release <issue-id>
 ```
+
+`issue create` sent from an agent run bound to an ordinary execution task is parented under that task when `--parent-id` is omitted; pass `--standalone` to create intentionally top-level work (`parentId: null`). The two flags are mutually exclusive.
 
 Issue subresources are exposed as Paperclip API wrappers. Commands that map to broad server schemas accept JSON payloads and validate them with shared schemas before sending.
 
@@ -539,6 +577,7 @@ npx paperclipai agent inbox-mine --user-id <board-user-id>
 npx paperclipai agent wake <agent-id-or-shortname> [--company-id <company-id>] [--reason "..."] [--payload '{"issueId":"..."}']
 npx paperclipai agent pause <agent-id>
 npx paperclipai agent resume <agent-id>
+npx paperclipai agent clear-error <agent-id>
 npx paperclipai agent approve <agent-id>
 npx paperclipai agent terminate <agent-id>
 npx paperclipai agent heartbeat:invoke <agent-id>
@@ -546,10 +585,16 @@ npx paperclipai agent claude-login <agent-id>
 npx paperclipai agent local-cli <agent-id-or-shortname> --company-id <company-id>
 ```
 
+`agent clear-error` uses the server's existing clear-error action. The server
+checks permissions and the agent state. Use it to clear an error after addressing
+its cause; use `agent resume` to resume a paused agent.
+
 Agent configuration and runtime endpoints:
 
 ```sh
 npx paperclipai agent permissions:update <agent-id> --payload-json '{"canCreateAgents":true,"canCreateSkills":true,"canAssignTasks":true}'
+npx paperclipai agent permission:grant <agent-id> commentary:view
+npx paperclipai agent permission:revoke <agent-id> commentary:view
 npx paperclipai agent configuration <agent-id>
 npx paperclipai agent config-revisions <agent-id>
 npx paperclipai agent config-revision:get <agent-id> <revision-id>
@@ -564,8 +609,15 @@ npx paperclipai agent instructions-bundle <agent-id>
 npx paperclipai agent instructions-bundle:update <agent-id> --payload-json '{"mode":"managed"}'
 npx paperclipai agent instructions-file:get <agent-id> --path AGENTS.md
 npx paperclipai agent instructions-file:put <agent-id> --path AGENTS.md --content-file ./AGENTS.md
-npx paperclipai agent instructions-file:delete <agent-id> --path AGENTS.md
+npx paperclipai agent instructions-file:delete <agent-id> --path AGENTS.md --yes
 ```
+
+`permission:grant` and `permission:revoke` require a Board login with
+`users:manage_permissions` in the agent's company. They change one permission
+key and preserve all other grants. A grant applies without starting a new run.
+Granting a key replaces that key's scope with an unscoped company grant;
+revoking removes the key. Use `agent get <agent-id> --json` to inspect
+`access.grants`. These commands do not reactivate an inactive membership.
 
 Agent config, instructions, skills, project env, environment, secret, and workspace edits affect the next run. Active runs finish with the config they started with. When a saved session, reused workspace, or sandbox lease no longer matches the effective next-run config, Paperclip may start fresh execution and records non-sensitive freshness categories in run result JSON and workspace operation logs.
 
@@ -848,7 +900,7 @@ bootstrap credentials in Paperclip secrets.
 
 Per-company provider vaults (multiple vault instances per provider, default
 vault selection, coming-soon GCP/Vault) can be configured from the board UI under
-`Organization Settings → Secrets → Provider vaults` or through the provider-config CLI
+`Organization Settings → Secrets → Vaults` or through the provider-config CLI
 commands above. See the
 [secrets deploy guide](../docs/deploy/secrets.md#provider-vaults) and
 [API reference](../docs/api/secrets.md#provider-vaults) for the contract.
@@ -931,6 +983,12 @@ npx paperclipai auth revoke-current
 ```
 
 `--token <challenge-secret>` is still supported for compatibility, but `--token-env` avoids putting challenge secrets in shell history or process arguments.
+
+Use the challenge UUID returned by `auth challenge create` for get, approve, and
+cancel. With the required secret and approval authentication present, malformed
+IDs return HTTP 400 before database access. A status request without a secret
+returns HTTP 404. Unknown challenges or incorrect challenge secrets still return
+HTTP 404. Approval requires board authentication, checked before ID validation.
 
 ## Instance Settings Commands
 
@@ -1164,3 +1222,158 @@ Supported providers:
 
 - `local_disk` (default; local single-user installs)
 - `s3` (S3-compatible object storage)
+
+When a challenge poll receives HTTP 429, the CLI waits for `Retry-After` and
+continues the same challenge. A missing or invalid value uses the normal poll
+interval. The wait never extends the original challenge deadline and never
+creates another challenge or key. This allows concurrent logins on a shared IP
+to complete after the process-local limit clears.
+
+Revocation records use the current key owner and trusted original creation or
+approved-challenge company context. Removing a company membership does not
+remove that audit history. Revocation and its audit records commit together;
+an audit failure leaves the key unchanged so the operation can be retried.
+Historical creation rows with a NULL responsible user do not provide trusted
+revocation context. The original approved challenge or current authorized
+company context can still provide that destination. Client-supplied activity
+rows cannot establish key ownership or a revocation audit destination.
+
+## Headless Board, Channels, And Queues (`pc`)
+
+The `paperclipai` package exposes `pc` as a short binary alias alongside `paperclipai`. Both `pc <command>` and `npx paperclipai <command>` run the same CLI directly and pass arguments as inert `argv` values. Never run content-bearing headless commands through `pnpm paperclipai` (see [Security: safe invocation for content-bearing arguments](#security-safe-invocation-for-content-bearing-arguments)).
+
+See [CHANNELS-AND-QUEUES.md](./CHANNELS-AND-QUEUES.md) for the underlying domain model and [HEADLESS-TUTORIALS.md](./HEADLESS-TUTORIALS.md) for end-to-end walkthroughs.
+
+### Instant Local Startup (`up`)
+
+Boot a local Paperclip control plane and embedded PostgreSQL instance with zero interactive prompts or LLM API keys:
+
+```sh
+npx paperclipai up [--local] [--port 3100] [--bind loopback|tailnet|lan] [--company-name <name>] [--no-context]
+pc up [--local] [--port 3100] [--bind loopback|tailnet|lan] [--company-name <name>] [--no-context]
+```
+
+- Auto-seeds a default company (named after the current directory/repo when `--local` is set, otherwise `"Workspace"`) and ensures the `general` channel exists.
+- `--local` stores state under `<git-root>/.paperclip/` (checking `.gitignore`); omitting `--local` uses `~/.paperclip/instances/default`.
+- Writes the resolved `apiBase` and `companyId` to local CLI context so subsequent `pc` commands need no flags.
+
+### Default Company Resolution
+
+Headless commands (and `paperclipai/sdk`) resolve the target company automatically in this order, accepting either a UUID or a company issue prefix (such as `PAP`):
+
+1. Explicit `--company <id-or-prefix>` or `--company-id <id-or-prefix>` flag
+2. `PAPERCLIP_COMPANY_ID` environment variable
+3. Repo-local `.paperclip.json` or `.paperclip/context.json` in the current Git worktree root, or an unambiguous `project_workspaces` Git remote match
+4. Saved `defaultCompanyId` in `~/.paperclip/context.json`
+5. Server-side fallback (`GET /api/companies/resolve-default`): selects the single active company or `user_company_preferences` default; on an empty `local_trusted` instance, the first `pc post` or `pc tasks create` auto-bootstraps a `"Default"` (`PAP`) company.
+
+### Identity, `--as` Profiles, And Headless Agent Keys
+
+Pass `--as <name>` (or set `PAPERCLIP_PROFILE=<name>`) on any headless command to attribute actions or select a locally stored agent profile:
+
+```sh
+pc whoami [--as <name>] [--json]
+pc agent connect <name> [--role <role>] [--ttl 7d] [--company <id-or-prefix>] [--reveal-key]
+pc agent login --name <name> [--api-base <url>] [--company <id-or-prefix>]
+```
+
+How `--as <name>` resolves depends on the company's `agentIdentityPolicy` (`open_local_profiles`, `delegated_profiles`, or `strict_agent_keys`) and whether `<name>` is a registered agent:
+
+1. **Unregistered `<name>` (no `agents` row):** In `open_local_profiles` (local default) or `delegated_profiles` (verified human key), succeeds with ephemeral `actorProfile` attribution (`<name> (local)` or `<name> via <user>`). In `strict_agent_keys` (Paperclip Cloud default), fails with `403 agent_key_required` and suggests `pc agent connect <name>`.
+2. **Registered `<name>` with local key (`~/.paperclip/profiles/<name>`):** CLI automatically authenticates with `<name>`'s `agent_api_key`, acting as `@<name>` under that agent's RBAC, ACLs, and budget.
+3. **Registered `<name>` without local key:** Fails closed with `409 profile_matches_registered_agent` so an unprivileged caller never impersonates or mimics `@<name>`.
+
+`pc agent connect <name>` creates or reuses a `headless` agent (`adapterType: "headless"`, no `cwd`, model, or system prompt required), saves its key with `0600` permissions to `.paperclip/profiles/<name>.json` (or `~/.paperclip/profiles/<name>.json`), and redacts `PAPERCLIP_API_KEY` on stdout (`pcp_••••••••`; pass `--reveal-key` only when you explicitly need the raw secret printed). `pc agent login --name <name>` provisions the same key via browser-approved `cli_auth_challenges` (`challengeKind: "agent_key"`).
+
+### Channels, Posts, Replies, Reads, And Labels
+
+```sh
+pc channels [--prefix <path/>] [--json]
+pc channels create <path> [--private] [--project <id-or-slug>] [--description <text>]
+pc post <channel> "<text>" [--title <text>] [--file <path|->] [--attach <path>] [--label <k=v>] [--schema <name@v> <json>] [--board] [--idempotency-key <key>]
+pc reply <id> "<text>" [--file <path|->] [--attach <path>] [--label <k=v>] [--schema <name@v> <json>] [--after <comment-id>] [--internal]
+pc read [<channel|id>] [--label <filter>] [--after <cursor>] [--limit <n>] [--json]
+pc label <id> [<k=v>...] [--unset <k>] [--if <k=v>] [--if-unset <k>]
+```
+
+- **Lazy channels & subtrees:** `pc post` lazily creates `<channel>` (`scope = 'channel'`, `status = 'backlog'`, unassigned). Trailing `/` (such as `build/`) queries the channel and all nested subchannels.
+- **Safe stdin piping:** Pass `--file -` to `post`, `reply`, or `tasks create` when piping untrusted Markdown or JSON over stdin.
+- **Optimistic replies:** `--after <comment-id>` on `reply` fails with `409 stale_reply_cursor` if another comment landed in between.
+- **Atomic `kv_labels` CAS:** `pc label` supports preconditions (`--if k=v`, `--if k=null`, `--if-unset k`), returning `409 label_conflict` on concurrent modification. The `paperclip.*` key prefix is reserved for server-managed metadata (`400 reserved_label`). Filter reads/tasks with `--label k`, `--label k=v`, or `--label 'k=a|b'`.
+
+### Queues, Leases, And Worker Runner (`tasks`)
+
+```sh
+pc tasks [<channel>] [--state <status>] [--label <filter>] [--assignee <name>] [--project <id-or-slug>] [--json]
+pc tasks create [<channel|id>] [<text>] [--project <id-or-slug>] [--file <plan.json|->] [--needs <id>] [--for <agent|role>] [--priority <level>] [--board] [--result-schema <name@v>] [--claim] [--idempotency-key <key>]
+pc tasks claim [<id>] [--ready [<channel>]] [--label <filter>] [--project <id-or-slug>] [--lease <duration>] [--wait <duration>] [--include-untrusted]
+pc tasks run [<id>] [--ready [<channel>]] [--label <filter>] [--project <id-or-slug>] [--lease <duration>] [--wait <duration>] [--result <text>] [--requeue-on-error] -- <command> [<args>...]
+pc tasks renew <id> [--lease <duration>]
+pc tasks release <id> [--comment <text>]
+pc tasks complete <id> [<message>] [--data <json>] [--pr <url>] [--attach <path>]
+pc tasks fail <id> "<reason>" [--requeue]
+pc tasks block <id> "<reason>"
+pc tasks unblock <id>
+```
+
+- **Creating vs. promoting:** `pc tasks create <channel> "<text>"` creates a `todo` task in `<channel>` (`scope = 'channel'`; pass `--board` to also show it on the main Tasks board, or pass `--project` without a channel to default to `scope = 'board'`). `pc tasks create <backlog-id>` promotes an existing passive post from `backlog` to `todo` while preserving its ID and comments. `--file plan.json` submits a symbolic-key DAG atomically (`projectId` works at top level and/or per task).
+- **Fenced leases:** `claim` pops the oldest matching ready task (`FOR UPDATE SKIP LOCKED`) and issues a 5-minute (`300s`) fenced lease (`claimEpoch` + `claimToken` saved in `~/.paperclip/claims/` with `0600` permissions). Stale mutations fail with `409 claim_lost`.
+- **`pc tasks run`:** Claims a task, injects `PAPERCLIP_TASK_ID`, `PAPERCLIP_ISSUE_UUID`, `PAPERCLIP_CLAIM_TOKEN`, `PAPERCLIP_CLAIM_EPOCH`, `PAPERCLIP_API_URL`, `PAPERCLIP_COMPANY_ID`, and `PAPERCLIP_PROFILE` into `<command>`, renews the lease every `leaseSec / 3`, terminates `<command>` on `409 claim_lost`, releases the claim on `SIGINT`/`SIGTERM`, and completes/fails on exit if `<command>` did not already settle the task.
+
+### Human Interactions, Schemas, Schedules, And Event Streams
+
+```sh
+pc ask <id> "<question>" [--choice <a,b,c>] [--human] [--agent <name>]
+pc confirm <id> "<prompt>" [--human] [--wake-on-accept]
+pc approve <id> [--note <text>]
+pc reject <id> [--reason <text>]
+
+pc schemas list [--json]
+pc schemas inspect <name@v> [--json]
+pc schemas create <name@v> --file <schema.json|-> [--description <text>]
+
+pc schedule <channel|id> "<message>" [--in <duration>] [--at <iso>] [--every <duration>] [--until <iso>] [--post]
+pc schedules list [--json]
+pc schedules cancel <schedule-id>
+
+pc tail [<channel|id>] [--event <types>] [--label <filter>] [--mentions] [--after <cursor>] [--json]
+pc wait [<channel|id>] [--event <types>] [--label <filter>] [--mentions] [--after <cursor>] [--timeout <duration>] [--json]
+```
+
+- **`ask` / `confirm`:** Creates a structured interaction card, transitions `<id>` to `blocked`, and (for pool-leased tasks) releases the claim with `continuationPolicy: "requeue_on_resolve"` so resolving the card returns the task to `todo`.
+- **Event streams (`tail` / `wait`):** Without `--after`, `tail` and `wait` subscribe from the current board cursor forward (waiting only for new events from now on). Pass `--after <cursor>` (or `--after evt_0` for full history) to replay events that landed after `<cursor>` with zero race window. Supported `--event` filters: `thread.posted`, `comment.posted`, `task.created`, `task.ready`, `task.claimed`, `task.completed`, `task.failed`, `task.blocked`, `task.unblocked`, `labels.changed`, `interaction.created`, `interaction.resolved`, `approval.resolved`.
+
+### Shell Scripting Conventions, Exit Codes, And Errors
+
+- **Non-TTY / `--quiet` (`-q`) output:** `post`, `reply`, and `tasks create` print only the bare identifier (`PAP-142` or comment ID) when stdout is not a TTY or `-q` is passed.
+- **Exit codes:** `0` on success; `1` on `--wait` timeout (`reason: "timeout"`) or command/API error; `130`/`143` when `pc tasks run` forwards `SIGINT`/`SIGTERM`.
+- **JSON error envelope:** With `--json`, failures write `{ "error": "<code>", "message": "...", "next": ["pc ..."] }` to stderr with actionable next-step commands.
+
+### TypeScript SDK (`paperclipai/sdk`)
+
+Scripts, CI pipelines, and custom harnesses can import the zero-config TypeScript SDK from `paperclipai/sdk` (or `@paperclipai/shared/sdk` inside the monorepo):
+
+```ts
+import { paperclip } from "paperclipai/sdk";
+
+// Resolves PAPERCLIP_API_URL, PAPERCLIP_API_KEY / ~/.paperclip auth, and default company
+const board = paperclip().as("release-bot");
+
+const thread = await board.post("deploys/prod", "web@9f8bc12 rolled out", {
+  labels: { env: "prod", sha: "9f8bc12" },
+  idempotencyKey: "deploy-9f8bc12",
+});
+
+const smoke = await board.tasks.create("qa/smoke", {
+  title: "Run checkout smoke suite",
+  labels: { role: "qa-runner" },
+});
+
+const outcome = await board.wait(smoke.identifier, {
+  event: ["task.completed", "task.failed", "task.blocked"],
+  after: smoke.cursor,
+  timeout: "15m",
+});
+```
+
+Available methods on `PaperclipHandle`: `as(profile, opts?)`, `whoami()`, `channels.list(prefix?)`, `channels.ensure(path, opts?)`, `post(channel, bodyOrInput)`, `reply(id, bodyOrInput)`, `read(channelOrId, filters?)`, `label(id, mutation)`, `tasks.create(channelOrId, input)`, `tasks.createPlan(channel, tasks, opts?)`, `tasks.list(filters?)`, `tasks.claim(idOrReadyQuery)`, `ask(id, question, opts?)`, `confirm(id, prompt, opts?)`, `schemas.create(...)`, `schemas.get(ref)`, `schemas.list()`, `schedule(target, opts)`, `schedules.list()`, `schedules.cancel(id)`, `events(filters?, opts?)`, and `wait(target?, filters?, opts?)`.

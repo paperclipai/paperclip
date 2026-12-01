@@ -1,5 +1,11 @@
-import { checkMcpRemoteHeaderName, checkMcpRemoteHeaderValue, mcpRemoteHeaderRejectionMessage } from "@paperclipai/shared";
-import type { GenericMcpAuthMode } from "@paperclipai/shared";
+import {
+  checkMcpRemoteHeaderName,
+  checkMcpRemoteHeaderValue,
+  isTransientUpstreamHttpStatus,
+  mcpRemoteHeaderRejectionMessage,
+  paperclipPeerFromMcpUrl,
+} from "@paperclipai/shared";
+import type { ConnectionGrantKind, GenericMcpAuthMode } from "@paperclipai/shared";
 
 /**
  * Logic behind the guided "Connect your own MCP server" flow (PAP-17087).
@@ -42,7 +48,11 @@ export function endpointHost(url: string): string | null {
  * they point at the same machine. The API therefore uses `localhost` for local
  * HTTP OAuth, so the setup form must advertise that same canonical spelling.
  */
-export function oauthCallbackUrlForBrowser(origin: string = window.location.origin): string {
+export function oauthCallbackUrlForBrowser(
+  origin: string = window.location.origin,
+  serverCallbackUrl?: string,
+): string {
+  if (serverCallbackUrl) return serverCallbackUrl;
   const callbackUrl = new URL("/api/tools/oauth/callback", origin);
   const hostname = callbackUrl.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (
@@ -63,6 +73,8 @@ export function oauthCallbackUrlForBrowser(origin: string = window.location.orig
  * excluded because remote MCP URLs can carry credentials there.
  */
 export function defaultGenericMcpName(url: string): string | null {
+  const peer = paperclipPeerFromMcpUrl(url);
+  if (peer) return peer.name;
   try {
     const parsed = new URL(url);
     const host = parsed.host.replace(/^www\./, "");
@@ -78,12 +90,151 @@ export function defaultGenericMcpName(url: string): string | null {
  * this to decide whether to reopen the URL field or the credential section, rather
  * than leaving them to guess which of the two was wrong.
  */
-export type GenericConnectFocus = "url" | "credentials" | "deployment" | "none";
+export type GenericConnectFocus = "url" | "credentials" | "oauth_client" | "deployment" | "none";
 
 export interface GenericConnectGuidance {
   title: string;
   body: string;
   focus: GenericConnectFocus;
+}
+
+export interface GenericConnectFailureDetails {
+  providerError?: string | null;
+  upstreamStatus?: number | null;
+}
+
+export interface GenericGuidanceFormPatch {
+  guidance: GenericConnectGuidance;
+  genericOAuthPending: false;
+  authMode?: GenericMcpAuthMode;
+  needsKey?: boolean;
+  advancedOpen?: boolean;
+}
+
+export function genericGuidanceFormPatch(
+  guidance: GenericConnectGuidance,
+): GenericGuidanceFormPatch {
+  if (guidance.focus === "oauth_client") {
+    return {
+      guidance,
+      genericOAuthPending: false,
+      authMode: "oauth",
+      needsKey: false,
+      advancedOpen: true,
+    };
+  }
+  if (guidance.focus === "credentials") {
+    return {
+      guidance,
+      genericOAuthPending: false,
+      needsKey: true,
+      advancedOpen: true,
+    };
+  }
+  return {
+    guidance,
+    genericOAuthPending: false,
+  };
+}
+
+export interface GenericDraftResumeState {
+  connectionId: string;
+  linkUrl: string;
+  companyId: string;
+  grantKind: ConnectionGrantKind;
+  subjectAgentId: string | null;
+}
+
+/**
+ * Resolve the draft connection to resume when submitting a generic MCP connect
+ * request. Preserving a draft created on an earlier attempt (for example when
+ * automatic OAuth registration was rejected and the operator enters a manual
+ * client ID) prevents creating a duplicate numbered connection, while starting
+ * a fresh draft whenever the server URL, company, or credential ownership
+ * (`grantKind` / dedicated agent) changes so the server never silently keeps
+ * an outdated access policy.
+ */
+export function resolveGenericDraftResumeId(input: {
+  resumeConnectionId: string | null;
+  reconnectConnectionId: string | null;
+  savedDraft: GenericDraftResumeState | null;
+  linkUrl: string;
+  companyId: string | null;
+  grantKind: ConnectionGrantKind;
+  subjectAgentId?: string | null;
+}): string | null {
+  if (input.resumeConnectionId) return input.resumeConnectionId;
+  if (input.reconnectConnectionId) return null;
+  if (!input.savedDraft || !input.companyId) return null;
+  const requestedSubjectAgentId = input.grantKind === "agent" ? (input.subjectAgentId ?? null) : null;
+  if (
+    input.savedDraft.companyId !== input.companyId
+    || input.savedDraft.linkUrl !== input.linkUrl.trim()
+    || input.savedDraft.grantKind !== input.grantKind
+    || input.savedDraft.subjectAgentId !== requestedSubjectAgentId
+  ) {
+    return null;
+  }
+  return input.savedDraft.connectionId;
+}
+
+function dynamicClientRegistrationGuidance(
+  details?: GenericConnectFailureDetails,
+): GenericConnectGuidance {
+  const providerError = details?.providerError ?? null;
+  const upstreamStatus = details?.upstreamStatus ?? null;
+  if (providerError === "invalid_redirect_uri") {
+    return {
+      title: "This server didn't allow Paperclip's callback URL",
+      body: "The server rejected Paperclip's callback URL during automatic sign-in setup. Some servers only allow approved clients or require registering an app first. Ask the provider to allowlist the callback URL below, or enter your own client ID under Browser sign-in.",
+      focus: "oauth_client",
+    };
+  }
+  if (
+    providerError === "invalid_client_metadata"
+    || providerError === "invalid_software_statement"
+    || providerError === "unapproved_software_statement"
+  ) {
+    return {
+      title: "This server rejected automatic sign-in setup",
+      body: "The server rejected Paperclip's automatic sign-in registration details. Register Paperclip in the provider's settings using the callback URL below, then enter your client ID under Browser sign-in.",
+      focus: "oauth_client",
+    };
+  }
+  if (
+    providerError === "access_denied"
+    || providerError === "unauthorized_client"
+    || providerError === "invalid_client"
+  ) {
+    return {
+      title: "This server refused automatic sign-in setup",
+      body: "The server did not allow Paperclip to register itself automatically. Register Paperclip in the provider's settings using the callback URL below, or enter your own client ID under Browser sign-in.",
+      focus: "oauth_client",
+    };
+  }
+  if (
+    providerError === "server_error"
+    || providerError === "temporarily_unavailable"
+    || isTransientUpstreamHttpStatus(upstreamStatus)
+  ) {
+    if (upstreamStatus === 429) {
+      return {
+        title: "The server is rate-limiting sign-in setup",
+        body: "The server asked Paperclip to slow down while setting up sign-in. Wait a moment and try again.",
+        focus: "none",
+      };
+    }
+    return {
+      title: "The server's sign-in service had an error",
+      body: "The server's sign-in endpoint reported a temporary error while setting up sign-in. Try again shortly, or contact the provider if it keeps happening.",
+      focus: "none",
+    };
+  }
+  return {
+    title: "This server rejected automatic sign-in setup",
+    body: "The server wouldn't let Paperclip register itself automatically. Ask the provider to allowlist the callback URL below, or enter your own client ID under Browser sign-in.",
+    focus: "oauth_client",
+  };
 }
 
 /**
@@ -96,6 +247,7 @@ export interface GenericConnectGuidance {
 export function genericConnectGuidance(
   code: string | null | undefined,
   message: string | null | undefined,
+  details?: GenericConnectFailureDetails,
 ): GenericConnectGuidance {
   const fallback = message?.trim() || "Paperclip couldn't connect to that address. Check it and try again.";
   switch (code) {
@@ -118,6 +270,13 @@ export function genericConnectGuidance(
         body: "The address didn't resolve. Check the spelling, or confirm the server is published on the internet.",
         focus: "url",
       };
+    case "remote_http_connect_failed":
+    case "remote_http_response_timeout":
+      return {
+        title: "We couldn't reach that server",
+        body: fallback,
+        focus: "url",
+      };
     case "mcp_header_rejected":
       return {
         title: "Paperclip can't send that header",
@@ -133,15 +292,61 @@ export function genericConnectGuidance(
     case "oauth_challenge":
       return {
         title: "This server wants a credential",
-        body: "It asked us to authenticate but didn't offer a sign-in Paperclip can complete on its own. Add the key or headers its docs list under Advanced authentication.",
+        body: "It asked us to authenticate but didn't offer a sign-in Paperclip can complete on its own. Add the key or headers its docs list below.",
         focus: "credentials",
       };
+    case "oauth_dynamic_client_registration_failed":
+      return dynamicClientRegistrationGuidance(details);
+    case "oauth_dcr_response_invalid":
+      return {
+        title: "The server returned invalid sign-in setup data",
+        body: "The server answered Paperclip's automatic sign-in setup with an unusable response. Register Paperclip in the provider's settings using the callback URL below, then enter your client ID under Browser sign-in.",
+        focus: "oauth_client",
+      };
+    case "oauth_dcr_not_supported":
+    case "oauth_dcr_client_auth_unsupported":
+    case "oauth_client_registration_unavailable":
     case "oauth_manual_client_required":
     case "oauth_manual_client_rebinding_required":
       return {
         title: "This server needs sign-in details you create yourself",
-        body: "Register Paperclip in the provider's settings, then add the client ID and secret it gives you under Advanced authentication.",
+        body: "Register Paperclip in the provider's settings using the callback URL below, then add the client ID and secret it gives you under Browser sign-in.",
+        focus: "oauth_client",
+      };
+    case "oauth_pkce_s256_required":
+      return {
+        title: "This server's sign-in isn't compatible with Paperclip",
+        body: "The server doesn't advertise the security option Paperclip requires for browser sign-in. Check whether it supports a key or custom headers instead.",
         focus: "credentials",
+      };
+    case "oauth_metadata_failed":
+      return {
+        title: "We couldn't read this server's sign-in settings",
+        body: "The server asked for browser sign-in, but its sign-in configuration endpoint failed or returned invalid data. Confirm the server address, or check with the provider.",
+        focus: "url",
+      };
+    case "oauth_redirect_rejected":
+    case "oauth_redirect_limit":
+      return {
+        title: "The server's sign-in redirect couldn't be followed",
+        body: fallback,
+        focus: "url",
+      };
+    case "oauth_token_exchange_failed":
+    case "oauth_access_token_missing":
+      return {
+        title: "The server didn't finish granting access",
+        body: "Sign-in reached the server, but it didn't return an access token Paperclip could use. Try again, or check that your account allows this app.",
+        focus: "none",
+      };
+    case "mcp_remote_http_error":
+    case "mcp_catalog_error":
+    case "mcp_catalog_invalid":
+    case "mcp_catalog_pagination":
+      return {
+        title: "The remote server returned an error",
+        body: fallback,
+        focus: "url",
       };
     case "oauth_redirect_origin_unsupported":
     case "oauth_redirect_uri_invalid":

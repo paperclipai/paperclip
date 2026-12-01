@@ -1,7 +1,9 @@
+import { createCloudWarmStandby } from "../services/cloud-warm-standby.js";
+import { cloudWarmStandbyMiddleware } from "../middleware/cloud-warm-standby.js";
 import { generateKeyPairSync, sign } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDb, instanceSettings } from "@paperclipai/db";
 import {
   applyCloudRuntimeIdentityAssertion,
@@ -16,7 +18,10 @@ import {
 import { routineWebhookUrl } from "../services/routines.js";
 import { paperclipCloudConnectorEnrollmentStatus } from "../services/paperclip-cloud-connector-enrollment.js";
 import { cloudRuntimeIdentityMiddleware } from "../middleware/cloud-runtime-identity.js";
+import { idleAdmissionMiddleware, trackIdleRequestHandlers } from "../middleware/idle-admission.js";
+import { idleWorkSnapshot } from "../services/task-admission.js";
 import { healthRoutes } from "../routes/health.js";
+import { createPostHogDirectTransport, type PostHogNodeClient } from "../services/posthog-direct/transport.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -106,6 +111,7 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     for (const key of [
       "PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN",
       "PAPERCLIP_CLOUD_STACK_ID",
@@ -159,6 +165,146 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
     });
   });
 
+  it("re-identifies the PostHog workspace group with the claimed slug and host", async () => {
+    const groupIdentifies: Array<Parameters<PostHogNodeClient["capture"]>[0]> = [];
+    const flush = vi.fn(async () => {});
+    const fakeClient: PostHogNodeClient = {
+      capture: (message) => {
+        if (message.event === "$groupidentify") groupIdentifies.push(message);
+      },
+      groupIdentify: () => {},
+      flush,
+      shutdown: async () => {},
+    };
+    const transport = createPostHogDirectTransport(
+      {
+        token: "phc_test",
+        host: "http://127.0.0.1:1",
+        environment: "staging",
+        stackId: STACK_ID,
+        directEnabled: true,
+        browserEnabled: false,
+        replayEnabled: false,
+        replayWorkContentEnabled: false,
+        cloudTrialInferenceEnabled: false,
+      },
+      { factory: async () => fakeClient },
+    );
+
+    try {
+      await transport.announceWorkspace({
+        stackSlug: "pool-123",
+        primaryHost: "pool-123.staging.paperclip.app",
+        app: "paperclip",
+        schemaVersion: "1",
+        version: "1.0.0",
+        installId: "install-1",
+        installHash: "hash-1",
+      });
+
+      expect(groupIdentifies).toHaveLength(1);
+      expect(groupIdentifies[0]?.properties?.$group_set).toMatchObject({
+        stack_slug: "pool-123",
+        primary_host: "pool-123.staging.paperclip.app",
+      });
+
+      await applyCloudRuntimeIdentityAssertion({
+        db,
+        compactJws: assertion(),
+        now: NOW,
+      });
+
+      await vi.waitFor(() => {
+        expect(groupIdentifies).toHaveLength(2);
+      });
+      expect(groupIdentifies[1]?.properties).toMatchObject({
+        $group_type: "workspace",
+        $group_key: STACK_ID,
+        $group_set: {
+          stack_slug: "gonzo",
+          primary_host: "gonzo.staging.paperclip.app",
+          environment: "staging",
+        },
+      });
+      expect(flush).toHaveBeenCalledTimes(2);
+
+      // Idempotent retry of the same claim does not spam duplicate groupIdentify calls.
+      await applyCloudRuntimeIdentityAssertion({
+        db,
+        compactJws: assertion(),
+        now: NOW,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(groupIdentifies).toHaveLength(2);
+    } finally {
+      await transport.shutdown();
+    }
+  });
+
+  it("uses the claimed slug and host when the claim arrives while PostHog client loading is in flight", async () => {
+    const groupIdentifies: Array<Parameters<PostHogNodeClient["capture"]>[0]> = [];
+    const fakeClient: PostHogNodeClient = {
+      capture: (message) => {
+        if (message.event === "$groupidentify") groupIdentifies.push(message);
+      },
+      groupIdentify: () => {},
+      flush: async () => {},
+      shutdown: async () => {},
+    };
+    let resolveFactory!: (client: PostHogNodeClient) => void;
+    const factoryPromise = new Promise<PostHogNodeClient>((resolve) => {
+      resolveFactory = resolve;
+    });
+    const transport = createPostHogDirectTransport(
+      {
+        token: "phc_test",
+        host: "http://127.0.0.1:1",
+        environment: "staging",
+        stackId: STACK_ID,
+        directEnabled: true,
+        browserEnabled: false,
+        replayEnabled: false,
+        replayWorkContentEnabled: false,
+        cloudTrialInferenceEnabled: false,
+      },
+      { factory: () => factoryPromise },
+    );
+
+    try {
+      const announcePromise = transport.announceWorkspace({
+        stackSlug: "pool-123",
+        primaryHost: "pool-123.staging.paperclip.app",
+        app: "paperclip",
+        schemaVersion: "1",
+        version: "1.0.0",
+        installId: "install-1",
+        installHash: "hash-1",
+      });
+
+      await applyCloudRuntimeIdentityAssertion({
+        db,
+        compactJws: assertion(),
+        now: NOW,
+      });
+
+      resolveFactory(fakeClient);
+      await announcePromise;
+
+      expect(groupIdentifies).toHaveLength(1);
+      expect(groupIdentifies[0]?.properties).toMatchObject({
+        $group_type: "workspace",
+        $group_key: STACK_ID,
+        $group_set: {
+          stack_slug: "gonzo",
+          primary_host: "gonzo.staging.paperclip.app",
+          environment: "staging",
+        },
+      });
+    } finally {
+      await transport.shutdown();
+    }
+  });
+
   it("applies the assertion on the existing health request and acknowledges the exact origin", async () => {
     const requestTime = Math.floor(Date.now() / 1000);
     const app = express();
@@ -181,6 +327,70 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
       canonicalOrigin: CANONICAL_ORIGIN,
       stackSlug: "gonzo",
     });
+  });
+
+  it.each([false, true])("counts exempt bootstrap writes until they settle (failure=%s)", async (fail) => {
+    let enterWrite!: () => void, finishWrite!: () => void;
+    const entered = new Promise<void>(resolve => { enterWrite = resolve; });
+    const pending = new Promise<void>(resolve => { finishWrite = resolve; });
+    const transaction = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementationOnce(async (...args) => {
+      enterWrite();
+      await pending;
+      if (fail) throw new Error("fixture bootstrap write failed");
+      return transaction(...args);
+    });
+    const app = express();
+    app.use(idleAdmissionMiddleware);
+    app.use(cloudRuntimeIdentityMiddleware(db));
+    app.get("/api/health", (_req, res) => res.sendStatus(204));
+    trackIdleRequestHandlers(app);
+    const requestTime = Math.floor(Date.now() / 1000);
+    const accepted = request(app).get("/api/health")
+      .set("x-paperclip-cloud-runtime-identity", assertion({ claims: { iat: requestTime, exp: requestTime + 300 } }))
+      .then(response => response);
+    try {
+      await entered;
+      expect(idleWorkSnapshot().active).toBe(1);
+    } finally {
+      finishWrite();
+      const response = await accepted;
+      expect(response.status).toBe(fail ? 401 : 204);
+    }
+    expect(idleWorkSnapshot().active).toBe(0);
+  });
+
+  it("keeps probes idle until a verified durable claim and stays active across restart", async () => {
+    const env = { ...process.env, PAPERCLIP_CLOUD_WARM_STANDBY: "1" };
+    const isStandby = await createCloudWarmStandby(db, env);
+    const execute = vi.spyOn(db, "execute");
+    const health = healthRoutes(db, {
+      deploymentMode: "authenticated", deploymentExposure: "public",
+      authReady: true, companyDeletionEnabled: false, isWarmStandby: isStandby,
+    });
+    const app = express();
+    app.use(cloudRuntimeIdentityMiddleware(db));
+    app.use(cloudWarmStandbyMiddleware(isStandby, health));
+    app.use("/api/health", health);
+    expect((await request(app).get("/api/health")).body.warmStandby).toBe(true);
+    expect(execute).not.toHaveBeenCalled();
+    const requestTime = Math.floor(Date.now() / 1000);
+    const invalid = await request(app).get("/api/health").set("x-paperclip-cloud-runtime-identity", assertion({
+      claims: { sub: "another-stack", iat: requestTime, exp: requestTime + 300 },
+    }));
+    expect(invalid.status).toBe(401);
+    expect(isStandby()).toBe(true);
+    const signed = assertion({ claims: { iat: requestTime, exp: requestTime + 300 } });
+    const claimed = await request(app).get("/api/health").set("x-paperclip-cloud-runtime-identity", signed);
+    expect(claimed.status).toBe(200);
+    expect(claimed.body.warmStandby).toBeUndefined();
+    expect(isStandby()).toBe(false);
+    expect(execute).toHaveBeenCalledOnce();
+    expect((await request(app).get("/api/health").set("x-paperclip-cloud-runtime-identity", signed)).status).toBe(200);
+    resetCloudRuntimeIdentityForTests();
+    process.env.PAPERCLIP_PUBLIC_URL = POOL_ORIGIN;
+    await initializeCloudRuntimeIdentity(db);
+    expect((await createCloudWarmStandby(db, env))()).toBe(false);
   });
 
   it("restores the canonical identity before consumers read stale startup variables", async () => {

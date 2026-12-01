@@ -12,9 +12,12 @@
     "directory": "packages/shared"
   },
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
     "./telemetry": "./src/telemetry/index.ts",
+    "./sdk": "./src/sdk/index.ts",
+    "./headless": "./src/headless/index.ts",
     "./*": "./src/*.ts"
   },
   "publishConfig": {
@@ -28,6 +31,14 @@
         "types": "./dist/telemetry/index.d.ts",
         "import": "./dist/telemetry/index.js"
       },
+      "./sdk": {
+        "types": "./dist/sdk/index.d.ts",
+        "import": "./dist/sdk/index.js"
+      },
+      "./headless": {
+        "types": "./dist/headless/index.d.ts",
+        "import": "./dist/headless/index.js"
+      },
       "./*": {
         "types": "./dist/*.d.ts",
         "import": "./dist/*.js"
@@ -40,16 +51,18 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && mkdir -p dist/cliplab && cp src/cliplab/LICENSE src/cliplab/PROVENANCE.md dist/cliplab/",
     "clean": "rm -rf dist",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "zod": "^4.4.3"
+    "zod": "^4.6.6",
+    "three": "0.185.1"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "@types/three": "0.185.4"
   },
   "engines": {
     "node": ">=24.11.0"
