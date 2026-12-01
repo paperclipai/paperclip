@@ -13,6 +13,7 @@ import { quotaUnavailableMessage, retainQuotaWindows } from "@/lib/quota-refresh
 import { Link } from "@/lib/router";
 import {
   USAGE_HOT_PERCENT,
+  currentWeekRange,
   describeWeekUsage,
   formatResetShort,
   hottestQuotaWindow,
@@ -23,15 +24,6 @@ import {
 import { cn, formatCents, providerDisplayName, relativeTime } from "@/lib/utils";
 
 const NO_COMPANY = "__none__";
-
-function currentWeekRange(): { from: string; to: string } {
-  const now = new Date();
-  const day = now.getDay();
-  const diffToMon = day === 0 ? -6 : 1 - day;
-  const mon = new Date(now.getFullYear(), now.getMonth(), now.getDate() + diffToMon, 0, 0, 0, 0);
-  const sun = new Date(mon.getFullYear(), mon.getMonth(), mon.getDate() + 6, 23, 59, 59, 999);
-  return { from: mon.toISOString(), to: sun.toISOString() };
-}
 
 function currentMonthStart(): string {
   const now = new Date();

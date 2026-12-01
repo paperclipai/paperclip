@@ -2,6 +2,8 @@ import { useMemo } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { AiConnectionList } from "@paperclipai/shared";
+import { queryKeys } from "@/lib/queryKeys";
+import { currentWeekRange } from "@/lib/settings-usage";
 import { AI_PROVIDER_PAGE_DETAILS, AiAccountsPanel, AiProviderPanel } from "@/pages/AiAccountsSettings";
 import { defaultModelsView } from "../../support/default-models/fixtures";
 
@@ -31,6 +33,8 @@ function Host({ accounts, provider }: { accounts: AiConnectionList; provider?: s
     const c = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, gcTime: Infinity, retry: false, refetchOnMount: false } } });
     c.setQueryData(["ai-connections", COMPANY], accounts);
     c.setQueryData(["default-models", COMPANY], defaultModelsView);
+    const { from, to } = currentWeekRange();
+    c.setQueryData(queryKeys.usageByProvider(COMPANY, from, to), []);
     return c;
   }, [accounts]);
   return <QueryClientProvider client={client}><div className="p-8">{provider ? <AiProviderPanel companyId={COMPANY} page={AI_PROVIDER_PAGE_DETAILS.find((page) => page.slug === provider)!} /> : <AiAccountsPanel companyId={COMPANY} />}</div></QueryClientProvider>;
