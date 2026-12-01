@@ -12,7 +12,7 @@ vi.mock("./instance-settings.js", () => ({ instanceSettingsService: () => ({ get
 vi.mock("./environment-selection.js", () => ({ assertEnvironmentSelectionForCompany: vi.fn(async () => {}) }));
 const { getByKey } = vi.hoisted(() => ({ getByKey: vi.fn() }));
 vi.mock("./plugin-registry.js", () => ({ pluginRegistryService: () => ({ getByKey }) }));
-const db = { select: () => ({ from: () => ({ where: () => ({ limit: async () => fixtures.agent ? [fixtures.agent] : [] }) }) }) } as unknown as Db;
+const db = { selectDistinctOn: () => ({ from: () => ({ where: () => ({ orderBy: async () => [] }) }) }), select: () => ({ from: () => ({ where: () => ({ limit: async () => fixtures.agent ? [fixtures.agent] : [], orderBy: async () => [] }) }) }) } as unknown as Db;
 beforeEach(() => {
   getById.mockImplementation(async () => fixtures.environment);
   listBoundCompanyIds.mockImplementation(async () => fixtures.companies);
@@ -56,7 +56,13 @@ describe("login environment transport target", () => {
     list.mockResolvedValue([rows[2]]);
     await expect(resolveLoginEnvironmentTarget(db, request, start)).resolves.toMatchObject({ environment: rows[2], agentId: "agent" });
     await expect(resolveLoginEnvironmentTarget(db, { ...request, agentId: undefined }, start)).rejects.toMatchObject({ status: 400 });
-    list.mockResolvedValue(rows);
+    list.mockResolvedValue([...rows]);
+    keys.unshift(keys.pop()!);
+    await expect(resolveLoginEnvironmentTarget(db, { ...request, agentId: undefined, selectComputer: true }, start))
+      .resolves.toEqual({ environment: rows[0], agentId: undefined });
+    await expect(resolveLoginEnvironmentTarget(db, request, start)).resolves.toEqual({ environment: rows[2], agentId: "agent" });
+    fixtures.agent!.lifecycleState = "preparing";
+    await expect(resolveLoginEnvironmentTarget(db, request, start)).resolves.toEqual({ environment: rows[0], agentId: undefined });
     methods.pop();
     await expect(resolveLoginEnvironmentTarget(db, request, start)).rejects.toMatchObject({ status: 400 });
   });

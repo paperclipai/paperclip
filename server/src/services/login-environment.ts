@@ -1,6 +1,6 @@
 import { agents, environmentLeases, type Db } from "@paperclipai/db";
-import { adapterLoginCommandKey, preferredLoginEnvironmentId, type PluginLoginTarget } from "@paperclipai/shared";
-import { and, asc, eq, isNull, notExists, notInArray, or, sql } from "drizzle-orm";
+import { adapterLoginCommandKey, type PluginLoginTarget } from "@paperclipai/shared";
+import { and, asc, eq, notExists, notInArray, or, sql } from "drizzle-orm";
 import { badRequest, forbidden, notFound } from "../errors.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import { environmentService } from "./environments.js";
@@ -9,10 +9,10 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { pluginDriverLoginAdapters, type ReadyPluginEnvironmentDriver } from "./plugin-environment-driver.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
-type LoginDriver = Pick<ReadyPluginEnvironmentDriver, "pluginKey" | "driverKey" | "loginAdapters" | "loginDriverPreference">;
+type LoginDriver = Pick<ReadyPluginEnvironmentDriver, "pluginKey" | "driverKey" | "loginAdapters" | "loginDriverPreference" | "supportsAgentlessLogin">;
 
 /** The same company-scoped catalog is used to present and to start a login. */
-export async function listPluginLoginTargets(db: Db, companyId: string, drivers: LoginDriver[]) {
+export async function listPluginLoginTargets(db: Db, companyId: string, drivers: LoginDriver[], includeComputerAvailability = true) {
   const preferences = new Map(drivers.flatMap(driver =>
     driver.loginDriverPreference ? [[driver.pluginKey, driver.loginDriverPreference] as const] : []));
   if (!preferences.size) return {};
@@ -27,6 +27,7 @@ export async function listPluginLoginTargets(db: Db, companyId: string, drivers:
     return !companies.length || companies.includes(companyId) ? row : null;
   }));
   const targets: Record<string, PluginLoginTarget[]> = Object.create(null);
+  let computers: Awaited<ReturnType<typeof availableLoginComputers>> | undefined;
   for (const [pluginKey, preference] of preferences) {
     const ordered: PluginLoginTarget[] = [];
     for (const driverKey of preference) {
@@ -34,7 +35,12 @@ export async function listPluginLoginTargets(db: Db, companyId: string, drivers:
       if (!driver?.loginAdapters.length) continue;
       for (const row of visible) {
         if (row && row.config.pluginKey === pluginKey && row.config.driverKey === driverKey) {
-          ordered.push({ environmentId: row.id, driverKey, loginAdapters: driver.loginAdapters });
+          const target: PluginLoginTarget = { environmentId: row.id, driverKey, loginAdapters: driver.loginAdapters };
+          if (!driver.supportsAgentlessLogin && includeComputerAvailability) {
+            computers ??= await availableLoginComputers(db, companyId);
+            target.automaticComputerAvailable = computers.has(row.id);
+          }
+          ordered.push(target);
         }
       }
     }
@@ -59,7 +65,7 @@ export async function resolveLoginEnvironmentTarget(
   await assertEnvironmentSelectionForCompany(environments, input.companyId, input.environmentId, {
     allowedDrivers: ["sandbox", "plugin"],
   });
-  let environment = await environments.getById(input.environmentId);
+  const environment = await environments.getById(input.environmentId);
   if (!environment) throw notFound("Environment not found");
   const companies = await environments.listBoundCompanyIds(environment.id);
   if (companies.length && !companies.includes(input.companyId)) throw forbidden("The selected environment belongs to another company.", { code: "environment_company_mismatch" });
@@ -77,56 +83,70 @@ export async function resolveLoginEnvironmentTarget(
       ? start.workerManager.getWorker(plugin.id)?.supportedMethods ?? [] : [];
     const drivers = (plugin.manifestJson.environmentDrivers ?? []).map(driver => ({
       pluginKey: plugin.pluginKey, driverKey: driver.driverKey, loginDriverPreference: preference,
-      loginAdapters: pluginDriverLoginAdapters(driver, methods),
+      loginAdapters: pluginDriverLoginAdapters(driver, methods), supportsAgentlessLogin: driver.supportsAgentlessLogin,
     }));
-    const targets = await listPluginLoginTargets(db, input.companyId, drivers);
-    const id = preferredLoginEnvironmentId(environment, input.adapterType ?? "", targets);
-    const selected = id ? await environments.getById(id) : null;
-    if (!selected || selected.status !== "active" || selected.config.pluginKey !== plugin.pluginKey ||
-        !targets[plugin.pluginKey]?.some(target => target.environmentId === selected.id && target.driverKey === selected.config.driverKey)) {
-      throw badRequest("No eligible login environment is available.", { code: "login_environment_unavailable" });
+    const targets = (await listPluginLoginTargets(db, input.companyId, drivers, false))[plugin.pluginKey] ?? [];
+    const eligible = targets.filter(target => target.loginAdapters.includes(input.adapterType ?? ""));
+    // Within a driver, try the requested environment before its siblings.
+    const ownIndex = eligible.findIndex(target => target.environmentId === environment.id);
+    if (ownIndex >= 0) {
+      const own = eligible[ownIndex]!;
+      eligible.splice(ownIndex, 1);
+      const firstSibling = eligible.findIndex(target => target.driverKey === own.driverKey);
+      eligible.splice(firstSibling < 0 ? ownIndex : firstSibling, 0, own);
     }
-    environment = selected;
+    let computers = input.agentId ? await availableLoginComputers(db, input.companyId, input.agentId) : undefined;
+    for (const candidate of eligible) {
+      const agentless = drivers.find(driver => driver.driverKey === candidate.driverKey)?.supportsAgentlessLogin;
+      let agentId: string | undefined;
+      if (!agentless) {
+        if (!input.agentId && !input.selectComputer) continue;
+        computers ??= await availableLoginComputers(db, input.companyId);
+        agentId = computers.get(candidate.environmentId);
+        if (!agentId) continue;
+      }
+      const selected = await environments.getById(candidate.environmentId);
+      if (selected?.status === "active" && selected.config.pluginKey === plugin.pluginKey && selected.config.driverKey === candidate.driverKey) {
+        return { environment: selected, agentId };
+      }
+    }
+    throw badRequest("No eligible login environment is available.", { code: "login_environment_unavailable" });
   }
   const driver = plugin?.manifestJson.environmentDrivers?.find(item => item.driverKey === environment.config.driverKey);
-  if ((!input.agentId || (start && preference)) && plugin?.status === "ready" && driver?.kind !== "sandbox_provider" && driver?.supportsLoginPty && driver.supportsAgentlessLogin) {
-    if (input.agentId) {
-      const [agent] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId))).limit(1);
-      if (!agent) throw notFound("Agent not found");
-    }
+  if (!input.agentId && plugin?.status === "ready" && driver?.kind !== "sandbox_provider" && driver?.supportsLoginPty && driver.supportsAgentlessLogin) {
     return { environment, agentId: undefined };
   }
-  if (!input.agentId) {
-    if (!input.selectComputer) throw badRequest("Select an agent computer for sign-in.", { code: "login_agent_required" });
-    const settings = await instanceSettingsService(db).get();
-    const matchesEnvironment = eq(agents.defaultEnvironmentId, environment.id);
-    const activeLogin = db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
-      eq(environmentLeases.companyId, input.companyId),
-      eq(environmentLeases.environmentId, environment.id),
-      eq(environmentLeases.status, "active"),
-      sql`${environmentLeases.metadata}->>'purpose' = 'login'`,
-      sql`${environmentLeases.metadata}->>'agentId' = ${agents.id}::text`,
-    ));
-    const [agent] = await db.select({ id: agents.id }).from(agents).where(and(
-      eq(agents.companyId, input.companyId),
-      eq(agents.adapterType, "paperclip_runner"),
-      notExists(activeLogin),
-      settings.defaultEnvironmentId === environment.id
-        ? or(matchesEnvironment, isNull(agents.defaultEnvironmentId))
-        : matchesEnvironment,
-      or(
-        and(eq(agents.lifecycleState, "ready"), notInArray(agents.status, ["paused", "terminated", "pending_approval"])),
-        and(eq(agents.lifecycleState, "verifying"), notInArray(agents.status, ["terminated", "pending_approval"])),
-      ),
-    )).orderBy(asc(agents.lifecycleState), asc(agents.id)).limit(1);
-    if (!agent) throw badRequest("No agent computer is available for sign-in.", { code: "login_agent_unavailable" });
-    return { environment, agentId: agent.id };
+  if (!input.agentId && !input.selectComputer) throw badRequest("Select an agent computer for sign-in.", { code: "login_agent_required" });
+  const computers = await availableLoginComputers(db, input.companyId, input.agentId);
+  const agentId = computers.get(environment.id);
+  if (!agentId) throw badRequest("No agent computer is available for sign-in.", { code: "login_agent_unavailable" });
+  return { environment, agentId };
+}
+
+/** First usable computer per environment, or the caller's exact computer when supplied. */
+async function availableLoginComputers(db: Db, companyId: string, agentId?: string): Promise<Map<string, string>> {
+  if (agentId) {
+    const [agent] = await db.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).limit(1);
+    if (!agent || agent.companyId !== companyId) throw notFound("Agent not found");
+    if (agent.adapterType !== "paperclip_runner" || !["ready", "verifying"].includes(agent.lifecycleState)) return new Map();
+    const environmentId = agent.defaultEnvironmentId ?? (await instanceSettingsService(db).get()).defaultEnvironmentId;
+    return environmentId ? new Map([[environmentId, agent.id]]) : new Map();
   }
-  const [agent] = await db.select().from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId))).limit(1);
-  if (!agent || agent.companyId !== input.companyId) throw notFound("Agent not found");
-  const inherited = agent.defaultEnvironmentId ?? (await instanceSettingsService(db).get()).defaultEnvironmentId;
-  if (inherited !== environment.id || agent.adapterType !== "paperclip_runner" || !["ready", "verifying"].includes(agent.lifecycleState)) {
-    throw badRequest("The selected agent computer is not available for sign-in.", { code: "login_agent_unavailable" });
-  }
-  return { environment, agentId: agent.id };
+  const settings = await instanceSettingsService(db).get();
+  const effective = sql<string>`coalesce(${agents.defaultEnvironmentId}, ${settings.defaultEnvironmentId}::uuid)`;
+  const activeLogin = db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, companyId), eq(environmentLeases.environmentId, effective),
+    eq(environmentLeases.status, "active"), sql`${environmentLeases.metadata}->>'purpose' = 'login'`,
+    sql`${environmentLeases.metadata}->>'agentId' = ${agents.id}::text`,
+  ));
+  // Sort once so the first agent for each environment is deterministic, including agents that inherit the instance default.
+  const key = sql`"login_environment_id"`;
+  const rows = await db.selectDistinctOn([key], { environmentId: effective.as("login_environment_id"), id: agents.id }).from(agents).where(and(
+    eq(agents.companyId, companyId), eq(agents.adapterType, "paperclip_runner"), notExists(activeLogin),
+    or(
+      and(eq(agents.lifecycleState, "ready"), notInArray(agents.status, ["paused", "terminated", "pending_approval"])),
+      and(eq(agents.lifecycleState, "verifying"), notInArray(agents.status, ["terminated", "pending_approval"])),
+    ),
+  )).orderBy(key, asc(agents.lifecycleState), asc(agents.id));
+  return new Map(rows.filter(row => row.environmentId).map(row => [row.environmentId, row.id]));
 }

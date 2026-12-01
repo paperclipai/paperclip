@@ -61,6 +61,8 @@ export interface EnvironmentProviderCapability {
 
 export interface PluginLoginTarget {
   environmentId: string;
+  /** Present only for computer targets. Direct sign-in can instead use the agent's own environment. */
+  automaticComputerAvailable?: boolean;
   driverKey: string;
   loginAdapters: string[];
 }
@@ -212,20 +214,33 @@ export function getEnvironmentCapabilities(
   };
 }
 
+/** Eligible environments of the first usable driver, indexed for environment pickers. */
+export function pluginLoginChoices(targets: PluginLoginTarget[], adapter: string, computerEnvironmentId?: string | null): Set<string> {
+  const choices = new Set<string>();
+  let driver: string | undefined;
+  for (const target of targets) {
+    if (driver && target.driverKey !== driver) break;
+    if (!target.loginAdapters.includes(adapter)) continue;
+    if (target.automaticComputerAvailable !== undefined &&
+        !(computerEnvironmentId === undefined ? target.automaticComputerAvailable : target.environmentId === computerEnvironmentId)) continue;
+    driver = target.driverKey;
+    choices.add(target.environmentId);
+  }
+  return choices;
+}
+
 /** Resolve only the login transport. Keep the selected environment on ties within one driver. */
 export function preferredLoginEnvironmentId(
   environment: { id: string; driver: string; config: Record<string, unknown> } & Pick<Environment, "pluginDriver"> | null | undefined,
-  adapter: string, preferences?: EnvironmentCapabilities["pluginLoginTargets"],
+  adapter: string, preferences?: EnvironmentCapabilities["pluginLoginTargets"], computerEnvironmentId?: string | null,
 ): string | null {
   if (!environment) return null;
   if (environment.driver !== "plugin" || !adapterLoginCommandKey(adapter)) return environment.id;
   const key = (environment.pluginDriver ?? environment.config)?.pluginKey;
   const targets = typeof key === "string" ? preferences?.[key] : undefined;
   if (!Array.isArray(targets)) return environment.id;
-  const first = targets.find(target => target.loginAdapters.includes(adapter));
-  if (!first) return null;
-  return targets.some(target => target.driverKey === first.driverKey && target.environmentId === environment.id)
-    ? environment.id : first.environmentId;
+  const choices = pluginLoginChoices(targets, adapter, computerEnvironmentId);
+  return choices.has(environment.id) ? environment.id : choices.values().next().value ?? null;
 }
 
 export function environmentLoginRequiresAgent(environment: { driver: string; config?: Record<string, unknown> | null; pluginDriver?: Environment["pluginDriver"] } | null | undefined, capabilities?: EnvironmentCapabilities | null): boolean {

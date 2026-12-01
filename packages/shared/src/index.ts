@@ -2858,6 +2858,7 @@ export {
   environmentSupportsLoginPty,
   environmentLoginRequiresAgent,
   preferredLoginEnvironmentId,
+  pluginLoginChoices,
   type PluginLoginTarget,
   getAdapterEnvironmentSupport,
   isEnvironmentDriverSupportedForAdapter,

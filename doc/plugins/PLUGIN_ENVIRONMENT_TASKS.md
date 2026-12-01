@@ -649,7 +649,7 @@ Use distinct keys of its own login-capable environment drivers. Starting a login
 on that plugin selects an active environment available to the company whose
 running driver supports the harness. Within one driver the requested environment
 wins, then environment ID breaks ties. Agentless drivers use no agent disk.
-A driver that requires a computer still needs an eligible agent. An empty
+Core skips computer targets without an eligible agent for the caller. An empty
 selection fails before login starts. Lease acquisition, credential readback,
 and cleanup use the selected environment; a provider failure never starts a
 second login. Task and workspace routing continue to use the task environment.

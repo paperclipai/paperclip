@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   adapterSupportsRemoteManagedEnvironments,
   preferredLoginEnvironmentId,
+  pluginLoginChoices,
   environmentLoginRequiresAgent,
   environmentSupportsLoginPty,
   getEnvironmentCapabilities,
@@ -142,4 +143,19 @@ it("chooses a login environment by plugin, adapter and driver order, preserving 
   expect(preferredLoginEnvironmentId({ ...env, id: "c" }, "codex_local", targets)).toBe("a");
   expect(preferredLoginEnvironmentId(env, "claude_local", targets)).toBeNull();
   expect(preferredLoginEnvironmentId(env, "codex_local", {})).toBe("b");
+});
+
+it("indexes the first usable driver for automatic or direct computer login in one catalog pass", () => {
+  let adapterReads = 0;
+  const targets = Array.from({ length: 2000 }, (_, i) => ({
+    environmentId: String(i), driverKey: i < 1000 ? "computers" : "sandboxes",
+    ...(i < 1000 ? { automaticComputerAvailable: false } : {}),
+    get loginAdapters() { adapterReads++; return ["claude_local"]; },
+  }));
+  const automatic = pluginLoginChoices(targets, "claude_local");
+  expect(automatic.size).toBe(1000);
+  expect(automatic.has("1000")).toBe(true);
+  expect(adapterReads).toBeLessThanOrEqual(targets.length);
+  expect([...pluginLoginChoices(targets, "claude_local", "47")]).toEqual(["47"]);
+  expect(pluginLoginChoices(targets, "claude_local", null)).toEqual(automatic);
 });

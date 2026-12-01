@@ -1,5 +1,5 @@
-import { AI_CONNECTION_CAPABILITIES, adapterLoginCommandKey, preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
-import { useState, type ReactNode } from "react";
+import { AI_CONNECTION_CAPABILITIES, adapterLoginCommandKey, pluginLoginChoices, environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
+import { useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type AiProvider, type AiAuthMethod, type AiConnectionLoginIntent } from "@paperclipai/shared";
 import { AgentProviderConnection } from "@/components/new-agent/AgentProviderConnection";
@@ -83,15 +83,25 @@ function SubscriptionConnectionStep({ defaultAccountDialog, onOtherModels, advan
   }
   const subscriptionAdapter = AI_CONNECTION_CAPABILITIES[provider].methods.subscription?.adapters[0];
   const loginAdapter = subscriptionAdapter && adapterLoginCommandKey(subscriptionAdapter) ? subscriptionAdapter : undefined;
-  const catalog = envs.data ?? [];
-  const loginHost = (env: (typeof catalog)[number] | undefined) => {
-    const id = loginAdapter ? preferredLoginEnvironmentId(env, loginAdapter, caps.data?.pluginLoginTargets) : env?.id;
-    return catalog.find(candidate => candidate.id === id);
-  };
-  const loginEnvironments = catalog.filter(env => env.status === "active" && loginHost(env)?.id === env.id
-    && (env.driver === "local" || (loginAdapter !== undefined && environmentSupportsLoginPty(env, caps.data, loginAdapter))));
-  const requestedEnvironment = catalog.find(env => env.id === environmentId);
-  let environment = loginHost(requestedEnvironment);
+  const { catalog, choices, loginEnvironments } = useMemo(() => {
+    const rows = envs.data ?? [];
+    const catalog = new Map(rows.map(env => [env.id, env]));
+    const choices = new Map(Object.entries(caps.data?.pluginLoginTargets ?? {}).map(([plugin, targets]) =>
+      [plugin, pluginLoginChoices(targets, loginAdapter ?? "")]));
+    const loginEnvironments = rows.filter(env => {
+      if (env.status !== "active") return false;
+      if (env.driver === "local") return true;
+      const key = env.driver === "plugin" && (env.pluginDriver ?? env.config).pluginKey;
+      const preferred = typeof key === "string" ? choices.get(key) : undefined;
+      return Boolean(loginAdapter && (!preferred || preferred.has(env.id)) && environmentSupportsLoginPty(env, caps.data, loginAdapter));
+    });
+    return { catalog, choices, loginEnvironments };
+  }, [envs.data, caps.data, loginAdapter]);
+  const requestedEnvironment = catalog.get(environmentId ?? "");
+  const key = requestedEnvironment?.driver === "plugin" && (requestedEnvironment.pluginDriver ?? requestedEnvironment.config).pluginKey;
+  const preferred = loginAdapter && typeof key === "string" ? choices.get(key) : undefined;
+  let environment = preferred && !preferred.has(environmentId ?? "")
+    ? catalog.get(preferred.values().next().value ?? "") : requestedEnvironment;
   if (!forced.forced && !suppliedEnvironmentId && !chosenEnvironment && environment?.id === requestedEnvironment?.id &&
       !loginEnvironments.some(env => env.id === environmentId)) {
     environment = loginEnvironments[0];
