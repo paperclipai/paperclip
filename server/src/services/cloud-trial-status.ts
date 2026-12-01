@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, ne, notInArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, notInArray, sql } from "drizzle-orm";
 import {
   activityLog,
   agents,
@@ -283,32 +283,25 @@ export async function holdIssueForCloudTrialWorkGate(
     cached?.status === "exhausted" ? "exhausted" : "work_requires_model";
 
   const markerKey = `${companyId}:${issue.id}`;
-  if (!persistedHeldMarkerIds.has(markerKey)) {
-    // Persist the explicit held marker before/independently of in-memory state
-    // so a transient DB write failure is logged and retried on subsequent calls
-    // rather than permanently losing durability across restarts.
-    if (typeof (db as { insert?: unknown }).insert === "function") {
-      try {
-        await db.insert(activityLog).values({
-          companyId,
-          actorType: "system",
-          actorId: "cloud_trial_work_gate",
-          action: CLOUD_TRIAL_ISSUE_HELD_ACTIVITY_ACTION,
-          entityType: "issue",
-          entityId: issue.id,
-          details: {
-            gateReason,
-            assigneeAgentId: issue.assigneeAgentId,
-          },
-        });
-        persistedHeldMarkerIds.add(markerKey);
-      } catch (err) {
-        logger.warn(
-          { err, companyId, issueId: issue.id },
-          "Failed to persist cloud_trial.issue_held marker; keeping in-memory hold and allowing retry",
-        );
-      }
-    }
+  if (
+    !persistedHeldMarkerIds.has(markerKey) &&
+    typeof (db as { insert?: unknown }).insert === "function"
+  ) {
+    // Persist the explicit held marker before marking in-memory so a failed DB
+    // write is never silently swallowed or lost across restarts.
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "system",
+      actorId: "cloud_trial_work_gate",
+      action: CLOUD_TRIAL_ISSUE_HELD_ACTIVITY_ACTION,
+      entityType: "issue",
+      entityId: issue.id,
+      details: {
+        gateReason,
+        assigneeAgentId: issue.assigneeAgentId,
+      },
+    });
+    persistedHeldMarkerIds.add(markerKey);
   }
 
   const { heldIssues, newlyHeld } = keyStore.holdIssue(companyId, issue);
@@ -367,7 +360,7 @@ export async function findHeldTrialIssuesFromDb(
       and(
         eq(activityLog.companyId, issues.companyId),
         eq(activityLog.entityType, "issue"),
-        eq(activityLog.entityId, issues.id),
+        eq(activityLog.entityId, sql`${issues.id}::text`),
         eq(activityLog.action, CLOUD_TRIAL_ISSUE_HELD_ACTIVITY_ACTION),
       ),
     )
