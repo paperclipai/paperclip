@@ -168,7 +168,7 @@ function WaitingChipLink({
         {blocker.title}
       </span>
       {running ? (
-        <span className="ml-0.5 rounded-full bg-blue-500/15 px-1.5 py-0.5 text-(length:--text-nano) font-medium uppercase tracking-wide text-blue-700 dark:bg-blue-400/20 dark:text-blue-200">
+  <span className="ml-0.5 rounded-full bg-blue-500/15 px-1.5 py-0.5 text-(length:--text-nano) font-medium text-blue-700 dark:bg-blue-400/20 dark:text-blue-200">
           running
         </span>
       ) : null}

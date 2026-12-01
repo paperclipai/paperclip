@@ -48,7 +48,7 @@ export function DecisionDateChips({ value, custom, onChange }: DecisionDateChips
         </PopoverTrigger>
         <PopoverContent align="start" className="w-auto space-y-2 p-3">
           <div className="flex flex-col gap-1.5">
-            <label className="text-(length:--text-nano) font-medium uppercase tracking-wide text-muted-foreground">
+  <label className="text-(length:--text-nano) font-medium text-muted-foreground">
               From
             </label>
             <input
@@ -60,7 +60,7 @@ export function DecisionDateChips({ value, custom, onChange }: DecisionDateChips
             />
           </div>
           <div className="flex flex-col gap-1.5">
-            <label className="text-(length:--text-nano) font-medium uppercase tracking-wide text-muted-foreground">
+  <label className="text-(length:--text-nano) font-medium text-muted-foreground">
               To
             </label>
             <input

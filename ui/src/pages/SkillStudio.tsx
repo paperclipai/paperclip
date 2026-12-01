@@ -861,7 +861,7 @@ function StudioLandingSection({
   if (skills.length === 0) return null;
   return (
     <section className="space-y-2">
-      <h2 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+  <h2 className="text-xs font-semibold text-muted-foreground">
         {title}
       </h2>
       <div className="divide-y divide-border overflow-hidden rounded-md border border-border">
@@ -2766,7 +2766,7 @@ function RunTemplateAdvancedPanel({
         ) : (
           <ChevronRight className="h-3.5 w-3.5" />
         )}
-        <span className="font-semibold uppercase tracking-wide">Advanced</span>
+  <span className="font-semibold">Advanced</span>
         <span className="ml-auto truncate">{selectedTemplateName}</span>
       </button>
       {open ? (
@@ -3222,7 +3222,7 @@ function RunDetailView({
         {/* Output snapshot / draft-at-failure */}
         {outputMode === "output" || outputMode === "draft" ? (
           <section className="space-y-2">
-            <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+  <h3 className="mb-1 text-xs font-semibold text-muted-foreground">
               {outputMode === "draft" ? "Draft at failure" : "Output snapshot"}
             </h3>
             <div className="rounded-md border border-border p-3">
@@ -3433,7 +3433,7 @@ function InteractionSection({
 
   return (
     <section>
-      <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+  <h3 className="mb-1 text-xs font-semibold text-muted-foreground">
         Interactions
       </h3>
       <div className="space-y-2">
@@ -3650,7 +3650,7 @@ function PaneScaffold({
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
-        <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+  <span className="text-xs font-semibold text-muted-foreground">
           {title}
         </span>
         {action}

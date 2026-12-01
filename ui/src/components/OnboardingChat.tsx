@@ -290,7 +290,7 @@ export function OnboardingChat({
               <div className="flex items-center gap-1.5 mb-1">
                 <span
                   className={cn(
-                    "text-(length:--text-nano) font-medium uppercase tracking-wide",
+  "text-(length:--text-nano) font-medium",
                     isAgent
                       ? "text-muted-foreground"
                       : "text-foreground/70",
@@ -427,7 +427,7 @@ function WelcomeMessage({
       {showMessage && (
         <div className="rounded-md px-3 py-2 text-sm bg-muted/50 border border-border mr-8 animate-in fade-in duration-300">
           <div className="flex items-center gap-1.5 mb-1">
-            <span className="text-(length:--text-nano) font-medium uppercase tracking-wide text-muted-foreground">
+  <span className="text-(length:--text-nano) font-medium text-muted-foreground">
               {agentName}
             </span>
           </div>

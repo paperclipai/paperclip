@@ -804,7 +804,7 @@ function AttributionAvatar({
             </Avatar>
           )}
           <div className="min-w-0">
-            <div className="text-(length:--text-nano) font-medium uppercase leading-none text-background/70">
+  <div className="text-(length:--text-nano) font-medium leading-none text-background/70">
               {label}
             </div>
             <div className="max-w-48 truncate text-xs font-medium leading-4 text-background">

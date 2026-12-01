@@ -35,13 +35,13 @@ export function IssueGroupHeader({
               className={cn("h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform", !collapsed && "rotate-90")}
             />
           </span>
-          <span className="truncate text-sm font-semibold uppercase tracking-wide">
+  <span className="truncate text-sm font-semibold">
             {label}
           </span>
         </button>
       ) : (
         <div className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate text-sm font-semibold uppercase tracking-wide">
+  <span className="truncate text-sm font-semibold">
             {label}
           </span>
         </div>

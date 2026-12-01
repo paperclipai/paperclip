@@ -775,7 +775,7 @@ function SearchTabContent({
         </div>
         {recentSearches.length > 0 ? (
           <div>
-            <div className="mb-2 text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
+  <div className="mb-2 text-(length:--text-micro) font-semibold text-muted-foreground">
               Recent searches
             </div>
             <ul className="flex flex-col divide-y divide-border rounded-md border border-border">
@@ -899,7 +899,7 @@ function SearchTabContent({
 
   return (
     <div className="flex w-full max-w-(--sz-960px) flex-col px-2 sm:px-4" data-testid="search-results">
-      <div className="flex items-center justify-between py-2 text-(length:--text-micro) uppercase tracking-wide text-muted-foreground">
+  <div className="flex items-center justify-between py-2 text-(length:--text-micro) text-muted-foreground">
         <span>
           {allMatchTotal > totalResults
             ? `${totalResults} of ${allMatchTotal} results`

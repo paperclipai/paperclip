@@ -32,7 +32,6 @@ import { ActiveAgentsPanel } from "../components/ActiveAgentsPanel";
 import { ChartCard, RunActivityChart, PriorityChart, IssueStatusChart, SuccessRateChart } from "../components/ActivityCharts";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
-import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { InlineBanner } from "../components/InlineBanner";
 import type { Agent, CompactIssue, Issue, IssueSummary } from "@paperclipai/shared";
@@ -336,7 +335,7 @@ export function Dashboard() {
     pausedBanner?.kind === "imported" ? pausedBanner.pausedImportedAgentIds.length : 0;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-8">
       {pausedBanner?.kind === "imported" ? (
         <InlineBanner
           tone="warning"
@@ -371,16 +370,16 @@ export function Dashboard() {
       ) : null}
 
       {hasNoAgents && (
-        <div className="flex items-center justify-between gap-3 rounded-md border border-amber-300 bg-amber-50 px-4 py-3 dark:border-amber-500/25 dark:bg-amber-950/60">
+        <div className="flex min-h-12 items-center justify-between gap-3 border-y border-border py-2">
           <div className="flex items-center gap-2.5">
-            <Bot className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
-            <p className="text-sm text-amber-900 dark:text-amber-100">
+            <Bot className="h-4 w-4 text-(--rf-held) shrink-0" aria-hidden="true" />
+            <p className="text-sm text-foreground">
               You have no agents.
             </p>
           </div>
           <button
             onClick={() => openOnboarding({ initialStep: 3, companyId: selectedCompanyId! })}
-            className="text-sm font-medium text-amber-700 hover:text-amber-900 dark:text-amber-300 dark:hover:text-amber-100 underline underline-offset-2 shrink-0"
+            className="inline-flex h-10 shrink-0 items-center rounded-lg border border-input px-3 text-sm font-medium text-foreground transition-colors hover:bg-accent"
           >
             Create one here
           </button>
@@ -392,30 +391,30 @@ export function Dashboard() {
       {data && (
         <>
           {data.budgets.activeIncidents > 0 ? (
-            <div className="flex items-start justify-between gap-3 rounded-xl border border-red-500/20 bg-(image:--gradient-extract-1) px-4 py-3">
+            <div className="flex min-h-12 items-start justify-between gap-3 border-y border-border py-3">
               <div className="flex items-start gap-2.5">
-                <PauseCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-700 dark:text-red-300" />
+                <PauseCircle className="mt-0.5 h-4 w-4 shrink-0 text-(--rf-failed)" aria-hidden="true" />
                 <div>
-                  <p className="text-sm font-medium text-red-950 dark:text-red-50">
+                  <p className="text-sm font-medium text-foreground">
                     {data.budgets.activeIncidents} active budget incident{data.budgets.activeIncidents === 1 ? "" : "s"}
                   </p>
-                  <p className="text-xs text-red-900/70 dark:text-red-100/70">
+                  <p className="text-xs tabular-nums text-muted-foreground">
                     {data.budgets.pausedAgents} agents paused · {data.budgets.pausedProjects} projects paused · {data.budgets.pendingApprovals} pending budget approvals
                   </p>
                 </div>
               </div>
-              <Link to="/costs" className="text-sm underline underline-offset-2 text-red-900 dark:text-red-100">
+              <Link to="/costs" className="inline-flex h-10 shrink-0 items-center rounded-lg border border-input px-3 text-sm font-medium text-foreground no-underline transition-colors hover:bg-accent">
                 Open budgets
               </Link>
             </div>
           ) : null}
 
-          <div className={cn("grid auto-rows-fr grid-cols-2 items-stretch xl:grid-cols-4", designSandbox ? "gap-4" : "gap-1 sm:gap-2")}>
+          <div className={cn("grid auto-rows-fr grid-cols-2 items-stretch xl:grid-cols-4", designSandbox ? "gap-4" : "gap-0 divide-x divide-border border-y border-border")}>
             <MetricCard
               appearance={designSandbox ? "card" : "plain"}
               icon={Bot}
               value={data.agents.active + data.agents.running + data.agents.paused + data.agents.error}
-              label="Agents Enabled"
+              label="Agents enabled"
               to="/agents"
               description={
                 <span>
@@ -429,7 +428,7 @@ export function Dashboard() {
               appearance={designSandbox ? "card" : "plain"}
               icon={CircleDot}
               value={data.tasks.inProgress}
-              label="Tasks In Progress"
+              label="Tasks in progress"
               to="/issues"
               description={
                 <span>
@@ -442,7 +441,7 @@ export function Dashboard() {
               appearance={designSandbox ? "card" : "plain"}
               icon={DollarSign}
               value={formatCents(data.costs.monthSpendCents)}
-              label="Month Spend"
+              label="Month spend"
               to="/costs"
               description={
                 <span>
@@ -456,7 +455,7 @@ export function Dashboard() {
               appearance={designSandbox ? "card" : "plain"}
               icon={ShieldCheck}
               value={data.pendingApprovals + data.budgets.pendingApprovals}
-              label="Pending Approvals"
+              label="Pending approvals"
               to="/approvals"
               description={
                 <span>
@@ -471,19 +470,19 @@ export function Dashboard() {
           <SmokeLabDashboardCard companyId={selectedCompanyId!} />
 
           <div className={cn("grid grid-cols-1 gap-4 sm:grid-cols-2", SHOW_TASK_PRIORITY_UI ? "lg:grid-cols-4" : "lg:grid-cols-3")}>
-            <ChartCard title="Run Activity" subtitle="Last 14 days">
+            <ChartCard title="Run activity" subtitle="Last 14 days">
               <RunActivityChart activity={data.runActivity} />
             </ChartCard>
-            {/* PAP-411: "Tasks by Priority" chart hidden behind SHOW_TASK_PRIORITY_UI. */}
+            {/* PAP-411: "Tasks by priority" chart hidden behind SHOW_TASK_PRIORITY_UI. */}
             {SHOW_TASK_PRIORITY_UI && (
-              <ChartCard title="Tasks by Priority" subtitle="Last 14 days">
+              <ChartCard title="Tasks by priority" subtitle="Last 14 days">
                 <PriorityChart issues={issues ?? []} />
               </ChartCard>
             )}
-            <ChartCard title="Tasks by Status" subtitle="Last 14 days">
+            <ChartCard title="Tasks by status" subtitle="Last 14 days">
               <IssueStatusChart issues={issues ?? []} />
             </ChartCard>
-            <ChartCard title="Success Rate" subtitle="Last 14 days">
+            <ChartCard title="Success rate" subtitle="Last 14 days">
               <SuccessRateChart activity={data.runActivity} />
             </ChartCard>
           </div>
@@ -496,14 +495,14 @@ export function Dashboard() {
             itemClassName="rounded-lg border bg-card p-4 shadow-sm"
           />
 
-          <div className="grid md:grid-cols-2 gap-4">
+          <div className="grid md:grid-cols-2 gap-8">
             {/* Recent Activity */}
             {recentActivity.length > 0 && (
               <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide mb-3">
-                  Recent Activity
+                <h3 className="border-b border-border pb-3 text-sm font-semibold text-foreground">
+                  Recent activity
                 </h3>
-                <Card className="@container block py-0 divide-y divide-border overflow-hidden">
+                <div className="@container divide-y divide-border">
                   {designSandbox ? <ActivityList events={recentActivity} agentMap={agentMap} userProfileMap={userProfileMap} entityNameMap={entityNameMap} entityTitleMap={entityTitleMap} rowClassName={event => animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined} /> : recentActivity.map((event) => (
                     <ActivityRow
                       key={event.id}
@@ -515,23 +514,23 @@ export function Dashboard() {
                       className={animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined}
                     />
                   ))}
-                </Card>
+                </div>
               </div>
             )}
 
             {/* Recent Tasks */}
             <div className="min-w-0">
-              <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide mb-3">
-                Recent Tasks
+              <h3 className="border-b border-border pb-3 text-sm font-semibold text-foreground">
+                Recent tasks
               </h3>
               {recentIssues.length === 0 ? (
-                <Card className="block p-4">
+                <div className="py-3">
                   <p className="text-sm text-muted-foreground">No tasks yet.</p>
-                </Card>
+                </div>
               ) : (
-                designSandbox ? <Card className="block overflow-hidden py-0">
+                designSandbox ? <div>
                   <TaskSummaryList issues={recentIssues.slice(0, 10)} />
-                </Card> : <Card className="@container block py-0 divide-y divide-border overflow-hidden">
+                </div> : <div className="@container divide-y divide-border">
                   {recentIssues.slice(0, 10).map((issue) => (
                     <Link
                       key={issue.id}
@@ -568,7 +567,7 @@ export function Dashboard() {
                       </div>
                     </Link>
                   ))}
-                </Card>
+                </div>
               )}
             </div>
           </div>

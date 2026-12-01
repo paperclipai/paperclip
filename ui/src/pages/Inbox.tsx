@@ -3341,7 +3341,7 @@ function StreamlinedInbox({
                         className="flex items-center gap-3 border-y border-border/70 bg-muted/30 px-4 py-2"
                       >
                         <div className="h-px flex-1 bg-border/80" />
-                        <span className="shrink-0 text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
+  <span className="shrink-0 text-(length:--text-micro) font-semibold text-muted-foreground">
                           {group.searchSection === "archived" ? "Archived" : "Other results"}
                         </span>
                         <div className="h-px flex-1 bg-border/80" />
@@ -3434,7 +3434,7 @@ function StreamlinedInbox({
                         >
                           <span className="h-px min-w-0 flex-1 bg-border/80" aria-hidden="true" data-date-group-rule="" />
                           <span
-                            className="shrink-0 text-(length:--text-nano) font-medium uppercase tracking-wider text-muted-foreground/70"
+  className="shrink-0 text-(length:--text-nano) font-medium text-muted-foreground/70"
                             data-date-group-label=""
                           >
                             {dateGroupLabel}
@@ -3447,7 +3447,7 @@ function StreamlinedInbox({
                         <div key={`earlier-divider-${group.key}-${index}`} className="my-2 flex items-center gap-3 px-4">
                           <div className="flex-1 border-t border-border" />
                           <span
-                            className="shrink-0 text-(length:--text-micro) font-medium uppercase tracking-wider text-muted-foreground/70"
+  className="shrink-0 text-(length:--text-micro) font-medium text-muted-foreground/70"
                             data-date-group-label=""
                           >
                             Earlier
@@ -3664,7 +3664,7 @@ function StreamlinedInbox({
         <>
           {showSeparatorBefore("alerts") && <Separator />}
           <div>
-            <h3 className="mb-3 text-sm font-semibold uppercase tracking-wide text-muted-foreground">
+  <h3 className="mb-3 text-sm font-semibold text-muted-foreground">
               Alerts
             </h3>
             <div className="divide-y divide-border border border-border">

@@ -295,7 +295,7 @@ export function SnoozeSubmenu({ onSnooze, label = "Snooze for me" }: { onSnooze:
           onKeyDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
         >
-          <span className="text-(length:--text-nano) font-medium uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <span className="text-(length:--text-nano) font-medium text-muted-foreground">
             Custom
           </span>
           <input

@@ -330,7 +330,7 @@ function IssueDateSeparator({ label }: { label: string }) {
       data-issues-date-separator=""
     >
       <div className="h-px flex-1 bg-border" />
-      <span className="text-(length:--text-nano) font-medium uppercase tracking-wider text-muted-foreground">
+  <span className="text-(length:--text-nano) font-medium text-muted-foreground">
         {label}
       </span>
       <div className="h-px flex-1 bg-border" />

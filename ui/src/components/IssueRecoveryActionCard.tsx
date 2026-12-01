@@ -430,7 +430,7 @@ function BranchFacet({
   const shortSha = formatShortSha(sha);
   return (
     <div className="min-w-0 rounded-md border border-border/70 bg-background/60 px-2.5 py-2">
-      <div className="text-(length:--text-nano) font-medium uppercase tracking-(--tracking-label) text-muted-foreground">
+  <div className="text-(length:--text-nano) font-medium text-muted-foreground">
         {label}
       </div>
       <div className="mt-1 flex items-center gap-1.5">
@@ -465,13 +465,13 @@ function DivergenceDiagnosis({
       )}
     >
       <div className="flex flex-wrap items-center gap-2">
-        <span className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <span className="text-(length:--text-micro) font-semibold text-muted-foreground">
           Divergence diagnosis
         </span>
         <Badge variant="outline"
           data-testid="recovery-ancestry-verdict"
           className={cn(
-            "text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-label)",
+  "text-(length:--text-nano) font-semibold",
             badge.className,
           )}
         >
@@ -564,7 +564,7 @@ function BreakGlassOverride({
         <div className="space-y-1">
           <div
             id="recovery-breakglass-title"
-            className="flex items-center gap-1.5 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-red-700 dark:text-red-300"
+  className="flex items-center gap-1.5 text-(length:--text-micro) font-semibold text-red-700 dark:text-red-300"
           >
             <OctagonAlert className="h-3.5 w-3.5" aria-hidden />
             Break-glass reconciliation
@@ -701,7 +701,7 @@ function RepairWorkspace({
         <div className="space-y-1">
           <div
             id="recovery-repair-title"
-            className="flex items-center gap-1.5 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-sky-700 dark:text-sky-300"
+  className="flex items-center gap-1.5 text-(length:--text-micro) font-semibold text-sky-700 dark:text-sky-300"
           >
             <Wrench className="h-3.5 w-3.5" aria-hidden />
             Repair workspace
@@ -821,7 +821,7 @@ function MetadataRow({
 }) {
   return (
     <div className="grid grid-cols-(--gtc-8) gap-x-3 gap-y-0 px-3 py-1.5 text-xs sm:px-4">
-      <dt className="truncate text-(length:--text-micro) font-medium uppercase tracking-(--tracking-label) text-muted-foreground">
+  <dt className="truncate text-(length:--text-micro) font-medium text-muted-foreground">
         {label}
       </dt>
       <dd className="min-w-0 break-words text-foreground/90">{children}</dd>
@@ -1154,7 +1154,7 @@ export function IssueRecoveryActionCard({
           <ToneIcon className={cn("h-4 w-4", tone.iconClass)} />
         </span>
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow)">
+  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-(length:--text-micro) font-semibold">
             <span className={tone.labelClass}>{tone.label}</span>
             <span className="text-muted-foreground/60" aria-hidden>·</span>
             <code className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-(length:--text-micro) tracking-normal text-muted-foreground">
@@ -1367,7 +1367,7 @@ export function IssueRecoveryActionCard({
                 sideOffset={6}
                 className="w-72 p-1.5"
               >
-                <div className="px-2 py-1 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <div className="px-2 py-1 text-(length:--text-micro) font-semibold text-muted-foreground">
                   Resolve recovery
                 </div>
                 <div className="flex flex-col">
@@ -1436,7 +1436,7 @@ export function IssueRecoveryActionCard({
                   {reissueRecommended ? (
                     <span
                       data-testid="recovery-reissue-recommended"
-                      className="ml-1 rounded-sm bg-background/25 px-1.5 py-0.5 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-label)"
+  className="ml-1 rounded-sm bg-background/25 px-1.5 py-0.5 text-(length:--text-nano) font-semibold"
                     >
                       Recommended
                     </span>
@@ -1445,7 +1445,7 @@ export function IssueRecoveryActionCard({
               </PopoverTrigger>
               <PopoverContent align="start" sideOffset={6} className="w-80 space-y-3 p-3">
                 <div className="space-y-1">
-                  <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <div className="text-(length:--text-micro) font-semibold text-muted-foreground">
                     Re-issue on isolated workspace
                   </div>
                   <p className="text-xs leading-5 text-muted-foreground">

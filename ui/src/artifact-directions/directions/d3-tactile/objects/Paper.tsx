@@ -152,7 +152,7 @@ export function ExtTab({
  */
 export function Stamp({ children }: { children: ReactNode }) {
   return (
-    <span className="absolute bottom-(--tac-stamp-rise) right-(--tac-page-pad) block rotate-(--tac-stamp-tilt) rounded-(--tac-tab-r) border-(length:--tac-stamp-edge) border-(--tac-stamp) px-(--tac-tab-px) py-(--tac-tab-py) font-mono text-(length:--tac-type-tab) font-bold uppercase leading-none tracking-wide text-(--tac-stamp)">
+  <span className="absolute bottom-(--tac-stamp-rise) right-(--tac-page-pad) block rotate-(--tac-stamp-tilt) rounded-(--tac-tab-r) border-(length:--tac-stamp-edge) border-(--tac-stamp) px-(--tac-tab-px) py-(--tac-tab-py) font-mono text-(length:--tac-type-tab) font-bold leading-none text-(--tac-stamp)">
       {children}
     </span>
   );

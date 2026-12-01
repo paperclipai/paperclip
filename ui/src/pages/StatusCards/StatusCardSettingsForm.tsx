@@ -125,7 +125,7 @@ export function StatusCardSettingsForm({
             selected={policy.mode === "manual"}
             title="Manual only — updates when I press refresh"
             badge={
-              <span className="ml-auto rounded-full bg-muted px-2 py-0.5 text-(length:--text-nano) font-medium uppercase tracking-wide text-muted-foreground">
+  <span className="ml-auto rounded-full bg-muted px-2 py-0.5 text-(length:--text-nano) font-medium text-muted-foreground">
                 Default
               </span>
             }

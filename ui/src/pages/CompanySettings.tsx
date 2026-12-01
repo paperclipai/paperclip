@@ -272,7 +272,7 @@ export function CompanySettings() {
 
       {/* General */}
       <div className="max-w-2xl space-y-4">
-        <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+  <div className="text-xs font-medium text-muted-foreground">
           General
         </div>
         <div className="space-y-3">
@@ -307,7 +307,7 @@ export function CompanySettings() {
 
       {/* Appearance */}
       <div className="max-w-2xl space-y-4">
-        <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+  <div className="text-xs font-medium text-muted-foreground">
           Appearance
         </div>
         <div className="space-y-3">
@@ -386,7 +386,7 @@ export function CompanySettings() {
 
       {/* Hiring */}
       <div className="max-w-2xl space-y-4" data-testid="company-settings-team-section">
-        <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+  <div className="text-xs font-medium text-muted-foreground">
           Hiring
         </div>
         <div>
@@ -403,7 +403,7 @@ export function CompanySettings() {
       {/* Decisions */}
       <div className="max-w-2xl space-y-4" data-testid="company-settings-decisions-section">
         <div className="space-y-1">
-          <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+  <div className="text-xs font-medium text-muted-foreground">
             Decisions
           </div>
           <p className="text-xs text-muted-foreground">
@@ -457,7 +457,7 @@ export function CompanySettings() {
 
       {/* Danger Zone */}
       <div className="space-y-4">
-        <div className="text-xs font-medium text-destructive uppercase tracking-wide">
+  <div className="text-xs font-medium text-destructive">
           Danger Zone
         </div>
         <div className="space-y-3 bg-destructive/5 px-4 py-4">

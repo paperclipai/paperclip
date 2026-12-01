@@ -65,7 +65,7 @@ export function IssueFieldChangeReceipt({
                 {/* Long text is stored as a preview, so the receipt says so
                     rather than implying the whole value is shown. */}
                 {row.truncated ? (
-                  <span className="text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <span className="text-(length:--text-nano) text-muted-foreground">
                     preview
                   </span>
                 ) : null}

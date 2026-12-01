@@ -114,7 +114,7 @@ function formatTimestamp(ts: string) {
 function MetadataRow({ row, tone }: { row: SystemNoticeMetadataRow; tone: ToneTokens }) {
   return (
     <div className="grid grid-cols-(--gtc-8) gap-x-3 gap-y-0.5 px-3 py-1.5 text-xs">
-      <div className="truncate text-(length:--text-micro) font-medium uppercase tracking-(--tracking-label) text-muted-foreground">
+  <div className="truncate text-(length:--text-micro) font-medium text-muted-foreground">
         {row.label}
       </div>
       <div className="min-w-0 break-words text-foreground/90">
@@ -223,7 +223,7 @@ export function SystemNoticeMetadataSections({
       {sections.map((section, sectionIdx) => (
         <div key={sectionIdx} className="py-1.5 first:pt-2 last:pb-2">
           {section.title ? (
-            <div className="px-3 pb-1 pt-0.5 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="px-3 pb-1 pt-0.5 text-(length:--text-nano) font-semibold text-muted-foreground">
               {section.title}
             </div>
           ) : null}
@@ -284,7 +284,7 @@ export function SystemNotice({
           <ToneIcon className={cn("h-4 w-4", tokens.iconClass)} />
         </span>
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow)">
+  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-(length:--text-micro) font-semibold">
             <span className={tokens.label}>{resolvedLabel}</span>
             {source ? (
               <>
@@ -321,7 +321,7 @@ export function SystemNotice({
             aria-expanded={open}
             aria-controls={detailsId}
             className={cn(
-              "ml-1 inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-transparent px-2 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-eyebrow) text-muted-foreground transition-(--tp-background-color-border-color-color)",
+  "ml-1 inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-transparent px-2 text-(length:--text-micro) font-medium text-muted-foreground transition-(--tp-background-color-border-color-color)",
               "hover:border-border/70 hover:bg-background/70 hover:text-foreground",
               "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
             )}

@@ -437,7 +437,7 @@ export function AgentSecretAccessEditor({
       {/* Pending binding proposals targeting this agent (PAP-14731). */}
       {bindingProposals.length > 0 && onApproveProposal && onRejectProposal ? (
         <div className="space-y-2">
-          <div className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) font-medium text-muted-foreground">
             Proposed access
           </div>
           {bindingProposals.map((proposal) => {
@@ -479,7 +479,7 @@ export function AgentSecretAccessEditor({
       {/* Editable API-access grants (access.<ALIAS>). */}
       <div className="space-y-2">
         <div className="space-y-1">
-          <div className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) font-medium text-muted-foreground">
             API access (no env var)
           </div>
           <p className="text-(length:--text-micro) text-muted-foreground">

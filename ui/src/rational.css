@@ -1,0 +1,162 @@
+/*
+ * Rational Functionalism — the token floor for Paperclip.
+ *
+ * Doctrine (Veto House Style, "Rational Functionalism"):
+ *   - Start from the operator's task. Hierarchy comes from structure, type
+ *     weight and spacing, never from decoration.
+ *   - Colour carries meaning only, one meaning per hue:
+ *       held   (amber)  waits on a human: review, approval, decision
+ *       live   (blue)   an agent is speaking or working right now
+ *       done   (green)  finished, and nothing else
+ *       failed (red)    blocked, errored or failed
+ *     Everything else is grey. "To do" is not a warning, so it is grey.
+ *   - Three ink steps. The third (ink-3) is for non-essential text only.
+ *   - Hairlines at 6-12% instead of boxes; no cards in cards.
+ *   - Radius 8 / 12 / 16. 40px hit areas. Visible focus.
+ *   - One easing curve: cubic-bezier(0.16, 1, 0.3, 1). Hover 150ms,
+ *     reveals 300-550ms. Motion follows input, never performs.
+ *   - Machine values (ids, durations, counts in tables) use mono and
+ *     tabular figures.
+ *
+ * Source of truth for the screens: Wonder, file "Tuolomne", page "Paperclip".
+ *
+ * This layer sits on top of the semantic tokens in index.css. It uses
+ * `html:root` and `html.dark` so it wins over the base `:root` / `.dark`
+ * blocks without reordering them. Remove the import in index.css to roll
+ * the whole look back.
+ */
+
+html:root {
+  /* Raw floor (light) */
+  --rf-bg: #fafafa;
+  --rf-panel: #ffffff;
+  --rf-raised: #f1f1f2;
+  --rf-hairline: rgb(0 0 0 / 0.08);
+  --rf-hairline-strong: rgb(0 0 0 / 0.14);
+  --rf-ink-1: #18181b;
+  --rf-ink-2: #52525b;
+  --rf-ink-3: #71717a;
+  --rf-held: #b45309;
+  --rf-live: #2563eb;
+  --rf-done: #15803d;
+  --rf-failed: #dc2626;
+  --rf-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --rf-hover-ms: 150ms;
+  --rf-reveal-ms: 350ms;
+}
+
+html.dark {
+  /* Raw floor (dark) — the doctrine's reference values */
+  --rf-bg: #080808;
+  --rf-panel: #0f0f10;
+  --rf-raised: #161618;
+  --rf-hairline: rgb(255 255 255 / 0.07);
+  --rf-hairline-strong: rgb(255 255 255 / 0.12);
+  --rf-ink-1: #f4f4f5;
+  --rf-ink-2: #a1a1aa;
+  --rf-ink-3: #71717a;
+  --rf-held: #ffb547;
+  --rf-live: #6ea8ff;
+  --rf-done: #4ade80;
+  --rf-failed: #f87171;
+}
+
+/* Semantic mapping — both themes read the raw floor above. The coordinator
+   workspace (the current shell) re-declares its own palette on its root
+   element, so it is named here too, one notch more specific than its rules. */
+html:root,
+html.dark,
+html .coordinator-workspace,
+html.dark .coordinator-workspace {
+  --task-list-surface: var(--rf-bg);
+  --design-sidebar-surface: var(--rf-panel);
+  --design-sidebar-border: var(--rf-hairline);
+  --design-sidebar-item-highlight: var(--rf-raised);
+  --bubble-human-bg: var(--rf-raised);
+  --bubble-human-fg: var(--rf-ink-1);
+  --background: var(--rf-bg);
+  --background-alt: var(--rf-panel);
+  --foreground: var(--rf-ink-1);
+  --card: var(--rf-panel);
+  --card-foreground: var(--rf-ink-1);
+  --popover: var(--rf-panel);
+  --popover-foreground: var(--rf-ink-1);
+  --primary: var(--rf-ink-1);
+  --primary-foreground: var(--rf-bg);
+  --secondary: var(--rf-raised);
+  --secondary-foreground: var(--rf-ink-1);
+  --muted: var(--rf-raised);
+  --muted-highlight: var(--rf-raised);
+  --muted-foreground: var(--rf-ink-2);
+  --accent: var(--rf-raised);
+  --accent-foreground: var(--rf-ink-1);
+  --destructive: var(--rf-failed);
+  --border: var(--rf-hairline);
+  --input: var(--rf-hairline-strong);
+  --ring: var(--rf-ink-2);
+  --focus-ring-halo: color-mix(in srgb, var(--rf-ink-1) 18%, transparent);
+
+  --sidebar: var(--rf-panel);
+  --primary-sidebar-background: var(--rf-panel);
+  --sidebar-foreground: var(--rf-ink-1);
+  --sidebar-primary: var(--rf-ink-1);
+  --sidebar-primary-foreground: var(--rf-bg);
+  --sidebar-accent: var(--rf-raised);
+  --sidebar-accent-foreground: var(--rf-ink-1);
+  --sidebar-border: var(--rf-hairline);
+  --sidebar-ring: var(--rf-ink-2);
+  --side-panel-bg: var(--rf-bg);
+  --side-panel-fg: var(--rf-ink-1);
+  --streamlined-task-detail-bg: var(--rf-bg);
+  --bubble-agent: var(--rf-panel);
+
+  /* Charts: greys for volume, meaning hues only where a series means something. */
+  --chart-1: var(--rf-ink-2);
+  --chart-2: var(--rf-ink-3);
+  --chart-3: var(--rf-hairline-strong);
+  --chart-4: var(--rf-live);
+  --chart-5: var(--rf-failed);
+
+  /* Status — one meaning per hue. */
+  --status-task-backlog: var(--rf-ink-3);
+  --status-task-todo: var(--rf-ink-2);
+  --status-task-in_progress: var(--rf-live);
+  --status-task-in_review: var(--rf-held);
+  --status-task-done: var(--rf-done);
+  --status-task-blocked: var(--rf-failed);
+  --status-task-cancelled: var(--rf-ink-3);
+  --status-task-icon-backlog: var(--rf-ink-3);
+  --status-task-icon-todo: var(--rf-ink-2);
+  --status-task-icon-in_progress: var(--rf-live);
+  --status-task-icon-in_review: var(--rf-held);
+  --status-task-icon-done: var(--rf-done);
+  --status-task-icon-blocked: var(--rf-failed);
+  --status-task-icon-cancelled: var(--rf-ink-3);
+  --status-agent-idle: var(--rf-ink-3);
+  --status-agent-running: var(--rf-live);
+  --status-agent-paused: var(--rf-held);
+  --status-agent-error: var(--rf-failed);
+
+  /* One easing curve for everything that moves. */
+  --motion-ease-standard: var(--rf-ease);
+  --motion-ease-out-expo: var(--rf-ease);
+  --default-transition-timing-function: var(--rf-ease);
+  --default-transition-duration: var(--rf-hover-ms);
+}
+
+/* Machine values line up. */
+html body {
+  font-variant-numeric: tabular-nums;
+  background-color: var(--background);
+  color: var(--foreground);
+}
+
+/* Motion under input only. */
+@media (prefers-reduced-motion: reduce) {
+  html *,
+  html *::before,
+  html *::after {
+    animation-duration: 1ms !important;
+    transition-duration: 1ms !important;
+  }
+}

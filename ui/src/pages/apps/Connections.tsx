@@ -408,7 +408,7 @@ export function Connections() {
           <div className={cn("max-w-full overflow-x-auto rounded-lg border border-border", ANALYTICS_MASK_CLASS)}>
             <table className="w-full text-sm">
               <thead>
-                <tr className="border-b border-border bg-muted/40 text-left text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
+  <tr className="border-b border-border bg-muted/40 text-left text-(length:--text-micro) font-semibold text-muted-foreground">
                   <th className="px-4 py-2.5">Connection</th>
                   <th className="px-4 py-2.5">Type</th>
                   <th className="px-4 py-2.5">Connected by</th>

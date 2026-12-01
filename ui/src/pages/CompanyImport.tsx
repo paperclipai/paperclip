@@ -179,7 +179,7 @@ function renderImportFileExtra(node: FileTreeNode, checked: boolean, renameMap: 
   const renamedTo = node.kind === "dir" ? renameMap.get(node.path) : undefined;
   const actionBadge = node.action ? (
     <Badge variant="outline" className={cn(
-      "text-(length:--text-nano) uppercase tracking-wide",
+  "text-(length:--text-nano)",
       ACTION_COLORS[node.action] ?? ACTION_COLORS.skip,
     )}>
       {checked ? node.action : "skip"}
@@ -257,7 +257,7 @@ function ImportPreviewPane({
           </div>
           {action && (
             <Badge variant="outline" className={cn(
-              "uppercase tracking-wide",
+"",
               actionColor,
             )}>
               {action}
@@ -497,7 +497,7 @@ function ConflictResolutionList({
                 </button>
 
                 <Badge variant="outline" className={cn(
-                  "text-(length:--text-nano) uppercase tracking-wide",
+  "text-(length:--text-nano)",
                   isSkipped
                     ? "text-muted-foreground border-border"
                     : isConfirmed
@@ -695,7 +695,7 @@ function AdapterPickerList({
               <div key={agent.slug}>
                 <div className="flex items-center gap-3 px-4 py-2.5 text-sm">
                   <Badge variant="outline" className={cn(
-                    "text-(length:--text-nano) uppercase tracking-wide",
+  "text-(length:--text-nano)",
                     "text-blue-500 border-blue-500/30",
                   )}>
                     agent
@@ -1950,7 +1950,7 @@ export function CompanyImport() {
                       className="accent-foreground"
                     />
                     <Badge variant="outline" className={cn(
-                      "text-(length:--text-nano) uppercase tracking-wide",
+  "text-(length:--text-nano)",
                       item.kind === "agent"
                         ? "text-blue-500 border-blue-500/30"
                         : "text-purple-500 border-purple-500/30",

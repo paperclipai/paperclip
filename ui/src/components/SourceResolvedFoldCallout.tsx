@@ -35,7 +35,7 @@ function MetaRow({
 }) {
   return (
     <div className="grid grid-cols-(--gtc-10) gap-x-3 gap-y-0 py-1 text-xs sm:grid-cols-(--gtc-11)">
-      <dt className="truncate text-(length:--text-micro) font-medium uppercase tracking-(--tracking-label) text-emerald-900/70 dark:text-emerald-200/70">
+  <dt className="truncate text-(length:--text-micro) font-medium text-emerald-900/70 dark:text-emerald-200/70">
         {label}
       </dt>
       <dd className="min-w-0 break-words text-emerald-950 dark:text-emerald-100">{children}</dd>
@@ -80,7 +80,7 @@ export function SourceResolvedFoldCallout({
           <Sparkles className="h-4 w-4 text-emerald-700 dark:text-emerald-300" />
         </span>
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow)">
+  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-(length:--text-micro) font-semibold">
             <span className="text-emerald-900 dark:text-emerald-200">SOURCE-RESOLVED FOLD</span>
             <span className="text-muted-foreground/60" aria-hidden>·</span>
             <span className="font-medium normal-case tracking-normal text-muted-foreground">

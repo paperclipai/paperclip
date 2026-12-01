@@ -626,7 +626,7 @@ function TaskField({
   return (
     <span
       className={cn(
-        "inline-flex items-center rounded-sm border px-2 py-0.5 text-(length:--text-nano) font-medium uppercase tracking-(--tracking-eyebrow)",
+  "inline-flex items-center rounded-sm border px-2 py-0.5 text-(length:--text-nano) font-medium",
         tone === "default"
           ? "border-border/70 bg-transparent text-foreground"
           : "border-border/60 bg-transparent text-muted-foreground",
@@ -725,7 +725,7 @@ function TaskTreeNode({
                   </div>
                 </div>
                 {depth > 0 ? (
-                  <div className="mt-0.5 text-(length:--text-nano) font-medium uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <div className="mt-0.5 text-(length:--text-nano) font-medium text-muted-foreground">
                     Child task
                   </div>
                 ) : null}
@@ -1017,7 +1017,7 @@ function SuggestTasksCard({
 
       {interaction.status === "accepted" ? (
         <div className="rounded-sm border border-emerald-500/60 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-900 dark:text-emerald-100">
-          <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-emerald-700">
+  <div className="text-(length:--text-micro) font-semibold text-emerald-700">
             Resolution summary
           </div>
           <p className="mt-1 leading-6">
@@ -1030,7 +1030,7 @@ function SuggestTasksCard({
 
       {interaction.status === "rejected" ? (
         <div className="rounded-sm border border-rose-500/60 bg-rose-500/10 px-4 py-3 text-sm text-rose-900 dark:text-rose-100">
-          <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-rose-700">
+  <div className="text-(length:--text-micro) font-semibold text-rose-700">
             Rejection reason
           </div>
           <p className={cn(
@@ -1361,7 +1361,7 @@ function AskUserQuestionsCard({
   return (
     <div className="space-y-4">
       {!compact ? <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <Badge variant="outline" className="border-border/70 bg-background/70 px-2.5 py-1 uppercase tracking-(--tracking-eyebrow) text-foreground/70">
+  <Badge variant="outline" className="border-border/70 bg-background/70 px-2.5 py-1 text-foreground/70">
           <MessageSquareQuote className="h-3 w-3" />
           Ask user questions
         </Badge>
@@ -1490,7 +1490,7 @@ function AskUserQuestionsCard({
             >
               <div className="flex items-start justify-between gap-3">
                 <div>
-                  <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <div className="text-(length:--text-micro) font-semibold text-muted-foreground">
                     Question {index + 1}
                   </div>
                   <div
@@ -1703,7 +1703,7 @@ function AskUserQuestionsCard({
 
           {interaction.result?.summaryMarkdown ? (
             <div className="rounded-2xl border border-emerald-300/60 bg-emerald-50/85 p-4">
-              <div className="mb-2 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-emerald-700">
+  <div className="mb-2 text-(length:--text-micro) font-semibold text-emerald-700">
                 Submitted summary
               </div>
               <MarkdownBody externalReferences={externalReferences}>{interaction.result.summaryMarkdown}</MarkdownBody>
@@ -1769,7 +1769,7 @@ function RequestConfirmationTargetChip({
 
   const href = requestConfirmationTargetHref({ interaction, target });
   const className = cn(
-    "inline-flex max-w-full items-center gap-1.5 rounded-sm border px-2 py-0.5 text-(length:--text-nano) font-medium uppercase tracking-(--tracking-eyebrow)",
+  "inline-flex max-w-full items-center gap-1.5 rounded-sm border px-2 py-0.5 text-(length:--text-nano) font-medium",
     tone === "default"
       ? "border-border/70 bg-transparent text-foreground"
       : "border-border/60 bg-transparent text-muted-foreground",
@@ -1816,7 +1816,7 @@ function RequestConfirmationResolution({
             <RequestConfirmationTargetChip interaction={interaction} target={target} />
           </div>
           <div className="rounded-sm border border-amber-500/60 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-100">
-            <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-amber-700">
+  <div className="text-(length:--text-micro) font-semibold text-amber-700">
               Agent resume failed
             </div>
             <p className="mt-1 leading-6">
@@ -1883,7 +1883,7 @@ function RequestConfirmationResolution({
          * generically as "Expired".
          */}
         {expiredByIssueClosed ? null : (
-          <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-amber-700">
+  <div className="text-(length:--text-micro) font-semibold text-amber-700">
             {expiredByComment ? "Expired by comment" : "Expired by target change"}
           </div>
         )}
@@ -2257,19 +2257,19 @@ function SecretProposalDetails({
   return (
     <dl className="grid gap-3 rounded-sm border border-border/70 bg-muted/30 p-3 sm:grid-cols-2">
       <div className="min-w-0 space-y-1">
-        <dt className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <dt className="text-(length:--text-micro) font-semibold text-muted-foreground">
           Source secret
         </dt>
         <dd className="truncate text-sm font-medium text-foreground">{payload.sourceSecretLabel}</dd>
       </div>
       <div className="min-w-0 space-y-1">
-        <dt className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <dt className="text-(length:--text-micro) font-semibold text-muted-foreground">
           Target agent
         </dt>
         <dd className="truncate text-sm font-medium text-foreground">{payload.targetAgentName}</dd>
       </div>
       <div className="min-w-0 space-y-1 sm:col-span-2">
-        <dt className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <dt className="text-(length:--text-micro) font-semibold text-muted-foreground">
           New config path
         </dt>
         <dd className="break-all font-mono text-sm text-foreground">{payload.configPath}</dd>
@@ -2330,7 +2330,7 @@ function SecretProposalResolution({
         <div className="flex items-start gap-2">
           <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <div>
-            <div className="font-semibold uppercase tracking-(--tracking-eyebrow)">
+  <div className="font-semibold">
               FAILED · binding was not created
             </div>
             <p className="mt-1 text-red-900/80 dark:text-red-100/80">
@@ -2340,7 +2340,7 @@ function SecretProposalResolution({
         </div>
         {errorCode ? (
           <div className="rounded-sm border border-red-500/50 bg-background/60 px-3 py-2">
-            <span className="text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow)">
+  <span className="text-(length:--text-nano) font-semibold">
               Error code
             </span>{" "}
             <code className="font-mono text-foreground">{errorCode}</code>
@@ -3352,7 +3352,7 @@ function RequestCheckboxConfirmationResolution({
     const hiddenCount = selectedLabels.length - CHECKBOX_SUMMARY_LABEL_LIMIT;
     const hasHiddenLabels = hiddenCount > 0;
     const chipClassName =
-      "inline-flex items-center rounded-sm border border-border/60 bg-transparent px-2 py-0.5 text-(length:--text-nano) font-medium uppercase tracking-(--tracking-eyebrow) text-muted-foreground";
+  "inline-flex items-center rounded-sm border border-border/60 bg-transparent px-2 py-0.5 text-(length:--text-nano) font-medium text-muted-foreground";
 
     return (
       <div className="space-y-3">
@@ -3787,7 +3787,7 @@ function VerdictConsequenceChip({ verdict }: { verdict: RequestItemVerdictValue 
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1 rounded-sm border px-2 py-0.5 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow)",
+  "inline-flex items-center gap-1 rounded-sm border px-2 py-0.5 text-(length:--text-micro) font-semibold",
         verdictChipClasses(verdict),
       )}
     >
@@ -4174,12 +4174,12 @@ function RequestItemVerdictsCard({
                   {resolved ? (
                     <VerdictConsequenceChip verdict={resolved.verdict} />
                   ) : applying ? (
-                    <span className="inline-flex items-center gap-1.5 rounded-sm border border-border/70 bg-muted/40 px-2 py-0.5 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <span className="inline-flex items-center gap-1.5 rounded-sm border border-border/70 bg-muted/40 px-2 py-0.5 text-(length:--text-micro) font-semibold text-muted-foreground">
                       <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden />
                       Applying…
                     </span>
                   ) : isTerminal ? (
-                    <span className="inline-flex items-center gap-1 rounded-sm border border-border/70 bg-muted/30 px-2 py-0.5 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <span className="inline-flex items-center gap-1 rounded-sm border border-border/70 bg-muted/30 px-2 py-0.5 text-(length:--text-micro) font-semibold text-muted-foreground">
                       <CircleDashed className="h-3.5 w-3.5" aria-hidden />
                       Not decided
                     </span>
@@ -4297,7 +4297,7 @@ function VerdictProgressBadge({
     <div className="flex items-center gap-2">
       {/* Von Restorff accent when a draft reject is missing its reason */}
       {pendingReason ? (
-        <span className="inline-flex items-center gap-1 rounded-sm border border-amber-500/60 bg-amber-500/10 px-1.5 py-0.5 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow) text-amber-900 dark:text-amber-100">
+  <span className="inline-flex items-center gap-1 rounded-sm border border-amber-500/60 bg-amber-500/10 px-1.5 py-0.5 text-(length:--text-nano) font-semibold text-amber-900 dark:text-amber-100">
           <AlertTriangle className="h-3 w-3" aria-hidden />
           Reason needed
         </span>
@@ -4574,7 +4574,7 @@ export function IssueThreadInteractionCard({
               <span
                 data-testid="interaction-status-badge"
                 className={cn(
-                  "inline-flex items-center gap-1 rounded-sm border px-2.5 py-1 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow)",
+  "inline-flex items-center gap-1 rounded-sm border px-2.5 py-1 text-(length:--text-micro) font-semibold",
                   styles.badge,
                 )}
               >

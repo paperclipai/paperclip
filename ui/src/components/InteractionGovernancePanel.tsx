@@ -163,7 +163,7 @@ function GovernanceSelect({
        * self-describing for sighted users, and always carry `aria-label` for
        * screen-reader pairing. WCAG 2.1 SC 1.4.10 (Reflow) — design review R2.
        */}
-      <span className="mb-1 block text-xs font-medium text-muted-foreground uppercase tracking-wide sm:hidden">
+  <span className="mb-1 block text-xs font-medium text-muted-foreground sm:hidden">
         {mobileLabel}
       </span>
       <Select value={value} onValueChange={(v) => onChange(v as GovernanceSelectValue)} disabled={disabled}>
@@ -241,7 +241,7 @@ export function InteractionGovernancePanel({
 }) {
   return (
     <div className="space-y-4" data-testid="company-settings-interaction-governance-section">
-      <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+  <div className="text-xs font-medium text-muted-foreground">
         Interaction governance
       </div>
       <div className="space-y-4">
@@ -264,13 +264,13 @@ export function InteractionGovernancePanel({
          * its own inline label. At `sm`+ it restores the aligned 3-col grid.
          */}
         <div className="grid grid-cols-1 gap-y-4 sm:grid-cols-[1fr_auto_auto] sm:items-center sm:gap-x-4 sm:gap-y-2.5">
-          <div className="hidden text-xs font-medium text-muted-foreground uppercase tracking-wide sm:block">
+  <div className="hidden text-xs font-medium text-muted-foreground sm:block">
             Kind
           </div>
-          <div className="hidden text-xs font-medium text-muted-foreground uppercase tracking-wide sm:block">
+  <div className="hidden text-xs font-medium text-muted-foreground sm:block">
             Default policy
           </div>
-          <div className="hidden text-xs font-medium text-muted-foreground uppercase tracking-wide sm:block">
+  <div className="hidden text-xs font-medium text-muted-foreground sm:block">
             Cap
           </div>
           {ISSUE_THREAD_INTERACTION_KINDS.filter((kind) => kind !== "suggest_routine" && kind !== "propose_responsibility_bar" && kind !== "propose_automation" && kind !== "propose_dashboard_changes").map((kind) => {

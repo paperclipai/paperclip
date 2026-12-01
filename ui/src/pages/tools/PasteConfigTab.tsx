@@ -583,7 +583,7 @@ function ActionGroup({
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between gap-3">
-        <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{title}</div>
+  <div className="text-xs font-semibold text-muted-foreground">{title}</div>
         <div className="flex gap-2">
           <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => onBulk(true)}>
             Turn all on

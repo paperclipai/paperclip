@@ -179,7 +179,7 @@ export function TaskChatLab() {
         <nav className="w-56 shrink-0 overflow-y-auto border-r border-border p-2" aria-label="States">
           {(["live", "tier-b"] as const).map((tier) => (
             <div key={tier} className="mb-3">
-              <p className="mb-1 px-1 text-(length:--text-nano) font-semibold uppercase tracking-wide text-muted-foreground">
+  <p className="mb-1 px-1 text-(length:--text-nano) font-semibold text-muted-foreground">
                 {tier === "live" ? "Live states" : "Tier-B (synthetic)"}
               </p>
               <ul className="flex flex-col gap-0.5">

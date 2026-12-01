@@ -49,7 +49,7 @@ export function AreaHeading({
   const headingId = `area-heading-${area?.id ?? "none"}`;
   return (
     <div className="flex items-center justify-between gap-2">
-      <h3 id={headingId} className="flex min-w-0 items-baseline gap-2 text-sm font-semibold uppercase tracking-wide text-muted-foreground">
+  <h3 id={headingId} className="flex min-w-0 items-baseline gap-2 text-sm font-semibold text-muted-foreground">
         <span className="truncate">{area ? area.title : "Not in an area"}</span>
         <span className="font-normal normal-case tabular-nums tracking-normal">{count}</span>
         {area?.status === "archived" ? (

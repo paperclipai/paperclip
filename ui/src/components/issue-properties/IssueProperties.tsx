@@ -1850,7 +1850,7 @@ export function IssueProperties({
   );
   const showNoAssigneeOption = matchesAssigneeSearch("No assignee", "");
   const sectionHeader = (text: string) => (
-    <div className="px-2 pb-0.5 pt-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+  <div className="px-2 pb-0.5 pt-1.5 text-xs font-semibold text-muted-foreground">
       {text}
     </div>
   );

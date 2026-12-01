@@ -1685,7 +1685,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                                     <div className="flex items-center gap-2">
                                       <Badge
                                         variant="outline"
-                                        className="border-border font-mono text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-muted-foreground"
+  className="border-border font-mono text-(length:--text-nano) text-muted-foreground"
                                       >
                                         {file.documentKey}
                                       </Badge>

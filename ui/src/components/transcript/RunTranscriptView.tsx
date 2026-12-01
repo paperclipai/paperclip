@@ -916,7 +916,7 @@ function TranscriptMessageBlock({
   return (
     <div>
       {!isAssistant && (
-        <div className="mb-1.5 flex items-center gap-2 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="mb-1.5 flex items-center gap-2 text-(length:--text-micro) font-semibold text-muted-foreground">
           <User className={compact ? "h-3.5 w-3.5" : "h-4 w-4"} />
           <span>User</span>
         </div>
@@ -977,7 +977,7 @@ function ToolDecisionBadge({ decision }: { decision: ToolRunDecision | null }) {
   const summary = summarizeToolDecision(decision);
   if (!summary) return null;
   return (
-    <span className={cn("text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow)", summary.className)}>
+  <span className={cn("text-(length:--text-nano) font-semibold", summary.className)}>
       {summary.label}
     </span>
   );
@@ -1002,7 +1002,7 @@ function ToolDecisionDetails({ decision, compact }: { decision: ToolRunDecision 
       compact ? "text-(length:--text-micro)" : "text-xs",
     )}>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        <span className="font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">Decision</span>
+  <span className="font-semibold text-muted-foreground">Decision</span>
         <ToolDecisionBadge decision={decision} />
         {decision.reasonCode && <span className="font-mono text-muted-foreground">{decision.reasonCode}</span>}
       </div>
@@ -1080,10 +1080,10 @@ function TranscriptToolCard({
         )}
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <span className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <span className="text-(length:--text-micro) font-semibold text-muted-foreground">
               {block.name}
             </span>
-            <span className={cn("text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow)", statusTone)}>
+  <span className={cn("text-(length:--text-nano) font-semibold", statusTone)}>
               {statusLabel}
             </span>
             <ToolDecisionBadge decision={decision} />
@@ -1107,7 +1107,7 @@ function TranscriptToolCard({
           <div className={detailsClass}>
             <div className={cn("grid gap-3", compact ? "grid-cols-1" : "lg:grid-cols-2")}>
               <div>
-                <div className="mb-1 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="mb-1 text-(length:--text-nano) font-semibold text-muted-foreground">
                   Input
                 </div>
                 <pre className={cn("overflow-x-auto whitespace-pre-wrap break-words font-mono text-(length:--text-micro) text-foreground/80", ANALYTICS_MASK_CLASS)}>
@@ -1115,7 +1115,7 @@ function TranscriptToolCard({
                 </pre>
               </div>
               <div>
-                <div className="mb-1 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="mb-1 text-(length:--text-nano) font-semibold text-muted-foreground">
                   Result
                 </div>
                 <pre className={cn(ANALYTICS_MASK_CLASS, 
@@ -1208,7 +1208,7 @@ function TranscriptCommandGroup({
           ))}
         </div>
         <div className="min-w-0 flex-1">
-          <div className="text-(length:--text-micro) font-semibold uppercase leading-none tracking-(--tracking-label) text-muted-foreground/70">
+  <div className="text-(length:--text-micro) font-semibold leading-none text-muted-foreground/70">
             {title}
           </div>
           {highlightedDecision && (
@@ -1349,7 +1349,7 @@ function TranscriptToolGroup({
           })}
         </div>
         <div className="min-w-0 flex-1">
-          <div className={cn("font-semibold uppercase leading-none tracking-(--tracking-label)", compact ? "text-(length:--text-nano)" : "text-(length:--text-micro)", "text-muted-foreground/70")}>
+  <div className={cn("font-semibold leading-none", compact ? "text-(length:--text-nano)" : "text-(length:--text-micro)", "text-muted-foreground/70")}>
             {title}
           </div>
           {highlightedDecision && (
@@ -1388,10 +1388,10 @@ function TranscriptToolGroup({
                 )}>
                   <ToolFamilyIcon name={item.name} className="h-3 w-3" />
                 </span>
-                <span className={cn("text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground")}>
+  <span className={cn("text-(length:--text-nano) font-semibold text-muted-foreground")}>
                   {humanizeLabel(item.name)}
                 </span>
-                <span className={cn("text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow)",
+  <span className={cn("text-(length:--text-nano) font-semibold",
                   // Gallery feedback r1: running label uses brand blue, not cyan.
                   item.status === "running" ? runningLabelText
                   : item.status === "error" ? "text-red-700 dark:text-red-300"
@@ -1403,14 +1403,14 @@ function TranscriptToolGroup({
               </div>
               <div className={cn("grid gap-2 pl-7", compact ? "grid-cols-1" : "lg:grid-cols-2")}>
                 <div>
-                  <div className="mb-0.5 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">Input</div>
+  <div className="mb-0.5 text-(length:--text-nano) font-semibold text-muted-foreground">Input</div>
                   <pre className={cn("overflow-x-auto whitespace-pre-wrap break-words font-mono text-(length:--text-micro) text-foreground/80", ANALYTICS_MASK_CLASS)}>
                     {formatToolPayload(item.input) || "<empty>"}
                   </pre>
                 </div>
                 {item.result && (
                   <div>
-                    <div className="mb-0.5 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">Result</div>
+  <div className="mb-0.5 text-(length:--text-nano) font-semibold text-muted-foreground">Result</div>
                     <pre className={cn(ANALYTICS_MASK_CLASS, 
                       "overflow-x-auto whitespace-pre-wrap break-words font-mono text-(length:--text-micro)",
                       item.status === "error" ? "text-red-700 dark:text-red-300" : "text-foreground/80",
@@ -1500,7 +1500,7 @@ function TranscriptEventRow({
             </MarkdownBody>
           ) : (
             <div className={cn("whitespace-pre-wrap break-words", compact ? "text-(length:--text-micro)" : "text-xs")}>
-              <span className="text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-label) text-muted-foreground/70">
+  <span className="text-(length:--text-nano) font-semibold text-muted-foreground/70">
                 {block.label}
               </span>
               {block.text ? <span className="ml-2">{block.text}</span> : null}
@@ -1547,7 +1547,7 @@ function TranscriptDiffGroup({
         onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOpen((v) => !v); } }}
       >
         <GitCompare className={compact ? "h-3.5 w-3.5" : "h-4 w-4"} />
-        <span className={cn("text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-blue-700 dark:text-blue-300")}>
+  <span className={cn("text-(length:--text-micro) font-semibold text-blue-700 dark:text-blue-300")}>
           {shortFile}
         </span>
         {hasChanges && (
@@ -1632,7 +1632,7 @@ function TranscriptStderrGroup({
         onClick={() => setOpen((v) => !v)}
         onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOpen((v) => !v); } }}
       >
-        <span className={cn("text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow)")}>
+  <span className={cn("text-(length:--text-nano) font-semibold")}>
           {block.lines.length} log {block.lines.length === 1 ? "line" : "lines"}
         </span>
         {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
@@ -1669,7 +1669,7 @@ function TranscriptSystemGroup({
         onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOpen((v) => !v); } }}
       >
         <TerminalSquare className="h-3.5 w-3.5 shrink-0" />
-        <span className="text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow)">
+  <span className="text-(length:--text-nano) font-semibold">
           {block.lines.length} system {block.lines.length === 1 ? "message" : "messages"}
         </span>
         {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
@@ -1702,7 +1702,7 @@ function TranscriptStdoutRow({
   return (
     <div>
       <div className="flex items-center gap-2">
-        <span className="text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <span className="text-(length:--text-nano) font-semibold text-muted-foreground">
           stdout
         </span>
         <button
@@ -1832,7 +1832,7 @@ function RawTranscriptView({
             "grid-cols-(--gtc-16)",
           )}
         >
-          <span className="text-(length:--text-nano) uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <span className="text-(length:--text-nano) text-muted-foreground">
             {entry.kind}
           </span>
           <pre className={cn("min-w-0 whitespace-pre-wrap break-words text-foreground/80", ANALYTICS_MASK_CLASS)}>

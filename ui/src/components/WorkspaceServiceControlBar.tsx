@@ -463,7 +463,7 @@ function MultiServiceBar({
               </button>
             </PopoverTrigger>
             <PopoverContent align="end" className="w-96 max-w-(--sz-calc-4) p-0" onOpenAutoFocus={(event) => event.preventDefault()}>
-              <div className="px-4 pb-1 pt-3 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+  <div className="px-4 pb-1 pt-3 text-xs font-medium text-muted-foreground">
                 Services · {services.length}
               </div>
               <div className="divide-y divide-border px-4">

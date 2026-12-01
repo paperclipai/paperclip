@@ -83,13 +83,13 @@ function ResearchDetails({ item }: { item: TaskChatProviderActivityItem }) {
     <div className="flex min-w-0 flex-col gap-2.5">
       {query ? (
         <div className="min-w-0 rounded-sm bg-muted/40 px-2.5 py-2" data-testid="task-chat-research-query">
-          <p className="text-(length:--text-nano) font-medium uppercase tracking-wide text-muted-foreground">Query</p>
+  <p className="text-(length:--text-nano) font-medium text-muted-foreground">Query</p>
           <p className="mt-0.5 min-w-0 break-words font-mono text-(length:--text-micro) text-foreground">{query.value}</p>
         </div>
       ) : null}
       {item.links.length > 0 ? (
         <div className="min-w-0">
-          <p className="mb-1 text-(length:--text-nano) font-medium uppercase tracking-wide text-muted-foreground">
+  <p className="mb-1 text-(length:--text-nano) font-medium text-muted-foreground">
             {item.links.length} {item.links.length === 1 ? "result" : "results"}
           </p>
           <ol className="divide-y divide-border/60" aria-label="Research sources">

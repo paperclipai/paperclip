@@ -70,7 +70,7 @@ const ANIM_OPTIONS: Option<"off" | "on">[] = [
   { value: "on", label: "on", hint: "Hover animations on: MVP V1 artwork rises, stack pages turn (toggle with a)" },
 ];
 
-const TITLE = "font-medium uppercase tracking-(--tracking-label) text-foreground";
+const TITLE = "font-medium text-foreground";
 
 /**
  * Two labelled rows on one grid — "Artifact directions" over "Artifact

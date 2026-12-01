@@ -50,7 +50,7 @@ const GLYPH: Record<FaceSize, string | null> = {
 const LABEL: Record<FaceSize, string> = { xs: "text-xs", sm: "text-xs", lg: "text-lg", plate: "text-xs @2xs/unit:text-2xl" };
 
 /** Mono caps. Always followed by a size and then `leading-none`: tailwind-merge drops a leading that precedes a font size. */
-const MONO_CAPS = "font-mono font-semibold uppercase tracking-(--tracking-label)";
+const MONO_CAPS = "font-mono font-semibold";
 
 const INK = "bg-(--solid-ink) text-(--solid-ink-foreground)";
 /** Ink laid over a preview is ringed with the slab fill (it follows the slab's steps), so it reads on a picture of any value. */

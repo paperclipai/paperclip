@@ -335,11 +335,11 @@ export function DecisionCard({
         <h3 className="min-w-0 flex-1 text-base font-semibold text-foreground">{decision.title}</h3>
         <div className="flex shrink-0 items-center gap-1.5">
           {open && hasCancelTree && (
-            <span className={cn("inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-(length:--text-micro) font-semibold uppercase tracking-wide", BADGE.destructive)}>
+  <span className={cn("inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-(length:--text-micro) font-semibold", BADGE.destructive)}>
               <ShieldAlert className="h-3 w-3" aria-hidden /> Destructive
             </span>
           )}
-          <span className={cn("inline-flex items-center rounded-full border px-2 py-0.5 text-(length:--text-micro) font-semibold uppercase tracking-wide", BADGE[tone])}>
+  <span className={cn("inline-flex items-center rounded-full border px-2 py-0.5 text-(length:--text-micro) font-semibold", BADGE[tone])}>
             {badgeLabel}
           </span>
         </div>

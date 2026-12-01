@@ -673,7 +673,7 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
             {/* Access profiles */}
             <div className="mt-3 space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <div className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) font-medium text-muted-foreground">
                   Access profiles
                 </div>
                 <Link
@@ -699,7 +699,7 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
                       </Link>
                       {profile.summary.isCompanyDefault ? (
                         <div className="mt-1">
-                          <span className="rounded border border-border px-1.5 py-0.5 text-(length:--text-nano) uppercase text-muted-foreground">
+  <span className="rounded border border-border px-1.5 py-0.5 text-(length:--text-nano) text-muted-foreground">
                             Organization default
                           </span>
                         </div>
@@ -712,7 +712,7 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
 
             {/* Policies mutating the allow list */}
             <div className="mt-3 space-y-1.5">
-              <div className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) font-medium text-muted-foreground">
                 Active policies
               </div>
               {policiesQuery.isLoading ? (
@@ -731,7 +731,7 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
                       >
                         #{order} {policy.name}
                       </span>
-                      <span className="shrink-0 rounded border border-border px-1.5 py-0.5 text-(length:--text-nano) uppercase text-muted-foreground">
+  <span className="shrink-0 rounded border border-border px-1.5 py-0.5 text-(length:--text-nano) text-muted-foreground">
                         {POLICY_EFFECT_LABEL[policy.policyType] ?? policy.policyType}
                       </span>
                     </div>
@@ -747,7 +747,7 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
 
             {/* Unavailable tools */}
             <div className="mt-3 space-y-1.5">
-              <div className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) font-medium text-muted-foreground">
                 Unavailable tools
               </div>
               {catalogLoading ? (

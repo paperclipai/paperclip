@@ -42,7 +42,7 @@ function LabSection({
     >
       <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="text-(length:--text-micro) font-semibold text-muted-foreground">
             {eyebrow}
           </div>
           <h2 className="mt-1 text-xl font-semibold tracking-tight">{title}</h2>
@@ -57,7 +57,7 @@ function LabSection({
 function FixtureFrame({ caption, children }: { caption: string; children: ReactNode }) {
   return (
     <div className="space-y-2">
-      <div className="flex items-center gap-2 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <div className="flex items-center gap-2 text-(length:--text-micro) font-semibold text-muted-foreground">
         <CircleDashed className="h-3.5 w-3.5" />
         {caption}
       </div>
@@ -144,7 +144,7 @@ export function SystemNoticeUxLab() {
       <div className="overflow-hidden rounded-(--rad-32) border border-border/70 bg-[linear-gradient(135deg,rgba(245,158,11,0.10),transparent_28%),linear-gradient(180deg,rgba(8,145,178,0.08),transparent_44%),var(--background)] shadow-[0_30px_80px_rgba(15,23,42,0.10)]">
         <div className="grid gap-6 lg:grid-cols-(--gtc-39)">
           <div className="p-6 sm:p-7">
-            <div className="inline-flex items-center gap-2 rounded-full border border-amber-500/25 bg-amber-500/[0.08] px-3 py-1 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-amber-700 dark:text-amber-300">
+  <div className="inline-flex items-center gap-2 rounded-full border border-amber-500/25 bg-amber-500/[0.08] px-3 py-1 text-(length:--text-nano) font-semibold text-amber-700 dark:text-amber-300">
               <FlaskConical className="h-3.5 w-3.5" />
               System Notice Lab
             </div>
@@ -158,20 +158,20 @@ export function SystemNoticeUxLab() {
             </p>
 
             <div className="mt-5 flex flex-wrap items-center gap-2">
-              <Badge variant="outline" className="rounded-full px-3 py-1 text-(length:--text-nano) uppercase tracking-(--tracking-caps)">
+  <Badge variant="outline" className="rounded-full px-3 py-1 text-(length:--text-nano)">
                 PAP-3525 plan
               </Badge>
-              <Badge variant="outline" className="rounded-full px-3 py-1 text-(length:--text-nano) uppercase tracking-(--tracking-caps)">
+  <Badge variant="outline" className="rounded-full px-3 py-1 text-(length:--text-nano)">
                 phase 1 — UX
               </Badge>
-              <Badge variant="outline" className="rounded-full px-3 py-1 text-(length:--text-nano) uppercase tracking-(--tracking-caps)">
+  <Badge variant="outline" className="rounded-full px-3 py-1 text-(length:--text-nano)">
                 tones: warning · danger · neutral
               </Badge>
             </div>
           </div>
 
           <aside className="border-t border-border/60 bg-background/70 p-6 lg:border-l lg:border-t-0">
-            <div className="mb-4 flex items-center gap-2 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="mb-4 flex items-center gap-2 text-(length:--text-micro) font-semibold text-muted-foreground">
               <ListChecks className="h-4 w-4 text-amber-700 dark:text-amber-300" />
               What this lab proves
             </div>
@@ -348,7 +348,7 @@ export function SystemNoticeUxLab() {
 
       <Card className="gap-4 border-border/70 bg-background/85 py-0">
         <CardHeader className="px-5 pt-5 pb-0">
-          <div className="flex items-center gap-2 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="flex items-center gap-2 text-(length:--text-micro) font-semibold text-muted-foreground">
             <Layers className="h-4 w-4 text-amber-700 dark:text-amber-300" />
             Implementation notes
           </div>

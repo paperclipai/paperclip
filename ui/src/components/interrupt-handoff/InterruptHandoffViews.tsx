@@ -108,7 +108,7 @@ export function HandoffWakeRow({
       data-testid="handoff-wake-row"
       data-kind={info.kind}
     >
-      <span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Wake</span>
+  <span className="text-xs font-medium text-muted-foreground">Wake</span>
       <span className={cn(info.kind === "agent_wake" ? "text-foreground" : "text-muted-foreground")}>
         {info.wakeText}
       </span>
@@ -318,7 +318,7 @@ export function PauseAffectsSummaryView({
       data-testid="pause-affects-summary"
       className={cn("space-y-2 rounded-md border border-border bg-muted/30 p-3", className)}
     >
-      <div className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+  <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
         <PauseCircle className="h-3.5 w-3.5" aria-hidden />
         What this affects
       </div>

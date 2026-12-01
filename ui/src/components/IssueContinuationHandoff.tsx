@@ -58,7 +58,7 @@ export function IssueContinuationHandoff({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm font-medium text-foreground">{title}</span>
-            <Badge variant="outline" className="border-border font-mono text-(length:--text-nano) uppercase text-muted-foreground">
+  <Badge variant="outline" className="border-border font-mono text-(length:--text-nano) text-muted-foreground">
               handoff
             </Badge>
           </div>

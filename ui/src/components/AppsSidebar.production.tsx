@@ -60,13 +60,13 @@ export function AppsSidebar() {
       </div>
 
       <nav className="flex-1 min-h-0 overflow-y-auto scrollbar-auto-hide px-3 py-2">
-        <div className="px-3 pb-1 text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
+  <div className="px-3 pb-1 text-(length:--text-micro) font-semibold text-muted-foreground">
           Connectors
         </div>
         <div className="flex flex-col gap-0.5">
           <SidebarNavItem to="/apps" label="All plugins" icon={Store} end />
         </div>
-        <div className="px-3 pb-1 pt-4 text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
+  <div className="px-3 pb-1 pt-4 text-(length:--text-micro) font-semibold text-muted-foreground">
           Developer
         </div>
         <p className="px-3 pb-1.5 text-(length:--text-micro) leading-snug text-muted-foreground/70">

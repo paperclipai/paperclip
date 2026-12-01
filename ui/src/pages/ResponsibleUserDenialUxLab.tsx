@@ -32,7 +32,7 @@ function LabSection({
 function BeforeAfter({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="space-y-2">
-      <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="text-(length:--text-micro) font-semibold text-muted-foreground">
         {label}
       </div>
       <Card className="block border-border/60 p-3">{children}</Card>
@@ -91,7 +91,7 @@ function RunDetailHeader({ onBehalfOf, denial }: { onBehalfOf?: string | null; d
         </span>
       </div>
       <div className="flex flex-wrap items-center gap-1.5 font-mono text-(length:--text-micro) text-muted-foreground">
-        <span className="rounded bg-muted px-1.5 py-0.5 text-(length:--text-nano) font-medium uppercase tracking-wide">
+  <span className="rounded bg-muted px-1.5 py-0.5 text-(length:--text-nano) font-medium">
           codex local
         </span>
         <span>anthropic/claude-opus-4-8</span>
@@ -111,7 +111,7 @@ export function ResponsibleUserDenialUxLab() {
     <div className="min-h-screen bg-muted/20 p-6">
       <div className="mx-auto max-w-5xl space-y-6">
         <header>
-          <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="text-(length:--text-micro) font-semibold text-muted-foreground">
             PAP-12462 · P7
           </div>
           <h1 className="mt-1 text-xl font-semibold text-foreground">

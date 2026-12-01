@@ -3972,7 +3972,7 @@ function AdapterEnvironmentResult({
             key={`${check.code}-${idx}`}
             className="leading-relaxed break-words"
           >
-            <span className="font-medium uppercase tracking-wide opacity-80">
+  <span className="font-medium opacity-80">
               {check.level}
             </span>
             <span className="mx-1 opacity-60">·</span>

@@ -52,8 +52,8 @@ export function BudgetIncidentCard({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <div className={isWarning
-                ? "text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-amber-700 dark:text-amber-200"
-                : "text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-red-700/90 dark:text-red-200/80"}>
+  ? "text-(length:--text-micro) text-amber-700 dark:text-amber-200"
+  : "text-(length:--text-micro) text-red-700/90 dark:text-red-200/80"}>
                 {incident.scopeType} {isWarning ? "budget warning" : "hard stop"}
               </div>
               <Badge variant={incident.status === "resolved" ? "outline" : "secondary"}>
@@ -98,7 +98,7 @@ export function BudgetIncidentCard({
         )}
 
         <div className="rounded-xl border border-border/60 bg-background/60 p-3">
-          <label className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <label className="text-(length:--text-micro) text-muted-foreground">
             New budget (USD)
           </label>
           <div className="mt-2 flex flex-col gap-3 sm:flex-row">

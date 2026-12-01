@@ -3370,7 +3370,7 @@ function DisplayedCodeLoginPanel({
               does come first. */}
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <div className="text-(length:--text-micro) uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) text-muted-foreground">
                 1. Code
               </div>
               <span className={cn("font-mono text-xs text-foreground break-all", ANALYTICS_NO_CAPTURE_CLASS)}>{prompt.code}</span>
@@ -3379,7 +3379,7 @@ function DisplayedCodeLoginPanel({
           </div>
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <div className="text-(length:--text-micro) uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) text-muted-foreground">
                 2. Authentication URL
               </div>
               <span className="font-mono text-xs text-foreground break-all">{prompt.url}</span>
@@ -4231,7 +4231,7 @@ function SubmittedBrowserCodeLoginPanel({
             </div>
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <div className="text-(length:--text-micro) uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) text-muted-foreground">
                   1. Authorization URL
                 </div>
                 <span className="font-mono text-xs text-foreground break-all">{authorizationUrl}</span>
@@ -4254,7 +4254,7 @@ function SubmittedBrowserCodeLoginPanel({
               </div>
             </div>
             <div className="space-y-1">
-              <div className="text-(length:--text-micro) uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) text-muted-foreground">
                 2. Browser code
               </div>
               <div className="flex items-center gap-2">
@@ -4341,7 +4341,7 @@ export function AdapterEnvironmentResult({ result }: { result: AdapterEnvironmen
       <div className="mt-2 space-y-1.5">
         {result.checks.map((check, idx) => (
           <div key={`${check.code}-${idx}`} className="text-(length:--text-micro) leading-relaxed break-words">
-            <span className="font-medium uppercase tracking-wide opacity-80">
+  <span className="font-medium opacity-80">
               {check.level}
             </span>
             <span className="mx-1 opacity-60">·</span>
@@ -4752,7 +4752,7 @@ export function ModelDropdown({
             {groupedModels.map((group) => (
               <div key={group.provider} className="mb-1 last:mb-0">
                 {groupByProvider && (
-                  <div className="px-2 py-1 text-(length:--text-nano) uppercase tracking-wide text-muted-foreground">
+  <div className="px-2 py-1 text-(length:--text-nano) text-muted-foreground">
                     {group.provider} ({group.entries.length})
                   </div>
                 )}

@@ -552,7 +552,7 @@ export function TeamHierarchyPreview({ team }: { team: CatalogTeam }) {
 
 function SectionHeader({ children }: { children: React.ReactNode }) {
   return (
-    <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+  <h3 className="text-xs font-semibold text-muted-foreground">
       {children}
     </h3>
   );
@@ -623,7 +623,7 @@ export function EnvInputsList({ inputs }: { inputs: CatalogTeamEnvInputSummary[]
             className="flex items-center gap-2 rounded-md border border-border px-3 py-2 text-sm"
           >
             <KeyRound className="h-3.5 w-3.5 text-muted-foreground" />
-            <span className="font-mono text-xs uppercase tracking-wide">{input.key}</span>
+  <span className="font-mono text-xs">{input.key}</span>
             <Badge
               variant="outline"
               className={cn(
@@ -660,7 +660,7 @@ export function ExternalSourcesList({ sources }: { sources: CatalogTeamSourceRef
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground"
+  className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground"
       >
         {open ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
         External sources · {external.length}
@@ -1787,7 +1787,7 @@ function PlanRow({
 }) {
   return (
     <li className="flex items-center gap-2 px-3 py-2 text-sm">
-      <Badge variant="outline" className={cn("text-(length:--text-nano) uppercase", PLAN_ACTION_TONE[action] ?? "border-border")}>
+  <Badge variant="outline" className={cn("text-(length:--text-nano)", PLAN_ACTION_TONE[action] ?? "border-border")}>
         {action}
       </Badge>
       <span className={cn("font-mono text-xs", action === "skip" && "line-through opacity-60")}>{slug}</span>
@@ -2019,7 +2019,7 @@ export function StepPreview({
               <li key={formKey} className="grid gap-2 px-3 py-2 text-sm sm:grid-cols-(--gtc-56) sm:items-center">
                 <div className="flex min-w-0 items-center gap-2">
                   <KeyRound className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                  <span className="font-mono text-xs uppercase tracking-wide">{input.key}</span>
+  <span className="font-mono text-xs">{input.key}</span>
                   {input.description && <span className="truncate text-xs text-muted-foreground">{input.description}</span>}
                   {input.requirement === "required" && (
                     <Badge variant="outline" className="text-(length:--text-nano)">required</Badge>
@@ -2085,7 +2085,7 @@ function SummaryCount({ label, value }: { label: string; value: number }) {
 function PreviewSection({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <div className="rounded-md border border-border">
-      <div className="border-b border-border px-3 py-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+  <div className="border-b border-border px-3 py-2 text-xs font-semibold text-muted-foreground">
         {title}
       </div>
       <ul className="divide-y divide-border/60">{children}</ul>
@@ -2574,7 +2574,7 @@ export function TeamCatalog() {
             <div>
               {grouped.bundled.length > 0 && (
                 <>
-                  <div className="px-3 py-2 text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
+  <div className="px-3 py-2 text-(length:--text-micro) font-semibold text-muted-foreground">
                     Bundled · {grouped.bundled.length}
                   </div>
                   {grouped.bundled.map((team) => (
@@ -2589,7 +2589,7 @@ export function TeamCatalog() {
               )}
               {grouped.optional.length > 0 && (
                 <>
-                  <div className="px-3 py-2 text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
+  <div className="px-3 py-2 text-(length:--text-micro) font-semibold text-muted-foreground">
                     Optional · {grouped.optional.length}
                   </div>
                   {grouped.optional.map((team) => (
@@ -2604,7 +2604,7 @@ export function TeamCatalog() {
               )}
               {grouped.installed.length > 0 && (
                 <>
-                  <div className="px-3 py-2 text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
+  <div className="px-3 py-2 text-(length:--text-micro) font-semibold text-muted-foreground">
                     Installed · {grouped.installed.length}
                   </div>
                   {grouped.installed.map((team) => (

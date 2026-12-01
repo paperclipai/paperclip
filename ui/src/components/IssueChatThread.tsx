@@ -1744,7 +1744,7 @@ function IssueChatToolPart({
           <div className="mt-1 space-y-2 pb-1">
             {nonIntentDetails.length > 0 ? (
               <div>
-                <div className="mb-1 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground/60">
+  <div className="mb-1 text-(length:--text-nano) font-semibold text-muted-foreground/60">
                   Input
                 </div>
                 <dl className="space-y-1.5">
@@ -1768,7 +1768,7 @@ function IssueChatToolPart({
               </div>
             ) : rawArgsText ? (
               <div>
-                <div className="mb-1 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground/60">
+  <div className="mb-1 text-(length:--text-nano) font-semibold text-muted-foreground/60">
                   Input
                 </div>
                 <CopyablePreBlock className="overflow-x-auto rounded-md bg-accent/30 p-2 text-(length:--text-micro) leading-4 text-foreground/70">
@@ -1778,7 +1778,7 @@ function IssueChatToolPart({
             ) : null}
             {result !== undefined ? (
               <div>
-                <div className="mb-1 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground/60">
+  <div className="mb-1 text-(length:--text-nano) font-semibold text-muted-foreground/60">
                   Result
                 </div>
                 <CopyablePreBlock className="overflow-x-auto rounded-md bg-accent/30 p-2 text-(length:--text-micro) leading-4 text-foreground/70">
@@ -2152,7 +2152,7 @@ function IssueChatUserMessage({
         {followUpRequested ? (
           <Badge
             variant="outline"
-            className="text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow)"
+  className="text-(length:--text-nano)"
           >
             Follow-up
           </Badge>
@@ -2180,7 +2180,7 @@ function IssueChatUserMessage({
           <div className="mb-1.5 flex items-center gap-2">
             <Badge
               variant="outline"
-              className="border-amber-400/60 bg-amber-100/70 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/20 dark:text-amber-200"
+  className="border-amber-400/60 bg-amber-100/70 text-(length:--text-nano) text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/20 dark:text-amber-200"
             >
               {queueBadgeLabel}
             </Badge>
@@ -2646,7 +2646,7 @@ function IssueChatAssistantMessage({
             {followUpRequested ? (
               <Badge
                 variant="outline"
-                className="text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow)"
+  className="text-(length:--text-nano)"
               >
                 Follow-up
               </Badge>
@@ -2737,7 +2737,7 @@ function IssueChatAssistantMessage({
               {followUpRequested ? (
                 <Badge
                   variant="outline"
-                  className="text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow)"
+  className="text-(length:--text-nano)"
                 >
                   Follow-up
                 </Badge>
@@ -2748,7 +2748,7 @@ function IssueChatAssistantMessage({
                 <Badge
                   variant="outline"
                   className={cn(
-                    "text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow)",
+  "text-(length:--text-nano)",
                     liveBlueBadge,
                   )}
                 >
@@ -3247,7 +3247,7 @@ function StaleDispositionWarningMetadataRow({
   row: SystemNoticeMetadataRow;
 }) {
   const label = (
-    <span className="text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <span className="text-(length:--text-nano) font-semibold text-muted-foreground">
       {row.label}
     </span>
   );
@@ -3383,7 +3383,7 @@ function StaleDispositionWarningDetails({
       {sections.map((section) => (
         <div key={metadataSectionKey(section)} className="space-y-1.5">
           {section.title ? (
-            <div className="text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <div className="text-(length:--text-nano) font-semibold text-muted-foreground">
               {section.title}
             </div>
           ) : null}
@@ -3904,7 +3904,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
 
         {statusChange ? (
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
-            <span className="text-(length:--text-nano) font-medium uppercase tracking-wider text-muted-foreground/70">
+  <span className="text-(length:--text-nano) font-medium text-muted-foreground/70">
               Status
             </span>
             <span className="text-muted-foreground">
@@ -3925,7 +3925,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
                 isCurrentUser && "justify-end",
               )}
             >
-              <span className="text-(length:--text-nano) font-medium uppercase tracking-wider text-muted-foreground/70">
+  <span className="text-(length:--text-nano) font-medium text-muted-foreground/70">
                 Assignee
               </span>
               <AssigneeChip
@@ -3950,7 +3950,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
 
         {workspaceChange ? (
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
-            <span className="text-(length:--text-nano) font-medium uppercase tracking-wider text-muted-foreground/70">
+  <span className="text-(length:--text-nano) font-medium text-muted-foreground/70">
               Workspace
             </span>
             <span className="text-muted-foreground">

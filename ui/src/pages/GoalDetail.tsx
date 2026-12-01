@@ -147,7 +147,7 @@ export function GoalDetail() {
     <div className="space-y-6">
       <div className="space-y-3">
         <div className="flex items-center gap-2">
-          <span className="text-xs uppercase text-muted-foreground">
+  <span className="text-xs text-muted-foreground">
             {goal.level}
           </span>
           <StatusBadge status={goal.status} />

@@ -24,7 +24,7 @@ function Card({
       className={cn(
         "bg-card text-card-foreground flex flex-col gap-6 rounded-lg border py-6",
         interactive &&
-          "cursor-pointer transition-colors hover:border-foreground/20 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          "cursor-pointer transition-colors hover:border-input hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         className
       )}
       {...props}

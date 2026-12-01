@@ -259,7 +259,7 @@ function SnippetLine({ text, highlights, field, fallbackLabel, multiline = false
         aria-hidden
       />
       <span
-        className="shrink-0 rounded border border-border bg-muted px-1.5 py-0.5 text-(length:--text-nano) font-medium uppercase tracking-wide text-muted-foreground"
+  className="shrink-0 rounded border border-border bg-muted px-1.5 py-0.5 text-(length:--text-nano) font-medium text-muted-foreground"
       >
         {label}
       </span>

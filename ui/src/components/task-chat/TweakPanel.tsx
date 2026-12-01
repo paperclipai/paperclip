@@ -159,7 +159,7 @@ export function TweakPanel() {
         <div className="max-h-(--sz-tweak-panel-max) overflow-y-auto p-2">
           {MOTION_TOKEN_GROUPS.map((group) => (
             <div key={group} className="mb-3">
-              <p className="mb-1 text-(length:--text-nano) font-semibold uppercase tracking-wide text-muted-foreground">{group}</p>
+  <p className="mb-1 text-(length:--text-nano) font-semibold text-muted-foreground">{group}</p>
               <div className="flex flex-col gap-2">
                 {grouped[group].map((t) => (
                   <div key={t.name} data-token={t.name} className="flex flex-col gap-1">

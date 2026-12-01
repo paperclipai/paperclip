@@ -79,10 +79,10 @@ export function SidebarNavItem({
           // the sidebar edges, rounded-lg matches the card anchor, px-2 gives
           // the icon breathing room inside the pill. Rows with hover menus
           // (agents/projects) reserve extra right padding via className.
-          "flex items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:py-1 text-left text-(length:--text-compact) font-medium transition-colors",
+          "flex min-h-10 items-center gap-3 mx-2 rounded-lg px-3 py-2 text-left text-(length:--text-compact) font-medium transition-colors",
           (active ?? isActive)
             ? "bg-sidebar-accent text-sidebar-accent-foreground"
-            : "text-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+            : "text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
           className,
         )
       }
@@ -93,7 +93,7 @@ export function SidebarNavItem({
           {alert && (
             <span
               data-slot="sidebar-icon-alert-badge"
-              className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-red-500 shadow-(--shadow-sidebar-icon-badge)"
+              className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-(--rf-failed)"
               aria-hidden="true"
             />
           )}
@@ -106,8 +106,8 @@ export function SidebarNavItem({
           className={cn(
             "ml-auto px-1.5 text-(length:--text-nano) leading-none",
             textBadgeTone === "amber"
-              ? "bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400"
-              : "bg-muted text-muted-foreground",
+              ? "bg-transparent text-(--rf-held)"
+              : "bg-transparent text-muted-foreground",
           )}
         >
           {textBadge}
@@ -118,11 +118,8 @@ export function SidebarNavItem({
           {liveAccessory}
           {hasLive && (
             <>
-              <span className="relative flex h-2 w-2">
-                <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-blue-600 dark:bg-blue-400 opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-600 dark:bg-blue-400" />
-              </span>
-              <span className="text-(length:--text-micro) font-medium text-blue-600 dark:text-blue-400">{liveCount} live</span>
+              <span className="inline-flex h-1.5 w-1.5 rounded-full bg-(--rf-live)" aria-hidden="true" />
+              <span className="text-(length:--text-micro) font-medium tabular-nums text-(--rf-live)">{liveCount} live</span>
             </>
           )}
         </span>
@@ -131,12 +128,12 @@ export function SidebarNavItem({
         <Badge variant="ghost"
           aria-label={badgeLabel ? `${badge} ${badgeLabel}` : undefined}
           className={cn(
-            "ml-auto px-1.5 leading-none",
+            "ml-auto bg-transparent px-1.5 font-mono tabular-nums leading-none",
             badgeTone === "danger"
-              ? "bg-red-600/90 text-red-50"
+              ? "text-(--rf-failed)"
               : badgeTone === "warning"
-                ? "bg-amber-500/90 text-amber-50"
-                : "bg-primary text-primary-foreground",
+                ? "text-(--rf-held)"
+                : "text-muted-foreground",
           )}
         >
           {badge}

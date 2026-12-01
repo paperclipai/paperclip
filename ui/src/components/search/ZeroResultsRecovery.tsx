@@ -48,7 +48,7 @@ export function ZeroResultsRecovery({
 
       {suggestions.length > 0 ? (
         <div className="flex w-full flex-col gap-1.5">
-          <div className="text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
+  <div className="text-(length:--text-micro) font-semibold text-muted-foreground">
             Loosen a filter
           </div>
           {suggestions.map((suggestion) => (

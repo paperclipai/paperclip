@@ -45,7 +45,7 @@ export function ResponsibilityWhatsMoving({ responsibility, agentsById, now, not
           <Card elevation="low" className="gap-5 px-5 py-4">
             {attention.length > 0 ? (
               <div className="flex flex-col gap-2" data-signal-group="attention">
-                <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Needs attention</h3>
+  <h3 className="text-xs font-semibold text-muted-foreground">Needs attention</h3>
                 <WorkSignalList signals={attention} responsibilityHref={() => STATUS_ANCHOR} />
               </div>
             ) : (
@@ -53,7 +53,7 @@ export function ResponsibilityWhatsMoving({ responsibility, agentsById, now, not
             )}
             {moving.length > 0 ? (
               <div className="flex flex-col gap-2" data-signal-group="moving">
-                <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Everything else</h3>
+  <h3 className="text-xs font-semibold text-muted-foreground">Everything else</h3>
                 <WorkSignalList signals={moving} responsibilityHref={() => STATUS_ANCHOR} />
               </div>
             ) : null}

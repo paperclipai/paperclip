@@ -302,7 +302,7 @@ const DESIGN_GUIDE_TASK = {
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <section className="space-y-4">
-      <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">
+  <h3 className="text-sm font-semibold text-muted-foreground">
         {title}
       </h3>
       <Separator />
@@ -686,8 +686,8 @@ export function DesignGuide() {
         <div className="space-y-3">
           <h2 className="text-xl font-bold">Page Title — text-xl font-bold</h2>
           <h2 className="text-lg font-semibold">Section Title — text-lg font-semibold</h2>
-          <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">
-            Section Heading — text-sm font-semibold uppercase tracking-wide
+  <h3 className="text-sm font-semibold text-muted-foreground">
+  Section Heading — text-sm font-semibold  
           </h3>
           <p className="text-sm font-medium">Card Title — text-sm font-medium</p>
           <p className="text-sm font-semibold">Card Title Alt — text-sm font-semibold</p>
@@ -1947,15 +1947,15 @@ export function DesignGuide() {
 
         <SubSection title="TeamRow (browse list)">
           <div className="w-(--sz-28rem) rounded-md border border-border">
-            <div className="px-3 py-2 text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
+  <div className="px-3 py-2 text-(length:--text-micro) font-semibold text-muted-foreground">
               Bundled · 1
             </div>
             <TeamRow team={sampleTeam} selected onSelect={() => {}} />
-            <div className="px-3 py-2 text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
+  <div className="px-3 py-2 text-(length:--text-micro) font-semibold text-muted-foreground">
               Optional · 2
             </div>
             <TeamRow team={optionalTeam} selected={false} onSelect={() => {}} />
-            <div className="px-3 py-2 text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
+  <div className="px-3 py-2 text-(length:--text-micro) font-semibold text-muted-foreground">
               Installed · 2
             </div>
             <TeamRow team={sampleTeam} selected={false} onSelect={() => {}} installed={outOfDateInstalledState} />

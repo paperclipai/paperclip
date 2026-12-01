@@ -48,7 +48,7 @@ function Pile({ group, depth }: { group: LabGroup; depth: 0 | 1 | 2 }) {
       {depth > 1 ? <span aria-hidden data-solid="pile-layer" className={cn(LAYER, RISE_2, "inset-x-8 top-0 bg-(--solid-pile-2)")} /> : null}
       <span aria-hidden data-solid="pile-layer" className={cn(LAYER, RISE_1, "inset-x-3 top-3 bg-(--solid-pile-1)")}>
         {/* The slab's visible edge is 16px: one line of mono caps, cut clean where the pile runs out of room. */}
-        <span className="block h-4 truncate px-3 font-mono text-(length:--text-nano) leading-4 font-medium tracking-(--tracking-label) text-(--solid-meta) uppercase">
+  <span className="block h-4 truncate px-3 font-mono text-(length:--text-nano) leading-4 font-medium text-(--solid-meta)">
           {kindTally(group.artifacts).map((entry, index) => (
             <span key={entry}>
               {index > 0 ? <MetaDot /> : null}

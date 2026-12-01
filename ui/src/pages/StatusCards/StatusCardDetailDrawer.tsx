@@ -365,7 +365,7 @@ export function StatusCardDetailDrawer({
 
               {displayedChanges.length > 0 ? (
                 <section className="space-y-2">
-                  <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+  <h3 className="text-xs font-semibold text-muted-foreground">
                     {selectedRevision ? "Integrated in this revision" : "Integrated in this update"} (
                     {displayedChanges.length} {displayedChanges.length === 1 ? "change" : "changes"})
                   </h3>

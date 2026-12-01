@@ -484,8 +484,8 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
         <>
           {/* Header (desktop only) */}
           <div className="hidden gap-x-1.5 @[40rem]/env:grid @[40rem]/env:grid-cols-(--gtc-14)">
-            <span className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">Name</span>
-            <span className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">Value</span>
+  <span className="text-(length:--text-micro) font-medium text-muted-foreground">Name</span>
+  <span className="text-(length:--text-micro) font-medium text-muted-foreground">Value</span>
             <span />
           </div>
 

@@ -32,7 +32,7 @@ const previews = KIND_SPECIMENS.filter((a) => a.thumbnailUrl);
 function Block({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section className="flex flex-col gap-4">
-      <h2 className="font-mono text-(length:--text-nano) uppercase tracking-(--tracking-label) text-muted-foreground">{title}</h2>
+  <h2 className="font-mono text-(length:--text-nano) text-muted-foreground">{title}</h2>
       {children}
     </section>
   );

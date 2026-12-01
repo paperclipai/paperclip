@@ -1066,7 +1066,7 @@ function SelectStep({
           groups.map((group, groupIndex) => (
             <section key={group.key}>
               {groupIndex > 0 && !group.isPrimary && groups[groupIndex - 1]?.isPrimary && (
-                <header className="border-y border-border/60 bg-muted/30 px-5 py-2 text-xs uppercase tracking-wide text-muted-foreground">
+  <header className="border-y border-border/60 bg-muted/30 px-5 py-2 text-xs text-muted-foreground">
                   Other Workspaces
                 </header>
               )}
@@ -1211,7 +1211,7 @@ function ResultStep({ result }: ResultStepProps) {
       <div className="min-h-0 flex-1 overflow-y-auto">
         {importedSkills.length > 0 && (
           <section>
-            <header className="bg-muted/30 px-5 py-1.5 text-xs uppercase tracking-wide text-muted-foreground">
+  <header className="bg-muted/30 px-5 py-1.5 text-xs text-muted-foreground">
               Imported · {importedSkills.length}
             </header>
             <ul className="divide-y divide-border/60" data-testid="result-imported">
@@ -1241,7 +1241,7 @@ function ResultStep({ result }: ResultStepProps) {
         )}
         {result.skipped.length > 0 && (
           <section>
-            <header className="bg-muted/30 px-5 py-1.5 text-xs uppercase tracking-wide text-muted-foreground">
+  <header className="bg-muted/30 px-5 py-1.5 text-xs text-muted-foreground">
               Skipped · {result.skipped.length}
             </header>
             <ul className="divide-y divide-border/60" data-testid="result-skipped">
@@ -1264,7 +1264,7 @@ function ResultStep({ result }: ResultStepProps) {
         )}
         {result.warnings.length > 0 && (
           <section>
-            <header className="bg-muted/30 px-5 py-1.5 text-xs uppercase tracking-wide text-muted-foreground">
+  <header className="bg-muted/30 px-5 py-1.5 text-xs text-muted-foreground">
               Warnings · {result.warnings.length}
             </header>
             <ul className="divide-y divide-border/60" data-testid="result-warnings">

@@ -85,7 +85,7 @@ function Section({ label, children }: { label: string; children: ReactNode }) {
       <div className="px-3 py-1.5">
         <div className="relative flex min-h-6 min-w-0 items-center gap-1">
           <div className="inline-flex min-w-0 max-w-full items-center px-1 py-0.5">
-            <span className="text-(length:--text-nano) font-medium uppercase tracking-widest font-mono text-muted-foreground/60">{label}</span>
+  <span className="text-(length:--text-nano) font-medium font-mono text-muted-foreground/60">{label}</span>
           </div>
         </div>
       </div>

@@ -54,7 +54,7 @@ export function BindingsTable({
       {rows.map((row) => (
         <div key={row.label} className="flex gap-3 px-3 py-2">
           <dt
-            className="shrink-0 pt-0.5 text-xs font-medium uppercase tracking-normal text-muted-foreground"
+  className="shrink-0 pt-0.5 text-xs font-medium tracking-normal text-muted-foreground"
             style={{ width: labelWidth }}
           >
             {row.label}
@@ -163,7 +163,7 @@ function bindingRows(binding: ActionCardBinding, isStale: boolean): BindingRow[]
         <span className="inline-flex items-center gap-1.5">
           <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
           <span>{shortSha(binding.payloadSha256)}</span>
-          <span className="font-sans text-(length:--text-micro) uppercase tracking-normal text-muted-foreground">signed</span>
+  <span className="font-sans text-(length:--text-micro) tracking-normal text-muted-foreground">signed</span>
         </span>
       ),
       mono: true,
@@ -267,7 +267,7 @@ export function ActionCard({
 
         {/* JSON input */}
         <div className="space-y-1">
-          <p className="text-xs font-medium uppercase tracking-normal text-muted-foreground">Input</p>
+  <p className="text-xs font-medium tracking-normal text-muted-foreground">Input</p>
           <pre className={cn("overflow-x-auto rounded-md border border-border bg-muted/40 p-3 font-mono text-xs leading-relaxed text-foreground", ANALYTICS_MASK_CLASS)}>
             {json}
           </pre>
@@ -275,7 +275,7 @@ export function ActionCard({
 
         {/* Why I'm asking */}
         <div className="space-y-1">
-          <p className="text-xs font-medium uppercase tracking-normal text-muted-foreground">Why I&apos;m asking</p>
+  <p className="text-xs font-medium tracking-normal text-muted-foreground">Why I&apos;m asking</p>
           <p className={cn("text-sm text-muted-foreground", ANALYTICS_MASK_CLASS)}>
             {reason}
             {policyNumber != null ? (

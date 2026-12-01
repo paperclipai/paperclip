@@ -96,12 +96,12 @@ export function DocumentFrameHeader({
           {documentLabel ? (
             <>
               <span className="truncate text-sm font-semibold text-foreground">{documentLabel}</span>
-              <Badge variant="outline" className="border-border font-mono text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <Badge variant="outline" className="border-border font-mono text-(length:--text-nano) text-muted-foreground">
                 {documentKey}
               </Badge>
             </>
           ) : (
-            <Badge variant="outline" className="border-border font-mono text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <Badge variant="outline" className="border-border font-mono text-(length:--text-nano) text-muted-foreground">
               {documentKey}
             </Badge>
           )}
@@ -140,7 +140,7 @@ export function DocumentFrameHeader({
                             <div className="flex items-center gap-2">
                               <span className="font-medium">rev {revision.revisionNumber}</span>
                               {isCurrentRevision ? (
-                                <Badge variant="outline" className="border-border px-1.5 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <Badge variant="outline" className="border-border px-1.5 text-(length:--text-nano) text-muted-foreground">
                                   Current
                                 </Badge>
                               ) : null}

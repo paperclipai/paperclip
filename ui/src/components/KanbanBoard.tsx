@@ -208,7 +208,7 @@ function KanbanColumn({
         title={`${statusLabel(status)}: ${issues.length}`}
       >
         <StatusIcon status={status} />
-        <span className={cn("mt-2 [writing-mode:vertical-rl] rotate-180 text-(length:--text-nano) font-semibold uppercase tracking-wide", tone.header)}>
+  <span className={cn("mt-2 [writing-mode:vertical-rl] rotate-180 text-(length:--text-nano) font-semibold", tone.header)}>
           {statusLabel(status)}
         </span>
         <Badge variant="ghost" className={cn("mt-auto bg-background px-1.5 text-(length:--text-nano) tabular-nums", tone.header)}>
@@ -222,7 +222,7 @@ function KanbanColumn({
     <div className="flex flex-col shrink-0 min-w-(--sz-260px) w-(--sz-260px)">
       <div className="flex items-center gap-2 px-3 py-2 mb-1">
         <StatusIcon status={status} />
-        <span className={cn("text-xs font-semibold uppercase tracking-wide", tone.header)}>
+  <span className={cn("text-xs font-semibold", tone.header)}>
           {statusLabel(status)}
         </span>
         <span className={cn("ml-auto text-xs tabular-nums", tone.count)}>

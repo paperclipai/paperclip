@@ -197,7 +197,7 @@ function RoutineSectionHeader({
     >
       <CollapsibleTrigger className="flex items-center gap-1.5">
         <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform [[data-state=open]>&]:rotate-90" />
-        <span className="text-sm font-semibold uppercase tracking-wide">
+  <span className="text-sm font-semibold">
           {label}
         </span>
       </CollapsibleTrigger>

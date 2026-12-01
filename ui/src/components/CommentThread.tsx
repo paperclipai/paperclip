@@ -357,12 +357,12 @@ function CommentCard({
         )}
         <span className="flex items-center gap-1.5">
           {isQueued ? (
-            <Badge variant="outline" className="border-amber-400/60 bg-amber-100/70 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/20 dark:text-amber-200">
+  <Badge variant="outline" className="border-amber-400/60 bg-amber-100/70 text-(length:--text-nano) text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/20 dark:text-amber-200">
               Queued
             </Badge>
           ) : null}
           {followUpRequested ? (
-            <Badge variant="outline" className="text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow)">
+  <Badge variant="outline" className="text-(length:--text-nano)">
               Follow-up
             </Badge>
           ) : null}
@@ -499,7 +499,7 @@ function TimelineEventCard({
 
         {event.statusChange ? (
           <div className="flex flex-wrap items-center gap-2 text-sm">
-            <span className="w-14 text-(length:--text-nano) font-medium uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <span className="w-14 text-(length:--text-nano) font-medium text-muted-foreground">
               Status
             </span>
             <span className="text-muted-foreground">
@@ -514,7 +514,7 @@ function TimelineEventCard({
 
         {event.assigneeChange ? (
           <div className="flex flex-wrap items-center gap-2 text-sm">
-            <span className="w-14 text-(length:--text-nano) font-medium uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <span className="w-14 text-(length:--text-nano) font-medium text-muted-foreground">
               Assignee
             </span>
             <span className="text-muted-foreground">
@@ -529,7 +529,7 @@ function TimelineEventCard({
 
         {event.workspaceChange ? (
           <div className="flex flex-wrap items-center gap-2 text-sm">
-            <span className="w-14 text-(length:--text-nano) font-medium uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+  <span className="w-14 text-(length:--text-nano) font-medium text-muted-foreground">
               Workspace
             </span>
             <span className="text-muted-foreground">
@@ -988,7 +988,7 @@ export function CommentThread({
       {queuedComments.length > 0 && (
         <div className="space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <h4 className="text-xs font-semibold uppercase tracking-(--tracking-eyebrow) text-amber-700 dark:text-amber-300">
+  <h4 className="text-xs font-semibold text-amber-700 dark:text-amber-300">
               Queued Comments ({queuedComments.length})
             </h4>
             {onInterruptQueued && queuedComments[0]?.queueTargetRunId ? (

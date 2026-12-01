@@ -1441,7 +1441,7 @@ export function JsonSchemaForm({
             <div className="space-y-6 px-4 pb-4">
               {advancedGroups.map(({ group, fields }) => (
                 <div key={group} className="space-y-4">
-                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+  <div className="text-xs font-semibold text-muted-foreground">
                     {group}
                   </div>
                   <div className="space-y-6">

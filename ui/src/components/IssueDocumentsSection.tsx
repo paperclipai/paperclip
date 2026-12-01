@@ -1209,7 +1209,7 @@ function AccountIssueDocumentsSection({
         >
           <div className="mb-2 flex items-center gap-2">
             <FileText className="h-4 w-4 text-amber-600" />
-            <Badge variant="outline" className="border-amber-500/30 font-mono text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-700 dark:text-amber-300">
+  <Badge variant="outline" className="border-amber-500/30 font-mono text-(length:--text-nano) text-amber-700 dark:text-amber-300">
               PLAN
             </Badge>
           </div>

@@ -59,7 +59,7 @@ function LabSection({
     >
       <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="text-(length:--text-micro) font-semibold text-muted-foreground">
             {eyebrow}
           </div>
           <h2 className="mt-1 text-xl font-semibold tracking-tight">{title}</h2>
@@ -148,7 +148,7 @@ export function IssueChatUxLab() {
       <div className="overflow-hidden rounded-(--rad-32) border border-border/70 bg-[linear-gradient(135deg,rgba(8,145,178,0.10),transparent_28%),linear-gradient(180deg,rgba(245,158,11,0.10),transparent_44%),var(--background)] shadow-[0_30px_80px_rgba(15,23,42,0.10)]">
         <div className="grid gap-6 lg:grid-cols-(--gtc-39)">
           <div className="p-6 sm:p-7">
-            <div className="inline-flex items-center gap-2 rounded-full border border-cyan-500/25 bg-cyan-500/[0.08] px-3 py-1 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-cyan-700 dark:text-cyan-300">
+  <div className="inline-flex items-center gap-2 rounded-full border border-cyan-500/25 bg-cyan-500/[0.08] px-3 py-1 text-(length:--text-nano) font-semibold text-cyan-700 dark:text-cyan-300">
               <FlaskConical className="h-3.5 w-3.5" />
               Chat UX Lab
             </div>
@@ -160,13 +160,13 @@ export function IssueChatUxLab() {
             </p>
 
             <div className="mt-5 flex flex-wrap items-center gap-2">
-              <Badge variant="outline" className="rounded-full px-3 py-1 text-(length:--text-nano) uppercase tracking-(--tracking-caps)">
+  <Badge variant="outline" className="rounded-full px-3 py-1 text-(length:--text-nano)">
                 /tests/ux/chat
               </Badge>
-              <Badge variant="outline" className="rounded-full px-3 py-1 text-(length:--text-nano) uppercase tracking-(--tracking-caps)">
+  <Badge variant="outline" className="rounded-full px-3 py-1 text-(length:--text-nano)">
                 assistant-ui thread
               </Badge>
-              <Badge variant="outline" className="rounded-full px-3 py-1 text-(length:--text-nano) uppercase tracking-(--tracking-caps)">
+  <Badge variant="outline" className="rounded-full px-3 py-1 text-(length:--text-nano)">
                 fixture-backed live run
               </Badge>
             </div>
@@ -186,7 +186,7 @@ export function IssueChatUxLab() {
           </div>
 
           <aside className="border-t border-border/60 bg-background/70 p-6 lg:border-l lg:border-t-0">
-            <div className="mb-4 flex items-center gap-2 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="mb-4 flex items-center gap-2 text-(length:--text-micro) font-semibold text-muted-foreground">
               <WandSparkles className="h-4 w-4 text-cyan-700 dark:text-cyan-300" />
               Covered states
             </div>
@@ -213,13 +213,13 @@ export function IssueChatUxLab() {
       >
         <div className="space-y-4">
           <div className="rounded-xl border border-border/60 bg-accent/10 p-4">
-            <div className="mb-2 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="mb-2 text-(length:--text-nano) font-semibold text-muted-foreground">
               Default interval (2.2s)
             </div>
             <RotatingReasoningDemo />
           </div>
           <div className="rounded-xl border border-border/60 bg-accent/10 p-4">
-            <div className="mb-2 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="mb-2 text-(length:--text-nano) font-semibold text-muted-foreground">
               Fast interval (1s) — stress test
             </div>
             <RotatingReasoningDemo intervalMs={1000} />
@@ -236,7 +236,7 @@ export function IssueChatUxLab() {
       >
         <div className="grid gap-4 sm:grid-cols-2">
           <div className="rounded-xl border border-border/60 bg-accent/10 p-4">
-            <div className="mb-3 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="mb-3 text-(length:--text-nano) font-semibold text-muted-foreground">
               Active run — shimmer
             </div>
             <div className="flex items-center gap-2.5 rounded-lg px-1 py-2">
@@ -248,7 +248,7 @@ export function IssueChatUxLab() {
             </div>
           </div>
           <div className="rounded-xl border border-border/60 bg-accent/10 p-4">
-            <div className="mb-3 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="mb-3 text-(length:--text-nano) font-semibold text-muted-foreground">
               Completed run — static
             </div>
             <div className="flex items-center gap-2.5 rounded-lg px-1 py-2">
@@ -363,7 +363,7 @@ export function IssueChatUxLab() {
 
           <Card className="gap-4 border-border/70 bg-background/85 py-0">
             <CardHeader className="px-5 pt-5 pb-0">
-              <div className="flex items-center gap-2 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">
+  <div className="flex items-center gap-2 text-(length:--text-micro) font-semibold text-muted-foreground">
                 <MessagesSquare className="h-4 w-4 text-cyan-700 dark:text-cyan-300" />
                 Review checklist
               </div>

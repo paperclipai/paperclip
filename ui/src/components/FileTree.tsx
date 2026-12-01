@@ -504,7 +504,7 @@ export function FileTree({
             {badge && (
               <Badge variant="ghost"
                 className={cn(
-                  "ml-3 text-(length:--text-nano) uppercase tracking-wide",
+  "ml-3 text-(length:--text-nano)",
                   statusBadge[badge.status] ?? statusBadgeDefault,
                 )}
                 title={badge.tooltip}

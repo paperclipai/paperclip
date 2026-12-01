@@ -877,7 +877,7 @@ function AllowedResult({
 
       {preview.items.some((item) => !isEmptyResult(item.value)) && (
         <div className="mt-3">
-          <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Preview</p>
+  <p className="text-xs font-semibold text-muted-foreground">Preview</p>
           <div className="mt-1.5">
             <div className="space-y-2">
               {preview.items.map((item, index) => (
@@ -1034,7 +1034,7 @@ function RawResponseDisclosure({ value, initiallyOpen = false }: { value: unknow
       <button
         type="button"
         onClick={() => setShowRaw((prev) => !prev)}
-        className="text-xs font-semibold uppercase tracking-wide text-primary hover:underline"
+  className="text-xs font-semibold text-primary hover:underline"
       >
         {showRaw ? "Hide raw response" : "Show raw response"}
       </button>
@@ -1074,12 +1074,12 @@ function ErrorResult({
         Tried as {outcome.agentName} · {seconds(outcome.durationMs)} · {relTime(outcome.ranAt)}
       </p>
       <div className="mt-3">
-        <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">What {appName} said</p>
+  <p className="text-xs font-semibold text-muted-foreground">What {appName} said</p>
         <p className="mt-1 break-words text-sm text-foreground">{toolErrorMessage}</p>
         {error.reasonCode && <p className="mt-0.5 text-xs text-muted-foreground">code: {error.reasonCode}</p>}
       </div>
       <div className="mt-3">
-        <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">What to try</p>
+  <p className="text-xs font-semibold text-muted-foreground">What to try</p>
         <ul className="mt-1 list-disc space-y-0.5 pl-4 text-sm text-foreground">
           {hints.map((hint) => (
             <li key={hint}>{hint}</li>
@@ -1214,17 +1214,17 @@ function AskFirstResult({
 
       <dl className="mt-3 space-y-1.5 text-sm">
         <div className="flex gap-3">
-          <dt className="w-16 shrink-0 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Action</dt>
+  <dt className="w-16 shrink-0 text-xs font-semibold text-muted-foreground">Action</dt>
           <dd className="text-foreground">{actionLabel(entry)}</dd>
         </div>
         {where && (
           <div className="flex gap-3">
-            <dt className="w-16 shrink-0 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Where</dt>
+  <dt className="w-16 shrink-0 text-xs font-semibold text-muted-foreground">Where</dt>
             <dd className="break-words text-foreground">{where}</dd>
           </div>
         )}
         <div className="flex gap-3">
-          <dt className="w-16 shrink-0 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Status</dt>
+  <dt className="w-16 shrink-0 text-xs font-semibold text-muted-foreground">Status</dt>
           <dd className={cn("flex items-center gap-1.5 text-foreground", settled && "text-muted-foreground")}>
             {phase === "running" && <Loader2 className="h-3 w-3 animate-spin" />}
             {statusLabel}
@@ -1317,7 +1317,7 @@ function OffExplanation({
       </div>
 
       <aside>
-        <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Why this is off</p>
+  <p className="text-xs font-semibold text-muted-foreground">Why this is off</p>
         <p className="mt-1.5 text-xs text-muted-foreground">{whyBody}</p>
         {auditHint && <p className="mt-1.5 text-(length:--text-micro) text-muted-foreground">{auditHint}</p>}
         {others.length > 0 && (
