@@ -1,6 +1,9 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { Agent, ResponsibilityWithRollup } from "@paperclipai/shared";
 import { ChevronRight, Plus } from "lucide-react";
+import { describeError } from "@/api/errors";
+import { responsibilityAreasApi } from "@/api/responsibilities";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -16,6 +19,7 @@ import {
 } from "@/lib/responsibility-outline-v2";
 import { activeResponsibilities } from "@/lib/responsibility-views";
 import { Link } from "@/lib/router";
+import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 import { DashboardEditModule } from "./DashboardEditModule";
 import { ProposalsNotice } from "./ResponsibilityViewParts";
@@ -98,6 +102,84 @@ function OutlineV2Row({
 }
 
 /**
+ * An area's name, renamed in place: click it for an input, Enter (or leaving
+ * the field) saves, Escape cancels. Areas are company-wide, so everyone sees
+ * the new name.
+ */
+function OutlineV2AreaName({ areaId, name }: { areaId: string; name: string }) {
+  const queryClient = useQueryClient();
+  const [draft, setDraft] = useState<string | null>(null);
+  const settled = useRef(false);
+  const rename = useMutation({
+    mutationFn: (title: string) => responsibilityAreasApi.update(areaId, { title }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.responsibilities.all });
+      setDraft(null);
+    },
+  });
+  const start = () => {
+    settled.current = false;
+    rename.reset();
+    setDraft(name);
+  };
+  const finish = (save: boolean) => {
+    if (settled.current || draft === null) return;
+    const title = draft.trim();
+    if (!save || !title || title === name) {
+      settled.current = true;
+      setDraft(null);
+      return;
+    }
+    if (rename.isPending) return;
+    settled.current = true;
+    rename.mutate(title, { onError: () => { settled.current = false; } });
+  };
+  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      finish(true);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      finish(false);
+    }
+  };
+  if (draft === null) {
+    return (
+      <button
+        type="button"
+        onClick={start}
+        title="Rename area"
+        aria-label={`Rename ${name}`}
+        className="relative z-10 min-w-0 cursor-text break-words rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {name}
+      </button>
+    );
+  }
+  return (
+    <span className="relative z-10 flex min-w-0 flex-1 flex-col gap-1">
+      <input
+        autoFocus
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={onKeyDown}
+        onBlur={() => finish(true)}
+        onFocus={(event) => event.currentTarget.select()}
+        disabled={rename.isPending}
+        aria-label="Area name"
+        className="w-full min-w-0 rounded-sm border border-border bg-background px-1.5 py-0.5 text-lg font-semibold text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      />
+      {rename.error ? (
+        <span role="alert" className="text-xs font-normal text-destructive">
+          Couldn’t rename the area. {describeError(rename.error).body}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+/**
  * One area as a card: its name on a bar that folds and unfolds what is under
  * it, a small "+" to add a responsibility there, and the responsibilities as
  * one line each. An empty area offers its first one instead.
@@ -118,24 +200,31 @@ function OutlineV2Area({
   const name = group.area?.title ?? "No area";
   const listId = `outline-v2-area-${group.key}`;
   const canAdd = group.area?.status !== "archived";
+  const canRename = Boolean(group.area) && canAdd;
   return (
     <Card elevation="low" className="gap-0 overflow-hidden py-0" data-outline-v2-area={group.key}>
       <div className="relative flex items-center gap-2 py-3 pl-5 pr-3 transition-colors hover:bg-accent/50">
-        <h3 className="min-w-0 flex-1 text-lg font-semibold text-foreground">
-          {/* The button's hit area covers the whole bar; the "+" sits above it. */}
+        <h3 className="flex min-w-0 flex-1 items-center gap-2 text-lg font-semibold text-foreground">
+          {/* The fold button's hit area covers the whole bar; the name (to
+              rename it) and the "+" sit above it. */}
           <button
             type="button"
             aria-expanded={expanded}
             aria-controls={listId}
+            aria-label={canRename ? name : undefined}
             onClick={onToggle}
-            className="flex w-full items-center gap-2 text-left after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
+            className={cn(
+              "flex items-center gap-2 text-left after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring",
+              !canRename && "w-full",
+            )}
           >
             <ChevronRight
               aria-hidden="true"
               className={cn("size-4 shrink-0 text-muted-foreground transition-transform", expanded && "rotate-90")}
             />
-            <span className="min-w-0 break-words">{name}</span>
+            {canRename ? null : <span className="min-w-0 break-words">{name}</span>}
           </button>
+          {canRename ? <OutlineV2AreaName areaId={group.area!.id} name={name} /> : null}
         </h3>
         {canAdd ? (
           <Button
