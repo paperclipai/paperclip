@@ -18,7 +18,7 @@ import { caseHandoffService } from "../case-handoffs.js";
 import { caseIdForApiCapture, createNativeCaseSchema, executeNativeCaseTool, NATIVE_CASE_OPERATIONS } from "./native-case-tools.js";
 import { executeNativeWorkflowTool } from "./native-workflow-tools.js";
 import { assertNoCaseHandoffMutation } from "../heartbeat/case-handoff-lifecycle.js";
-import { handoffCaseSchema } from "@paperclipai/shared";
+import { normalizeLegacyCaseInitialDocumentBodies } from "@paperclipai/shared";
 import { skillAccessService } from "../skill-access.js";
 import { SKILL_LIBRARY_SCHEMAS, SKILL_LIBRARY_TOOL_DEFINITIONS, SkillLibraryReadCache, executeSkillLibraryTool } from "./native-skill-library-tools.js";
 import { withExternalExecutionAdmission, type ExternalAdmissionTransaction } from "../../modules/external-agents/index.js";
@@ -679,7 +679,13 @@ export class PaperclipRunnerToolAuthority {
     }
     if ((call.tool === "handoff_case" || call.tool === "create_case") && !this.binding.nativeReview) {
       if (this.binding.workMode && this.binding.workMode !== "standard") throw forbidden("Case tools require standard work mode");
-      const create = call.tool === "create_case" ? createNativeCaseSchema.parse(call.arguments) : null;
+      const create = call.tool === "create_case" ? (() => {
+        const current = createNativeCaseSchema.safeParse(call.arguments);
+        if (current.success) return current.data;
+        const legacy = createNativeCaseSchema.safeParse(normalizeLegacyCaseInitialDocumentBodies(call.arguments));
+        if (!legacy.success) throw current.error;
+        return legacy.data;
+      })() : null;
       if (this.binding.casesEnabled !== true) throw casesDisabledError({ inlineRemediation: true });
       if (this.binding.museRuntime) await this.binding.assertBridgeAuthority?.();
       // Both operations use the principal-scoped handoff ledger. A committed
@@ -698,9 +704,9 @@ export class PaperclipRunnerToolAuthority {
         ...create.kickoff,
         workflow_document_text: create.workflow_document_text,
         ...(create.workflowId !== undefined ? { workflowId: create.workflowId } : {}),
-        ...(create.initialDocuments !== undefined ? { initialDocuments: create.initialDocuments } : {}),
+        ...(create.initialDocuments !== undefined ? { initialDocuments: record(call.arguments).initialDocuments } : {}),
       } : call.arguments;
-      return caseHandoffService(this.db).handoff(this.binding.companyId, this.#privacyActor(run), handoffCaseSchema.parse(request), {
+      return caseHandoffService(this.db).handoff(this.binding.companyId, this.#privacyActor(run), request, {
         beforeAccept: async tx => { await this.#lockAuthorizedMutationContext(tx); },
       });
     }

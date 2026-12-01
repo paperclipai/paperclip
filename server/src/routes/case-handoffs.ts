@@ -1,8 +1,6 @@
 import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
-import { handoffCaseSchema } from "@paperclipai/shared";
-import { validate } from "../middleware/validate.js";
 import { notFound } from "../errors.js";
 import { caseHandoffService } from "../services/case-handoffs.js";
 import { assertCompanyAccess, hasCompanyAccess } from "./authz.js";
@@ -12,7 +10,7 @@ const listSchema = z.object({ limit: z.coerce.number().int().min(1).max(100).opt
 export function caseHandoffRoutes(db: Db) {
   const router = Router();
   const service = caseHandoffService(db);
-  router.post("/companies/:companyId/case-handoffs", validate(handoffCaseSchema), async (req, res) => {
+  router.post("/companies/:companyId/case-handoffs", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const result = await service.handoff(companyId, req.actor, req.body);

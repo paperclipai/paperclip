@@ -3,7 +3,8 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, caseAccessSources, caseEvents, caseHandoffs, caseIssueLinks, cases, chatConversations, companies, heartbeatRuns, issues, projects } from "@paperclipai/db";
-import { handoffCaseSchema, isUuidLike, type DoneCaseHandoffInput, type HandoffCaseInput, type HandoffCaseResult } from "@paperclipai/shared";
+import { handoffCaseSchema, isUuidLike, normalizeLegacyCaseInitialDocumentBodies, type DoneCaseHandoffInput, type HandoffCaseResult } from "@paperclipai/shared";
+import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { casesDisabledError } from "./cases-disabled.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -363,28 +364,39 @@ export function caseHandoffService(db: Db) {
   }
 
   return {
-    async handoff(companyId: string, actor: AuthorizationActor, rawInput: HandoffCaseInput, options: {
+    async handoff(companyId: string, actor: AuthorizationActor, rawInput: unknown, options: {
       /** Transport-specific execution authority; called only for fresh intent inside the write transaction. */
       beforeAccept?: (tx: Db) => Promise<void>;
     } = {}): Promise<HandoffCaseResult> {
       await assertEnabled(db);
       if (!companyAllowed(actor, companyId)) throw notFound("Company not found");
-      const who = identity(actor), input = handoffCaseSchema.parse(rawInput);
-      const fingerprint = createHash("sha256").update(canonical(input)).digest("hex");
+      const who = identity(actor), current = handoffCaseSchema.safeParse(rawInput);
+      const legacy = current.success ? null : handoffCaseSchema.safeParse(normalizeLegacyCaseInitialDocumentBodies(rawInput));
+      if (!current.success && (!legacy || !legacy.success)) throw current.error;
+      const input = current.success ? current.data : legacy!.data!;
+      const fingerprint = current.success ? `v2:${createHash("sha256").update(canonical(input)).digest("hex")}` : "";
       const publications: ActivityPublication[] = [];
       const outcome = await db.transaction(async transaction => {
         const tx = transaction as unknown as Db;
-        if (input.to !== "done") await notifyDeliveryWork(tx, DELIVERY_QUEUES.caseHandoffs, companyId);
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`case-handoff:${companyId}:${who.actorType}:${who.actorId}:${input.idempotencyKey}`}, 0))`);
         const [prior] = await tx.select().from(caseHandoffs).where(and(eq(caseHandoffs.companyId, companyId), eq(caseHandoffs.actorType, who.actorType),
           eq(caseHandoffs.actorId, who.actorId), eq(caseHandoffs.idempotencyKey, input.idempotencyKey))).limit(1);
         if (prior) {
+          if (!current.success && !/^[0-9a-f]{64}$/.test(prior.inputFingerprint)) throw current.error;
           await visible(actor, prior.caseId, tx);
-          if (prior.inputFingerprint !== fingerprint) throw conflict("Idempotency key was used for a different handoff");
+          let matches = prior.inputFingerprint === fingerprint;
+          if (!matches && /^[0-9a-f]{64}$/.test(prior.inputFingerprint)) {
+            const legacyInput = input.to === "done" ? input : { ...input,
+              initialDocuments: input.initialDocuments?.map(doc => ({ ...doc, body: normalizeEscapedLineBreaks(doc.body) })) };
+            matches = prior.inputFingerprint === createHash("sha256").update(canonical(legacyInput)).digest("hex");
+          }
+          if (!matches) throw conflict("Idempotency key was used for a different handoff");
           const [issue] = await tx.select().from(issues).where(and(eq(issues.id, prior.issueId), eq(issues.companyId, companyId)));
           if (!issue) throw notFound("Task not found");
           return result(prior, issue, actor, true);
         }
+        if (!current.success) throw current.error;
+        if (input.to !== "done") await notifyDeliveryWork(tx, DELIVERY_QUEUES.caseHandoffs, companyId);
         await options.beforeAccept?.(tx);
         let source: typeof heartbeatRuns.$inferSelect | null = null;
         let sourceIssue: IssueRow | null = null;
