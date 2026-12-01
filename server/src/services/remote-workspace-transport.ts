@@ -355,6 +355,25 @@ export async function removeRemoteRecoveryAttachment(input: {
   return output === "removed";
 }
 
+// A fresh clone from a network remote is blobless (--filter=blob:none): it gets
+// every commit and tree, but only the file contents a checkout needs. A full
+// clone also downloads every historical blob, which alone can exceed a Cloud
+// sandbox's per-command Git storage budget. Checkout of another revision can
+// fetch missing blobs, so the staged checkout steps use the clone's credentials.
+// A server without filter support ignores the filter and sends a full clone.
+// A local path or file:// origin is cloned in full: a saved workspace keeps
+// only a promisor remote whose URL works on another machine.
+function bloblessCloneSource(repoUrl: string): boolean {
+  if (!repoUrl || /[\u0000-\x20\u007f\\]/u.test(repoUrl)) return false;
+  if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(repoUrl)) {
+    try {
+      const url = new URL(repoUrl);
+      return ["http:", "https:", "ssh:", "git:"].includes(url.protocol) && Boolean(url.hostname);
+    } catch { return false; }
+  }
+  return !/^[a-z]:[\/\\]/iu.test(repoUrl) && /^(?:[a-z0-9._-]+@)?(?:[a-z0-9._-]+|\[[a-f0-9:]+\]):[^\s]+$/iu.test(repoUrl);
+}
+
 const PREPARE = String.raw`
 const fs = require('node:fs/promises'), path = require('node:path'), cp = require('node:child_process');
 const {promisify}=require('node:util'); const exec=promisify(cp.execFile);
@@ -365,7 +384,6 @@ ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='valid
  const noConfig={GIT_TERMINAL_PROMPT:'0',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_SYSTEM:'/dev/null',GIT_CONFIG_COUNT:'0',GIT_CONFIG_PARAMETERS:'',GIT_TEMPLATE_DIR:'',GIT_ASKPASS:'',SSH_ASKPASS:''};
  const isolated={...process.env,...noConfig};for(const key of Object.keys(isolated))if(/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key))delete isolated[key];
  const cloneEnv={...isolated};for(const key of input.authEnvKeys)if(/^GIT_CONFIG_(COUNT|(KEY|VALUE)_\d+)$/.test(key)&&process.env[key]!==undefined)cloneEnv[key]=process.env[key];
- const localEnv={...isolated};for(const key of input.authEnvKeys)delete localEnv[key];Object.assign(localEnv,noConfig);
  stage='create_parent';let current='/'; for(const part of path.dirname(root).split('/').filter(Boolean)) {
   current=path.join(current,part); await fs.mkdir(current,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});
   const s=await fs.lstat(current); if(!s.isDirectory()||s.isSymbolicLink())throw Error('unsafe_root');
@@ -383,8 +401,8 @@ ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='valid
  stage='stage';const staged=await fs.mkdtemp(root+'.preparing-');let published=false;
  try{
  if(input.kind==='git'){
-  stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks','--',input.repoUrl,staged],{env:cloneEnv});
-  const git=async args=>exec('git',['-c','core.hooksPath=/dev/null','-C',staged,...args],{env:localEnv});
+  stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks',...(input.blobless?['--filter=blob:none']:[]),'--',input.repoUrl,staged],{env:cloneEnv});
+  const git=async args=>exec('git',['-c','core.hooksPath=/dev/null',...input.authArgs,'-C',staged,...args],{env:cloneEnv});
   if(input.branchMode==='existing'){
    stage='checkout_branch';if(!input.branchName)throw Error('existing_branch_required');
    await git(['check-ref-format','--branch',input.branchName]);
@@ -425,6 +443,7 @@ export async function prepareRemoteWorkspaceDirectory(input: {
   const auth = input.source.kind === "git" ? await input.resolveGitAuth(input.source.repoUrl) : null;
   const output = await command(input.target, "prepare", ["-e", PREPARE, input.remoteCwd,
     JSON.stringify({ ...input.source, preparationIdentity: input.preparationIdentity,
+      blobless: input.source.kind === "git" && bloblessCloneSource(input.source.repoUrl),
       authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env);
   const result = JSON.parse(output) as { cwd: string };
   if (result.cwd !== input.remoteCwd) throw new Error("remote_workspace_root_changed");
@@ -458,8 +477,8 @@ export async function prepareRemoteRepository(input: {
   if(existing){if(!existing.isDirectory()||existing.isSymbolicLink())throw Error('unsafe_repository')}
   else{if(input.verifyOnly||input.savedArchive)throw Error('repository_missing');if(input.probeOnly){process.stdout.write(JSON.stringify({cloneRequired:true}));return;}
    stage='stage';const staged=await fs.mkdtemp(root+'.preparing-');try{
-    stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks','--',input.repoUrl,staged],{env:cloneEnv});
-    const git=async args=>exec('git',['-c','core.hooksPath=/dev/null','-C',staged,...args],opts);
+    stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks',...(input.blobless?['--filter=blob:none']:[]),'--',input.repoUrl,staged],{env:cloneEnv});
+    const git=async args=>exec('git',['-c','core.hooksPath=/dev/null',...input.authArgs,'-C',staged,...args],{env:cloneEnv});
     stage='checkout_ref';
     ${checkoutConfiguredRefScript}
     stage='publish';await fs.rename(staged,root);
@@ -483,7 +502,8 @@ export async function prepareRemoteRepository(input: {
   }
   const auth = await input.resolveGitAuth(input.repoUrl);
   const output = await command(input.target, "repository", ["-e", script, input.remoteCwd,
-    JSON.stringify({ ...payload, authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env);
+    JSON.stringify({ ...payload, blobless: bloblessCloneSource(input.repoUrl),
+      authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env);
   const value = JSON.parse(output) as { cwd: string; pinnedCommit: string; branchName: string | null };
   if (value.cwd !== input.remoteCwd || !/^[a-f0-9]{40,64}$/.test(value.pinnedCommit)) throw new Error("remote_workspace_repository_receipt_invalid");
   return value;
