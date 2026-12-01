@@ -109,6 +109,44 @@ describe("managed AI connections", () => {
     await expect(prepareManagedAiRuntime(db, { ...piInput, config: { ...piInput.config, env: { PAPERCLIP_PI_PROVIDERS: "{}" } } })).rejects.toThrow("routing is incompatible");
   });
 
+  it.each([
+    { adapterType: "opencode_local", config: { model: "google/gemini-2.5-flash" } },
+    { adapterType: "paperclip_runner", config: { provider: "opencode", model: "google/gemini-2.5-flash" } },
+  ] as const)("prepares OpenCode ($adapterType) with an Antigravity Google API key in both GEMINI_API_KEY and GOOGLE_GENERATIVE_AI_API_KEY", async ({ adapterType, config }) => {
+    const owner = `opencode-google-${adapterType}`;
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const token = "fixture-antigravity-gemini-key";
+    const account = await service.save(companyId, owner, {
+      provider: "google",
+      method: "api_key",
+      ownership: "personal",
+      name: owner,
+      apiKey: token,
+      allAgents: true,
+      agentIds: [],
+    }, token);
+    const runtime = await prepareManagedAiRuntime(db, {
+      companyId,
+      agentId,
+      responsibleUserId: owner,
+      adapterType,
+      binding: { provider: "google", method: "api_key", mode: "delegated", ...account },
+      config: { ...config, env: { OPENAI_API_KEY: "stale-openai", OPENROUTER_API_KEY: "stale-openrouter" } },
+    });
+    try {
+      expect(runtime.config.env).toMatchObject({
+        GEMINI_API_KEY: token,
+        GOOGLE_GENERATIVE_AI_API_KEY: token,
+        OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+        OPENAI_API_KEY: "",
+        OPENROUTER_API_KEY: "",
+      });
+      expect(runtime.attribution).toMatchObject({ connectionId: account.connectionId, grantId: account.grantId, provider: "google", method: "api_key" });
+    } finally {
+      await runtime.cleanup();
+    }
+  });
+
   it.each([200, 401])("reverifies native Pi OpenRouter keys without requiring the Legacy Pi CLI (HTTP %s)", async status => {
     const owner = `pi-adoption-${status}`;
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });

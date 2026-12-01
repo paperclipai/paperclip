@@ -1202,6 +1202,81 @@ describe("OpenCodeServerDriver", () => {
     }
   });
 
+  it("forwards active direct provider API keys with Gemini aliasing, isolates unrelated keys, and redacts them", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-direct-keys-"));
+    roots.push(root);
+    const geminiKey = "synthetic-direct-gemini-key";
+    const openaiKey = "synthetic-unrelated-openai-key";
+    const openrouterKey = "synthetic-unrelated-openrouter-key";
+    const command = join(root, "direct-key-probe.mjs");
+    await writeFile(command, [
+      `#!${process.execPath}`,
+      'import { writeFile } from "node:fs/promises";',
+      'import { join } from "node:path";',
+      'await writeFile(join(process.env.XDG_DATA_HOME, "direct-keys.json"), JSON.stringify({',
+      '  gemini: process.env.GEMINI_API_KEY ?? null,',
+      '  googleGenAi: process.env.GOOGLE_GENERATIVE_AI_API_KEY ?? null,',
+      '  openai: process.env.OPENAI_API_KEY ?? null,',
+      '  openrouter: process.env.OPENROUTER_API_KEY ?? null,',
+      '}));',
+      'process.stderr.write(`direct key diagnostic: ${process.env.GOOGLE_GENERATIVE_AI_API_KEY}\n`);',
+      `await import(${JSON.stringify(fixture)});`,
+    ].join("\n"), { mode: 0o755 });
+    const diagnostics: string[] = [];
+    const driver = new OpenCodeServerDriver({
+      model: "google/gemini-2.5-flash",
+      command,
+      runtimeDirectory: root,
+      environment: {
+        PATH: process.env.PATH,
+        GEMINI_API_KEY: geminiKey,
+        OPENAI_API_KEY: openaiKey,
+        OPENROUTER_API_KEY: openrouterKey,
+      },
+      onDiagnostic: message => diagnostics.push(message),
+    });
+    const session = await driver.openSession({ runId: "direct-google", normalizedSessionId: "direct-google", workingDirectory: root });
+    try {
+      const observed = JSON.parse(await readFile(join(root, "direct-google", "data", "direct-keys.json"), "utf8"));
+      expect(observed).toEqual({
+        gemini: geminiKey,
+        googleGenAi: geminiKey,
+        openai: null,
+        openrouter: null,
+      });
+      const configText = await readFile(join(root, "direct-google", "config", "opencode", "opencode.json"), "utf8");
+      expect(configText).not.toContain(geminiKey);
+      expect(diagnostics.join("\n")).toContain("direct key diagnostic: [REDACTED]");
+      expect(diagnostics.join("\n")).not.toContain(geminiKey);
+    } finally {
+      await session.close({ reason: "test" });
+    }
+
+    const explicitGenAiKey = "synthetic-explicit-google-genai-key";
+    const explicitDriver = new OpenCodeServerDriver({
+      model: "google/gemini-2.5-flash",
+      command,
+      runtimeDirectory: root,
+      environment: {
+        PATH: process.env.PATH,
+        GEMINI_API_KEY: geminiKey,
+        GOOGLE_GENERATIVE_AI_API_KEY: explicitGenAiKey,
+      },
+    });
+    const explicitSession = await explicitDriver.openSession({ runId: "direct-google-explicit", normalizedSessionId: "direct-google-explicit", workingDirectory: root });
+    try {
+      const observed = JSON.parse(await readFile(join(root, "direct-google-explicit", "data", "direct-keys.json"), "utf8"));
+      expect(observed).toEqual({
+        gemini: geminiKey,
+        googleGenAi: explicitGenAiKey,
+        openai: null,
+        openrouter: null,
+      });
+    } finally {
+      await explicitSession.close({ reason: "test" });
+    }
+  });
+
   it("passes OpenRouter's stream through unchanged and records the host that served it on the turn's usage", async () => {
     await chmod(fixture, 0o755);
     const model = "deepseek/deepseek-v4.1-flash-1017";

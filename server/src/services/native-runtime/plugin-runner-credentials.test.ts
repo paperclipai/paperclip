@@ -123,6 +123,14 @@ describe("plugin Runner provider environment credentials", () => {
     ["grok", { XAI_API_KEY: "fixture-xai" }],
     ["copilot", { COPILOT_GITHUB_TOKEN: "fixture-copilot" }],
     ["opencode", { OPENROUTER_API_KEY: "fixture-openrouter" }],
+    ["opencode", { GEMINI_API_KEY: "fixture-gemini" }],
+    ["opencode", { GOOGLE_GENERATIVE_AI_API_KEY: "fixture-google-genai" }],
+    ["opencode", { GEMINI_API_KEY: "fixture-gemini", GOOGLE_GENERATIVE_AI_API_KEY: "fixture-gemini" }],
+    ["opencode", { OPENAI_API_KEY: "fixture-openai" }],
+    ["opencode", { ANTHROPIC_API_KEY: "fixture-anthropic" }],
+    ["opencode", { XAI_API_KEY: "fixture-xai" }],
+    ["opencode", { GROQ_API_KEY: "fixture-groq" }],
+    ["opencode", { OPENCODE_API_KEY: "fixture-opencode" }],
     ["opencode", { PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example.test/v1", PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
   ] as const)("transfers only the selected %s variables", async (provider, environment) => {
     const transfer = await preparePluginRunnerCredentials({ provider, identity: "revision", accountIdentity: "account",
@@ -154,6 +162,7 @@ describe("plugin Runner provider environment credentials", () => {
     ["opencode", { PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example.test/v1" }],
     ["opencode", { PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
     ["opencode", { OPENROUTER_API_KEY: "fixture-openrouter", PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example.test/v1", PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
+    ["opencode", { GEMINI_API_KEY: "fixture-gemini", OPENAI_API_KEY: "fixture-openai" }],
     ["opencode", { OPENROUTER_API_KEY: "fixture\0value" }],
   ] as const)("fails closed for an incomplete or ambiguous %s credential", async (provider, environment) => {
     const result = preparePluginRunnerCredentials({ provider, identity: "revision", environment: { ...blanks, ...environment } });

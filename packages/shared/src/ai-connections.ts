@@ -97,7 +97,7 @@ export const AI_CONNECTION_CAPABILITIES: Record<
     methods: { api_key: { adapters: ["copilot_runtime"], envKey: "COPILOT_GITHUB_TOKEN" } },
   },
   google: { name: "Google", methods: {
-    api_key: { adapters: ["gemini_local", "pi_local", "antigravity_runtime"], envKey: "GEMINI_API_KEY" },
+    api_key: { adapters: ["gemini_local", "pi_local", "opencode_local", "antigravity_runtime"], envKey: "GEMINI_API_KEY" },
     subscription: { adapters: ["antigravity_runtime"], envKey: "GEMINI_HOME" },
   } },
   anthropic: {
@@ -107,14 +107,14 @@ export const AI_CONNECTION_CAPABILITIES: Record<
         adapters: ["claude_local"],
         envKey: "CLAUDE_CODE_OAUTH_TOKEN",
       },
-      api_key: { adapters: ["claude_local", "pi_local"], envKey: "ANTHROPIC_API_KEY" },
+      api_key: { adapters: ["claude_local", "pi_local", "opencode_local"], envKey: "ANTHROPIC_API_KEY" },
     },
   },
   openai: {
     name: "OpenAI",
     methods: {
       subscription: { adapters: ["codex_local"], envKey: "CODEX_HOME" },
-      api_key: { adapters: ["codex_local", "pi_local"], envKey: "OPENAI_API_KEY" },
+      api_key: { adapters: ["codex_local", "pi_local", "opencode_local"], envKey: "OPENAI_API_KEY" },
     },
   },
   openrouter: {
@@ -127,7 +127,7 @@ export const AI_CONNECTION_CAPABILITIES: Record<
     name: "Grok",
     methods: {
       subscription: { adapters: ["grok_local"], envKey: "GROK_HOME" },
-      api_key: { adapters: ["grok_local"], envKey: "XAI_API_KEY" },
+      api_key: { adapters: ["grok_local", "opencode_local"], envKey: "XAI_API_KEY" },
     },
   },
 };
@@ -158,8 +158,8 @@ export function isAiConnectionCompatible(
     : requirement.method ? [methods[requirement.method]] : [];
   return (
     candidates.some((method) => method?.adapters.includes(adapterType)) &&
-    (requirement.provider !== "openrouter" ||
-      (typeof model === "string" && model.startsWith("openrouter/")))
+    ((adapterType !== "opencode_local" && requirement.provider !== "openrouter") ||
+      (typeof model === "string" && model.startsWith(`${requirement.provider}/`)))
   );
 }
 export type AiConnectionUnavailableReason =

@@ -11,7 +11,7 @@ import {
 // A config copied from another provider can retain unrelated keys.
 const PROVIDER_AUTH_ENV_KEYS: Record<AiProvider, readonly string[]> = {
   github: ["COPILOT_GITHUB_TOKEN"],
-  google: ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"],
+  google: ["GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"],
   anthropic: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"],
   openai: ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME", "OPENAI_BASE_URL"],
   openrouter: ["OPENROUTER_API_KEY", "OPENCODE_AUTH_JSON", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "PAPERCLIP_OPENCODE_PROVIDERS"],
@@ -39,11 +39,14 @@ export function defaultAiConnectionForHire(
     // the new agent. Never silently replace an incompatible pool with local auth.
     // OpenCode also supports explicitly configured providers whose models are
     // outside the managed OpenRouter catalog. Their auth still takes precedence.
-    const childProvider = adapterType === "opencode_local"
-      || (adapterType === "paperclip_runner" && config.provider === "opencode")
-      ? "openrouter"
-      : AI_PROVIDERS.find((provider) =>
-        compatible({ provider, method: "api_key", mode: "responsible_user" }));
+    const matchedProvider = AI_PROVIDERS.find((provider) =>
+      compatible({ provider, method: "api_key", mode: "responsible_user" }));
+    const childProvider = matchedProvider ?? (
+      adapterType === "opencode_local"
+        || (adapterType === "paperclip_runner" && config.provider === "opencode")
+        ? "openrouter"
+        : undefined
+    );
     return childProvider && hasChildAuth(childProvider) ? undefined : inherited.data;
   }
   if (inherited.data.mode !== "delegated" && compatible(inherited.data)) {

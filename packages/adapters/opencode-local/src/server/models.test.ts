@@ -315,4 +315,28 @@ describe("openCode models", () => {
     await assertion;
     expect(spy).toHaveBeenCalledTimes(3);
   });
+
+  it("mirrors GEMINI_API_KEY into GOOGLE_GENERATIVE_AI_API_KEY during model discovery", async () => {
+    const spy = vi.spyOn(serverUtils, "runChildProcess").mockResolvedValueOnce({
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      stdout: "google/gemini-2.5-flash\n",
+      stderr: "",
+      pid: 1,
+      startedAt: new Date().toISOString(),
+    });
+
+    await expect(
+      discoverOpenCodeModels({
+        env: { GEMINI_API_KEY: "gemini-discovery-key" },
+      }),
+    ).resolves.toEqual([
+      { id: "google/gemini-2.5-flash", label: "google/gemini-2.5-flash" },
+    ]);
+    expect(spy.mock.calls[0]?.[3]?.env).toMatchObject({
+      GEMINI_API_KEY: "gemini-discovery-key",
+      GOOGLE_GENERATIVE_AI_API_KEY: "gemini-discovery-key",
+    });
+  });
 });

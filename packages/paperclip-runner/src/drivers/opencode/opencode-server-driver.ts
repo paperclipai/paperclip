@@ -381,6 +381,9 @@ export class OpenCodeServerDriver implements HarnessDriver {
           this.#options.environment?.OPENROUTER_API_KEY,
           this.#options.environment?.PAPERCLIP_AI_PROVIDER_KEY,
           this.#options.environment?.PAPERCLIP_OPENROUTER_PROXY_TOKEN,
+          ...OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS.map(
+            (key) => this.#options.environment?.[key],
+          ),
         ]),
       };
     }
@@ -2716,6 +2719,21 @@ async function startRuntime(input: {
   const identityValues = identityKey ? [identityKey, JSON.stringify(identityKey).slice(1, -1),
     ...identityKey.split(/\r?\n/).filter(line => line && !line.startsWith("-----"))] : [];
   const providerEnvironment = input.options.environment ?? process.env;
+  const [modelProvider, ...modelIdParts] = input.options.model.split("/");
+  const providerModelId = modelIdParts.join("/");
+  const providerRoute = modelProvider === "openrouter"
+    ? providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL
+      ? {
+          baseUrl: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL,
+          key: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN ?? "",
+        }
+      : { baseUrl: "https://openrouter.ai/api/v1", key: providerEnvironment.OPENROUTER_API_KEY ?? "" }
+    : modelProvider === "paperclip" && input.options.environment?.PAPERCLIP_AI_PROVIDER_URL
+      ? { baseUrl: input.options.environment.PAPERCLIP_AI_PROVIDER_URL, key: input.options.environment.PAPERCLIP_AI_PROVIDER_KEY ?? "" }
+      : null;
+  const directProviderEnvironment = providerRoute
+    ? {}
+    : resolveDirectOpenCodeProviderEnvironment(modelProvider, providerEnvironment);
   const sensitiveValues = [
     ...identityValues,
     ...Object.entries(taskEnvironment).flatMap(([key, value]) =>
@@ -2726,18 +2744,23 @@ async function startRuntime(input: {
     providerEnvironment.OPENROUTER_API_KEY,
     providerEnvironment.PAPERCLIP_AI_PROVIDER_KEY,
     providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN,
+    ...OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS.map(key => providerEnvironment[key]),
+    ...Object.values(directProviderEnvironment),
   ].filter((value): value is string => Boolean(value));
   input.trace?.addSensitiveValues(sensitiveValues);
-  // Configured secrets must never reach OpenCode's captured tool output, its
-  // session store, or the model. Prepared before launch; a launch that cannot
-  // protect them does not start.
+  // Configured secrets and direct provider API keys must never reach OpenCode's
+  // captured tool output, its session store, or the model. Prepared before
+  // launch; a launch that cannot protect them does not start.
   const outputCustody = await prepareOpenCodeOutputCustody({
     directory: join(isolatedHome, ".paperclip-output-custody"),
     // Shared by every session of this runtime so the wrapper is written once.
     binDirectory: join(resolve(input.options.runtimeDirectory), "output-custody"),
     configDirectory: join(configHome, "opencode"),
-    environment: sanitizedEnvironment(input.options.environment, {}),
-    secrets: configuredSecretEnvironment(input.options.environment),
+    environment: sanitizedEnvironment(input.options.environment, directProviderEnvironment),
+    secrets: [
+      ...configuredSecretEnvironment(input.options.environment),
+      ...Object.entries(directProviderEnvironment).map(([name, value]) => ({ name, value })),
+    ],
   }).catch(async error => {
     await bridge.close().catch(() => {});
     await removeIsolatedHome(isolatedHome).catch(() => {});
@@ -2754,18 +2777,6 @@ async function startRuntime(input: {
     externalDirectories[`${root}/**`] = "allow";
   }
   if (instructionRoot) externalDirectories[`${instructionRoot}/**`] = "allow";
-  const [modelProvider, ...modelIdParts] = input.options.model.split("/");
-  const providerModelId = modelIdParts.join("/");
-  const providerRoute = modelProvider === "openrouter"
-    ? providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL
-      ? {
-          baseUrl: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL,
-          key: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN ?? "",
-        }
-      : { baseUrl: "https://openrouter.ai/api/v1", key: providerEnvironment.OPENROUTER_API_KEY ?? "" }
-    : modelProvider === "paperclip" && input.options.environment?.PAPERCLIP_AI_PROVIDER_URL
-      ? { baseUrl: input.options.environment.PAPERCLIP_AI_PROVIDER_URL, key: input.options.environment.PAPERCLIP_AI_PROVIDER_KEY ?? "" }
-      : null;
   const providerProxy = providerRoute
     ? await startOpenCodeProviderProxy(providerRoute.baseUrl, providerRoute.key, providerModelId, providerEnvironment, input.onUpstreamServed, outputCustody?.values ?? []).catch(async error => {
         await bridge.close().catch(() => {});
@@ -2870,6 +2881,7 @@ async function startRuntime(input: {
     const environment = sanitizedEnvironment(
       input.options.environment,
       {
+        ...directProviderEnvironment,
         HOME: isolatedHome,
         XDG_CONFIG_HOME: configHome,
         XDG_DATA_HOME: dataHome,
@@ -3402,6 +3414,43 @@ async function* parseSse(
   }
 }
 
+const OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS = [
+  "GOOGLE_GENERATIVE_AI_API_KEY",
+  "GEMINI_API_KEY",
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "XAI_API_KEY",
+  "GROQ_API_KEY",
+  "OPENCODE_API_KEY",
+] as const;
+
+const OPENCODE_DIRECT_PROVIDER_ENV_MAP: Readonly<Record<string, readonly string[]>> = {
+  google: ["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"],
+  openai: ["OPENAI_API_KEY"],
+  anthropic: ["ANTHROPIC_API_KEY"],
+  xai: ["XAI_API_KEY"],
+  groq: ["GROQ_API_KEY"],
+  opencode: ["OPENCODE_API_KEY"],
+};
+
+function resolveDirectOpenCodeProviderEnvironment(
+  modelProvider: string | undefined,
+  source: NodeJS.ProcessEnv,
+): Record<string, string> {
+  if (!modelProvider) return {};
+  const keys = OPENCODE_DIRECT_PROVIDER_ENV_MAP[modelProvider];
+  if (!keys) return {};
+  const resolved: Record<string, string> = {};
+  for (const key of keys) {
+    const value = source[key]?.trim();
+    if (value) resolved[key] = value;
+  }
+  if (modelProvider === "google" && !resolved.GOOGLE_GENERATIVE_AI_API_KEY && resolved.GEMINI_API_KEY) {
+    resolved.GOOGLE_GENERATIVE_AI_API_KEY = resolved.GEMINI_API_KEY;
+  }
+  return resolved;
+}
+
 function sanitizedEnvironment(
   source: NodeJS.ProcessEnv | undefined,
   overrides: Record<string, string>,
@@ -3548,7 +3597,7 @@ function redact(
   }
   return redacted
     .replace(
-      /(OPENROUTER_API_KEY|authorization|password|token|secret)\s*[:=]\s*[^\s,}\]]+/gi,
+      /([A-Z0-9_]*API_KEY|authorization|password|token|secret)\s*[:=]\s*[^\s,}\]]+/gi,
       "$1=[REDACTED]",
     )
     .slice(0, 8_192);
