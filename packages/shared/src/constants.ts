@@ -1138,6 +1138,7 @@ export const RUN_STARTUP_STAGES = [
   "getting_ready",
   "starting_environment",
   "preparing_workspace",
+  "loading_skills",
   "restoring_session",
   "connecting_tools",
   "starting_agent",

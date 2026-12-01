@@ -42,7 +42,8 @@ import { context as otelContext, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { withRunExecutionTiming } from "../execution-preparation-timing.js";
-import { buildNativeRuntimeContext, resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
+import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
+import { buildNativeRuntimeContext, notePreparedRuntimeContext, prepareRuntimeContextSource, resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 
 const temporaryRoots: string[] = [];
 let previousPaperclipHome: string | undefined;
@@ -503,4 +504,27 @@ it("keeps instructions, selected skills, and MCP concurrent and distinguishes co
     await provider.shutdown();
     vi.unstubAllEnvs();
   }
+});
+
+
+it("reuses only the freshly prepared context for the exact run and skill paths", async () => {
+  const context = nativeRuntimeContextFixture();
+  context.skills.push({ key: "company/skill", runtimeName: "skill", versionId: "version",
+    bundle: { ...context.instructions.bundle } });
+  const binding = { companyId: "company", runId: "run", agentId: "agent" };
+  const select = vi.fn(() => { throw new Error("rehydration required"); });
+  const db = { select } as unknown as Db;
+  const options = { deferUntilStaged: false, reusePrepared: true };
+
+  notePreparedRuntimeContext(binding, context);
+  const source = await prepareRuntimeContextSource(db, binding, context, options);
+  expect(source.described).toBe(context);
+  expect(await source.forStaging()).toBe(context);
+  expect(select).not.toHaveBeenCalled();
+
+  await expect(prepareRuntimeContextSource(db, binding, structuredClone(context), options)).rejects.toThrow("rehydration required");
+  await expect(prepareRuntimeContextSource(db, { ...binding, runId: "other" }, context, options)).rejects.toThrow("rehydration required");
+  await expect(prepareRuntimeContextSource(db, binding, context, { ...options, reusePrepared: false })).rejects.toThrow("rehydration required");
+  context.skills[0]!.bundle.rootPath = "/tmp/other-bundle";
+  await expect(prepareRuntimeContextSource(db, binding, context, options)).rejects.toThrow("rehydration required");
 });

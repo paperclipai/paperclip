@@ -13,6 +13,9 @@ import { publishLiveEvent } from "./live-events.js";
 const STAGE_BY_STEP: ReadonlyMap<string, RunStartupStage> = new Map([
   ["heartbeat.prepare.workspace_environment_acquire", "starting_environment"],
   ["heartbeat.prepare.workspace_environment_realize", "preparing_workspace"],
+  ["heartbeat.prepare.configuration_skills", "loading_skills"],
+  ["heartbeat.prepare.configuration_skills_adopted", "loading_skills"],
+  ["runtime_context.skills", "loading_skills"],
   ["native.controller.state_migration", "restoring_session"],
   ["native.controller.backend_setup", "connecting_tools"],
   ["runner.session.startup", "starting_agent"],

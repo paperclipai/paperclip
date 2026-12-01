@@ -49,6 +49,7 @@ import {
   buildNativeExecutionInput,
   buildNativeExecutionWithCheckpoint,
   buildNativeRuntimeContext,
+  notePreparedRuntimeContext,
   ensureNativeCompletionContract,
   findNativeSessionResumeRun,
   isUnusedNativeSessionBootstrap,
@@ -958,6 +959,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         buildExecution,
       });
       nativeExecution = nativeExecutionWithCheckpoint.execution;
+      if ("runtimeContext" in nativeExecution) notePreparedRuntimeContext(nativeExecution.binding, nativeExecution.runtimeContext);
       nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;
       if (
         nativeSessionId !==

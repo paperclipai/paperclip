@@ -37,6 +37,7 @@ it("names every startup stage and the resumed session", () => {
   for (const stage of RUN_STARTUP_STAGES) expect(RUN_STARTUP_STAGE_LABELS[stage]).toBeTruthy();
   expect(runStartupStageLabel("starting_environment")).toBe("Waking up");
   expect(runStartupStageLabel("connecting_tools")).toBe("Connecting tools");
+  expect(runStartupStageLabel("loading_skills")).toBe("Loading skills");
   expect(runStartupStageLabel("starting_agent")).toBe("Starting agent");
   expect(runStartupStageLabel("starting_agent", true)).toBe("Resuming session");
   expect(runStartupStageLabel("preparing_workspace", true)).toBe("Preparing workspace");

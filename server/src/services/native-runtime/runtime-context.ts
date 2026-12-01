@@ -300,6 +300,18 @@ export async function rehydratePinnedSkillAssets(
   return { ...context, skills };
 }
 
+type RuntimeBinding = { companyId: string; runId: string; agentId: string };
+const freshlyPreparedContexts = new WeakMap<NativeRuntimeContextSnapshot, { binding: RuntimeBinding; skills: string }>();
+
+/** Only the in-memory context from fresh runtime selection can skip recovery.
+ * The receipt includes bundle paths, which the portable context digest omits. */
+export function notePreparedRuntimeContext(binding: RuntimeBinding, context: NativeRuntimeContextSnapshot) {
+  freshlyPreparedContexts.set(context, {
+    binding: { companyId: binding.companyId, runId: binding.runId, agentId: binding.agentId },
+    skills: JSON.stringify(context.skills),
+  });
+}
+
 /**
  * The admitted context names every skill by digest, so the Runner's copy is
  * described without local files. Pinned skill files are rehydrated on this
@@ -310,8 +322,13 @@ export async function prepareRuntimeContextSource(
   db: Db,
   binding: { companyId: string; runId: string; agentId: string },
   context: NativeRuntimeContextSnapshot,
-  options: { deferUntilStaged: boolean },
+  options: { deferUntilStaged: boolean; reusePrepared?: boolean },
 ) {
+  const prepared = options.reusePrepared && freshlyPreparedContexts.get(context);
+  if (prepared && prepared.binding.runId === binding.runId && prepared.binding.companyId === binding.companyId
+    && prepared.binding.agentId === binding.agentId && prepared.skills === JSON.stringify(context.skills)) {
+    return { described: context, forStaging: async () => context };
+  }
   // Defer only when preparation already checked access to every admitted skill:
   // each one is pinned to its exact version in the run's saved selection.
   const pinned = options.deferUntilStaged && context.skills.length > 0

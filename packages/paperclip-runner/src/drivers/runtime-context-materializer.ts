@@ -14,6 +14,7 @@ import {
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parse as parseToml } from "smol-toml";
+import { linkSharedSkillHome, unlinkSharedSkillHome } from "./native-skill-set.js";
 import { codexObservabilityToml } from "./agent-observability.js";
 
 import type { NativeRuntimeContextSnapshot } from "../contracts/runtime-context.js";
@@ -182,14 +183,14 @@ async function removeMaterializedTree(
   skillsHome: string,
   removeTree: (path: string) => Promise<void>,
 ): Promise<void> {
-  const exists = await lstat(skillsHome).then(
-    () => true,
+  const info = await lstat(skillsHome).catch(
     (error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return false;
+      if (error.code === "ENOENT") return null;
       throw error;
     },
   );
-  if (!exists) return;
+  if (!info) return;
+  if (info.isSymbolicLink()) return unlinkSharedSkillHome(skillsHome);
   await unprotectMaterializedTree(skillsHome);
   await removeTree(skillsHome);
 }
@@ -208,6 +209,8 @@ export async function materializeNativeRuntimeSkills(
   context: NativeRuntimeContextSnapshot | null,
   skillsHome: string,
   dependencies: {
+    reuseSkillSet?: boolean;
+    linkFile?: typeof import("node:fs/promises").link;
     /** Internal test seam for failed staging cleanup coverage. */
     removeTree?: (path: string) => Promise<void>;
     /** Internal test seam for publication failure coverage. */
@@ -236,9 +239,6 @@ export async function materializeNativeRuntimeSkills(
         }
       }
     }
-    for (const skill of context.skills) {
-      await assertSafeTree(skill.bundle.rootPath);
-    }
   }
 
   const skillsHomeExists = await lstat(skillsHome).then(
@@ -249,6 +249,7 @@ export async function materializeNativeRuntimeSkills(
     },
   );
   if (skillsHomeExists) {
+    for (const skill of context?.skills ?? []) await assertSafeTree(skill.bundle.rootPath);
     throw new Error(
       "runtime context skills home must be a fresh destination",
     );
@@ -259,6 +260,10 @@ export async function materializeNativeRuntimeSkills(
   const stagingHome = join(parent, `.paperclip-skills-staging-${nonce}`);
   await mkdir(parent, { recursive: true, mode: 0o700 });
   await chmod(parent, 0o700);
+  if (context?.skills.length && dependencies.reuseSkillSet
+    && process.env.PAPERCLIP_SKILL_SET_REUSE !== "0"
+    && await linkSharedSkillHome(context.skills, skillsHome, safeMaterializationTarget, dependencies.linkFile).catch(() => false)) return;
+  for (const skill of context?.skills ?? []) await assertSafeTree(skill.bundle.rootPath);
   await mkdir(stagingHome, { mode: 0o700 });
   try {
     for (const skill of context?.skills ?? []) {
@@ -337,10 +342,12 @@ export async function prepareIsolatedCodexHome(input: {
   codexHome: string;
   sourceCodexHome?: string | null;
   apiKey?: string | null;
+  reuseSkillSet?: boolean;
 }): Promise<void> {
   await materializeNativeRuntimeSkills(
     input.context,
     join(input.codexHome, "skills"),
+    { reuseSkillSet: input.reuseSkillSet },
   );
 
   const providerConfig = await managedCodexProviderConfig(input.sourceCodexHome);

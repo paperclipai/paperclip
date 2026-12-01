@@ -10972,7 +10972,9 @@ export async function executePaperclipNativeSession(input: {
         });
         preparedInput = {
           ...preparedInput,
-          execution: preparedExecution,
+          execution: "runtimeContext" in input.execution && "runtimeContext" in preparedExecution
+            ? { ...preparedExecution, runtimeContext: input.execution.runtimeContext }
+            : preparedExecution,
           preparedExecutionAdmission: { admissionSha256, preparedSha256: nativeSha256(preparedExecution) },
         };
       }
@@ -12874,7 +12876,7 @@ async function executePaperclipNativeSessionAttempt(
             onSessionAdmission: async () => {
               if (existingWarmSession) runnerdBackend?.bindDiagnosticSession?.(existingWarmSession);
               // Invalidate prior stop evidence before a backend can spawn.
-              await appendHeartbeatRunEvent(input.db, {
+              await trace.measure("native.controller.process_start_receipt", () => appendHeartbeatRunEvent(input.db, {
                 companyId: input.execution.binding.companyId,
                 runId: input.execution.binding.runId,
                 agentId: input.execution.binding.agentId,
@@ -12886,7 +12888,7 @@ async function executePaperclipNativeSessionAttempt(
                 // The provider attempt opens that attempt's outcome window for
                 // the work-based budget (provider-attempt-outcome.ts).
                 payload: { hostname: hostname(), providerAttempt: attempt, requestedAt: new Date().toISOString() },
-              });
+              }));
               // Fail mode (restart chaos only) is a runnerd start that failed before the process existed.
               crashPoint("native.process_start.after_requested_before_spawn", { fail: () => Object.assign(
                 new Error("spawn paperclip-runnerd EAGAIN"), { code: "EAGAIN", syscall: "spawn paperclip-runnerd" }) });
@@ -17542,8 +17544,12 @@ async function createRunnerdBackendWithinSessionClaim(
   // A reconnect to a live remote Runner stages nothing unless it relaunches, so
   // it does not wait on this server's skill cache before reaching the Runner.
   const runtimeContextSource = "runtimeContext" in input.execution
-    ? await prepareRuntimeContextSource(input.db, input.execution.binding, input.execution.runtimeContext,
-      { deferUntilStaged: input.restartRecovery?.kind === "reattach_remote_runner" && remoteRunnerFilesystemRoot !== null })
+    ? await measureNativeRunnerSpan(input.trace, "runtime_context.source", () => "runtimeContext" in input.execution
+      ? prepareRuntimeContextSource(input.db, input.execution.binding, input.execution.runtimeContext, {
+          deferUntilStaged: input.restartRecovery?.kind === "reattach_remote_runner" && remoteRunnerFilesystemRoot !== null,
+          reusePrepared: !input.restartRecovery && !remoteTarget,
+        })
+      : Promise.resolve(null))
     : null;
   const sourceRuntimeContext = runtimeContextSource?.described ?? null;
   const remoteRuntimeContext: NativeRuntimeContextSnapshot | null =

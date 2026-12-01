@@ -6369,6 +6369,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       await prepareIsolatedCodexHome({
         context: sourceRuntimeContext,
+        reuseSkillSet: this.options.runnerFilesystemRoot === undefined && !this.options.prepareLaunch
+          && this.options.environment?.PAPERCLIP_SKILL_SET_REUSE !== "0",
         codexHome: localCodexHome,
         observability: this.options.observability,
         sourceCodexHome:
@@ -7515,6 +7517,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         await prepareIsolatedCodexHome({
           ...auth,
           context: sourceRuntimeContext,
+          reuseSkillSet: this.options.runnerFilesystemRoot === undefined && !this.options.prepareLaunch
+            && this.options.environment?.PAPERCLIP_SKILL_SET_REUSE !== "0",
           observability: this.options.observability,
         });
       }
