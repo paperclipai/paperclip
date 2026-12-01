@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, beforeEach } from "vitest";
 import { validateReturnPlan, hasApprovalMarker, isExemptActor, RETURN_PLAN_FIELDS } from "./terminate-pause-approval.js";
+import { RETURN_PLAN_REQUIRED_FIELDS, EXEMPT_AGENT_IDS } from "./terminate-pause-approval-config.js";
 import type { Request } from "express";
 
 describe("validateReturnPlan", () => {
@@ -94,5 +95,24 @@ describe("isExemptActor", () => {
 
   it("blocks requests with no actor type", () => {
     expect(isExemptActor(makeMockRequest("none"))).toBe(false);
+  });
+});
+
+describe("config: RETURN_PLAN_REQUIRED_FIELDS", () => {
+  it("matches RETURN_PLAN_FIELDS from validation module", () => {
+    expect(RETURN_PLAN_REQUIRED_FIELDS).toEqual(["why", "replacement", "when", "how"]);
+    expect(RETURN_PLAN_FIELDS).toEqual(RETURN_PLAN_REQUIRED_FIELDS);
+  });
+});
+
+describe("config: EXEMPT_AGENT_IDS", () => {
+  it("is an empty array by default", () => {
+    expect(EXEMPT_AGENT_IDS).toEqual([]);
+  });
+});
+
+describe("config: APPROVAL_MARKER", () => {
+  it("equals APPROVED", () => {
+    expect(APPROVAL_MARKER).toEqual("APPROVED");
   });
 });

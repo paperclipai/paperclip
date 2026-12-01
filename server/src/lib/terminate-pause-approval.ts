@@ -6,9 +6,12 @@ import type { Request } from "express";
 /**
  * Pure validation utilities for terminate/pause approval guards.
  * Used by both route handlers and unit tests.
+ * All knobs are externalized in terminate-pause-approval-config.ts.
  */
 
-export const RETURN_PLAN_FIELDS = ["why", "replacement", "when", "how"] as const;
+import { RETURN_PLAN_REQUIRED_FIELDS, APPROVAL_MARKER, EXEMPT_AGENT_IDS } from "./terminate-pause-approval-config.js";
+
+export const RETURN_PLAN_FIELDS = RETURN_PLAN_REQUIRED_FIELDS;
 
 /**
  * Validate that a return-plan object contains all required fields with non-empty string values.
@@ -38,18 +41,19 @@ export function validateReturnPlan(plan: unknown): string | null {
  * Check whether a comment body contains an APPROVED marker (case-insensitive substring match).
  */
 export function hasApprovalMarker(body: string): boolean {
-  return body.toUpperCase().includes("APPROVED");
+  return body.toUpperCase().includes(APPROVAL_MARKER.toUpperCase());
 }
 
 /**
  * Check if the requester is exempt from approval requirements.
  * Board actors are always exempt. Agents with IDs in EXEMPT_AGENT_IDS are also exempt.
+ * EXEMPT_AGENT_IDS comes from config (terminate-pause-approval-config.ts).
  */
-export const EXEMPT_AGENT_IDS = new Set<string>();
+const _EXEMPT_AGENT_IDS_SET = new Set(EXEMPT_AGENT_IDS);
 
 export function isExemptActor(req: Request): boolean {
   if (req.actor.type === "board") return true;
-  if (req.actor.agentId && EXEMPT_AGENT_IDS.has(req.actor.agentId)) return true;
+  if (req.actor.agentId && _EXEMPT_AGENT_IDS_SET.has(req.actor.agentId)) return true;
   return false;
 }
 
