@@ -192,7 +192,9 @@ a reconnect requirement.
 
 An explicit dedicated-agent grant overrides personal selection. Revoked, disabled, unavailable, or ambiguous dedicated grants do not fall back to a person's account. Removing the dedicated configuration restores personal selection.
 
-Connection setup and permissions display: “This agent uses this GitHub account for everyone's work, instead of the person giving instructions.”
+A dedicated account signs in one agent, and it also serves every agent picked for its connection: an agent with an install of the connection, or an agent that the connection's app profile binds. An agent that has its own dedicated account uses its own account first. An agent that is not picked does not get the account. A dedicated connection is available only to the agents that you pick, not to every agent in the company.
+
+Connection setup and permissions display: “This agent uses this GitHub account for everyone's work, instead of the person giving instructions.” When more than one agent is picked, the permissions page lists each agent that uses the account.
 
 The GitHub permissions page shows repositories across all connected accounts in one scrollable list. It has no account filter or repository search. Repository icons, private-repository indicators, refresh, and GitHub configuration links remain available. The “Add More Repos on GitHub” button opens GitHub’s app installation and repository-access setup.
 

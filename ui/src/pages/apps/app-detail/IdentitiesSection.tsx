@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Building2, Loader2, Lock, RefreshCw, TriangleAlert, UserRound } from "lucide-react";
 import type {
   ConnectionAudienceMember,
@@ -84,6 +84,7 @@ export function IdentitiesSection({
   ownerUserId,
   connectedUser,
   dedicatedAgent,
+  sharedWithAgents = [],
   grantsQuery,
   loading,
   error,
@@ -105,6 +106,7 @@ export function IdentitiesSection({
   ownerUserId: string | null;
   connectedUser: { label: string; image: string | null } | null;
   dedicatedAgent: { id: string; name: string; urlKey?: string | null } | null;
+  sharedWithAgents?: Array<{ id: string; name: string; urlKey?: string | null }>;
   grantsQuery: ConnectionGrantsResponse | undefined;
   loading: boolean;
   error: boolean;
@@ -178,20 +180,35 @@ export function IdentitiesSection({
 
   if (credentialPolicy === "per_agent") {
     const github = agentGrant?.providerTenant?.github;
+    const identityAgents = dedicatedAgent
+      ? [dedicatedAgent, ...sharedWithAgents.filter((agent) => agent.id !== dedicatedAgent.id)]
+      : sharedWithAgents;
     return (
       <section className="flex flex-col gap-3">
         <h2 className={GROUP_LABEL}>GitHub identity</h2>
-        <p className="px-4 text-sm text-muted-foreground">This agent uses this GitHub account for everyone’s work, instead of the person giving instructions.</p>
+        <p className="px-4 text-sm text-muted-foreground">
+          {identityAgents.length > 1
+            ? "These agents use this GitHub account for everyone’s work, instead of the person giving instructions."
+            : "This agent uses this GitHub account for everyone’s work, instead of the person giving instructions."}
+        </p>
         <IdentityRow
           title={github ? <span className={ANALYTICS_MASK_CLASS}>@{github.login}</span> : "Dedicated GitHub account"}
           status={agentGrant?.status ?? null}
-          detail={dedicatedAgent ? (
-            <Link
-              to={agentUrl(dedicatedAgent)}
-              className="transition-colors hover:text-foreground hover:underline"
-            >
-              Used only by {dedicatedAgent.name}
-            </Link>
+          detail={identityAgents.length > 0 ? (
+            <span>
+              {identityAgents.length > 1 ? "Used by " : "Used only by "}
+              {identityAgents.map((agent, index) => (
+                <Fragment key={agent.id}>
+                  {index > 0 ? ", " : null}
+                  <Link
+                    to={agentUrl(agent)}
+                    className="transition-colors hover:text-foreground hover:underline"
+                  >
+                    {agent.name}
+                  </Link>
+                </Fragment>
+              ))}
+            </span>
           ) : "Dedicated to one agent"}
           actions={!agentGrant && dedicatedAgent && capabilities?.canConfigure ? (
             <Button size="sm" disabled={connectPending} onClick={() => onConnectAgent(dedicatedAgent.id)}>

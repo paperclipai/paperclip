@@ -1,6 +1,13 @@
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq, inArray, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { connectionGrants, toolAccessAuditEvents, toolConnections } from "@paperclipai/db";
+import {
+  connectionGrants,
+  toolAccessAuditEvents,
+  toolConnectionInstalls,
+  toolConnections,
+  toolProfileBindings,
+  toolProfiles,
+} from "@paperclipai/db";
 import type { CreateToolConnection } from "@paperclipai/shared";
 import { conflict } from "../../../errors.js";
 import { connectionActorUserId } from "../actor.js";
@@ -8,8 +15,54 @@ import type { ActorInfo } from "../types.js";
 
 type ConnectionGrant = typeof connectionGrants.$inferSelect;
 
+const APP_PROFILE_PREFIX = "app:";
+
+export async function agentPickedConnectionIds(
+  db: Pick<Db, "select">,
+  companyId: string,
+  agentId: string,
+  connectionIds: string[],
+): Promise<Set<string>> {
+  if (connectionIds.length === 0) return new Set();
+  const [installs, bindings] = await Promise.all([
+    db.select({ connectionId: toolConnectionInstalls.connectionId }).from(toolConnectionInstalls).where(and(
+      eq(toolConnectionInstalls.companyId, companyId),
+      inArray(toolConnectionInstalls.connectionId, connectionIds),
+      eq(toolConnectionInstalls.targetType, "agent"),
+      eq(toolConnectionInstalls.targetId, agentId),
+    )),
+    db.select({ profileKey: toolProfiles.profileKey }).from(toolProfileBindings)
+      .innerJoin(toolProfiles, eq(toolProfiles.id, toolProfileBindings.profileId))
+      .where(and(
+        eq(toolProfileBindings.companyId, companyId),
+        eq(toolProfiles.companyId, companyId),
+        eq(toolProfiles.status, "active"),
+        inArray(toolProfiles.profileKey, connectionIds.map((id) => `${APP_PROFILE_PREFIX}${id}`)),
+        eq(toolProfileBindings.targetType, "agent"),
+        eq(toolProfileBindings.targetId, agentId),
+      )),
+  ]);
+  return new Set([
+    ...installs.map((row) => row.connectionId),
+    ...bindings.map((row) => row.profileKey.slice(APP_PROFILE_PREFIX.length)),
+  ]);
+}
+
+export async function agentGrantScope(
+  db: Pick<Db, "select">,
+  connection: { id: string; companyId: string },
+  agentId: string,
+): Promise<SQL | undefined> {
+  const picked = await agentPickedConnectionIds(db, connection.companyId, agentId, [connection.id]);
+  return picked.has(connection.id) ? undefined : eq(connectionGrants.subjectAgentId, agentId);
+}
+
+export function agentGrantPreference(agentId: string): SQL[] {
+  return [desc(eq(connectionGrants.status, "active")), desc(eq(connectionGrants.subjectAgentId, agentId))];
+}
+
 /**
- * Dedicated-agent identities. A per-agent connection serves exactly one
+ * Dedicated-agent identities. A per-agent connection signs in exactly one
  * agent: its credential lives on that agent's grant, never on the connection.
  * OAuth methods write the grant in their callback; methods without sign-in
  * write it here when connect names the agent.

@@ -25,6 +25,8 @@ import {
   toolApplications,
   toolConnectionInstalls,
   toolConnections,
+  toolProfileBindings,
+  toolProfiles,
   userSecretDefinitions,
 } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
@@ -559,6 +561,39 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         source: "dedicated",
         env: {},
       });
+    });
+    it("lends a dedicated account to every agent picked for its connection", async () => {
+      const input = await seed();
+      const personal = await grant(input, "A");
+      const robot = await grant(input, "robot", true);
+      const [installed, bound, unpicked] = [randomUUID(), randomUUID(), randomUUID()];
+      await db.insert(agents).values([installed, bound, unpicked].map((id) => ({
+        id, companyId: input.companyId, name: id, role: "engineer", adapterType: "codex_local",
+      })));
+      await db.insert(toolConnectionInstalls).values([installed, bound, unpicked].map((targetId) => ({
+        companyId: input.companyId, connectionId: personal.connectionId, targetType: "agent" as const, targetId,
+      })));
+      await db.insert(toolConnectionInstalls).values({
+        companyId: input.companyId, connectionId: robot.connectionId, targetType: "agent", targetId: installed,
+      });
+      const [profile] = await db.insert(toolProfiles).values({
+        companyId: input.companyId, profileKey: `app:${robot.connectionId}`, name: `app ${robot.connectionId}`,
+      }).returning();
+      await db.insert(toolProfileBindings).values({
+        companyId: input.companyId, profileId: profile!.id, targetType: "agent", targetId: bound,
+      });
+      for (const agentId of [installed, bound]) {
+        expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId, responsibleUserId: "A" }))
+          .toMatchObject({ configured: true, identitySource: "dedicated", grant: { id: robot.id } });
+      }
+      expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: unpicked, responsibleUserId: "A" }))
+        .toMatchObject({ configured: true, identitySource: "personal", grant: { id: personal.id } });
+      const own = await grant({ ...input, agentId: installed }, "installed-robot", true);
+      expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: installed, responsibleUserId: "A" }))
+        .toMatchObject({ identitySource: "dedicated", grant: { id: own.id } });
+      await db.update(toolProfiles).set({ status: "archived" }).where(eq(toolProfiles.id, profile!.id));
+      expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: bound, responsibleUserId: "A" }))
+        .toMatchObject({ identitySource: "personal", grant: { id: personal.id } });
     });
     it("does not resolve the company default person's GitHub", async () => {
       const input = await seed();

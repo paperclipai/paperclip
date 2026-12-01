@@ -41,6 +41,7 @@ function isEligibleGitHubIdentityConnection(connection: ToolConnection, agentId:
 function GitHubIdentitySection({
   agentName,
   dedicatedIdentity,
+  sharedIdentity = false,
   personalIdentity,
   loading,
   loadError,
@@ -48,6 +49,7 @@ function GitHubIdentitySection({
 }: {
   agentName: string;
   dedicatedIdentity: { connection: ToolConnection; grant: ConnectionGrant } | null;
+  sharedIdentity?: boolean;
   personalIdentity: { connection: ToolConnection; grant: ConnectionGrant } | null;
   loading: boolean;
   loadError: boolean;
@@ -80,7 +82,9 @@ function GitHubIdentitySection({
                   {dedicatedLogin ? `@${dedicatedLogin}` : "Dedicated GitHub account"}
                 </p>
                 <p className="mt-0.5 text-xs text-muted-foreground">
-                  Used only by {agentName}. This dedicated connection takes precedence over the responsible person&apos;s GitHub.
+                  {sharedIdentity
+                    ? `Shared with the other agents picked for ${dedicatedIdentity.connection.name}.`
+                    : `Used only by ${agentName}.`} This dedicated connection takes precedence over the responsible person&apos;s GitHub.
                 </p>
               </>
             ) : (
@@ -378,7 +382,13 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
     grant.kind === "agent"
     && grant.subjectAgentId === agent.id
     && grant.status === "active"
+  )) ?? githubIdentityRows.find(({ connection, grant }) => (
+    grant.kind === "agent"
+    && grant.status === "active"
+    && connection.credentialPolicy === "per_agent"
+    && installStateFrom(connection.installs).agentIds.has(agent.id)
   )) ?? null;
+  const sharedGitHubIdentity = dedicatedGitHubIdentity !== null && dedicatedGitHubIdentity.grant.subjectAgentId !== agent.id;
   const personalGitHubIdentity = githubIdentityRows.find(({ grant, currentUserId }) => (
     grant.kind === "user"
     && grant.subjectUserId === currentUserId
@@ -579,6 +589,7 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
       <GitHubIdentitySection
         agentName={agent.name}
         dedicatedIdentity={dedicatedGitHubIdentity}
+        sharedIdentity={sharedGitHubIdentity}
         personalIdentity={personalGitHubIdentity}
         loading={connectionsQuery.isLoading || githubGrantQueries.some((query) => query.isLoading)}
         loadError={connectionsQuery.isError || githubGrantQueries.some((query) => query.isError)}

@@ -329,6 +329,11 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const access = permissionDraft?.access ?? savedAccess;
   const managesRemoteMcpAccess = isRemoteMcpConnectorMethod(connection?.config?.sourceTemplateKey, connection?.config?.connectionMethodKey);
   const agents = agentsQuery.data ?? [];
+  const identityAgents = useMemo(() => {
+    if (connection?.credentialPolicy !== "per_agent" || savedAccess.mode !== "specific") return [];
+    const picked = new Set([...savedAccess.agentIds, ...install.agentIds]);
+    return (agentsQuery.data ?? []).filter((agent) => picked.has(agent.id) && agent.status !== "terminated");
+  }, [agentsQuery.data, connection?.credentialPolicy, install.agentIds, savedAccess]);
   const disconnectRemote = useMutation({
     mutationFn: () => toolsApi.archiveConnection(connectionId),
     onSuccess: (removed) => {
@@ -691,6 +696,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                 dedicatedAgent={managedIdentityGrant?.kind === "agent"
                   ? agents.find((agent) => agent.id === managedIdentityGrant.subjectAgentId) ?? null
                   : null}
+                sharedWithAgents={identityAgents}
                 grantsQuery={grantsQuery.data}
                 loading={grantsPending}
                 error={grantsView.kind === "error"}
@@ -726,6 +732,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                 appName={appName}
                 agents={agents}
                 access={access}
+                dedicatedIdentity={connection.credentialPolicy === "per_agent"}
                 install={connection.connectionPurpose === "ai" || connection.connectionPurpose === "tool" ? installStateFrom([]) : install}
                 readOnly={readOnly}
                 canChange={canChange}

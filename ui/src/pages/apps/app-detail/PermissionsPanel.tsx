@@ -35,6 +35,7 @@ export function PermissionsPanel({
   appName,
   agents,
   access,
+  dedicatedIdentity = false,
   install,
   readOnly,
   canChange,
@@ -63,6 +64,7 @@ export function PermissionsPanel({
   | "pending"
 > & {
   connectionId: string;
+  dedicatedIdentity?: boolean;
   install: InstallState;
   onSaveAccess: (next: AccessDraft) => void;
   onSetActionPermission: (ids: string[], next: ActionPermission) => void;
@@ -82,6 +84,7 @@ export function PermissionsPanel({
       <AgentAccessSection
         agents={agents}
         access={access}
+        dedicatedIdentity={dedicatedIdentity}
         install={install}
         capabilities={capabilities}
         disabled={pending}
@@ -113,6 +116,7 @@ export function PermissionsPanel({
 function AgentAccessSection({
   agents,
   access,
+  dedicatedIdentity,
   install,
   capabilities,
   disabled,
@@ -120,6 +124,7 @@ function AgentAccessSection({
 }: {
   agents: Agent[];
   access: AccessDraft;
+  dedicatedIdentity: boolean;
   install: InstallState;
   capabilities: ToolConnectionCapabilities | undefined;
   disabled: boolean;
@@ -163,13 +168,18 @@ function AgentAccessSection({
                 title: "Just agents I pick",
                 description: install.onAll
                   ? "Unavailable while this connection is installed for every agent."
-                  : "Available only to selected agents.",
+                  : dedicatedIdentity
+                    ? "Selected agents share this connection's account."
+                    : "Available only to selected agents.",
                 disabled: install.onAll,
               },
               {
                 value: "all",
                 title: "Any agent",
-                description: "Available across your company.",
+                description: dedicatedIdentity && access.mode !== "all"
+                  ? "Unavailable for a dedicated account. Pick the agents that share it."
+                  : "Available across your company.",
+                disabled: dedicatedIdentity && access.mode !== "all",
               },
             ]}
           />
