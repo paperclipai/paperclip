@@ -21,7 +21,7 @@ import { companies } from "./companies.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
 import { projectWorkspaces } from "./project_workspaces.js";
 import { executionWorkspaces } from "./execution_workspaces.js";
-import type { IssueReviewPolicy, IssueUnblockDescriptor, SourceTrustMetadata, TaskWorkspaceIntent, TaskWorkspacePendingSelection } from "@paperclipai/shared";
+import type { IssueReviewPolicy, IssueScope, IssueUnblockDescriptor, SourceTrustMetadata, TaskWorkspaceIntent, TaskWorkspacePendingSelection } from "@paperclipai/shared";
 
 export const issues = pgTable(
   "issues",
@@ -45,6 +45,7 @@ export const issues = pgTable(
     titleNeedsGeneration: boolean("title_needs_generation").notNull().default(false),
     description: text("description"),
     status: text("status").notNull().default("backlog"),
+    scope: text("scope").$type<IssueScope>().notNull().default("board"),
     statusVersion: bigint("status_version", { mode: "number" }).notNull().default(0),
     lastStatusDecisionId: uuid("last_status_decision_id"),
     workMode: text("work_mode").notNull().default("standard"),
@@ -65,6 +66,9 @@ export const issues = pgTable(
     originKind: text("origin_kind").notNull().default("manual"),
     originId: text("origin_id"),
     originRunId: text("origin_run_id"),
+    // Audit-only provenance: the task whose work created this one. Set by the
+    // harness, never by callers, and never read for hierarchy or authorization.
+    originIssueId: uuid("origin_issue_id").references((): AnyPgColumn => issues.id, { onDelete: "set null" }),
     originIdentityContextId: uuid("origin_identity_context_id"),
     continuationIdentityContextId: uuid("continuation_identity_context_id"),
     originFingerprint: text("origin_fingerprint").notNull().default("default"),
@@ -99,6 +103,7 @@ export const issues = pgTable(
   },
   (table) => ({
     visibilityCheck: check("issues_visibility_check", sql`${table.visibility} in ('open', 'private')`),
+    scopeCheck: check("issues_scope_check", sql`${table.scope} in ('board', 'channel', 'agent', 'chat')`),
     conversationIdentityIdx: uniqueIndex("issues_conversation_identity_idx").on(table.companyId, table.conversationAgentId, table.conversationUserId),
     conversationIdentityCheck: check("issues_conversation_identity_check", sql`(
       ${table.conversationAgentId} is null and ${table.conversationUserId} is null and ${table.conversationState} is null
@@ -111,6 +116,8 @@ export const issues = pgTable(
     )`),
     companyIdUq: unique("issues_company_id_uq").on(table.companyId, table.id),
     companyStatusIdx: index("issues_company_status_idx").on(table.companyId, table.status),
+    companyScopeStatusIdx: index("issues_company_scope_status_idx").on(table.companyId, table.scope, table.status),
+    companyScopeUpdatedIdx: index("issues_company_scope_updated_idx").on(table.companyId, table.scope, table.updatedAt),
     companyHarnessKindIdx: index("issues_company_harness_kind_idx").on(table.companyId, table.harnessKind),
     assigneeStatusIdx: index("issues_company_assignee_status_idx").on(
       table.companyId,
@@ -128,6 +135,14 @@ export const issues = pgTable(
     privacyRootIdx: index("issues_company_privacy_root_idx").on(table.companyId, table.privacyRootIssueId),
     projectIdx: index("issues_company_project_idx").on(table.companyId, table.projectId),
     originIdx: index("issues_company_origin_idx").on(table.companyId, table.originKind, table.originId),
+    originIssueIdx: index("issues_company_origin_issue_idx").on(table.companyId, table.originIssueId),
+    // Tasks whose creation provenance is only a run. The created-from list
+    // probes this set by the source task's runs. The predicate must stay
+    // identical to the legacy run branch of `createdFromIssueCondition`.
+    legacyOriginRunIdx: index("issues_company_legacy_origin_run_idx")
+      .on(table.companyId, table.originRunId)
+      .where(sql`${table.originIssueId} is null and ${table.originRunId} is not null`)
+      .concurrently(),
     projectWorkspaceIdx: index("issues_company_project_workspace_idx").on(table.companyId, table.projectWorkspaceId),
     executionWorkspaceIdx: index("issues_company_execution_workspace_idx").on(table.companyId, table.executionWorkspaceId),
     dueMonitorIdx: index("issues_company_monitor_due_idx").on(table.companyId, table.monitorNextCheckAt),
