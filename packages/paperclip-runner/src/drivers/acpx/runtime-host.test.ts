@@ -1518,6 +1518,33 @@ describe("ACPX runtime host", () => {
     expect(fixture.commandClose).toHaveBeenCalledOnce();
   });
 
+  it("seeds Antigravity from its private host file and keeps both the secret and source path out of the harness environment", async () => {
+    const fixture = await hostFixture();
+    const source = join(fixture.root, "host-auth.json");
+    const credential = {
+      client_id: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
+      client_secret: "fixture-client", refresh_token: "fixture-refresh", token_uri: "https://oauth2.googleapis.com/token",
+      scopes: ["https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/aicode"],
+    };
+    await writeFile(source, JSON.stringify(credential), { mode: 0o600 });
+    const openRuntime = vi.fn(async (options: Parameters<AcpxRuntimeHostDependencies["openRuntime"]>[0]) => {
+      const home = options.launchEnvironment.GEMINI_HOME!;
+      const unified = options.launchEnvironment.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === "1";
+      const file = unified ? join(home, "antigravity-cli", "antigravity-oauth-token") : join(home, "antigravity-acp", "acp_token.json");
+      const saved = JSON.parse(await readFile(file, "utf8"));
+      expect((unified ? saved.token : saved).refresh_token).toBe(credential.refresh_token);
+      expect((await stat(file)).mode & 0o777).toBe(0o600);
+      expect(JSON.stringify(options.launchEnvironment)).not.toContain(source);
+      expect(JSON.stringify(options.launchEnvironment)).not.toContain(credential.refresh_token);
+      throw new Error("fixture finished");
+    });
+    await expect(AcpxRuntimeHost.open({ ...fixture.options, agent: "antigravity", model: "gemini-3.8-flash-low",
+      permissionMode: "approve-all", providerPolicy: { readOnly: false },
+      environment: { PAPERCLIP_ACPX_AUTH_JSON_FILE: source }, managedCredentialSourcePath: source,
+    }, fixture.dependencies({ openRuntime }))).rejects.toThrow("fixture finished");
+    expect(openRuntime).toHaveBeenCalledOnce();
+  });
+
   const hostCredentialFiles = {
     codex: { model: "gpt-5.6-sol", permissionMode: "approve-all" as const, home: "CODEX_HOME",
       document: JSON.stringify({ tokens: { account_id: "account-1", access_token: "host-access", refresh_token: "host-refresh" }, last_refresh: "2026-01-01T00:00:00Z" }),

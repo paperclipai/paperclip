@@ -624,7 +624,11 @@ fn antigravity_reports_only_refresh_rotation_for_both_native_formats() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let write = |refresh: &str, access: &str| {
             let token = json!({"refresh_token":refresh,"access_token":access});
-            let payload = if cli { json!({"token":token}) } else { token };
+            let payload = if cli {
+                json!({"token":token})
+            } else {
+                json!({"refresh_token":refresh,"token":access})
+            };
             fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         };
