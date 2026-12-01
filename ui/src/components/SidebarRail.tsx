@@ -5,6 +5,7 @@ import {
   Compass,
   FolderOpen,
   Inbox,
+  ShieldCheck,
   House,
   MessageCircle,
   Package,
@@ -26,6 +27,7 @@ import {
 } from "@/lib/nav-shortcuts";
 import { useCompany } from "../context/CompanyContext";
 import { useSidebar } from "../context/SidebarContext";
+import { useApprovalQueue } from "../hooks/useApprovalQueue";
 import { useInboxBadge } from "../hooks/useInboxBadge";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { cn } from "../lib/utils";
@@ -83,6 +85,7 @@ export function SidebarRail() {
   const { enabled: combinedInboxTasks } = useCombinedInboxTasksEnabled();
   const { enabled: showResponsibilities } = useResponsibilitiesEnabled();
   const inboxBadge = useInboxBadge(selectedCompanyId);
+  const pendingApprovals = useApprovalQueue(selectedCompanyId).entries.length;
   const inboxTone = inboxBadge.failedRuns > 0 ? "danger" : "default";
 
   return (
@@ -131,6 +134,7 @@ export function SidebarRail() {
             shortcut={navShortcutKeys("inbox")}
           />
         )}
+        <SidebarNavItem compact to="/approvals" label="Approvals" icon={ShieldCheck} badge={pendingApprovals} badgeLabel="pending approvals" shortcut={navShortcutKeys("approvals")} />
         <SidebarNavItem
           compact
           to="/issues"

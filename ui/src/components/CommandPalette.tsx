@@ -40,7 +40,7 @@ import {
   Shield,
   SlidersHorizontal,
   SquarePen,
-  Stamp,
+  ShieldCheck,
   Sun,
   Target,
   Timer,
@@ -663,6 +663,7 @@ export function CommandPalette() {
       description: "What's waiting on you: decisions, approvals and questions from agents.",
       keys: navShortcutKeys("inbox"),
     });
+    page("approvals", "Approvals", resolveNavShortcutPath("approvals"), ShieldCheck, { keywords: ["pending", "review", "sign off"], keys: navShortcutKeys("approvals") });
     if (combinedInboxTasksEnabled) {
       page("my-work", "My work", "/issues?view=mine", Inbox, { keywords: ["assigned to me", "mine"] });
     }
@@ -678,7 +679,6 @@ export function CommandPalette() {
     page("artifacts", "Files", "/artifacts", Package, { keywords: ["artifacts", "documents", "outputs", "deliverables"], keys: navShortcutKeys("files") });
     page("skills", "Skills", "/skills", Library, { keywords: ["abilities", "playbooks"], searchOnly: true });
     page("plugins", "Plugins", "/apps", Puzzle, { keywords: ["apps", "integrations", "connections", "tools"], searchOnly: true });
-    page("approvals", "Approvals", "/approvals/pending", Stamp, { keywords: ["pending", "review", "sign off"], searchOnly: true });
     page("audit", "Audit", "/activity", History, { keywords: ["activity", "log", "history", "events"], searchOnly: true });
     page("runs", "Runs", "/activity/runs", Timer, { context: "Audit", keywords: ["executions", "heartbeats", "jobs"], searchOnly: true });
     page("costs", "Costs", "/activity/costs", DollarSign, { context: "Audit", keywords: ["spend", "money", "usage", "billing", "tokens"], searchOnly: true });

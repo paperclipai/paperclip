@@ -23,6 +23,7 @@ const mockState = vi.hoisted(() => ({
 
 const mockNavigate = vi.hoisted(() => vi.fn());
 const mockApprovalsList = vi.hoisted(() => vi.fn());
+const mockApproveBoardRequest = vi.hoisted(() => vi.fn());
 const mockAgentsList = vi.hoisted(() => vi.fn());
 const mockMembersList = vi.hoisted(() => vi.fn());
 const mockDashboardSummary = vi.hoisted(() => vi.fn());
@@ -75,8 +76,16 @@ vi.mock("@/lib/router", () => ({
   ],
 }));
 
+vi.mock("@/api/attention", () => ({
+  attentionApi: { list: vi.fn().mockResolvedValue({ items: [] }) },
+}));
+
+vi.mock("@/api/tools", () => ({
+  toolsApi: { listActionRequests: vi.fn().mockResolvedValue({ actionRequests: [] }) },
+}));
+
 vi.mock("@/api/approvals", () => ({
-  approvalsApi: { list: (...args: unknown[]) => mockApprovalsList(...args), approve: vi.fn(), reject: vi.fn() },
+  approvalsApi: { list: (...args: unknown[]) => mockApprovalsList(...args), approve: mockApproveBoardRequest, reject: vi.fn() },
 }));
 
 vi.mock("@/api/agents", () => ({
@@ -115,8 +124,9 @@ vi.mock("@/api/issues", () => ({
   },
 }));
 
-vi.mock("@/api/companies-query", () => ({
-  useAccountIdentity: () => ({ userId: "user-1", settled: true }),
+vi.mock("@/api/companies-query", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/api/companies-query")>(),
+  useAccountIdentity: () => ({ userId: "user-1", settled: true, current: true }),
 }));
 
 vi.mock("@/api/auth", () => ({
@@ -331,6 +341,7 @@ describe("mobile collections, tables, popovers, and settings polish", () => {
 
     const select = container.querySelector<HTMLSelectElement>('select[aria-label="Page section"]')!;
     expect(select.value).toBe("pending");
+    await vi.waitFor(() => expect(container.textContent).toContain("Nothing waiting for approval."));
 
     act(() => {
       const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
@@ -339,6 +350,34 @@ describe("mobile collections, tables, popovers, and settings polish", () => {
     });
 
     expect(mockNavigate).toHaveBeenCalledWith("/approvals/all");
+  });
+
+  it("approves a board request in place even without an attention item", async () => {
+    mockState.pathname = "/approvals";
+    const approval = {
+      id: "board-request",
+      companyId: "company-1",
+      type: "request_board_approval",
+      status: "pending",
+      payload: { title: "Approve the report" },
+      createdAt: new Date(),
+    };
+    mockApprovalsList.mockResolvedValue([approval]);
+    mockApproveBoardRequest.mockImplementationOnce(async () => {
+      const approved = { ...approval, status: "approved" };
+      mockApprovalsList.mockResolvedValue([approved]);
+      return approved;
+    });
+    renderWithClient(<Approvals />);
+
+    await vi.waitFor(() => expect(container.textContent).toContain("Approve the report"));
+    const approve = Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "Approve");
+    expect(approve).toBeDefined();
+    act(() => approve?.click());
+
+    await vi.waitFor(() => expect(container.textContent).toContain("Nothing waiting for approval."));
+    expect(mockApproveBoardRequest).toHaveBeenCalledWith("board-request");
+    expect(mockNavigate).not.toHaveBeenCalled();
   });
 
   it("wraps RoutineTable, CostByUserTable, and CompanyAccess members table in constrained horizontal scrollers", async () => {

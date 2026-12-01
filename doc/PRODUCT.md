@@ -586,6 +586,14 @@ still include archived tasks. Use Undo after archiving, or open **Archived**
 from the Views menu and restore a task. New replies from other people, mentions,
 and other inbox activity such as a new decision request can bring a task back.
 
+### Approvals
+
+Approvals sits after Inbox in the main sidebar. Its badge and Pending tab count
+open board requests, plugin action reviews, task confirmations, human task
+reviews, and join requests. Personal archive or snooze leaves an open request
+in Approvals. Linked plugin confirmations appear once, with the plugin review
+actions. The All tab also retains board approval history.
+
 ### Combined Inbox + Task List
 
 In the Classic workspace, an opt-in setting (`enableCombinedInboxTasks`, off by default)
