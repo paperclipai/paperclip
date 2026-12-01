@@ -5,25 +5,46 @@ import type { ExternalInboxFetchResult, ExternalInboxFetchedItem } from "./catal
  * Linear issues that need the user: assigned to them, or labeled "Needs Seb"
  * (override with PAPERCLIP_LINEAR_NEEDS_LABEL), and not finished.
  *
- * The API key is the user's own. It comes from PAPERCLIP_LINEAR_API_KEY, or
- * from the macOS Keychain item the user adds themselves:
- *   security add-generic-password -s paperclip-linear -a <account> -w
+ * The API key is the user's own. Lookup order: PAPERCLIP_LINEAR_API_KEY, then
+ * the macOS Keychain item "paperclip-linear" for this account (Settings →
+ * Connected sources stores it there when the user pastes a key), then the
+ * personal key already saved for feedback ("paperclip-feedback-linear").
  */
 const LINEAR_URL = "https://api.linear.app/graphql";
 const KEYCHAIN_SERVICE = "paperclip-linear";
+const FEEDBACK_KEYCHAIN_SERVICE = "paperclip-feedback-linear";
 
 export type LinearKeyReader = (account: string) => Promise<string | null>;
 export type LinearFetch = (body: { query: string; variables?: Record<string, unknown> }, key: string) => Promise<unknown>;
+
+function keychainRead(args: string[]): Promise<string | null> {
+  return new Promise(resolve => {
+    execFile("security", ["find-generic-password", ...args, "-w"], { timeout: 10_000 },
+      (error, stdout) => resolve(error ? null : String(stdout).trim() || null));
+  });
+}
 
 export const readLinearKey: LinearKeyReader = async (account) => {
   const fromEnv = process.env.PAPERCLIP_LINEAR_API_KEY?.trim();
   if (fromEnv) return fromEnv;
   if (process.platform !== "darwin") return null;
-  return new Promise(resolve => {
-    execFile("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"], { timeout: 10_000 },
-      (error, stdout) => resolve(error ? null : String(stdout).trim() || null));
-  });
+  return (await keychainRead(["-s", KEYCHAIN_SERVICE, "-a", account]))
+    ?? (await keychainRead(["-s", FEEDBACK_KEYCHAIN_SERVICE]));
 };
+
+/**
+ * Saves a pasted Linear key to this Mac's Keychain (updating any existing
+ * item). The key goes only to `security` as an argument, with no shell; it is
+ * never logged, returned or stored anywhere else. Errors carry no command
+ * line, since execFile's message would include the key.
+ */
+export async function storeLinearKey(account: string, apiKey: string): Promise<void> {
+  if (process.platform !== "darwin") throw new Error("Saving a Linear key needs the macOS Keychain");
+  await new Promise<void>((resolve, reject) => {
+    execFile("security", ["add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", account, "-w", apiKey], { timeout: 10_000 },
+      error => (error ? reject(new Error("Couldn't save the Linear key to the Keychain")) : resolve()));
+  });
+}
 
 export const linearFetch: LinearFetch = async (body, key) => {
   const response = await fetch(LINEAR_URL, {
@@ -68,7 +89,7 @@ export function mapLinearIssue(issue: LinearIssue): ExternalInboxFetchedItem {
 
 async function requireKey(account: string, readKey: LinearKeyReader) {
   const key = await readKey(account);
-  if (!key) throw new Error(`No Linear API key for ${account}. Add one to the Keychain as ${KEYCHAIN_SERVICE}.`);
+  if (!key) throw new Error(`No Linear API key for ${account}. Paste one in Settings → Notifications → Connected sources.`);
   return key;
 }
 

@@ -9,7 +9,7 @@ import { api } from "./client";
 export const externalInboxApi = {
   sources: (companyId: string) =>
     api.get<ExternalInboxSourceStatus[]>(`/companies/${companyId}/external-inbox/sources`),
-  setSource: (companyId: string, data: { source: ExternalInboxSource; account: string; enabled: boolean }) =>
+  setSource: (companyId: string, data: { source: ExternalInboxSource; account: string; enabled: boolean; apiKey?: string }) =>
     api.put<ExternalInboxSourceStatus>(`/companies/${companyId}/external-inbox/sources`, data),
   sync: (companyId: string) =>
     api.post<{ synced: number; sources: ExternalInboxSourceStatus[] }>(`/companies/${companyId}/external-inbox/sync`, {}),
