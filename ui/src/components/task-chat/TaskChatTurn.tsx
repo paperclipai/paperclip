@@ -5,6 +5,7 @@ import { TaskChatRunHealthBanner } from "./TaskChatRunHealthBanner";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { Check, ChevronRight, X } from "lucide-react";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { stripSuggestedReplies } from "@/lib/suggested-replies";
 import type {
   TaskChatTurnItem,
   TaskChatTurnChildItem,
@@ -136,7 +137,7 @@ export function TaskChatTurn({
               data-testid="task-chat-agent-bubble"
             >
               <MarkdownBody softBreaks linkIssueReferences>
-                {item.finalResponse.text}
+                {stripSuggestedReplies(item.finalResponse.text)}
               </MarkdownBody>
             </div>
           </div>
