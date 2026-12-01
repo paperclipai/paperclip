@@ -24,7 +24,7 @@ export function useVisibilityLoginRecovery({
   expired: boolean;
   canRetry: boolean;
   retrying: boolean;
-  onRefetch: () => Promise<{ data?: { status?: string | null } | null } | unknown>;
+  onRefetch: () => Promise<{ data?: { status?: string | null } | null }>;
   onRetry: () => void;
 }) {
   const onRefetchRef = useRef(onRefetch);
@@ -59,15 +59,12 @@ export function useVisibilityLoginRecovery({
       }
       if (sessionActive && sessionId) {
         pendingReturnRef.current = true;
-        void Promise.resolve(onRefetchRef.current()).then((result) => {
+        void onRefetchRef.current().then((result) => {
           if (!pendingReturnRef.current) return;
-          const nextStatus =
-            result && typeof result === "object" && "data" in result
-              ? (result as { data?: { status?: string | null } | null }).data?.status
-              : undefined;
+          const nextStatus = result.data?.status;
           if (nextStatus === "timed_out") {
             tryAutoRefresh(refreshKey);
-          } else if (nextStatus && nextStatus !== "timed_out") {
+          } else if (nextStatus) {
             pendingReturnRef.current = false;
           }
         }).catch(() => {

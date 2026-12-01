@@ -4149,7 +4149,7 @@ function SubmittedBrowserCodeLoginPanel({
         failure={failure}
         failureMessage={onboardingFailureMessage}
         onRetry={!onRetryReady && retryReady ? retryAction : undefined}
-        onRefresh={!retryLogin.isPending && !startLogin.isPending ? retryAction : undefined}
+        onRefresh={!retryLogin.isPending && !startLogin.isPending && !codeSubmitted && !submitCode.isPending && !isCompleting ? retryAction : undefined}
         providerName={connectSourceName(adapterType)}
         authorizationUrl={authorizationUrl ?? undefined}
         onOpenAuthorization={onOpenAuthorization}
