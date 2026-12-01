@@ -164,14 +164,129 @@ describe("LinkedIn REST connector", () => {
     ).rejects.toMatchObject({ status: 422, details: { code: "linkedin_invalid_arguments" } });
   });
 
-  it("rejects missing credentials and maps 401/403 cleanly", async () => {
-    const request = vi.fn(async () => jsonResponse({ message: "Unauthorized" }, 401));
-    expect(() => linkedInClient({}, request)).toThrow(/Reconnect LinkedIn/);
+  it("rejects missing credentials and maps 401, 403, 404, and 429 cleanly", async () => {
+    expect(() => linkedInClient({}, vi.fn())).toThrow(/Reconnect LinkedIn/);
 
-    const client = linkedInClient({ Authorization: "Bearer expired-token" }, request);
-    await expect(client.probe()).rejects.toMatchObject({
-      status: 401,
-      details: { code: "linkedin_auth_failed" },
+    for (const [status, code, fragment] of [
+      [401, "linkedin_auth_failed", /60 days/],
+      [403, "linkedin_auth_failed", /Sign In with LinkedIn/],
+      [404, "linkedin_request_failed", /could not find/],
+      [429, "linkedin_request_failed", /rate limited/],
+    ] as const) {
+      const cancel = vi.fn(async () => {});
+      const request = vi.fn(async () => ({
+        ok: false,
+        status,
+        headers: new Headers(),
+        body: { cancel } as unknown as ReadableStream<Uint8Array>,
+      }) as unknown as Response);
+      const client = linkedInClient({ Authorization: "Bearer tok-status" }, request);
+      await expect(client.probe()).rejects.toMatchObject({
+        status,
+        details: { code },
+        message: expect.stringMatching(fragment),
+      });
+      expect(cancel).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("reports uncertain outcome on 5xx, stalled deadline, and interrupted write responses without retrying", async () => {
+    // 1. POST /rest/posts returns 500 -> linkedin_outcome_unknown, 1 POST attempt
+    let postAttempts = 0;
+    const request500 = vi.fn(async (url: string) => {
+      if (url.endsWith("/v2/userinfo")) return jsonResponse({ sub: "member42", name: "Alex" });
+      postAttempts++;
+      return jsonResponse({ message: "Internal error" }, 500);
     });
+    const client500 = linkedInClient({ Authorization: "Bearer tok-500" }, request500);
+    await expect(client500.invoke("linkedin_create_post", { text: "Hello" })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "linkedin_outcome_unknown" },
+      message: expect.stringMatching(/inspect LinkedIn before retrying/),
+    });
+    expect(postAttempts).toBe(1);
+
+    // 2. DELETE /rest/posts/{urn} returns 500 -> linkedin_outcome_unknown, 1 DELETE attempt
+    let deleteAttempts = 0;
+    const requestDel500 = vi.fn(async () => {
+      deleteAttempts++;
+      return jsonResponse({ message: "Internal error" }, 500);
+    });
+    const clientDel500 = linkedInClient({ Authorization: "Bearer tok-del500" }, requestDel500);
+    await expect(
+      clientDel500.invoke("linkedin_delete_post", { postUrn: "urn:li:share:12345" }),
+    ).rejects.toMatchObject({
+      status: 502,
+      details: { code: "linkedin_outcome_unknown" },
+      message: expect.stringMatching(/inspect LinkedIn before retrying/),
+    });
+    expect(deleteAttempts).toBe(1);
+
+    // 3. Stalled POST hits deadline -> 504 linkedin_deadline_exceeded, 1 POST attempt
+    let stalledAttempts = 0;
+    const requestStalled = vi.fn(async (url: string) => {
+      if (url.endsWith("/v2/userinfo")) return jsonResponse({ sub: "member42", name: "Alex" });
+      stalledAttempts++;
+      return new Promise<Response>(() => {});
+    });
+    const controller = new AbortController();
+    const clientStalled = linkedInClient(
+      { Authorization: "Bearer tok-stall" },
+      requestStalled,
+      controller.signal,
+      Date.now() + 25,
+    );
+    await expect(clientStalled.invoke("linkedin_create_post", { text: "Hello" })).rejects.toMatchObject({
+      status: 504,
+      details: { code: "linkedin_deadline_exceeded" },
+      message: expect.stringMatching(/inspect LinkedIn before retrying/),
+    });
+    expect(stalledAttempts).toBe(1);
+
+    // 4. Interrupted response stream after POST -> 502 linkedin_outcome_unknown & reader cancelled
+    const cancel = vi.fn(async () => {});
+    const requestInterrupted = vi.fn(async (url: string) => {
+      if (url.endsWith("/v2/userinfo")) return jsonResponse({ sub: "member42", name: "Alex" });
+      return {
+        ok: true,
+        status: 201,
+        headers: new Headers(),
+        body: {
+          getReader: () => ({
+            read: async () => {
+              throw new Error("socket reset");
+            },
+            cancel,
+          }),
+        } as unknown as ReadableStream<Uint8Array>,
+      } as unknown as Response;
+    });
+    const clientInterrupted = linkedInClient({ Authorization: "Bearer tok-int" }, requestInterrupted);
+    await expect(clientInterrupted.invoke("linkedin_create_post", { text: "Hello" })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "linkedin_outcome_unknown" },
+    });
+    expect(cancel).toHaveBeenCalledTimes(1);
+
+    // 5. Oversized response (> 2 MiB) -> 502 linkedin_output_limit & reader cancelled
+    const oversizeCancel = vi.fn(async () => {});
+    const bigChunk = new Uint8Array(2 * 1024 * 1024 + 16);
+    const requestOversize = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      body: {
+        getReader: () => ({
+          read: async () => ({ done: false, value: bigChunk }),
+          cancel: oversizeCancel,
+        }),
+      } as unknown as ReadableStream<Uint8Array>,
+    }) as unknown as Response);
+    const clientOversize = linkedInClient({ Authorization: "Bearer tok-big" }, requestOversize);
+    await expect(clientOversize.probe()).rejects.toMatchObject({
+      status: 502,
+      details: { code: "linkedin_output_limit" },
+    });
+    expect(oversizeCancel).toHaveBeenCalledTimes(1);
   });
 });

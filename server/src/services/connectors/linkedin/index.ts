@@ -125,8 +125,17 @@ export function linkedInClient(
       );
     }
 
+    const isWrite = method === "POST" || method === "DELETE";
+
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
+      if (isWrite && (response.status >= 500 || response.status === 408)) {
+        throw failure(
+          502,
+          "linkedin_outcome_unknown",
+          "LinkedIn returned an uncertain server error after the request was sent. A submitted post or deletion may still have completed; inspect LinkedIn before retrying.",
+        );
+      }
       const status = [400, 401, 403, 404, 409, 422, 429].includes(response.status) ? response.status : 502;
       throw failure(
         status,
@@ -178,6 +187,13 @@ export function linkedInClient(
         status: response.status,
       };
     } catch {
+      if (isWrite) {
+        throw failure(
+          502,
+          "linkedin_outcome_unknown",
+          "LinkedIn returned an unreadable response after the write was submitted. Inspect LinkedIn before retrying.",
+        );
+      }
       throw failure(502, "linkedin_invalid_response", "LinkedIn returned an invalid response.");
     }
   }

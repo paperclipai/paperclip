@@ -45,7 +45,7 @@ sequenceDiagram
 - **Paperclip Cloud managed callback:** `https://my.paperclip.app/v1/connector/oauth/linkedin/callback`
 - **Customer-owned callback:** `<instance-origin>/api/tools/oauth/callback`
 - **REST API base:** `https://api.linkedin.com` (`/v2/userinfo`, `/rest/posts`)
-- **Required Rest.li headers:** `X-Restli-Protocol-Version: 2.0.0`, `LinkedIn-Version: 202601`
+- **Required Rest.li headers:** `X-Restli-Protocol-Version: 2.0.0`, `LinkedIn-Version: 202611`
 - **Redirect constraints:** `https-or-loopback-http` (byte-for-byte registered in LinkedIn Developer Portal)
 
 ## Administrator Setup

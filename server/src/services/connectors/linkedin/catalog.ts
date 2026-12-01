@@ -3,7 +3,7 @@ import { LINKEDIN_API_URL } from "@paperclipai/shared";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
 
 export { LINKEDIN_API_URL };
-export const LINKEDIN_API_VERSION = "202601";
+export const LINKEDIN_API_VERSION = "202611";
 export const LINKEDIN_METHODS = new Set(["managed", "oauth-own-app"]);
 
 export const linkedInPostUrnSchema = z
