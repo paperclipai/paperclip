@@ -374,7 +374,7 @@ export function AiProviderPanel({ companyId, page }: { companyId: string; page: 
             })}
             {list.length === 0 ? (
               <div className="flex flex-col items-start gap-2 rounded-xl border border-dashed border-input p-5">
-                <p className="font-mono text-micro uppercase tracking-eyebrow text-muted-foreground">No {page.title} account yet</p>
+                <p className="font-mono text-micro uppercase tracking-eyebrow text-muted-foreground">No accounts yet</p>
                 <p className="text-compact text-muted-foreground">Add one below. New accounts are shared with every agent unless you change it.</p>
               </div>
             ) : null}
