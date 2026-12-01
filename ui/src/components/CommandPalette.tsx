@@ -21,6 +21,7 @@ import {
   Link2,
   ScrollText,
   MessageCircle,
+  MessageSquareText,
   Moon,
   MonitorCog,
   Package,
@@ -49,6 +50,7 @@ import { Command, CommandGroup, CommandInput, CommandItem, CommandList, CommandS
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { StatusIcon } from "@/components/StatusIcon";
 import { recentTaskPathRef } from "@/components/RecentTaskNavItem";
+import { openFeedbackDialog } from "@/components/FeedbackDialog";
 import { useCombinedInboxTasksEnabled } from "@/hooks/useCombinedInboxTasksEnabled";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
@@ -474,6 +476,20 @@ export function CommandPalette() {
       run: () => {
         close();
         toggleTheme();
+      },
+    });
+    entries.push({
+      id: "action:send-feedback",
+      group: "actions",
+      title: "Send feedback",
+      keywords: ["feedback", "bug", "report", "linear", "issue"],
+      icon: MessageSquareText,
+      shortcut: "⌘⇧F",
+      kind: "Action",
+      description: "Opens the feedback box. It files a Linear issue with this page's link.",
+      run: () => {
+        close();
+        openFeedbackDialog();
       },
     });
 

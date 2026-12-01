@@ -37,6 +37,7 @@ import { SidebarShell } from "./SidebarShell";
 import { SecondarySidebar } from "./SecondarySidebar";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { SidebarAccountMenu } from "./SidebarAccountMenu";
+import { FeedbackDialogHost } from "./FeedbackDialog";
 import { useDialogActions } from "../context/DialogContext";
 import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
@@ -750,6 +751,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       ) : null}
       <CommandPalette />
       <BoardDialogs />
+      <FeedbackDialogHost />
       <CloudTrialGate />
       <KeyboardShortcutsCheatsheet open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
       <ToastViewport />

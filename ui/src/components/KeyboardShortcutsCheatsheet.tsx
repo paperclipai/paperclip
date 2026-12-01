@@ -57,6 +57,7 @@ const sections: ShortcutSection[] = [
       { keys: ["["], label: "Toggle sidebar" },
       { keys: ["]"], label: "Toggle panel" },
       { keys: ["?"], label: "Show keyboard shortcuts" },
+      { keys: ["⌘", "⇧", "F"], label: "Send feedback" },
     ],
   },
 ];
