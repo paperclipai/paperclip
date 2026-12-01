@@ -1327,6 +1327,7 @@ describe("OpenCodeServerDriver", () => {
     const previousGemini = process.env.GEMINI_API_KEY;
     const previousGoogleGenAi = process.env.GOOGLE_GENERATIVE_AI_API_KEY;
     const previousOpenAi = process.env.OPENAI_API_KEY;
+    const previousOpenRouter = process.env.OPENROUTER_API_KEY;
     try {
       const driver = new OpenCodeServerDriver({
         model: "google/gemini-2.5-flash",
@@ -1407,6 +1408,7 @@ describe("OpenCodeServerDriver", () => {
       process.env.GEMINI_API_KEY = "ambient-host-gemini-key";
       process.env.GOOGLE_GENERATIVE_AI_API_KEY = "ambient-host-google-genai-key";
       process.env.OPENAI_API_KEY = "ambient-host-openai-key";
+      process.env.OPENROUTER_API_KEY = "ambient-host-openrouter-key";
       const ambientDriver = new OpenCodeServerDriver({
         model: "google/gemini-2.5-flash",
         command,
@@ -1434,11 +1436,19 @@ describe("OpenCodeServerDriver", () => {
       expect(sanitizedConflicting.GEMINI_API_KEY).toBe(geminiKey);
       expect(sanitizedConflicting.GOOGLE_GENERATIVE_AI_API_KEY).toBeUndefined();
       expect(sanitizedConflicting.OPENAI_API_KEY).toBeUndefined();
+      expect(sanitizedConflicting.OPENROUTER_API_KEY).toBeUndefined();
 
       const sanitizedAmbientOnly = createSanitizedOpenCodeRunnerEnvironment(undefined);
       expect(sanitizedAmbientOnly.GEMINI_API_KEY).toBeUndefined();
       expect(sanitizedAmbientOnly.GOOGLE_GENERATIVE_AI_API_KEY).toBeUndefined();
       expect(sanitizedAmbientOnly.OPENAI_API_KEY).toBeUndefined();
+      expect(sanitizedAmbientOnly.OPENROUTER_API_KEY).toBeUndefined();
+
+      const sanitizedExplicitOpenRouter = createSanitizedOpenCodeRunnerEnvironment({
+        PATH: process.env.PATH,
+        OPENROUTER_API_KEY: openrouterKey,
+      });
+      expect(sanitizedExplicitOpenRouter.OPENROUTER_API_KEY).toBe(openrouterKey);
 
       received.length = 0;
       const conflictingDriver = new OpenCodeServerDriver({
@@ -1474,6 +1484,8 @@ describe("OpenCodeServerDriver", () => {
       else process.env.GOOGLE_GENERATIVE_AI_API_KEY = previousGoogleGenAi;
       if (previousOpenAi === undefined) delete process.env.OPENAI_API_KEY;
       else process.env.OPENAI_API_KEY = previousOpenAi;
+      if (previousOpenRouter === undefined) delete process.env.OPENROUTER_API_KEY;
+      else process.env.OPENROUTER_API_KEY = previousOpenRouter;
       await new Promise<void>(resolve => { upstream.close(() => resolve()); upstream.closeAllConnections(); });
     }
   });

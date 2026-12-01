@@ -4067,6 +4067,7 @@ export function createSanitizedOpenCodeRunnerEnvironment(
     "PAPERCLIP_AGENT_PRIVATE_KEY",
     "PAPERCLIP_OPENROUTER_PROXY_URL",
     "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
+    "OPENROUTER_API_KEY",
     ...OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS,
   ]) {
     delete candidate[key];

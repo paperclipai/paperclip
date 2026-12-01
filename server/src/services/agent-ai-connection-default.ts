@@ -34,7 +34,7 @@ function hasNonEmptyEnvBinding(value: unknown): boolean {
     const record = value as Record<string, unknown>;
     if (record.type === "plain") return typeof record.value === "string" && record.value.trim().length > 0;
     if (record.type === "secret_ref") return typeof record.secretId === "string" && record.secretId.trim().length > 0;
-    if (record.type === "user_secret_ref") return typeof record.userSecretId === "string" && record.userSecretId.trim().length > 0;
+    if (record.type === "user_secret_ref") return typeof record.key === "string" && record.key.trim().length > 0;
   }
   return false;
 }
