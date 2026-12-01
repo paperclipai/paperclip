@@ -2343,13 +2343,14 @@ describe("PaperclipRunnerToolAuthority", () => {
         }),
       ).rejects.toThrow(/passed/);
 
-      // Add a quarantined low-trust comment with kvLabels + schemaBlocks to verify redaction for higher-trust reader
+      // Add a quarantined low-trust comment with actorProfile + kvLabels + schemaBlocks to verify redaction for higher-trust reader
       const quarantinedCommentId = randomUUID();
       await db.insert(issueComments).values({
         id: quarantinedCommentId,
         companyId,
         issueId: parityIssueId,
         body: "Untrusted comment",
+        actorProfile: "Spoofed Trusted Reviewer",
         kvLabels: { leaked: "secret" },
         schemaBlocks: [{ schema: "finding", version: 1, data: { severity: "high", title: "Spoofed" } }],
         sourceTrust: buildLowTrustSourceTrust({ issueId: parityIssueId }),
@@ -2380,6 +2381,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       const redactedComment = history.comments.find((c) => c.id === quarantinedCommentId);
       expect(redactedComment).toMatchObject({
         body: LOW_TRUST_QUARANTINED_BODY,
+        actorProfile: null,
         kvLabels: {},
         schemaBlocks: [],
       });

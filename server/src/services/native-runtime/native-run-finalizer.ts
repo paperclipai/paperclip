@@ -1934,7 +1934,11 @@ export async function finalizeNativeRun(input: {
     if (proposedDecision.statusAction === "done" || proposedDecision.reasonCode === COMPLETION_REVIEW_STAGE_REASON) {
       if (authoritativeIssue.resultSchemaRef) {
         const priorRunComments = await input.db
-          .select({ id: issueComments.id, body: issueComments.body })
+          .select({
+            id: issueComments.id,
+            body: issueComments.body,
+            schemaBlocks: issueComments.schemaBlocks,
+          })
           .from(issueComments)
           .where(and(
             eq(issueComments.companyId, run.companyId),
@@ -1942,8 +1946,15 @@ export async function finalizeNativeRun(input: {
             eq(issueComments.createdByRunId, run.id),
             isNull(issueComments.deletedAt),
           ));
+        const schemaCache = new Map<string, Record<string, unknown> | null>();
         for (const rc of priorRunComments) {
-          await persistValidFencedSchemaBlocksOnComment(input.db, run.companyId, rc.id, rc.body);
+          await persistValidFencedSchemaBlocksOnComment(
+            input.db,
+            run.companyId,
+            rc.id,
+            rc.body,
+            { existingSchemaBlocks: rc.schemaBlocks, schemaCache },
+          );
         }
       }
       const continuation = record(run.contextSnapshot?.executionContinuation);

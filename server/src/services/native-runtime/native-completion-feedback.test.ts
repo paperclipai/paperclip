@@ -14,6 +14,7 @@ import { nativeCompletionFeedback } from "./native-completion-feedback.js";
 import { executionStageApprovedByRun } from "./native-run-finalizer.js";
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { buildLowTrustSourceTrust, buildPromotedSourceTrust } from "../source-trust.js";
 
 const done: PrpStructuredRunResult = {
   schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Document saved.",
@@ -670,7 +671,44 @@ describe("native final-response feedback", () => {
       /deploy-summary@1[\s\S]*report_progress/,
     );
 
-    // 2. Candidate block with schema validation error names the validation failure
+    // 2. Quarantined low-trust comment cannot satisfy resultSchemaRef for a higher-trust run until promoted
+    const [quarantinedComment] = await db
+      .insert(issueComments)
+      .values({
+        companyId: value.companyId,
+        issueId: value.issueId,
+        body: '```json schema=deploy-summary@1\n{"environment":"staging","healthy":true}\n```',
+        schemaBlocks: [
+          {
+            schema: "deploy-summary",
+            version: 1,
+            data: { environment: "staging", healthy: true },
+          },
+        ],
+        sourceTrust: buildLowTrustSourceTrust({ issueId: value.issueId }),
+      })
+      .returning();
+    await expect(nativeCompletionFeedback(db, value.runId, done)).rejects.toThrow(
+      /quarantined low-trust output cannot satisfy completion until promoted/,
+    );
+    await db
+      .update(issueComments)
+      .set({
+        sourceTrust: buildPromotedSourceTrust({
+          sourceIssueId: value.issueId,
+          sourceArtifactKind: "comment",
+          sourceArtifactId: quarantinedComment.id,
+          promotedByActorType: "user",
+          promotedByActorId: "operator",
+        }),
+      })
+      .where(eq(issueComments.id, quarantinedComment.id));
+    await expect(nativeCompletionFeedback(db, value.runId, done)).resolves.toContain(
+      "Completion report accepted",
+    );
+    await db.delete(issueComments).where(eq(issueComments.id, quarantinedComment.id));
+
+    // 2b. Candidate block with schema validation error names the validation failure
     await expect(
       nativeCompletionFeedback(db, value.runId, {
         ...done,
@@ -706,11 +744,13 @@ describe("native final-response feedback", () => {
         ].join("\n"),
       })
       .returning();
+    const schemaCache = new Map<string, Record<string, unknown> | null>();
     const persisted = await persistValidFencedSchemaBlocksOnComment(
       db,
       value.companyId,
       replyComment.id,
       replyComment.body,
+      { schemaCache },
     );
     expect(persisted).toEqual([
       {
@@ -719,6 +759,25 @@ describe("native final-response feedback", () => {
         data: { environment: "production", healthy: true },
       },
     ]);
+    expect(schemaCache.has("deploy-summary@1")).toBe(true);
+    // Second pass with unchanged existingSchemaBlocks reuses cache and performs zero DB writes
+    const noWriteDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "update" || prop === "select") {
+          throw new Error(`unexpected ${String(prop)} query when schemaBlocks are unchanged`);
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    await expect(
+      persistValidFencedSchemaBlocksOnComment(
+        noWriteDb,
+        value.companyId,
+        replyComment.id,
+        replyComment.body,
+        { existingSchemaBlocks: persisted, schemaCache },
+      ),
+    ).resolves.toEqual(persisted);
     await expect(
       db.transaction((tx) =>
         validateNativeDeliverableEvidence(

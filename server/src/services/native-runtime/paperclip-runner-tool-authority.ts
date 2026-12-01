@@ -32,7 +32,7 @@ import { isConversation } from "../agent-conversations.js";
 import { setIssueTitle } from "../issue-title.js";
 import { externalObjectService } from "../external-objects.js";
 import { instanceSettingsService } from "../instance-settings.js";
-import { fastResponseHistoryBody, parseLabelFilterExpr, setIssueTitleSchema } from "@paperclipai/shared";
+import { fastResponseHistoryBody, setIssueTitleSchema } from "@paperclipai/shared";
 import { authorizeInstructionCommit } from "../agent-instruction-authorization.js";
 import { executeAgentInstructionTool } from "./agent-instruction-tools.js";
 import { createReadStream } from "node:fs";
@@ -146,16 +146,16 @@ import {
 } from "./chat-attachment-read.js";
 import { commentsArrivedDuringRun, recordTaskHistoryRead, taskHistoryHandlingGuidance } from "../queued-comment-delivery.js";
 import { recordChildTaskRead } from "./native-child-completion-delivery.js";
-import { buildSqlIssueLabelFilterCondition } from "../headless-common.js";
 import { assertSchemaExists } from "../headless-schemas.js";
 import {
   authorizeRunnerTaskChannel,
+  boundedReadSchemaBlocks,
   buildRunnerChannelActor,
   collectAndValidateProgressSchemaBlocks,
   materializeRunnerTaskChannel,
   normalizeRunnerKvLabelsInput,
   resolveAccessibleTaskChannelPaths,
-  resolveRunnerSearchChannelIds,
+  resolveRunnerTaskSearchFilters,
 } from "./native-task-metadata.js";
 import { logger } from "../../middleware/logger.js";
 
@@ -1088,7 +1088,7 @@ export class PaperclipRunnerToolAuthority {
               ?? await readPublishedGitHubReviewCompletionContinuation({ db: this.db, binding: this.binding })
             : null,
           childTasks: shownChildren.map((child) => redactedTask(child, accessiblePaths, inaccessibleIds)),
-          childTasksTruncated: channelVisibleChildren.length > 100 || (childTasks.length > 100 && channelVisibleChildren.length === childTasks.length),
+          childTasksTruncated: childTasks.length > 100,
           delegationGuidance: "Reuse existing child tasks for delegated work. Inspect a completed child's comments and documents before creating another task for the same deliverable. Use search_tasks if the child task list is truncated.",
           run: {
             id: this.binding.runId,
@@ -1142,9 +1142,9 @@ export class PaperclipRunnerToolAuthority {
           return {
             ...visible,
             body: fastResponseHistoryBody(visible),
-            actorProfile: visible.actorProfile ?? null,
+            actorProfile: redactQuarantined ? null : (visible.actorProfile ?? null),
             kvLabels: redactQuarantined ? {} : (visible.kvLabels ?? {}),
-            schemaBlocks: redactQuarantined ? [] : (visible.schemaBlocks ?? []),
+            schemaBlocks: redactQuarantined ? [] : boundedReadSchemaBlocks(visible.schemaBlocks),
           };
         }), ...taskHistoryHandlingGuidance(arrived) };
       }
@@ -1152,57 +1152,21 @@ export class PaperclipRunnerToolAuthority {
         const channelActor = this.#channelActor(context);
         const limit = boundedLimit(input.limit, 50, 200);
         const cursor = input.cursor === undefined ? null : requiredUuid(input.cursor).toLowerCase();
-        let labelFilterCondition: ReturnType<typeof buildSqlIssueLabelFilterCondition> | null = null;
-        if (input.labelFilter !== undefined && input.labelFilter !== null) {
-          if (typeof input.labelFilter !== "string" || input.labelFilter.length > 256) {
-            throw badRequest("labelFilter must be a string of at most 256 characters", {
-              error: "invalid_label_filter",
-              code: "invalid_label_filter",
-            });
-          }
-          let parsedLabelExpr;
-          try {
-            parsedLabelExpr = parseLabelFilterExpr(input.labelFilter);
-          } catch (err) {
-            throw badRequest(
-              err instanceof Error ? err.message : `Invalid labelFilter '${input.labelFilter}'`,
-              { error: "invalid_label_filter", code: "invalid_label_filter" },
-            );
-          }
-          labelFilterCondition = buildSqlIssueLabelFilterCondition(parsedLabelExpr);
-        }
-        let channelFilterIds: string[] | null = null;
-        if (input.channel !== undefined && input.channel !== null) {
-          channelFilterIds = await resolveRunnerSearchChannelIds(
-            this.db,
-            this.binding.companyId,
-            channelActor,
-            input.channel,
-          );
-          if (channelFilterIds.length === 0) {
-            return {
-              tasks: [],
-              limit,
-              returnedCount: 0,
-              hasMore: false,
-              nextCursor: null,
-            };
-          }
-        }
         const query = typeof input.query === "string" ? input.query.toLowerCase() : "";
-        const includeChannelScope = Boolean(
-          channelFilterIds || labelFilterCondition || query.trim(),
-        );
         const baseReadCondition = await issueReadSqlCondition(this.db, this.#privacyActor(context.run));
-        const readCondition = and(
+        const resolvedSearch = await resolveRunnerTaskSearchFilters(
+          this.db,
+          this.binding.companyId,
+          channelActor,
           baseReadCondition,
-          ...(includeChannelScope ? [isNull(issues.conversationAgentId)] : []),
-          ...(labelFilterCondition ? [labelFilterCondition] : []),
-          ...(channelFilterIds ? [inArray(issues.channelId, channelFilterIds)] : []),
-        ) as SQL<boolean>;
+          { labelFilter: input.labelFilter, channel: input.channel, query },
+        );
+        if (resolvedSearch.empty) {
+          return { tasks: [], limit, returnedCount: 0, hasMore: false, nextCursor: null };
+        }
         const tasks = await issueService(this.db).list(this.binding.companyId, {
-          readCondition,
-          ...(includeChannelScope ? { scope: ["board", "agent", "channel"] } : {}),
+          readCondition: resolvedSearch.readCondition,
+          ...(resolvedSearch.includeChannelScope ? { scope: ["board", "agent", "channel"] } : {}),
         });
         const statuses = Array.isArray(input.statuses) ? new Set(input.statuses.filter((value): value is string => typeof value === "string")) : null;
         const matching = tasks.filter((task) =>
@@ -3808,6 +3772,6 @@ function redactedTask(
     channelPath,
     kvLabels: task.kvLabels ?? {},
     resultSchemaRef: task.resultSchemaRef ?? null,
-    schemaBlocks: task.schemaBlocks ?? [],
+    schemaBlocks: boundedReadSchemaBlocks(task.schemaBlocks),
   };
 }

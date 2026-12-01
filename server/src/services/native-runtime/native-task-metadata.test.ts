@@ -8,6 +8,7 @@ import {
   runnerCodexDynamicToolsFit,
 } from "../../vendor/paperclip-runner/index.js";
 import {
+  boundedReadSchemaBlocks,
   deduplicateSchemaBlocks,
   MAX_CANDIDATE_SCHEMA_FENCES,
   MAX_KV_LABELS_ENTRIES,
@@ -171,6 +172,16 @@ describe("normalizeRunnerKvLabelsInput & deduplicateSchemaBlocks", () => {
       { schema: "test-report", version: 1, data: { passed: false, total: 5 } },
       { schema: "finding", version: 1, data: { severity: "low", title: "Note" } },
     ]);
+
+    const largeBlocks = Array.from({ length: 24 }, (_, idx) => ({
+      schema: "finding",
+      version: 1,
+      data: { severity: "low", title: `item-${idx}`, notes: "x".repeat(4_096) },
+    }));
+    const bounded = boundedReadSchemaBlocks(largeBlocks, { maxBlocks: 16, maxTotalChars: 12_000 });
+    expect(bounded.length).toBeGreaterThan(0);
+    expect(bounded.length).toBeLessThan(largeBlocks.length);
+    expect(JSON.stringify(bounded).length).toBeLessThanOrEqual(12_100);
   });
 });
 
