@@ -41,9 +41,12 @@ Updates the company `agentIdentityPolicy` (`open_local_profiles`, `delegated_pro
 
 ### Scoped Board API Keys & Agent-Key CLI Challenges
 
-- `GET /api/board-api-keys`, `POST /api/board-api-keys`, `DELETE /api/board-api-keys/:id`: Manage board API keys with optional `{ companyId, lockedProfile, scopes: { channels?, actions? }, expiresAt }`. Child keys cannot widen the caller's scopes or unlock a `lockedProfile` (`403`). Restricted board API keys set `ignoreInstanceAdmin: true` and cannot use instance-admin bypasses.
+- `GET /api/board-api-keys`, `DELETE /api/board-api-keys/:keyId`: Lists or revokes the signed-in user's board API keys. Restricted `board_key` credentials (`companyId`, `lockedProfile`, or `scopes`) are rejected with `403 Forbidden` (`code: "scope_denied"`). Self-revocation of the calling key via `POST /api/cli-auth/revoke-current` remains permitted (`200`).
+- `POST /api/board-api-keys`: Mints a board API key with optional `{ companyId, lockedProfile, scopes: { channels?, actions? }, expiresAt }`. Child keys cannot widen the caller's scopes, switch companies, or unlock a `lockedProfile` (`403`). Restricted board API keys set `ignoreInstanceAdmin: true` and cannot use instance-admin bypasses.
+- `GET /api/cli-auth/me`: Returns board user, company memberships, and `isInstanceAdmin`. Restricted `board_key` callers receive `isInstanceAdmin: false` with `companyIds` and `memberships` filtered to the key's allowed company scope.
+- `GET /api/agents/:id/keys`, `POST /api/agents/:id/keys`, `DELETE /api/agents/:id/keys/:keyId`: Manages agent API keys for an accessible agent. Requires an interactive board session (`session`, `cloud_tenant`, `local_implicit`) or an unscoped/un-profile-locked `board_key`; scoped or profile-locked `board_key` credentials are rejected with `403 Forbidden` (`code: "scope_denied"`).
 - `POST /api/cli-auth/challenges`: Accepts optional `challengeKind: "board" | "agent_key"`, `agentName`, and `agentRole`.
-- `POST /api/cli-auth/challenges/:id/approve`: Approving an `agent_key` challenge requires `agents:create` on the target company (and `agent_config:update` when reusing an existing agent) and mints an `agent_api_keys` row instead of a `board_api_keys` row.
+- `GET /api/cli-auth/challenges/:id`, `POST /api/cli-auth/challenges/:id/approve`: Approving a CLI auth challenge requires an interactive browser/CLI sign-in (`session`, `cloud_tenant`, or `local_implicit`). Any `board_api_key` (`board_key`) sees `canApprove: false` on `GET` and receives `403 Forbidden` (`code: "forbidden"`) on `POST .../approve`. Approving an `agent_key` challenge additionally requires `agents:create` on the target company (and `agent_config:update` when reusing an existing agent) and mints an `agent_api_keys` row instead of a `board_api_keys` row.
 
 ---
 
@@ -88,9 +91,9 @@ Atomically creates a batch/DAG of tasks (`tasks[]`, `needs` / `externalNeeds`, o
 
 ### Headless Issue Interceptors & Labels
 
-- `GET /api/issues/:id`: When `?view=thread`, channel-scoped, or called with a restricted `board_key` (for non-browser requests), returns `ThreadDetailView` after enforcing canonical `issue:read` and channel access checks (`403`/`404`).
-- `PATCH /api/issues/:id`: Supports headless mutations (`kvLabels`, `labelIf`, `resultSchema`, `blocks`, `projectId`) with `assertCanonicalIssueAccess(..., "issue:mutate")` and `project:read` checks.
-- `POST /api/issues/:id/comments`: Supports `blocks`, `kvLabels`, `after` optimistic concurrency check (`409 newer_message`), `internal`, and `idempotencyKey`.
+- `GET /api/issues/:id`: When `?view=thread`, channel-scoped, or called with a restricted `board_key` (for non-browser requests), returns `ThreadDetailView` after enforcing canonical `issue:read` and channel/scope access checks (`403`/`404`). Channel-scoped keys (`scopes.channels` without `*`) cannot read or mutate unchanneled board issues (`403 scope_denied`), and empty channel-scope intersections (`[]`) remain deny-all.
+- `PATCH /api/issues/:id`: Supports headless mutations (`kvLabels`, `labelIf`, `resultSchema`, `blocks`, `projectId`) with `assertCanonicalIssueAccess(..., "issue:mutate")`, `project:read`, and channel-scope checks (including restricted `board_key` guards before falling through on non-headless payloads).
+- `POST /api/issues/:id/comments`: Supports `blocks`, `kvLabels`, `after` optimistic concurrency check (`409 newer_message`), `internal`, and `idempotencyKey`, enforcing `issue:comment` and channel-scope access before falling through on non-headless payloads.
 - `PATCH /api/issues/:id/kv-labels`: Performs atomic compare-and-swap mutations (`set`, `unset`, `if`) on `issues.kv_labels`. Returns `409 label_conflict` when preconditions fail, emits `labels.changed`, and logs `issue.kv_labels_updated`.
 
 ---
@@ -125,8 +128,8 @@ Requires `claimToken` (body `claimToken` or `X-Paperclip-Claim-Token` header) an
 
 ### Schedules & Board Events
 
-- `POST /api/companies/:companyId/schedules`: Creates one-shot (`--in` / `--at`) or recurring (`--every`, `--until`) scheduled posts targeting a channel or issue (enforcing `issueReadSqlCondition` + channel access). Issue-target schedules with `post: false` post comments and wake assigned non-terminal agents via `heartbeat.wakeup` when due.
-- `GET /api/companies/:companyId/schedules`: Lists schedules scoped by optional `?target=`.
-- `DELETE /api/companies/:companyId/schedules/:id`: Cancels a scheduled post (`schedules.cancel`).
-- `GET /api/companies/:companyId/events/wait`: Long-polls for the next matching board event after `?after=evt_<seq>` (`200` with `BoardEventView`, `204` on timeout).
+- `POST /api/companies/:companyId/schedules`: Creates one-shot (`--in` / `--at`) or recurring (`--every`, `--until`) scheduled posts targeting a channel or issue (enforcing `issue:read` + `issue:comment` + channel/scope access for issue targets, and channel access for channel targets). Issue-target schedules with `post: false` post comments and wake assigned non-terminal agents via `heartbeat.wakeup` when due.
+- `GET /api/companies/:companyId/schedules`: Lists schedules scoped by optional `?target=`, filtering out schedules whose target channel or issue is unreadable or outside caller channel scopes (`404` when querying an unreadable issue target explicitly).
+- `DELETE /api/companies/:companyId/schedules/:id`: Cancels a scheduled post (`schedules.cancel`), enforcing channel access and `issueReadSqlCondition` + channel scopes on issue-targeted schedules (`404` when inaccessible).
+- `GET /api/companies/:companyId/events/wait`: Long-polls for the next matching board event after `?after=evt_<seq>` (`200` with `BoardEventView`, `204` on timeout with `X-Paperclip-Cursor` header when `after` was omitted so multi-hop waits preserve their starting cursor).
 - `GET /api/companies/:companyId/events/stream`: Server-Sent Events stream (`Last-Event-ID` or `?after=`) replaying history then streaming live events. Both `/events/wait` and `/events/stream` enforce `events.read` scope, channel membership/scopes, AND canonical `issueReadSqlCondition` on every event referencing an `issueId`.
