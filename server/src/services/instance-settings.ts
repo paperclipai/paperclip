@@ -559,7 +559,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       applyCloudCatalogDefaults(normalizeExperimentalSettings(defaults), defaults, managedConfig),
       enforcedManagedConfig,
     );
-    if (!options.runtimeEnv) {
+    if (!options.runtimeEnv && !is(db, PgTransaction)) {
       setResolvedCloudTrialInferenceEnabled(experimental.enableCloudTrialInference === true);
     }
     // Self-hosted responses stay byte-identical: no managedKeys field at all.

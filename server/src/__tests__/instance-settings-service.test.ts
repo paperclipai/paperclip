@@ -9,6 +9,10 @@ import {
   normalizeExperimentalSettings,
   resolveWorktreeRunExecutionActivationState,
 } from "../services/instance-settings.js";
+import {
+  getResolvedCloudTrialInferenceEnabled,
+  resetResolvedCloudTrialInferenceEnabledForTests,
+} from "../services/cloud-posthog-cohort.js";
 import type { ManagedInstanceConfig } from "../services/managed-config.js";
 
 describe("instance settings service", () => {
@@ -562,6 +566,7 @@ describe("instance settings service", () => {
   });
 
   it("reuses an active PgTransaction in updateExperimental without opening another transaction", async () => {
+    resetResolvedCloudTrialInferenceEnabledForTests();
     const update = vi.fn(() => ({
       set: (values: { experimental: Record<string, unknown> }) => ({
         where: () => ({
@@ -593,16 +598,18 @@ describe("instance settings service", () => {
       });
       update = update;
       transaction = transaction;
+      execute = async () => [];
     }
     const fakeTx = new FakePgTransaction();
 
     const updated = await instanceSettingsService(
       fakeTx as unknown as Parameters<typeof instanceSettingsService>[0],
-    ).updateExperimental({ enableStatusCards: true });
+    ).updateExperimental({ enableStatusCards: true, enableCloudTrialInference: true });
 
     expect(updated.experimental.enableStatusCards).toBe(true);
     expect(update).toHaveBeenCalledTimes(1);
     expect(transaction).not.toHaveBeenCalled();
+    expect(getResolvedCloudTrialInferenceEnabled()).toBeNull();
   });
 
 });

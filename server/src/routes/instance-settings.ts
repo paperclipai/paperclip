@@ -33,6 +33,7 @@ import {
 import { environmentService } from "../services/environments.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import { assertBoard, assertBoardOrgAccess, getActorInfo } from "./authz.js";
+import { setResolvedCloudTrialInferenceEnabled } from "../services/cloud-posthog-cohort.js";
 
 function sameJsonValue(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -307,6 +308,7 @@ export function instanceSettingsRoutes(
         );
         return next;
       });
+      setResolvedCloudTrialInferenceEnabled(updated.experimental.enableCloudTrialInference === true);
       publishActivitiesBestEffort(postCommitActivityPublications, "instance.settings.experimental_updated");
       res.json(updated.experimental);
     },
