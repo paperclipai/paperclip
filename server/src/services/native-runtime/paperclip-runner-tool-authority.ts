@@ -80,7 +80,7 @@ import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runne
 import { assertRunnerApiDispatchable, executeRunnerApi, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
 import { acquireRunnerApiResponseSlot, RUNNER_API_RESPONSE_DEADLINE_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
-import { and, desc, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, notInArray, sql, type SQL } from "drizzle-orm";
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { enqueueWake } from "./status-decision-committer.js";
@@ -94,6 +94,7 @@ import {
   runnerApiResponseReservations,
   agents,
   agentWakeupRequests,
+  channels,
   chatEndpoints,
   chatConversations,
   companies,
@@ -145,6 +146,19 @@ import {
 } from "./chat-attachment-read.js";
 import { commentsArrivedDuringRun, recordTaskHistoryRead, taskHistoryHandlingGuidance } from "../queued-comment-delivery.js";
 import { recordChildTaskRead } from "./native-child-completion-delivery.js";
+import { assertSchemaExists } from "../headless-schemas.js";
+import {
+  authorizeRunnerTaskChannel,
+  buildRunnerChannelActor,
+  collectAndValidateProgressSchemaBlocks,
+  createSchemaBlocksResponseBudget,
+  materializeRunnerTaskChannel,
+  normalizeRunnerKvLabelsInput,
+  projectBoundedSchemaBlocks,
+  resolveAccessibleTaskChannelPaths,
+  resolveRunnerTaskSearchFilters,
+  type SchemaBlocksResponseBudget,
+} from "./native-task-metadata.js";
 import { logger } from "../../middleware/logger.js";
 
 // Artifacts are at most RUNNER_API_MAX_BYTES; a healthy read takes seconds.
@@ -1020,11 +1034,18 @@ export class PaperclipRunnerToolAuthority {
         return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, call.arguments)));
       }
       case "get_task_context": {
-        if (this.#apiScope(context).kind === "skill_test") return {
-          company: { id: this.binding.companyId }, actor: redactedActor(context.actor),
-          activeTask: redactedTask(context.issue), childTasks: [], childReviewOutcomes: [],
-          run: { id: context.run.id, status: context.run.status, invocationSource: context.run.invocationSource },
-        };
+        const channelActor = this.#channelActor(context);
+        const contextBlocksBudget = createSchemaBlocksResponseBudget();
+        if (this.#apiScope(context).kind === "skill_test") {
+          const { accessiblePaths, inaccessibleIds } = await resolveAccessibleTaskChannelPaths(
+            this.db, this.binding.companyId, channelActor, [context.issue.channelId],
+          );
+          return {
+            company: { id: this.binding.companyId }, actor: redactedActor(context.actor),
+            activeTask: redactedTask(context.issue, accessiblePaths, inaccessibleIds, contextBlocksBudget), childTasks: [], childReviewOutcomes: [],
+            run: { id: context.run.id, status: context.run.status, invocationSource: context.run.invocationSource },
+          };
+        }
         const monitorCheckAt = !this.binding.nativeReview && context.issue.workMode === "standard" &&
           context.issue.executionRunId === this.binding.runId
           ? eligibleIssueMonitorWait(context.issue, this.binding.agentId) : null;
@@ -1040,16 +1061,27 @@ export class PaperclipRunnerToolAuthority {
         const readableChildren = this.binding.museRuntime
           ? await this.#readableMuseTaskIds(context.run, childTasks.map(task => task.id)) : null;
         const visibleChildTasks = readableChildren ? childTasks.filter(task => readableChildren.has(task.id)) : childTasks;
+        const { accessiblePaths, inaccessibleIds } = await resolveAccessibleTaskChannelPaths(
+          this.db,
+          this.binding.companyId,
+          channelActor,
+          [context.issue.channelId, ...visibleChildTasks.map((task) => task.channelId)],
+        );
+        const channelVisibleChildren = visibleChildTasks.filter(
+          (task) => !task.channelId || !inaccessibleIds.has(task.channelId),
+        );
+        const shownChildren = channelVisibleChildren.slice(0, 100);
         await recordChildTaskRead(this.db, { companyId: this.binding.companyId, agentId: this.binding.agentId,
-          runId: this.binding.runId, parentIssueId: this.binding.issueId, children: visibleChildTasks.slice(0, 100) }).catch(error =>
+          runId: this.binding.runId, parentIssueId: this.binding.issueId, children: shownChildren }).catch(error =>
           logger.warn({ err: error, runId: this.binding.runId }, "could not record the child tasks a run read"));
+        const activeTask = redactedTask(context.issue, accessiblePaths, inaccessibleIds, contextBlocksBudget);
         return {
           company: { id: this.binding.companyId },
           actor: redactedActor(context.actor),
           taskQuestionContext: await readTaskQuestionContext(this.db, {
             ...this.binding, conversationMode: isConversation(context.issue),
           }),
-          activeTask: redactedTask(context.issue),
+          activeTask,
           completionContinuation: monitorCheckAt ? {
             kind: "monitor",
             summary: "Wait for the saved task monitor.",
@@ -1059,7 +1091,7 @@ export class PaperclipRunnerToolAuthority {
                 runId: this.binding.runId, workspaceId: context.issue.executionWorkspaceId })
               ?? await readPublishedGitHubReviewCompletionContinuation({ db: this.db, binding: this.binding })
             : null,
-          childTasks: visibleChildTasks.slice(0, 100).map(redactedTask),
+          childTasks: shownChildren.map((child) => redactedTask(child, accessiblePaths, inaccessibleIds, contextBlocksBudget)),
           childTasksTruncated: childTasks.length > 100,
           delegationGuidance: "Reuse existing child tasks for delegated work. Inspect a completed child's comments and documents before creating another task for the same deliverable. Use search_tasks if the child task list is truncated.",
           run: {
@@ -1090,6 +1122,9 @@ export class PaperclipRunnerToolAuthority {
           sourceTrust: issueComments.sourceTrust,
           authorAgentId: issueComments.authorAgentId,
           authorUserId: issueComments.authorUserId,
+          actorProfile: issueComments.actorProfile,
+          kvLabels: issueComments.kvLabels,
+          schemaBlocks: issueComments.schemaBlocks,
           createdAt: issueComments.createdAt,
           updatedAt: issueComments.updatedAt,
         }).from(issueComments)
@@ -1105,30 +1140,73 @@ export class PaperclipRunnerToolAuthority {
           logger.warn({ err: error, runId: this.binding.runId }, "could not record the task history a run read"));
         const arrived = await commentsArrivedDuringRun(this.db, { companyId: this.binding.companyId,
           runId: this.binding.runId, agentId: this.binding.agentId, comments }).catch(() => [] as string[]);
-        return { comments: comments.reverse().map(({ updatedAt: _updatedAt, ...comment }) => {
-          const visible = isLowTrustQuarantined(readerSourceTrust) ? comment : sanitizeQuarantinedCommentForHigherTrust(comment);
-          return { ...visible, body: fastResponseHistoryBody(visible) };
-        }), ...taskHistoryHandlingGuidance(arrived) };
+        // Allocate the response-wide schemaBlocks byte budget newest-first so
+        // recent comments retain full blocks and older comments report truncation
+        // before reversing into chronological order.
+        const historyBlocksBudget = createSchemaBlocksResponseBudget();
+        const projectedNewestFirst = comments.map(({ updatedAt: _updatedAt, ...comment }) => {
+          const redactQuarantined = !isLowTrustQuarantined(readerSourceTrust) && isLowTrustQuarantined(comment.sourceTrust);
+          const visible = redactQuarantined ? sanitizeQuarantinedCommentForHigherTrust(comment) : comment;
+          const projectedBlocks = redactQuarantined
+            ? { schemaBlocks: [] }
+            : projectBoundedSchemaBlocks(visible.schemaBlocks, {
+                responseBudget: historyBlocksBudget,
+                fullReadHint: `Use call_api with GET /api/issues/${this.binding.issueId}/comments to read all saved schemaBlocks.`,
+              });
+          return {
+            ...visible,
+            body: fastResponseHistoryBody(visible),
+            actorProfile: redactQuarantined ? null : (visible.actorProfile ?? null),
+            kvLabels: redactQuarantined ? {} : (visible.kvLabels ?? {}),
+            ...projectedBlocks,
+          };
+        });
+        return { comments: projectedNewestFirst.reverse(), ...taskHistoryHandlingGuidance(arrived) };
       }
       case "search_tasks": {
-        const tasks = await issueService(this.db).list(this.binding.companyId, { readCondition: await issueReadSqlCondition(this.db, this.#privacyActor(context.run)) });
+        const channelActor = this.#channelActor(context);
+        const limit = boundedLimit(input.limit, 50, 200);
+        const cursor = input.cursor === undefined ? null : requiredUuid(input.cursor).toLowerCase();
         const query = typeof input.query === "string" ? input.query.toLowerCase() : "";
+        const baseReadCondition = await issueReadSqlCondition(this.db, this.#privacyActor(context.run));
+        const resolvedSearch = await resolveRunnerTaskSearchFilters(
+          this.db,
+          this.binding.companyId,
+          channelActor,
+          baseReadCondition,
+          { labelFilter: input.labelFilter, channel: input.channel, query },
+        );
+        if (resolvedSearch.empty) {
+          return { tasks: [], limit, returnedCount: 0, hasMore: false, nextCursor: null };
+        }
+        const tasks = await issueService(this.db).list(this.binding.companyId, {
+          readCondition: resolvedSearch.readCondition,
+          ...(resolvedSearch.includeChannelScope ? { scope: ["board", "agent", "channel"] } : {}),
+        });
         const statuses = Array.isArray(input.statuses) ? new Set(input.statuses.filter((value): value is string => typeof value === "string")) : null;
         const matching = tasks.filter((task) =>
           (!query || `${task.identifier} ${task.title} ${task.description ?? ""}`.toLowerCase().includes(query))
           && (!statuses || statuses.size === 0 || statuses.has(task.status))
         );
         const readable = this.binding.museRuntime ? await this.#readableMuseTaskIds(context.run, matching.map(task => task.id)) : null;
-        const limit = boundedLimit(input.limit, 50, 200);
-        const cursor = input.cursor === undefined ? null : requiredUuid(input.cursor).toLowerCase();
+        const { accessiblePaths, inaccessibleIds } = await resolveAccessibleTaskChannelPaths(
+          this.db,
+          this.binding.companyId,
+          channelActor,
+          matching.map((task) => task.channelId),
+        );
         // IDs keep page order stable when task activity or status changes. Every
-        // page still applies current company, privacy and Muse read authority.
-        const remaining = matching.filter(task => (!readable || readable.has(task.id)) && (!cursor || task.id > cursor))
-          .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+        // page still applies current company, privacy, channel and Muse read authority.
+        const remaining = matching.filter(task =>
+          (!readable || readable.has(task.id))
+          && (!task.channelId || !inaccessibleIds.has(task.channelId))
+          && (!cursor || task.id > cursor)
+        ).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
         const page = remaining.slice(0, limit);
         const hasMore = remaining.length > limit;
+        const searchBlocksBudget = createSchemaBlocksResponseBudget();
         return {
-          tasks: page.map(redactedTask),
+          tasks: page.map((task) => redactedTask(task, accessiblePaths, inaccessibleIds, searchBlocksBudget)),
           limit,
           returnedCount: page.length,
           hasMore,
@@ -1895,6 +1973,21 @@ export class PaperclipRunnerToolAuthority {
       ...(this.binding.museRuntime ? { authorizingUserId: this.binding.externalAuthorizingUserId } : {}) };
   }
 
+  #channelActor(context: {
+    run: { responsibleUserId: string | null };
+    actor: { name: string; role: string };
+  }) {
+    return buildRunnerChannelActor({
+      companyId: this.binding.companyId,
+      agentId: this.binding.agentId,
+      agentName: context.actor.name,
+      agentRole: context.actor.role,
+      responsibleUserId: context.run.responsibleUserId,
+      museRuntime: this.binding.museRuntime,
+      externalAuthorizingUserId: this.binding.externalAuthorizingUserId,
+    });
+  }
+
   async #boundContext(options: { includeChatWake?: boolean; tool?: string } = {}) {
     if (this.binding.museRuntime && !this.binding.externalAuthorizingUserId) throw forbidden("Muse authorizer is unavailable");
     const [row] = await this.db.select({ issue: issues, actor: agents, run: {
@@ -2010,12 +2103,18 @@ export class PaperclipRunnerToolAuthority {
     const body = typeof input.body === "string" ? input.body.trim() : "";
     const idempotencyKey = typeof input.idempotencyKey === "string" ? input.idempotencyKey.trim() : "";
     if (!body || !idempotencyKey) throw new Error("paperclip_runner_tool_input_invalid");
+    const kvLabels = normalizeRunnerKvLabelsInput(input.kvLabels);
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const result = await this.#withMutationReceipt(
       "report_progress",
       idempotencyKey,
       input,
       async (tx, context) => {
+        const validatedBlocks = await collectAndValidateProgressSchemaBlocks(
+          tx,
+          this.binding.companyId,
+          { explicitBlocks: input.schemaBlocks, body },
+        );
         const sourceTrust = this.binding.museRuntime ? await resolveActorSourceTrustForIssue({ db: tx, issue: context.issue,
           actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId, runId: this.binding.runId } }) : undefined;
         const comment = await issueService(tx).addComment(
@@ -2025,6 +2124,14 @@ export class PaperclipRunnerToolAuthority {
           { authorizationReason: "paperclip_runner_protocol", sourceTrust },
           tx,
         );
+        await tx
+          .update(issueComments)
+          .set({
+            actorProfile: context.actor.name,
+            ...(Object.keys(kvLabels).length > 0 ? { kvLabels } : {}),
+            ...(validatedBlocks.length > 0 ? { schemaBlocks: validatedBlocks } : {}),
+          })
+          .where(and(eq(issueComments.id, comment.id), eq(issueComments.companyId, this.binding.companyId)));
         const result = { commentId: comment.id, issueId: this.binding.issueId, disposition: "applied" };
         const activity = await persistActivity(tx, {
           companyId: this.binding.companyId,
@@ -2139,6 +2246,9 @@ export class PaperclipRunnerToolAuthority {
     const blockedByIssueIds = Array.isArray(input.blockedByTaskIds)
       ? input.blockedByTaskIds.map(requiredString)
       : [];
+    const kvLabels = normalizeRunnerKvLabelsInput(input.kvLabels);
+    const rawResultSchemaRef = nullableProviderId(input.resultSchemaRef);
+    const rawChannel = nullableProviderId(input.channel);
     const durableIdempotencyKey =
       `paperclip-runner:create-task:${this.binding.issueId}:${idempotencyKey}`;
     const inputFingerprint = createHash("sha256")
@@ -2163,6 +2273,12 @@ export class PaperclipRunnerToolAuthority {
       issue: typeof issues.$inferSelect;
       actor: typeof agents.$inferSelect;
     }) => {
+      const resolvedResultSchemaRef = rawResultSchemaRef
+        ? await assertSchemaExists(tx, this.binding.companyId, rawResultSchemaRef)
+        : null;
+      const authorizedChannel = rawChannel
+        ? await authorizeRunnerTaskChannel(tx, this.binding.companyId, this.#channelActor(context), rawChannel)
+        : null;
       // Default parent: the current task, or none from a conversation. An
       // explicit parentTaskId names another task the run may read and change
       // (for example a top-level task this conversation just created).
@@ -2215,7 +2331,14 @@ export class PaperclipRunnerToolAuthority {
           }
         }
       }
-      const projectId = nullableProviderId(input.projectId) ?? parentProjectId;
+      const channelDefaultProjectId =
+        authorizedChannel?.kind === "existing"
+          ? authorizedChannel.channel.defaultProjectId
+          : null;
+      const projectId =
+        nullableProviderId(input.projectId) ??
+        parentProjectId ??
+        channelDefaultProjectId;
       if (this.binding.museRuntime && projectId) {
         const access = await authorizationService(tx).decide({ actor: this.#privacyActor(context.run), action: "project:read",
           resource: { type: "project", companyId: this.binding.companyId, projectId } });
@@ -2239,11 +2362,30 @@ export class PaperclipRunnerToolAuthority {
         run: { companyId: this.binding.companyId, executionPolicy: context.run.contextSnapshot?.executionPolicy },
       });
       if (trust.kind === "denied") throw forbidden(trust.detail);
-      return { projectId, trust, parentIssueId, placedParentId, parentDepthPolicy, workspaceSourceIssueId };
+      return {
+        projectId,
+        trust,
+        parentIssueId,
+        placedParentId,
+        parentDepthPolicy,
+        workspaceSourceIssueId,
+        resolvedResultSchemaRef,
+        authorizedChannel,
+      };
     };
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const result = await this.#withMutationReceipt("create_task", idempotencyKey, input, async (tx, context) => {
-      const { projectId, trust, parentIssueId, placedParentId, parentDepthPolicy, workspaceSourceIssueId } = await authorizeCreate(tx, context);
+      const {
+        projectId,
+        trust,
+        parentIssueId,
+        placedParentId,
+        parentDepthPolicy,
+        workspaceSourceIssueId,
+        resolvedResultSchemaRef,
+        authorizedChannel,
+      } = await authorizeCreate(tx, context);
+      const channelActor = this.#channelActor(context);
       const existingChild = await tx.select().from(issues).where(and(
         eq(issues.companyId, this.binding.companyId),
         eq(issues.originId, durableIdempotencyKey),
@@ -2252,6 +2394,12 @@ export class PaperclipRunnerToolAuthority {
         if (existingChild.originFingerprint !== inputFingerprint) {
           throw new Error("paperclip_runner_tool_idempotency_conflict");
         }
+        const { accessiblePaths } = await resolveAccessibleTaskChannelPaths(
+          tx,
+          this.binding.companyId,
+          channelActor,
+          [existingChild.channelId],
+        );
         return {
           commandId: `create-task:${existingChild.id}`,
           disposition: "duplicate",
@@ -2262,12 +2410,20 @@ export class PaperclipRunnerToolAuthority {
             id: existingChild.id,
             identifier: existingChild.identifier,
             parentId: existingChild.parentId,
+            projectId: existingChild.projectId,
+            channelId: existingChild.channelId ?? null,
+            channelPath: existingChild.channelId ? (accessiblePaths.get(existingChild.channelId) ?? null) : null,
+            kvLabels: existingChild.kvLabels ?? {},
+            resultSchemaRef: existingChild.resultSchemaRef ?? null,
             status: existingChild.status,
             assigneeActorId: existingChild.assigneeAgentId,
             assigneeUserId: existingChild.assigneeUserId,
           },
         };
       }
+      const resolvedChannel = authorizedChannel
+        ? await materializeRunnerTaskChannel(tx, this.binding.companyId, channelActor, authorizedChannel)
+        : null;
       let deduplicated = false;
       const issueId = randomUUID();
       const createInput = {
@@ -2301,8 +2457,15 @@ export class PaperclipRunnerToolAuthority {
         parentDepthPolicy,
         ...(parentIssueId ? { expectedParentId: placedParentId } : {}),
         ...(workspaceSourceIssueId ? { inheritExecutionWorkspaceFromIssueId: workspaceSourceIssueId } : {}),
-        ...(context.issue.conversationAgentId && !parentIssueId ? { scope: "board" as const, isExplicitBoardHandoff: true } : {}),
+        ...(resolvedChannel
+          ? { channelId: resolvedChannel.id, scope: "channel" as const }
+          : context.issue.conversationAgentId && !parentIssueId
+            ? { scope: "board" as const, isExplicitBoardHandoff: true }
+            : {}),
+        ...(Object.keys(kvLabels).length > 0 ? { kvLabels } : {}),
+        ...(resolvedResultSchemaRef ? { resultSchemaRef: resolvedResultSchemaRef } : {}),
         createdByAgentId: this.binding.agentId,
+        createdByProfile: context.actor.name,
         originKind: "manual" as const,
         originId: durableIdempotencyKey,
         originRunId: this.binding.runId,
@@ -2319,6 +2482,23 @@ export class PaperclipRunnerToolAuthority {
         : await issueService(tx).create(this.binding.companyId, createInput);
       if (deduplicated && child.originFingerprint !== inputFingerprint) {
         throw new Error("paperclip_runner_tool_idempotency_conflict");
+      }
+      if (!deduplicated && resolvedChannel) {
+        const now = new Date();
+        await tx
+          .update(channels)
+          .set({ lastActivityAt: now, updatedAt: now })
+          .where(eq(channels.id, resolvedChannel.id));
+        if (resolvedChannel.visibility === "private" && child.visibility !== "private") {
+          await tx
+            .update(issues)
+            .set({
+              visibility: "private",
+              privacyRootIssueId: child.privacyRootIssueId ?? child.id,
+              updatedAt: now,
+            })
+            .where(and(eq(issues.id, child.id), eq(issues.companyId, this.binding.companyId)));
+        }
       }
       let childStatus = child.status;
       let childStatusVersion = child.statusVersion;
@@ -2342,9 +2522,20 @@ export class PaperclipRunnerToolAuthority {
           action: "issue.created", entityType: "issue", entityId: child.id,
           details: { identifier: child.identifier, title: child.title, parentId: child.parentId,
             assigneeAgentId: child.assigneeAgentId, assigneeUserId: child.assigneeUserId, status: childStatus, source: "paperclip_runner_protocol",
+            ...(resolvedChannel ? { channel: resolvedChannel.path } : {}),
             ...("parentAdjusted" in child && child.parentAdjusted ? { parentAdjusted: child.parentAdjusted } : {}) },
         });
         publication = activity.publication;
+      }
+      let fallbackChannelPath: string | null = null;
+      if (!resolvedChannel && child.channelId) {
+        const { accessiblePaths } = await resolveAccessibleTaskChannelPaths(
+          tx,
+          this.binding.companyId,
+          channelActor,
+          [child.channelId],
+        );
+        fallbackChannelPath = accessiblePaths.get(child.channelId) ?? null;
       }
       const wakeId = `created-child:${child.id}`;
       const shouldWake = !deduplicated && childStatus === "todo" && Boolean(child.assigneeAgentId);
@@ -2359,6 +2550,10 @@ export class PaperclipRunnerToolAuthority {
           identifier: child.identifier,
           parentId: child.parentId,
           projectId: child.projectId,
+          channelId: resolvedChannel?.id ?? child.channelId ?? null,
+          channelPath: resolvedChannel?.path ?? fallbackChannelPath,
+          kvLabels: Object.keys(kvLabels).length > 0 ? kvLabels : (child.kvLabels ?? {}),
+          resultSchemaRef: resolvedResultSchemaRef ?? child.resultSchemaRef ?? null,
           status: childStatus,
           assigneeActorId: child.assigneeAgentId,
           assigneeUserId: child.assigneeUserId,
@@ -3555,7 +3750,20 @@ function redactedActor(actor: {
   };
 }
 
-function redactedTask(task: typeof issues.$inferSelect) {
+function redactedTask(
+  task: typeof issues.$inferSelect,
+  accessibleChannelPaths?: ReadonlyMap<string, string>,
+  inaccessibleChannelIds?: ReadonlySet<string>,
+  responseBudget?: SchemaBlocksResponseBudget,
+) {
+  const channelId =
+    task.channelId && inaccessibleChannelIds?.has(task.channelId)
+      ? null
+      : (task.channelId ?? null);
+  const channelPath =
+    channelId && accessibleChannelPaths
+      ? (accessibleChannelPaths.get(channelId) ?? null)
+      : null;
   return {
     id: task.id,
     url: publicChatTaskUrl(task.id),
@@ -3577,5 +3785,13 @@ function redactedTask(task: typeof issues.$inferSelect) {
     parentId: task.parentId,
     projectId: task.projectId,
     goalId: task.goalId,
+    channelId,
+    channelPath,
+    kvLabels: task.kvLabels ?? {},
+    resultSchemaRef: task.resultSchemaRef ?? null,
+    ...projectBoundedSchemaBlocks(task.schemaBlocks, {
+      responseBudget,
+      fullReadHint: `Use call_api with GET /api/issues/${task.id} to read all saved schemaBlocks on this task.`,
+    }),
   };
 }
