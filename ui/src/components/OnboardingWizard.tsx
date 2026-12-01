@@ -1162,7 +1162,7 @@ function OnboardingWizardInner({
       createdCompanyId &&
       loginProviderSupportsPty,
   );
-  const loginRequiresAgent = canShowAdapterLogin && environmentLoginRequiresAgent(resolvedLoginEnvironment);
+  const loginRequiresAgent = canShowAdapterLogin && environmentLoginRequiresAgent(resolvedLoginEnvironment, loginEnvironmentCapabilities);
   const loginAgentId = createdAgentId ?? setupAgentId;
   const loginAgentQuery = useQuery({
     queryKey: queryKeys.agents.detail(loginAgentId ?? "none"),

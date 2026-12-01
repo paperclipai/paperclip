@@ -371,7 +371,7 @@ function Setup({
       && transition.environmentId === environmentId && transition.runner === defaultRunner) return;
     resetTest();
   }, [companyId, environmentId, runner === "auto" ? defaultRunner : undefined]);
-  const loginOnComputer = environmentLoginRequiresAgent(environment);
+  const loginOnComputer = environmentLoginRequiresAgent(environment, caps.data);
   const canLogin = environmentSupportsLoginPty(environment, caps.data, connectionAdapter ?? adapterType);
   const loginComputer = useAgentComputerLogin({
     required: loginOnComputer,
