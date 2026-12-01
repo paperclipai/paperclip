@@ -23,7 +23,9 @@ function startOf(event: Json): Date | null {
 export function mapCalendarInvite(account: string, event: Json): ExternalInboxFetchedItem | null {
   const id = str(event.id);
   if (!id) return null;
-  const attendees = Array.isArray(event.attendees) ? event.attendees.flatMap(a => asRecord(a) ?? []) : [];
+  const attendees: Json[] = Array.isArray(event.attendees)
+    ? event.attendees.flatMap((a: unknown): Json[] => { const r = asRecord(a); return r ? [r] : []; })
+    : [];
   const self = attendees.find(a => a.self === true)
     ?? attendees.find(a => str(a.email)?.toLowerCase() === account.toLowerCase());
   if (!self || self.responseStatus !== "needsAction") return null;
