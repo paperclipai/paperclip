@@ -13,7 +13,8 @@ const gitEnv = {
   GIT_AUTHOR_EMAIL: "snapshot@example.test", GIT_COMMITTER_EMAIL: "snapshot@example.test",
 };
 
-describe("workspace archive git input", () => {
+// The git shim is a POSIX shell script, which native Windows cannot run.
+describe.skipIf(process.platform === "win32")("workspace archive git input", () => {
   let root: string;
 
   beforeEach(async () => {
