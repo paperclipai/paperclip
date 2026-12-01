@@ -712,8 +712,11 @@ supplies its provider and synchronization callback.
 Core uses it only for a matching provider and the `harness-auth` binding.
 Managed Codex, Grok, and Antigravity subscriptions support live writeback on
 local, SSH, sandbox, and compatible plugin Runner tasks. Antigravity keeps the
-original OAuth settings and replaces only the refresh token. The account update
-and the run's expected credential hash advance in the same database transaction.
+original OAuth settings and replaces only the refresh token. The agent and any
+process it starts are trusted not to substitute another account's token in the
+harness credential file. Core accepts a rotation from that file for the connection
+that seeded the run. The account update and the run's expected credential hash
+advance in the same database transaction.
 Grant, secret, version-selector, session-epoch, and provider freshness checks are
 shared across execution targets. Explicit reconnects and revoked grants win over
 old refreshes. Providers that do not emit this event keep their existing flow;
