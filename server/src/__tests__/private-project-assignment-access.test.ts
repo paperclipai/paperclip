@@ -212,6 +212,32 @@ describeEmbeddedPostgres("private project assignment admission", { concurrent: f
     await expectNoRunSideEffects(fixture);
   }, 30_000);
 
+  it("gives a caller who cannot read the private project a generic refusal", async () => {
+    const fixture = await seedFixture();
+    const task = await seedIssue(fixture, { projectId: fixture.privateProject.id, assigneeAgentId: fixture.memberAgent.id });
+    const assignerId = `assigner-${randomUUID()}`;
+    const now = new Date();
+    await db.insert(authUsers).values({ id: assignerId, name: "Example Assigner", email: `${assignerId}@example.test`, createdAt: now, updatedAt: now });
+    await db.insert(companyMemberships).values({ companyId: fixture.companyId, principalType: "user", principalId: assignerId,
+      status: "active", membershipRole: "member" });
+    await db.insert(issueAccessGrants).values({ issueId: task.id, subjectType: "user", subjectId: assignerId, source: "explicit" });
+    const app = await createApp(db, boardActor(fixture.companyId, assignerId));
+    const response = await request(app).patch(`/api/issues/${task.id}`).send({ assigneeAgentId: fixture.outsiderAgent.id });
+    expect(response.status, JSON.stringify(response.body)).toBe(409);
+    expect(response.body.details).toMatchObject({
+      code: "agent_not_assignable",
+      reason: "assignee_lacks_project_access",
+      assigneeAgentId: fixture.outsiderAgent.id,
+    });
+    const body = JSON.stringify(response.body);
+    expect(body).not.toContain(PROJECT_NAME);
+    expect(body).not.toContain(fixture.privateProject.id);
+    expect(body).not.toMatch(/private|workspace|project access member/i);
+    const [after] = await db.select().from(issues);
+    expect(after).toMatchObject({ assigneeAgentId: fixture.memberAgent.id, statusVersion: task.statusVersion });
+    await expectNoRunSideEffects(fixture);
+  }, 30_000);
+
   it("refuses reassigning a running private-project task before stopping the current run", async () => {
     const fixture = await seedFixture();
     const task = await seedIssue(fixture, { projectId: fixture.privateProject.id, assigneeAgentId: fixture.memberAgent.id,

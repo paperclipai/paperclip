@@ -146,6 +146,7 @@ export async function assertAssigneeCanAccessTaskProject(
     workspaceSelection?: TaskWorkspaceBindingRow["workspaceSelection"];
     workspacePendingSelection?: TaskWorkspaceBindingRow["workspacePendingSelection"];
     workspaceBindingRevision?: number | null },
+  caller?: AuthorizationActor,
 ) {
   const { companyId, assigneeAgentId } = task;
   if (!assigneeAgentId) return;
@@ -171,11 +172,15 @@ export async function assertAssigneeCanAccessTaskProject(
     const denial = await taskWorkspaceProjectAccessDenial(db, actor, companyId, check.projectId,
       { taskContainerOnly: check.taskContainerOnly });
     if (denial?.reason !== "deny_project_private") continue;
-    // Name neither the project nor its id: the caller may not be able to read it.
+    const callerCanReadProject = caller ? (await accessService(db as Db).decide({
+      actor: caller, action: "project:read", resource: { type: "project", companyId, projectId: check.projectId },
+    })).allowed : false;
     throw conflict(
-      "Cannot assign this task to that agent: the agent is not a project access member of the task's private project, "
-        + "so its runs cannot open the project's workspace. Ask someone who manages the project's access to add the agent "
-        + "as a project access member, or choose another assignee or project.",
+      callerCanReadProject
+        ? "Cannot assign this task to that agent: the agent is not a project access member of the task's private project, "
+          + "so its runs cannot open the project's workspace. Ask someone who manages the project's access to add the agent "
+          + "as a project access member, or choose another assignee or project."
+        : "The selected assignee cannot be given this task. Choose another assignee or project.",
       { code: "agent_not_assignable", reason: "assignee_lacks_project_access", companyId, assigneeAgentId },
     );
   }
@@ -187,7 +192,7 @@ type TaskUpdateWorkspaces = Pick<ReturnType<typeof executionWorkspaceService>,
 export async function assertAssigneeCanAccessTaskUpdate(
   db: Db,
   input: {
-    companyId: string; issueId: string; assigneeAgentId: string;
+    companyId: string; issueId: string; assigneeAgentId: string; caller?: AuthorizationActor;
     update: Partial<Pick<typeof issues.$inferInsert, "projectId" | "executionWorkspaceId" | "projectWorkspaceId"
       | "executionWorkspacePreference" | "executionWorkspaceSettings" | "assigneeAdapterOverrides" | "executionPolicy">>;
   },
@@ -232,7 +237,7 @@ export async function assertAssigneeCanAccessTaskUpdate(
       }
       await assertAssigneeCanAccessTaskProject(tx, {
         ...task, ...workspaceFields, ...binding, projectId: nextProjectId, assigneeAgentId: input.assigneeAgentId,
-      } as typeof issues.$inferSelect);
+      } as typeof issues.$inferSelect, input.caller);
     }
   });
 }
