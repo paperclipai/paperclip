@@ -1317,7 +1317,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         : null;
       const mergedResultJson: Record<string, unknown> = {
         ...parsed,
-        ...(edgeFailure ? { result: errorMessage, errors: [], edgeFailure } : {}),
+        ...(edgeFailure ? { result: errorMessage, error: errorMessage, errors: [], edgeFailure } : {}),
         ...(sshSessionState && runtimeSessionId && !sshSessionState.canResume
           ? { sessionReset: { code: "claude_ssh_session_state_unavailable" } } : {}),
         ...(failed && clearSessionForMaxTurns ? { stopReason: "max_turns_exhausted" } : {}),
