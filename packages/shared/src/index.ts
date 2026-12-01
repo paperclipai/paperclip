@@ -5,6 +5,7 @@ export * from "./analytics-consent.js";
 export * from "./routine-suggestions.js";
 export * from "./ideas.js";
 export * from "./config-change-requests.js";
+export * from "./linear-bridge.js";
 export * from "./task-contracts.js";
 export * from "./responsibility-automation.js";
 export * from "./standing-checks.js";
@@ -488,6 +489,7 @@ export {
   AUTOMATION_CONVERSATION_ORIGIN_KIND,
   RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
+  LINEAR_BRIDGE_ORIGIN_KIND,
   ONBOARDING_CHAT_ORIGIN_KIND,
   ONBOARDING_WELCOME_CHOICE_KEY_PREFIX,
   ISSUE_WATCHDOG_DISCOVERY_KINDS,
