@@ -1928,6 +1928,9 @@ export function createClaimLeaseExpiryWorker(db: Db) {
             .where(eq(issues.id, row.id));
 
           if (shouldRequeue) {
+            if (row.channelId) {
+              await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, row.channelId);
+            }
             events.push(
               await appendBoardEvent(tx, {
                 companyId: row.companyId,

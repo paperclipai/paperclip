@@ -189,9 +189,9 @@ export function headlessQueuesEventsRoutes(
   const router = Router();
   const deploymentMode = opts?.deploymentMode;
   const heartbeat = opts?.heartbeat ?? heartbeatService(db);
-  const access = authorizationService(db);
 
   async function assertCanAssignTask(
+    txOrDb: Db | Parameters<Parameters<Db["transaction"]>[0]>[0],
     req: Request,
     issue: Awaited<ReturnType<typeof resolveIssueByIdOrIdentifier>>,
     targetAssigneeAgentId?: string | null,
@@ -200,7 +200,7 @@ export function headlessQueuesEventsRoutes(
       targetAssigneeAgentId !== undefined ? targetAssigneeAgentId : issue.assigneeAgentId;
     const effectiveAssigneeUserId =
       targetAssigneeAgentId !== undefined ? null : issue.assigneeUserId;
-    const decision = await access.decide({
+    const decision = await authorizationService(txOrDb as unknown as Db).decide({
       actor: req.actor,
       action: "tasks:assign",
       resource: {
@@ -390,8 +390,8 @@ export function headlessQueuesEventsRoutes(
     );
     const result = await assignTask(db, issue.id, actor, req.body, {
       heartbeat,
-      authorizeTargetAssignee: (targetAgentId) =>
-        assertCanAssignTask(req, issue, targetAgentId),
+      authorizeTargetAssignee: (tx, targetAgentId) =>
+        assertCanAssignTask(tx, req, issue, targetAgentId),
     });
     res.json(result);
   });
@@ -412,8 +412,8 @@ export function headlessQueuesEventsRoutes(
       req.header("x-paperclip-claim-token") ?? undefined,
       {
         heartbeat,
-        authorizeTargetAssignee: (targetAgentId) =>
-          assertCanAssignTask(req, issue, targetAgentId),
+        authorizeTargetAssignee: (tx, targetAgentId) =>
+          assertCanAssignTask(tx, req, issue, targetAgentId),
       },
     );
     res.json(result);
@@ -452,7 +452,7 @@ export function headlessQueuesEventsRoutes(
       "tasks.reopen",
     );
     if (issue.status === "done" || issue.status === "cancelled") {
-      await assertCanAssignTask(req, issue);
+      await assertCanAssignTask(db, req, issue);
     }
     const result = await reopenTask(db, issue.id, actor, req.body, {
       heartbeat,

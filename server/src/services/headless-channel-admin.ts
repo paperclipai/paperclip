@@ -23,6 +23,7 @@ import {
   publishActivity,
   type ActivityPublication,
 } from "./activity-log.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { heartbeatService } from "./heartbeat.js";
 import {
   buildChannelViews,
@@ -35,7 +36,6 @@ import {
   enforceHeadlessScopes,
   publishCommittedBoardEvent,
   resolveProjectReference,
-  subscribeAllBoardEvents,
   type DbOrTx,
   type HeadlessActorContext,
 } from "./headless-common.js";
@@ -239,6 +239,10 @@ export async function updateChannel(
       .set(updates)
       .where(eq(channels.id, existing.id))
       .returning();
+
+    if (updated!.queueConfig?.managedPool && !updated!.archivedAt) {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, updated!.id);
+    }
 
     await logActivity(
       tx as unknown as Db,
@@ -690,23 +694,24 @@ export async function dispatchManagedChannelPool(
       const identifier = updated.identifier ?? updated.id;
       items.push({ id: updated.id, identifier });
 
-      if (opts.actor) {
-        const ev = await appendBoardEvent(tx, {
-          companyId,
-          type: "task.assigned",
-          channelId: ch.id,
-          channelPath: ch.path,
-          issueId: updated.id,
-          identifier,
-          actor: opts.actor,
-          payload: {
-            assigneeAgentId: pool.agentId,
-            managedPool: true,
-            kvLabels: updated.kvLabels ?? {},
-          },
-        });
-        events.push(ev);
-      }
+      const ev = await appendBoardEvent(tx, {
+        companyId,
+        type: "task.assigned",
+        channelId: ch.id,
+        channelPath: ch.path,
+        issueId: updated.id,
+        identifier,
+        actor: opts.actor ?? {
+          principalType: "system" as const,
+          actorProfile: "managed-pool-dispatcher",
+        },
+        payload: {
+          assigneeAgentId: pool.agentId,
+          managedPool: true,
+          kvLabels: updated.kvLabels ?? {},
+        },
+      });
+      events.push(ev);
     }
 
     return { items, events, channel: ch, poolAgentId: pool.agentId };
@@ -872,59 +877,53 @@ export async function recoverManagedChannelPools(
   };
 }
 
-const MANAGED_POOL_DISPATCH_EVENTS = new Set([
-  "task.created",
-  "task.ready",
-  "task.completed",
-  "task.cancelled",
-  "task.unblocked",
-  "task.lease_released",
-  "task.lease_expired_requeued",
-  "task.handed_off",
-  "task.reopened",
-]);
-
 /**
- * Event-driven managed pool dispatcher subscribed once at server startup.
- * Ensures any ready/slot-freeing event (including lease expiry, interaction resolve,
- * requeued failures, and completions) drains managed channel pools without idle polling.
+ * Sleep-aware managed channel pool worker registered on the shared deliveryWork coordinator.
+ * Runs automatically on startup (recovering interrupted wakeups/slots) and whenever
+ * `DELIVERY_QUEUES.managedChannelPools` is signalled, with retries and graceful shutdown drain.
  */
-export function registerManagedChannelPoolEventDispatcher(
+export function createManagedChannelPoolWorker(
   db: Db,
   heartbeat: ReturnType<typeof heartbeatService>,
-): () => void {
-  return subscribeAllBoardEvents((ev) => {
-    if (!MANAGED_POOL_DISPATCH_EVENTS.has(ev.type)) return;
-    if (!ev.channel) return;
-    void (async () => {
-      try {
-        const [ch] = await db
+) {
+  return {
+    recoverManagedChannelPools: () => recoverManagedChannelPools(db, heartbeat),
+    deliveryTask: {
+      retryMs: 5_000,
+      coalesceMs: 50,
+      pausePassiveMaintenance: true,
+      run: async (signal: AbortSignal) => {
+        if (signal.aborted) return;
+        await recoverManagedChannelPools(db, heartbeat);
+      },
+      hasPending: async (runAllowed = true) => {
+        if (!runAllowed) return false;
+        const [pending] = await db
           .select({ id: channels.id })
           .from(channels)
           .where(
             and(
-              eq(channels.companyId, ev.companyId),
-              eq(channels.path, ev.channel!),
               isNull(channels.archivedAt),
               sql`jsonb_exists(${channels.queueConfig}, 'managedPool')`,
+              sql`EXISTS (
+                SELECT 1
+                FROM issues i
+                WHERE i.company_id = ${channels.companyId}
+                  AND i.channel_id = ${channels.id}
+                  AND i.status = 'todo'
+                  AND i.hidden_at IS NULL
+                  AND i.execution_run_id IS NULL
+                  AND i.checkout_run_id IS NULL
+                  AND (
+                    (i.assignee_agent_id IS NULL AND i.assignee_user_id IS NULL AND i.claim_token_hash IS NULL)
+                    OR i.assignee_agent_id = (${channels.queueConfig}->'managedPool'->>'agentId')::uuid
+                  )
+              )`,
             ),
           )
           .limit(1);
-        if (!ch) return;
-        if (ev.type === "task.completed" && ev.issueId) {
-          await dispatchManagedChannelPoolsForCompletedIssue(
-            db,
-            ev.companyId,
-            ev.issueId,
-            ch.id,
-            { heartbeat },
-          );
-        } else {
-          await dispatchManagedChannelPool(db, ev.companyId, ch.id, { heartbeat });
-        }
-      } catch {
-        // Best-effort event-driven drain; startup recovery handles restarts
-      }
-    })();
-  });
+        return Boolean(pending);
+      },
+    },
+  };
 }

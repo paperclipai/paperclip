@@ -32,6 +32,7 @@ import {
   enforceHeadlessScopes,
   loadHeadlessIssueView,
   publishCommittedBoardEvent,
+  type DbOrTx,
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { assertSchemaExists } from "./headless-schemas.js";
@@ -114,7 +115,7 @@ export async function assignTask(
   rawInput: unknown,
   opts?: {
     heartbeat?: ReturnType<typeof heartbeatService>;
-    authorizeTargetAssignee?: (targetAgentId: string | null) => Promise<void>;
+    authorizeTargetAssignee?: (tx: DbOrTx, targetAgentId: string | null) => Promise<void>;
   },
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.assign" });
@@ -173,7 +174,7 @@ export async function assignTask(
         });
 
     if (opts?.authorizeTargetAssignee) {
-      await opts.authorizeTargetAssignee(resolvedAgentId);
+      await opts.authorizeTargetAssignee(tx, resolvedAgentId);
     }
 
     const now = new Date();
@@ -320,7 +321,7 @@ export async function handoffTask(
   headerToken?: string,
   opts?: {
     heartbeat?: ReturnType<typeof heartbeatService>;
-    authorizeTargetAssignee?: (targetAgentId: string | null) => Promise<void>;
+    authorizeTargetAssignee?: (tx: DbOrTx, targetAgentId: string | null) => Promise<void>;
   },
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.handoff" });
@@ -435,7 +436,7 @@ export async function handoffTask(
       assigneeChanging = true;
     }
     if (assigneeChanging && opts?.authorizeTargetAssignee) {
-      await opts.authorizeTargetAssignee(nextAssigneeAgentId);
+      await opts.authorizeTargetAssignee(tx, nextAssigneeAgentId);
     }
 
     let nextResultSchemaRef = issue.resultSchemaRef;
