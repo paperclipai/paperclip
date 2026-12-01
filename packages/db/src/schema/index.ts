@@ -313,3 +313,4 @@ export {
   type AgentSetupProgressItemRecord,
 } from "./agent_setup_progress.js";
 export { agentRooms, agentRoomMembers } from "./agent_rooms.js";
+export { standupUpdates } from "./standup_updates.js";

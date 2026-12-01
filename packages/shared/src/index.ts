@@ -6,6 +6,7 @@ export * from "./routine-suggestions.js";
 export * from "./responsibility-automation.js";
 export * from "./standing-checks.js";
 export * from "./agent-rooms.js";
+export * from "./standups.js";
 export * from "./responsibility-bars.js";
 export * from "./responsibility-dashboard.js";
 export * from "./responsibility-metrics.js";
