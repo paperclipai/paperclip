@@ -5,6 +5,8 @@ import { cn } from "@/lib/utils";
 import { FoldCurtain } from "@/components/FoldCurtain";
 import { InlineEditor } from "@/components/InlineEditor";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "@/components/MarkdownBody";
+import { StandaloneSchemaBlockList } from "@/components/SchemaBlockCard";
+import type { SchemaBlock } from "@paperclipai/shared";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { formatTaskChatTimestamp } from "./task-chat-adapter";
@@ -31,6 +33,7 @@ export interface TaskChatIssueBrief {
   onSave: (description: string) => void | Promise<unknown>;
   mentions?: MentionOption[];
   externalReferences?: MarkdownExternalReferenceMap;
+  schemaBlocks?: readonly SchemaBlock[] | null;
   imageUploadHandler?: (file: File) => Promise<string>;
   onDropFile?: (file: File) => Promise<void>;
 }
@@ -64,7 +67,8 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
   const coordinator = useCoordinatorPresentation();
   const [editing, setEditing] = useState(false);
   const isHuman = brief.author === "human";
-  const hasDescription = brief.description.trim().length > 0;
+  const hasDescription =
+    brief.description.trim().length > 0 || Boolean(brief.schemaBlocks?.length);
 
   if (editing) {
     return (
@@ -155,6 +159,10 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
             >
               {brief.description}
             </MarkdownBody>
+            <StandaloneSchemaBlockList
+              markdown={brief.description}
+              schemaBlocks={brief.schemaBlocks}
+            />
           </FoldCurtain>
         </div>
         {!isHuman ? (

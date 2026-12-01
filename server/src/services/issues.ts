@@ -3436,7 +3436,7 @@ async function withIssueLabels(
     const issueLabels = labelsByIssueId.get(row.id) ?? [];
     return {
       ...row,
-      ...("claimTokenHash" in row ? { claimTokenHash: null } : {}),
+      claimTokenHash: null,
       labels: issueLabels,
       labelIds: issueLabels.map((label) => label.id),
       watchdog: watchdogByIssueId.get(row.id) ?? null,
@@ -7255,9 +7255,11 @@ export function issueService(db: Db) {
     return title.trim().replace(/\s+/g, " ").toLowerCase();
   }
 
+  const { claimTokenHash: _claimTokenHashColumn, ...publicIssueColumns } = getTableColumns(issues);
+
   async function getIssueByUuid(id: string) {
     const row = await retryIdempotentDatabaseOperation(() => db
-      .select({ ...getTableColumns(issues), claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
+      .select({ ...publicIssueColumns, claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
       .from(issues)
       .where(eq(issues.id, id))
       .then((rows) => rows[0] ?? null));
@@ -7268,7 +7270,7 @@ export function issueService(db: Db) {
 
   async function getIssueByIdentifier(identifier: string) {
     const row = await retryIdempotentDatabaseOperation(() => db
-      .select({ ...getTableColumns(issues), claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
+      .select({ ...publicIssueColumns, claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
       .from(issues)
       .where(eq(issues.identifier, identifier.toUpperCase()))
       .then((rows) => rows[0] ?? null));
@@ -7440,6 +7442,8 @@ export function issueService(db: Db) {
         body: "",
         presentation: null,
         metadata: null,
+        ...("kvLabels" in comment ? { kvLabels: {} } : {}),
+        ...("schemaBlocks" in comment ? { schemaBlocks: [] } : {}),
         deletedAt,
         deletedByType: comment.deletedByType ?? null,
         deletedByAgentId: comment.deletedByAgentId ?? null,
@@ -13133,7 +13137,10 @@ export function issueService(db: Db) {
           .returning()
           .then((rows) => rows[0] ?? null);
         });
-        if (adopted) return adopted;
+        if (adopted) {
+          const [enriched] = await withIssueLabels(db, [adopted]);
+          return enriched;
+        }
       }
 
       if (
@@ -13774,6 +13781,8 @@ export function issueService(db: Db) {
             body: DELETED_ISSUE_COMMENT_BODY,
             presentation: null,
             metadata: null,
+            kvLabels: {},
+            schemaBlocks: [],
             deletedAt: now,
             deletedByType: actor.actorType,
             deletedByAgentId:
