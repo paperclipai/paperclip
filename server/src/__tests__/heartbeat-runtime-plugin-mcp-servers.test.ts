@@ -41,6 +41,7 @@ import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-
 import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import { resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
 import { logger } from "../middleware/logger.js";
+import { grantLegacyPluginTools } from "./helpers/legacy-plugin-tools.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -114,6 +115,7 @@ describeEmbeddedPostgres("heartbeat runtime plugin MCP servers", () => {
   async function pluginRun() {
     process.env.PAPERCLIP_API_URL = "https://paperclip.example.test";
     const [company] = await db.insert(companies).values({ name: "Plugin authorization", issuePrefix: "AUTH" }).returning();
+    await grantLegacyPluginTools(db, company!.id, "fixture");
     const [agent] = await db.insert(agents).values({ companyId: company!.id, name: "Reader", role: "engineer", adapterType: "claude_local" }).returning();
     const [issue] = await db.insert(issues).values({ companyId: company!.id, title: "Read plugin status", status: "in_progress", workMode: "standard", assigneeAgentId: agent!.id }).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId: company!.id, agentId: agent!.id, invocationSource: "assignment", status: "running", contextSnapshot: { issueId: issue!.id } }).returning();
@@ -283,6 +285,7 @@ describeEmbeddedPostgres("heartbeat runtime plugin MCP servers", () => {
   it("delivers only governed plugin tools without a remote connection and fences assignment changes", async () => {
     process.env.PAPERCLIP_API_URL = "https://paperclip.example.test";
     const [company] = await db.insert(companies).values({ name: "Plugin delivery", issuePrefix: "PLUG" }).returning();
+    await grantLegacyPluginTools(db, company!.id, "fixture");
     const [agent, otherAgent] = await db.insert(agents).values([
       { companyId: company!.id, name: "Reader", role: "engineer", adapterType: "claude_local" },
       { companyId: company!.id, name: "Other reader", role: "engineer", adapterType: "codex_local" },
@@ -315,7 +318,7 @@ describeEmbeddedPostgres("heartbeat runtime plugin MCP servers", () => {
     expect(entries.map(({ selectorType, effect, toolName }) => ({ selectorType, effect, toolName }))).toEqual([
       { selectorType: "tool_name", effect: "include", toolName: names[0] },
     ]);
-    expect(await db.select().from(toolConnections)).toEqual([]);
+    expect(await db.select({ transport: toolConnections.transport }).from(toolConnections)).toEqual([{ transport: "plugin" }]);
     const repeat = await buildPaperclipRuntimeMcpServers({ db, agent: agent!, runId: run!.id });
     expect(repeat[0]!.connectionId).toBe(first[0]!.connectionId);
     const other = await buildPaperclipRuntimeMcpServers({ db, agent: otherAgent!, runId: otherRun!.id });
@@ -372,6 +375,7 @@ describeEmbeddedPostgres("heartbeat runtime plugin MCP servers", () => {
   it("delivers a plugin tool granted only for the run's project", async () => {
     process.env.PAPERCLIP_API_URL = "https://paperclip.example.test";
     const [company] = await db.insert(companies).values({ name: "Scoped plugin delivery", issuePrefix: "SCOP" }).returning();
+    await grantLegacyPluginTools(db, company!.id, "fixture");
     const [agent] = await db.insert(agents).values({ companyId: company!.id, name: "Reader", role: "engineer", adapterType: "claude_local" }).returning();
     const [grantedProject, otherProject] = await db.insert(projects).values([
       { companyId: company!.id, name: "Granted project" },
