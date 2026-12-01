@@ -103,6 +103,40 @@ describe("claudeRateLimitSnapshot", () => {
     expect(claudeRateLimitSnapshot(undefined, null, T0)).toBeNull();
     expect(claudeRateLimitSnapshot({ usage: {} }, null, T0)).toBeNull();
   });
+
+  it("reads unifiedWindows when top-level utilization is absent and replaces stale five-hour percent", () => {
+    const stale = claudeRateLimitSnapshot({ "_claude/rateLimit": {
+      status: "allowed_warning", rateLimitType: "five_hour", utilization: 0.96, resetsAt,
+    } }, null, T0);
+    const resetsAtNew = resetsAt + 1000;
+    const fresh = claudeRateLimitSnapshot({ "_claude/rateLimit": {
+      status: "allowed",
+      resetsAt: resetsAtNew,
+      rateLimitType: "five_hour",
+      unifiedWindows: {
+        five_hour: { utilization: 0.56, resetsAt: resetsAtNew, status: "allowed" },
+        seven_day: { utilization: 0.32, resetsAt: resetsAtNew + 86_400, status: "allowed" },
+      },
+    } }, stale, "2026-12-01T19:28:00.000Z");
+    expect(fresh?.windows).toEqual([
+      expect.objectContaining({ id: "claude.five_hour", usedPercent: 56, status: "allowed" }),
+      expect.objectContaining({ id: "claude.seven_day", usedPercent: 32, status: "allowed" }),
+    ]);
+  });
+
+  it("clears stale usedPercent when reset advances without a fresh percent", () => {
+    const first = claudeRateLimitSnapshot({ "_claude/rateLimit": {
+      status: "allowed_warning", rateLimitType: "five_hour", utilization: 0.96, resetsAt,
+    } }, null, T0);
+    const laterReset = resetsAt + 3600;
+    const sparse = claudeRateLimitSnapshot({ "_claude/rateLimit": {
+      status: "allowed", rateLimitType: "five_hour", resetsAt: laterReset,
+    } }, first, "2026-12-01T20:00:00.000Z");
+    expect(sparse?.windows.find((window) => window.id === "claude.five_hour")).toMatchObject({
+      usedPercent: null,
+      resetsAt: new Date(laterReset * 1000).toISOString(),
+    });
+  });
 });
 
 describe("rateLimitNoticeEvent", () => {
