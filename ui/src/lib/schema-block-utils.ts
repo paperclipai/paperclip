@@ -7,8 +7,10 @@ import {
 
 export const EMPTY_SCHEMA_BLOCKS: readonly SchemaBlock[] = [];
 
-const SCHEMA_META_TOKEN_RE = /(?:^|\s)schema=([a-z0-9][a-z0-9_-]{0,63}@[1-9][0-9]*)(?=\s|$)/i;
-const FENCED_JSON_BLOCK_RE = /^(`{3,}|~{3,})[ \t]*json(?:[ \t]+([^\r\n]*))?\r?\n([\s\S]*?)\r?\n\1[ \t]*$/gim;
+const MAX_SCANNED_MARKDOWN_CHARS = 512 * 1024;
+const MAX_SCHEMA_FENCE_BODY_CHARS = 64 * 1024;
+const MAX_SCANNED_JSON_FENCES = 64;
+const MAX_FENCE_META_CHARS = 256;
 
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -46,7 +48,11 @@ function serializeCanonicalJson(root: unknown): string {
       continue;
     }
     if (typeof value === "boolean" || typeof value === "number") {
-      parts.push(Number.isFinite(value as number) || typeof value === "boolean" ? String(value) : "null");
+      parts.push(
+        Number.isFinite(value as number) || typeof value === "boolean"
+          ? String(value)
+          : "null",
+      );
       continue;
     }
     if (typeof value === "string") {
@@ -110,15 +116,36 @@ export function canonicalSchemaBlockKey(block: SchemaBlock): string {
   return `${block.schema.toLowerCase()}@${block.version}:${serializeCanonicalJson(block.data)}`;
 }
 
+function isHorizontalSpace(code: number): boolean {
+  return code === 32 || code === 9;
+}
+
 export function parseSchemaFenceMeta(meta: string | null | undefined): ParsedSchemaRef | null {
-  if (!meta) return null;
-  const match = SCHEMA_META_TOKEN_RE.exec(meta);
-  if (!match?.[1]) return null;
-  try {
-    return parseSchemaRef(match[1].toLowerCase());
-  } catch {
-    return null;
+  if (!meta || meta.length > MAX_FENCE_META_CHARS) return null;
+  let idx = 0;
+  const len = meta.length;
+  while (idx < len) {
+    while (idx < len && isHorizontalSpace(meta.charCodeAt(idx))) {
+      idx += 1;
+    }
+    if (idx >= len) break;
+    let tokenEnd = idx;
+    while (tokenEnd < len && !isHorizontalSpace(meta.charCodeAt(tokenEnd))) {
+      tokenEnd += 1;
+    }
+    const token = meta.slice(idx, tokenEnd);
+    idx = tokenEnd;
+    if (token.length > 7 && token.slice(0, 7).toLowerCase() === "schema=") {
+      const candidate = token.slice(7).toLowerCase();
+      if (!SCHEMA_REF_REGEX.test(candidate)) return null;
+      try {
+        return parseSchemaRef(candidate);
+      } catch {
+        return null;
+      }
+    }
   }
+  return null;
 }
 
 export interface ParsedFencedSchemaBlock {
@@ -135,13 +162,14 @@ export interface ParsedFencedSchemaBlock {
  * 2. Envelope JSON (` ```json\n{ "schema": "<name>@<version>", "data": { ... } }\n``` `)
  *    emitted by `formatBlocksAsFencedJson`.
  *
- * Returns `null` when JSON is malformed or not a schema object so callers fall back
- * cleanly to standard code block rendering.
+ * Returns `null` when JSON is malformed, oversized, or not a schema object so callers
+ * fall back cleanly to standard code block rendering.
  */
 export function parseJsonSchemaBlock(
   rawCode: string,
   explicitRef?: string | null,
 ): ParsedFencedSchemaBlock | null {
+  if (rawCode.length > MAX_SCHEMA_FENCE_BODY_CHARS) return null;
   const trimmed = rawCode.trim();
   if (!trimmed.startsWith("{")) return null;
 
@@ -208,22 +236,160 @@ export function parseJsonSchemaBlock(
   }
 }
 
-export function extractFencedSchemaBlocks(markdown: string | null | undefined): SchemaBlock[] {
-  if (!markdown || (!markdown.includes("```") && !markdown.includes("~~~"))) {
-    return EMPTY_SCHEMA_BLOCKS as SchemaBlock[];
+interface OpenMarkdownFence {
+  markerCode: number;
+  markerLen: number;
+  isJson: boolean;
+  meta: string | null;
+  bodyStart: number;
+}
+
+function matchFenceOpening(
+  markdown: string,
+  lineStart: number,
+  lineEnd: number,
+  bodyStart: number,
+): OpenMarkdownFence | null {
+  let pos = lineStart;
+  while (pos < lineEnd && pos - lineStart < 3 && markdown.charCodeAt(pos) === 32) {
+    pos += 1;
   }
-  const found: SchemaBlock[] = [];
-  FENCED_JSON_BLOCK_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = FENCED_JSON_BLOCK_RE.exec(markdown)) !== null) {
-    const meta = match[2] ?? null;
-    const rawBody = match[3] ?? "";
-    const metaRef = parseSchemaFenceMeta(meta);
-    const parsed = parseJsonSchemaBlock(rawBody, metaRef?.ref ?? null);
-    if (parsed) {
-      found.push(parsed.block);
+  if (pos >= lineEnd) return null;
+
+  const markerCode = markdown.charCodeAt(pos);
+  if (markerCode !== 96 && markerCode !== 126) return null;
+
+  let markerEnd = pos;
+  while (markerEnd < lineEnd && markdown.charCodeAt(markerEnd) === markerCode) {
+    markerEnd += 1;
+  }
+  const markerLen = markerEnd - pos;
+  if (markerLen < 3) return null;
+
+  // CommonMark: backtick fence info strings cannot contain backticks.
+  if (markerCode === 96) {
+    for (let idx = markerEnd; idx < lineEnd; idx += 1) {
+      if (markdown.charCodeAt(idx) === 96) return null;
     }
   }
+
+  let infoStart = markerEnd;
+  while (infoStart < lineEnd && isHorizontalSpace(markdown.charCodeAt(infoStart))) {
+    infoStart += 1;
+  }
+
+  let langEnd = infoStart;
+  while (langEnd < lineEnd && !isHorizontalSpace(markdown.charCodeAt(langEnd))) {
+    langEnd += 1;
+  }
+  const lang = markdown.slice(infoStart, langEnd).toLowerCase();
+  const isJson = lang === "json";
+
+  let meta: string | null = null;
+  if (isJson && langEnd < lineEnd) {
+    const rest = markdown.slice(langEnd, lineEnd).trim();
+    if (rest.length > 0 && rest.length <= MAX_FENCE_META_CHARS) {
+      meta = rest;
+    }
+  }
+
+  return {
+    markerCode,
+    markerLen,
+    isJson,
+    meta,
+    bodyStart,
+  };
+}
+
+function isMatchingFenceClose(
+  markdown: string,
+  lineStart: number,
+  lineEnd: number,
+  openFence: OpenMarkdownFence,
+): boolean {
+  let pos = lineStart;
+  while (pos < lineEnd && pos - lineStart < 3 && markdown.charCodeAt(pos) === 32) {
+    pos += 1;
+  }
+  if (pos >= lineEnd || markdown.charCodeAt(pos) !== openFence.markerCode) {
+    return false;
+  }
+  let markerEnd = pos;
+  while (markerEnd < lineEnd && markdown.charCodeAt(markerEnd) === openFence.markerCode) {
+    markerEnd += 1;
+  }
+  if (markerEnd - pos < openFence.markerLen) {
+    return false;
+  }
+  for (let idx = markerEnd; idx < lineEnd; idx += 1) {
+    if (!isHorizontalSpace(markdown.charCodeAt(idx))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Single-pass O(N) CommonMark fence scanner with zero multi-line regexes or
+ * backreferences. Unterminated fences consume to EOF once without rescanning
+ * inner lines, and oversized bodies/fence counts are bounded.
+ */
+export function extractFencedSchemaBlocks(markdown: string | null | undefined): SchemaBlock[] {
+  if (
+    !markdown ||
+    markdown.length > MAX_SCANNED_MARKDOWN_CHARS ||
+    (!markdown.includes("```") && !markdown.includes("~~~"))
+  ) {
+    return EMPTY_SCHEMA_BLOCKS as SchemaBlock[];
+  }
+
+  const found: SchemaBlock[] = [];
+  let openFence: OpenMarkdownFence | null = null;
+  let scannedJsonFences = 0;
+  let lineStart = 0;
+  const totalLen = markdown.length;
+
+  while (lineStart <= totalLen) {
+    const nlIdx = markdown.indexOf("\n", lineStart);
+    const rawLineEnd = nlIdx === -1 ? totalLen : nlIdx;
+    const lineEnd =
+      rawLineEnd > lineStart && markdown.charCodeAt(rawLineEnd - 1) === 13
+        ? rawLineEnd - 1
+        : rawLineEnd;
+    const nextLineStart = nlIdx === -1 ? totalLen + 1 : nlIdx + 1;
+
+    if (openFence === null) {
+      openFence = matchFenceOpening(markdown, lineStart, lineEnd, nextLineStart);
+    } else if (isMatchingFenceClose(markdown, lineStart, lineEnd, openFence)) {
+      if (openFence.isJson) {
+        scannedJsonFences += 1;
+        let bodyEnd = lineStart;
+        if (bodyEnd > openFence.bodyStart && markdown.charCodeAt(bodyEnd - 1) === 10) {
+          bodyEnd -= 1;
+          if (bodyEnd > openFence.bodyStart && markdown.charCodeAt(bodyEnd - 1) === 13) {
+            bodyEnd -= 1;
+          }
+        }
+        const bodyLen = bodyEnd - openFence.bodyStart;
+        if (bodyLen > 0 && bodyLen <= MAX_SCHEMA_FENCE_BODY_CHARS) {
+          const rawBody = markdown.slice(openFence.bodyStart, bodyEnd);
+          const metaRef = parseSchemaFenceMeta(openFence.meta);
+          const parsed = parseJsonSchemaBlock(rawBody, metaRef?.ref ?? null);
+          if (parsed) {
+            found.push(parsed.block);
+          }
+        }
+      }
+      openFence = null;
+      if (scannedJsonFences >= MAX_SCANNED_JSON_FENCES) {
+        break;
+      }
+    }
+
+    lineStart = nextLineStart;
+  }
+
   return found;
 }
 

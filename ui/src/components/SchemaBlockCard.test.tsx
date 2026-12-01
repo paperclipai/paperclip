@@ -14,7 +14,9 @@ import {
 } from "./CommentStructuredMeta";
 import { MarkdownBody } from "./MarkdownBody";
 import {
+  extractFencedSchemaBlocks,
   getUnfencedSchemaBlocks,
+  hasMatchingSchemaBlock,
   SchemaBlockCard,
   StandaloneSchemaBlockList,
 } from "./SchemaBlockCard";
@@ -231,6 +233,20 @@ describe("SchemaBlockCard and MarkdownBody schema fences", () => {
     const deepMd = `\`\`\`json schema=deep-test@1\n${JSON.stringify(deepNestedA)}\n\`\`\``;
     expect(getUnfencedSchemaBlocks(deepMd, [deepBlockA])).toHaveLength(0);
     expect(getUnfencedSchemaBlocks(deepMd, [deepBlockB])).toEqual([deepBlockB]);
+  });
+
+  it("scans thousands of repeated unterminated ```json lines in linear time without backtracking", () => {
+    const craftedUnterminated = "```json schema=finding@1\n".repeat(5_000);
+    const startMs = performance.now();
+    const blocks = extractFencedSchemaBlocks(craftedUnterminated);
+    const matched = hasMatchingSchemaBlock("finding@1", {
+      markdownBodies: [craftedUnterminated],
+    });
+    const elapsedMs = performance.now() - startMs;
+
+    expect(blocks).toEqual([]);
+    expect(matched).toBe(false);
+    expect(elapsedMs).toBeLessThan(100);
   });
 });
 
