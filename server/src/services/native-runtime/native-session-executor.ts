@@ -591,6 +591,15 @@ export async function detachNativeSessionsForRestart(
   }
   return { detachedRunIds, inactiveRunIds, unsupportedRunIds, pendingRunIds };
 }
+/**
+ * Attaching a new run to a retained (warm) local Codex or ACPX Claude session gets
+ * three warm-admission budgets (90 s for Codex), still capped by the execution
+ * lease. runnerd's attachment does two readiness probes and drains the prior
+ * run's settled tail; on a loaded Mac (load average ~40) that outlasted the single
+ * 30 s budget and the run failed with native_execution_startup_expired. Remote
+ * sandbox attachment keeps the single budget.
+ */
+export const LOCAL_WARM_ATTACH_BUDGET_MULTIPLIER = 3;
 const MAX_REMOTE_CHECKPOINT_ARCHIVE_BYTES = 64 * 1024 * 1024;
 const MAX_REMOTE_CHECKPOINT_EXPANDED_BYTES = 64 * 1024 * 1024;
 const MAX_REMOTE_CHECKPOINT_ENTRIES = 20_000;
@@ -12381,7 +12390,8 @@ async function executePaperclipNativeSessionAttempt(
       if (input.execution.provider.kind === "codex" ||
           (input.execution.provider.kind === "acpx" && input.execution.provider.agent === "claude")) {
         executionContext = claimedStartupContext ?? new NativeExecutionContext(input.execution,
-          Math.floor(Math.min(coldAdmissionTimeoutMs(input.execution.provider.kind, input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined, false),
+          Math.floor(Math.min((input.runnerExecutionTarget?.kind === "remote" ? 1 : LOCAL_WARM_ATTACH_BUDGET_MULTIPLIER) *
+            coldAdmissionTimeoutMs(input.execution.provider.kind, input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined, false),
             startupForAdmission!.executionLeaseRenewal!.remainingMs())));
         startupForAdmission!.executionContext = executionContext;
         if (startupForAdmission!.stopRequested) executionContext.abort(new Error("native_session_cancelled"));
