@@ -52,6 +52,8 @@ export interface GitHubChatConfiguration {
   responsibleUserId: string;
   memberAccess: "all_linked" | "selected";
   people: GitHubAllowedPerson[];
+  /** Tool connections that guest runs may use besides this bot's own tools. List only read-only connections; profiles and policies still decide each call. */
+  guestToolConnectionIds?: string[];
   defaults: GitHubReviewPolicy;
   /** Keys are stable GitHub repository IDs; labels never grant access. */
   repositories: Record<string, Partial<GitHubReviewPolicy>>;
