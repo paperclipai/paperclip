@@ -51,7 +51,10 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
                 and exists (select 1 from ${heartbeatRunEvents} submitted
                   where submitted.company_id = ${companyId} and submitted.run_id = delivered_run.id
                     and submitted.event_type = 'turn.submitted'
-                    and position('"schema":"paperclip.native-continuation.v1"' in left(coalesce(submitted.payload #>> '{prpEvent,payload,text}', ''), 200)) = 0)))
+                    and position('"schema":"paperclip.native-continuation.v1"' in left(coalesce(submitted.payload #>> '{prpEvent,payload,text}', ''), 200)) = 0
+                    /* Recovery turns replace the task prompt with short instructions; only a
+                       turn that carries the continuation section delivered the bootstrap history. */
+                    and position('## Current request and continuation context' in coalesce(submitted.payload #>> '{prpEvent,payload,text}', '')) > 0)))
           or jsonb_path_exists(delivered_run.context_snapshot, '$.paperclipWake.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text)))))
     or ${firstTurnDeliveredSql(companyId, issueId, input.agentId)}

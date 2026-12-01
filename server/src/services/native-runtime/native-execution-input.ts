@@ -34,7 +34,9 @@ import {
   resolveQualifiedAcpxProfile,
 } from "../../vendor/paperclip-runner/index.js";
 import {
+  boundInteractionResponsesForRunnerTurn,
   continuationMessageRevisions,
+  runnerCommandBytes,
   isPaperclipExternalChatContractTurn,
   isPaperclipExternalChatQuestionResponseTurn,
   selectPaperclipPromptSections,
@@ -239,6 +241,8 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const caseMarkdown = caseExecutionMarkdown(input.caseContext ?? null);
   const assignmentPrompt = caseMarkdown && !input.taskPrompt.includes(caseMarkdown)
     ? caseMarkdown + input.taskPrompt : input.taskPrompt;
+  // The envelope copies these beside the task prompt; they get their own share.
+  const interactionResponses = boundInteractionResponsesForRunnerTurn(input.interactionResponses ?? []);
   // The bounded continuation the bootstrap prompt actually renders.
   let renderedContinuation: ExecutionContinuationEnvelope | null = null;
   const { taskContextNote, wakePrompt } = selectPaperclipPromptSections({
@@ -252,7 +256,8 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     // The history gets what remains of the runner turn after the task text.
     boundContinuationForRunnerTurn: {
       maxBytes: Math.max(RUNNER_TURN_HISTORY_MIN_BYTES,
-        RUNNER_TURN_PROMPT_MAX_BYTES - Buffer.byteLength(assignmentPrompt, "utf8") - RUNNER_TURN_WAKE_RESERVE_BYTES),
+        RUNNER_TURN_PROMPT_MAX_BYTES - Buffer.byteLength(assignmentPrompt, "utf8") - RUNNER_TURN_WAKE_RESERVE_BYTES
+          - runnerCommandBytes(interactionResponses)),
       onBound: (continuation) => { renderedContinuation = continuation; },
     },
   });
@@ -422,7 +427,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       contractRevision: input.completionContract.contract.revision,
       criteria: completionSources,
     } } : {}),
-    interactionResponses: input.interactionResponses ?? [],
+    interactionResponses,
     credentialBindings: [],
     runtimeContext: input.runtimeContext,
   };

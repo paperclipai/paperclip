@@ -14,6 +14,10 @@ export const CONTINUATION_PROMPT_INTERACTIONS_MAX_BYTES = 32_000;
 export const CONTINUATION_PROMPT_HUMAN_RESPONSES_MAX_BYTES = 64_000;
 export const CONTINUATION_PROMPT_RECOVERY_MAX_BYTES = 32_000;
 export const CONTINUATION_PROMPT_COMPLETED_WORK_MAX_BYTES = 32_000;
+/** At most this many carried origin comment ids reach the prompt. */
+export const CONTINUATION_PROMPT_ORIGIN_IDS_MAX = 200;
+/** Interaction responses copied verbatim into the model envelope. */
+export const RUNNER_TURN_INTERACTION_RESPONSES_MAX_BYTES = 64_000;
 /** Sum of the section budgets above; a smaller turn budget scales them down. */
 export const CONTINUATION_PROMPT_MAX_BYTES = CONTINUATION_PROMPT_MESSAGES_MAX_BYTES + CONTINUATION_PROMPT_ACTIONS_MAX_BYTES
   + CONTINUATION_PROMPT_INTERACTIONS_MAX_BYTES + CONTINUATION_PROMPT_HUMAN_RESPONSES_MAX_BYTES + CONTINUATION_PROMPT_RECOVERY_MAX_BYTES
@@ -178,7 +182,15 @@ export function boundExecutionContinuationForPrompt(
   const responsesFit = bytes(responses) <= caps.responses;
   const recoveriesFit = bytes(recoveries) <= caps.recoveries;
   const completedWorkFits = bytes(continuation.completedWork) <= caps.completedWork;
-  if (messagesFit && actionsFit && outcomesFit && responsesFit && recoveriesFit && completedWorkFits) return continuation;
+  // The standalone objective repeats the latest request; when it is shown on
+  // its own it gets a share of the message budget too.
+  const objectiveMaxChars = Math.max(100, Math.floor(caps.messages / 4 / 6));
+  const objectiveFits = typeof continuation.objective !== "string" || continuation.objective.length <= objectiveMaxChars;
+  // Origin ids are carried across wakes; only the shown messages need theirs.
+  const originIdsFit = (continuation.originCommentIds?.length ?? 0) <= CONTINUATION_PROMPT_ORIGIN_IDS_MAX;
+  if (messagesFit && actionsFit && outcomesFit && responsesFit && recoveriesFit && completedWorkFits && objectiveFits && originIdsFit) {
+    return continuation;
+  }
   const messages = messagesFit
     ? { messages: continuation.messages, omitted: 0, clipped: 0, oldestIncludedMessageId: continuation.messages[0]?.id ?? null }
     : boundMessages(continuation, caps.messages);
@@ -203,10 +215,7 @@ export function boundExecutionContinuationForPrompt(
     : boundNewestFirst(recoveries, caps.recoveries, (recovery: RecoveryOutcome) => ({
       recoveryActionId: recovery.recoveryActionId, decision: { resultOmitted: true },
     }));
-  // The standalone objective repeats the latest request; when it is shown on
-  // its own it gets a share of the message budget too.
-  const objectiveMaxChars = Math.max(100, Math.floor(caps.messages / 4 / 6));
-  const objective = typeof continuation.objective === "string" && continuation.objective.length > objectiveMaxChars
+  const objective = !objectiveFits && typeof continuation.objective === "string"
     ? `${continuation.objective.slice(0, Math.floor(objectiveMaxChars * 0.7))}
 [content omitted; read the full request with get_task_history]
 ${continuation.objective.slice(-Math.ceil(objectiveMaxChars * 0.3))}`
@@ -216,10 +225,13 @@ ${continuation.objective.slice(-Math.ceil(objectiveMaxChars * 0.3))}`
   const completedWork = completedWorkFits || typeof continuation.completedWork !== "string"
     ? continuation.completedWork
     : `${continuation.completedWork.slice(0, Math.floor(completedWorkMaxChars * 0.7))} [summary shortened; the complete summary is in get_task_context with view=full] ${continuation.completedWork.slice(-Math.ceil(completedWorkMaxChars * 0.3))}`;
+  const shownIds = new Set(messages.messages.map((message) => message.id));
+  const originCommentIds = (continuation.originCommentIds ?? []).filter((id) => shownIds.has(id)).slice(-CONTINUATION_PROMPT_ORIGIN_IDS_MAX);
   return {
     ...continuation,
     objective,
     completedWork,
+    originCommentIds,
     messages: messages.messages,
     ...(continuation.completedActions ? { completedActions: boundedActions.items } : {}),
     ...(Array.isArray(continuation.interactionOutcomes) ? { interactionOutcomes: boundedOutcomes.items } : {}),
@@ -272,4 +284,36 @@ export function continuationMessageRevisions(messages: unknown[]): Record<string
     revisions[message.id] = message.updatedAt;
   }
   return revisions;
+}
+
+/** Bytes a value takes in the PRP command: serialized, then once more in the command. */
+export function runnerCommandBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(JSON.stringify(value) ?? ""), "utf8");
+}
+
+function clipStrings(value: unknown, maxChars: number): unknown {
+  if (typeof value === "string") {
+    if (value.length <= maxChars) return value;
+    const head = Math.floor(maxChars * 0.7);
+    return `${value.slice(0, head)} [answer shortened; the complete answer is in get_task_context with view=full] ${value.slice(-(maxChars - head))}`;
+  }
+  if (Array.isArray(value)) return value.map((item) => clipStrings(item, maxChars));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, clipStrings(item, maxChars)]));
+  }
+  return value;
+}
+
+/**
+ * The model envelope copies the current interaction responses verbatim beside
+ * the task prompt. Long free-text values keep their start and end until the
+ * responses fit their share of the runner command.
+ */
+export function boundInteractionResponsesForRunnerTurn<T>(responses: T[], maxBytes = RUNNER_TURN_INTERACTION_RESPONSES_MAX_BYTES): T[] {
+  if (runnerCommandBytes(responses) <= maxBytes) return responses;
+  for (let maxChars = 8_000; maxChars >= 200; maxChars = Math.floor(maxChars / 2)) {
+    const clipped = clipStrings(responses, maxChars) as T[];
+    if (runnerCommandBytes(clipped) <= maxBytes) return clipped;
+  }
+  return clipStrings(responses, 200) as T[];
 }

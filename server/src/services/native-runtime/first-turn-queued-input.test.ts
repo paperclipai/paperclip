@@ -178,7 +178,7 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
       authorType: "user", authorUserId: USER, body: "older queued request" }).returning();
     const ids = { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, commentIds: [comment!.id] };
-    const retry = async (submittedSchema: string) => {
+    const retry = async (submittedSchema: string, prompt = "## Current request and continuation context") => {
       const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "succeeded",
         runtimeMode: "native", runtimeModeResolvedAt: new Date(), nativeIssueId: f.issueId, retryOfRunId: f.runId,
         responsibleUserId: USER, startedAt: new Date(Date.now() + 1_000),
@@ -189,10 +189,13 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
         } }).returning();
       await appendHeartbeatRunEvent(db, { companyId: f.companyId, runId: run!.id, agentId: f.agentId, eventType: "turn.submitted",
         stream: "system", level: "info", message: "turn submitted",
-        payload: { prpEvent: { payload: { text: JSON.stringify({ schema: submittedSchema, events: "{}" }) } } } });
+        payload: { prpEvent: { payload: { text: JSON.stringify({ schema: submittedSchema, task: { prompt } }) } } } });
     };
     // The compact resume delta did not carry the older message.
     await retry("paperclip.native-continuation.v1");
+    expect([...await deliveredQueuedCommentIds(db, ids)]).toEqual([]);
+    // A recovery turn replaces the task prompt with short instructions and no history.
+    await retry("paperclip.native-model-envelope.v3", "Paperclip semantic-result recovery for a prior completed provider turn.");
     expect([...await deliveredQueuedCommentIds(db, ids)]).toEqual([]);
     // The runner replaced the failed resume with the bootstrap envelope, which did.
     await retry("paperclip.native-model-envelope.v3");

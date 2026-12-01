@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import {
   boundExecutionContinuationForPrompt,
+  boundInteractionResponsesForRunnerTurn,
+  runnerCommandBytes,
   continuationMessageRevisions,
   CONTINUATION_PROMPT_ACTIONS_MAX_BYTES,
   CONTINUATION_PROMPT_HUMAN_RESPONSES_MAX_BYTES,
@@ -209,5 +211,26 @@ describe("boundExecutionContinuationForPrompt", () => {
     const command = JSON.stringify(JSON.stringify(JSON.stringify(bounded.messages)));
     expect(Buffer.byteLength(command)).toBeLessThanOrEqual(CONTINUATION_PROMPT_MESSAGES_MAX_BYTES + 4_096);
     expect(bounded.coverage.omitted?.messages).toBeGreaterThan(0);
+  });
+
+  it("bounds a large objective even when every history section fits", () => {
+    const bounded = boundExecutionContinuationForPrompt(envelope({ messages: [message("m-1", "Short")], objective: "d".repeat(300_000) }));
+    expect(bounded.objective.length).toBeLessThan(5_000);
+  });
+
+  it("keeps only the origin ids of shown messages, at most two hundred", () => {
+    const originCommentIds = Array.from({ length: 5_000 }, (_, index) => `origin-${index}`);
+    const bounded = boundExecutionContinuationForPrompt(envelope({ messages: [message("origin-4999", "Latest")], originCommentIds }));
+    expect(bounded.originCommentIds).toEqual(["origin-4999"]);
+  });
+
+  it("shortens long free-text answers copied into the model envelope", () => {
+    const responses = Array.from({ length: 6 }, (_, index) => ({ id: `answer-${index}`, result: { answers: [{ otherText: "a".repeat(100_000) }] } }));
+    const bounded = boundInteractionResponsesForRunnerTurn(responses);
+    expect(runnerCommandBytes(bounded)).toBeLessThanOrEqual(64_000);
+    expect(bounded.map((response) => response.id)).toEqual(responses.map((response) => response.id));
+    expect(JSON.stringify(bounded)).toContain("get_task_context with view=full");
+    const small = [{ id: "answer", result: { answers: [{ otherText: "Yes" }] } }];
+    expect(boundInteractionResponsesForRunnerTurn(small)).toBe(small);
   });
 });
