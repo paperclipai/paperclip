@@ -148,6 +148,7 @@ import {
   workspaceOperationService,
 } from "../services/index.js";
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
+import { isExemptActor, validateApprovalIssue } from "../lib/terminate-pause-approval.js";
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
@@ -6035,10 +6036,16 @@ export function agentRoutes(
   });
 
   router.post("/agents/:id/pause", async (req, res) => {
-    assertBoard(req);
     const id = req.params.id as string;
-    if (!(await getAccessibleAgent(req, res, id))) {
+    const existing = await getAccessibleAgent(req, res, id);
+    if (!existing) {
       return;
+    }
+    if (!isExemptActor(req)) {
+      const approvalIssueId = (req.body as any)?.approvalIssueId;
+      if (!approvalIssueId) throw forbidden("Agents must provide approvalIssueId to pause/terminate");
+      const err = await validateApprovalIssue(db, approvalIssueId, id, existing.companyId, req.actor.agentId!);
+      if (err) throw forbidden(err);
     }
     const agent = await svcLifecycle.pauseAgent(id);
     if (!agent) {
@@ -6169,7 +6176,12 @@ export function agentRoutes(
     if (!existing) {
       return;
     }
-    await assertBoardCanTerminateAgent(req, existing);
+    if (!isExemptActor(req)) {
+      const approvalIssueId = (req.body as any)?.approvalIssueId;
+      if (!approvalIssueId) throw forbidden("Agents must provide approvalIssueId to pause/terminate");
+      const err = await validateApprovalIssue(db, approvalIssueId, id, existing.companyId, req.actor.agentId!);
+      if (err) throw forbidden(err);
+    }
 
     const agent = existing.status === "pending_approval"
       ? (await approvalsSvc.rejectHire(id, req.actor.userId ?? "board"))?.agent
