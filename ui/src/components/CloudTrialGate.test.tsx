@@ -207,4 +207,33 @@ describe("CloudTrialExhaustedModal", () => {
     );
     expect(document.body.textContent).toContain("Connect a model to keep going");
   });
+
+  it("does not claim held tasks started when migration resumed zero runs and zero issues", () => {
+    mount(
+      <CloudTrialExhaustedModal
+        open
+        companyId="company-1"
+        status={baseStatus}
+        required={false}
+        initialPhase="done"
+        initialResult={{
+          migratedCount: 1,
+          agents: [
+            {
+              agentId: "agent-1",
+              name: "Nova",
+              adapterType: "paperclip_runner",
+              runnerProvider: "claude",
+              model: "claude-sonnet-4-6",
+            },
+          ],
+          resumedRunIds: [],
+          resumedIssueId: null,
+          resumedIssueIds: [],
+        }}
+      />,
+    );
+    expect(document.body.textContent).not.toContain("automatically started");
+    expect(document.body.textContent).toContain("could not be started automatically");
+  });
 });

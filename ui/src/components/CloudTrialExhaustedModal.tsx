@@ -132,6 +132,10 @@ export function CloudTrialExhaustedModal({
         ? `all ${agentCount} agents`
         : "your agents";
 
+  const resumedTaskCount = migrationResult?.resumedIssueIds.length ?? 0;
+  const resumedRunCount = migrationResult?.resumedRunIds.length ?? 0;
+  const hasResumedWork = resumedRunCount > 0 || resumedTaskCount > 0;
+
   const headerTitle =
     phase === "done"
       ? "Model provider connected"
@@ -141,8 +145,8 @@ export function CloudTrialExhaustedModal({
 
   const headerDescription =
     phase === "done"
-      ? isWorkRequiresModel
-        ? "Your agents have been updated and your waiting tasks are ready to run."
+      ? isWorkRequiresModel && hasResumedWork
+        ? "Your agents have been updated and your waiting tasks are now running."
         : "Your agents have been updated to use your connected model provider."
       : !canMigrate
         ? "A company administrator needs to connect a model provider before these agents can continue running."
@@ -339,18 +343,24 @@ export function CloudTrialExhaustedModal({
                 </div>
               )}
 
-              {migrationResult &&
-                (migrationResult.resumedRunIds.length > 0 ||
-                  migrationResult.resumedIssueIds.length > 0 ||
-                  heldCount > 0) && (
+              {migrationResult && hasResumedWork && (
                 <div className="flex items-center gap-2 rounded-lg border border-(--status-task-icon-done)/30 bg-(--diff-add-bg) px-3.5 py-2.5 text-xs text-(--diff-add-fg)">
                   <Sparkles className="size-3.5 shrink-0" />
                   <span>
                     {isWorkRequiresModel
-                      ? heldCount > 1
-                        ? "Your held tasks have been automatically started."
+                      ? resumedTaskCount > 1
+                        ? `Your ${resumedTaskCount} held tasks have been automatically started.`
                         : "Your held task has been automatically started."
                       : "Your paused work has been automatically resumed."}
+                  </span>
+                </div>
+              )}
+
+              {migrationResult && !hasResumedWork && isWorkRequiresModel && heldCount > 0 && (
+                <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/40 px-3.5 py-2.5 text-xs text-muted-foreground">
+                  <Sparkles className="size-3.5 shrink-0" />
+                  <span>
+                    Your model provider is connected, but waiting tasks could not be started automatically. Open your tasks to start them.
                   </span>
                 </div>
               )}
