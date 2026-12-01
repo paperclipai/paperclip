@@ -33,6 +33,7 @@ import {
   toolProfileBindings,
   companyMemberships,
   instanceUserRoles,
+  issueThreadInteractions,
 } from "@paperclipai/db";
 import type {
   AgentPermissions,
@@ -51,6 +52,8 @@ import { secretService } from "./secrets.js";
 import { authorizationService } from "./authorization.js";
 import { assertChatTaskCreationAccess, resolveChatExecutionDefaults } from "./chat-execution-defaults.js";
 import { issueService } from "./issues.js";
+import { issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { agentMayEmailOutsideCompany, outsideCompanyRecipients } from "./email-outside-recipients.js";
 import { logActivity } from "./activity-log.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { toolAccessPolicyService } from "./tool-access-policy.js";
@@ -623,6 +626,105 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     const decision = await service.decide(request);
     await service.writeAudit(request, decision);
     if (!decision.allowed) throw forbidden(decision.explanation);
+  }
+
+  /**
+   * An agent emailing people outside the company from its own inbox waits for
+   * a person's approval unless the board turned on the agent's
+   * canEmailOutsideCompany switch. The approval binds the exact request; the
+   * agent sends it again with the same idempotency key once it is approved.
+   */
+  async function outsideRecipientApproval(
+    endpoint: Endpoint,
+    task: { id: string; companyId: string },
+    input: EmailSendInput,
+    actor: EmailActor,
+  ) {
+    if (!actor.agentId) return;
+    const [agent] = await db
+      .select({ permissions: agents.permissions })
+      .from(agents)
+      .where(and(eq(agents.companyId, endpoint.companyId), eq(agents.id, actor.agentId)));
+    if (agentMayEmailOutsideCompany(agent?.permissions)) return;
+    let recipients: Array<string | undefined> = [...(input.to ?? []), ...(input.cc ?? []), ...(input.bcc ?? [])];
+    if (input.conversationId) {
+      const [reply] = await db
+        .select({ envelope: emailMessages.envelope })
+        .from(emailMessages)
+        .where(
+          and(
+            eq(emailMessages.endpointId, endpoint.id),
+            eq(emailMessages.conversationId, input.conversationId),
+            eq(emailMessages.providerMessageId, input.replyToMessageId!),
+          ),
+        );
+      // A missing reply target is rejected when the send is queued.
+      if (!reply) return;
+      const found = emailReplyRecipients(reply.envelope, endpoint.botExternalId!, input.replyAll);
+      recipients = [...found.to, ...found.cc];
+    }
+    const outside = outsideCompanyRecipients(recipients);
+    if (!outside.length) return;
+    const key = `email-outside-recipients:${input.idempotencyKey}`;
+    const revisionId = hash(input);
+    const [existing] = await db
+      .select()
+      .from(issueThreadInteractions)
+      .where(
+        and(
+          eq(issueThreadInteractions.companyId, endpoint.companyId),
+          eq(issueThreadInteractions.issueId, task.id),
+          eq(issueThreadInteractions.idempotencyKey, key),
+        ),
+      );
+    const target = (existing?.payload as { target?: { key?: string; revisionId?: string } } | undefined)?.target;
+    if (existing && (existing.kind !== "request_confirmation" || target?.key !== key))
+      throw conflict("This email's idempotency key belongs to another request");
+    if (existing && target?.revisionId !== revisionId)
+      throw conflict("This email changed after approval was requested. Send it with a new idempotency key.");
+    // Only a human can approve. A card the agent could resolve itself never counts.
+    if (existing?.status === "accepted" && existing.effectiveResolverPolicy === "human_only" && existing.resolvedByUserId)
+      return;
+    if (existing && existing.status !== "pending")
+      throw forbidden("This email to people outside the company was not approved. Do not send it another way.");
+    const interaction = existing ?? await issueThreadInteractionService(db).create(
+      task,
+      {
+        kind: "request_confirmation",
+        idempotencyKey: key,
+        title: "Approve email outside the company",
+        resolverPolicy: "human_only",
+        continuationPolicy: "wake_assignee",
+        sourceRunId: actor.runId,
+        summary: "This agent wants to email people outside the company.",
+        payload: {
+          version: 1,
+          prompt: `Send this email to ${outside.join(", ")}?`.slice(0, 1000),
+          acceptLabel: "Send email",
+          rejectLabel: "Don't send",
+          allowDeclineReason: true,
+          supersedeOnUserComment: false,
+          detailsMarkdown: [
+            `From: ${plainEmailMarkdown(endpoint.botExternalId ?? "the agent's inbox")}`,
+            `Outside recipients: ${outside.map(plainEmailMarkdown).join(", ")}`,
+            ...(input.subject ? [`Subject: ${plainEmailMarkdown(input.subject)}`] : []),
+            "",
+            ...input.text.slice(0, 4000).split("\n").map((line) => `> ${plainEmailMarkdown(line)}`),
+            ...(input.text.length > 4000 ? ["", "(Shortened. The full text is sent as written.)"] : []),
+          ].join("\n"),
+          target: { type: "custom", key, revisionId, label: "Email outside the company" },
+        },
+      },
+      { agentId: actor.agentId },
+    );
+    throw new HttpError(409, "Email to people outside the company needs approval", {
+      code: "approval_required",
+      interactionId: interaction.id,
+      issueId: task.id,
+      outsideRecipients: outside,
+      instructions:
+        "An approval card is on this task. Do not send this email another way. When it is approved you are woken; send it again with the same idempotencyKey and identical payload.",
+    });
   }
 
   async function setup(
@@ -1560,6 +1662,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       return publication(input.idempotencyKey, companyId);
     }
     await policy(endpoint, input, actor, true);
+    await outsideRecipientApproval(endpoint, sourceTask, input, actor);
     const attachmentIssueId = input.parentIssueId ?? conversation!.issueId;
     for (const id of input.attachmentIds) {
       const attachment = await issueService(db).getAttachmentById(id);

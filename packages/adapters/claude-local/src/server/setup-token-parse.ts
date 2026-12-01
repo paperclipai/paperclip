@@ -9,7 +9,11 @@
 // `redirect_uri` value to the one observed callback. It rejects a look-alike
 // host, userinfo, an explicit port, a fragment, a duplicate key, an unexpected
 // added key, an invalid value, and an API-key-shaped value in the raw URL or in
-// any decoded query value. Different Claude CLI versions render the URL two ways:
+// any decoded query value. `claude` 2.1.333 instead prints a short opaque
+// authorization URL on `https://claude.ai/oauth/authorize` whose whole query is
+// one opaque token with no key=value pairs; the parser accepts that form only on
+// that exact origin and path, with a strict token charset and length and no
+// fragment, userinfo, or port. Different Claude CLI versions render the URL two ways:
 // a single OSC 8 hyperlink, or plain text with a hard line wrap and no
 // hyperlink. The parser reassembles the wrapped plain-text URL from the physical
 // lines and validates only the final reassembled string, so the login works on
@@ -46,6 +50,18 @@ export const SETUP_TOKEN_AUTH_URLS = [
   "https://claude.ai/oauth/authorize",
   "https://claude.com/cai/oauth/authorize",
 ] as const;
+
+// The one authorization URL that may carry the opaque query form. `claude`
+// 2.1.333 prints `https://claude.ai/oauth/authorize?<opaque>`, where the whole
+// query is one opaque token and holds no key=value pairs. The parser accepts the
+// opaque form only on this exact origin and path.
+export const SETUP_TOKEN_OPAQUE_AUTH_URL = "https://claude.ai/oauth/authorize";
+
+// The opaque query of the 2.1.333 authorization URL. The live capture measured a
+// 43-to-44-character URL-safe base64 token. The pattern binds the whole query, so
+// a `=`, `&`, `#`, `%`, or any other byte fails, and so does an added key=value
+// pair.
+const OPAQUE_QUERY_RE = /^[A-Za-z0-9_-]{16,256}$/;
 
 // The lowercase host prefix of each accepted authorization URL. The parser
 // requires the raw URL candidate to start with one of these exact lowercase
@@ -351,8 +367,21 @@ function validateAuthUrl(candidate: string): string | null {
   if (parsed.port !== "" || parsed.hash !== "") return null;
   const pair = `${parsed.origin}${parsed.pathname}`;
   if (!SETUP_TOKEN_AUTH_URLS.includes(pair as (typeof SETUP_TOKEN_AUTH_URLS)[number])) return null;
+  if (isOpaqueAuthUrl(candidate)) return candidate;
   if (!hasValidQuery(parsed)) return null;
   return candidate;
+}
+
+/**
+ * Returns true when `candidate` is exactly the opaque authorization URL form:
+ * {@link SETUP_TOKEN_OPAQUE_AUTH_URL}, one `?`, and a query that matches {@link
+ * OPAQUE_QUERY_RE} in full. The raw-string comparison rejects any other host or
+ * path, any fragment, userinfo, port, or added parameter.
+ */
+export function isOpaqueAuthUrl(candidate: string): boolean {
+  const prefix = `${SETUP_TOKEN_OPAQUE_AUTH_URL}?`;
+  if (!candidate.startsWith(prefix)) return false;
+  return OPAQUE_QUERY_RE.test(candidate.slice(prefix.length));
 }
 
 /**
@@ -377,7 +406,12 @@ function reassembleUrl(lines: string[], startLine: number): SetupTokenUrlMatch |
     if (joined.length > MAX_URL_LENGTH) break;
     const url = validateAuthUrl(joined);
     if (url) match = { url, endLine: startLine + offset };
-    if (offset === 0 ? match !== null : trimmed.length < firstWidth) break;
+    // A prefix of a wrapped opaque URL can already validate, so the opaque form
+    // keeps joining while the join stays valid and stops at the first join that
+    // fails (a blank line, a repeated URL line, or prose).
+    else if (match && isOpaqueAuthUrl(match.url)) break;
+    const opaque = match !== null && isOpaqueAuthUrl(match.url);
+    if (offset === 0 ? match !== null && !opaque : trimmed.length < firstWidth) break;
   }
   return match;
 }

@@ -74,7 +74,7 @@ export function externalInboxService(db: Db, deps: ExternalInboxDeps = defaultEx
 
   /** Turn one account on or off for its owner. An account belongs to one user. */
   async function setSource(input: {
-    companyId: string; userId: string; source: SyncableSource; account: string; enabled: boolean;
+    companyId: string; userId: string; source: SyncableSource | "sms"; account: string; enabled: boolean;
   }) {
     const account = input.account.trim();
     if (!account) throw badRequest("account is required");
@@ -233,7 +233,7 @@ export function externalInboxService(db: Db, deps: ExternalInboxDeps = defaultEx
       eq(externalInboxItems.companyId, companyId),
       eq(externalInboxItems.userId, userId),
       eq(externalInboxItems.status, "open"),
-      inArray(externalInboxItems.source, [...SYNCABLE_SOURCES]),
+      inArray(externalInboxItems.source, [...SYNCABLE_SOURCES, "sms"]),
     )).limit(limit);
   }
 

@@ -2744,7 +2744,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               source: row.source,
               account: row.account,
               from: row.sender,
-              snippet: excerpt(row.snippet),
+              // A text is short and the whole of it is the point: show all of it.
+              snippet: row.source === "sms" ? row.snippet : excerpt(row.snippet),
               url: row.url,
               actions,
               images: [],

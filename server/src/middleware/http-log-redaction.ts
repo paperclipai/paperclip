@@ -36,6 +36,17 @@ export const HTTP_LOG_REDACT_PATHS = [
   // names can cover them. Redact the whole envelope instead.
   "reqBody.credentialValues",
   "reqBody.browserCode",
+  // Linear key pasted in Settings → Connected sources.
+  "reqBody.apiKey",
   "reqBody.redirectUrl",
   "errorContext.details.credentials",
+  // Texts webhook (/api/external-inbox/webhooks/sms/:token): the path token is
+  // the credential and the body is a private message. The request logger
+  // already replaces that URL with a placeholder and drops the body; these
+  // cover any custom log that copies params or the parsed text.
+  "req.params.token",
+  "reqBody.text",
+  "reqBody.message",
+  "reqBody.body",
+  "reqBody.content",
 ] as const;

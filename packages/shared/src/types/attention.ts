@@ -204,7 +204,7 @@ export type AttentionItemDetail =
       images: AttentionDetailImage[];
     };
 
-export const EXTERNAL_INBOX_SOURCES = ["gmail", "linear", "calendar", "slack", "agentmail"] as const;
+export const EXTERNAL_INBOX_SOURCES = ["gmail", "linear", "calendar", "slack", "agentmail", "sms"] as const;
 export type ExternalInboxSource = (typeof EXTERNAL_INBOX_SOURCES)[number];
 
 export const EXTERNAL_INBOX_ACTION_KINDS = [
@@ -239,6 +239,8 @@ export interface ExternalInboxSourceStatus {
   lastSyncedAt: string | null;
   lastError: string | null;
   openCount: number;
+  /** Push sources (Texts) only: whether a webhook token is set. The token itself is never returned here. */
+  webhookSet?: boolean;
 }
 
 /**

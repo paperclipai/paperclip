@@ -8114,6 +8114,40 @@ registry.registerPath({
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/external-inbox/sms",
+  tags: ["inbox"],
+  summary: "List the board user's Texts (SMS) sources and whether a webhook token is set",
+  request: { params: externalInboxParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/external-inbox/sms",
+  tags: ["inbox"],
+  summary: "Turn Texts on or off, or regenerate its webhook URL (instance admin only). The URL is returned once.",
+  request: {
+    params: externalInboxParams,
+    body: jsonBody(z.object({
+      account: z.string().min(1).max(80),
+      enabled: z.boolean(),
+      regenerate: z.boolean().optional(),
+    }).strict()),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/external-inbox/webhooks/sms/{token}",
+  tags: ["inbox"],
+  summary: "Public webhook for an SMS forwarder app. The path token is the credential. JSON: from/sender/number, text/message/body/content, optional sentStamp/receivedStamp/timestamp.",
+  request: { params: z.object({ token: z.string() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
 // ─── Instance settings ────────────────────────────────────────────────────────
 
 // Agents cannot read or write experimental settings; the person turns a feature on in the UI.

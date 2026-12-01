@@ -1709,6 +1709,7 @@ export function ConfigurationTab({
 
   const canCreateAgents = Boolean(agent.permissions?.canCreateAgents);
   const canCreateSkills = agent.permissions?.canCreateSkills !== false;
+  const canEmailOutsideCompany = agent.permissions?.canEmailOutsideCompany === true;
   const canAssignTasks = Boolean(agent.access?.canAssignTasks);
   const taskAssignSource = agent.access?.taskAssignSource ?? "none";
   const taskAssignLocked = agent.role === "ceo" || canCreateAgents;
@@ -1830,6 +1831,26 @@ export function ConfigurationTab({
                 })
               }
               disabled={updatePermissions.isPending || taskAssignLocked}
+            />
+          </div>
+          <div className="flex min-h-11 items-center justify-between gap-4 px-(--agent-detail-module-inset) py-2 text-sm">
+            <div className="space-y-1">
+              <div>May email people outside Veto (signed as itself)</div>
+              <p className="text-xs text-muted-foreground">
+                When off, email from this agent's own inbox to anyone outside Veto waits for your approval.
+              </p>
+            </div>
+            <ToggleSwitch
+              checked={canEmailOutsideCompany}
+              onCheckedChange={() =>
+                updatePermissions.mutate({
+                  canCreateAgents,
+                  canCreateSkills,
+                  canAssignTasks,
+                  canEmailOutsideCompany: !canEmailOutsideCompany,
+                })
+              }
+              disabled={updatePermissions.isPending}
             />
           </div>
         </div>

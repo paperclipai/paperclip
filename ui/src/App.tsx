@@ -37,7 +37,7 @@ import { NotFoundPage } from "./pages/NotFound";
 import { useCompany } from "./context/CompanyContext";
 import { useDialogActions, useDialogState } from "./context/DialogContext";
 import { loadLastInboxTab } from "./lib/inbox";
-import { TASK_VIEW_PARAM, taskViewForInboxTab, type TaskViewKey } from "./lib/task-views";
+import { TASK_VIEW_PARAM, type TaskViewKey } from "./lib/task-views";
 import {
   isOnboardingWizardActive,
   onboardingStepForCompany,
@@ -446,31 +446,17 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="channels/:section" element={<Channels />} />
       <Route path="channels/:section/:id" element={<Channels />} />
       <Route path="decisions/queues/:key" element={<DecisionQueuePage />} />
-      {/* Combined Inbox + Task List: Inbox is a view inside Tasks. Every /inbox/* URL still
-          resolves — it redirects into the matching view — and with the flag off
-          (or in the legacy shell) the standalone pages stay. /inbox/requests
-          stays its own page either way; Settings → Members links straight to it. */}
-      {mergedTasks ? (
-        <>
-          <Route path="inbox" element={<InboxRootRedirect />} />
-          <Route path="inbox/mine" element={<TaskViewRedirect view="mine" />} />
-          <Route path="inbox/recent" element={<TaskViewRedirect view="recent" />} />
-          <Route path="inbox/unread" element={<TaskViewRedirect view="unread" />} />
-          <Route path="inbox/blocked" element={<TaskViewRedirect view="blocked" />} />
-          <Route path="inbox/all" element={<TaskViewRedirect view="everything" />} />
-          <Route path="inbox/new" element={<TaskViewRedirect view="mine" />} />
-        </>
-      ) : (
-        <>
-          <Route path="inbox" element={<InboxRootRedirect />} />
-          <Route path="inbox/mine" element={<Inbox />} />
-          <Route path="inbox/recent" element={<Inbox />} />
-          <Route path="inbox/unread" element={<Inbox />} />
-          <Route path="inbox/blocked" element={<Inbox />} />
-          <Route path="inbox/all" element={<Inbox />} />
-          <Route path="inbox/new" element={<Navigate to="/inbox/mine" replace />} />
-        </>
-      )}
+      {/* Inbox is its own page in every shell: the sidebar's Inbox row opens it
+          (Mine tab, with "From your accounts"). The combined Inbox + Task List
+          flag keeps its Tasks views on /issues?view=…; /inbox no longer redirects
+          there. /inbox/requests stays its own page; Settings → Members links to it. */}
+      <Route path="inbox" element={<InboxRootRedirect />} />
+      <Route path="inbox/mine" element={<Inbox />} />
+      <Route path="inbox/recent" element={<Inbox />} />
+      <Route path="inbox/unread" element={<Inbox />} />
+      <Route path="inbox/blocked" element={<Inbox />} />
+      <Route path="inbox/all" element={<Inbox />} />
+      <Route path="inbox/new" element={<Navigate to="/inbox/mine" replace />} />
       <Route path="inbox/requests" element={<JoinRequestQueue />} />
       <Route path="u/:userSlug" element={<UserProfile />} />
       <Route path="design-guide" element={<DesignGuide />} />
@@ -495,10 +481,7 @@ function AppsConnectEntryRoute({
 }
 
 function InboxRootRedirect() {
-  const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
-  return combinedInboxTasksEnabled
-    ? <TaskViewRedirect view={taskViewForInboxTab(loadLastInboxTab())} />
-    : <Navigate to={`/inbox/${loadLastInboxTab()}`} replace />;
+  return <Navigate to={`/inbox/${loadLastInboxTab()}`} replace />;
 }
 
 /** Sends a retired Inbox/Tasks URL to its view on the merged Tasks surface. */
