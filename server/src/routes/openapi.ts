@@ -11,6 +11,7 @@ import {
   experimentalApiQueries,
 } from "./experimental-api-paths.js";
 import { Router } from "express";
+import { createIdeaSchema, updateIdeaSchema, updateIdeaGuidanceSchema } from "@paperclipai/shared";
 import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema } from "@paperclipai/shared";
 import { z } from "zod";
 import { getHiddenSettings } from "../services/settings-visibility.js";
@@ -7650,6 +7651,58 @@ registry.registerPath({
   summary: "Restore an inbox dismissal or snooze",
   request: { params: z.object({ companyId: z.string(), itemKey: z.string() }) },
   responses: { 204: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+// ─── Ideas ───────────────────────────────────────────────────────────────────
+
+const ideaParams = z.object({ companyId: z.string() });
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/ideas",
+  tags: ["ideas"],
+  summary: "List the company's ideas, biggest effect first",
+  request: {
+    params: ideaParams,
+    query: z.object({ status: z.enum(["open", "accepted", "dismissed", "all"]).optional() }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/ideas",
+  tags: ["ideas"],
+  summary: "Suggest an idea (read the guidance first). Returns 200 with the existing idea when an open one has the same title",
+  request: { params: ideaParams, body: jsonBody(createIdeaSchema) },
+  responses: { 201: r.ok(), 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/api/ideas/{ideaId}",
+  tags: ["ideas"],
+  summary: "Accept, dismiss or reopen an idea (board only)",
+  request: { params: z.object({ ideaId: z.string() }), body: jsonBody(updateIdeaSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/ideas/guidance",
+  tags: ["ideas"],
+  summary: "Get the guidance that tells agents what ideas to look for",
+  request: { params: ideaParams },
+  responses: { 200: r.ok(), 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/ideas/guidance",
+  tags: ["ideas"],
+  summary: "Replace the idea guidance (board only). An empty prompt restores the default",
+  request: { params: ideaParams, body: jsonBody(updateIdeaGuidanceSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
 // ─── Instance settings ────────────────────────────────────────────────────────

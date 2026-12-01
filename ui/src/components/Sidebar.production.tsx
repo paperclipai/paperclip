@@ -15,6 +15,7 @@ import {
   Layers,
   GitBranch,
   Package,
+  Lightbulb,
   Settings,
   FolderOpen,
   Unplug,
@@ -187,6 +188,7 @@ export function Sidebar() {
             />
           ) : null}
           <SidebarNavItem to="/artifacts" label="Artifacts" icon={Package} />
+          <SidebarNavItem to="/ideas" label="Ideas" icon={Lightbulb} />
           <SidebarNavItem to="/skills" label="Skills" icon={Boxes} />
           {showWorkspacesLink ? (
             <SidebarNavItem to="/workspaces" label="Workspaces" icon={GitBranch} />
