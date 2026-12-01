@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
+import { assertOutsideEmailSwitchChange } from "./email-outside-recipients.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { assertEphemeralAgentInstructions } from "./agent-instructions.js";
 import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js";
@@ -44,7 +45,11 @@ export async function lockAgentConfigurationInteractions(tx: Db, id: string, dat
 export async function prepareAgentConfiguration(db: Db, existing: AgentConfigurationRecord, data: AgentConfigurationPatch, options?: UpdateAgentOptions): Promise<AgentConfigurationPatch> {
   await assertAgentInteraction(db, { companyId: existing.companyId, actorAgentId: options?.recordRevision?.createdByAgentId,
     operation: "mention", texts: changedConfigurationText(data, existing) });
-  if (data.permissions !== undefined) data = { ...data, permissions: preserveAgentInteractionPermissions(existing.permissions, data.permissions) };
+  if (data.permissions !== undefined) {
+    assertOutsideEmailSwitchChange(existing.permissions, data.permissions,
+      Boolean(options?.recordRevision?.createdByAgentId || currentPluginInteractionOrigin()));
+    data = { ...data, permissions: preserveAgentInteractionPermissions(existing.permissions, data.permissions) };
+  }
   if (options?.recordRevision?.createdByAgentId && data.budgetMonthlyCents !== undefined && data.budgetMonthlyCents !== existing.budgetMonthlyCents) {
     throw forbidden("Only board operators can change agent budgets");
   }

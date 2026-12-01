@@ -59,6 +59,7 @@ import {
   toolConnectionInstalls,
   connectionGrants,
   projects,
+  issueThreadInteractions,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
@@ -1074,8 +1075,64 @@ describe("AgentMail durable email pipeline", () => {
     await second.tick();
     expect(secondSocket).toHaveBeenCalledTimes(1);
   });
+  it("holds an agent's email to outside recipients for approval unless the board allows it", async () => {
+    const f = await fixture();
+    async function conversationFrom(from: string) {
+      const m = f.message(randomUUID(), randomUUID(), { from });
+      await f.receive(m);
+      const [conversation] = await db.select().from(chatConversations)
+        .where(and(eq(chatConversations.companyId, f.companyId), eq(chatConversations.externalThreadId, m.thread_id)));
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, status: "running",
+        runtimeMode: "native", nativeIssueId: conversation.issueId, contextSnapshot: { issueId: conversation.issueId } });
+      await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, conversation.issueId));
+      const reply = (text = "Agent reply") => emailSendSchema.parse({ endpointId: f.endpointId, conversationId: conversation.id,
+        replyToMessageId: m.message_id, text, idempotencyKey: randomUUID() });
+      return { conversation, reply, send: (input: ReturnType<typeof reply>) =>
+        f.service.queueSend(f.companyId, input, { agentId: f.agentId, runId }) };
+    }
+    const outsider = await conversationFrom("customer@example.test");
+    const teammate = await conversationFrom("Seb <seb@tryveto.com>");
+
+    // Off by default: Veto recipients go through, outside recipients wait.
+    expect((await teammate.send(teammate.reply())).outcome).toBe("queued");
+    const held = outsider.reply();
+    await expect(outsider.send(held)).rejects.toMatchObject({ status: 409,
+      details: { code: "approval_required", outsideRecipients: ["customer@example.test"] } });
+    await expect(outsider.send(held)).rejects.toMatchObject({ status: 409 });
+    const cards = await db.select().from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.idempotencyKey, `email-outside-recipients:${held.idempotencyKey}`));
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ issueId: outsider.conversation.issueId, kind: "request_confirmation",
+      status: "pending", effectiveResolverPolicy: "human_only" });
+    expect(await db.select().from(emailSends).where(eq(emailSends.publicationId, held.idempotencyKey))).toHaveLength(0);
+    await expect(outsider.send({ ...held, text: "Changed after review" })).rejects.toMatchObject({ status: 409,
+      message: expect.stringMatching(/changed after approval/) });
+
+    // A person approves: the same request now queues.
+    await db.update(issueThreadInteractions).set({ status: "accepted", resolvedByUserId: "email-board", resolvedAt: new Date() })
+      .where(eq(issueThreadInteractions.id, cards[0].id));
+    expect((await outsider.send(held)).outcome).toBe("queued");
+
+    // A person declines: the request is refused, not queued.
+    const declined = outsider.reply("Second note");
+    await expect(outsider.send(declined)).rejects.toMatchObject({ status: 409 });
+    await db.update(issueThreadInteractions).set({ status: "rejected", resolvedByUserId: "email-board", resolvedAt: new Date() })
+      .where(eq(issueThreadInteractions.idempotencyKey, `email-outside-recipients:${declined.idempotencyKey}`));
+    await expect(outsider.send(declined)).rejects.toMatchObject({ status: 403 });
+
+    // On: outside recipients are allowed without a card; Veto still goes through.
+    await db.update(agents).set({ permissions: { canEmailOutsideCompany: true } }).where(eq(agents.id, f.agentId));
+    const allowed = outsider.reply("Third note");
+    expect((await outsider.send(allowed)).outcome).toBe("queued");
+    expect(await db.select().from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.idempotencyKey, `email-outside-recipients:${allowed.idempotencyKey}`))).toHaveLength(0);
+    expect((await teammate.send(teammate.reply("Internal again"))).outcome).toBe("queued");
+  });
   it("allows a bound normal agent to queue email, preserves budget limits, and rejects generic chat publication", async () => {
     const f = await fixture();
+    // The outside-recipient switch has its own test; this one covers binding and budgets.
+    await db.update(agents).set({ permissions: { canEmailOutsideCompany: true } }).where(eq(agents.id, f.agentId));
     await f.receive(f.message());
     const [conversation] = await db
       .select()

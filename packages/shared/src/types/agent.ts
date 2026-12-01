@@ -25,6 +25,8 @@ export interface AgentPermissions extends Record<string, unknown> {
   trustPreset?: TrustPreset;
   authorizationPolicy?: TrustAuthorizationPolicy;
   interactions?: AgentInteractionPermissions;
+  /** Board-only. When not true, email from the agent's own inbox to anyone outside the company waits for approval. */
+  canEmailOutsideCompany?: boolean;
 }
 
 export interface AgentProjectAccess {
