@@ -1,7 +1,8 @@
-import { and, desc, eq, inArray, ne } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, notInArray } from "drizzle-orm";
 import {
   agents,
   heartbeatRuns,
+  issues,
   toolConnections,
   type Db,
 } from "@paperclipai/db";
@@ -26,6 +27,8 @@ import type { AuthorizationActor } from "./authorization.js";
 import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import {
+  getResolvedCloudTrialInferenceEnabled,
+  getResolvedOnboardingVariant,
   setResolvedCloudTrialInferenceEnabled,
   setResolvedOnboardingVariant,
 } from "./cloud-posthog-cohort.js";
@@ -42,6 +45,23 @@ const EXHAUSTION_ERROR_CODES = new Set([
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   "native_provider_usage_limit",
 ]);
+
+export const CLOUD_TRIAL_WORK_GATE_EXEMPT_ORIGIN_KINDS = [
+  "onboarding_first_task",
+  "task_watchdog",
+  "harness_liveness_escalation",
+  "stale_active_run_evaluation",
+  "issue_productivity_review",
+  "stranded_issue_recovery",
+] as const;
+
+const CLOUD_TRIAL_WORK_GATE_EXEMPT_ORIGIN_KIND_SET = new Set<string>(
+  CLOUD_TRIAL_WORK_GATE_EXEMPT_ORIGIN_KINDS,
+);
+
+export function isCloudTrialWorkGateExemptOriginKind(originKind?: string | null): boolean {
+  return Boolean(originKind && CLOUD_TRIAL_WORK_GATE_EXEMPT_ORIGIN_KIND_SET.has(originKind));
+}
 
 export interface TrialAgentCandidate {
   id: string;
@@ -273,10 +293,108 @@ export async function holdIssueForCloudTrialWorkGate(
 }
 
 /**
+ * Queries open, non-chat, non-onboarding, non-system issues for a company so
+ * held subtasks survive Cloud stack sleep/wake or process restarts without
+ * requiring a separate schema migration.
+ */
+export async function findHeldTrialIssuesFromDb(
+  db: Db,
+  companyId: string,
+): Promise<CloudTrialHeldIssueSummary[]> {
+  const rows = await db
+    .select({
+      id: issues.id,
+      identifier: issues.identifier,
+      title: issues.title,
+      assigneeAgentId: issues.assigneeAgentId,
+      createdAt: issues.createdAt,
+    })
+    .from(issues)
+    .where(
+      and(
+        eq(issues.companyId, companyId),
+        isNull(issues.conversationAgentId),
+        isNull(issues.hiddenAt),
+        notInArray(issues.status, ["done", "cancelled"]),
+        notInArray(issues.originKind, [...CLOUD_TRIAL_WORK_GATE_EXEMPT_ORIGIN_KINDS]),
+      ),
+    )
+    .orderBy(asc(issues.createdAt))
+    .limit(100);
+
+  return rows.map((row) => ({
+    id: row.id,
+    identifier: row.identifier ?? null,
+    title: row.title,
+    assigneeAgentId: row.assigneeAgentId ?? null,
+    heldAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : new Date().toISOString(),
+  }));
+}
+
+/**
+ * Resolves the active held issues for a company, hydrating from Postgres when
+ * the company is on trial-only inference so the `work_requires_model` gate and
+ * post-connect auto-resume survive Cloud stack sleep/wake restarts.
+ */
+export async function resolveHeldTrialIssues(
+  db: Db,
+  companyId: string,
+  keyStore: CloudTrialKeyStore,
+  hasTrialAgents: boolean,
+): Promise<CloudTrialHeldIssueSummary[]> {
+  if (!hasTrialAgents) return [];
+
+  let existingAiConnection: { id: string } | undefined;
+  try {
+    [existingAiConnection] = await db
+      .select({ id: toolConnections.id })
+      .from(toolConnections)
+      .where(
+        and(
+          eq(toolConnections.companyId, companyId),
+          eq(toolConnections.connectionPurpose, "ai"),
+          eq(toolConnections.enabled, true),
+          eq(toolConnections.status, "active"),
+        ),
+      )
+      .limit(1);
+  } catch {
+    existingAiConnection = undefined;
+  }
+  if (existingAiConnection) {
+    return [];
+  }
+
+  const inMemory = keyStore.getHeldIssues(companyId);
+  let fromDb: CloudTrialHeldIssueSummary[] | null = null;
+  try {
+    fromDb = await findHeldTrialIssuesFromDb(db, companyId);
+  } catch {
+    fromDb = null;
+  }
+  if (!fromDb) {
+    return inMemory;
+  }
+
+  const merged = new Map<string, CloudTrialHeldIssueSummary>();
+  for (const item of fromDb) {
+    merged.set(item.id, item);
+    keyStore.holdIssue(companyId, item);
+  }
+  for (const item of inMemory) {
+    if (!merged.has(item.id)) {
+      merged.set(item.id, item);
+    }
+  }
+  return Array.from(merged.values());
+}
+
+/**
  * Enforces the "dismissible modal, LLM-blocked until connected" rule:
  * whenever `gateReason !== null` ("exhausted" OR "work_requires_model") and
  * the target agent is still a trial-only agent, refuse new chat/LLM turns
- * with a typed HTTP 402 error.
+ * with a typed HTTP 402 error. Hydrates from DB on cold restart when trial
+ * inference is active on this stack.
  */
 export async function assertCompanyTrialLlmNotBlocked(
   db: Db,
@@ -284,8 +402,13 @@ export async function assertCompanyTrialLlmNotBlocked(
   agentId: string,
   keyStore: CloudTrialKeyStore,
 ): Promise<void> {
-  const gateReason = keyStore.getGateReason(companyId);
-  if (gateReason === null) {
+  const inMemoryGateReason = keyStore.getGateReason(companyId);
+  const trialMayBeActive =
+    inMemoryGateReason !== null ||
+    keyStore.getCached() !== null ||
+    getResolvedCloudTrialInferenceEnabled() === true ||
+    isFreeInferenceOnboardingVariant(getResolvedOnboardingVariant());
+  if (!trialMayBeActive) {
     return;
   }
 
@@ -301,20 +424,42 @@ export async function assertCompanyTrialLlmNotBlocked(
     return;
   }
 
-  if (gateReason === "exhausted") {
+  if (inMemoryGateReason === "exhausted") {
     throw new CloudTrialExhaustedError(undefined, {
       companyId,
       agentId,
       gateReason: "exhausted",
     });
   }
-  const heldIssueIds = keyStore.getHeldIssues(companyId).map((h) => h.id);
-  throw new CloudTrialWorkRequiresModelError(undefined, {
-    companyId,
-    agentId,
-    gateReason: "work_requires_model",
-    heldIssueIds,
-  });
+  if (inMemoryGateReason === "work_requires_model") {
+    const heldIssueIds = keyStore.getHeldIssues(companyId).map((h) => h.id);
+    throw new CloudTrialWorkRequiresModelError(undefined, {
+      companyId,
+      agentId,
+      gateReason: "work_requires_model",
+      heldIssueIds,
+    });
+  }
+
+  // Cold-start / post-sleep-wake hydration from DB:
+  const blockedRun = await findLatestExhaustedTrialRun(db, companyId, [agentId]).catch(() => null);
+  if (blockedRun) {
+    throw new CloudTrialExhaustedError(undefined, {
+      companyId,
+      agentId,
+      gateReason: "exhausted",
+      runId: blockedRun.runId,
+    });
+  }
+  const heldIssues = await resolveHeldTrialIssues(db, companyId, keyStore, true);
+  if (heldIssues.length > 0) {
+    throw new CloudTrialWorkRequiresModelError(undefined, {
+      companyId,
+      agentId,
+      gateReason: "work_requires_model",
+      heldIssueIds: heldIssues.map((h) => h.id),
+    });
+  }
 }
 
 /**
@@ -434,7 +579,7 @@ export async function getCompanyCloudTrialStatus(
   }
 
   const blockedRun = await findLatestExhaustedTrialRun(db, companyId, trialAgentIds);
-  const heldIssues = trialAgentIds.length > 0 ? keyStore.getHeldIssues(companyId) : [];
+  const heldIssues = await resolveHeldTrialIssues(db, companyId, keyStore, trialAgentIds.length > 0);
   const heldIssueIds = heldIssues.map((h) => h.id);
 
   if (!enabled) {

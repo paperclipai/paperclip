@@ -484,11 +484,13 @@ describe("cloud-trial-inference", () => {
             const rows =
               selection && "runtimeConfig" in selection
                 ? [trialAgentRow]
-                : selection && "errorCode" in selection
+                : selection && "identifier" in selection && "assigneeAgentId" in selection
                   ? []
-                  : selection && "id" in selection && Object.keys(selection).length === 1
-                    ? (hasAiConnection ? [{ id: "conn-1" }] : [])
-                    : [settingsRow];
+                  : selection && "errorCode" in selection
+                    ? []
+                    : selection && "id" in selection && Object.keys(selection).length === 1
+                      ? (hasAiConnection ? [{ id: "conn-1" }] : [])
+                      : [settingsRow];
             const result = Promise.resolve(rows) as Promise<unknown[]> & {
               limit: () => Promise<unknown[]>;
               orderBy: () => { limit: () => Promise<unknown[]> };
@@ -580,5 +582,95 @@ describe("cloud-trial-inference", () => {
       assigneeAgentId: agentId,
     });
     expect(afterConnectHold.held).toBe(false);
+  });
+
+  it("hydrates held subtasks from DB after a process restart/sleep-wake so work gate and LLM blocking survive", async () => {
+    const companyId = "00000000-0000-0000-0000-000000000011";
+    const agentId = "00000000-0000-0000-0000-000000000021";
+    const heldIssueId = "00000000-0000-0000-0000-000000000032";
+
+    const settingsRow = {
+      id: "00000000-0000-0000-0000-000000000001",
+      singletonKey: "default",
+      general: {},
+      experimental: { enableCloudTrialInference: true },
+      defaultEnvironmentId: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const trialAgentRow = {
+      id: agentId,
+      companyId,
+      name: "Luna",
+      role: "ceo",
+      title: "Chief of Staff",
+      runtimeConfig: { cloudTrialInference: true },
+      createdByUserId: "user-1",
+      lifecycleState: "active",
+      pauseReason: null,
+    };
+    const dbHeldIssueRow = {
+      id: heldIssueId,
+      identifier: "PAP-9",
+      title: "Draft launch blog post",
+      assigneeAgentId: agentId,
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+    };
+
+    const fakeDb = {
+      select: (selection?: Record<string, unknown>) => ({
+        from: () => ({
+          where: () => {
+            const rows =
+              selection && "runtimeConfig" in selection
+                ? [trialAgentRow]
+                : selection && "identifier" in selection && "assigneeAgentId" in selection
+                  ? [dbHeldIssueRow]
+                  : selection && "errorCode" in selection
+                    ? []
+                    : selection && "id" in selection && Object.keys(selection).length === 1
+                      ? []
+                      : [settingsRow];
+            const result = Promise.resolve(rows) as Promise<unknown[]> & {
+              limit: () => Promise<unknown[]>;
+              orderBy: () => { limit: () => Promise<unknown[]> };
+            };
+            result.limit = async () => rows;
+            result.orderBy = () => ({ limit: async () => rows });
+            return result;
+          },
+          limit: async () => [settingsRow],
+        }),
+      }),
+    } as never;
+
+    // Fresh controller simulating a cold process wake after Cloud stack sleep (empty in-memory map).
+    const freshController = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-local-test-key",
+      },
+    });
+
+    const status = await freshController.getCompanyStatus(fakeDb, companyId);
+    expect(status.gateReason).toBe("work_requires_model");
+    expect(status.llmBlocked).toBe(true);
+    expect(status.heldIssueIds).toEqual([heldIssueId]);
+    expect(status.heldIssues[0]?.title).toBe("Draft launch blog post");
+
+    // A brand-new controller (even before getCompanyStatus is called) also blocks prepareCloudTrialRuntime.
+    const coldController = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-local-test-key",
+      },
+    });
+    await expect(
+      coldController.prepareCloudTrialRuntime(fakeDb, {
+        companyId,
+        agentId,
+        runId: "run-after-wake",
+      }),
+    ).rejects.toBeInstanceOf(CloudTrialWorkRequiresModelError);
   });
 });

@@ -14,7 +14,10 @@ import {
   stripOpenRouterPrefix,
   type CloudTrialKeyStore,
 } from "./cloud-trial-key-store.js";
-import { resolveEffectiveOnboardingConfig } from "./cloud-trial-status.js";
+import {
+  resolveEffectiveOnboardingConfig,
+  resolveHeldTrialIssues,
+} from "./cloud-trial-status.js";
 
 const PROXY_REQUEST_TIMEOUT_MS = 180_000;
 const MAX_PROXY_REQUEST_BYTES = 16 * 1024 * 1024;
@@ -92,12 +95,16 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       });
     }
 
-    if (keyStore.getGateReason(input.companyId) === "work_requires_model") {
+    const heldIssues =
+      keyStore.getGateReason(input.companyId) === "work_requires_model"
+        ? keyStore.getHeldIssues(input.companyId)
+        : await resolveHeldTrialIssues(db, input.companyId, keyStore, true);
+    if (heldIssues.length > 0) {
       throw new CloudTrialWorkRequiresModelError(undefined, {
         companyId: input.companyId,
         agentId: input.agentId,
         runId: input.runId,
-        heldIssueIds: keyStore.getHeldIssues(input.companyId).map((h) => h.id),
+        heldIssueIds: heldIssues.map((h) => h.id),
       });
     }
 

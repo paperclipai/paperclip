@@ -26,6 +26,7 @@ import { trackCloudPostHogEvent } from "../telemetry.js";
 import { readJsonRecord, type CloudTrialKeyStore } from "./cloud-trial-key-store.js";
 import {
   canActorConfigureTrialAgent,
+  findHeldTrialIssuesFromDb,
   findLatestExhaustedTrialRun,
 } from "./cloud-trial-status.js";
 
@@ -256,9 +257,20 @@ export async function migrateCloudTrialAgents(
     });
   }
 
-  // Clear any held issues queued while on trial-only inference and auto-resume
-  // both held subtasks and any run blocked by trial exhaustion.
-  const heldIssues = keyStore.clearHeldIssues(companyId);
+  // Clear any held issues queued while on trial-only inference (combining
+  // in-memory state with DB hydration so restarts before model connection
+  // still auto-resume held subtasks) and resume both held subtasks and
+  // any run blocked by trial exhaustion.
+  const inMemoryHeldIssues = keyStore.clearHeldIssues(companyId);
+  const dbHeldIssues =
+    migratedAgentIds.length > 0
+      ? await findHeldTrialIssuesFromDb(db, companyId).catch(() => [])
+      : [];
+  const heldIssueMap = new Map(dbHeldIssues.map((h) => [h.id, h]));
+  for (const held of inMemoryHeldIssues) {
+    if (!heldIssueMap.has(held.id)) heldIssueMap.set(held.id, held);
+  }
+  const heldIssues = Array.from(heldIssueMap.values());
   const resumedRunIds: string[] = [];
   const resumedIssueIds: string[] = [];
   let resumedIssueId: string | null = null;
