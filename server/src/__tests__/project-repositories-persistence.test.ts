@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { companies, companyMemberships, companySecrets, connectionGrants, connectionGrantMembers, toolApplications, toolConnections, createDb, projects as projectTable, userSecretDefinitions } from "@paperclipai/db";
+import { companies, companyMemberships, companySecrets, connectionGrants, connectionGrantMembers, toolApplications, toolConnections, createDb, projects as projectTable, projectWorkspaces, userSecretDefinitions, workspaceRuntimeServices } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { toolAccessService } from "../services/tool-access.js";
 import { projectService } from "../services/projects.js";
@@ -149,6 +150,43 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(request).toHaveBeenCalledTimes(3);
   });
 
+  it("returns the saved exposure on project workspace runtime services", async () => {
+    const svc = projectService(db);
+    const project = await svc.create(companyId, { name: "Exposed" });
+    const [workspace] = await db
+      .insert(projectWorkspaces)
+      .values({ companyId, projectId: project.id, name: "Primary", cwd: "/repo", isPrimary: true })
+      .returning();
+    const exposure = {
+      provider: "tailscale_https" as const,
+      state: "ready" as const,
+      publicUrl: "https://node.example.ts.net:8443",
+      hostname: "node.example.ts.net",
+      listeners: [],
+      brokerRef: null,
+      lastError: null,
+      updatedAt: null,
+    };
+    await db.insert(workspaceRuntimeServices).values({
+      id: randomUUID(),
+      companyId,
+      projectId: project.id,
+      projectWorkspaceId: workspace!.id,
+      scopeType: "project_workspace",
+      scopeId: workspace!.id,
+      serviceName: "web",
+      status: "running",
+      lifecycle: "shared",
+      command: "pnpm dev --bind loopback",
+      cwd: "/repo",
+      port: 50123,
+      provider: "local_process",
+      exposure,
+    });
+    const [listed] = await svc.listWorkspaces(project.id);
+    expect(listed?.runtimeServices).toHaveLength(1);
+    expect(listed?.runtimeServices?.[0]?.exposure).toEqual(exposure);
+  });
   it("rolls back the project if a later repository insert fails", async () => {
     const svc = projectService(db);
     await expect(svc.createWithRepositories(companyId, { name: "Rollback" }, [repo("7"), { ...repo("8"), fullName: "invalid" + String.fromCharCode(0) + "name" }])).rejects.toThrow();
