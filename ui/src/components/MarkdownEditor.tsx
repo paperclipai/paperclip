@@ -47,7 +47,7 @@ import {
   buildRoutineMentionHref,
   buildUserMentionHref,
 } from "@paperclipai/shared";
-import { Boxes, CalendarClock, Flag, Hash, User, X } from "lucide-react";
+import { ArrowLeft, Bot, Boxes, CalendarClock, ChevronRight, Flag, FolderKanban, Hash, User, Users, X } from "lucide-react";
 import { applyMentionChipDecoration, clearMentionChipDecoration, parseMentionChipHref } from "../lib/mention-chips";
 import { MentionAwareLinkNode, mentionAwareLinkNodeReplacement } from "../lib/mention-aware-link-node";
 import { mentionDeletionPlugin } from "../lib/mention-deletion";
@@ -81,6 +81,8 @@ export interface MentionOption {
   /** Issue/task references (PAP-95f). `name` carries the searchable identifier + title. */
   issueId?: string;
   issueIdentifier?: string;
+  /** Second line in the trigger menu: a person's email, an agent's title. Also searched. */
+  description?: string | null;
 }
 
 /* ---- Editor props ---- */
@@ -311,6 +313,241 @@ interface MentionState {
 
 type AutocompleteOption = MentionOption | SlashCommandOption;
 
+/* ---- Trigger menu categories (Capy-style drill-in) ---- */
+
+type MentionKind = NonNullable<MentionOption["kind"]>;
+type CategoryItemKind = MentionKind | "skill" | "routine";
+
+interface TriggerCategory {
+  key: string;
+  name: string;
+  /** Singular noun used in the row's count line ("3 agents"). */
+  unit: [singular: string, plural: string];
+  itemKind: CategoryItemKind;
+  aliases: string[];
+}
+
+export interface CategoryMenuOption {
+  id: string;
+  kind: "category";
+  trigger: MentionState["trigger"];
+  key: string;
+  name: string;
+  count: number;
+  itemKind: CategoryItemKind;
+}
+
+type MenuOption = AutocompleteOption | CategoryMenuOption;
+
+const EMPTY_MENU_OPTIONS: MenuOption[] = [];
+
+export type TriggerMenuMode = "root" | "scoped" | "search";
+
+export interface TriggerMenuModel {
+  mode: TriggerMenuMode;
+  category: TriggerCategory | null;
+  subQuery: string;
+  options: MenuOption[];
+}
+
+const MENTION_CATEGORIES: TriggerCategory[] = [
+  { key: "agents", name: "Agents", unit: ["agent", "agents"], itemKind: "agent", aliases: ["agents", "agent"] },
+  { key: "people", name: "People", unit: ["person", "people"], itemKind: "user", aliases: ["people", "person", "users", "user"] },
+  { key: "projects", name: "Projects", unit: ["project", "projects"], itemKind: "project", aliases: ["projects", "project"] },
+  { key: "tasks", name: "Tasks", unit: ["task", "tasks"], itemKind: "issue", aliases: ["tasks", "task", "issues", "issue"] },
+];
+
+const SLASH_CATEGORIES: TriggerCategory[] = [
+  { key: "skills", name: "Skills", unit: ["skill", "skills"], itemKind: "skill", aliases: ["skills", "skill"] },
+  { key: "routines", name: "Routines", unit: ["routine", "routines"], itemKind: "routine", aliases: ["routines", "routine"] },
+];
+
+const SLASH_CATEGORY_PREFIX = new RegExp(
+  `^(?:${SLASH_CATEGORIES.flatMap((category) => category.aliases).join("|")}):`,
+  "i",
+);
+
+function categoriesFor(trigger: MentionState["trigger"]): TriggerCategory[] {
+  return trigger === "skill" ? SLASH_CATEGORIES : MENTION_CATEGORIES;
+}
+
+/** Splits `agents:dan` into its category and the text typed after the colon. */
+export function parseScopedQuery(
+  trigger: MentionState["trigger"],
+  query: string,
+): { category: TriggerCategory; subQuery: string } | null {
+  const match = /^([a-z]+):(.*)$/is.exec(query);
+  if (!match) return null;
+  const prefix = match[1].toLowerCase();
+  const category = categoriesFor(trigger).find((candidate) => candidate.aliases.includes(prefix));
+  if (!category) return null;
+  return { category, subQuery: match[2] };
+}
+
+function optionItemKind(option: AutocompleteOption): CategoryItemKind | "action" {
+  if (option.kind === "skill" || option.kind === "routine" || option.kind === "action") return option.kind;
+  return option.kind ?? "agent";
+}
+
+function optionSearchTexts(option: AutocompleteOption): string[] {
+  if (option.kind === "skill" || option.kind === "routine" || option.kind === "action") {
+    return option.aliases;
+  }
+  const texts = [option.name];
+  if (option.description) texts.push(option.description);
+  return texts;
+}
+
+function isWordBoundary(text: string, index: number): boolean {
+  if (index <= 0) return true;
+  return !/[\p{L}\p{N}]/u.test(text[index - 1]);
+}
+
+/**
+ * Ranks how well `query` matches `candidate`: prefix beats word start, word
+ * start beats substring, and an in-order subsequence ("pclp" in "Paperclip")
+ * still matches. Returns null when it does not match at all.
+ */
+export function fuzzyMatchScore(candidate: string, query: string): number | null {
+  const text = candidate.toLowerCase();
+  const q = query.trim().toLowerCase();
+  if (!q) return 0;
+  if (text.startsWith(q)) return 400;
+  let index = text.indexOf(q);
+  let best: number | null = index >= 0 ? 200 : null;
+  while (index >= 0) {
+    if (isWordBoundary(text, index)) return 300;
+    index = text.indexOf(q, index + 1);
+  }
+  if (best !== null) return best;
+  if (q.length < 2) return null;
+  let cursor = 0;
+  for (const ch of q) {
+    if (ch === " ") continue;
+    const found = text.indexOf(ch, cursor);
+    if (found === -1) return null;
+    cursor = found + 1;
+  }
+  return SUBSEQUENCE_MATCH_SCORE;
+}
+
+const SUBSEQUENCE_MATCH_SCORE = 100;
+
+function bestOptionScore(option: AutocompleteOption, query: string): number | null {
+  let best: number | null = null;
+  for (const text of optionSearchTexts(option)) {
+    const score = fuzzyMatchScore(text, query);
+    if (score !== null && (best === null || score > best)) best = score;
+  }
+  return best;
+}
+
+const MENTION_GROUP_ORDER: Array<CategoryItemKind | "action"> = ["agent", "user", "project", "issue"];
+const SLASH_GROUP_ORDER: Array<CategoryItemKind | "action"> = ["action", "skill", "routine"];
+
+function rankOptions(
+  options: AutocompleteOption[],
+  query: string,
+  groupOrder: Array<CategoryItemKind | "action">,
+): AutocompleteOption[] {
+  const ranked: Array<{ option: AutocompleteOption; score: number; group: number; index: number }> = [];
+  options.forEach((option, index) => {
+    const score = bestOptionScore(option, query);
+    if (score === null) return;
+    const group = groupOrder.indexOf(optionItemKind(option));
+    ranked.push({ option, score, group: group === -1 ? groupOrder.length : group, index });
+  });
+  // Loose subsequence hits only fill in when nothing reads as a real match,
+  // so "rel" finds "Release Captain" without also pulling in "Taylor Reed".
+  const hasStrongMatch = ranked.some((entry) => entry.score > SUBSEQUENCE_MATCH_SCORE);
+  const kept = hasStrongMatch ? ranked.filter((entry) => entry.score > SUBSEQUENCE_MATCH_SCORE) : ranked;
+  kept.sort((left, right) => left.group - right.group || right.score - left.score || left.index - right.index);
+  return kept.map((entry) => entry.option);
+}
+
+/** Builds what the `@` or `/` menu shows for the typed query. */
+export function buildTriggerMenu(
+  trigger: MentionState["trigger"],
+  query: string,
+  mentions: MentionOption[],
+  slashCommands: SlashCommandOption[],
+): TriggerMenuModel {
+  const pool: AutocompleteOption[] = trigger === "skill" ? slashCommands : mentions;
+  const scoped = parseScopedQuery(trigger, query);
+  if (scoped) {
+    const items = pool.filter((option) => optionItemKind(option) === scoped.category.itemKind);
+    return {
+      mode: "scoped",
+      category: scoped.category,
+      subQuery: scoped.subQuery,
+      options: rankOptions(items, scoped.subQuery, []).slice(0, MAX_AUTOCOMPLETE_OPTIONS),
+    };
+  }
+
+  if (!query.trim()) {
+    const categories: CategoryMenuOption[] = categoriesFor(trigger)
+      .map((category) => ({
+        id: `category:${trigger}:${category.key}`,
+        kind: "category" as const,
+        trigger,
+        key: category.key,
+        name: category.name,
+        count: pool.filter((option) => optionItemKind(option) === category.itemKind).length,
+        itemKind: category.itemKind,
+      }))
+      .filter((category) => category.count > 0);
+    const actions = trigger === "skill" ? pool.filter((option) => option.kind === "action") : [];
+    return { mode: "root", category: null, subQuery: "", options: [...actions, ...categories] };
+  }
+
+  return {
+    mode: "search",
+    category: null,
+    subQuery: query,
+    options: rankOptions(pool, query, trigger === "skill" ? SLASH_GROUP_ORDER : MENTION_GROUP_ORDER)
+      .slice(0, MAX_AUTOCOMPLETE_OPTIONS),
+  };
+}
+
+function menuOptionGroupLabel(option: MenuOption): string {
+  if (option.kind === "category") return option.trigger === "skill" ? "Commands" : "Context";
+  switch (optionItemKind(option)) {
+    case "action": return "Commands";
+    case "skill": return "Skills";
+    case "routine": return "Routines";
+    case "user": return "People";
+    case "project": return "Projects";
+    case "issue": return "Tasks";
+    default: return "Agents";
+  }
+}
+
+function categoryCountLabel(option: CategoryMenuOption): string {
+  const category = categoriesFor(option.trigger).find((candidate) => candidate.key === option.key);
+  const [singular, plural] = category?.unit ?? ["item", "items"];
+  return `${option.count} ${option.count === 1 ? singular : plural}`;
+}
+
+/** Puts the caret right after the last occurrence of `text` inside `root`. */
+export function placeCaretAfterText(root: HTMLElement, text: string): boolean {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let match: { node: Text; offset: number } | null = null;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const content = node.textContent ?? "";
+    const index = content.lastIndexOf(text);
+    if (index !== -1) match = { node: node as Text, offset: index + text.length };
+  }
+  if (!match) return false;
+  const selection = window.getSelection();
+  if (!selection) return false;
+  const range = document.createRange();
+  range.setStart(match.node, match.offset);
+  range.collapse(true);
+  selection.removeAllRanges();
+  selection.addRange(range);
+  return true;
+}
+
 interface MentionMenuViewport {
   offsetLeft: number;
   offsetTop: number;
@@ -326,11 +563,15 @@ interface MentionMenuSize {
 const MENTION_MENU_WIDTH = 188;
 const MENTION_MENU_HEIGHT = 208;
 const MENTION_MENU_PADDING = 8;
-const MENTION_MENU_ROW_HEIGHT = 34;
 const MENTION_MENU_CHROME_HEIGHT = 8;
 const MAX_AUTOCOMPLETE_OPTIONS = 50;
 /** Roughly one space-width of breathing room between the caret and the menu. */
 const MENTION_MENU_CARET_GAP = 10;
+/** The trigger menu's rows carry a second line, so it is wider and taller than the old list. */
+const TRIGGER_MENU_WIDTH = 340;
+const TRIGGER_MENU_MAX_HEIGHT = 320;
+const TRIGGER_MENU_ROW_HEIGHT = 44;
+const TRIGGER_MENU_HEADER_HEIGHT = 26;
 
 const CODE_BLOCK_LANGUAGES: Record<string, string> = {
   txt: "Text",
@@ -360,6 +601,13 @@ const FALLBACK_CODE_BLOCK_DESCRIPTOR: CodeBlockEditorDescriptor = {
   Editor: CodeMirrorEditor,
 };
 
+/**
+ * A trigger opens its menu at the start of a line, after whitespace, or after
+ * opening or sentence punctuation (`!@`, `(@`, `"/`). Letters and digits before
+ * it mean an email address, a path or a URL, so those never open the menu.
+ */
+const TRIGGER_PRECEDING_CHAR = /[\s([{"'\u201c\u2018!?,;:]/;
+
 export function findMentionMatch(
   text: string,
   offset: number,
@@ -370,7 +618,7 @@ export function findMentionMatch(
   for (let i = offset - 1; i >= 0; i--) {
     const ch = text[i];
     if (ch === "@" || ch === "/") {
-      if (i === 0 || /\s/.test(text[i - 1])) {
+      if (i === 0 || TRIGGER_PRECEDING_CHAR.test(text[i - 1])) {
         atPos = i;
         trigger = ch === "@" ? "mention" : "skill";
         marker = ch;
@@ -382,7 +630,7 @@ export function findMentionMatch(
 
   if (atPos === -1) return null;
   const query = text.slice(atPos + 1, offset);
-  if (trigger === "skill" && /\s/.test(query) && !query.toLowerCase().startsWith("routine:")) {
+  if (trigger === "skill" && /\s/.test(query) && !SLASH_CATEGORY_PREFIX.test(query)) {
     return null;
   }
 
@@ -510,32 +758,18 @@ export function computeMentionMenuPosition(
   return { top, left, maxWidth };
 }
 
-function getMentionMenuSize(options: AutocompleteOption[]): MentionMenuSize {
-  const rowHeight = Math.min(options.length, 8) * MENTION_MENU_ROW_HEIGHT;
+function getMentionMenuSize(menu: TriggerMenuModel): MentionMenuSize {
+  const rows = Math.max(1, menu.options.length) + (menu.mode === "scoped" ? 1 : 0);
+  const headers = menu.mode === "scoped"
+    ? 1
+    : new Set(menu.options.map(menuOptionGroupLabel)).size;
   return {
-    width: MENTION_MENU_WIDTH,
+    width: TRIGGER_MENU_WIDTH,
     height: Math.min(
-      MENTION_MENU_HEIGHT,
-      Math.max(MENTION_MENU_ROW_HEIGHT, rowHeight) + MENTION_MENU_CHROME_HEIGHT,
+      TRIGGER_MENU_MAX_HEIGHT,
+      rows * TRIGGER_MENU_ROW_HEIGHT + headers * TRIGGER_MENU_HEADER_HEIGHT + MENTION_MENU_CHROME_HEIGHT,
     ),
   };
-}
-
-function computeSlashMenuPosition(
-  composer: DOMRect,
-  viewport: MentionMenuViewport,
-  menuSize: MentionMenuSize,
-) {
-  const minLeft = viewport.offsetLeft + MENTION_MENU_PADDING;
-  const minTop = viewport.offsetTop + MENTION_MENU_PADDING;
-  const width = Math.min(composer.width, Math.max(0, viewport.width - MENTION_MENU_PADDING * 2));
-  const maxLeft = viewport.offsetLeft + viewport.width - MENTION_MENU_PADDING - width;
-  const left = Math.max(minLeft, Math.min(viewport.offsetLeft + composer.left, maxLeft));
-  const above = viewport.offsetTop + composer.top - menuSize.height - MENTION_MENU_PADDING;
-  const below = viewport.offsetTop + composer.bottom + MENTION_MENU_PADDING;
-  const maxTop = viewport.offsetTop + viewport.height - menuSize.height - MENTION_MENU_PADDING;
-  const top = Math.max(minTop, Math.min(above >= minTop ? above : below, maxTop));
-  return { top, left, width, maxWidth: width };
 }
 
 // CodeMirror's editable surface is `.cm-content`, not a `pre` or `code` node.
@@ -855,22 +1089,15 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     }
   }, []);
 
-  const filteredMentions = useMemo<AutocompleteOption[]>(() => {
-    if (!mentionState) return [];
-    const q = mentionState.query.trim().toLowerCase();
-    if (mentionState.trigger === "skill") {
-      return slashCommands
-        .filter((command) => {
-          if (!q) return true;
-          return command.aliases.some((alias) => alias.toLowerCase().includes(q));
-        })
-        .slice(0, MAX_AUTOCOMPLETE_OPTIONS);
-    }
-    if (!mentions) return [];
-    return mentions
-      .filter((m) => m.name.toLowerCase().includes(q))
-      .slice(0, MAX_AUTOCOMPLETE_OPTIONS);
+  const triggerMenu = useMemo<TriggerMenuModel | null>(() => {
+    if (!mentionState) return null;
+    return buildTriggerMenu(mentionState.trigger, mentionState.query, mentions ?? [], slashCommands);
   }, [mentionState, mentions, slashCommands]);
+  const filteredMentions = triggerMenu?.options ?? EMPTY_MENU_OPTIONS;
+  // A drilled-in menu stays open with its header even before anything matches.
+  const menuVisible = mentionActive
+    && triggerMenu !== null
+    && (filteredMentions.length > 0 || triggerMenu.mode === "scoped");
 
   const insertMarkdown = useCallback((markdown: string) => {
     if (readOnly) return;
@@ -1280,18 +1507,71 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     [decorateProjectMentions, onChange],
   );
 
+  /**
+   * Swaps the typed trigger text (`@ag`, `/skills:`) for plain text and keeps
+   * the menu open on it. Used to drill into a category and to step back out.
+   */
+  const replaceActiveToken = useCallback((token: string) => {
+    const state = mentionStateRef.current;
+    if (!state) return false;
+    const current = latestValueRef.current;
+    const source = restoreTrailingMarkdownSpaces(current);
+    const search = `${state.marker}${state.query}`;
+    const idx = source.lastIndexOf(search);
+    if (idx === -1) return false;
+    const next = preserveTrailingMarkdownSpaces(source.slice(0, idx) + token + source.slice(idx + search.length));
+    if (next !== current) {
+      latestValueRef.current = next;
+      echoIgnoreMarkdownRef.current = next;
+      ref.current?.setMarkdown(next);
+      onChange(toStoredMarkdown(next));
+    }
+    skillEnterArmedRef.current = false;
+    setMentionIndex(0);
+
+    const restoreCaret = (attemptsRemaining: number) => {
+      const editable = containerRef.current?.querySelector('[contenteditable="true"]');
+      if (!(editable instanceof HTMLElement)) return;
+      editable.focus();
+      if (!placeCaretAfterText(editable, token)) {
+        if (attemptsRemaining > 0) {
+          requestAnimationFrame(() => restoreCaret(attemptsRemaining - 1));
+        }
+        return;
+      }
+      checkMention();
+    };
+    requestAnimationFrame(() => restoreCaret(4));
+    return true;
+  }, [checkMention, onChange]);
+
+  const pickMenuOption = useCallback((option: MenuOption) => {
+    if (option.kind === "category") {
+      const marker = option.trigger === "skill" ? "/" : "@";
+      return replaceActiveToken(`${marker}${option.key}:`);
+    }
+    return selectMention(option);
+  }, [replaceActiveToken, selectMention]);
+
+  const leaveCategory = useCallback(() => {
+    const state = mentionStateRef.current;
+    if (!state) return false;
+    return replaceActiveToken(state.marker);
+  }, [replaceActiveToken]);
+
   const handleAutocompletePress = useCallback((
     event: ReactMouseEvent<HTMLButtonElement> | ReactPointerEvent<HTMLButtonElement> | ReactTouchEvent<HTMLButtonElement>,
-    option: AutocompleteOption,
+    option: MenuOption,
   ) => {
     event.preventDefault();
     event.stopPropagation();
     if (autocompleteSelectionHandledRef.current) return;
-    const handled = selectMention(option);
-    if (handled) {
+    const handled = pickMenuOption(option);
+    // A category keeps the menu open on its items, so the next press must count.
+    if (handled && option.kind !== "category") {
       autocompleteSelectionHandledRef.current = true;
     }
-  }, [selectMention]);
+  }, [pickMenuOption]);
 
   // Touch handling for the mention menu. We deliberately do NOT preventDefault
   // on touchstart so the browser can still scroll the menu vertically; instead
@@ -1318,7 +1598,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
 
   const handleAutocompleteTouchEnd = useCallback((
     event: ReactTouchEvent<HTMLButtonElement>,
-    option: AutocompleteOption,
+    option: MenuOption,
   ) => {
     const start = touchStartPointRef.current;
     touchStartPointRef.current = null;
@@ -1361,11 +1641,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     setRichEditorError({ code: "MDE-PARSE", message: richEditorErrorMessage(error) });
   }, []);
 
-  const autocompleteAnchor = containerRef.current?.closest("[data-editor-autocomplete-anchor]") ?? containerRef.current;
-  const mentionMenuPosition: { top: number; left: number; maxWidth: number; width?: number } | null = mentionState && autocompleteAnchor
-    ? mentionState.trigger === "skill"
-      ? computeSlashMenuPosition(autocompleteAnchor.getBoundingClientRect(), getMentionMenuViewport(), getMentionMenuSize(filteredMentions))
-      : computeMentionMenuPosition(mentionState, getMentionMenuViewport(), getMentionMenuSize(filteredMentions))
+  const mentionMenuPosition: { top: number; left: number; maxWidth: number } | null = mentionState && triggerMenu
+    ? computeMentionMenuPosition(mentionState, getMentionMenuViewport(), getMentionMenuSize(triggerMenu))
     : null;
 
   if (richEditorError) {
@@ -1471,7 +1748,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
 
         // Mention keyboard handling
         if (mentionActive) {
-          if (e.key === " " && mentionStateRef.current?.trigger === "skill") {
+          if (
+            e.key === " "
+            && mentionStateRef.current?.trigger === "skill"
+            && triggerMenu?.mode !== "scoped"
+          ) {
             mentionStateRef.current = null;
             skillEnterArmedRef.current = false;
             setMentionState(null);
@@ -1484,6 +1765,17 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             mentionStateRef.current = null;
             skillEnterArmedRef.current = false;
             setMentionState(null);
+            return;
+          }
+          // Backspace on an empty drill-in steps back to the category list.
+          if (
+            e.key === "Backspace"
+            && triggerMenu?.mode === "scoped"
+            && triggerMenu.subQuery === ""
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+            leaveCategory();
             return;
           }
           // Arrow / Enter / Tab only when there are filtered results
@@ -1511,7 +1803,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             ) {
               e.preventDefault();
               e.stopPropagation();
-              selectMention(filteredMentions[mentionIndex]);
+              pickMenuOption(filteredMentions[mentionIndex]);
               return;
             }
           }
@@ -1520,7 +1812,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
         // Leave an unselected slash menu's Enter with the editor.
         if (
           onSubmit && isSubmitShortcut(e)
-          && !(mentionActive && filteredMentions.length > 0)
+          && !menuVisible
           && e.target instanceof HTMLElement
           && e.target.closest('[contenteditable="true"]')
         ) {
@@ -1644,18 +1936,18 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
         />
       </MarkdownEditorRichErrorBoundary>
 
-      {/* Mention dropdown — rendered via portal so it isn't clipped by overflow containers */}
-      {mentionActive && filteredMentions.length > 0 && mentionMenuPosition &&
+      {/* Trigger menu — rendered via portal so it isn't clipped by overflow containers */}
+      {menuVisible && triggerMenu && mentionMenuPosition &&
         createPortal(
           <div
             data-paperclip-floating-ui=""
             data-testid="mention-autocomplete-menu"
-            className={cn(
-              "pointer-events-auto fixed z-(--z-9999) max-w-(--sz-calc-15) max-h-(--sz-208px) overflow-y-auto overscroll-contain rounded-md border border-border bg-popover shadow-md",
-              mentionState?.trigger === "skill" ? "min-w-0" : "min-w-(--sz-180px)",
-            )}
+            data-menu-mode={triggerMenu.mode}
+            role="listbox"
+            aria-label={mentionState?.trigger === "skill" ? "Commands" : "Context"}
+            className="pointer-events-auto fixed z-(--z-9999) max-w-(--sz-calc-15) max-h-(--sz-320px) overflow-y-auto overscroll-contain rounded-lg border border-border bg-popover p-1 shadow-lg"
             style={{
-              width: mentionMenuPosition.width,
+              width: Math.min(TRIGGER_MENU_WIDTH, mentionMenuPosition.maxWidth),
               top: mentionMenuPosition.top,
               left: mentionMenuPosition.left,
               maxWidth: mentionMenuPosition.maxWidth,
@@ -1673,112 +1965,172 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
               event.stopPropagation();
             }}
           >
-            {filteredMentions.map((option, i) => (
-              <button
-                key={option.id}
-                type="button"
-                tabIndex={-1}
-                disabled={option.kind === "action" && option.disabled === true}
-                aria-disabled={option.kind === "action" && option.disabled === true}
-                title={option.kind === "action" && option.disabled ? option.disabledReason ?? undefined : undefined}
-                ref={(node) => {
-                  autocompleteOptionRefs.current[i] = node;
-                }}
-                className={cn(
-                  "flex items-center gap-2 w-full px-3 py-1.5 text-sm text-left hover:bg-accent/50 transition-colors",
-                  i === mentionIndex && "bg-accent",
-                  option.kind === "action" && option.disabled && "cursor-not-allowed opacity-60 hover:bg-transparent",
-                )}
-                onPointerDown={(e) => {
-                  // Touch is handled via onTouchStart/onTouchEnd so vertical scrolling
-                  // isn't swallowed; only handle mouse/pen here.
-                  if (e.pointerType === "touch") return;
-                  handleAutocompletePress(e, option);
-                }}
-                onMouseDown={(e) => handleAutocompletePress(e, option)}
-                onTouchStart={handleAutocompleteTouchStart}
-                onTouchMove={handleAutocompleteTouchMove}
-                onTouchEnd={(e) => handleAutocompleteTouchEnd(e, option)}
-                onMouseEnter={() => {
-                  if (mentionStateRef.current?.trigger === "skill") {
-                    skillEnterArmedRef.current = true;
-                  }
-                  setMentionIndex(i);
-                }}
-              >
-                {option.kind === "routine" ? (
-                  <CalendarClock className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                ) : option.kind === "action" ? (
-                  <Flag className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                ) : option.kind === "skill" ? (
-                  <Boxes className="h-3.5 w-3.5 shrink-0 text-(--skill-mention-foreground)" />
-                ) : option.kind === "issue" ? (
-                  <Hash className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                ) : option.kind === "project" && option.projectId ? (
-                  <span
-                    className="inline-flex h-2 w-2 rounded-full border border-border/50"
-                    style={{ backgroundColor: option.projectColor ?? "var(--project-none)" }}
-                  />
-                ) : option.kind === "user" ? (
-                  <User className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                ) : (
-                  <AgentAvatar agent={{ id: option.agentId ?? option.id, name: option.name, appearance: option.agentAppearance }} size={16} />
-                )}
-                {option.kind === "issue" && option.issueIdentifier ? (
-                  <span className="flex min-w-0 items-baseline gap-1.5">
-                    <span className="shrink-0 font-mono text-(length:--text-micro) text-muted-foreground">
-                      {option.issueIdentifier}
-                    </span>
-                    <span className="truncate">{issueMentionTitle(option)}</span>
+            {triggerMenu.mode === "scoped" && triggerMenu.category && (
+              <>
+                <div className="px-2.5 pb-1 pt-1.5 text-(length:--text-nano) uppercase tracking-wide text-muted-foreground">
+                  {triggerMenu.category.name}
+                </div>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-testid="trigger-menu-back"
+                  className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-sm text-muted-foreground transition-colors hover:bg-accent/50"
+                  onPointerDown={(e) => {
+                    if (e.pointerType === "touch") return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    leaveCategory();
+                  }}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }}
+                  onTouchEnd={(e) => {
+                    e.preventDefault();
+                    leaveCategory();
+                  }}
+                >
+                  <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
+                  <span className="flex-1 truncate">
+                    {mentionState?.trigger === "skill" ? "Back to commands" : "Back to context"}
                   </span>
-                ) : option.kind === "skill" ? (
-                  <span className="flex min-w-0 flex-1 items-center gap-2">
-                    <span className={cn("shrink-0 truncate", option.description ? "max-w-1/2" : "max-w-full")}>{slashCommandLabel(option)}</span>
-                    {option.description && (
-                      <span className="min-w-0 flex-1 truncate text-xs text-popover-foreground/70" title={option.description}>
-                        {option.description}
+                  <span className="shrink-0 text-(length:--text-nano) text-muted-foreground">Backspace</span>
+                </button>
+                {filteredMentions.length === 0 && (
+                  <div className="px-2.5 py-2 text-xs text-muted-foreground">
+                    No {triggerMenu.category.unit[1]} match “{triggerMenu.subQuery}”
+                  </div>
+                )}
+              </>
+            )}
+            {filteredMentions.map((option, i) => {
+              const groupLabel = menuOptionGroupLabel(option);
+              const showGroupHeader = triggerMenu.mode !== "scoped"
+                && (i === 0 || menuOptionGroupLabel(filteredMentions[i - 1]) !== groupLabel);
+              const disabled = option.kind === "action" && option.disabled === true;
+              const secondary = option.kind === "category"
+                ? categoryCountLabel(option)
+                : option.kind === "action"
+                  ? (option.disabled ? option.disabledReason : option.description) ?? null
+                  : option.kind === "skill"
+                    ? option.description
+                    : option.kind === "routine"
+                      ? null
+                      : option.description ?? null;
+              return (
+                <div key={option.id} role="presentation">
+                  {showGroupHeader && (
+                    <div className="px-2.5 pb-1 pt-1.5 text-(length:--text-nano) uppercase tracking-wide text-muted-foreground">
+                      {groupLabel}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={i === mentionIndex}
+                    tabIndex={-1}
+                    disabled={disabled}
+                    aria-disabled={disabled}
+                    title={disabled && option.kind === "action" ? option.disabledReason ?? undefined : undefined}
+                    ref={(node) => {
+                      autocompleteOptionRefs.current[i] = node;
+                    }}
+                    className={cn(
+                      "flex w-full items-center gap-2.5 rounded-md border border-transparent px-2.5 py-1.5 text-left text-sm transition-colors hover:bg-accent/50",
+                      i === mentionIndex && "border-border bg-accent",
+                      disabled && "cursor-not-allowed opacity-60 hover:bg-transparent",
+                    )}
+                    onPointerDown={(e) => {
+                      // Touch is handled via onTouchStart/onTouchEnd so vertical scrolling
+                      // isn't swallowed; only handle mouse/pen here.
+                      if (e.pointerType === "touch") return;
+                      handleAutocompletePress(e, option);
+                    }}
+                    onMouseDown={(e) => handleAutocompletePress(e, option)}
+                    onTouchStart={handleAutocompleteTouchStart}
+                    onTouchMove={handleAutocompleteTouchMove}
+                    onTouchEnd={(e) => handleAutocompleteTouchEnd(e, option)}
+                    onMouseEnter={() => {
+                      if (mentionStateRef.current?.trigger === "skill") {
+                        skillEnterArmedRef.current = true;
+                      }
+                      setMentionIndex(i);
+                    }}
+                  >
+                    <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                      {option.kind === "category" ? (
+                        option.itemKind === "skill" ? (
+                          <Boxes className="h-3.5 w-3.5 text-(--skill-mention-foreground)" />
+                        ) : option.itemKind === "routine" ? (
+                          <CalendarClock className="h-3.5 w-3.5 text-muted-foreground" />
+                        ) : option.itemKind === "user" ? (
+                          <Users className="h-3.5 w-3.5 text-muted-foreground" />
+                        ) : option.itemKind === "project" ? (
+                          <FolderKanban className="h-3.5 w-3.5 text-muted-foreground" />
+                        ) : option.itemKind === "issue" ? (
+                          <Hash className="h-3.5 w-3.5 text-muted-foreground" />
+                        ) : (
+                          <Bot className="h-3.5 w-3.5 text-muted-foreground" />
+                        )
+                      ) : option.kind === "routine" ? (
+                        <CalendarClock className="h-3.5 w-3.5 text-muted-foreground" />
+                      ) : option.kind === "action" ? (
+                        <Flag className="h-3.5 w-3.5 text-muted-foreground" />
+                      ) : option.kind === "skill" ? (
+                        <Boxes className="h-3.5 w-3.5 text-(--skill-mention-foreground)" />
+                      ) : option.kind === "issue" ? (
+                        <Hash className="h-3.5 w-3.5 text-muted-foreground" />
+                      ) : option.kind === "project" && option.projectId ? (
+                        <span
+                          className="inline-flex h-2 w-2 rounded-full border border-border/50"
+                          style={{ backgroundColor: option.projectColor ?? "var(--project-none)" }}
+                        />
+                      ) : option.kind === "user" ? (
+                        <User className="h-3.5 w-3.5 text-muted-foreground" />
+                      ) : (
+                        <AgentAvatar agent={{ id: option.agentId ?? option.id, name: option.name, appearance: option.agentAppearance }} size={16} />
+                      )}
+                    </span>
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      {option.kind === "issue" && option.issueIdentifier ? (
+                        <span className="flex min-w-0 items-baseline gap-1.5">
+                          <span className="shrink-0 font-mono text-(length:--text-micro) text-muted-foreground">
+                            {option.issueIdentifier}
+                          </span>
+                          <span className="truncate">{issueMentionTitle(option)}</span>
+                        </span>
+                      ) : (
+                        <span className="truncate">{option.name}</span>
+                      )}
+                      {secondary && (
+                        <span className="truncate text-xs text-muted-foreground" title={secondary}>
+                          {secondary}
+                        </span>
+                      )}
+                    </span>
+                    {option.kind === "category" ? (
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    ) : option.kind === "skill" || option.kind === "action" ? (
+                      <span className="ml-auto max-w-32 shrink-0 truncate font-mono text-(length:--text-nano) text-muted-foreground">
+                        {slashCommandLabel(option)}
+                      </span>
+                    ) : (
+                      <span className="ml-auto shrink-0 text-(length:--text-nano) uppercase tracking-wide text-muted-foreground">
+                        {option.kind === "issue"
+                          ? "Task"
+                          : option.kind === "project"
+                            ? "Project"
+                            : option.kind === "user"
+                              ? "User"
+                              : option.kind === "routine"
+                                ? "Routine"
+                                : "Agent"}
                       </span>
                     )}
-                  </span>
-                ) : (
-                  <span className="truncate">
-                    {option.kind === "routine" || option.kind === "action"
-                      ? slashCommandLabel(option)
-                      : option.name}
-                  </span>
-                )}
-                {option.kind === "issue" && (
-                  <span className="ml-auto text-(length:--text-nano) uppercase tracking-wide text-muted-foreground">
-                    Task
-                  </span>
-                )}
-                {option.kind === "project" && option.projectId && (
-                  <span className="ml-auto text-(length:--text-nano) uppercase tracking-wide text-muted-foreground">
-                    Project
-                  </span>
-                )}
-                {option.kind === "user" && (
-                  <span className="ml-auto text-(length:--text-nano) uppercase tracking-wide text-muted-foreground">
-                    User
-                  </span>
-                )}
-                {option.kind === "skill" && (
-                  <span className="ml-auto shrink-0 text-(length:--text-nano) uppercase tracking-wide text-popover-foreground/70">
-                    Skill
-                  </span>
-                )}
-                {option.kind === "routine" && (
-                  <span className="ml-auto text-(length:--text-nano) uppercase tracking-wide text-muted-foreground">
-                    Routine
-                  </span>
-                )}
-                {option.kind === "action" && (
-                  <span className="ml-auto max-w-28 truncate text-(length:--text-nano) text-popover-foreground/70">
-                    {option.disabled ? option.disabledReason : option.description}
-                  </span>
-                )}
-              </button>
-            ))}
+                  </button>
+                </div>
+              );
+            })}
           </div>,
           document.body,
         )}

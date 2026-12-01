@@ -1535,7 +1535,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
               workMode={workMode}
               onWorkModeChange={setWorkMode}
               disabled={Boolean(visiblePending) || !effectiveCompanyId}
-              placeholder="Describe a task…"
+              placeholder="Describe a task. Type / for commands, @ for context…"
               mobile={isMobile}
               mentions={mentionOptions}
               companyId={effectiveCompanyId}
