@@ -174,10 +174,16 @@ export async function isCandidateEligibleForPoolDispatch(
 
   if (candidate.projectId) {
     const [proj] = await dbOrTx
-      .select({ executionWorkspacePolicy: projects.executionWorkspacePolicy })
+      .select({
+        pausedAt: projects.pausedAt,
+        executionWorkspacePolicy: projects.executionWorkspacePolicy,
+      })
       .from(projects)
       .where(and(eq(projects.id, candidate.projectId), eq(projects.companyId, companyId)))
       .limit(1);
+    if (proj?.pausedAt) {
+      return false;
+    }
     if (
       evaluateAuthorizationPolicyForAssignment(
         readNestedAuthorizationPolicy(proj?.executionWorkspacePolicy),

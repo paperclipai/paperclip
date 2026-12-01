@@ -140,6 +140,12 @@ export async function recoverManagedChannelPools(
             AND COALESCE(i.source_trust->>'disposition', '') <> 'quarantined'
             AND NOT EXISTS (
               SELECT 1
+              FROM projects p
+              WHERE p.id = i.project_id
+                AND p.paused_at IS NOT NULL
+            )
+            AND NOT EXISTS (
+              SELECT 1
               FROM issue_relations ir
               INNER JOIN issues bi ON bi.id = ir.issue_id
               WHERE ir.company_id = i.company_id
