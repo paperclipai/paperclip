@@ -8075,6 +8075,79 @@ registry.registerPath({
   responses: { 201: r.ok(), 202: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
+// ─── Linear project bridge ───────────────────────────────────────────────────
+
+const linearProjectParams = z.object({ companyId: z.string(), projectId: z.string().uuid() });
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/linear/projects",
+  tags: ["projects"],
+  summary: "List Linear projects the server's Linear key can see, for the link picker",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/projects/{projectId}/linear",
+  tags: ["projects"],
+  summary: "Read the project's Linear link, last sync time and errors",
+  request: { params: linearProjectParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/projects/{projectId}/linear",
+  tags: ["projects"],
+  summary: "Link the project to one Linear project by hand (URL or id)",
+  request: {
+    params: linearProjectParams,
+    body: jsonBody(z.object({
+      linearProject: z.string().min(1).max(500),
+      linearTeamId: z.string().min(1).max(100).optional(),
+    }).strict()),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/companies/{companyId}/projects/{projectId}/linear",
+  tags: ["projects"],
+  summary: "Stop syncing the project with Linear (tasks and Linear issues stay)",
+  request: { params: linearProjectParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/projects/{projectId}/linear/sync",
+  tags: ["projects"],
+  summary: "Sync the linked project now, or dry-run it to report what would change without writing",
+  request: { params: linearProjectParams, body: jsonBody(z.object({ dryRun: z.boolean().optional() }).strict()) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/projects/{projectId}/linear/issues",
+  tags: ["projects"],
+  summary: "List which tasks in the project mirror which Linear issues",
+  request: { params: linearProjectParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/issues/{issueId}/linear",
+  tags: ["issues"],
+  summary: "Read the Linear issue a task mirrors, if any",
+  request: { params: z.object({ companyId: z.string(), issueId: z.string().uuid() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
 // ─── External inbox ──────────────────────────────────────────────────────────
 
 const externalInboxParams = z.object({ companyId: z.string() });

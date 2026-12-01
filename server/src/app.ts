@@ -196,6 +196,7 @@ import { inboxDismissalRoutes } from "./routes/inbox-dismissals.js";
 import { feedbackRoutes } from "./routes/feedback.js";
 import { ideaRoutes } from "./routes/ideas.js";
 import { externalInboxRoutes } from "./routes/external-inbox.js";
+import { linearBridgeRoutes } from "./routes/linear-bridge.js";
 import { externalInboxSmsRoutes, SMS_WEBHOOK_MOUNT, smsWebhookBodyParser } from "./routes/external-inbox-sms.js";
 import { instanceSettingsRoutes } from "./routes/instance-settings.js";
 import { ephemeralEnrollmentRoutes } from "./routes/ephemeral-enrollment.js";
@@ -975,6 +976,7 @@ export async function createApp(
   api.use(feedbackRoutes(db));
   api.use(ideaRoutes(db));
   api.use(externalInboxRoutes(db));
+  api.use(linearBridgeRoutes(db));
   api.use(externalInboxSmsRoutes(db));
   api.use(instanceSettingsRoutes(db, workerManager, opts.prepareIdleDatabaseBackup, opts.idleDeadlineOwners,
     input => resourceLifecycleDelivery.prepareForIdleSleep(input)));
