@@ -17,6 +17,7 @@ import {
   Layers,
   GitBranch,
   Package,
+  Lightbulb,
   Settings,
   FolderOpen,
   Unplug,
@@ -241,6 +242,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
           ) : null}
           <SidebarNavItem to="/routines" label="Routines" icon={Repeat} />
           <SidebarNavItem to="/artifacts" label="Artifacts" icon={Package} />
+          <SidebarNavItem to="/ideas" label="Ideas" icon={Lightbulb} />
           {showCases ? (
             <SidebarNavItem to="/cases" label="Cases" icon={Layers} textBadge="beta" />
           ) : null}
