@@ -5,6 +5,8 @@ import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "../../api/client";
+import { issuesApi } from "../../api/issues";
 import { queryKeys } from "../../lib/queryKeys";
 import {
   formatLeaseRemaining,
@@ -55,6 +57,7 @@ async function renderWithQuery(node: ReactNode, queryClient = new QueryClient())
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   if (root) {
     await act(() => {
       root?.unmount();
@@ -238,6 +241,91 @@ describe("IssueKvLabelsRow", () => {
     );
     expect(readOnlyRender.container.textContent).toContain("tier=canary");
     expect(readOnlyRender.container.querySelector("button")).toBeNull();
+  });
+
+  it("calls issuesApi.updateKvLabels by default, updates detail cache, and rolls back with conflict alert on 409", async () => {
+    const qc = new QueryClient();
+    qc.setQueryData(queryKeys.issues.detail("issue-default-api"), {
+      id: "issue-default-api",
+      kvLabels: { role: "worker" },
+    });
+
+    const spy = vi
+      .spyOn(issuesApi, "updateKvLabels")
+      .mockResolvedValueOnce({
+        id: "issue-default-api",
+        kvLabels: { role: "lead", server_tag: "synced" },
+        cursor: "cur-2",
+      })
+      .mockRejectedValueOnce(new ApiError("Conflict", 409, { code: "kv_label_conflict" }));
+
+    const { container: dom } = await renderWithQuery(
+      <IssueKvLabelsRow
+        issue={{ id: "issue-default-api", kvLabels: { role: "worker" } }}
+      />,
+      qc,
+    );
+
+    const editRoleBtn = dom.querySelector(
+      '[aria-label="Edit role key-value"]',
+    ) as HTMLButtonElement;
+    await act(() => {
+      editRoleBtn.click();
+    });
+    const editInput = dom.querySelector(
+      '[aria-label="Value for role"]',
+    ) as HTMLInputElement;
+    await act(() => {
+      setNativeInputValue(editInput, "lead");
+    });
+    const saveRoleBtn = dom.querySelector('[aria-label="Save role"]') as HTMLButtonElement;
+    await act(async () => {
+      saveRoleBtn.click();
+    });
+
+    expect(spy).toHaveBeenNthCalledWith(1, "issue-default-api", {
+      set: { role: "lead" },
+      ifMatch: { role: "worker" },
+    });
+    expect(qc.getQueryData(queryKeys.issues.detail("issue-default-api"))).toEqual({
+      id: "issue-default-api",
+      kvLabels: { role: "lead", server_tag: "synced" },
+    });
+    expect(dom.textContent).toContain("role=lead");
+    expect(dom.textContent).toContain("server_tag=synced");
+
+    // Trigger 409 conflict and verify rollback + alert message
+    const editAgainBtn = dom.querySelector(
+      '[aria-label="Edit role key-value"]',
+    ) as HTMLButtonElement;
+    await act(() => {
+      editAgainBtn.click();
+    });
+    const conflictInput = dom.querySelector(
+      '[aria-label="Value for role"]',
+    ) as HTMLInputElement;
+    await act(() => {
+      setNativeInputValue(conflictInput, "stale");
+    });
+    const saveConflictBtn = dom.querySelector('[aria-label="Save role"]') as HTMLButtonElement;
+    await act(async () => {
+      saveConflictBtn.click();
+    });
+
+    expect(spy).toHaveBeenNthCalledWith(2, "issue-default-api", {
+      set: { role: "stale" },
+      ifMatch: { role: "lead" },
+    });
+    expect(dom.querySelector('[role="alert"]')?.textContent).toBe(
+      "Key-value changed concurrently. Refresh and retry.",
+    );
+    const cancelBtn = dom.querySelector(
+      '[aria-label="Cancel editing role"]',
+    ) as HTMLButtonElement;
+    await act(() => {
+      cancelBtn.click();
+    });
+    expect(dom.textContent).toContain("role=lead");
   });
 });
 
