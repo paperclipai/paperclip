@@ -17,7 +17,10 @@ import type { RecentTaskEntry } from "@/lib/recent-tasks";
 import { Link, useLocation } from "@/lib/router";
 import { agentRouteRef, projectRouteRef } from "@/lib/utils";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
-import { SidebarCollapseToggle } from "./SidebarRail";
+import { Kbd } from "./Kbd";
+import { HotkeyTooltip } from "./HotkeyTooltip";
+import { commandMenuKeys, navShortcutKeys, type NavShortcutId } from "@/lib/nav-shortcuts";
+import { SidebarCollapseToggle, openCommandMenu } from "./SidebarRail";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { useRetroPendingCount } from "./RetrosNavItem";
 import { RecentTaskNavItem, recentTaskPathRef } from "./RecentTaskNavItem";
@@ -26,7 +29,6 @@ import { TruncatedTextMarqueeProvider } from "./TruncatedText";
 import { useScrollbarWhileScrolling } from "./side-panel/use-scrollbar-while-scrolling";
 import { Flyout, FlyoutContent, FlyoutTrigger, FlyoutAppearanceProvider } from "./ui/flyout";
 import { Button } from "./ui/button";
-import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { StatusIcon } from "./StatusIcon";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { AgentAvatar } from "./AgentAvatar";
@@ -40,17 +42,17 @@ const NO_RECENT_TASKS: never[] = [];
 const TASK_PIN_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const taskPinKey = (companyId: string, id: string) => `task:${companyId}:${id}`;
 
-type MoreDestination = { label: string; to: string; icon: LucideIcon; group: "work" | "org" | "admin" };
+type MoreDestination = { label: string; to: string; icon: LucideIcon; group: "work" | "org" | "admin"; shortcut?: NavShortcutId };
 
 /** The More menu, in groups: the work itself, the agent team, then admin. */
 const moreDestinations: readonly MoreDestination[] = [
   { label: "Search", to: "/search", icon: Search, group: "work" },
-  { label: "Projects", to: "/projects", icon: Folder, group: "work" },
+  { label: "Projects", to: "/projects", icon: Folder, group: "work", shortcut: "projects" },
   { label: "Rooms", to: "/rooms", icon: UsersRound, group: "work" },
-  { label: "Loops", to: "/routines", icon: Repeat, group: "work" },
-  { label: "Files", to: "/artifacts", icon: Boxes, group: "work" },
+  { label: "Loops", to: "/routines", icon: Repeat, group: "work", shortcut: "loops" },
+  { label: "Files", to: "/artifacts", icon: Boxes, group: "work", shortcut: "files" },
   { label: "Retros", to: "/retros", icon: RotateCcw, group: "work" },
-  { label: "All agents", to: "/agents/all", icon: Network, group: "org" },
+  { label: "All agents", to: "/agents/all", icon: Network, group: "org", shortcut: "agents" },
   { label: "Skills", to: "/skills", icon: Boxes, group: "org" },
   { label: "Plugins", to: "/apps", icon: Unplug, group: "org" },
   { label: "Audit", to: "/activity", icon: History, group: "admin" },
@@ -201,7 +203,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   return <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><aside className="coordinator-sidebar design-sidebar w-full">
     <div className="design-sidebar-brand">
       <SidebarCompanyMenu showChevron={false} />
-      <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon-sm" className="design-sidebar-search" aria-label="Global search" onClick={() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }))}><Search aria-hidden /></Button></TooltipTrigger><TooltipContent side="right">Search tasks, agents, projects</TooltipContent></Tooltip>
+      <HotkeyTooltip label="Search tasks, agents, projects" keys={commandMenuKeys()}><Button variant="ghost" size="icon-sm" className="design-sidebar-search" aria-label="Global search" onClick={openCommandMenu}><Search aria-hidden /></Button></HotkeyTooltip>
       <SidebarCollapseToggle className="design-sidebar-search" />
     </div>
     <nav className="design-sidebar-navigation" aria-label="Workspace navigation">
@@ -209,28 +211,29 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
         {newTaskButton}
         <div className="design-sidebar-primary my-2">
           {/* Your day first, then conversations, then the dashboards. */}
-          <SidebarNavItem className="design-sidebar-item" to="/home" label="Home" icon={House} />
-          <SidebarNavItem className="design-sidebar-item" to="/inbox/mine" active={/\/inbox(\/|$)/.test(location.pathname)} label="Inbox" icon={Inbox} badge={attentionCount} badgeLabel="decisions" />
-          <SidebarNavItem className="design-sidebar-item" to="/approvals" label="Approvals" icon={ShieldCheck} badge={pendingApprovals} badgeLabel="pending approvals" />
+          <SidebarNavItem className="design-sidebar-item" to="/home" label="Home" shortcut={navShortcutKeys("home")} icon={House} />
+          <SidebarNavItem className="design-sidebar-item" to="/inbox/mine" active={/\/inbox(\/|$)/.test(location.pathname)} label="Inbox" shortcut={navShortcutKeys("inbox")} icon={Inbox} badge={attentionCount} badgeLabel="decisions" />
+          <SidebarNavItem className="design-sidebar-item" to="/approvals" label="Approvals" shortcut={navShortcutKeys("approvals")} icon={ShieldCheck} badge={pendingApprovals} badgeLabel="pending approvals" />
           <div className="group/coordinator-new relative">
-            <SidebarNavItem to="/issues" label="Tasks" icon={CircleCheck} className="design-sidebar-item pr-9" />
+            <SidebarNavItem to="/issues" label="Tasks" shortcut={navShortcutKeys("tasks")} icon={CircleCheck} className="design-sidebar-item pr-9" />
             <button type="button" aria-label="New task" title="New task" onClick={() => openNewIssue()}
               className="absolute right-3 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover/coordinator-new:opacity-100 group-focus-within/coordinator-new:opacity-100 pointer-coarse:opacity-100 hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring"><Plus className="size-4" /></button>
           </div>
-          <SidebarNavItem className="design-sidebar-item" to="/chats" label="Agents" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" />
-          <SidebarNavItem className="design-sidebar-item" to="/sessions" label="Sessions" icon={MessagesSquare} />
+          <SidebarNavItem className="design-sidebar-item" to="/chats" label="Agents" shortcut={navShortcutKeys("chats")} icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" />
+          <SidebarNavItem className="design-sidebar-item" to="/sessions" label="Sessions" shortcut={navShortcutKeys("sessions")} icon={MessagesSquare} />
           {showResponsibilities ? <SidebarNavItem className="design-sidebar-item" to="/responsibilities" label="Responsibilities" icon={Compass} /> : null}
-          <SidebarNavItem className="design-sidebar-item" to="/overview" label="Overview" icon={ChartNoAxesColumn} />
+          <SidebarNavItem className="design-sidebar-item" to="/overview" label="Overview" shortcut={navShortcutKeys("overview")} icon={ChartNoAxesColumn} />
           {orderedPins.length > 0 && <PinnedNavigationList key={`${companyId}:${userId}`} items={orderedPins} userId={userId} onReorder={pinnedNavigation.reorder} onUnpin={pinnedNavigation.toggle} />}
         </div>
         <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
           <FlyoutTrigger asChild><button type="button" aria-label="More workspace pages" className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring"><MoreHorizontal className="size-4 shrink-0" /><span>More</span></button></FlyoutTrigger>
           <FlyoutContent ref={moreContentRef} tabIndex={-1} onOpenAutoFocus={(event) => { event.preventDefault(); moreContentRef.current?.focus(); }} side={isMobile ? "bottom" : "right"} align="start" className="w-56 p-1" aria-label="More workspace pages">
-            {destinations.map(({ label, to, icon: Icon, group }, index) => <div key={to}>
+            {destinations.map(({ label, to, icon: Icon, group, shortcut }, index) => <div key={to}>
                 {index > 0 && destinations[index - 1]!.group !== group ? <div role="separator" className="my-1 border-t border-border" /> : null}
                 <div className="group/navigation-pin relative flex items-center rounded-sm transition-colors hover:bg-accent">
                   <Link to={to} onClick={() => { setMoreOpen(false); if (isMobile) setSidebarOpen(false); }} className="flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1.5 pr-10 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring">
                     <Icon className="size-4 shrink-0 text-muted-foreground" />{label}
+                    {shortcut && <Kbd reveal keys={navShortcutKeys(shortcut)} />}
                     {to === "/retros" && pendingRetros > 0 ? <span className="ml-auto whitespace-nowrap text-xs text-muted-foreground">{pendingRetros} to review</span> : null}
                   </Link>
                   <NavigationPinButton pinKey={to} label={label} pins={pinnedNavigation} className="absolute right-0.5 top-1/2 size-8 -translate-y-1/2 rounded-sm opacity-0 transition-opacity group-hover/navigation-pin:opacity-100 group-focus-within/navigation-pin:opacity-100 pointer-coarse:opacity-100" />

@@ -46,7 +46,7 @@ import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
-import { OPEN_SHORTCUTS_EVENT } from "../lib/nav-shortcuts";
+import { OPEN_SHORTCUTS_EVENT, resolveNavShortcutPath } from "../lib/nav-shortcuts";
 import { useCompanyPageMemory } from "../hooks/useCompanyPageMemory";
 import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
 import { useMobileVisualViewport } from "../hooks/useMobileVisualViewport";
@@ -342,6 +342,7 @@ export function Layout() {
     onShowShortcuts: () => setShortcutsOpen(true),
     onNavigateHistory: navigate,
     onGoToInbox: () => navigate("/inbox"),
+    onGoTo: (destination) => navigate(resolveNavShortcutPath(destination)),
   });
 
   // Swipe gesture to open/close sidebar on mobile

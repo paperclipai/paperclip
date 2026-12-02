@@ -4,6 +4,7 @@ import { SIDEBAR_SCROLL_RESET_STATE } from "../lib/navigation-scroll";
 import { cn } from "../lib/utils";
 import { useSidebar } from "../context/SidebarContext";
 import type { LucideIcon } from "lucide-react";
+import { Kbd } from "./Kbd";
 import { Badge } from "@/components/ui/badge";
 
 interface SidebarNavItemProps {
@@ -35,6 +36,7 @@ interface SidebarNavItemProps {
   trailing?: ReactNode;
   /** Rendered inside the right-aligned status cluster, before the live dot. */
   liveAccessory?: ReactNode;
+  shortcut?: readonly string[];
 }
 
 export function SidebarNavItem({
@@ -55,6 +57,7 @@ export function SidebarNavItem({
   active,
   trailing,
   liveAccessory,
+  shortcut,
 }: SidebarNavItemProps) {
   const { isMobile, setSidebarOpen } = useSidebar();
   const hasBadge = badge != null && badge > 0;
@@ -128,6 +131,7 @@ export function SidebarNavItem({
           {badge}
         </Badge>
       )}
+      {shortcut?.length ? <Kbd reveal keys={shortcut} className="ml-0" /> : null}
     </NavLink>
   );
 }

@@ -44,6 +44,9 @@ import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSh
 import { PluginSlotOutlet } from "@/plugins/slots";
 import { PluginLauncherOutlet } from "@/plugins/launchers";
 import { NotificationsBell } from "./NotificationsBell";
+import { commandMenuKeys, navShortcutKeys, QUICK_ADD_KEYS } from "@/lib/nav-shortcuts";
+import { Kbd } from "./Kbd";
+import { openCommandMenu } from "./SidebarRail";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu.production";
 
 export function Sidebar() {
@@ -107,7 +110,7 @@ export function Sidebar() {
   const conferenceRoomChatEnabled = experimentalSettings?.enableConferenceRoomChat === true;
   // Responsibilities (experimental) is its own row under the dashboard.
   const { enabled: showResponsibilities } = useResponsibilitiesEnabled();
-  const tasksItem = <SidebarNavItem to="/issues" label="Tasks" icon={CircleDot} />;
+  const tasksItem = <SidebarNavItem to="/issues" label="Tasks" icon={CircleDot} shortcut={navShortcutKeys("tasks")} />;
   // The classic dashboard.
   const dashboardItem = <SidebarNavItem to="/dashboard" label="Dashboard" icon={LayoutDashboard} liveCount={liveRunCount} />;
 
@@ -138,9 +141,14 @@ export function Sidebar() {
             className="flex items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:py-1 text-(length:--text-compact) font-medium text-foreground/80 hover:bg-accent/50 hover:text-foreground transition-colors"
           >
             <SquarePen className="h-4 w-4 shrink-0" />
-            <span className="truncate">New Task</span>
+            <span className="truncate">New task</span>
+            <Kbd reveal keys={QUICK_ADD_KEYS} />
           </button>
-          <SidebarNavItem to="/search" label="Search" icon={Search} />
+          <button type="button" onClick={openCommandMenu} className="flex items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:py-1 text-(length:--text-compact) font-medium text-foreground/80 hover:bg-accent/50 hover:text-foreground transition-colors">
+            <Search className="h-4 w-4 shrink-0" />
+            <span>Search</span>
+            <Kbd reveal keys={commandMenuKeys()} />
+          </button>
           {dashboardItem}
           {showResponsibilities ? (
             <SidebarNavItem to="/responsibilities" label="Responsibilities" icon={Compass} />
@@ -148,13 +156,14 @@ export function Sidebar() {
           <SidebarNavItem
             to="/inbox"
             label="Inbox"
+            shortcut={navShortcutKeys("inbox")}
             icon={Inbox}
             badge={inboxBadge.inbox}
             badgeLabel="unread"
             badgeTone={inboxBadge.failedRuns > 0 ? "danger" : "default"}
             alert={inboxBadge.failedRuns > 0}
           />
-          <SidebarNavItem to="/approvals" label="Approvals" icon={ShieldCheck} badge={pendingApprovals} badgeLabel="pending approvals" />
+          <SidebarNavItem to="/approvals" label="Approvals" icon={ShieldCheck} shortcut={navShortcutKeys("approvals")} badge={pendingApprovals} badgeLabel="pending approvals" />
           {showDecisions ? (
             <SidebarNavItem
               to="/decisions"
@@ -179,7 +188,7 @@ export function Sidebar() {
           {showCases ? (
             <SidebarNavItem to="/cases" label="Cases" icon={Layers} textBadge="beta" />
           ) : null}
-          <SidebarNavItem to="/routines" label="Loops" icon={Repeat} />
+          <SidebarNavItem to="/routines" label="Loops" icon={Repeat} shortcut={navShortcutKeys("loops")} />
           {showGoalsLink ? (
             <SidebarNavItem to="/goals" label="Goals" icon={Target} />
           ) : goalsLinkPending ? (
@@ -189,7 +198,7 @@ export function Sidebar() {
               aria-hidden="true"
             />
           ) : null}
-          <SidebarNavItem to="/artifacts" label="Files" icon={Package} />
+          <SidebarNavItem to="/artifacts" label="Files" icon={Package} shortcut={navShortcutKeys("files")} />
           <SidebarNavItem to="/ideas" label="Ideas" icon={Lightbulb} />
           <SidebarNavItem to="/skills" label="Skills" icon={Boxes} />
           {showWorkspacesLink ? (
@@ -197,7 +206,7 @@ export function Sidebar() {
           ) : null}
           {streamlined ? (
             <>
-              <SidebarNavItem to="/projects" label="Projects" icon={FolderOpen} />
+              <SidebarNavItem to="/projects" label="Projects" icon={FolderOpen} shortcut={navShortcutKeys("projects")} />
               <SidebarStarredProjects />
             </>
           ) : null}
@@ -229,7 +238,7 @@ export function Sidebar() {
           {/* One entry — /audit merged into the rich Activity feed (PAP-16302). */}
           <SidebarNavItem to="/activity" label="Activity" icon={History} />
           <SidebarNavItem to="/activity/commentary" label="Commentary" icon={History} />
-          <SidebarNavItem to="/company/settings" label="Settings" icon={Settings} />
+          <SidebarNavItem to="/company/settings" label="Settings" icon={Settings} shortcut={navShortcutKeys("settings")} />
         </SidebarSection>
 
         <PluginSlotOutlet

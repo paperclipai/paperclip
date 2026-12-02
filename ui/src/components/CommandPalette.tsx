@@ -1093,7 +1093,7 @@ function PaletteRow({ row, selected, onSelect }: { row: RankedEntry; selected: b
         </span>
       ) : null}
       {entry.hint ? <span className="shrink-0 text-xs text-(--rf-ink-3)">{entry.hint}</span> : null}
-      {entry.keys && entry.keys.length > 0 ? <Kbd keys={entry.keys} className="ml-0" /> : null}
+      {entry.keys && entry.keys.length > 0 ? <Kbd reveal keys={entry.keys} className="ml-0" /> : null}
     </CommandItem>
   );
 }

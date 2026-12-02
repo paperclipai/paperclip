@@ -66,6 +66,14 @@ control spacing tokens in `ui/src/index.css`. The control unit is 0.23rem,
 the base corner radius is 10px, and compact captions use 13px. Page layout
 spacing continues to use the standard grid.
 
+### Keyboard hints
+
+Reserve space for shortcut hints within labeled controls. Reveal them on hover
+or keyboard focus with the short opacity transition. On coarse pointers, hide
+the keycaps. With reduced motion, show them immediately. Icon-only controls use
+a tooltip. Instructional examples and the shortcut reference keep their keycaps
+visible.
+
 ## Mobile navigation and text fields
 
 The fixed bottom navigation uses an opaque surface so scrolling content cannot

@@ -1732,7 +1732,6 @@ export function TaskChatComposer({
                 Cancel
               </button>
             ) : null}
-            {creation && !mobile ? <Kbd keys={["⌘", "↵"]} className="ml-0" /> : null}
             {queueHintVisible ? (
               <span className="flex shrink-0 items-center gap-1 text-(length:--text-micro) text-muted-foreground" data-testid="task-chat-composer-steer-hint">
                 <Kbd keys={["↵"]} className="ml-0" /> steer

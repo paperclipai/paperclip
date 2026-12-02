@@ -219,7 +219,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
               <Plus className="size-3" />
             </span>
             <span className="min-w-0 flex-1 truncate text-left">New task</span>
-            <Kbd keys={QUICK_ADD_KEYS} className="ml-0 pointer-coarse:hidden" />
+            <Kbd reveal keys={QUICK_ADD_KEYS} className="ml-0" />
           </button>
           <button
             type="button"
@@ -228,7 +228,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
           >
             <Search className="h-4 w-4 shrink-0" />
             <span className="min-w-0 flex-1 truncate text-left">Search</span>
-            <Kbd keys={commandMenuKeys()} className="ml-0 pointer-coarse:hidden" />
+            <Kbd reveal keys={commandMenuKeys()} className="ml-0" />
           </button>
           {/* Your day: where you start, what needs you, what's on the list. */}
           {homeItem}

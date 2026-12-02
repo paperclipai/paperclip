@@ -27,7 +27,7 @@ export function HotkeyTooltip({
         className="flex items-center gap-2"
       >
         <span>{label}</span>
-        {keys && keys.length > 0 ? <Kbd keys={keys} className="ml-0" /> : null}
+        {keys && keys.length > 0 ? <Kbd keys={keys} className="ml-0 pointer-coarse:hidden" /> : null}
       </TooltipContent>
     </Tooltip>
   );

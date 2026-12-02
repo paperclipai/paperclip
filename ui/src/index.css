@@ -4,6 +4,25 @@
 @import "./rational.css";
 @plugin "@tailwindcss/typography";
 
+@layer components {
+  /* Keep the shortcut in the layout. The immediate control owns its reveal. */
+  .kbd-on-hover {
+    opacity: 0;
+    pointer-events: none;
+    transition-property: none;
+  }
+
+  :is(:hover, :focus-visible, label:focus-within, [data-highlighted], [cmdk-item][aria-selected="true"]) > .kbd-on-hover {
+    opacity: 1;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .kbd-on-hover {
+      transition: opacity var(--motion-shortcut-hint) var(--motion-ease-standard);
+    }
+  }
+}
+
 /* offline-recovery:start */
 .paperclip-offline {
   --offline-background: #171716;

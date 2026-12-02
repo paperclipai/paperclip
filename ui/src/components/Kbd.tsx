@@ -1,13 +1,13 @@
 import { cn } from "@/lib/utils";
 
 /**
- * A keyboard hint shown on a button or menu row, e.g. <Kbd keys={["G", "I"]} />.
+ * A keyboard hint shown on a button or menu row, e.g. <Kbd reveal keys={["G", "I"]} />.
  * Quiet by design: it labels the shortcut, it never competes with the label.
  */
-export function Kbd({ keys, className }: { keys: readonly string[] | string; className?: string }) {
+export function Kbd({ keys, reveal = false, className }: { keys: readonly string[] | string; reveal?: boolean; className?: string }) {
   const list = typeof keys === "string" ? [keys] : keys;
   return (
-    <span aria-hidden="true" className={cn("ml-auto inline-flex shrink-0 items-center gap-0.5", className)}>
+    <span aria-hidden="true" className={cn("ml-auto inline-flex shrink-0 items-center gap-0.5", reveal && "kbd-on-hover pointer-coarse:hidden", className)}>
       {list.map((key, index) => (
         <kbd
           key={`${key}-${index}`}
