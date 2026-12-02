@@ -100,8 +100,9 @@ const support = await getEmbeddedPostgresTestSupport();
     await expect(assertAgentsReadyForEnvironmentChange(db, other, bound, users)).rejects.toThrow("need setup first");
     await db.update(agents).set({ lifecycleState: "paused", status: "paused" }).where(eq(agents.id, id));
     await expect(assertAgentsReadyForEnvironmentChange(db, other, bound, users)).resolves.toBeUndefined();
+    // A selection outlives a move away from the plugin's environment, so a return still needs setup.
     await db.update(agents).set({ lifecycleState: "ready", status: "idle", lifecycleRequiredPluginIds: [boundPluginId] }).where(eq(agents.id, id));
-    await expect(assertAgentsReadyForEnvironmentChange(db, other, bound, users)).resolves.toBeUndefined();
+    await expect(assertAgentsReadyForEnvironmentChange(db, other, bound, users)).rejects.toThrow("need setup first");
     await db.update(agents).set({ lifecycleRequiredPluginIds: [] }).where(eq(agents.id, id));
     await expect(assertAgentsReadyForEnvironmentChange(db, bound, bound, users)).resolves.toBeUndefined();
     await expect(assertAgentsReadyForEnvironmentChange(db, bound, other, users)).resolves.toBeUndefined();
@@ -113,6 +114,13 @@ const support = await getEmbeddedPostgresTestSupport();
     await agent(null, { lifecycleRequiredPluginIds: [] });
     await expect(assertAgentsReadyForEnvironmentChange(db, other, bound, { inheritsDefault: true })).rejects.toThrow("need setup first");
     await expect(assertAgentsReadyForEnvironmentChange(db, other, bound, { environmentId: boundEnvironmentId, inheritsDefault: false })).resolves.toBeUndefined();
+  });
+
+  it("refuses an instance default that returns inheriting agents to another driver of their plugin", async () => {
+    const local = { driver: "local", config: {} };
+    const sibling = { driver: "plugin", config: { pluginKey: boundPluginId, driverKey: "isolated" } };
+    await agent(null, { lifecycleRequiredPluginIds: [boundPluginId] });
+    await expect(assertAgentsReadyForEnvironmentChange(db, local, sibling, { inheritsDefault: true })).rejects.toThrow("need setup first");
   });
 
   it("uses the instance default for an agent with no environment", async () => {

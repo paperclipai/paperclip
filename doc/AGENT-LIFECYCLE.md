@@ -220,11 +220,12 @@ required for the migration. Configuration and company access checks still run
 before the change; an unauthorized request cannot save the environment or pause
 the agent.
 
-Saving an environment or the instance default that gives such a plugin to `ready`
-or `verifying` agents without that selection returns a conflict. The same applies
-when the change keeps the plugin but changes its driver; then every `ready` or
-`verifying` agent on the environment needs setup. Pause those agents, save the
-change, and then resume them.
+Saving an environment or the instance default returns a conflict when `ready` or
+`verifying` agents use it and the change needs setup by the same rule: another
+plugin, another driver of the plugin, or a plugin environment after one that the
+plugin does not serve. A plugin selection does not exempt an agent, because the
+agent keeps the selection after it leaves the plugin's environment. Pause those
+agents, save the change, and then resume them.
 
 A connection test on such an environment runs only for the environment that the
 agent has saved. A test of another plugin or driver, before the agent is saved
