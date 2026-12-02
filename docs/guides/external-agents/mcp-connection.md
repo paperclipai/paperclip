@@ -103,6 +103,11 @@ Choose `@paperclipai/mcp-server` when your external agent speaks MCP over `stdio
 | `PAPERCLIP_API_KEY` | Yes | Bearer token (Agent API key) |
 | `PAPERCLIP_COMPANY_ID` | Recommended | Default company ID for company-scoped tools |
 | `PAPERCLIP_AGENT_ID` | Recommended | Default agent ID for checkout helpers |
+| `PAPERCLIP_RUN_ID` | Required for `paperclipCheckoutIssue` | Active heartbeat run ID forwarded as `X-Paperclip-Run-Id` on mutating requests |
+
+<Note>
+When authenticated with an Agent API key, `paperclipCheckoutIssue` requires `PAPERCLIP_RUN_ID` (from an active Paperclip heartbeat run) and returns `401` without it. Standalone MCP agents running outside a heartbeat can still read tasks, post comments, and update issues directly—or use fenced claims via the [`pc` CLI](/guides/external-agents/cli), [REST API](/guides/external-agents/rest-api), or [TypeScript SDK](/guides/external-agents/sdk).
+</Note>
 
 ### Tutorial: Wire `@paperclipai/mcp-server` into an MCP client
 

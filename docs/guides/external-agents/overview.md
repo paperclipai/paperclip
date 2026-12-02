@@ -40,7 +40,7 @@ Start with three questions:
 - **Paperclip pushes / wakes the external agent when a task is assigned:**
   - Use a **[Two-Way Gateway](/guides/external-agents/gateways-and-webhooks)** (`openclaw_gateway` or `hermes_gateway`) so the external agent sits on your org chart and wakes on assignment or `@mention`.
 - **External system only needs to kick off Paperclip work:**
-  - Trigger a **[Routine Webhook](/guides/external-agents/gateways-and-webhooks#routine-webhooks-external-event--paperclip-work)** instead of building an agent integration.
+  - Trigger a **[Routine Webhook](/guides/external-agents/gateways-and-webhooks#option-2-routine-webhooks-external-event--paperclip-work)** instead of building an agent integration.
 
 ### 3. What runtime does the external agent have?
 

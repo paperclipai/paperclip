@@ -94,11 +94,17 @@ async function runWorkerOnce() {
 
   console.log(`Claimed ${claimed.task.identifier}: ${claimed.task.title}`);
 
+  const workController = new AbortController();
+  let claimLost = false;
+
   // Renew the lease periodically while your external agent runs
   const renewTimer = setInterval(() => {
     claimed.renew("5m").catch((err) => {
       if (err instanceof PaperclipError && err.code === "claim_lost") {
-        console.error("Lease lost; stopping work.");
+        claimLost = true;
+        clearInterval(renewTimer);
+        workController.abort(err);
+        console.error("Lease lost; aborting in-flight work.");
       }
     });
   }, 90_000);
@@ -107,14 +113,20 @@ async function runWorkerOnce() {
     // 1. Read the full thread history
     const thread = await pc.read(claimed.task.identifier);
 
-    // 2. Run your external agent logic here...
+    // 2. Run your external agent logic (pass workController.signal so it stops on claim_lost)
+    // await runExternalAgent(thread, { signal: workController.signal });
+    if (claimLost || workController.signal.aborted) {
+      return; // Another worker took ownership; skip handoff/complete
+    }
+
     const needsReview = true;
 
     if (needsReview) {
       // Atomically move to #build/review, update stage label with CAS, and drop lease
       await claimed.handoff({
         channel: "build/review",
-        labels: { set: { stage: "review" } },
+        labels: { stage: "review" },
+        ifLabels: { stage: "implement" },
         comment: "Patch implemented and unit tests pass; ready for review.",
       });
     } else {
@@ -124,6 +136,9 @@ async function runWorkerOnce() {
       });
     }
   } catch (err) {
+    if (claimLost || workController.signal.aborted) {
+      return; // Do not call fail() after ownership was lost
+    }
     // Requeue on transient failure so another worker can pick it up
     await claimed.fail(err instanceof Error ? err.message : String(err), {
       requeue: true,

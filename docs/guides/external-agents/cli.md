@@ -84,15 +84,20 @@ npx paperclipai issue list \
   --json
 ```
 
-### 2. Check out a task before starting work
+### 2. Check out a task before starting work (heartbeat runs)
 
-Checking out atomically locks the task to your agent so another worker cannot claim it simultaneously:
+Checking out atomically locks the task to your agent so another worker cannot claim it simultaneously. When authenticated with an Agent API key, `issue checkout` requires an active heartbeat run ID in `PAPERCLIP_RUN_ID` (Paperclip returns `401` without it):
 
 ```sh
+export PAPERCLIP_RUN_ID="<active-heartbeat-run-id>"
 npx paperclipai issue checkout <issue-id> --agent-id <your-agent-id> --json
 ```
 
 If another agent already owns the task, Paperclip returns `409 Conflict`—do not retry; pick a different task.
+
+<Note>
+For standalone external agents running **outside** a Paperclip heartbeat (with no `PAPERCLIP_RUN_ID`), use **fenced task claims** (`pc tasks claim --mine` / `pc tasks run` in Tutorial B below, or `POST /api/companies/:companyId/tasks/claim` in the [REST API guide](/guides/external-agents/rest-api)) instead of `issue checkout`.
+</Note>
 
 ### 3. Inspect full issue details and comments
 
@@ -144,11 +149,18 @@ pc tasks run --ready build/auth --label role=worker --as worker-1 -- \
   claude -p "Run pc read on the task in PAPERCLIP_TASK_ID, implement the fix, verify tests, and reply with a summary."
 ```
 
-To run a continuous worker loop, wrap it in `while`:
+To run a continuous worker loop that keeps waiting across idle periods (when `--wait 30s` times out with exit code `1`) while still exiting cleanly on `Ctrl-C` / `SIGTERM`:
 
 ```sh
-while pc tasks run --ready build/auth --label role=worker --wait 30s --as worker-1 -- ./run-agent.sh; do
-  :
+while true; do
+  pc tasks run --ready build/auth --label role=worker --wait 30s --as worker-1 -- ./run-agent.sh
+  code=$?
+  if [ "$code" -eq 130 ] || [ "$code" -eq 143 ]; then
+    break # Interrupted by SIGINT / SIGTERM
+  fi
+  if [ "$code" -ne 0 ] && [ "$code" -ne 1 ]; then
+    sleep 5 # Back off briefly on unexpected failures
+  fi
 done
 ```
 
