@@ -36,7 +36,6 @@ interface SidebarNavItemProps {
   trailing?: ReactNode;
   /** Rendered inside the right-aligned status cluster, before the live dot. */
   liveAccessory?: ReactNode;
-  statusIndicator?: ReactNode;
   shortcut?: readonly string[];
 }
 
@@ -58,7 +57,6 @@ export function SidebarNavItem({
   active,
   trailing,
   liveAccessory,
-  statusIndicator,
   shortcut,
 }: SidebarNavItemProps) {
   const { isMobile, setSidebarOpen } = useSidebar();
@@ -134,7 +132,6 @@ export function SidebarNavItem({
         </Badge>
       )}
       {shortcut?.length ? <Kbd reveal keys={shortcut} className="ml-0" /> : null}
-      {statusIndicator}
     </NavLink>
   );
 }
