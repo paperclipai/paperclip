@@ -18,7 +18,9 @@ including persistent live-run probe errors or a long drain.
 
 The local worker uses the existing instance-admin CLI credential for
 `http://127.0.0.1:3200`. It closes admission with the task-drain API, waits for
-running executions and in-flight wakes to settle, checks persisted running rows
+running executions and in-flight wakes to settle. If only restartable
+preparations remain, admission stays open so Paperclip can recover them. The
+worker closes admission again, checks persisted running rows
 using the restart script, then sends SIGTERM to the verified server listener.
 It waits for the listener and CLI wrapper to exit before asking launchd to start
 the next release. It verifies both health endpoints, the exact build SHA, and

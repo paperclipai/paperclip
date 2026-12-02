@@ -65,6 +65,13 @@ if jq '.upgradeReadiness.activeRuns=1' <<< "$idle" | drain_is_empty; then
   echo "A persisted live run passed the task drain check" >&2
   exit 1
 fi
+restartable=$(jq '.upgradeReadiness.activeRuns=1 | .upgradeReadiness.handoff.restartableRuns=1' <<< "$idle")
+drain_needs_recovery <<< "$restartable"
+if drain_is_empty <<< "$restartable" ||
+   jq '.activeRuns=1 | .quiescent=false' <<< "$restartable" | drain_needs_recovery; then
+  echo "Preparation recovery accepted an unsafe drain state" >&2
+  exit 1
+fi
 echo "deploy queue drain response checks passed"
 
 # Use real macOS awk with deterministic pgrep and sleep responses.

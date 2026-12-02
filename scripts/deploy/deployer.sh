@@ -81,8 +81,20 @@ drain_is_empty() {
   ' >/dev/null 2>&1
 }
 
+drain_needs_recovery() {
+  # A preparation Paperclip marked restartable has yet to dispatch an agent.
+  # Its recovery worker needs ordinary admission open. Still require zero
+  # persisted runs and the database check before the eventual SIGTERM.
+  jq -e '
+    .quiescent == true and .activeRuns == 0 and .pendingWakes == 0 and
+    (.upgradeReadiness | .activeRuns > 0 and .truncated == false
+      and .pendingWakes == 0 and .handoff.unsavedWakes == 0
+      and .handoff.restartableRuns == .activeRuns)
+  ' >/dev/null 2>&1
+}
+
 wait_for_idle() {
-  local status last= remaining errors_since= waiting_since= error_alerted= wait_alerted=
+  local status last= remaining owned errors_since= waiting_since= error_alerted= wait_alerted=
   drain_pid=$listener
   # Recover a drain from an interrupted worker only on the same server and start time.
   if [[ -s "$queue/drain" ]]; then read -r drain_pid drain_started < "$queue/drain"; fi
@@ -105,21 +117,31 @@ wait_for_idle() {
     fi
     errors_since=
     error_alerted=
-    if ! jq -e --arg started "$drain_started" '.draining and .startedAt == $started and (.ownerId == null)' <<< "$status" >/dev/null; then
-      jq -e '.draining == false' <<< "$status" >/dev/null || block "another task drain is active"
+    owned=false
+    if jq -e --arg started "$drain_started" '.draining and .startedAt == $started and (.ownerId == null)' <<< "$status" >/dev/null; then
+      owned=true
+    elif ! jq -e '.draining == false' <<< "$status" >/dev/null; then
+      block "another task drain is active"
+    fi
+    if drain_needs_recovery <<< "$status"; then
+      if [[ "$owned" == true ]]; then
+        release_drain || block "could not release task drain for preparation recovery"
+      fi
+      remaining="Waiting for Paperclip to recover restartable preparations with admission open"
+    elif [[ "$owned" == false ]]; then
       status=$(drain_api -X POST -H 'Content-Type: application/json' -d '{"ttlMs":86400000}') ||
         block "could not close new run admission"
       drain_started=$(jq -er '.startedAt | strings' <<< "$status") || block "task drain returned no start time"
       store drain "$listener $drain_started"
       log "Closed run admission on PID $listener"
       continue
-    fi
-    if drain_is_empty <<< "$status"; then
+    elif drain_is_empty <<< "$status"; then
       log "Task drain has zero active runs and pending wakes"
       return
+    else
+      remaining="Waiting for $(jq -c '{activeRuns: .upgradeReadiness.activeRuns, pendingWakes, unsavedWakes: .upgradeReadiness.handoff.unsavedWakes}' <<< "$status")"
     fi
-    remaining=$(jq -c '{activeRuns: .upgradeReadiness.activeRuns, pendingWakes, unsavedWakes: .upgradeReadiness.handoff.unsavedWakes}' <<< "$status")
-    if [[ "$remaining" != "$last" ]]; then log "Waiting for $remaining"; last=$remaining; fi
+    if [[ "$remaining" != "$last" ]]; then log "$remaining"; last=$remaining; fi
     : "${waiting_since:=$SECONDS}"
     if [[ -z "$wait_alerted" ]] && (( SECONDS - waiting_since >= 3600 )); then
       alert "PPC has been waiting an hour for live runs and wake work to drain"
