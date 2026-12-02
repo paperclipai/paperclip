@@ -460,7 +460,7 @@ export function AgentProviderConnection({
               </p>
             ) : inlineLogin && (managedAccount?.preparingEnvironment || (needsHealth && health.isPending && !needsLogin) ||
                 (canUseLocalLogin && !needsLogin && !localLogin.error && localLogin.status !== "expired" && !localReady &&
-                  (localLogin.preparing || !localLogin.authorizationUrl))) ? (
+                  (adapterType === "grok_local" ? !localLogin.command : localLogin.preparing || !localLogin.authorizationUrl))) ? (
               <ProviderSubscriptionCard loading providerName={provider}
                 mode={adapterType === "claude_local" ? "submitted_code" : "displayed_code"}>
                 {null}
