@@ -1581,8 +1581,9 @@ export function agentRoutes(
     companyId: string,
     environmentId: string,
     options: { requireSetupTokenLoginProvider?: boolean; agentId?: string; adapterType?: string; selectComputer?: boolean },
+    start?: { workerManager?: PluginWorkerManager },
   ) {
-    const target = await resolveLoginEnvironmentTarget(db, { companyId, environmentId, ...options });
+    const target = await resolveLoginEnvironmentTarget(db, { companyId, environmentId, ...options }, start);
     // Gate the Claude setup-token login on the provider capability. Only a
     // sandbox provider that advertises the setup-token login capability
     // implements the setup-token pseudo-terminal methods. The setup-token start
@@ -1591,7 +1592,7 @@ export function agentRoutes(
     // reconciliation that rebinds the environment to an unsupported provider
     // still fails closed before the lease and the pseudo-terminal.
     if (options.requireSetupTokenLoginProvider) {
-      await assertSetupTokenLoginProviderCapability(environmentId);
+      await assertSetupTokenLoginProviderCapability(target.environment.id);
     }
     return target;
   }
@@ -3824,8 +3825,8 @@ export function agentRoutes(
           // runtime state before the provider lease.
           const target = await resolveSandboxLoginTarget(companyId, data.environmentId, {
             agentId: data.agentId, adapterType: data.adapterType, selectComputer: Boolean(data.aiConnection),
-          });
-          await assertDeviceLoginProviderCapability(data.environmentId, data.adapterType);
+          }, { workerManager: options.pluginWorkerManager });
+          await assertDeviceLoginProviderCapability(target.environment.id, data.adapterType);
           return target;
         },
       });
@@ -3842,7 +3843,7 @@ export function agentRoutes(
       try {
         result = await adapterLoginService.start({
           companyId,
-          environmentId: data.environmentId,
+          environmentId: target.environment.id,
           agentId: target.agentId,
           environmentDriver: target.environment.driver,
           adapterType: type,
@@ -7059,11 +7060,12 @@ export function agentRoutes(
           agentId: data.agentId,
           adapterType: data.adapterType,
           selectComputer: Boolean(data.aiConnection),
-        }),
+        }, { workerManager: options.pluginWorkerManager }),
     });
     if (!resolved) return;
     const { ownerUserId, data, target } = resolved;
-    const { environmentId, adapterType } = data;
+    const { adapterType } = data;
+    const environmentId = target.environment.id;
     if (req.actor.type === "agent" && !data.aiConnection) throw forbidden("Agent logins must save a managed AI account");
     if (data.aiConnection) {
       await assertAiConnectionCreateAccess(db, req, companyId, data.aiConnection);

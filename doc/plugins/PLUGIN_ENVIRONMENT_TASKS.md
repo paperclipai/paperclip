@@ -644,6 +644,16 @@ declare `supportsAgentlessLogin: true`. Core can then acquire a
 connection. The driver scopes the login and its cleanup to that allocation.
 `requiresAgent` continues to govern ordinary agent provisioning.
 
+A plugin can set an ordered `loginDriverPreference` array on its manifest.
+Use distinct keys of its own login-capable environment drivers. Starting a login
+on that plugin selects an active environment available to the company whose
+running driver supports the harness. Within one driver the requested environment
+wins, then environment ID breaks ties. Agentless drivers use no agent disk.
+Core skips computer targets without an eligible agent for the caller. An empty
+selection fails before login starts. Lease acquisition, credential readback,
+and cleanup use the selected environment; a provider failure never starts a
+second login. Task and workspace routing continue to use the task environment.
+
 ## Login allocations on an existing computer
 
 A login-capable environment driver can host authorization on a saved agent's

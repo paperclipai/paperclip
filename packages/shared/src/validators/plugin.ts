@@ -849,6 +849,7 @@ export const pluginManifestV1Schema = z.object({
   database: pluginDatabaseDeclarationSchema.optional(),
   apiRoutes: z.array(pluginApiRouteDeclarationSchema).optional(),
   environmentDrivers: z.array(pluginEnvironmentDriverDeclarationSchema).optional(),
+  loginDriverPreference: z.array(z.string()).min(1).max(64).optional(),
   agents: z.array(pluginManagedAgentDeclarationSchema).optional(),
   projects: z.array(pluginManagedProjectDeclarationSchema).optional(),
   routines: z.array(pluginManagedRoutineDeclarationSchema).optional(),
@@ -1200,6 +1201,14 @@ export const pluginManifestV1Schema = z.object({
         message: `Duplicate tool names: ${[...new Set(duplicates)].join(", ")}`,
         path: ["tools"],
       });
+    }
+  }
+
+  if (manifest.loginDriverPreference) {
+    const keys = new Set(manifest.environmentDrivers?.filter(driver => driver.kind === "environment_driver" && driver.supportsLoginPty).map(driver => driver.driverKey));
+    if (new Set(manifest.loginDriverPreference).size !== manifest.loginDriverPreference.length ||
+        manifest.loginDriverPreference.some(key => !keys.has(key))) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["loginDriverPreference"], message: "Login preferences must name distinct login-capable environment drivers declared by this plugin" });
     }
   }
 

@@ -1,5 +1,5 @@
-import { AI_CONNECTION_CAPABILITIES, adapterLoginCommandKey, environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
-import { useState, type ReactNode } from "react";
+import { AI_CONNECTION_CAPABILITIES, adapterLoginCommandKey, pluginLoginChoices, environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
+import { useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type AiProvider, type AiAuthMethod, type AiConnectionLoginIntent } from "@paperclipai/shared";
 import { AgentProviderConnection } from "@/components/new-agent/AgentProviderConnection";
@@ -83,16 +83,31 @@ function SubscriptionConnectionStep({ defaultAccountDialog, onOtherModels, advan
   }
   const subscriptionAdapter = AI_CONNECTION_CAPABILITIES[provider].methods.subscription?.adapters[0];
   const loginAdapter = subscriptionAdapter && adapterLoginCommandKey(subscriptionAdapter) ? subscriptionAdapter : undefined;
-  const loginEnvironments = (envs.data ?? []).filter((env) =>
-    env.status === "active" && (env.driver === "local" || (loginAdapter !== undefined && environmentSupportsLoginPty(env, caps.data, loginAdapter))),
-  );
-  // Signing in may use a different environment from later agent execution.
-  // Prefer a supported login environment without changing any agent routing.
-  if (!forced.forced && !suppliedEnvironmentId && !chosenEnvironment &&
-      !loginEnvironments.some((env) => env.id === environmentId)) {
-    environmentId = loginEnvironments[0]?.id ?? null;
+  const { catalog, choices, loginEnvironments } = useMemo(() => {
+    const rows = envs.data ?? [];
+    const catalog = new Map(rows.map(env => [env.id, env]));
+    const choices = new Map(Object.entries(caps.data?.pluginLoginTargets ?? {}).map(([plugin, targets]) =>
+      [plugin, pluginLoginChoices(targets, loginAdapter ?? "",
+        { ownEnvironmentId: loginAgentId ? suppliedEnvironmentId ?? settings.data?.defaultEnvironmentId : null })]));
+    const loginEnvironments = rows.filter(env => {
+      if (env.status !== "active") return false;
+      if (env.driver === "local") return true;
+      const key = env.driver === "plugin" && (env.pluginDriver ?? env.config).pluginKey;
+      const preferred = typeof key === "string" ? choices.get(key) : undefined;
+      return Boolean(loginAdapter && (!preferred || preferred.has(env.id)) && environmentSupportsLoginPty(env, caps.data, loginAdapter));
+    });
+    return { catalog, choices, loginEnvironments };
+  }, [envs.data, caps.data, loginAdapter, loginAgentId, suppliedEnvironmentId, settings.data?.defaultEnvironmentId]);
+  const requestedEnvironment = catalog.get(environmentId ?? "");
+  const key = requestedEnvironment?.driver === "plugin" && (requestedEnvironment.pluginDriver ?? requestedEnvironment.config).pluginKey;
+  const preferred = loginAdapter && typeof key === "string" ? choices.get(key) : undefined;
+  let environment = preferred && !preferred.has(environmentId ?? "")
+    ? catalog.get(preferred.values().next().value ?? "") : requestedEnvironment;
+  if (!forced.forced && !suppliedEnvironmentId && !chosenEnvironment && environment?.id === requestedEnvironment?.id &&
+      !loginEnvironments.some(env => env.id === environmentId)) {
+    environment = loginEnvironments[0];
   }
-  const environment = envs.data?.find((env) => env.id === environmentId);
+  environmentId = environment?.id ?? null;
   const canLogin = loginAdapter !== undefined && environmentSupportsLoginPty(environment, caps.data, loginAdapter);
   const loading = [envs, caps, settings, experimental, general].some((query) => query.isPending) || (provider === "google" && health.isPending) || views.some((view) => view.kind === "reconnecting");
   const loadError = views.find((view) => view.kind === "error");
@@ -108,13 +123,13 @@ function SubscriptionConnectionStep({ defaultAccountDialog, onOtherModels, advan
     {loadError ? <QueryErrorState size="inline" error={loadError.error} action="prepare sign-in" onRetry={loadError.retry} retrying={loadError.isFetching} />
       : environmentError && !loading ? <p role="alert" className="text-sm text-destructive">{environmentError}</p> : null}
     {loading && !dialogFields ? <p role="status" className="text-sm text-muted-foreground">Preparing sign-in…</p> : <AgentProviderConnection
-      key={environmentId ?? "local"}
+      key={JSON.stringify([companyId, provider, connectionId, requestedEnvironment?.id])}
       companyId={companyId}
       adapterType={provider === "google" ? "antigravity_runtime" : provider === "anthropic" ? "claude_local" : provider === "xai" ? "grok_local" : "codex_local"}
       environmentId={environmentId}
       canLogin={!loading && canLogin}
       requiresAgent={environmentLoginRequiresAgent(environment, caps.data)}
-      agentId={environmentId === (suppliedEnvironmentId ?? settings.data?.defaultEnvironmentId) ? loginAgentId : undefined}
+      agentId={environmentLoginRequiresAgent(environment, caps.data) && environmentId === (suppliedEnvironmentId ?? settings.data?.defaultEnvironmentId) ? loginAgentId : undefined}
       localEnvironment={!loading && environment?.driver === "local"}
       onBack={onCancel}
       onConnected={() => {}}

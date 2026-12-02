@@ -30,10 +30,10 @@ import type {
   Agent,
   EnvBinding,
 } from "@paperclipai/shared";
-import { ADAPTER_AUTH_MISSING_CHECK_CODE, environmentLoginRequiresAgent, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
+import { ADAPTER_AUTH_MISSING_CHECK_CODE, preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { agentsApi } from "@/api/agents";
-import { useAgentComputerLogin } from "@/lib/agent-computer-login";
+import { agentComputerHostsLogin, useAgentComputerLogin } from "@/lib/agent-computer-login";
 import { ApiError } from "@/api/client";
 import { adaptersApi } from "@/api/adapters";
 import { environmentsApi } from "@/api/environments";
@@ -371,12 +371,17 @@ function Setup({
       && transition.environmentId === environmentId && transition.runner === defaultRunner) return;
     resetTest();
   }, [companyId, environmentId, runner === "auto" ? defaultRunner : undefined]);
-  const loginOnComputer = environmentLoginRequiresAgent(environment, caps.data);
-  const canLogin = environmentSupportsLoginPty(environment, caps.data, connectionAdapter ?? adapterType);
+  const ownLoginComputerReady = created && !environmentSaving &&
+    agentComputerHostsLogin(created, environmentId, settings.data?.defaultEnvironmentId ?? null);
+  const loginHostId = preferredLoginEnvironmentId(environment, connectionAdapter ?? adapterType, caps.data?.pluginLoginTargets,
+    { ownEnvironmentId: ownLoginComputerReady ? environmentId : null });
+  const loginHost = envs.data?.find(env => env.id === loginHostId);
+  const loginOnComputer = environmentLoginRequiresAgent(loginHost, caps.data);
+  const canLogin = environmentSupportsLoginPty(loginHost, caps.data, connectionAdapter ?? adapterType);
   const loginComputer = useAgentComputerLogin({
-    required: loginOnComputer,
+    required: loginOnComputer && loginHostId === environmentId,
     agent: created,
-    environmentId,
+    environmentId: loginHostId,
     instanceDefaultEnvironmentId: settings.data?.defaultEnvironmentId ?? null,
     settled: !environmentSaving,
     holdKey: connectionAdapter ?? adapterType,
@@ -1072,10 +1077,10 @@ function Setup({
                       />
                     </div>
                     {connectionSettingsReady ? <fieldset disabled={!ready} className="contents"><AgentProviderConnection
-                      key={environmentId ?? "local"}
+                      key={JSON.stringify([companyId, connectionAdapter, environmentId])}
                       companyId={companyId}
                       adapterType={connectionAdapter}
-                      environmentId={environmentId}
+                      environmentId={loginHostId}
                       canLogin={canLogin}
                       requiresAgent={loginOnComputer}
                       agentId={loginOnComputer && loginComputer.ownComputer ? created?.id : undefined}

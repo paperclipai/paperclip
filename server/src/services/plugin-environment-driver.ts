@@ -212,6 +212,7 @@ export interface ReadyPluginEnvironmentDriver {
   supportedAdapters?: string[];
   loginAdapters: string[];
   supportsAgentlessLogin?: boolean;
+  loginDriverPreference?: string[];
   supportsInteractiveSetup?: PluginEnvironmentDriverDeclaration["supportsInteractiveSetup"];
   interactiveSetupConnectionTypes?: PluginEnvironmentDriverDeclaration["interactiveSetupConnectionTypes"];
   supportsTemplateCapture?: PluginEnvironmentDriverDeclaration["supportsTemplateCapture"];
@@ -473,6 +474,7 @@ export async function listReadyPluginEnvironmentDrivers(input: {
           supportsTemplateDelete: driver.supportsTemplateDelete,
           supportsLoginPty: driver.kind === "environment_driver" ? pluginSupportsLoginPty(driver, [...workerMethods]) : sandboxProviderSupportsLoginPty(driver),
           ...(driver.supportsAgentlessLogin ? { supportsAgentlessLogin: true } : {}),
+          ...(plugin.manifestJson.loginDriverPreference ? { loginDriverPreference: plugin.manifestJson.loginDriverPreference } : {}),
           ...supportedAdapterFields(plugin.pluginKey, driver, [...workerMethods]),
         })),
     );
