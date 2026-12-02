@@ -4,7 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { afterEach, describe, expect, it } from "vitest";
-import { ensureLinuxSharedLibraryAliases, prepareEmbeddedPostgresNativeRuntime } from "./embedded-postgres-native.js";
+import {
+  ensureLinuxSharedLibraryAliases,
+  prepareEmbeddedPostgresNativeRuntime,
+  resolveEmbeddedPostgresNativeRoot,
+} from "./embedded-postgres-native.js";
 
 const require = createRequire(import.meta.url);
 
@@ -43,6 +47,37 @@ describe("embedded Postgres native runtime", () => {
 
     expect(second).toEqual([]);
     expect(fs.readlinkSync(path.join(tempDir, "libicuuc.so.60"))).toBe("libicuuc.so.60.2");
+  });
+
+  it("finds the native package when it sits next to embedded-postgres", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-embedded-pg-root-"));
+    tempDirs.push(tempDir);
+    const packageRoot = path.join(tempDir, "node_modules", "embedded-postgres");
+    const nativeRoot = path.join(tempDir, "node_modules", "@embedded-postgres", "linux-x64");
+    fs.mkdirSync(packageRoot, { recursive: true });
+    fs.mkdirSync(path.join(nativeRoot, "native", "lib"), { recursive: true });
+
+    expect(await resolveEmbeddedPostgresNativeRoot(packageRoot, "linux-x64")).toBe(nativeRoot);
+  });
+
+  it("finds a hoisted native package when npm nests embedded-postgres under @paperclipai/db", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-embedded-pg-root-"));
+    tempDirs.push(tempDir);
+    const packageRoot = path.join(tempDir, "node_modules", "@paperclipai", "db", "node_modules", "embedded-postgres");
+    const nativeRoot = path.join(tempDir, "node_modules", "@embedded-postgres", "linux-x64");
+    fs.mkdirSync(packageRoot, { recursive: true });
+    fs.mkdirSync(path.join(nativeRoot, "native", "lib"), { recursive: true });
+
+    expect(await resolveEmbeddedPostgresNativeRoot(packageRoot, "linux-x64")).toBe(nativeRoot);
+  });
+
+  it("returns null when no native package exists", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-embedded-pg-root-"));
+    tempDirs.push(tempDir);
+    const packageRoot = path.join(tempDir, "node_modules", "embedded-postgres");
+    fs.mkdirSync(packageRoot, { recursive: true });
+
+    expect(await resolveEmbeddedPostgresNativeRoot(packageRoot, "linux-x64")).toBeNull();
   });
 
   it("keeps the child process API untouched while preparing the runtime", async () => {
