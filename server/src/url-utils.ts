@@ -39,11 +39,6 @@ export function rewriteUrlPort(rawUrl: string | undefined, port: number): string
  * :8443) must survive untouched: rewriting its port to the internal listen port
  * yields an unreachable URL (scheme/port mismatch) that then propagates to spawned
  * agents as a dead PAPERCLIP_API_URL. (BRO-1558)
- *
- * If `expectedPort` is provided, the URL's port is only rewritten if it currently
- * matches `expectedPort`. This ensures that explicit port-mapped setups (e.g. Docker
- * mapping host port 3300 -> container port 3100) are not overwritten with the internal
- * listen port.
  */
 export function rewriteLoopbackUrlPort(
   rawUrl: string | undefined,
