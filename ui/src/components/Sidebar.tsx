@@ -3,6 +3,7 @@ import { isWaitingToStart } from "../lib/agent-queue-wait";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import {
   Inbox,
+  BookOpen,
   ShieldCheck,
   ListChecks,
   CircleCheck,
@@ -276,6 +277,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
             </>
           ) : null}
           <SidebarNavItem to="/routines" label="Loops" icon={Repeat} shortcut={navShortcutKeys("loops")} />
+          <SidebarNavItem to="/wiki" label="Wiki" icon={BookOpen} />
           <SidebarNavItem to="/artifacts" label="Files" icon={Package} shortcut={navShortcutKeys("files")} />
           <SidebarNavItem to="/ideas" label="Ideas" icon={Lightbulb} />
           {showCases ? (

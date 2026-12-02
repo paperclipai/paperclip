@@ -364,6 +364,8 @@ const NATIVE_RUN_SPAN_NAMES = new Set([
   "runner.transport.selected",
   "runner.turn.submit",
   "task.prepare",
+  "runtime_context.source",
+  "native.controller.process_start_receipt",
   "task.run",
   "task.provider_session",
   "task.run.measured",

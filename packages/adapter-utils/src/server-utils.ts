@@ -4388,6 +4388,8 @@ export const PAPERCLIP_FEEDBACK_SKILL_KEYS = [
   "paperclipai/paperclip/suggestion-box",
 ] as const;
 
+const CODEX_CLOUD_SKILL_KEY = "paperclipai/paperclip/codex-cloud";
+
 /**
  * Native Paperclip Runner sessions receive the control-plane contract through
  * PRP, so carrying the legacy operational skill into their stored preference
@@ -4444,6 +4446,7 @@ export function normalizePaperclipRunnerAdapterConfig(
 export function resolveLegacyPaperclipDesiredSkillNames(
   config: Record<string, unknown>,
   availableEntries: Array<{ key: string; runtimeName?: string | null }>,
+  adapterType?: string,
 ): string[] {
   const desiredSkills = resolvePaperclipDesiredSkillNames(
     config,
@@ -4453,13 +4456,13 @@ export function resolveLegacyPaperclipDesiredSkillNames(
     (entry) =>
       entry.key.trim().toLowerCase() === PAPERCLIP_OPERATIONAL_SKILL_KEY,
   );
-  if (!operationalEntry) return desiredSkills;
-
-  const feedbackEntries = PAPERCLIP_FEEDBACK_SKILL_KEYS.flatMap((key) => {
+  const defaultKeys: string[] = operationalEntry ? [...PAPERCLIP_FEEDBACK_SKILL_KEYS] : [];
+  if (adapterType === "claude_local") defaultKeys.push(CODEX_CLOUD_SKILL_KEY);
+  const defaults = defaultKeys.flatMap((key) => {
     const entry = availableEntries.find((candidate) => candidate.key.trim().toLowerCase() === key);
     return entry ? [entry.key] : [];
   });
-  return Array.from(new Set([operationalEntry.key, ...feedbackEntries, ...desiredSkills]));
+  return Array.from(new Set([...(operationalEntry ? [operationalEntry.key] : []), ...defaults, ...desiredSkills]));
 }
 
 export function writePaperclipSkillSyncPreference(

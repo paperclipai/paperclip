@@ -303,6 +303,9 @@ export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promis
   return withDatabaseOperation(phase, async () => {
     const owned = ownership.getStore();
     if (!owned || owned.ended) return work();
+    if (phase === "runtime_context.skills") {
+      try { noteRunStartupStep(owned.runId, phase); } catch { /* Status display never fails the work. */ }
+    }
     const count = owned.details.get(phase) ?? 0;
     if (count >= 16) return work();
     owned.details.set(phase, count + 1);

@@ -1,13 +1,16 @@
 import {
   chmod,
+  link,
   lstat,
   mkdtemp,
   mkdir,
   readFile,
   readdir,
+  readlink,
   rm,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -27,6 +30,7 @@ import {
 import { createRunnerdCodexAppServerArgs } from "../live/runner-provider-launch.js";
 import {
   materializeNativeRuntimeSkills,
+  releaseMaterializedNativeRuntimeSkills,
   prepareIsolatedCodexRecoveryHome,
   prepareIsolatedCodexHome,
 } from "./runtime-context-materializer.js";
@@ -95,6 +99,98 @@ function context(
 }
 
 describe("runtime context materialization", () => {
+  it("reuses a sealed set, preserves hardlinked modes, and releases only the launch link", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-skill-set-"));
+    roots.push(root);
+    const bundle = join(root, "bundles", "0".repeat(64));
+    await mkdir(bundle, { recursive: true });
+    const source = join(bundle, "SKILL.md");
+    await writeFile(source, "# Assigned", { mode: 0o444 });
+    const selected = context(bundle, root, "company/assigned");
+    const first = join(root, "first", "skills");
+    let ctimeAfterLink: bigint | undefined;
+    await materializeNativeRuntimeSkills(selected, first, {
+      reuseSkillSet: true,
+      linkFile: async (from, to) => {
+        await link(from, to);
+        ctimeAfterLink = (await stat(from, { bigint: true })).ctimeNs;
+      },
+    });
+    const set = await readlink(first);
+    const firstFile = join(first, "company", "assigned", "SKILL.md");
+    const linked = await stat(source, { bigint: true });
+    expect((await stat(firstFile, { bigint: true })).ino).toBe(linked.ino);
+    expect(linked.mode & 0o777n).toBe(0o444n);
+    expect(linked.ctimeNs).toBe(ctimeAfterLink);
+    expect((await stat(set)).mode & 0o777).toBe(0o555);
+
+    const second = join(root, "second", "skills");
+    await materializeNativeRuntimeSkills(selected, second, {
+      reuseSkillSet: true,
+      linkFile: async () => { throw new Error("warm reuse must not link bundle files"); },
+    });
+    expect(await readlink(second)).toBe(set);
+    await releaseMaterializedNativeRuntimeSkills(first);
+    await expect(lstat(first)).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await stat(source, { bigint: true })).ctimeNs).toBe(linked.ctimeNs);
+    expect(await readFile(join(second, "company", "assigned", "SKILL.md"), "utf8")).toBe("# Assigned");
+
+    const changed = structuredClone(selected);
+    const nextBundle = join(root, "bundles", "1".repeat(64));
+    await mkdir(nextBundle);
+    await writeFile(join(nextBundle, "SKILL.md"), "# Updated", { mode: 0o444 });
+    Object.assign(changed.skills[0]!.bundle, { rootPath: nextBundle, digest: "1".repeat(64) });
+    const third = join(root, "third", "skills");
+    await materializeNativeRuntimeSkills(changed, third, { reuseSkillSet: true });
+    expect(await readlink(third)).not.toBe(set);
+    expect(await readFile(join(third, "company", "assigned", "SKILL.md"), "utf8")).toBe("# Updated");
+  });
+
+  it("prunes old unpinned sets while keeping a set used by another launch", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-skill-set-prune-"));
+    roots.push(root);
+    const bundles = join(root, "bundles");
+    async function stage(digit: string) {
+      const bundle = join(bundles, digit.repeat(64));
+      await mkdir(bundle, { recursive: true });
+      await writeFile(join(bundle, "SKILL.md"), digit, { mode: 0o444 });
+      const selected = context(bundle, root);
+      selected.skills[0]!.bundle.digest = digit.repeat(64);
+      const home = join(root, `home-${digit}`, "skills");
+      await materializeNativeRuntimeSkills(selected, home, { reuseSkillSet: true });
+      return { home, set: await readlink(home) };
+    }
+
+    const old = await stage("0");
+    const pinned = await stage("1");
+    await releaseMaterializedNativeRuntimeSkills(old.home);
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    for (const { set } of [old, pinned]) await utimes(join(set, ".paperclip-skill-set.json"), eightDaysAgo, eightDaysAgo);
+
+    await stage("2");
+    await expect(lstat(old.set)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(join(pinned.home, "assigned", "SKILL.md"), "utf8")).toBe("1");
+  });
+
+  it.each(["EXDEV", "EPERM", "ENOTSUP"])("copies a bundle file when link reports %s", async (code) => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-skill-set-copy-"));
+    roots.push(root);
+    const bundle = join(root, "bundles", "0".repeat(64));
+    await mkdir(bundle, { recursive: true });
+    const source = join(bundle, "SKILL.md");
+    await writeFile(source, "# Copy", { mode: 0o555 });
+    const home = join(root, "codex-home", "skills");
+    await materializeNativeRuntimeSkills(context(bundle, root), home, {
+      reuseSkillSet: true,
+      linkFile: async () => { throw Object.assign(new Error("link unavailable"), { code }); },
+    });
+    expect((await lstat(home)).isSymbolicLink()).toBe(true);
+    const staged = join(home, "assigned", "SKILL.md");
+    expect(await readFile(staged, "utf8")).toBe("# Copy");
+    expect((await stat(staged)).ino).not.toBe((await stat(source)).ino);
+    expect((await stat(staged)).mode & 0o777).toBe(0o555);
+  });
+
   it("restores the legacy working-copy contract without changing its digest or adding new fields", () => {
     const old = context("/skills", "/instructions");
     old.instructions.workingCopy = { rootPath: "/old-run/copy", entryPath: "AGENTS.md" };

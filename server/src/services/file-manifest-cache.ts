@@ -7,8 +7,10 @@ export type FileManifestEntry = { path: string; size: number; sha256: string; ex
 // Cache only identities/digests, not file contents. ctime prevents an ordinary
 // writer from hiding a modification by restoring mtime. Every use still checks
 // paths, file types, count and mode; changed files are hashed again.
-const verifiedFiles = new Map<string, { signature: string; digest: string }>();
-const MAX_VERIFIED_FILES = 128_000;
+// One bounded identity key and one stat/digest string per inode. No paths,
+// file handles, or buffers are retained. Renames need no cache relocation.
+const verifiedFiles = new Map<string, string>();
+const MAX_VERIFIED_FILES = 1_200_000;
 let activeFileIo = 0;
 const waitingFileIo: Array<() => void> = [];
 async function withFileIo<T>(action: () => Promise<T>): Promise<T> {
@@ -17,16 +19,10 @@ async function withFileIo<T>(action: () => Promise<T>): Promise<T> {
   try { return await action(); }
   finally { const next = waitingFileIo.shift(); if (next) next(); else activeFileIo--; }
 }
-/** Rename preserves file identities; carry verification forward to avoid
- * re-reading every byte on the first warm turn after a cold materialization. */
-export function relocateFileManifestVerification(from: string, to: string, files: readonly FileManifestEntry[]) {
-  for (const file of files) {
-    const source = path.join(from, file.path);
-    const verified = verifiedFiles.get(source);
-    verifiedFiles.delete(source);
-    if (verified) verifiedFiles.set(path.join(to, file.path), verified);
-  }
-}
+/** Kept for callers publishing an already-verified staging directory. The
+ * same inodes remain cached after rename, so there are no keys to move. */
+export function relocateFileManifestVerification(_from: string, _to: string, _files: readonly FileManifestEntry[]): void {}
+
 export async function verifyFileManifest(directory: string, files: readonly FileManifestEntry[]): Promise<boolean> {
   return await inspectFileManifest(directory, files) === "verified";
 }
@@ -35,7 +31,7 @@ export async function verifyFileManifest(directory: string, files: readonly File
  * directory or a listed file is gone, "changed" for any other difference. */
 export async function inspectFileManifest(directory: string, files: readonly FileManifestEntry[]): Promise<"verified" | "missing" | "changed"> {
   const expected = new Map(files.map(file => [file.path, file]));
-  const seen = new Set<string>();
+  let seen = 0;
   async function walk(relative: string): Promise<boolean> {
     const root = path.join(directory, relative);
     const rootStat = await fs.lstat(root);
@@ -47,26 +43,33 @@ export async function inspectFileManifest(directory: string, files: readonly Fil
         if (entry.isDirectory()) return walk(name);
         const file = expected.get(name);
         if (!file || !entry.isFile()) return false;
-        seen.add(name);
+        seen++;
         return withFileIo(async () => {
           const target = path.join(directory, name);
           const stat = await fs.lstat(target, { bigint: true });
           if (!stat.isFile() || stat.size !== BigInt(file.size) || Boolean(stat.mode & 0o111n) !== file.executable
             || (file.mode !== undefined && Number(stat.mode & 0o555n) !== file.mode)) return false;
-          const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.mode}`;
-          const previous = verifiedFiles.get(target);
-          if (previous?.signature === signature && previous.digest === file.sha256) return true;
+          const identity = `${stat.dev}:${stat.ino}`;
+          const signature = `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.mode}:${file.sha256}`;
+          if (verifiedFiles.get(identity) === signature) {
+            verifiedFiles.delete(identity);
+            verifiedFiles.set(identity, signature);
+            return true;
+          }
           const handle = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW);
           try {
             const before = await handle.stat({ bigint: true });
-            if (before.ino !== stat.ino || before.ctimeNs !== stat.ctimeNs) return false;
+            if (!before.isFile() || before.dev !== stat.dev || before.ino !== stat.ino
+              || before.size !== stat.size || before.mode !== stat.mode
+              || before.ctimeNs !== stat.ctimeNs || before.mtimeNs !== stat.mtimeNs) return false;
             const hash = createHash("sha256");
             for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk);
             if (hash.digest("hex") !== file.sha256) return false;
             const after = await handle.stat({ bigint: true });
             if (after.ctimeNs !== before.ctimeNs || after.mtimeNs !== before.mtimeNs) return false;
+            verifiedFiles.delete(identity);
             if (verifiedFiles.size >= MAX_VERIFIED_FILES) verifiedFiles.delete(verifiedFiles.keys().next().value!);
-            verifiedFiles.set(target, { signature, digest: file.sha256 });
+            verifiedFiles.set(identity, signature);
             return true;
           } finally { await handle.close(); }
         });
@@ -77,7 +80,7 @@ export async function inspectFileManifest(directory: string, files: readonly Fil
   }
   try {
     if (!await walk("")) return "changed";
-    return seen.size === expected.size ? "verified" : "missing";
+    return seen === expected.size ? "verified" : "missing";
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code ?? "";
     if (["ENOENT", "ENOTDIR"].includes(code)) return "missing";

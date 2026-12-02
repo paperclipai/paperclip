@@ -6,6 +6,7 @@ export const RUN_STARTUP_STAGE_LABELS: Readonly<Record<RunStartupStage, string>>
   getting_ready: "Getting ready",
   starting_environment: "Waking up",
   preparing_workspace: "Preparing workspace",
+  loading_skills: "Loading skills",
   restoring_session: "Restoring session",
   connecting_tools: "Connecting tools",
   starting_agent: "Starting agent",

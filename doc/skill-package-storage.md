@@ -344,3 +344,12 @@ lock. Support inspection reads the requested stored version without Git recovery
 Package preparation renews a 24-hour publication grace. Publication and retirement
 lock the same package row and recheck its receipt/current references before commit;
 a prepared receipt retired before publication cannot silently become current.
+
+Local isolated Codex launches can share a sealed skill set under
+`runtime-context-assets/skill-sets`. The key covers the sorted runtime names
+and bundle digests. The marker also records bundle-root identities so a repaired
+bundle invalidates any set with links to the replaced files. Each launch pins
+its set until its skills home is released or removed. Building a set prunes
+unused sets older than seven days and evicts the oldest unpinned sets above
+32. Set `PAPERCLIP_SKILL_SET_REUSE=0` to use private copies for local launches.
+Remote launches use private copies.
