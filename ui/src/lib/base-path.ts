@@ -28,6 +28,15 @@ function carriesBasePath(pathname: string, basePath: string): boolean {
   return rest === "" || rest.startsWith("/");
 }
 
+export function withoutBasePath(url: string, basePath: string): string {
+  if (basePath === "" || !url.startsWith(basePath)) return url;
+  const rest = url.slice(basePath.length);
+  if (rest === "") return "/";
+  if (rest.startsWith("/")) return rest;
+  if (rest.startsWith("?") || rest.startsWith("#")) return `/${rest}`;
+  return url;
+}
+
 export function withBasePath(url: string, basePath: string): string {
   if (basePath === "") return url;
   if (!url.startsWith("/") || url.startsWith("//")) return url;

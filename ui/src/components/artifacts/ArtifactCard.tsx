@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { type SyntheticEvent, useEffect, useRef, useState } from "react";
 import { Download, ExternalLink, Paperclip, Play } from "lucide-react";
 import type { CompanyArtifact } from "@/api/artifacts";
@@ -43,7 +45,7 @@ function ImagePreview({ artifact }: { artifact: PreviewArtifact }) {
   return (
     <PreviewFrame>
       <img
-        src={artifact.contentPath}
+        src={withBasePath(artifact.contentPath, appBasePath)}
         alt={artifact.title}
         loading="lazy"
         className="h-full w-full object-cover"
@@ -114,7 +116,7 @@ function VideoPreview({ artifact }: { artifact: PreviewArtifact }) {
   return (
     <PreviewFrame className="bg-black">
       <video
-        src={artifact.contentPath}
+        src={withBasePath(artifact.contentPath, appBasePath)}
         preload="metadata"
         muted
         playsInline
@@ -185,7 +187,7 @@ function SecondaryAction({
 }) {
   return (
     <a
-      href={href}
+      href={withBasePath(href, appBasePath)}
       {...(download ? { download: "" } : { target: "_blank", rel: "noreferrer" })}
       title={title}
       aria-label={title}

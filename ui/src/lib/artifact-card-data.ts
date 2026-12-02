@@ -25,7 +25,13 @@ export function artifactNumber(
 }
 
 import { appBasePath } from "./base-path-boot";
-import { withBasePath } from "./base-path";
+import { withBasePath, withoutBasePath } from "./base-path";
+
+const LOCAL_ATTACHMENT_CONTENT = /^\/api\/attachments\/[a-zA-Z0-9-]+\/content$/;
+
+export function isLocalAttachmentContentPath(value: string, basePath: string = appBasePath): boolean {
+  return LOCAL_ATTACHMENT_CONTENT.test(withoutBasePath(value, basePath));
+}
 
 export function artifactUrl(value: string | null | undefined): string {
   if (!value || /[\u0000-\u0020\\]/.test(value)) return "";
@@ -37,7 +43,7 @@ export function artifactUrl(value: string | null | undefined): string {
 
 /** Optional link thumbnails and video posters must not contact producer-chosen hosts. */
 export function artifactPreviewUrl(value: string): string {
-  return /^\/api\/attachments\/[a-zA-Z0-9-]+\/content$/.test(value)
+  return isLocalAttachmentContentPath(value)
     ? withBasePath(value, appBasePath)
     : "";
 }
@@ -122,7 +128,7 @@ export async function loadArtifactCsv(
   contentPath: string,
   signal?: AbortSignal,
 ) {
-  if (!/^\/api\/attachments\/[a-zA-Z0-9-]+\/content$/.test(contentPath))
+  if (!isLocalAttachmentContentPath(contentPath))
     throw new Error(
       "CSV preview is unavailable. Download the file to view it.",
     );

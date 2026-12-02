@@ -2,7 +2,7 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { installBasePathFetch, readBasePath, withBasePath } from "./base-path";
+import { installBasePathFetch, readBasePath, withBasePath, withoutBasePath } from "./base-path";
 
 function setMeta(value: string | null) {
   document.head.innerHTML = value === null
@@ -206,5 +206,30 @@ describe("installBasePathFetch and relative URLs", () => {
     await target.fetch(`${location.origin}/api/companies`);
 
     expect(inner.mock.calls[0][0]).toBe(`${location.origin}/_paperclip/api/companies`);
+  });
+});
+
+describe("withoutBasePath", () => {
+  it("removes the base path", () => {
+    expect(withoutBasePath("/_paperclip/api/attachments/a/content", "/_paperclip"))
+      .toBe("/api/attachments/a/content");
+  });
+
+  it("leaves a raw path unchanged", () => {
+    expect(withoutBasePath("/api/attachments/a/content", "/_paperclip"))
+      .toBe("/api/attachments/a/content");
+  });
+
+  it("does not strip a sibling path that only starts with the same characters", () => {
+    expect(withoutBasePath("/_paperclipped/api/x", "/_paperclip")).toBe("/_paperclipped/api/x");
+  });
+
+  it("changes nothing at the site root", () => {
+    expect(withoutBasePath("/api/x", "")).toBe("/api/x");
+  });
+
+  it("round-trips with withBasePath", () => {
+    const raw = "/api/attachments/a/content?download=1";
+    expect(withoutBasePath(withBasePath(raw, "/_paperclip"), "/_paperclip")).toBe(raw);
   });
 });

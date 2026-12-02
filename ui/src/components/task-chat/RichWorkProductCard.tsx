@@ -1,4 +1,6 @@
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
+import { appBasePath } from "@/lib/base-path-boot";
+import { withoutBasePath } from "@/lib/base-path";
 import { isTextAttachment } from "@/lib/issue-attachments";
 import { getAttachmentArtifactWorkProductMetadata } from "@paperclipai/shared";
 import { useContext, useState, type CSSProperties } from "react";
@@ -228,7 +230,7 @@ export function RichWorkProductCard({ workProduct, href, variant = "card" }: Ric
     ? stringMeta(metadata, "contentPath", "openPath") ?? href
     : null;
   const artifactContentPath = stringMeta(metadata, "contentPath")
-    ?? (href && /^\/api\/attachments\/[^/?#]+\/content$/.test(href) ? href : null);
+    ?? (href && /^\/api\/attachments\/[^/?#]+\/content$/.test(withoutBasePath(href, appBasePath)) ? href : null);
   const actionHref = workProduct.type === "artifact" && !isImage && !isVideo
     ? stringMeta(metadata, "downloadPath") ?? (artifactContentPath
       ? attachmentDownloadPath({ contentPath: artifactContentPath })

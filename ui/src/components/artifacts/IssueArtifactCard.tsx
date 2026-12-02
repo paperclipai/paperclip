@@ -1,3 +1,4 @@
+import { isLocalAttachmentContentPath } from "@/lib/artifact-card-data";
 import { isPatchFile } from "@/lib/patch";
 import { loadAttachmentText, TEXT_PREVIEW_MAX_BYTES } from "@/lib/text-preview";
 import { useContext, useState } from "react";
@@ -83,7 +84,7 @@ export function IssueArtifactFile(props: IssueArtifactFileProps) {
     props.byteSize !== null && props.byteSize > CSV_PREVIEW_MAX_BYTES;
   const localCsv =
     csv &&
-    /^\/api\/attachments\/[a-zA-Z0-9-]+\/content$/.test(props.contentPath);
+    isLocalAttachmentContentPath(props.contentPath);
   const data = useQuery({
     queryKey: ["artifact-csv", props.id, props.contentPath, props.updatedAt],
     queryFn: ({ signal }) => loadArtifactCsv(props.contentPath, signal),
@@ -92,7 +93,7 @@ export function IssueArtifactFile(props: IssueArtifactFileProps) {
   });
   const patch = isPatchFile(props.filename, props.contentType) && isTextAttachment({ contentType: props.contentType, originalFilename: props.filename });
   const patchEligible = patch && (props.byteSize === null || props.byteSize <= TEXT_PREVIEW_MAX_BYTES)
-    && /^\/api\/attachments\/[a-zA-Z0-9-]+\/content$/.test(props.contentPath);
+    && isLocalAttachmentContentPath(props.contentPath);
   const patchData = useQuery({
     queryKey: ["artifact-patch", props.id, props.contentPath, props.updatedAt],
     queryFn: ({ signal }) => loadAttachmentText(props.contentPath, signal),
