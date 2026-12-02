@@ -47,6 +47,7 @@ import { githubCredentialEnvironment } from "../../github-credential-environment
 import { configuredOpenCodeEnvironment } from "./environment.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, SECRET_ENVIRONMENT_KEYS, configuredSecretEnvironment } from "../../configured-environment.js";
 import { prepareOpenCodeOutputCustody, redactOpenCodeModelRequest } from "./output-custody.js";
+import { markOpenCodeConfigDependenciesInstalled } from "./config-dependencies.js";
 
 import {
   CODEX_SKILLLESS_BASE_INSTRUCTIONS,
@@ -2728,6 +2729,9 @@ async function startRuntime(input: {
     mkdir(dataHome, { recursive: true, mode: 0o700 }),
     mkdir(cacheHome, { recursive: true, mode: 0o700 }),
   ]);
+  // Without this, OpenCode installs its plugin package with npm inside
+  // `opencode serve` at startup, which can fill the sandbox's memory.
+  await markOpenCodeConfigDependenciesInstalled(join(configHome, "opencode"));
   // HOME contains a read-only skill snapshot, whose destination must be fresh.
   // Keep OpenCode's XDG data stable for provider-session recovery while giving
   // every launch (including retries and recovery) a new isolated HOME.
@@ -2777,7 +2781,6 @@ async function startRuntime(input: {
     directory: join(isolatedHome, ".paperclip-output-custody"),
     // Shared by every session of this runtime so the wrapper is written once.
     binDirectory: join(resolve(input.options.runtimeDirectory), "output-custody"),
-    configDirectory: join(configHome, "opencode"),
     environment: sanitizedEnvironment(input.options.environment, {}),
     secrets: configuredSecretEnvironment(input.options.environment),
   }).catch(async error => {
