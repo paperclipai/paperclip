@@ -228,7 +228,7 @@ import {
   SetupTokenSessionError,
   assessConfidentialStartup,
   evaluateConfidentialTransport,
-  isTerminalSessionState,
+  SETUP_TOKEN_ACTIVE_STATES,
   SETUP_TOKEN_START_FAILED,
   SETUP_TOKEN_SESSION_NOT_FOUND,
   SETUP_TOKEN_PROVIDER_UNSUPPORTED,
@@ -724,7 +724,7 @@ export function agentRoutes(
           row.companyId === key.companyId &&
           row.ownerUserId === key.ownerUserId &&
           row.adapterType === key.adapterType &&
-          !isTerminalSessionState(row.state) &&
+          SETUP_TOKEN_ACTIVE_STATES.includes(row.state) &&
           row.deadline > now
         ) {
           return { ...row };

@@ -1355,6 +1355,15 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   }
 }
 
+/* Reserve two instruction lines, their gap, the control row, and the card padding. */
+.connect-account-dialog [data-login-card] {
+  min-height: calc(2 * var(--text-xs) * var(--text-xs--line-height) + 13 * var(--spacing) + var(--sz-44px));
+}
+
+.connect-account-dialog [data-login-card].flex-col {
+  justify-content: space-between;
+}
+
 /* ────────────────────────────────────────────────────────────────────────
    Chat-style task thread animation utilities (default view; classic legacy
    view sits behind enableClassicTaskInterface).

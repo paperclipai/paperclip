@@ -101,7 +101,7 @@ export function OnboardingLoginCard({
 }) {
   if (revealTogether) {
     return (
-      <div className="relative rounded-xl bg-muted/40 p-4">
+      <div data-login-card="" className="relative rounded-xl bg-muted/40 p-4">
         <div
           inert={loading}
           className={cn("flex flex-col gap-4", loading ? "invisible" : "onboarding-subscription-reveal")}
@@ -121,6 +121,7 @@ export function OnboardingLoginCard({
   if (loading) {
     return (
       <div
+        data-login-card=""
         className="flex min-h-(--sz-108px) items-center justify-center rounded-xl bg-muted/40"
         role="status"
         aria-label="Preparing the sign-in"
@@ -132,7 +133,7 @@ export function OnboardingLoginCard({
 
 
   return (
-    <div className="flex min-h-(--sz-108px) flex-col gap-4 rounded-xl bg-muted/40 p-4">
+    <div data-login-card="" className="flex min-h-(--sz-108px) flex-col gap-4 rounded-xl bg-muted/40 p-4">
       {/* The row is the instruction alone. It shared this line with a Cancel
           until that button went — it repeated the footer's Back, which is the
           step's one way out.

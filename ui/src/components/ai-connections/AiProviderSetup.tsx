@@ -318,6 +318,7 @@ export function AiProviderSetup({
         </>
       ) : !advanced ? (
         <AiConnectionCredentialStep
+          inlineOpenAiSubscription={providerGrid && nativeProvider === "openai"}
           companyId={companyId}
           provider={nativeProvider}
           connectionId={reconnect?.id}

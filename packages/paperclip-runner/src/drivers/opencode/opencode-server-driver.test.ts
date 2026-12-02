@@ -481,6 +481,27 @@ describe("OpenCodeServerDriver", () => {
     }
   });
 
+  it("records OpenCode's plugin package as installed so OpenCode does not run npm at startup", async () => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-config-dependencies-"));
+    roots.push(root);
+    // No configured secret: output custody stays off, as for most agents.
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/test-model", command: fixture, runtimeDirectory: root, environment: { PATH: process.env.PATH },
+    });
+    const session = await driver.openSession({ runId: "dependencies", normalizedSessionId: "dependencies", workingDirectory: root });
+    try {
+      const configDirectory = join(root, "dependencies", "config", "opencode");
+      const config = JSON.parse(await readFile(join(configDirectory, "opencode.json"), "utf8"));
+      expect(config.plugin).toEqual([]);
+      expect((await stat(join(configDirectory, "node_modules"))).isDirectory()).toBe(true);
+      const lock = JSON.parse(await readFile(join(configDirectory, "package-lock.json"), "utf8"));
+      expect(lock.packages[""].dependencies).toHaveProperty("@opencode-ai/plugin");
+    } finally {
+      await session.close({ reason: "test" });
+    }
+  });
+
   it("protects configured secrets in OpenCode output across controller and runner cutovers in one saved session", async () => {
     await chmod(fixture, 0o755);
     const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-output-custody-"));

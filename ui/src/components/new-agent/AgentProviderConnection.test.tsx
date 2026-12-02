@@ -66,7 +66,7 @@ afterEach(() => {
   host.remove();
 });
 
-function renderConnection(adapterType: "antigravity_runtime" | "claude_local" | "codex_local", localEnvironment: boolean, defaultAccountDialog = false, onComplete = vi.fn()) {
+function renderConnection(adapterType: "antigravity_runtime" | "claude_local" | "codex_local", localEnvironment: boolean, presentation: boolean | "other-models" = false, onComplete = vi.fn()) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const provider = adapterType === "antigravity_runtime" ? "google" : adapterType === "claude_local" ? "anthropic" : "openai";
   flushSync(() => {
@@ -82,7 +82,8 @@ function renderConnection(adapterType: "antigravity_runtime" | "claude_local" | 
           onConnected={() => {}}
           testConnection={async () => true}
           managedAccount={{
-            defaultAccountDialog,
+            defaultAccountDialog: presentation === true,
+            inlineOpenAiSubscription: presentation === "other-models",
             intent: {
               provider,
               method: "subscription",
@@ -101,14 +102,15 @@ function renderConnection(adapterType: "antigravity_runtime" | "claude_local" | 
 
 describe("Connect account dialog", () => {
   it.each([
-    ["claude_local", "Waiting for code…"],
-    ["codex_local", "Waiting…"],
-  ] as const)("keeps %s sign-in in the panel", async (adapter, waiting) => {
+    ["claude_local", "Waiting for code…", true],
+    ["codex_local", "Waiting…", true],
+    ["codex_local", "Waiting…", "other-models"],
+  ] as const)("keeps %s sign-in in the panel", async (adapter, waiting, presentation) => {
     mocks.healthGet.mockResolvedValue({ localAiLoginSupported: true });
     mocks.checkLocalLogin.mockResolvedValue({
       status: "sign_in_required", authorizationUrl: "https://example.test/login", code: "TEST-CODE",
     });
-    renderConnection(adapter, true, true);
+    renderConnection(adapter, true, presentation);
     const button = (label: string) => Array.from(host.querySelectorAll("button")).find(b => b.textContent === label);
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     try {

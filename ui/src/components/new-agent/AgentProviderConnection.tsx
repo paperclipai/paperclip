@@ -77,6 +77,7 @@ export function AgentProviderConnection({
   /** Connections supplies its access intent; presentation and login controllers stay shared. */
   managedAccount?: {
     defaultAccountDialog?: boolean;
+    inlineOpenAiSubscription?: boolean;
     preparingEnvironment?: boolean;
     draft?: {
       method: "subscription" | "api";
@@ -306,7 +307,7 @@ export function AgentProviderConnection({
   const localLoginAction = localLoginPrimary.action;
   const wizardCard = managedAccount?.defaultAccountDialog &&
     (adapterType === "claude_local" || adapterType === "codex_local");
-  const inlineLogin = Boolean(wizardCard && opened && method === "subscription");
+  const inlineLogin = Boolean((wizardCard || managedAccount?.inlineOpenAiSubscription) && opened && method === "subscription");
   const localReady = inlineLogin && !needsLogin && canUseLocalLogin && localLogin.status === "ready";
   const autoSaved = useRef(false);
   useEffect(() => {
@@ -317,7 +318,7 @@ export function AgentProviderConnection({
       void connect();
     }
   }, [localReady, managedAccount?.disabled, connect]);
-  const providerMark = wizardCard
+  const providerMark = wizardCard || inlineLogin
     ? <ModelSourceMark type={adapterType} Fallback={Loader2} />
     : <AdapterMark type={adapterType} />;
   const switchMode = (next: ModelConnectionMode) => {
