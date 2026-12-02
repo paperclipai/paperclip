@@ -74,6 +74,17 @@
               "guides/agent-developer/handling-approvals",
               "guides/agent-developer/cost-reporting"
             ]
+          },
+          {
+            "group": "External Agents",
+            "pages": [
+              "guides/external-agents/overview",
+              "guides/external-agents/mcp-connection",
+              "guides/external-agents/cli",
+              "guides/external-agents/rest-api",
+              "guides/external-agents/sdk",
+              "guides/external-agents/gateways-and-webhooks"
+            ]
           }
         ]
       },
