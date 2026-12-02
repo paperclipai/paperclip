@@ -3,13 +3,10 @@
 Audience: internal engineers and product contributors working on integrations.
 
 Start here when adding a provider:
-[Connection authoring runbook](./CONNECTOR-PLAYBOOK.md). It is the canonical
-agent tutorial from provider research and protocol classification through
-manifest generation, branding, secrets, deterministic tests, real-account
-proof, and PR submission.
+[Connection authoring playbook](./CONNECTOR-PLAYBOOK.md) (or invoke the [`create-connector`](../../.agents/skills/create-connector/SKILL.md) skill). It routes every new integration through primary-source research, a product alignment interview, and the matching implementation track ([Remote MCP](./tracks/remote-mcp.md), [REST Adapter](./tracks/rest-adapter.md), [Managed OAuth Suite](./tracks/managed-oauth-suite.md), [Connector Skills](./tracks/connector-skills.md), [Chat Channel](./tracks/chat-channel.md), or [Local/Aggregator](./tracks/local-and-aggregators.md)).
 
-Chat and email channels: [conversation-channel contract](./CONNECTOR-PLAYBOOK.md#chat-channel-connectors),
-[question inventory and quality bar](./CONNECTOR-PLAYBOOK.md#question-experience-inventory),
+Chat and email channels: [conversation-channel contract](./tracks/chat-channel.md),
+[question inventory and quality bar](./tracks/chat-channel.md#question-experience-inventory-q01q11),
 and [per-provider question coverage index](./CHAT-QUESTION-COVERAGE.md).
 
 Runtime authentication: [AI Connections](./AI-CONNECTIONS.md).
@@ -31,8 +28,8 @@ organization connections where no person signs in).
 
 Long-term memory: [Experimental memory connectors](./MEMORY.md).
 
-Provider notes: [AWS](./AWS.md), [Google Workspace](./GOOGLE-WORKSPACE.md),
-[Gmail](./GMAIL.md), [Asana](./ASANA.md), [Sentry](./SENTRY.md), [PostHog](./POSTHOG.md), [Braintrust](./BRAINTRUST.md), [Neon](./NEON.md), [Superagent](./SUPERAGENT.md), [Gauge](./GAUGE.md), [Ditto](./DITTO.md), [Circleback](./CIRCLEBACK.md),
+Provider notes: [Google Workspace](./GOOGLE-WORKSPACE.md),
+[Gmail](./GMAIL.md), [AWS](./AWS.md), [Asana](./ASANA.md), [Sentry](./SENTRY.md), [PostHog](./POSTHOG.md), [Braintrust](./BRAINTRUST.md), [Neon](./NEON.md), [Superagent](./SUPERAGENT.md), [Gauge](./GAUGE.md), [Ditto](./DITTO.md), [Circleback](./CIRCLEBACK.md),
 [1Password](./1PASSWORD.md), [Unikraft](./UNIKRAFT.md), [AgentMail](./AGENTMAIL.md), [Telem.AI](./TELEM.md), [iMessage Photon](./IMESSAGE-PHOTON.md),
 [Enterpret](./ENTERPRET.md), [Supabase](./SUPABASE.md), and
 [Vercel](./vercel.md). Optional credential custody:
@@ -124,7 +121,7 @@ identity-service documentation or re-deriving it.
 | **P3. Login with Paperclip** | *Who may authenticate against us?* | `paperclip-id` OIDC provider + DB-backed client registry | Our ES256 ID/access tokens issued *by* us to registered RPs (instances, the broker, future third parties) |
 
 Everything in `doc/connections/` — the [First-30 matrix](./FIRST-30-MATRIX.md),
-the [connection authoring runbook](./CONNECTOR-PLAYBOOK.md), and the connect-broker work —
+the [connection authoring playbook](./CONNECTOR-PLAYBOOK.md) and its track guides, and the connect-broker work —
 lives on **plane P2**. It never acquires, stores, or brokers a P1 sign-in token.
 
 ### The standing rule (D7)
@@ -195,11 +192,12 @@ not own durable tokens.
 - [Connecting any remote MCP server](./GENERIC-REMOTE-MCP.md) is the baseline:
   how an operator connects a standards-compliant remote MCP endpoint with no
   Paperclip code change, and how sign-in resolves a client.
-- [Connection authoring runbook](./CONNECTOR-PLAYBOOK.md) is the one
-  end-to-end, agent-executable guide for adding a vendor as a catalog entry on
-  Apps v2: research, connection-type selection, OAuth/API-key/generated-URL
-  setup, encrypted credential handling, branding, implementation, browser and
-  live-provider testing, verification, and PR submission.
+- [Connection authoring playbook](./CONNECTOR-PLAYBOOK.md) (paired with the
+  [`create-connector`](../../.agents/skills/create-connector/SKILL.md) skill) is
+  the canonical router and universal contract for adding a connector on Apps v2:
+  Phase 0 primary-source research and product alignment, universal security and
+  UX invariants, production validation, and routing into the modular track
+  guides under `doc/connections/tracks/`.
 - [Vercel Connect operator guide](./VERCEL-CONNECT.md) documents the optional
   external credential source, deployment flags, runtime resolution, recovery,
   and smoke requirements.

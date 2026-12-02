@@ -34,6 +34,12 @@ export function dashboardOnboardingOptions(
  * scope: that is a new visit rather than the same one continuing.
  */
 const offeredCompanyIds = new Set<string>();
+const workspaceReportedCompanyIds = new Set<string>();
+
+/** Whether onboarding has already been offered automatically for this company. */
+export function hasClaimedOnboardingOffer(companyId: string): boolean {
+  return offeredCompanyIds.has(companyId);
+}
 
 /**
  * Records an offer, and reports whether it is the first one for this company.
@@ -46,7 +52,15 @@ export function claimOnboardingOffer(companyId: string): boolean {
   return true;
 }
 
+/** Records a workspace-loaded analytics report once per company per page visit. */
+export function claimOnboardingWorkspaceReport(companyId: string): boolean {
+  if (workspaceReportedCompanyIds.has(companyId)) return false;
+  workspaceReportedCompanyIds.add(companyId);
+  return true;
+}
+
 /** Forget every offer. For tests, which must not inherit each other's state. */
 export function resetOnboardingOffers(): void {
   offeredCompanyIds.clear();
+  workspaceReportedCompanyIds.clear();
 }

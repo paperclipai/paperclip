@@ -36,9 +36,11 @@ export function antigravitySwarmHandInInstructions(contract: { revision: string;
   ].join("\n");
 }
 
-/** Private CLI state (settings, skills, conversations) under the run's credential home. */
+/** Private CLI state (`--gemini-dir`) under the run's credential home.
+ * `agy` reads/writes `<gemini-dir>/antigravity-cli/antigravity-oauth-token`, so
+ * passing `agentHomeDirectory` aligns `--gemini-dir` directly with staged credentials. */
 export function antigravitySwarmStateDirectory(agentHomeDirectory: string): string {
-  return join(agentHomeDirectory, "antigravity-cli");
+  return agentHomeDirectory;
 }
 
 /**
@@ -61,9 +63,18 @@ export function antigravitySwarmLogFile(stateDirectory: string): string {
 }
 
 /** Driver-owned CLI flags: private state and log, the channel, no telemetry. Self-update is off through the pinned environment. */
-export function antigravitySwarmArguments(stateDirectory: string, channel: AntigravitySwarmChannel = GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL): string[] {
-  return ["--gemini-dir", stateDirectory, "--log-file", antigravitySwarmLogFile(stateDirectory),
-    ...(channel === "stable" ? ["--cloud_code_endpoint", ANTIGRAVITY_CLI_STABLE_ENDPOINT] : []), "--disable-telemetry"];
+export function antigravitySwarmArguments(
+  stateDirectory: string,
+  channel: AntigravitySwarmChannel = GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL,
+  options: { dangerouslySkipPermissions?: boolean } = {},
+): string[] {
+  return [
+    ...(options.dangerouslySkipPermissions ? ["--dangerously-skip-permissions"] : []),
+    "--gemini-dir", stateDirectory,
+    "--log-file", antigravitySwarmLogFile(stateDirectory),
+    ...(channel === "stable" ? ["--cloud_code_endpoint", ANTIGRAVITY_CLI_STABLE_ENDPOINT] : []),
+    "--disable-telemetry",
+  ];
 }
 
 /** A one-way, non-identifying form of a Google account for comparing the CLI's sign-in with the connection. */
@@ -109,9 +120,9 @@ export function antigravitySwarmRouteRefusal(input: { environment: NodeJS.Proces
  */
 export async function verifyAntigravitySwarmInstallation(
   stateDirectory: () => string,
-  options: Omit<AntigravityCliLaunchOptions, "arguments"> & { channel?: AntigravitySwarmChannel } = {},
+  options: Omit<AntigravityCliLaunchOptions, "arguments"> & { channel?: AntigravitySwarmChannel; dangerouslySkipPermissions?: boolean } = {},
 ): Promise<VerifiedAcpxInstallation> {
-  const { channel, ...launchOptions } = options;
+  const { channel, dangerouslySkipPermissions, ...launchOptions } = options;
   const pinned = await resolveAntigravityCliLaunch(launchOptions).catch((error: unknown) => {
     // The runtime-missing and unsupported-platform messages are written for people; keep them visible.
     if (error instanceof AntigravityCliRuntimeError) throw new AntigravitySwarmError("ANTIGRAVITY_SWARM_UNAVAILABLE", `Swarm is not available on this computer: ${error.message}`);
@@ -122,7 +133,10 @@ export async function verifyAntigravitySwarmInstallation(
     agentServerPackageJsonPath: null,
     agentRuntimePackageJsonPath: null,
     async openCommand(open?: { signal?: AbortSignal }) {
-      const launch = await resolveAntigravityCliLaunch({ ...launchOptions, arguments: antigravitySwarmArguments(stateDirectory(), channel) });
+      const launch = await resolveAntigravityCliLaunch({
+        ...launchOptions,
+        arguments: antigravitySwarmArguments(stateDirectory(), channel, { dangerouslySkipPermissions }),
+      });
       if (launch.commandDigest !== pinned.commandDigest) throw new Error("Antigravity CLI installation changed during admission");
       return launch.installation.openCommand(open);
     },
@@ -130,19 +144,22 @@ export async function verifyAntigravitySwarmInstallation(
 }
 
 /**
- * Launch environment for the CLI: the sandbox's private environment without the
- * registry server's credential plumbing. On macOS the CLI keeps its Google
- * sign-in in the login keychain, which it finds through the real HOME, so HOME is
- * the OS user's home there; all CLI state still lives in the private `--gemini-dir`.
+ * Launch environment for the CLI: isolated sandbox environment with file-backed
+ * token storage forced so the CLI always uses Paperclip's staged Google OAuth
+ * token at `<agentHomeDirectory>/antigravity-cli/antigravity-oauth-token` on both
+ * macOS and Linux (Daytona, Unikraft, and local hosts).
  */
 export function antigravitySwarmLaunchEnvironment(
   sandbox: Readonly<NodeJS.ProcessEnv>,
-  input: { agentHomeDirectory: string; platform?: NodeJS.Platform; realHome?: string },
+  _input: { agentHomeDirectory: string; platform?: NodeJS.Platform; realHome?: string },
 ): NodeJS.ProcessEnv {
   const environment: NodeJS.ProcessEnv = { ...sandbox };
   for (const name of ["GEMINI_HOME", "AGY_ACP_FORCE_FILE_STORAGE", "GEMINI_API_KEY", "GOOGLE_API_KEY", "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET"]) delete environment[name];
-  if ((input.platform ?? process.platform) === "darwin") environment.HOME = input.realHome ?? userInfo().homedir;
-  return { ...environment, ...ANTIGRAVITY_CLI_DISTRIBUTION.environment };
+  return {
+    ...environment,
+    ...ANTIGRAVITY_CLI_DISTRIBUTION.environment,
+    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+  };
 }
 
 /**

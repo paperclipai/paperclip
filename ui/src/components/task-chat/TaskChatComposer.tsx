@@ -5,12 +5,15 @@ import { AgentAvatar } from "../AgentAvatar";
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type ChangeEvent,
   type ClipboardEvent as ReactClipboardEvent,
   type ReactNode,
 } from "react";
+import { useVisibleWelcomeEntry } from "@/lib/onboarding-chat";
+import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "./composer-surface";
 import { useComposerStop } from "@/hooks/useComposerStop";
@@ -180,6 +183,7 @@ interface TaskChatComposerProps {
   onCancelQueuedEdit?: () => void;
   pause?: TaskComposerPause | null;
   takeover?: TaskChatComposerTakeover | null;
+  onWelcomeChoicesRevealed?: () => void;
   pendingTakeover?: {
     count: number;
     label?: string;
@@ -367,6 +371,7 @@ export function TaskChatComposer({
   onCancelQueuedEdit,
   pause = null,
   takeover = null,
+  onWelcomeChoicesRevealed,
   pendingTakeover = null,
   runnerGoalCapability = null,
   onRunnerGoalCommand,
@@ -861,6 +866,13 @@ export function TaskChatComposer({
   const uploadPending = attachments.some((item) => item.status === "uploading");
   const uploadFailed = attachments.some((item) => item.status === "error");
   const takeoverVisible = Boolean(takeover && !pause);
+  const { element: takeoverElement, playing: revealChoices } = useVisibleWelcomeEntry<HTMLElement>(
+    Boolean(onWelcomeChoicesRevealed), takeoverVisible,
+  );
+  const reducedMotion = usePrefersReducedMotion();
+  useLayoutEffect(() => {
+    if (revealChoices && reducedMotion) onWelcomeChoicesRevealed?.();
+  }, [revealChoices, reducedMotion, onWelcomeChoicesRevealed]);
   const previousTakeoverVisibleRef = useRef(takeoverVisible);
   useEffect(() => {
     if (previousTakeoverVisibleRef.current && !takeoverVisible && !queuedEdit) {
@@ -1306,12 +1318,21 @@ export function TaskChatComposer({
       />
       {takeoverVisible && takeover ? (
         <section
+          data-testid="task-chat-composer-takeover"
           className={cn(
             "relative rounded-xl border border-border bg-card p-(--sz-18px) shadow-sm",
+            onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
             mobile ? "overflow-visible" : "max-h-(--tc-interaction-card-max-h) overflow-y-auto scrollbar-auto-hide",
           )}
+          ref={takeoverElement}
+          inert={Boolean(onWelcomeChoicesRevealed) && !revealChoices}
+          data-onboarding-choices-animation={onWelcomeChoicesRevealed ? "true" : undefined}
+          onAnimationEnd={event => {
+            if (revealChoices && event.target === event.currentTarget && document.visibilityState === "visible") {
+              onWelcomeChoicesRevealed?.();
+            }
+          }}
           aria-label={takeover.label}
-          data-testid="task-chat-composer-takeover"
         >
           <div
             className={cn(

@@ -113,33 +113,40 @@ const location = () => container.querySelector("[data-location]")?.textContent;
 const listedViews = () => fixture.listCalls.map((call) => call.view);
 
 describe("Needs You keeps its toolbar between visits", () => {
-  it("opens All assignees for a board member, and keeps the chosen assignee, agent, project and grouping on the next visit", async () => {
+  it("opens Assigned to you for a board member with no kept choice, and keeps the chosen assignee, agent, project and grouping on the next visit", async () => {
     fixture.boardAccess = member("admin");
     const ours = card("ours", 1, { agentId: "agent-cos", project: website });
-    fixture.byView = { all: [ours, card("dottas", 2, { userId: "dotta" })], mine: [ours] };
-    await visit("/decisions");
-    await vi.waitFor(() => expect(assignee().value).toBe("all"));
-    expect(assignee().textContent).toBe("All assignees");
-    expect(assignee().getAttribute("aria-label")).toBe("Filter decisions by assignee, All assignees");
-    expect(location()).toBe("");
-    expect(listedViews()).toEqual(["all"]);
-    expect(cards()).toEqual(["ours", "dottas"]);
-
-    await choose("Filter decisions by agent", "Chief of Staff");
-    await choose("Filter decisions by project", "Website");
-    await choose("Group decisions", "By project");
-    await choose("Filter decisions by assignee", "Assigned to you");
-    expect(location()).toBe("?view=mine");
-    expect(cards()).toEqual(["ours"]);
-
+    fixture.byView = { all: [ours, card("dottas", 2, { userId: "dotta", agentId: "agent-cos", project: website })], mine: [ours] };
     await visit("/decisions");
     await vi.waitFor(() => expect(cards()).toEqual(["ours"]));
     expect(assignee().value).toBe("me");
+    expect(assignee().textContent).toBe("Assigned to you");
+    expect(assignee().getAttribute("aria-label")).toBe("Filter decisions by assignee, Assigned to you");
+    expect(location()).toBe("");
+    expect(listedViews()).toEqual(["mine"]);
+
+    await choose("Filter decisions by assignee", "All assignees");
+    expect(location()).toBe("?view=all");
+    await vi.waitFor(() => expect(cards()).toEqual(["ours", "dottas"]));
+    await choose("Filter decisions by agent", "Chief of Staff");
+    await choose("Filter decisions by project", "Website");
+    await choose("Group decisions", "By project");
+
+    await visit("/decisions");
+    await vi.waitFor(() => expect(cards()).toEqual(["ours", "dottas"]));
+    expect(assignee().value).toBe("all");
     expect(filterButton("Filter decisions by agent").value).toBe("agent-cos");
     expect(filterButton("Filter decisions by project").value).toBe("project-web");
     expect(filterButton("Group decisions").value).toBe("project");
     expect([...container.querySelectorAll("h2")].map((heading) => heading.textContent)).toContain("Website");
     expect(location()).toBe("");
+    expect(listedViews()).toEqual(["all"]);
+
+    await choose("Filter decisions by assignee", "Assigned to you");
+    expect(location()).toBe("?view=mine");
+    await visit("/decisions");
+    await vi.waitFor(() => expect(cards()).toEqual(["ours"]));
+    expect(assignee().value).toBe("me");
     expect(listedViews()).toEqual(["mine"]);
   });
 
@@ -147,7 +154,7 @@ describe("Needs You keeps its toolbar between visits", () => {
     fixture.boardAccess = member("admin");
     fixture.byView = { all: [card("ours", 1), card("dottas", 2, { userId: "dotta" })], company: [card("alert", 3, { userId: "dotta" })] };
     await visit("/decisions");
-    await vi.waitFor(() => expect(assignee().value).toBe("all"));
+    await vi.waitFor(() => expect(assignee().value).toBe("me"));
     await choose("Filter decisions by assignee", "Dotta");
     expect(location()).toBe("?view=all&for=dotta");
     expect(cards()).toEqual(["dottas"]);
@@ -170,7 +177,7 @@ describe("Needs You keeps its toolbar between visits", () => {
     fixture.boardAccess = member("admin");
     fixture.byView = { all: [card("ours", 1), card("dottas", 2, { userId: "dotta" })], mine: [card("ours", 1)] };
     await visit("/decisions");
-    await vi.waitFor(() => expect(assignee().value).toBe("all"));
+    await vi.waitFor(() => expect(assignee().value).toBe("me"));
     await choose("Filter decisions by assignee", "Dotta");
 
     fixture.boardAccess = member("viewer");
@@ -190,11 +197,31 @@ describe("Needs You keeps its toolbar between visits", () => {
     expect(listedViews()).toEqual(["mine"]);
   });
 
-  it("reads no feed until board access is known, so Assigned to you never shows first", async () => {
+  it("loads Assigned to you without waiting for board access when nothing is kept", async () => {
     let release!: () => void;
     fixture.boardAccessGate = new Promise<void>((resolve) => { release = resolve; });
     fixture.boardAccess = member("admin");
     fixture.byView = { all: [card("ours", 1), card("dottas", 2, { userId: "dotta" })], mine: [card("ours", 1)] };
+    await visit("/decisions");
+    await vi.waitFor(() => expect(cards()).toEqual(["ours"]));
+    expect(assignee().value).toBe("me");
+    expect(assignee().disabled).toBe(false);
+
+    await act(async () => release()); await flush(); await flush();
+    expect(assignee().value).toBe("me");
+    expect(cards()).toEqual(["ours"]);
+    expect(listedViews()).toEqual(["mine"]);
+  });
+
+  it("reads no feed until board access is known when All assignees is kept, so Assigned to you never shows first", async () => {
+    fixture.boardAccess = member("admin");
+    fixture.byView = { all: [card("ours", 1), card("dottas", 2, { userId: "dotta" })], mine: [card("ours", 1)] };
+    await visit("/decisions");
+    await vi.waitFor(() => expect(assignee().value).toBe("me"));
+    await choose("Filter decisions by assignee", "All assignees");
+
+    let release!: () => void;
+    fixture.boardAccessGate = new Promise<void>((resolve) => { release = resolve; });
     await visit("/decisions");
     expect(listedViews()).toEqual([]);
     expect(container.querySelector('[role="status"]')?.textContent).toContain("Loading decisions");
@@ -212,13 +239,13 @@ describe("Needs You keeps its toolbar between visits", () => {
 
   it("still names a kept project with no open cards, so the filter never reads as All projects", async () => {
     fixture.boardAccess = member("admin");
-    fixture.byView = { all: [card("ours", 1, { project: website }), card("other", 2)] };
+    fixture.byView = { mine: [card("ours", 1, { project: website }), card("other", 2)] };
     await visit("/decisions");
     await vi.waitFor(() => expect(cards()).toEqual(["ours", "other"]));
     await choose("Filter decisions by project", "Website");
     expect(cards()).toEqual(["ours"]);
 
-    fixture.byView = { all: [card("other", 2)] };
+    fixture.byView = { mine: [card("other", 2)] };
     await visit("/decisions");
     await vi.waitFor(() => expect(container.textContent).toContain("No open decisions match these filters."));
     expect(filterButton("Filter decisions by project").value).toBe("project-web");
@@ -230,7 +257,7 @@ describe("Needs You keeps its toolbar between visits", () => {
   it("stops filtering by a kept agent the company no longer has", async () => {
     fixture.agents = [{ id: "agent-cos", name: "Chief of Staff" }, { id: "agent-old", name: "Old agent" }] as Agent[];
     fixture.boardAccess = member("admin");
-    fixture.byView = { all: [card("ours", 1, { agentId: "agent-old" }), card("other", 2)] };
+    fixture.byView = { mine: [card("ours", 1, { agentId: "agent-old" }), card("other", 2)] };
     await visit("/decisions");
     await vi.waitFor(() => expect(cards()).toEqual(["ours", "other"]));
     await choose("Filter decisions by agent", "Old agent");
@@ -244,7 +271,7 @@ describe("Needs You keeps its toolbar between visits", () => {
 
   it("shows every agent's cards while the agent list cannot be read, then filters by the kept agent again", async () => {
     fixture.boardAccess = member("admin");
-    fixture.byView = { all: [card("ours", 1, { agentId: "agent-cos" }), card("other", 2)] };
+    fixture.byView = { mine: [card("ours", 1, { agentId: "agent-cos" }), card("other", 2)] };
     await visit("/decisions");
     await vi.waitFor(() => expect(cards()).toEqual(["ours", "other"]));
     await choose("Filter decisions by agent", "Chief of Staff");
@@ -266,7 +293,7 @@ describe("Needs You keeps its toolbar between visits", () => {
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, writable: true, value: vi.fn() });
     fixture.boardAccess = member("admin");
     const linked = { ...card("linked", 3), sourceKind: "decision", subject: { id: "target", kind: "decision", title: "Linked decision" } } as unknown as AttentionItem;
-    fixture.byView = { all: [card("ours", 1, { agentId: "agent-cos", project: website }), linked] };
+    fixture.byView = { mine: [card("ours", 1, { agentId: "agent-cos", project: website }), linked] };
     await visit("/decisions");
     await vi.waitFor(() => expect(cards()).toEqual(["ours", "linked"]));
     await choose("Filter decisions by agent", "Chief of Staff");
@@ -292,7 +319,7 @@ describe("Needs You keeps its toolbar between visits", () => {
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, writable: true, value: vi.fn() });
     fixture.boardAccess = member("admin");
     const linked = { ...card("linked", 3), sourceKind: "decision", subject: { id: "target", kind: "decision", title: "Linked decision" } } as unknown as AttentionItem;
-    fixture.byView = { all: [card("ours", 1, { agentId: "agent-cos" }), linked] };
+    fixture.byView = { mine: [card("ours", 1, { agentId: "agent-cos" }), linked] };
     await visit("/decisions");
     await vi.waitFor(() => expect(cards()).toEqual(["ours", "linked"]));
     await choose("Filter decisions by agent", "Chief of Staff");
@@ -312,7 +339,7 @@ describe("Needs You keeps its toolbar between visits", () => {
     fixture.boardAccess = member("admin");
     fixture.byView = { all: [card("ours", 1), card("dottas", 2, { userId: "dotta" })], unassigned: [card("pool", 4)], archived: [] };
     await visit("/decisions");
-    await vi.waitFor(() => expect(assignee().value).toBe("all"));
+    await vi.waitFor(() => expect(assignee().value).toBe("me"));
     await choose("Filter decisions by assignee", "No owner yet");
     await vi.waitFor(() => expect(cards()).toEqual(["pool"]));
 
@@ -331,11 +358,11 @@ describe("Needs You keeps its toolbar between visits", () => {
     const waiting = card("waiting-1", 3);
     fixture.byView = { all: [dottas, other], waiting: [waiting] };
     await visit("/decisions");
-    await vi.waitFor(() => expect(assignee().value).toBe("all"));
-    await choose("Filter decisions by agent", "Chief of Staff");
-    await choose("Filter decisions by project", "Website");
+    await vi.waitFor(() => expect(assignee().value).toBe("me"));
     await choose("Filter decisions by assignee", "Dotta");
     await vi.waitFor(() => expect(cards()).toEqual(["dottas"]));
+    await choose("Filter decisions by agent", "Chief of Staff");
+    await choose("Filter decisions by project", "Website");
 
     const waitingTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')].find((button) => button.textContent?.startsWith("Waiting"))!;
     await act(async () => waitingTab.click()); await flush();
