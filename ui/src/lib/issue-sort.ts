@@ -30,7 +30,6 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "bas
 export function sortIssues(issues: readonly Issue[], sort: IssueSort, context: (issue: Issue) => IssueSortContext = () => ({})): Issue[] {
   const { thenBy, ...primary } = sort;
   if (thenBy) {
-    // Stable sorting preserves the secondary order when primary values tie.
     return sortIssues(sortIssues(issues, thenBy, context), primary, context);
   }
   if (sort.sortField === "workflow") {
