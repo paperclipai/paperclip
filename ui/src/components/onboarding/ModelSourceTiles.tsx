@@ -47,7 +47,7 @@ const CREDENTIAL_TAG_LABEL: Record<ModelConnectionMode, string> = {
  * what makes the outgoing label fall out of frame rather than slide past the
  * tile's padding and over the row below.
  */
-export function CredentialTag({ mode }: { mode: ModelConnectionMode }) {
+export function CredentialTag({ mode, animateLayout = true }: { mode: ModelConnectionMode; animateLayout?: boolean }) {
   return (
     <span className="relative flex h-4 w-full items-center justify-center overflow-hidden text-(length:--text-micro) text-muted-foreground">
       <AnimatePresence initial={false} mode="sync">
@@ -58,7 +58,9 @@ export function CredentialTag({ mode }: { mode: ModelConnectionMode }) {
           animate={{ opacity: 1, y: 0, transition: TAG_SWAP_ENTER }}
           exit={{ opacity: 0, y: TAG_SWAP_TRAVEL, transition: TAG_SWAP_EXIT }}
         >
-          {CREDENTIAL_TAG_LABEL[mode]}
+          <motion.span layout={animateLayout && "position"} transition={SOURCE_COLLAPSE_MOVE}>
+            {CREDENTIAL_TAG_LABEL[mode]}
+          </motion.span>
         </motion.span>
       </AnimatePresence>
     </span>
@@ -72,6 +74,7 @@ function ModelSourceTile({
   onSelect,
   buttonRef,
   settling,
+  animateLayout,
 }: {
   source: ModelSource;
   mode: ModelConnectionMode | null;
@@ -79,6 +82,7 @@ function ModelSourceTile({
   onSelect: () => void;
   buttonRef: (node: HTMLButtonElement | null) => void;
   settling: boolean;
+  animateLayout: boolean;
 }) {
   return (
     <button
@@ -114,9 +118,13 @@ function ModelSourceTile({
           : "border-border bg-card hover:bg-accent/40",
       )}
     >
-      <span className="flex size-(--sz-30px) shrink-0 items-center justify-center">
+      <motion.span
+        layout={animateLayout && "position"}
+        transition={SOURCE_COLLAPSE_MOVE}
+        className="flex size-(--sz-30px) shrink-0 items-center justify-center"
+      >
         {source.icon}
-      </span>
+      </motion.span>
       {/*
         One step up the named ladder each — the source name from text-xs (12px)
         to --text-compact (13px), the tag under it from --text-nano (10px) to
@@ -124,10 +132,14 @@ function ModelSourceTile({
         font-size-only token form, so the line box comes from the tile's own
         rhythm rather than the Tailwind scale's paired line-height.
       */}
-      <span className="text-(length:--text-compact) font-medium text-foreground">
+      <motion.span
+        layout={animateLayout && "position"}
+        transition={SOURCE_COLLAPSE_MOVE}
+        className="text-(length:--text-compact) font-medium text-foreground"
+      >
         {source.label}
-      </span>
-      {mode ? <CredentialTag mode={mode} /> : <span aria-hidden className="h-4" />}
+      </motion.span>
+      {mode ? <CredentialTag mode={mode} animateLayout={animateLayout} /> : <span aria-hidden className="h-4" />}
     </button>
   );
 }
@@ -140,6 +152,7 @@ export function ModelSourceTiles({
   label,
   collapsed = false,
   settling = false,
+  animateLayout = true,
 }: {
   sources: ModelSource[];
   mode: ModelConnectionMode;
@@ -161,6 +174,7 @@ export function ModelSourceTiles({
    * styling takes to leave — see the tile's own note.
    */
   settling?: boolean;
+  animateLayout?: boolean;
 }) {
   const tiles = useRef(new Map<string, HTMLButtonElement>());
 
@@ -214,7 +228,7 @@ export function ModelSourceTiles({
         {shown.map((source) => (
           <motion.div
             key={source.id}
-            layout
+            layout={animateLayout}
             transition={SOURCE_COLLAPSE_MOVE}
             exit={{ opacity: 0, transition: SOURCE_EXIT_FADE }}
             className={cn(
@@ -227,6 +241,7 @@ export function ModelSourceTiles({
               mode={source.credentialMode === undefined ? mode : source.credentialMode}
               selected={source.id === selectedId}
               onSelect={() => onSelect(source.id)}
+              animateLayout={animateLayout}
               settling={settling}
               buttonRef={(node) => {
                 if (node) tiles.current.set(source.id, node);

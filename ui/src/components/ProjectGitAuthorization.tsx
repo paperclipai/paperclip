@@ -1,11 +1,36 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Project } from "@paperclipai/shared";
 import { projectsApi } from "@/api/projects";
 import { Button } from "./ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
+import { useProjectRepositoryOptions } from "./ProjectRepositoryInput";
+
+function repositoryUrlKey(url: string) {
+  return url.toLowerCase().replace(/\/$/, "").replace(/\.git$/, "");
+}
 
 export function ProjectGitAuthorization({ project }: { project: Project }) {
+  const repositories = useProjectRepositoryOptions(project.companyId).data?.repositories;
+  const visibilityByUrl = useMemo(
+    () => new Map(repositories?.map((repo) => [repositoryUrlKey(repo.url), repo.private])),
+    [repositories],
+  );
+  const hasPrivateRepo = project.workspaces.some(({ repoUrl, metadata }) => {
+    if (!repoUrl) return false;
+    const url = repositoryUrlKey(repoUrl);
+    return visibilityByUrl.get(url) ?? (
+      metadata?.githubRepositoryPrivate === true &&
+      typeof metadata.githubRepositoryUrl === "string" &&
+      repositoryUrlKey(metadata.githubRepositoryUrl) === url
+    );
+  });
+  return hasPrivateRepo ? <GitAuthorizationForm project={project} /> : null;
+}
+
+function GitAuthorizationForm({ project }: { project: Project }) {
   const client = useQueryClient();
   const key = ["project-git-authorization", project.companyId, project.id];
   const authorization = useQuery({
@@ -31,7 +56,7 @@ export function ProjectGitAuthorization({ project }: { project: Project }) {
         Task runs continue to use their own identity.
       </p>
       {data?.grantId && (
-        <p role="status" className="text-sm">
+        <p role="status" className={cn("text-sm", ANALYTICS_MASK_CLASS)}>
           Authorized:{" "}
           {data.options.find((option) => option.grantId === data.grantId)?.login ??
             "selected grant (unavailable or owned by another member)"}
@@ -40,12 +65,12 @@ export function ProjectGitAuthorization({ project }: { project: Project }) {
       {data && (
         <div className="flex flex-wrap gap-2">
           <Select value={selected} onValueChange={setSelected} disabled={save.isPending}>
-            <SelectTrigger aria-label="Your GitHub authorization">
+            <SelectTrigger aria-label="Your GitHub authorization" className={ANALYTICS_MASK_CLASS}>
               <SelectValue placeholder="Select your GitHub account" />
             </SelectTrigger>
             <SelectContent>
               {data.options.map((option) => (
-                <SelectItem key={option.grantId} value={option.grantId}>
+                <SelectItem key={option.grantId} value={option.grantId} className={ANALYTICS_MASK_CLASS}>
                   {option.login} · {option.connectionName}
                 </SelectItem>
               ))}

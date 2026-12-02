@@ -1,0 +1,369 @@
+// @vitest-environment jsdom
+
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ConnectToolAppResult, ToolConnection } from "@paperclipai/shared";
+import { ConnectionSetupFlow } from "./ConnectionSetupFlow";
+
+const fixture = vi.hoisted(() => ({
+  companyId: "company-1",
+  search: "",
+  params: {} as Record<string, string | undefined>,
+  navigate: vi.fn(),
+  breadcrumbs: vi.fn(),
+  pushToast: vi.fn(),
+  listGallery: vi.fn(),
+  listApplications: vi.fn(),
+  listConnections: vi.fn(),
+  connectApp: vi.fn(),
+  startOAuth: vi.fn(),
+  putConnectionInstalls: vi.fn(),
+  listAgents: vi.fn(),
+}));
+
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => ({
+    selectedCompanyId: fixture.companyId,
+    selectedCompany: { id: fixture.companyId, name: "Acme", issuePrefix: "ACM" },
+  }),
+}));
+vi.mock("@/context/BreadcrumbContext", () => ({
+  useBreadcrumbs: () => ({ setBreadcrumbs: fixture.breadcrumbs }),
+}));
+vi.mock("@/context/ToastContext", () => ({
+  useToast: () => ({ pushToast: fixture.pushToast }),
+}));
+vi.mock("@/hooks/useCloudInstance", () => ({
+  useCloudInstance: () => false,
+}));
+vi.mock("@/hooks/useChatConnectorsEnabled", () => ({
+  useChatConnectorsEnabled: () => ({ enabled: false }),
+  chatProviderVisible: () => true,
+}));
+vi.mock("@/hooks/useMemoryConnectorsEnabled", () => ({
+  useMemoryConnectorsEnabled: () => ({ loaded: true, enabled: false }),
+}));
+vi.mock("@/hooks/useConnectorAvailability", () => ({
+  useConnectorAvailability: () => ({ loaded: true, failed: false, enabled: () => true }),
+}));
+vi.mock("@/lib/router", () => ({
+  Link: ({ to, children, ...props }: { to: string; children: React.ReactNode }) => (
+    <a href={to} {...props}>{children}</a>
+  ),
+  useNavigate: () => fixture.navigate,
+  useParams: () => fixture.params,
+  useSearchParams: () => [new URLSearchParams(fixture.search), vi.fn()],
+}));
+vi.mock("@/api/tools", () => ({
+  toolsApi: {
+    listGallery: (...args: unknown[]) => fixture.listGallery(...args),
+    listApplications: (...args: unknown[]) => fixture.listApplications(...args),
+    listConnections: (...args: unknown[]) => fixture.listConnections(...args),
+    connectApp: (...args: unknown[]) => fixture.connectApp(...args),
+    startOAuth: (...args: unknown[]) => fixture.startOAuth(...args),
+    putConnectionInstalls: (...args: unknown[]) => fixture.putConnectionInstalls(...args),
+    getConnection: vi.fn(),
+    getCloudConnectorEnrollment: vi.fn(),
+    startCloudConnectorEnrollment: vi.fn(),
+  },
+}));
+vi.mock("@/api/agents", () => ({
+  agentsApi: {
+    list: (...args: unknown[]) => fixture.listAgents(...args),
+  },
+}));
+vi.mock("@/api/connection-intents", () => ({
+  connectionIntentsApi: {
+    setPhase: vi.fn(),
+    setupOptions: vi.fn(),
+  },
+}));
+vi.mock("@/pages/apps/AppLogo", () => ({
+  AppLogo: () => null,
+}));
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLDivElement;
+let root: Root;
+let queryClient: QueryClient;
+
+const CALLBACK_URL = "https://paperclip.example/api/tools/oauth/callback";
+const DREAMDATA_URL = "https://mcp.dreamdata.io/mcp";
+
+function draftConnection(
+  id: string,
+  credentialPolicy: ToolConnection["credentialPolicy"] = "shared",
+): ToolConnection {
+  return {
+    id,
+    companyId: "company-1",
+    applicationId: `app-${id}`,
+    name: "mcp.dreamdata.io/mcp",
+    status: "draft",
+    enabled: false,
+    authKind: "oauth",
+    transport: "mcp_remote",
+    credentialPolicy,
+    credentialSource: "paperclip_vault",
+    config: { url: DREAMDATA_URL },
+    transportConfig: {},
+  } as unknown as ToolConnection;
+}
+
+function oauthConnectResult(
+  id: string,
+  credentialPolicy: ToolConnection["credentialPolicy"] = "shared",
+  startUrl: string | null = null,
+): ConnectToolAppResult {
+  const connection = draftConnection(id, credentialPolicy);
+  return {
+    connectionId: id,
+    connection,
+    application: { id: `app-${id}`, name: "mcp.dreamdata.io/mcp" },
+    auth: {
+      kind: "oauth",
+      startUrl,
+      manualClientRequired: false,
+    },
+    actions: { readOnly: [], canMakeChanges: [] },
+  } as unknown as ConnectToolAppResult;
+}
+
+function dcrRejectedError(connectionId?: string) {
+  return Object.assign(new Error("The authorization server rejected Paperclip's callback URL."), {
+    status: 502,
+    body: {
+      error: "The authorization server rejected Paperclip's callback URL.",
+      details: {
+        code: "oauth_dynamic_client_registration_failed",
+        providerError: "invalid_redirect_uri",
+        status: 400,
+        ...(connectionId ? { connectionId } : {}),
+      },
+    },
+  });
+}
+
+async function settle() {
+  for (let i = 0; i < 8; i += 1) {
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 0));
+    });
+  }
+}
+
+async function renderFlow() {
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <ConnectionSetupFlow host="page" />
+      </QueryClientProvider>,
+    );
+  });
+  await settle();
+}
+
+function findButton(label: string): HTMLButtonElement {
+  const button = [...container.querySelectorAll("button")].find(
+    (item) => item.textContent?.trim() === label,
+  );
+  if (!button) {
+    throw new Error(`Button "${label}" not found. Available: ${[...container.querySelectorAll("button")].map((b) => b.textContent?.trim()).join(", ")}`);
+  }
+  return button as HTMLButtonElement;
+}
+
+async function setInputValue(input: HTMLInputElement, value: string) {
+  const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+  await act(async () => {
+    descriptor?.set?.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  fixture.companyId = "company-1";
+  fixture.search = `link=${encodeURIComponent(DREAMDATA_URL)}`;
+  fixture.params = {};
+  fixture.listGallery.mockResolvedValue({
+    apps: [],
+    oauthCallbackUrl: CALLBACK_URL,
+    capabilities: { canCreateOrganizationGrant: true, canSetCompanyInstall: true },
+  });
+  fixture.listApplications.mockResolvedValue({ applications: [] });
+  fixture.listConnections.mockResolvedValue({ connections: [] });
+  fixture.listAgents.mockResolvedValue([]);
+  fixture.putConnectionInstalls.mockResolvedValue({});
+  vi.spyOn(window, "open").mockReturnValue({
+    close: vi.fn(),
+    closed: false,
+    location: { href: "" },
+  } as unknown as Window);
+
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  queryClient.clear();
+  container.remove();
+  vi.restoreAllMocks();
+});
+
+describe("ConnectionSetupFlow — generic MCP OAuth recovery and draft resume", () => {
+  it("reopens entry with callback URL and client fields after DCR rejection and resumes the saved draft on retry", async () => {
+    fixture.connectApp
+      .mockResolvedValueOnce(oauthConnectResult("conn-draft-1", "shared", null))
+      .mockResolvedValueOnce(oauthConnectResult("conn-draft-1", "shared", "https://authenticate.dreamdata.io/authorize"));
+    fixture.startOAuth.mockRejectedValueOnce(dcrRejectedError("conn-draft-1"));
+
+    await renderFlow();
+
+    await act(async () => {
+      findButton("Check link").click();
+    });
+    await settle();
+
+    expect(fixture.startOAuth).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("This server didn't allow Paperclip's callback URL");
+    expect(container.textContent).not.toContain("Paperclip is temporarily unavailable");
+    expect(container.textContent).toContain(CALLBACK_URL);
+
+    const clientIdInput = container.querySelector<HTMLInputElement>("#generic-mcp-client-id");
+    expect(clientIdInput, "expected manual OAuth client ID input to be visible").not.toBeNull();
+
+    await setInputValue(clientIdInput!, "dreamdata-client-1");
+    await act(async () => {
+      findButton("Check link").click();
+    });
+    await settle();
+
+    expect(fixture.connectApp).toHaveBeenCalledTimes(2);
+    expect(fixture.connectApp.mock.calls[1]).toEqual([
+      "company-1",
+      expect.objectContaining({
+        link: DREAMDATA_URL,
+        authMode: "oauth",
+        resumeConnectionId: "conn-draft-1",
+        oauthClient: { clientId: "dreamdata-client-1" },
+      }),
+    ]);
+  });
+
+  it("starts a fresh draft instead of resuming when the user changes credential ownership before retrying", async () => {
+    fixture.connectApp
+      .mockResolvedValueOnce(oauthConnectResult("conn-draft-org", "shared", null))
+      .mockResolvedValueOnce(oauthConnectResult("conn-draft-personal", "per_user", "https://authenticate.dreamdata.io/authorize"));
+    fixture.startOAuth.mockRejectedValueOnce(dcrRejectedError("conn-draft-org"));
+
+    await renderFlow();
+
+    await act(async () => {
+      findButton("Check link").click();
+    });
+    await settle();
+
+    expect(container.textContent).toContain("This server didn't allow Paperclip's callback URL");
+
+    // Expand access defaults and switch from "Any human in the organization" (organization) to "Just me" (user).
+    await act(async () => {
+      findButton("Change").click();
+    });
+    await settle();
+
+    const justMeOption = [...container.querySelectorAll('[role="radio"]')].find(
+      (item) => item.textContent?.includes("Just me"),
+    ) as HTMLElement | undefined;
+    expect(justMeOption, "expected personal access radio option").toBeDefined();
+    await act(async () => {
+      justMeOption!.click();
+    });
+    await settle();
+
+    const clientIdInput = container.querySelector<HTMLInputElement>("#generic-mcp-client-id")!;
+    await setInputValue(clientIdInput, "dreamdata-personal-client");
+    await act(async () => {
+      findButton("Check link").click();
+    });
+    await settle();
+
+    expect(fixture.connectApp).toHaveBeenCalledTimes(2);
+    const retryPayload = fixture.connectApp.mock.calls[1]?.[1] as Record<string, unknown>;
+    expect(retryPayload.resumeConnectionId).toBeUndefined();
+    expect(retryPayload.grantKind).toBe("user");
+    expect(retryPayload.oauthClient).toEqual({ clientId: "dreamdata-personal-client" });
+  });
+
+  it("clears the saved draft after 404 or connection_setup_not_incomplete so the next retry starts fresh", async () => {
+    const staleNotIncompleteError = Object.assign(
+      new Error("Connection setup is no longer incomplete."),
+      {
+        status: 409,
+        body: {
+          error: "Connection setup is no longer incomplete.",
+          details: { code: "connection_setup_not_incomplete" },
+        },
+      },
+    );
+    const missingDraftError = Object.assign(new Error("Connection not found."), {
+      status: 404,
+      body: { error: "Connection not found." },
+    });
+
+    fixture.connectApp
+      .mockRejectedValueOnce(dcrRejectedError("conn-draft-stale-1"))
+      .mockRejectedValueOnce(staleNotIncompleteError)
+      .mockRejectedValueOnce(dcrRejectedError("conn-draft-stale-2"))
+      .mockRejectedValueOnce(missingDraftError)
+      .mockResolvedValueOnce(oauthConnectResult("conn-draft-fresh", "shared", "https://authenticate.dreamdata.io/authorize"));
+
+    await renderFlow();
+
+    // 1. Initial attempt fails DCR and records conn-draft-stale-1.
+    await act(async () => {
+      findButton("Check link").click();
+    });
+    await settle();
+
+    // 2. Retry sends resumeConnectionId: conn-draft-stale-1, receives connection_setup_not_incomplete, and clears it.
+    await act(async () => {
+      findButton("Check link").click();
+    });
+    await settle();
+    expect(fixture.connectApp.mock.calls[1]?.[1]).toEqual(
+      expect.objectContaining({ resumeConnectionId: "conn-draft-stale-1" }),
+    );
+
+    // 3. Next attempt starts fresh (no resumeConnectionId) and records conn-draft-stale-2.
+    await act(async () => {
+      findButton("Check link").click();
+    });
+    await settle();
+    expect((fixture.connectApp.mock.calls[2]?.[1] as Record<string, unknown>).resumeConnectionId).toBeUndefined();
+
+    // 4. Retry sends resumeConnectionId: conn-draft-stale-2, receives 404, and clears it.
+    await act(async () => {
+      findButton("Check link").click();
+    });
+    await settle();
+    expect(fixture.connectApp.mock.calls[3]?.[1]).toEqual(
+      expect.objectContaining({ resumeConnectionId: "conn-draft-stale-2" }),
+    );
+
+    // 5. Final retry omits resumeConnectionId and succeeds with a fresh draft.
+    await act(async () => {
+      findButton("Check link").click();
+    });
+    await settle();
+    expect((fixture.connectApp.mock.calls[4]?.[1] as Record<string, unknown>).resumeConnectionId).toBeUndefined();
+  });
+});
