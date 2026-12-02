@@ -18,6 +18,7 @@ import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { issueRoutes } from "../routes/issues.js";
+import { resolveHeadlessActor } from "../services/headless-common.js";
 import { issueService } from "../services/issues.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -1326,5 +1327,169 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
         data: { passed: true, total: 12, failed: 0 },
       },
     ]);
+  });
+
+  it("10. self-heals drifted company issueCounter on channel post and batch create without O(N) pre-scans", async () => {
+    const app = express();
+    app.use(express.json());
+    app.use(
+      actorMiddleware(db, {
+        deploymentMode: "authenticated",
+        resolveSession: async (req) => {
+          const uid = req.header("x-test-user-id");
+          if (!uid) return null;
+          return {
+            session: { id: `sess-${uid}`, userId: uid },
+            user: { id: uid, name: uid, email: `${uid}@example.test` },
+          };
+        },
+      }),
+    );
+    app.use(
+      "/api",
+      headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }),
+    );
+    app.use(errorHandler);
+
+    const [companyRow] = await db
+      .select({ issuePrefix: companies.issuePrefix })
+      .from(companies)
+      .where(eq(companies.id, companyId));
+    const prefix = companyRow!.issuePrefix;
+
+    await db.insert(issues).values({
+      companyId,
+      title: "Imported legacy #50 without #1..49",
+      status: "backlog",
+      scope: "board",
+      issueNumber: 50,
+      identifier: `${prefix}-50`,
+      createdByUserId: ownerUserId,
+    });
+    await db
+      .update(companies)
+      .set({ issueCounter: 0 })
+      .where(eq(companies.id, companyId));
+
+    const postRes = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .set("x-test-user-id", ownerUserId)
+      .set("x-paperclip-actor-profile", "perf-bot")
+      .send({
+        channel: "eng/perf",
+        text: "Post after non-colliding drifted counter",
+        labels: { env: "prod" },
+        tagLabels: ["fast-path"],
+      })
+      .expect(201);
+
+    expect(postRes.body.identifier).toBe(`${prefix}-51`);
+    expect(postRes.body.channel).toBe("eng/perf");
+    expect(postRes.body.kvLabels).toEqual({ env: "prod" });
+    expect(postRes.body.tagLabels).toEqual(["fast-path"]);
+    expect(postRes.body.actorProfile).toBe("perf-bot");
+
+    await db.insert(issues).values({
+      companyId,
+      title: "Lone backdated imported #95 without #52..94",
+      status: "backlog",
+      scope: "board",
+      issueNumber: 95,
+      identifier: `${prefix}-95`,
+      createdByUserId: ownerUserId,
+      createdAt: new Date("2000-01-01T00:00:00.000Z"),
+      updatedAt: new Date("2000-01-01T00:00:00.000Z"),
+    });
+
+    const batchRes = await request(app)
+      .post(`/api/companies/${companyId}/issues/batch`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        channel: "eng/perf",
+        tasks: [
+          { key: "t1", title: "Batch task 1" },
+          { key: "t2", title: "Batch task 2", needs: ["t1"] },
+        ],
+      })
+      .expect(201);
+
+    expect(batchRes.body.tasks.map((t: { identifier: string }) => t.identifier)).toEqual([
+      `${prefix}-96`,
+      `${prefix}-97`,
+    ]);
+
+    const [concurrentPost, concurrentBatch] = await Promise.all([
+      request(app)
+        .post(`/api/companies/${companyId}/channels/posts`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          channel: "eng/perf",
+          text: "Concurrent tagged post",
+          tagLabels: ["shared-concurrent-z", "shared-concurrent-a"],
+        }),
+      request(app)
+        .post(`/api/companies/${companyId}/issues/batch`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          channel: "eng/perf",
+          tasks: [
+            {
+              key: "ct1",
+              title: "Concurrent tagged batch task",
+              tagLabels: ["shared-concurrent-a", "shared-concurrent-z"],
+            },
+          ],
+        }),
+    ]);
+    expect(concurrentPost.status).toBe(201);
+    expect(concurrentBatch.status).toBe(201);
+    expect(concurrentPost.body.tagLabels.sort()).toEqual([
+      "shared-concurrent-a",
+      "shared-concurrent-z",
+    ]);
+
+    await db.insert(agents).values([
+      {
+        companyId,
+        name: "\t雪\t",
+        role: "engineer",
+        status: "idle",
+      },
+      {
+        companyId,
+        name: "\tguardian-bot\t",
+        role: "engineer",
+        status: "idle",
+      },
+    ]);
+
+    const tabReservedRes = await request(app)
+      .post(`/api/companies/${companyId}/channels/posts`)
+      .set("x-test-user-id", ownerUserId)
+      .set("x-paperclip-actor-profile", "guardian-bot")
+      .send({ channel: "eng/perf", text: "Should collide with tab-padded agent" });
+    expect(tabReservedRes.status).toBe(409);
+    expect(tabReservedRes.body.code).toBe("profile_matches_registered_agent");
+
+    await expect(
+      resolveHeadlessActor(
+        db,
+        {
+          actor: {
+            type: "board",
+            userId: ownerUserId,
+            source: "session",
+            companyIds: [companyId],
+            isInstanceAdmin: false,
+          },
+          header: (name: string) =>
+            name.toLowerCase() === "x-paperclip-actor-profile" ? "雪" : undefined,
+        } as any,
+        companyId,
+        { deploymentMode: "authenticated", requiredAction: "post" },
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+    });
   });
 });
