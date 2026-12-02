@@ -1,4 +1,8 @@
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
+import { checkpointProfileForRun } from "../tool-access/connections/content-cleaning.js";
+import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
+import { applyNativeAcceptedOutcome, deriveNativeAcceptedOutcome, NATIVE_ACCEPTED_OUTCOME_KEY } from "./native-accepted-outcome.js";
+import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
 import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { and, asc, eq, gt, or, sql } from "drizzle-orm";
@@ -41,6 +45,10 @@ import { lockNativeRunnerCheckpointOwner, nativeRunnerCheckpointOwnerLock, valid
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES } from "./native-retired-backup-source.js";
 import { recordRunEventCommitted } from "../server-metrics.js";
+import {
+  extractRunPlatformDiagnosticsFromEvent,
+  recordRunPlatformDiagnostics,
+} from "../run-platform-diagnostics.js";
 
 export interface PaperclipControlPlaneBinding {
   companyId: string;
@@ -313,6 +321,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         contextSnapshot: (publication ? sql<Record<string, unknown>>`jsonb_build_object('conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration')` : sql<null>`null`).as("publication_context"),
         resultJson: (publication ? sql<Record<string, unknown>>`jsonb_build_object('nativeCancellation', ${heartbeatRuns.resultJson}->'nativeCancellation',
           'cancellation', ${heartbeatRuns.resultJson}->'cancellation', 'startupCancellation', ${heartbeatRuns.resultJson}->'startupCancellation')` : sql<null>`null`).as("publication_cancellation"),
+        contentDeletedAt: sql<string | null>`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER}`.as("content_deleted_at"),
         startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt,
         companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
         runtimeMode: heartbeatRuns.runtimeMode, nativeIssueId: heartbeatRuns.nativeIssueId,
@@ -330,6 +339,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       // outer clock sample, including when either lock waits.
       const selected = await tx.with(...(ownerLock ? [ownerLock] : []), ...(publicationIssue ? [publicationIssue] : []), lockedRun).select({ run: {
         id: lockedRun.id, status: lockedRun.status, contextSnapshot: lockedRun.contextSnapshot, resultJson: lockedRun.resultJson,
+        contentDeletedAt: lockedRun.contentDeletedAt,
         startedAt: lockedRun.startedAt, createdAt: lockedRun.createdAt,
         companyId: lockedRun.companyId, agentId: lockedRun.agentId,
         runtimeMode: lockedRun.runtimeMode, nativeIssueId: lockedRun.nativeIssueId,
@@ -389,7 +399,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         }
       }
       await tx.update(heartbeatRuns).set({
-        runnerProfileJson: profile,
+        runnerProfileJson: checkpointProfileForRun(run.contentDeletedAt, profile),
         sessionIdAfter: snapshot.providerSessionId ?? snapshot.sessionId,
         nativePhase: snapshot.semanticResult ? "workspace_finalizing" : "observed",
         nativePhaseUpdatedAt: new Date(),
@@ -536,6 +546,21 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       } catch {
       }
       await this.#onCommittedEvent?.(event, persisted.row.seq);
+      const diagnosticCodes = extractRunPlatformDiagnosticsFromEvent(
+        persisted.row.eventType,
+        persisted.row.message,
+        persisted.row.payload as Record<string, unknown> | null,
+      );
+      if (diagnosticCodes.length > 0) {
+        void recordRunPlatformDiagnostics(this.#db, {
+          companyId: this.#binding.companyId,
+          runId: this.#binding.runId,
+          agentId: this.#binding.agentId,
+          codes: diagnosticCodes,
+          runtimeMode: "native",
+          occurredAt: persisted.row.createdAt,
+        });
+      }
     } else {
       // A recovered runner may replay the event whose durable side effects
       // parked the prior attempt. Do not repeat those effects, but let the
@@ -742,9 +767,15 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         return false;
       }
       if (owner?.resultId) throw new Error("structured_result_replay_conflict");
+      const acceptedOutcome = value.terminal.runTerminalState === "failed" && value.terminal.reportedWorkDisposition === "done"
+        ? deriveNativeAcceptedOutcome({ terminal: value.terminal,
+          ...await readPersistedNativeFailureEvidence(tx as unknown as Db, run, value.turnId ?? null, value.terminal) })
+        : null;
+      const effectiveTerminal = applyNativeAcceptedOutcome(acceptedOutcome, value.terminal);
       const resultJson = {
         result: validated.result,
         terminal: value.terminal,
+        ...(acceptedOutcome ? { [NATIVE_ACCEPTED_OUTCOME_KEY]: acceptedOutcome } : {}),
         normalizationDiagnostics: {
           ignoredAttentionRequests: normalizationDiagnostics.ignoredAttentionRequests,
         },
@@ -792,8 +823,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
           // Publish the accepted contract with its durable receipt. Recovery
           // may settle this run without the original adapter ever returning.
           nativeTerminal: value.terminal,
-          prpTurnTerminalState: value.terminal.turnTerminalState,
-          prpRunTerminalState: value.terminal.runTerminalState,
+          prpTurnTerminalState: effectiveTerminal.turnTerminalState,
+          prpRunTerminalState: effectiveTerminal.runTerminalState,
           prpReportedWorkDisposition: value.terminal.reportedWorkDisposition,
         },
         updatedAt: new Date(),

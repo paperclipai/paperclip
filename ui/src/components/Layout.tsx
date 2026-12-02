@@ -5,16 +5,19 @@ import { useBrowserTimeZoneSync } from "@/hooks/useBrowserTimeZoneSync";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
 import { DesignSandboxSidebar } from "./DesignSandboxSidebar";
 import { BoardDialogs } from "./BoardDialogs";
+import { CloudTrialGate } from "./CloudTrialGate";
 import { ChatSetupSidebarProvider } from "@/context/ChatSetupSidebarContext";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { ArrowLeft } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { Outlet, useLocation, useNavigate, useNavigationType, useParams } from "@/lib/router";
 import { Sidebar } from "./Sidebar";
 import { CompanySettingsSidebar } from "./CompanySettingsSidebar";
 import { CompanySettingsNav } from "./access/CompanySettingsNav";
-import { AppsSidebar, AppsMobileNav } from "./AppsSidebar";
-import { AppDetailSidebar } from "./AppConnectionSidebar";
-import { AgentContextualSidebar } from "./AgentContextualSidebar";
+import { AppsMobileNav, AppsSidebar, appsRouteHasMobileNav, useAppsDeveloperTabs } from "./AppsSidebar";
+import { appsRouteHasRail } from "../pages/apps/apps-rail";
+import { AppDetailMobileNav, AppDetailSidebar } from "./AppConnectionSidebar";
+import { AgentContextualMobileNav, AgentContextualSidebar } from "./AgentContextualSidebar";
 import { SkillsContextualSidebar } from "./SkillsContextualSidebar";
 import { BreadcrumbBar } from "./BreadcrumbBar";
 import { PropertiesPanel } from "./PropertiesPanel";
@@ -70,6 +73,8 @@ function getCompanyRouteSegment(pathname: string, companyPrefix: string | undefi
 }
 
 const RESERVED_APP_SUBPATHS = new Set([
+  "plugin",
+  "category",
   "browse",
   "connections",
   "assistant-connection",
@@ -92,7 +97,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     isMobile,
   } = useSidebar();
   const { openNewIssue, openOnboarding } = useDialogActions();
-  const { togglePanelVisible, setPanelVisible } = usePanel();
+  const { panelContent, panelVisible, panelShowsArtifact, togglePanelVisible, setPanelVisible } = usePanel();
   // Optional: Layout also renders in harnesses without a ToastProvider.
   const pushToast = useOptionalToastActions()?.pushToast ?? null;
   const {
@@ -128,15 +133,31 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   }, [coordinatorWorkspaceEnabled, location.pathname, setPanelVisible]);
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
   const isAgentChatRoute = agentChatEnabled && companyPathSegments[0]?.toLowerCase() === "chats";
+  const desktopAgentChat = !isMobile && isAgentChatRoute;
+  const measureChatSpace = desktopAgentChat && panelVisible && panelContent != null && panelShowsArtifact;
+  const chatAreaRef = useRef<HTMLDivElement>(null);
+  const [chatListTooWide, setChatListTooWide] = useState(false);
+  const chatListCollapsed = measureChatSpace && chatListTooWide;
+
+  useLayoutEffect(() => {
+    const area = chatAreaRef.current;
+    if (!measureChatSpace || !area) return;
+    const tokens = getComputedStyle(document.documentElement);
+    const listWidth = Number.parseFloat(tokens.getPropertyValue("--sz-280px"));
+    const conversationMinWidth = Number.parseFloat(tokens.getPropertyValue("--sz-420px"));
+    const measure = () => setChatListTooWide(area.clientWidth < listWidth + conversationMinWidth);
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(area);
+    return () => observer?.disconnect();
+  }, [measureChatSpace]);
+
   // Chat keeps its header beside the agent sidebar, including before an agent is selected.
   const useStreamlinedTaskDetailShell = streamlinedUiEnabled && (isTaskDetailRoute || isAgentChatRoute);
   const useInsetTaskDetailHeader = useStreamlinedTaskDetailShell && !isAgentChatRoute;
   const isToolsRoute = companyPathSegments[0]?.toLowerCase() === "tools";
   const isAppsRoute = companyPathSegments[0]?.toLowerCase() === "apps";
-  const appDetailConnectionId =
-    isAppsRoute && companyPathSegments[1] && !RESERVED_APP_SUBPATHS.has(companyPathSegments[1].toLowerCase())
-      ? companyPathSegments[1]
-      : null;
+  const appsDeveloperTabs = useAppsDeveloperTabs();
   const appDetailApplicationId =
     isAppsRoute && companyPathSegments[1]?.toLowerCase() === "app" && companyPathSegments[2]
       ? companyPathSegments[2]
@@ -186,11 +207,9 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     <CompanySettingsSidebar />
   ) : !streamlinedUiEnabled && shellRoute.builtInContextualSurface === "skills" ? (
     <SkillsContextualSidebar />
-  ) : appDetailConnectionId ? (
-    <AppDetailSidebar kind="connection" connectionId={appDetailConnectionId} />
   ) : appDetailApplicationId ? (
     <AppDetailSidebar kind="application" applicationId={appDetailApplicationId} />
-  ) : isAppsRoute || isToolsRoute ? (
+  ) : appsRouteHasRail(companyPathSegments, appsDeveloperTabs.length > 0) ? (
     <AppsSidebar />
   ) : routeSidebarSlot ? (
     streamlinedUiEnabled ? (
@@ -218,6 +237,34 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     <AgentContextualSidebar agentRef={agentId} />
   ) : sharedSecondarySidebar;
   const hasSecondarySidebar = secondarySidebar != null;
+  const mobileContextualNav = !isMobile ? null : isCompanySettingsRoute ? (
+    <div className="border-b border-border px-4 pb-3">
+      <CompanySettingsNav />
+    </div>
+  ) : isAgentChatRoute ? (
+    <AgentConversationsSidebar mobileSwitcher />
+  ) : shellRoute.builtInContextualSurface === "agent" && agentId ? (
+    <AgentContextualMobileNav agentRef={agentId} />
+  ) : appDetailApplicationId ? (
+    <AppDetailMobileNav kind="application" applicationId={appDetailApplicationId} />
+  ) : appsRouteHasRail(companyPathSegments, appsDeveloperTabs.length > 0)
+    && appsRouteHasMobileNav(location.pathname, appsDeveloperTabs.length > 0) ? (
+    <AppsMobileNav />
+  ) : null;
+  const mobileDrawerContextualLabel = isAgentChatRoute
+    ? "Chats"
+    : shellRoute.builtInContextualSurface === "agent"
+      ? "Agent"
+      : isCompanySettingsRoute
+        ? "Settings"
+        : appDetailApplicationId || isAppsRoute || isToolsRoute
+          ? "Apps"
+          : shellRoute.builtInContextualSurface === "skills"
+            ? "Skills"
+            : routeSidebarSlot?.displayName ?? "Section";
+  const defaultMobileDrawerPane: "workspace" | "contextual" =
+    hasSecondarySidebar && mobileContextualNav == null ? "contextual" : "workspace";
+  const [mobileDrawerPane, setMobileDrawerPane] = useState<"workspace" | "contextual">(defaultMobileDrawerPane);
   const keepsPrimarySidebar = streamlinedUiEnabled && hasSecondarySidebar && (
     isAgentChatRoute
     || shellRoute.builtInContextualSurface === "agent"
@@ -231,6 +278,14 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     : routeSidebarSlot && !shellRoute.builtInContextualSurface
       ? `plugin:${routeSidebarSlot.id}`
       : shellRoute.builtInContextualSurface;
+  useEffect(() => {
+    setMobileDrawerPane(defaultMobileDrawerPane);
+  }, [contextualSurface, defaultMobileDrawerPane]);
+  useEffect(() => {
+    if (!sidebarOpen) {
+      setMobileDrawerPane(defaultMobileDrawerPane);
+    }
+  }, [sidebarOpen, defaultMobileDrawerPane]);
   const previousShellRoute = useRef<{
     pathname: string;
     surface: ContextualSidebarSurface | null;
@@ -497,36 +552,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       <WorktreeBanner />
       <DevRestartBanner devServer={health?.devServer} />
       <div className={cn("app-main-row min-h-0 flex-1", isMobile ? "w-full" : "flex overflow-clip")}>
-        {isMobile && sidebarOpen && (
-          <button
-            type="button"
-            className="fixed inset-0 z-40 bg-black/50"
-            onClick={() => setSidebarOpen(false)}
-            aria-label="Close sidebar"
-          />
-        )}
-
-        {isMobile ? (
-          <div
-            className={cn(
-              "fixed inset-y-0 left-0 z-50 flex flex-col overflow-hidden pt-(--sz-safe-top) transition-transform duration-100 ease-out",
-              sidebarOpen ? "translate-x-0" : "-translate-x-full"
-            )}
-          >
-            <div className="flex flex-1 min-h-0 overflow-hidden">
-              <div className="w-60 shrink-0 overflow-hidden">
-                {hasSecondarySidebar ? (
-                  <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
-                ) : (
-                  <Sidebar>{sidebarSections}</Sidebar>
-                )}
-              </div>
-            </div>
-            <SidebarAccountMenu
-              deploymentMode={health?.deploymentMode}
-            />
-          </div>
-        ) : (
+        {!isMobile ? (
           <SidebarShell
             open={sidebarOpen}
             resizable
@@ -548,7 +574,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               />
             </>}
           </SidebarShell>
-        )}
+        ) : null}
 
         {!isMobile && !isAgentChatRoute && ((showsAdjacentSecondarySidebar && !keepsPrimarySidebar) || (designSandbox && replacesPrimarySidebar)) ? (
           <SecondarySidebar className="w-60 shrink-0">
@@ -565,24 +591,28 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
             )}
           >
             <StandaloneBrowserControls mobile={isMobile} />
-            <BreadcrumbBar showPropertiesToggle={isAgentChatRoute} />
-            {isMobile && isCompanySettingsRoute ? (
-              <div className="border-b border-border px-4 pb-3">
-                <CompanySettingsNav />
-              </div>
-            ) : null}
+            <BreadcrumbBar showPropertiesToggle={isAgentChatRoute} toolbarAction={chatListCollapsed ? <AgentConversationsSidebar compact /> : undefined} />
+            {mobileContextualNav}
           </div>
           <div className={cn(
             "app-content-row",
             isMobile ? "block" : "flex flex-1 min-h-0",
             !isMobile && useStreamlinedTaskDetailShell && "streamlined-task-detail-surface",
           )}>
-            {!isMobile && (keepsPrimarySidebar || isAgentChatRoute) ? (
-              <SecondarySidebar className={cn(isAgentChatRoute ? "w-70" : "w-60", "shrink-0 bg-background")}>
+            {!isMobile && keepsPrimarySidebar && !isAgentChatRoute ? (
+              <SecondarySidebar className="w-60 shrink-0 bg-background">
                 {secondarySidebar}
               </SecondarySidebar>
             ) : null}
-            <div className={cn(!isMobile && useStreamlinedTaskDetailShell ? "flex min-w-0 flex-1 flex-col" : "contents")}>
+            <div
+              ref={desktopAgentChat ? chatAreaRef : undefined}
+              className={cn(desktopAgentChat ? "flex min-w-0 flex-1" : !isMobile && useStreamlinedTaskDetailShell ? "flex min-w-0 flex-1 flex-col" : "contents")}
+            >
+              {desktopAgentChat ? (
+                <SecondarySidebar className={cn("w-(--sz-280px) shrink-0 bg-background", chatListCollapsed && "hidden")}>
+                  {secondarySidebar}
+                </SecondarySidebar>
+              ) : null}
               {!isMobile && useInsetTaskDetailHeader ? (
                 <>
                   <StandaloneBrowserControls mobile={false} />
@@ -615,6 +645,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               }
               className={cn(
                 "flex-1 p-4 outline-none md:p-6",
+                desktopAgentChat && "min-w-0",
                 // The task thread owns its scrollable top spacing. Leaving the
                 // page shell's top padding in place creates a stationary dark
                 // strip below the breadcrumb while messages scroll behind it.
@@ -629,7 +660,6 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
                   : "overflow-auto [scrollbar-gutter:stable]",
               )}
             >
-              {isMobile && isAppsRoute && (!companyPathSegments[1] || companyPathSegments[1] === "review") ? <AppsMobileNav /> : null}
               {hasUnknownCompanyPrefix ? (
                 <NotFoundPage
                   scope="invalid_company_prefix"
@@ -646,9 +676,78 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           </div>
         </div>
       </div>
-      {isMobile && <MobileBottomNav visible={mobileNavVisible} />}
+      {isMobile && <MobileBottomNav visible={mobileNavVisible && !sidebarOpen} />}
+      {isMobile && sidebarOpen && (
+        <button
+          type="button"
+          data-slot="mobile-drawer-backdrop"
+          className="fixed inset-0 z-40 bg-black/50"
+          onClick={() => setSidebarOpen(false)}
+          aria-label="Close sidebar"
+        />
+      )}
+      {isMobile ? (
+        <div
+          data-mobile-drawer="true"
+          inert={!sidebarOpen}
+          className={cn(
+            "fixed inset-y-0 left-0 z-50 flex flex-col overflow-hidden bg-background pt-(--sz-safe-top) transition-transform duration-100 ease-out",
+            sidebarOpen ? "translate-x-0" : "-translate-x-full",
+          )}
+        >
+          {hasSecondarySidebar ? (
+            <div
+              data-slot="mobile-drawer-switcher"
+              className="flex w-60 shrink-0 items-center gap-1 border-b border-r border-border bg-muted p-2"
+            >
+              <button
+                type="button"
+                aria-pressed={mobileDrawerPane === "workspace"}
+                onClick={() => setMobileDrawerPane("workspace")}
+                className={cn(
+                  "flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  mobileDrawerPane === "workspace"
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
+                )}
+              >
+                {mobileDrawerPane === "contextual" ? (
+                  <ArrowLeft className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                ) : null}
+                <span className="truncate">Workspace</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={mobileDrawerPane === "contextual"}
+                onClick={() => setMobileDrawerPane("contextual")}
+                className={cn(
+                  "flex min-w-0 flex-1 items-center justify-center rounded-md px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  mobileDrawerPane === "contextual"
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
+                )}
+              >
+                <span className="truncate">{mobileDrawerContextualLabel}</span>
+              </button>
+            </div>
+          ) : null}
+          <div className="flex flex-1 min-h-0 overflow-hidden">
+            <div className="w-60 shrink-0 overflow-hidden">
+              {hasSecondarySidebar && mobileDrawerPane === "contextual" ? (
+                <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
+              ) : (
+                <Sidebar>{sidebarSections}</Sidebar>
+              )}
+            </div>
+          </div>
+          <SidebarAccountMenu
+            deploymentMode={health?.deploymentMode}
+          />
+        </div>
+      ) : null}
       <CommandPalette />
       <BoardDialogs />
+      <CloudTrialGate />
       <KeyboardShortcutsCheatsheet open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
       <ToastViewport />
       {isMobile ? <AnnouncementWell health={health} placement="floating" /> : null}

@@ -1,4 +1,4 @@
-import type { SetIssueTitle } from "@paperclipai/shared";
+import type { IssueInboxArchiveFilter, SetIssueTitle } from "@paperclipai/shared";
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS, type IssueChatBootstrap } from "@paperclipai/shared";
 import type { RunForIssue } from "./activity";
 import type { ActiveRunForIssue, LiveRunForIssue } from "./heartbeats";
@@ -207,6 +207,7 @@ export type IssueListFilters = {
   assigneeUserId?: string;
   touchedByUserId?: string;
   inboxArchivedByUserId?: string;
+  inboxArchive?: IssueInboxArchiveFilter;
   unreadForUserId?: string;
   /** Add the current board user's read state without filtering task membership. */
   includeReadState?: boolean;
@@ -231,6 +232,8 @@ export type IssueListFilters = {
   sortField?: "updated" | "created" | "id";
   afterId?: string;
   sortDir?: "asc" | "desc";
+  /** ISO 8601 timestamp — only issues whose stored updatedAt is strictly before it. */
+  updatedBefore?: string;
 };
 
 function issueListSearchParams(filters?: IssueListFilters) {
@@ -250,6 +253,7 @@ function issueListSearchParams(filters?: IssueListFilters) {
     params.set("assigneeUserId", filters.assigneeUserId);
   if (filters?.touchedByUserId)
     params.set("touchedByUserId", filters.touchedByUserId);
+  if (filters?.inboxArchive) params.set("inboxArchive", filters.inboxArchive);
   if (filters?.inboxArchivedByUserId)
     params.set("inboxArchivedByUserId", filters.inboxArchivedByUserId);
   if (filters?.unreadForUserId)
@@ -284,6 +288,7 @@ function issueListSearchParams(filters?: IssueListFilters) {
     params.set("offset", String(filters.offset));
   if (filters?.sortField) params.set("sortField", filters.sortField);
   if (filters?.sortDir) params.set("sortDir", filters.sortDir);
+  if (filters?.updatedBefore) params.set("updatedBefore", filters.updatedBefore);
   if (filters?.afterId) params.set("afterId", filters.afterId);
   return params;
 }
@@ -732,10 +737,12 @@ export const issuesApi = {
     interrupt?: boolean,
     attachmentIds?: string[],
     clientRequestId?: string,
+    nativeCommand?: "swarm",
   ) =>
     confirmedCommentResponse(
       api.post<IssueComment>(`/issues/${id}/comments`, {
         body,
+        ...(nativeCommand ? { nativeCommand } : {}),
         ...(clientRequestId ? { clientRequestId } : {}),
         ...(reopen === undefined ? {} : { reopen }),
         ...(interrupt === undefined ? {} : { interrupt }),
@@ -821,6 +828,31 @@ export const issuesApi = {
     api.post<IssueAccessGrant>(`/issues/${id}/access-grants/${grantId}/revoke`, {}),
   setVisibility: (id: string, visibility: IssueVisibility) =>
     api.patch<IssueUpdateResponse>(`/issues/${id}`, { visibility }),
+  updateKvLabels: (
+    id: string,
+    payload: {
+      set?: Record<string, string>;
+      delete?: string[];
+      unset?: string[];
+      ifMatch?: Record<string, string | null>;
+      if?: Record<string, string | null>;
+    },
+  ) => {
+    const body: {
+      set?: Record<string, string>;
+      unset?: string[];
+      if?: Record<string, string | null>;
+    } = {};
+    if (payload.set !== undefined) body.set = payload.set;
+    const unset = payload.unset ?? payload.delete;
+    if (unset !== undefined) body.unset = unset;
+    const cas = payload.if ?? payload.ifMatch;
+    if (cas !== undefined) body.if = cas;
+    return api.patch<{ id: string; kvLabels: Record<string, string>; cursor: string }>(
+      `/issues/${encodeURIComponent(id)}/kv-labels`,
+      body,
+    );
+  },
   listApprovals: (id: string) => api.get<Approval[]>(`/issues/${id}/approvals`),
   linkApproval: (id: string, approvalId: string) =>
     api.post<Approval[]>(`/issues/${id}/approvals`, { approvalId }),

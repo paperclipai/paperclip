@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { adapterLoginCommandKey } from "../adapter-login.js";
 import {
   PLUGIN_STATUSES,
   PLUGIN_CATEGORIES,
@@ -168,6 +169,7 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
   skillKeys: z.array(z.string().min(1).max(100)).max(100).optional(),
   requiresAgent: z.boolean().optional(),
   supportsTasks: z.boolean().optional(),
+  supportedAdapters: z.array(z.string().regex(/^[a-z0-9][a-z0-9_:-]{0,63}$/)).max(64).optional(),
   freshWorkspaceVersion: z.literal(1).optional(),
   creationOperationVersion: z.literal(1).optional(),
   warmTaskVersion: z.literal(1).optional(),
@@ -193,6 +195,7 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
   // The neutral transport capability: does the provider host an interactive
   // login on a real pseudo-terminal? Validate a literal boolean only.
   supportsLoginPty: z.boolean().optional(),
+  supportsAgentlessLogin: z.boolean().optional(),
   // Deprecated alias for `supportsLoginPty`. It exists only so an external
   // plugin manifest that declares the old name still loads. Validate a literal
   // boolean only. The transform below canonicalizes it onto `supportsLoginPty`
@@ -200,6 +203,23 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
   supportsSetupTokenLogin: z.boolean().optional(),
   configSchema: jsonSchemaSchema,
 }).strict().superRefine((driver, ctx) => {
+  if (driver.supportedAdapters) {
+    const adapters = driver.supportedAdapters;
+    if (new Set(adapters).size !== adapters.length) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Supported adapters must be unique", path: ["supportedAdapters"] });
+    }
+    if (driver.kind !== "environment_driver" || driver.supportsTasks !== true) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Only a Runner task environment driver declares supported adapters", path: ["supportedAdapters"] });
+    }
+    const signIns = adapters.filter((adapter) => adapterLoginCommandKey(adapter) !== undefined);
+    if (signIns.length > 0 && ((driver.supportsLoginPty ?? driver.supportsSetupTokenLogin) !== true || driver.creationOperationVersion !== 1)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Supported adapters with a Paperclip sign-in (${signIns.join(", ")}) require supportsLoginPty and creationOperationVersion 1`,
+        path: ["supportedAdapters"],
+      });
+    }
+  }
   // Reject a manifest that carries both the alias and the canonical field with
   // different values. Matching values pass. A single field passes.
   if (
@@ -829,6 +849,7 @@ export const pluginManifestV1Schema = z.object({
   database: pluginDatabaseDeclarationSchema.optional(),
   apiRoutes: z.array(pluginApiRouteDeclarationSchema).optional(),
   environmentDrivers: z.array(pluginEnvironmentDriverDeclarationSchema).optional(),
+  loginDriverPreference: z.array(z.string()).min(1).max(64).optional(),
   agents: z.array(pluginManagedAgentDeclarationSchema).optional(),
   projects: z.array(pluginManagedProjectDeclarationSchema).optional(),
   routines: z.array(pluginManagedRoutineDeclarationSchema).optional(),
@@ -1180,6 +1201,14 @@ export const pluginManifestV1Schema = z.object({
         message: `Duplicate tool names: ${[...new Set(duplicates)].join(", ")}`,
         path: ["tools"],
       });
+    }
+  }
+
+  if (manifest.loginDriverPreference) {
+    const keys = new Set(manifest.environmentDrivers?.filter(driver => driver.kind === "environment_driver" && driver.supportsLoginPty).map(driver => driver.driverKey));
+    if (new Set(manifest.loginDriverPreference).size !== manifest.loginDriverPreference.length ||
+        manifest.loginDriverPreference.some(key => !keys.has(key))) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["loginDriverPreference"], message: "Login preferences must name distinct login-capable environment drivers declared by this plugin" });
     }
   }
 
