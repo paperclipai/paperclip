@@ -1,3 +1,4 @@
+import { getTaskHistoryAction } from "../protocol-actions/get-task-history.js";
 import { taskDocumentKeySchema } from "../protocol-actions/task-document-key-schema.js";
 import { getWorkspaceAction } from "../protocol-actions/get-workspace.js";
 import { handoffCaseAction } from "../protocol-actions/handoff-case.js";
@@ -11,6 +12,14 @@ import { listProjectsDescription, listProjectsInputSchema } from "../protocol-ac
 import { setTaskTitleAction } from "../protocol-actions/set-task-title.js";
 import { sendChatMessageAction } from "../protocol-actions/send-chat-message.js";
 import { reassignTaskAction } from "../protocol-actions/reassign-task.js";
+import { listRoutinesAction } from "../protocol-actions/list-routines.js";
+import { updateRoutineAction } from "../protocol-actions/update-routine.js";
+import { updateSkillDetailsAction } from "../protocol-actions/update-skill-details.js";
+import {
+  createAreaAction, createResponsibilityAction, deleteAreaAction, deleteResponsibilityAction, fileUnderResponsibilityAction,
+  findResponsibilitiesForAction, getResponsibilityAction, listResponsibilitiesAction, removeFromResponsibilityAction,
+  updateAreaAction, updateResponsibilityAction,
+} from "../protocol-actions/responsibilities.js";
 import type {
   PaperclipJsonSchema,
   PaperclipSemanticActionDescriptor,
@@ -21,6 +30,10 @@ import { createSkillAction } from "../protocol-actions/create-skill.js";
 import { searchApiAction } from "../protocol-actions/search-api.js";
 import { callApiAction } from "../protocol-actions/call-api.js";
 import { projectIconSchema, projectRepositoryUrlSchema } from "../protocol-actions/create-project.js";
+import {
+  REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH,
+  REQUEST_HUMAN_INPUT_TITLE_MAX_LENGTH,
+} from "../protocol-actions/request-human-input.js";
 
 const ALL_MODES = ["standard", "ask", "planning", "skill_test"] as const;
 const WORK_MODES = ["standard", "planning", "skill_test"] as const;
@@ -143,7 +156,7 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
   descriptor({
     operationId: "get_task_history",
     title: "Get active task history",
-    description: "Read bounded comments on the active task.",
+    description: getTaskHistoryAction.live.descriptor.description,
     inputSchema: object({
       limit: { type: "integer", minimum: 1, maximum: 200, default: 50 },
     }),
@@ -188,7 +201,35 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     description: "Append a durable progress comment to the active task.",
     effect: "write",
     inputSchema: object(
-      { ...idempotency, body: text("Multiline progress update.") },
+      {
+        ...idempotency,
+        body: text("Multiline progress update. Fenced ```json schema=<name>@<version> blocks in body are automatically extracted and validated against company and built-in JSON schemas."),
+        kvLabels: {
+          type: "array",
+          description: "Optional key-value metadata attached to the progress comment (max 64 entries). Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
+          maxItems: 64,
+          items: object(
+            {
+              key: { type: "string", pattern: "^[a-z0-9][a-z0-9_.-]{0,63}$", minLength: 1, maxLength: 64 },
+              value: { type: "string", minLength: 1, maxLength: 256 },
+            },
+            ["key", "value"],
+          ),
+        },
+        schemaBlocks: {
+          type: "array",
+          description: "Optional structured <name>@<version> blocks validated against company or built-in JSON schemas.",
+          maxItems: 64,
+          items: object(
+            {
+              schema: { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{0,63}$", minLength: 1, maxLength: 64, description: "Schema name without @version (for example 'test-report')." },
+              version: { type: "integer", minimum: 1, description: "Positive integer schema version (for example 1)." },
+              dataJson: { type: "string", minLength: 2, maxLength: 65_536, description: "JSON-encoded object matching the schema." },
+            },
+            ["schema", "version", "dataJson"],
+          ),
+        },
+      },
       ["idempotencyKey", "body"],
     ),
     outputSchema: operationReceipt,
@@ -252,8 +293,8 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
             "item_verdicts",
           ],
         },
-        title: text("Interaction card title.", 300),
-        prompt: text("Question or decision prompt.", 10_000),
+        title: text("Interaction card title.", REQUEST_HUMAN_INPUT_TITLE_MAX_LENGTH),
+        prompt: text("Question or decision prompt.", REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH),
         payload: openObject,
         resolverPolicy: { const: "human_only", description: "Optionally require an authenticated human response." },
         targetRevisionId: nullableText(
@@ -410,6 +451,23 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
         uniqueItems: true,
       },
       limit: { type: "integer", minimum: 1, maximum: 200, default: 50 },
+      cursor: {
+        type: "string",
+        pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+        description: "The nextCursor from the previous page. Keep query, statuses, labelFilter, and channel unchanged. Omit for the first page.",
+      },
+      labelFilter: {
+        type: "string",
+        minLength: 1,
+        maxLength: 256,
+        description: "Optional task label filter: 'key=value', 'key=v1|v2', or 'key' (exists on kvLabels or tag labels).",
+      },
+      channel: {
+        type: "string",
+        minLength: 1,
+        maxLength: 140,
+        description: "Optional channel path (for example 'build/auth'), subtree prefix ('build/*' or 'build/'), or channel UUID.",
+      },
     }),
   }),
   descriptor({
@@ -512,6 +570,23 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     placement: "optional",
     inputSchema: object({}),
   }),
+  ...[
+    listResponsibilitiesAction, getResponsibilityAction, findResponsibilitiesForAction,
+    createAreaAction, updateAreaAction, deleteAreaAction,
+    createResponsibilityAction, updateResponsibilityAction, deleteResponsibilityAction,
+    fileUnderResponsibilityAction, removeFromResponsibilityAction,
+    listRoutinesAction, updateRoutineAction, updateSkillDetailsAction,
+  ].map((action) => descriptor({
+    operationId: action.id,
+    title: action.documentation.title,
+    description: action.documentation.description,
+    placement: "optional",
+    effect: action.canonical.sideEffectClass === "read" ? "read" : "write",
+    requiredClaims: action.live.descriptor.requiredClaims,
+    allowedModes: action.live.descriptor.allowedModes,
+    inputSchema: action.live.descriptor.inputSchema,
+    outputSchema: openObject,
+  })),
   descriptor({
     operationId: "create_project",
     title: "Create project",
@@ -534,7 +609,7 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
   descriptor({
     operationId: "create_task",
     title: "Create task",
-    description: "Create a project task from a conversation, or a child from an ordinary task. When the user names an existing teammate or project, resolve their IDs with list_agents or list_projects and set assigneeActorId or projectId in this creation call. A todo task can start its assignee immediately; creating it for yourself and reassigning later can start the wrong agent. Persist initialPlan before execution. Use backlog to save or plan without starting work; backlog tasks never wake an agent. Omitted status means todo, subject to blockers. Include required inputs and constraints in self-contained child instructions.",
+    description: "Create a task. When the user names an existing teammate or project, resolve their IDs with list_agents or list_projects and set assigneeActorId or projectId in this creation call. A todo task can start its assignee immediately; creating it for yourself and reassigning later can start the wrong agent. Persist initialPlan before execution. Use backlog to save or plan without starting work; backlog tasks never wake an agent. Omitted status means todo, subject to blockers. Include required inputs and constraints in self-contained task instructions.",
     placement: "optional",
     effect: "write",
     requiredClaims: ["delegation:tasks:create"],
@@ -545,7 +620,7 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
         title: text("Task title.", 500),
         projectId: nullableText("Project ID from list_projects. Set the requested project in this creation call so the task does not inherit a different project."),
         initialPlan: nullableText("Remaining execution steps to persist as the task plan. Exclude completed planning, approval, and handoff steps; cite the source plan revision and approval. A copied plan is not a new approval gate."),
-        description: nullableText("Child task description."),
+        description: nullableText("Task description."),
         requiredQualityReview: object({
           version: { const: 1 },
           deliverables: { type: "array", minItems: 1, maxItems: 10, items: object({ key: text("Stable output key, e.g. copy or visual.", 80), label: text("Human-readable output name.", 120) }, ["key", "label"]) },
@@ -555,6 +630,30 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
         status: { enum: ["backlog", "todo"], description: "Initial status. Use backlog to save work without execution. Defaults to todo (blocked when dependencies are unresolved)." },
         priority: { enum: ["critical", "high", "medium", "low"] },
         blockedByTaskIds: stringArray("Initial blocker task identifiers."),
+        kvLabels: {
+          type: "array",
+          description: "Optional key-value metadata attached to the created task (max 64 entries). Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
+          maxItems: 64,
+          items: object(
+            {
+              key: { type: "string", pattern: "^[a-z0-9][a-z0-9_.-]{0,63}$", minLength: 1, maxLength: 64 },
+              value: { type: "string", minLength: 1, maxLength: 256 },
+            },
+            ["key", "value"],
+          ),
+        },
+        resultSchemaRef: {
+          type: ["string", "null"],
+          pattern: "^[a-z0-9][a-z0-9_-]{0,63}@[1-9][0-9]*$",
+          maxLength: 80,
+          description: "Optional required completion schema reference (<name>@<version>, for example 'test-report@1').",
+        },
+        channel: {
+          type: ["string", "null"],
+          minLength: 1,
+          maxLength: 140,
+          description: "Optional channel path (for example 'build/auth') or channel UUID.",
+        },
       },
       ["idempotencyKey", "title"],
     ),
