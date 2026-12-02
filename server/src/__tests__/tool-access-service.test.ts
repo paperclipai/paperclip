@@ -1019,8 +1019,6 @@ describeEmbeddedPostgres("tool access service", () => {
 
   it("finishes a resumed URL draft without authorizing every company agent", async () => {
     const company = await createCompany(db);
-    // A new connection's selected audience must not scale authorization work
-    // with the rest of the roster. Model a company with a thousand agents.
     const companyAgents = await db.insert(agents).values(
       Array.from({ length: 1100 }, (_, index) => ({
         companyId: company.id, name: `Company agent ${index}`, role: "engineer",
