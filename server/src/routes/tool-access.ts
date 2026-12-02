@@ -2211,6 +2211,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       agentIds: req.body.agentIds,
       actorUserId: connectionRequestUserId(req)!,
       actor: connectionRequestActor(req),
+      mayShare: (locked) => canShareDedicatedAccount(req, connection.companyId, locked),
     });
     await logActivity(db, {
       companyId: connection.companyId,

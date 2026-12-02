@@ -2,7 +2,7 @@ import { and, desc, eq, exists, inArray, ne, or, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, connectionGrantDelegations, connectionGrants, toolAccessAuditEvents, toolConnections } from "@paperclipai/db";
 import type { CreateToolConnection } from "@paperclipai/shared";
-import { conflict, notFound, unprocessable } from "../../../errors.js";
+import { conflict, forbidden, notFound, unprocessable } from "../../../errors.js";
 import { connectionActorUserId } from "../actor.js";
 import type { ActorInfo } from "../types.js";
 
@@ -46,14 +46,19 @@ export async function sharedAgentGrantIds(
 }
 
 export async function reauthorizeAgentGrant(
-  tx: Pick<Db, "delete">,
-  grant: Pick<ConnectionGrant, "id" | "companyId" | "kind" | "createdByUserId" | "providerTenant">,
+  tx: Pick<Db, "select" | "delete">,
+  grant: Pick<ConnectionGrant, "id" | "companyId" | "kind">,
   next: { authorizingUserId: string | null; externalId?: string | null },
 ): Promise<{ createdByUserId?: string }> {
   if (grant.kind !== "agent") return {};
-  const previousExternalId = grant.providerTenant?.externalId ?? null;
+  const [current] = await tx.select({ createdByUserId: connectionGrants.createdByUserId, providerTenant: connectionGrants.providerTenant })
+    .from(connectionGrants)
+    .where(and(eq(connectionGrants.companyId, grant.companyId), eq(connectionGrants.id, grant.id)))
+    .for("update");
+  if (!current) return {};
+  const previousExternalId = current.providerTenant?.externalId ?? null;
   const accountChanged = Boolean(next.externalId && previousExternalId && next.externalId !== previousExternalId);
-  const authorizerChanged = Boolean(next.authorizingUserId && next.authorizingUserId !== grant.createdByUserId);
+  const authorizerChanged = Boolean(next.authorizingUserId && next.authorizingUserId !== current.createdByUserId);
   if (accountChanged || authorizerChanged) {
     await tx.delete(connectionGrantDelegations).where(and(
       eq(connectionGrantDelegations.companyId, grant.companyId),
@@ -183,6 +188,7 @@ export function createAgentGrantStore(db: Db) {
     agentIds: string[];
     actorUserId: string;
     actor?: ActorInfo;
+    mayShare: (grant: ConnectionGrant) => boolean;
   }): Promise<Array<typeof connectionGrantDelegations.$inferSelect>> {
     return db.transaction(async (tx) => {
       const [grant] = await tx.select().from(connectionGrants).where(and(
@@ -192,6 +198,9 @@ export function createAgentGrantStore(db: Db) {
         eq(connectionGrants.kind, "agent"),
       )).for("update");
       if (!grant?.subjectAgentId) throw notFound("Dedicated account not found");
+      if (!input.mayShare(grant)) {
+        throw forbidden("Only the person who connected this account or a company admin can share it with other agents");
+      }
       if (grant.status !== "active") {
         throw conflict("Reconnect this dedicated account before you share it", { code: "dedicated_account_inactive" });
       }

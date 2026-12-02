@@ -120,7 +120,8 @@ const support = await getEmbeddedPostgresTestSupport();
   it("clears the share list when a reconnect brings a different account or a different authorizer", async () => {
     const input = await seed();
     const shares = () => db.select().from(connectionGrantDelegations).where(eq(connectionGrantDelegations.grantId, input.active.id));
-    const grant = { ...input.active, providerTenant: { externalId: "github-1" } };
+    await db.update(connectionGrants).set({ providerTenant: { externalId: "github-1" } }).where(eq(connectionGrants.id, input.active.id));
+    const grant = input.active;
     expect(await reauthorizeAgentGrant(db, grant, { authorizingUserId: "user-owner", externalId: "github-1" }))
       .toEqual({ createdByUserId: "user-owner" });
     expect(await shares()).toHaveLength(1);
@@ -133,12 +134,26 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await reauthorizeAgentGrant(db, { ...grant, kind: "user" }, { authorizingUserId: "user-other" })).toEqual({});
   });
 
+  it("checks share permission against the locked grant, so a share made before a reconnect cannot land after it", async () => {
+    const input = await seed();
+    await db.update(connectionGrants).set({ createdByUserId: "user-new" }).where(eq(connectionGrants.id, input.active.id));
+    const seen: Array<string | null> = [];
+    await expect(createAgentGrantStore(db).replaceSharedAgents({
+      companyId: input.companyId, connectionId: input.connectionId, grantId: input.active.id, agentIds: [input.installed],
+      actorUserId: "user-owner",
+      mayShare: (grant) => { seen.push(grant.createdByUserId); return grant.createdByUserId === "user-owner"; },
+    })).rejects.toMatchObject({ status: 403 });
+    expect(seen).toEqual(["user-new"]);
+    const shares = await db.select().from(connectionGrantDelegations).where(eq(connectionGrantDelegations.grantId, input.active.id));
+    expect(shares.map((row) => row.agentId)).toEqual([input.shared]);
+  });
+
   it("replaces the share list with active agents of the company and records an audit event", async () => {
     const input = await seed();
     const store = createAgentGrantStore(db);
     const replaced = await store.replaceSharedAgents({
       companyId: input.companyId, connectionId: input.connectionId, grantId: input.active.id,
-      agentIds: [input.installed, input.owner, input.installed], actorUserId: "user-admin",
+      agentIds: [input.installed, input.owner, input.installed], actorUserId: "user-admin", mayShare: () => true,
     });
     expect(replaced.map((row) => row.agentId)).toEqual([input.installed]);
     expect(await grantFor(input, input.installed)).toBe(input.active.id);
@@ -151,14 +166,14 @@ const support = await getEmbeddedPostgresTestSupport();
 
     for (const agentIds of [[input.retired], [randomUUID()]]) {
       await expect(store.replaceSharedAgents({
-        companyId: input.companyId, connectionId: input.connectionId, grantId: input.active.id, agentIds, actorUserId: "user-admin",
+        companyId: input.companyId, connectionId: input.connectionId, grantId: input.active.id, agentIds, actorUserId: "user-admin", mayShare: () => true,
       })).rejects.toMatchObject({ status: 422 });
     }
     await expect(store.replaceSharedAgents({
-      companyId: input.companyId, connectionId: input.connectionId, grantId: input.revoked.id, agentIds: [], actorUserId: "user-admin",
+      companyId: input.companyId, connectionId: input.connectionId, grantId: input.revoked.id, agentIds: [], actorUserId: "user-admin", mayShare: () => true,
     })).rejects.toMatchObject({ status: 409 });
     expect((await store.replaceSharedAgents({
-      companyId: input.companyId, connectionId: input.connectionId, grantId: input.active.id, agentIds: [], actorUserId: "user-admin",
+      companyId: input.companyId, connectionId: input.connectionId, grantId: input.active.id, agentIds: [], actorUserId: "user-admin", mayShare: () => true,
     }))).toEqual([]);
   });
 });
