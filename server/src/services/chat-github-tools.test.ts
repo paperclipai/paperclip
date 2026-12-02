@@ -158,17 +158,36 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await githubGuestBotConnectionForSession(db, session)).toBe(guest ? source.connectionId : null);
   });
 
-  it("reads the connections listed by the guest run's own bot only", async () => {
+  async function toolConnection(
+    f: Awaited<ReturnType<typeof fixture>>,
+    credentialPolicy: "shared" | "per_user" | "per_user_with_fallback" | "per_agent",
+    config: Record<string, unknown> = {},
+  ) {
+    const [application] = await db.insert(toolApplications).values({ companyId: f.company.id, applicationKey: `remote-${randomUUID()}`, name: `Remote ${randomUUID()}`, type: "mcp_http", status: "active" }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId: f.company.id, applicationId: application.id, name: "Remote", uid: `test/${randomUUID()}`, transport: "mcp_remote", status: "active", enabled: true, credentialPolicy, config }).returning();
+    return connection.id;
+  }
+
+  it("keeps only listed connections that never use a person's credentials", async () => {
     const f = await fixture();
     const source = await guestSource(f, true);
-    const listedConnectionId = randomUUID();
+    const shared = await toolConnection(f, "shared");
+    const perAgent = await toolConnection(f, "per_agent");
+    const listed = [
+      shared,
+      perAgent,
+      await toolConnection(f, "per_user"),
+      await toolConnection(f, "per_user_with_fallback"),
+      await toolConnection(f, "shared", { sourceTemplateKey: "github" }),
+      randomUUID(),
+    ];
     await db.insert(chatGitHubConfigurations).values({
       endpointId: source.endpointId,
       companyId: f.company.id,
-      configuration: { toolsEnabled: true, guestToolConnectionIds: [listedConnectionId] } as never,
+      configuration: { toolsEnabled: true, guestToolConnectionIds: listed } as never,
       updatedByUserId: "operator",
     });
-    expect(await githubGuestToolConnectionIds(db, f.company.id, source.connectionId)).toEqual(new Set([listedConnectionId]));
+    expect(await githubGuestToolConnectionIds(db, f.company.id, source.connectionId)).toEqual(new Set([shared, perAgent]));
     expect(await githubGuestToolConnectionIds(db, randomUUID(), source.connectionId)).toEqual(new Set());
   });
 

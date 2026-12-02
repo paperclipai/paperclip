@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { githubReviewAssessmentSchema } from "@paperclipai/shared";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   chatDeliveries,
   chatMessageLinks,
@@ -437,7 +437,19 @@ export async function githubGuestBotConnectionForSession(
   return source?.connectionId ?? null;
 }
 
-/** Connections a sponsored run may use besides its bot's own tools, as the bot's configuration lists them. */
+function usesNoPersonCredentials(
+  connection: Pick<typeof toolConnections.$inferSelect, "credentialPolicy" | "config" | "transportConfig">,
+): boolean {
+  const githubConnection =
+    connection.config.sourceTemplateKey === "github" ||
+    connection.transportConfig.sourceTemplateKey === "github";
+  return (
+    !githubConnection &&
+    (connection.credentialPolicy === "shared" || connection.credentialPolicy === "per_agent")
+  );
+}
+
+/** Connections a sponsored run may use besides its bot's own tools: the ones the bot lists that never use a person's credentials. */
 export async function githubGuestToolConnectionIds(
   db: Db,
   companyId: string,
@@ -457,8 +469,26 @@ export async function githubGuestToolConnectionIds(
         eq(chatEndpoints.provider, "github"),
       ),
     );
+  const listedConnectionIds = [
+    ...new Set(rows.flatMap((row) => row.configuration.guestToolConnectionIds ?? [])),
+  ];
+  if (listedConnectionIds.length === 0) return new Set();
+  const listedConnections = await db
+    .select({
+      id: toolConnections.id,
+      credentialPolicy: toolConnections.credentialPolicy,
+      config: toolConnections.config,
+      transportConfig: toolConnections.transportConfig,
+    })
+    .from(toolConnections)
+    .where(
+      and(
+        eq(toolConnections.companyId, companyId),
+        inArray(toolConnections.id, listedConnectionIds),
+      ),
+    );
   return new Set(
-    rows.flatMap((row) => row.configuration.guestToolConnectionIds ?? []),
+    listedConnections.filter(usesNoPersonCredentials).map((connection) => connection.id),
   );
 }
 
