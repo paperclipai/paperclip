@@ -9,12 +9,15 @@ import { logger } from "../../middleware/logger.js";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
 
 export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
+export const SQL_ASCII_BODY_MAX_BYTES = 16_384;
+export const SQL_ASCII_BODY_OMITTED = "\n[history text omitted: row is larger than the handoff transfer limit]\n";
 const ENTRY_MAX_CHARS = 4_000;
 const TITLE_MAX_CHARS = 256;
 const LIMIT = 10;
 
 // SQL_ASCII clusters store UTF-8 bytes, so left()/right() cut bytes and can split a
-// character (22021 on read). There, SQL returns whole text and the renderer clips in JS.
+// character (22021 on read). There, SQL returns the whole text up to a byte cap and
+// the renderer clips in JS. A row above the cap is replaced before it is transferred.
 const sqlAsciiByDb = new WeakMap<Db, Promise<boolean>>();
 function isSqlAsciiDatabase(db: Db): Promise<boolean> {
   let pending = sqlAsciiByDb.get(db);
@@ -113,8 +116,10 @@ async function loadNativeSessionHandoff(input: NativeSessionHandoffInput): Promi
   if (input.throughCommentId && !cutoff) return null;
   const afterBoundary = (date: typeof issueComments.createdAt | typeof issueThreadInteractions.createdAt | typeof heartbeatRuns.createdAt | typeof issueDocuments.createdAt) =>
     boundary ? sql`${date} > ${boundary.createdAt.toISOString()}::timestamptz` : undefined;
-  const excerpt = (body: SQL) => sqlAscii ? sql<string>`${body}` : sql<string>`case when length(${body}) > ${ENTRY_MAX_CHARS}
-    then left(${body}, 2900) || ${"\n[content omitted]\n"} || right(${body}, 900) else ${body} end`;
+  const excerpt = (body: SQL) => sqlAscii
+    ? sql<string>`case when octet_length(${body}) > ${SQL_ASCII_BODY_MAX_BYTES} then ${SQL_ASCII_BODY_OMITTED} else ${body} end`
+    : sql<string>`case when length(${body}) > ${ENTRY_MAX_CHARS}
+      then left(${body}, 2900) || ${"\n[content omitted]\n"} || right(${body}, 900) else ${body} end`;
   const commentFields = {
     id: issueComments.id, body: excerpt(sql`${issueComments.body}`),
     truncated: sql<boolean>`length(${issueComments.body}) > ${ENTRY_MAX_CHARS}`,
