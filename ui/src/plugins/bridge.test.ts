@@ -9,12 +9,17 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ActionBar as SdkActionBar,
   FileTree as SdkFileTree,
+  LogView as SdkLogView,
   ManagedRoutinesList as SdkManagedRoutinesList,
   MarkdownBlock as SdkMarkdownBlock,
   MarkdownEditor as SdkMarkdownEditor,
+  TimeseriesChart as SdkTimeseriesChart,
   type FileTreeNode as SdkFileTreeNode,
 } from "../../../packages/plugins/sdk/src/ui/components";
+import * as SdkUiExports from "../../../packages/plugins/sdk/src/ui/index";
+import { pluginsApi } from "@/api/plugins";
 import { SidebarProvider, useSidebar } from "@/context/SidebarContext";
 import {
   PluginBridgeContext,
@@ -373,5 +378,137 @@ describe("plugin jsx runtime bridge", () => {
     }
 
     expect(warnings.filter((message) => message.includes("key"))).toEqual([]);
+  });
+});
+
+describe("plugin SDK UI registry parity and host components", () => {
+  (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+  it("registers every runtime export from @paperclipai/plugin-sdk/ui in host sdkUi", () => {
+    initPluginBridge(React, ReactDOM);
+
+    const registry = globalThis.__paperclipPluginBridge__?.sdkUi ?? {};
+    const exportNames = Object.keys(SdkUiExports).sort();
+    expect(exportNames).toContain("TimeseriesChart");
+    expect(exportNames).toContain("ActionBar");
+    expect(exportNames).toContain("LogView");
+
+    const missing = exportNames.filter((name) => typeof registry[name] !== "function");
+    expect(missing).toEqual([]);
+  });
+
+  it("renders TimeseriesChart and LogView through the host bridge registry", () => {
+    initPluginBridge(React, ReactDOM);
+
+    const lineHtml = renderToStaticMarkup(
+      React.createElement(SdkTimeseriesChart, {
+        title: "Daily runs",
+        yLabel: "Count",
+        data: [
+          { timestamp: "2026-12-01T00:00:00Z", value: 3, label: "Day 1" },
+          { timestamp: "2026-12-02T00:00:00Z", value: 7, label: "Day 2" },
+        ],
+      }),
+    );
+    expect(lineHtml).toContain("Daily runs");
+    expect(lineHtml).toContain("Count");
+    expect(lineHtml).toContain("<svg");
+
+    const barHtml = renderToStaticMarkup(
+      React.createElement(SdkTimeseriesChart, {
+        type: "bar",
+        data: [{ timestamp: "2026-12-01T00:00:00Z", value: 4 }],
+      }),
+    );
+    expect(barHtml).toContain("<rect");
+
+    const logHtml = renderToStaticMarkup(
+      React.createElement(SdkLogView, {
+        entries: [
+          {
+            timestamp: "2026-12-02T10:00:00Z",
+            level: "warn",
+            message: "Retrying webhook",
+            meta: { attempt: 2 },
+          },
+        ],
+      }),
+    );
+    expect(logHtml).toContain("2026-12-02T10:00:00Z");
+    expect(logHtml).toContain("warn");
+    expect(logHtml).toContain("Retrying webhook");
+    expect(logHtml).toContain("&quot;attempt&quot;:2");
+  });
+
+  it("wires ActionBar clicks and confirmation flow through the plugin action bridge", async () => {
+    initPluginBridge(React, ReactDOM);
+    const performSpy = vi.spyOn(pluginsApi, "bridgePerformAction").mockResolvedValue({ data: { ok: true } } as never);
+    const onSuccess = vi.fn();
+    const container = document.createElement("div");
+    const root = createRoot(container);
+
+    const bridgeValue: PluginBridgeContextValue = {
+      pluginId: "test-plugin",
+      hostContext: {
+        companyId: "company-1",
+        companyPrefix: "PAP",
+        projectId: null,
+        entityId: null,
+        entityType: null,
+        userId: "user-1",
+      },
+    };
+
+    try {
+      act(() => {
+        root.render(
+          React.createElement(
+            PluginBridgeContext.Provider,
+            { value: bridgeValue },
+            React.createElement(SdkActionBar, {
+              actions: [
+                { label: "Sync now", actionKey: "sync", params: { full: true } },
+                { label: "Reset", actionKey: "reset", variant: "destructive", confirm: true, confirmMessage: "Reset all state?" },
+              ],
+              onSuccess,
+            }),
+          ),
+        );
+      });
+
+      const syncButton = Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.includes("Sync now"));
+      expect(syncButton).toBeDefined();
+      act(() => {
+        syncButton!.click();
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(performSpy).toHaveBeenCalledWith("test-plugin", "sync", { full: true }, "company-1", null);
+      expect(onSuccess).toHaveBeenCalledWith("sync", { ok: true });
+
+      const resetButton = Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.includes("Reset"));
+      expect(resetButton).toBeDefined();
+      act(() => {
+        resetButton!.click();
+      });
+      expect(performSpy).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain("Reset all state?");
+
+      const confirmButton = Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.includes("Confirm"));
+      expect(confirmButton).toBeDefined();
+      act(() => {
+        confirmButton!.click();
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(performSpy).toHaveBeenCalledWith("test-plugin", "reset", undefined, "company-1", null);
+    } finally {
+      performSpy.mockRestore();
+      act(() => {
+        root.unmount();
+      });
+    }
   });
 });

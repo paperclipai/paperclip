@@ -22,10 +22,11 @@ import {
   usePluginToast,
 } from "./bridge.js";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
-import { Component, createElement, useEffect, useMemo, useState, type ComponentType, type ReactNode } from "react";
+import { Component, createElement, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import * as ReactJsxRuntimeModule from "react/jsx-runtime";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { User } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import {
   FileTree,
   type FileTreeProps as HostFileTreeProps,
@@ -641,6 +642,324 @@ function PluginSdkJsonTree({ data }: { data: unknown }) {
   return createElement("pre", { className: "max-h-80 overflow-auto rounded-md border bg-muted/30 p-2 text-xs" }, JSON.stringify(data, null, 2));
 }
 
+type PluginTimeseriesDataPoint = {
+  timestamp: string;
+  value: number;
+  label?: string;
+};
+
+type PluginTimeseriesChartProps = {
+  data: PluginTimeseriesDataPoint[];
+  title?: string;
+  yLabel?: string;
+  type?: "line" | "bar";
+  height?: number;
+  loading?: boolean;
+};
+
+function PluginSdkTimeseriesChart({
+  data,
+  title,
+  yLabel,
+  type = "line",
+  height = 200,
+  loading,
+}: PluginTimeseriesChartProps) {
+  const chartHeight = typeof height === "number" && Number.isFinite(height) && height > 0 ? height : 200;
+  const header = title || yLabel
+    ? createElement(
+        "div",
+        { className: "flex items-baseline justify-between gap-2" },
+        title ? createElement("div", { className: "text-xs font-medium text-muted-foreground" }, title) : createElement("span"),
+        yLabel ? createElement("div", { className: "text-xs text-muted-foreground tabular-nums" }, yLabel) : null,
+      )
+    : null;
+
+  if (loading) {
+    return createElement(
+      "div",
+      { className: "space-y-2 rounded-md border bg-card p-3" },
+      header,
+      createElement("div", { className: "text-sm text-muted-foreground" }, "Loading..."),
+    );
+  }
+  if (!data.length) {
+    return createElement(
+      "div",
+      { className: "space-y-2 rounded-md border bg-card p-3" },
+      header,
+      createElement("div", { className: "text-sm text-muted-foreground" }, "No data."),
+    );
+  }
+
+  const values = data.map((point) => (Number.isFinite(point.value) ? point.value : 0));
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const range = max - min;
+  const count = data.length;
+  const toY = (val: number) => (range === 0 ? 50 : 90 - ((val - min) / range) * 80);
+
+  const visual = type === "bar"
+    ? data.map((point, index) => {
+        const val = Number.isFinite(point.value) ? point.value : 0;
+        const slotWidth = 100 / count;
+        const barWidth = Math.max(2, slotWidth * 0.65);
+        const x = index * slotWidth + (slotWidth - barWidth) / 2;
+        const barHeight = range === 0 ? (val === 0 ? 4 : 72) : Math.max(4, ((val - min) / range) * 80);
+        const y = 92 - barHeight;
+        return createElement(
+          "rect",
+          {
+            key: `${point.timestamp}-${index}`,
+            x: x.toFixed(2),
+            y: y.toFixed(2),
+            width: barWidth.toFixed(2),
+            height: barHeight.toFixed(2),
+            rx: 1,
+            style: { fill: "var(--chart-1)" },
+          },
+          createElement("title", null, `${point.label ?? point.timestamp}: ${point.value}`),
+        );
+      })
+    : [
+        count > 1
+          ? createElement("polyline", {
+              key: "line",
+              fill: "none",
+              stroke: "var(--chart-1)",
+              strokeWidth: 2,
+              vectorEffect: "non-scaling-stroke",
+              points: data
+                .map((point, index) => {
+                  const x = 4 + (index / (count - 1)) * 92;
+                  const y = toY(Number.isFinite(point.value) ? point.value : 0);
+                  return `${x.toFixed(2)},${y.toFixed(2)}`;
+                })
+                .join(" "),
+            })
+          : null,
+        ...data.map((point, index) => {
+          const x = count === 1 ? 50 : 4 + (index / (count - 1)) * 92;
+          const y = toY(Number.isFinite(point.value) ? point.value : 0);
+          return createElement(
+            "circle",
+            {
+              key: `${point.timestamp}-${index}`,
+              cx: x.toFixed(2),
+              cy: y.toFixed(2),
+              r: 2.5,
+              style: { fill: "var(--chart-1)" },
+            },
+            createElement("title", null, `${point.label ?? point.timestamp}: ${point.value}`),
+          );
+        }),
+      ];
+
+  const first = data[0]!;
+  const last = data[data.length - 1]!;
+
+  return createElement(
+    "div",
+    { className: "space-y-2 rounded-md border bg-card p-3" },
+    header,
+    createElement(
+      "svg",
+      {
+        viewBox: "0 0 100 100",
+        preserveAspectRatio: "none",
+        role: "img",
+        "aria-label": title ?? yLabel ?? "Timeseries chart",
+        className: "w-full overflow-visible",
+        style: { height: `${chartHeight}px` },
+      },
+      ...visual,
+    ),
+    createElement(
+      "div",
+      { className: "flex items-center justify-between gap-2 font-mono text-xs text-muted-foreground tabular-nums" },
+      createElement("span", null, first.label ?? first.timestamp),
+      count > 1 ? createElement("span", null, last.label ?? last.timestamp) : null,
+    ),
+  );
+}
+
+type PluginActionBarItem = {
+  label: string;
+  actionKey: string;
+  params?: Record<string, unknown>;
+  variant?: "default" | "primary" | "destructive";
+  confirm?: boolean;
+  confirmMessage?: string;
+};
+
+type PluginActionBarProps = {
+  actions: PluginActionBarItem[];
+  onSuccess?: (actionKey: string, result: unknown) => void;
+  onError?: (actionKey: string, error: unknown) => void;
+};
+
+function PluginSdkActionBarButton({
+  item,
+  onSuccess,
+  onError,
+}: {
+  item: PluginActionBarItem;
+  onSuccess?: (actionKey: string, result: unknown) => void;
+  onError?: (actionKey: string, error: unknown) => void;
+}) {
+  const invokeAction = usePluginAction(item.actionKey);
+  const [pending, setPending] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+
+  const runAction = async () => {
+    setPending(true);
+    try {
+      const result = await invokeAction(item.params);
+      setConfirming(false);
+      onSuccess?.(item.actionKey, result);
+    } catch (error) {
+      setConfirming(false);
+      onError?.(item.actionKey, error);
+    } finally {
+      setPending(false);
+    }
+  };
+
+  if (confirming) {
+    return createElement(
+      "div",
+      { className: "inline-flex flex-wrap items-center gap-1.5 rounded-md border bg-muted/30 px-2 py-1" },
+      item.confirmMessage
+        ? createElement("span", { className: "text-xs text-muted-foreground" }, item.confirmMessage)
+        : null,
+      createElement(
+        Button,
+        {
+          type: "button",
+          size: "xs",
+          variant: item.variant === "destructive" ? "destructive" : "default",
+          disabled: pending,
+          onClick: () => {
+            void runAction();
+          },
+        },
+        "Confirm",
+      ),
+      createElement(
+        Button,
+        {
+          type: "button",
+          size: "xs",
+          variant: "ghost",
+          disabled: pending,
+          onClick: () => setConfirming(false),
+        },
+        "Cancel",
+      ),
+    );
+  }
+
+  return createElement(
+    Button,
+    {
+      type: "button",
+      size: "sm",
+      variant: item.variant === "primary" ? "default" : item.variant === "destructive" ? "destructive" : "outline",
+      disabled: pending,
+      onClick: () => {
+        if (item.confirm) setConfirming(true);
+        else void runAction();
+      },
+    },
+    item.label,
+  );
+}
+
+function PluginSdkActionBar({ actions, onSuccess, onError }: PluginActionBarProps) {
+  return createElement(
+    "div",
+    { className: "flex flex-wrap items-center gap-2" },
+    actions.map((item, index) =>
+      createElement(PluginSdkActionBarButton, {
+        key: `${item.actionKey}-${index}`,
+        item,
+        onSuccess,
+        onError,
+      }),
+    ),
+  );
+}
+
+type PluginLogViewEntry = {
+  timestamp: string;
+  level: "info" | "warn" | "error" | "debug";
+  message: string;
+  meta?: Record<string, unknown>;
+};
+
+type PluginLogViewProps = {
+  entries: PluginLogViewEntry[];
+  maxHeight?: string;
+  autoScroll?: boolean;
+  loading?: boolean;
+};
+
+function PluginSdkLogView({
+  entries,
+  maxHeight = "400px",
+  autoScroll = true,
+  loading,
+}: PluginLogViewProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (autoScroll && containerRef.current) {
+      containerRef.current.scrollTop = containerRef.current.scrollHeight;
+    }
+  }, [autoScroll, entries.length]);
+
+  const levelTone = (level: PluginLogViewEntry["level"]) => {
+    if (level === "error") return { className: "text-destructive" };
+    if (level === "warn") return { style: { color: "var(--status-task-todo)" } };
+    if (level === "debug") return { className: "text-muted-foreground" };
+    return { className: "text-foreground" };
+  };
+
+  return createElement(
+    "div",
+    {
+      ref: containerRef,
+      role: "log",
+      className: "space-y-1 overflow-auto rounded-md border bg-muted/30 p-2 font-mono text-xs",
+      style: { maxHeight },
+    },
+    loading && !entries.length
+      ? createElement("div", { className: "text-muted-foreground" }, "Loading...")
+      : !entries.length
+        ? createElement("div", { className: "text-muted-foreground" }, "No log entries.")
+        : entries.map((entry, index) => {
+            const tone = levelTone(entry.level);
+            return createElement(
+              "div",
+              { key: `${entry.timestamp}-${index}`, className: "flex items-baseline gap-2 leading-relaxed" },
+              createElement("span", { className: "shrink-0 text-muted-foreground tabular-nums" }, entry.timestamp),
+              createElement(
+                "span",
+                {
+                  className: `shrink-0 uppercase ${tone.className ?? ""}`.trim(),
+                  style: tone.style,
+                },
+                entry.level,
+              ),
+              createElement("span", { className: "min-w-0 whitespace-pre-wrap break-words" }, entry.message),
+              entry.meta && Object.keys(entry.meta).length > 0
+                ? createElement("span", { className: "text-muted-foreground" }, JSON.stringify(entry.meta))
+                : null,
+            );
+          }),
+  );
+}
+
 function PluginSdkSpinner({ label = "Loading" }: { size?: "sm" | "md" | "lg"; label?: string }) {
   return createElement("span", {
     className: "inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-muted-foreground/30 border-t-foreground align-middle",
@@ -709,7 +1028,10 @@ export function initPluginBridge(
       MetricCard: PluginSdkMetricCard,
       StatusBadge: PluginSdkStatusBadge,
       DataTable: PluginSdkDataTable,
+      TimeseriesChart: PluginSdkTimeseriesChart,
       KeyValueList: PluginSdkKeyValueList,
+      ActionBar: PluginSdkActionBar,
+      LogView: PluginSdkLogView,
       JsonTree: PluginSdkJsonTree,
       Spinner: PluginSdkSpinner,
       ErrorBoundary: PluginSdkErrorBoundary,
