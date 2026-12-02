@@ -1457,6 +1457,175 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     client.clear();
   });
 
+  it("actively refreshes an open unfocused issue page on headless pc reply even as local-board", () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.issues.detail("DEM-1"), {
+      id: "issue-dem-1",
+      companyId: "company-1",
+      identifier: "DEM-1",
+      title: "Demo issue",
+    });
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      "company-1",
+      {
+        entityType: "issue",
+        entityId: "issue-dem-1",
+        action: "issue.comment_added",
+        actorType: "user",
+        actorId: "local-board",
+        details: {
+          commentId: "comment-pc-1",
+          identifier: "DEM-1",
+          internal: false,
+          source: "headless",
+          actorProfile: "ci-bot",
+        },
+      },
+      { userId: "local-board", agentId: null },
+      { pathname: "/DEM/issues/DEM-1", isForegrounded: false },
+    );
+
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.detail("DEM-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.activity("DEM-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments("DEM-1") });
+    expect(invalidate).not.toHaveBeenCalledWith({
+      queryKey: queryKeys.issues.comments("DEM-1"),
+      refetchType: "inactive",
+    });
+    client.clear();
+  });
+
+  it("actively refreshes an unfocused issue detail keyed by identifier on authenticated board.comment.posted with stripped details", () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.issues.detail("DEM-1"), {
+      id: "issue-dem-1",
+      companyId: "company-1",
+      identifier: "DEM-1",
+      title: "Demo issue",
+    });
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      "company-1",
+      {
+        entityType: "issue",
+        entityId: "issue-dem-1",
+        action: "board.comment.posted",
+        actorType: "user",
+        actorId: "user-1",
+      },
+      { userId: "user-1", agentId: null },
+      { pathname: "/DEM/issues/DEM-1", isForegrounded: false },
+    );
+
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.detail("DEM-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.activity("DEM-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments("DEM-1") });
+    expect(invalidate).not.toHaveBeenCalledWith({
+      queryKey: queryKeys.issues.comments("DEM-1"),
+      refetchType: "inactive",
+    });
+    client.clear();
+  });
+
+  it("refreshes open issue details, related blockers, and attention views on headless board task events", () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.issues.detail("DEM-1"), {
+      id: "issue-dem-1",
+      companyId: "company-1",
+      identifier: "DEM-1",
+      title: "Demo blocker",
+    });
+    client.setQueryData(queryKeys.issues.detail("DEM-2"), {
+      id: "issue-dem-2",
+      companyId: "company-1",
+      identifier: "DEM-2",
+      title: "Blocked downstream task",
+      blockedBy: [{ id: "issue-dem-1", identifier: "DEM-1" }],
+    });
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      "company-1",
+      {
+        entityType: "issue",
+        entityId: "issue-dem-1",
+        action: "board.task.completed",
+        actorType: "user",
+        actorId: "local-board",
+      },
+      { userId: "local-board", agentId: null },
+      { pathname: "/DEM/issues/DEM-1", isForegrounded: false },
+    );
+
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.detail("DEM-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.activity("DEM-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments("DEM-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
+    expect(invalidate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        queryKey: ["issues", "detail"],
+        predicate: expect.any(Function),
+      }),
+    );
+    client.clear();
+  });
+
+  it("refreshes open comments, related blockers, and attention views on pc fail, handoff, and dependency changes", () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.issues.detail("DEM-1"), {
+      id: "issue-dem-1",
+      companyId: "company-1",
+      identifier: "DEM-1",
+      title: "Demo blocker",
+    });
+    client.setQueryData(queryKeys.issues.detail("DEM-2"), {
+      id: "issue-dem-2",
+      companyId: "company-1",
+      identifier: "DEM-2",
+      title: "Blocked downstream task",
+      blockedBy: [{ id: "issue-dem-1", identifier: "DEM-1" }],
+    });
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+
+    for (const action of [
+      "board.task.failed",
+      "board.task.handed_off",
+      "board.task.dependencies_changed",
+    ] as const) {
+      invalidate.mockClear();
+      __liveUpdatesTestUtils.invalidateActivityQueries(
+        client,
+        "company-1",
+        {
+          entityType: "issue",
+          entityId: "issue-dem-1",
+          action,
+          actorType: "user",
+          actorId: "local-board",
+        },
+        { userId: "local-board", agentId: null },
+        { pathname: "/DEM/issues/DEM-1", isForegrounded: false },
+      );
+
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.detail("DEM-1") });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments("DEM-1") });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
+      expect(invalidate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          queryKey: ["issues", "detail"],
+          predicate: expect.any(Function),
+        }),
+      );
+    }
+    client.clear();
+  });
+
   it("refreshes visible issue run queries when the displayed run changes status", () => {
     const invalidations: unknown[] = [];
     const cache = new Map<string, unknown>([

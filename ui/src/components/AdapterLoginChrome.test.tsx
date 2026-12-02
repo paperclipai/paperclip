@@ -222,6 +222,15 @@ describe("the connect step's cards", () => {
     expect(plain!.hasAttribute("aria-describedby")).toBe(false);
   });
 
+  it.each([false, true])("shares the dialog sizing rule across card layouts (loading=%s)", (loading) => {
+    render(<>
+      <OnboardingLoginCard instruction="Enter API key" loading={loading}><input /></OnboardingLoginCard>
+      <OnboardingLoginCard instruction="Sign in" revealTogether loading={loading}><button>Sign in</button></OnboardingLoginCard>
+    </>);
+    expect(Array.from(container.children).every(card => card.matches("[data-login-card]"))).toBe(true);
+    expect(container.children).toHaveLength(2);
+  });
+
   it("holds one height across the card's waiting and ready states", () => {
     // The card opens on a spinner and then fills. Both states share a floor, so
     // the footer below is pushed down once for one event rather than twice —
@@ -398,9 +407,9 @@ describe("session replay", () => {
     expect(link!.getAttribute("target")).toBe("_blank");
     expect(link!.getAttribute("rel")).toBe("noreferrer noopener");
     expect(container.textContent).toContain("Sign in to Antigravity");
-    expect(container.textContent).toContain("127.0.0.1");
+    expect(container.textContent).toContain("authorization code or full callback URL");
 
-    const input = container.querySelector('input[aria-label="Antigravity redirect URL"]') as HTMLInputElement | null;
+    const input = container.querySelector('input[aria-label="Antigravity authorization code or callback URL"]') as HTMLInputElement | null;
     expect(input).not.toBeNull();
     expect(input!.getAttribute("autocomplete")).toBe("off");
     expect(input!.getAttribute("spellcheck")).toBe("false");
@@ -416,7 +425,7 @@ describe("session replay", () => {
     await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("does not match"));
     expect(submitCode).toHaveBeenCalledWith("http://127.0.0.1:41234/?state=bad&code=abc");
     // Input stays open after a retryable bad paste.
-    const retryInput = container.querySelector('input[aria-label="Antigravity redirect URL"]') as HTMLInputElement | null;
+    const retryInput = container.querySelector('input[aria-label="Antigravity authorization code or callback URL"]') as HTMLInputElement | null;
     expect(retryInput).not.toBeNull();
 
     await act(async () => {
@@ -427,6 +436,33 @@ describe("session replay", () => {
     await act(async () => { retrySubmit.click(); });
     await vi.waitFor(() => expect(container.textContent).toContain("Finishing sign-in"));
     expect(submitCode).toHaveBeenCalledWith("http://127.0.0.1:41234/?state=good&code=xyz");
+  });
+
+  it("prompts for an authorization code with a Submit code button for antigravity.google/oauth-callback", async () => {
+    const submitCode = vi.fn().mockResolvedValueOnce(undefined);
+    const container = await render(
+      <LocalProviderLoginInstructions
+        adapterType="antigravity_runtime"
+        hostedRedirect
+        login={{
+          ...login,
+          authorizationUrl: "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=test-state",
+          submitCode,
+        }}
+      />,
+    );
+    expect(container.textContent).toContain("then paste the authorization code below");
+    expect(container.textContent).toContain("copy the authorization code shown on the page");
+    const input = container.querySelector('input[aria-label="Antigravity authorization code"]') as HTMLInputElement | null;
+    expect(input).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "4/0code-value");
+      input!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit code") as HTMLButtonElement | undefined;
+    expect(submitButton).toBeDefined();
+    await act(async () => { submitButton!.click(); });
+    expect(submitCode).toHaveBeenCalledWith("4/0code-value");
   });
 
   it("validates and normalizes pasted Claude codes in LocalProviderLoginInstructions", async () => {
@@ -477,7 +513,7 @@ describe("session replay", () => {
         }}
       />,
     );
-    expect(container.querySelector('input[aria-label="Antigravity redirect URL"]')).toBeNull();
+    expect(container.querySelector('input[aria-label="Antigravity authorization code or callback URL"]')).toBeNull();
     expect(container.textContent).toContain("Finish signing in in the Antigravity browser window");
   });
 

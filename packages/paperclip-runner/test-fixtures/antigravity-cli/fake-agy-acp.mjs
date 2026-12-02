@@ -247,7 +247,7 @@ async function handle(message) {
   if (method === "initialize") {
     return write({ jsonrpc: "2.0", id, result: { protocolVersion: 1,
       agentCapabilities: { loadSession: true, promptCapabilities: { image: true, embeddedContext: true }, _meta: { antigravity: { tier: true, systemPrompt: { append: true } } } },
-      agentInfo: { name: "Antigravity ACP Server", version: scenario === "wrong-version" ? "1.5.16" : "1.5.15" },
+      agentInfo: { name: "Antigravity ACP Server", version: scenario === "wrong-version" ? "1.5.20" : "1.5.19" },
       authMethods: [{ id: "oauth-personal" }, { id: "gemini-api-key" }] } });
   }
   if (method === "session/new") {

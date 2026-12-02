@@ -1,5 +1,5 @@
 {
-  "id": "759287af-e3f6-499e-906e-b27715201909",
+  "id": "9a37a733-51bb-4fbf-a1a9-ac65344e70cc",
   "prevId": "d51fc684-2373-470f-91c1-bdb01e0def42",
   "version": "7",
   "dialect": "postgresql",
@@ -1270,12 +1270,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "api_key_id": {
-          "name": "api_key_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -9082,12 +9076,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "api_key_id": {
-          "name": "api_key_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -46735,6 +46723,27 @@
           ],
           "isUnique": false,
           "where": "\"issues\".\"status\" = 'in_progress'\n          and \"issues\".\"claim_lease_expires_at\" is not null\n          and \"issues\".\"claim_token_hash\" is not null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issues_company_issue_number_idx": {
+          "name": "issues_company_issue_number_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_number",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
           "concurrently": true,
           "method": "btree",
           "with": {}

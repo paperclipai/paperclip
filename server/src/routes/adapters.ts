@@ -23,6 +23,7 @@ import { companies, type Db } from "@paperclipai/db";
 import { adapterSettingsService } from "../services/adapter-settings.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import {
+  canRefreshAdapterModels,
   listServerAdapters,
   findServerAdapter,
   findActiveServerAdapter,
@@ -120,6 +121,7 @@ interface AdapterInfo extends AgentRunnerAvailability {
   label: string;
   source: "builtin" | "external";
   modelsCount: number;
+  modelCatalogRefreshable: boolean;
   loaded: boolean;
   disabled: boolean;
   capabilities: AdapterCapabilities;
@@ -192,6 +194,7 @@ function buildAdapterInfo(adapter: ServerAdapterModule, externalRecord: AdapterP
     label: adapter.type, // ServerAdapterModule doesn't have a separate "label" field; type serves as label
     source: externalRecord ? "external" : "builtin",
     modelsCount: (adapter.models ?? []).length,
+    modelCatalogRefreshable: canRefreshAdapterModels(adapter.type),
     loaded: true, // If it's in the registry, it's loaded
     disabled: disabledSet.has(adapter.type),
     capabilities: buildAdapterCapabilities(adapter),

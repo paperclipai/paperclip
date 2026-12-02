@@ -1044,7 +1044,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await lifecycle.updateConfiguration(agent.id, { name: "Profile only" });
     await lifecycle.updateConfiguration(agent.id, { adapterConfig: before.adapterConfig });
     expect((await current(agent.id)).lifecycleVersion).toBe(before.lifecycleVersion);
-    await lifecycle.updateConfiguration(agent.id, { runtimeConfig: { heartbeat: { enabled: false } } });
+    await lifecycle.updateConfiguration(agent.id, { runtimeConfig: { heartbeat: { enabled: false, intervalSec: 60 } } });
+    expect((await current(agent.id)).lifecycleVersion).toBe(before.lifecycleVersion + 1);
+    await lifecycle.updateConfiguration(agent.id, { runtimeConfig: { heartbeat: { intervalSec: 60, enabled: false } } });
     expect((await current(agent.id)).lifecycleVersion).toBe(before.lifecycleVersion + 1);
     const work = worker();
     await work.process(agent.id);

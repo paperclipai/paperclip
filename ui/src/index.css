@@ -549,6 +549,7 @@
   --artifact-play-scrim: rgba(0, 0, 0, 0.55);
   --artifact-hover-ease: 300ms cubic-bezier(0.3, 0, 0.1, 1);
   --tc-interaction-card-max-h: 50dvh;
+  --tc-mobile-interaction-card-max-h: var(--tc-interaction-card-max-h);
   /* About 3.5 queued rows, and less on short windows so the conversation stays visible. */
   --tc-queued-list-max-h: min(calc(var(--spacing) * 40), 28dvh);
   --shadow-task-composer: 0 2px 8px -2px color-mix(in oklab, var(--foreground) 7%, transparent),
@@ -979,6 +980,10 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   transition: bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
 }
 
+.paperclip-app-shell {
+  --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
+}
+
 html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]),
 html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]) body,
 html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]),
@@ -1353,6 +1358,15 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
     --motion-pane-glide: 0ms;
     --motion-pane-width-reset: 0ms;
   }
+}
+
+/* Reserve two instruction lines, their gap, the control row, and the card padding. */
+.connect-account-dialog [data-login-card] {
+  min-height: calc(2 * var(--text-xs) * var(--text-xs--line-height) + 13 * var(--spacing) + var(--sz-44px));
+}
+
+.connect-account-dialog [data-login-card].flex-col {
+  justify-content: space-between;
 }
 
 /* ────────────────────────────────────────────────────────────────────────

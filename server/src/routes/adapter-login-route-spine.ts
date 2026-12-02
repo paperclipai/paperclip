@@ -1,7 +1,7 @@
 import type { Request, Response } from "express";
 import type { z } from "zod";
 
-type LoginTarget = { agentId: string | undefined; environment: { driver: string } };
+type LoginTarget = { agentId: string | undefined; environment: { id: string; driver: string } };
 
 /**
  * The result of the shared adapter login start-route spine. The spine returns it
