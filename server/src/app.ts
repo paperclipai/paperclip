@@ -101,6 +101,12 @@ import { cloudRuntimeIdentityMiddleware } from "./middleware/cloud-runtime-ident
 import { cloudControlMiddleware } from "./middleware/cloud-control.js";
 import { runnerCallOutcomeMiddleware } from "./middleware/runner-call-outcome.js";
 import { cloudRoutes } from "./routes/cloud.js";
+import { cloudInferenceInternalProxyRoutes, cloudInferenceRoutes } from "./routes/cloud-inference.js";
+import { onboardingTelemetryRoutes } from "./routes/onboarding-telemetry.js";
+import {
+  createCloudTrialInferenceController,
+  setDefaultCloudTrialInferenceController,
+} from "./services/cloud-trial-inference.js";
 import { companyRoutes } from "./routes/companies.js";
 import { companySkillRoutes } from "./routes/company-skills.js";
 import { companySkillPolicyRoutes } from "./routes/company-skill-policy.js";
@@ -126,6 +132,12 @@ import { environmentService } from "./services/environments.js";
 import { environmentRuntimeService } from "./services/environment-runtime.js";
 import { projectRoutes } from "./routes/projects.js";
 import { issueRoutes } from "./routes/issues.js";
+import { headlessIdentityRoutes } from "./routes/headless-identity.js";
+import { headlessChannelsSchemasRoutes } from "./routes/headless-channels-schemas.js";
+import { headlessQueuesEventsRoutes } from "./routes/headless-queues-events.js";
+import { createClaimLeaseExpiryWorker } from "./services/headless-task-queue.js";
+import { createManagedChannelPoolWorker } from "./services/headless-channel-admin.js";
+import { createScheduledBoardPostsWorker } from "./services/headless-events-schedules-interactions.js";
 import { linkPreviewRoutes } from "./routes/link-previews.js";
 import { issueTreeControlRoutes } from "./routes/issue-tree-control.js";
 import { caseRoutes } from "./routes/cases.js";
@@ -140,6 +152,7 @@ import { routineSuggestionRoutes } from "./routes/routine-suggestions.js";
 import { environmentRoutes } from "./routes/environments.js";
 import { tailscaleConnectionRoutes } from "./routes/tailscale-connections.js";
 import { workloadIdentityPublicRoutes, workloadIdentityRoutes } from "./routes/workload-identity.js";
+import { agentSetupProgressAgentRoutes, agentSetupProgressBoardRoutes } from "./routes/agent-setup-progress.js";
 import { setWorkloadIdentityConfiguredPublicOrigin } from "./services/workload-identity.js";
 import { executionWorkspaceRoutes } from "./routes/execution-workspaces.js";
 import { goalRoutes } from "./routes/goals.js";
@@ -623,6 +636,8 @@ export async function createApp(
   // Outside clouds fetch these anonymously to verify connection identity tokens.
   setWorkloadIdentityConfiguredPublicOrigin(opts.authPublicBaseUrl);
   app.use(workloadIdentityPublicRoutes(db));
+  // A person's own agent reports setup progress with the bearer token from its setup prompt.
+  app.use(agentSetupProgressAgentRoutes(db));
   // Connection-intent tools carry their own short-lived, run-bound bearer and
   // must be reachable by remote adapters that intentionally do not receive an
   // agent API key. Every request revalidates the active heartbeat row.
@@ -749,6 +764,17 @@ export async function createApp(
         })
       : undefined;
 
+  // Internal OpenRouter trial inference proxy (authenticated strictly by
+  // ephemeral per-run bearer token; never requires board session cookies).
+  const cloudTrialInferenceController = createCloudTrialInferenceController();
+  setDefaultCloudTrialInferenceController(cloudTrialInferenceController);
+  // Warm resolved experimental settings at startup so staging overrides sync
+  // into PostHog cohort properties before the first request or event.
+  void instanceSettingsService(db)
+    .getExperimental()
+    .catch(() => {});
+  app.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(cloudTrialInferenceController));
+
   // Mount API routes
   const api = Router();
   const agentAvatars = agentAvatarRoutes();
@@ -757,6 +783,18 @@ export async function createApp(
   api.use("/health", health);
   api.use(openApiRoutes());
   api.use("/cloud", cloudRoutes());
+  api.use(cloudInferenceRoutes(db, cloudTrialInferenceController));
+  api.use(onboardingTelemetryRoutes());
+  const headlessHeartbeat = heartbeatService(db, { pluginWorkerManager: workerManager });
+  api.use(headlessIdentityRoutes(db, { deploymentMode: opts.deploymentMode }));
+  api.use(headlessChannelsSchemasRoutes(db, {
+    deploymentMode: opts.deploymentMode,
+    heartbeat: headlessHeartbeat,
+  }));
+  api.use(headlessQueuesEventsRoutes(db, {
+    deploymentMode: opts.deploymentMode,
+    heartbeat: headlessHeartbeat,
+  }));
   api.use("/companies", companyRoutes(db, opts.storageService));
   api.use(llmRoutes(db));
   api.use(folderRoutes(db));
@@ -872,6 +910,7 @@ export async function createApp(
   api.use(routineRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(tailscaleConnectionRoutes(db));
   api.use(workloadIdentityRoutes(db));
+  api.use(agentSetupProgressBoardRoutes(db));
   api.use(routineSuggestionRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(
     environmentRoutes(db, {
@@ -898,7 +937,7 @@ export async function createApp(
   api.use(responsibilityMetricRoutes(db));
   api.use(responsibilityRunRoutes(db));
   api.use(onboardingSeedRoutes(db));
-  api.use(onboardingChatRoutes(db, connectionIntentHeartbeat));
+  api.use(onboardingChatRoutes(db));
   api.use(boardChatRoutes(db, { deploymentMode: opts.deploymentMode }));
   api.use(voiceSessionRoutes(db, chatChannels.voice));
   api.use(approvalRoutes(db, { pluginWorkerManager: workerManager }));
@@ -1102,7 +1141,7 @@ export async function createApp(
   api.use(
     adapterRoutes({
       db,
-      resolveRunnerTarget: (companyId, environmentId) => resolveAgentRunnerTargetForCompany(db, companyId, environmentId),
+      resolveRunnerTarget: (companyId, environmentId) => resolveAgentRunnerTargetForCompany(db, companyId, environmentId, undefined, workerManager),
       getNativeRunnerEnabled: async () =>
         (await instanceSettingsService(db).getExperimental())
           .enableNativeRunner === true,
@@ -1394,6 +1433,12 @@ export async function createApp(
   const importSpoolCleanup = registerImportSpoolCleanupWork(db, deliveryWork,
     resolveDefaultImportTransferSpoolRoot(), () => !isWarmStandby() && !isIdleTaskDrainActive());
   registerBrowserUseCleanup(deliveryWork, browserUse, () => !isIdleTaskDrainActive());
+  deliveryWork.register(DELIVERY_QUEUES.claimLeaseExpiry, createClaimLeaseExpiryWorker(db).deliveryTask);
+  deliveryWork.register(DELIVERY_QUEUES.scheduledBoardPosts, createScheduledBoardPostsWorker(db).deliveryTask);
+  deliveryWork.register(
+    DELIVERY_QUEUES.managedChannelPools,
+    createManagedChannelPoolWorker(db, heartbeatService(db)).deliveryTask,
+  );
 
 
   void companyTransferRunService

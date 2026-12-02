@@ -86,7 +86,15 @@ import { api, detachInflightGet, type RequestOptions } from "./client";
  */
 
 export type ToolApplicationsResponse = { applications: ToolApplication[] };
-export type ToolConnectionsResponse = { connections: ToolConnection[] };
+export type ToolConnectionsResponse = {
+  connections: ToolConnection[];
+  /**
+   * How many of the company's connections the server left out of
+   * `connections` for this board reader: another person's draft, or a
+   * connector whose plugin is unavailable. Absent from an older server.
+   */
+  hiddenCount?: number;
+};
 export type ToolCatalogResponse = { catalog: ToolCatalogEntry[] };
 export type ToolRuntimeSlotsResponse = { runtimeSlots: ToolRuntimeSlot[] };
 export type ToolRuntimeHealthResponse = ToolRuntimeHealthSummary;
@@ -113,7 +121,7 @@ export type ToolGalleryResponse = {
 export type ToolMcpGatewaysResponse = { gateways: ToolMcpGatewayWithTokens[] };
 export type CloudConnectorEnrollmentStatus = {
   configured: boolean;
-  status: "not_configured" | "unenrolled" | "pending" | "active" | "suspended" | "unverified";
+  status: "not_configured" | "unenrolled" | "pending" | "active" | "suspended" | "unverified" | "misconfigured" | "unreachable";
   brokerBaseUrl: string;
   instanceId: string | null;
   environment: "development" | "test" | "staging" | "production";
@@ -424,6 +432,11 @@ export const toolsApi = {
       `/tool-connections/${connectionId}/grants/${grantId}/members`,
       { memberUserIds },
     ),
+  replaceDedicatedAccountAgents: (connectionId: string, grantId: string, agentIds: string[]) =>
+    api.put<{ grantId: string; agentIds: string[] }>(
+      `/tool-connections/${connectionId}/grants/${grantId}/shared-agents`,
+      { agentIds },
+    ),
   /**
    * Start the signed-in user's own personal authorization. `subjectUserId` must
    * be the caller: the server refuses any other subject, so there is no way to
@@ -450,6 +463,8 @@ export const toolsApi = {
     api.delete<ToolConnection & { removal: ToolConnectionRemovalSummary; contentDeletion?: ToolConnectionContentDeletion }>(
       `/tool-connections/${connectionId}${options.deleteStoredContent ? "?deleteStoredContent=true" : ""}`,
     ),
+  cancelFirstSignIn: (connectionId: string) =>
+    api.post<{ abandoned: boolean; connection: ToolConnection }>(`/tool-connections/${connectionId}/sign-in/cancel`, {}),
   getStoredContent: (connectionId: string) =>
     api.get<ToolConnectionStoredContent>(`/tool-connections/${connectionId}/stored-content`),
   deleteStoredContent: (connectionId: string) =>
