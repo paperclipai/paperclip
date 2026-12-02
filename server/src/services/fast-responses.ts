@@ -1075,17 +1075,17 @@ export function fastResponseService(
       Math.max(1, request.expiresAt.getTime() - Date.now()),
     );
     let outcome: FastResponseOutcome;
+    const providerInput = {
+      metadata,
+      credential,
+      model: admitted.model!,
+      prompt,
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    };
     try {
-      outcome = await providerCall(
-        {
-          metadata,
-          credential,
-          model: admitted.model!,
-          prompt,
-          signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-        },
-        cloudTrial ? { fetch: cloudTrial.fetch } : undefined,
-      );
+      outcome = cloudTrial
+        ? await providerCall(providerInput, { fetch: cloudTrial.fetch })
+        : await providerCall(providerInput);
     } catch {
       outcome = {
         errorCode: "provider_failed",
