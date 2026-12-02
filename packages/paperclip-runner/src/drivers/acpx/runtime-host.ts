@@ -15,7 +15,7 @@ import { resolveAcpxProviderMode } from "./provider-mode.js";
 import { resolvePiThinkingLevel, type PiThinkingLevel } from "./pi-thinking.js";
 import { preparedHarnessHome, preconfiguredHomeEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
 import { mkdir } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { bindAcpxAgentFiles } from "./agent-files-binding.js";
 import { assertAcpxProfileEnvironment, assertAcpxProfileWorkspace, classifyAcpxProfileError, verifyAcpxProfileInstallation } from "./profile-installation.js";
 import { createAcpxRuntimeSkillLease } from "./runtime-skill-lease.js";
@@ -48,6 +48,7 @@ import {
 } from "../runner-tool-bridge.js";
 import {
   acquireAcpxProviderLifetimeLease,
+  readManagedCredential,
   stageManagedCodexCredential,
   type AcpxProviderLifetimeLease,
 } from "./codex-credentials.js";
@@ -403,6 +404,16 @@ export class AcpxRuntimeHost {
     if (options.agent === "pi" && typeof options.providerPolicy?.readOnly !== "boolean") {
       throw new Error("Pi admission requires an explicit task execution policy");
     }
+    if (options.agent === "antigravity" && options.managedCredentialSourcePath) {
+      const file = options.managedCredentialSourcePath;
+      if (!isAbsolute(file) || options.environment?.GEMINI_API_KEY || options.environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET) {
+        throw new Error("Antigravity requires one absolute credential file or one inline credential");
+      }
+      const content = await readManagedCredential(file);
+      try {
+        options = { ...options, environment: { ...options.environment, PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: content.toString("utf8") } };
+      } finally { content.fill(0); }
+    }
     const preconfigured = usesPreconfiguredHome(options.environment);
     const preparedHome = preparedHarnessHome(options.environment, options.agent);
     if (preconfigured && options.permissionMode !== "approve-all") {
@@ -458,7 +469,7 @@ export class AcpxRuntimeHost {
       !supportsAcpxCredentialFile(options.agent)
     ) {
       throw new Error(
-        "Managed credential files require the Codex or Grok ACPX profile",
+        "Managed credential files require a supported ACPX profile",
       );
     }
 

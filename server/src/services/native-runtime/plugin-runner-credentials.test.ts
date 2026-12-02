@@ -17,7 +17,7 @@ describe("plugin Runner selected credentials", () => {
     const directory = await home(auth);
     const transfer = await preparePluginRunnerCredentials({ provider: "codex", identity: "revision", accountIdentity: "account", home: directory, environment: {} });
     expect(transfer.accountIdentity).toBe("account");
-    expect(transfer.needsWriteback).toBe(true);
+    expect(transfer.writeback?.mode).toBe("live");
     expect(transfer.credential).toEqual({ type: "auth-file", provider: "codex", content: JSON.stringify(auth) });
     const refreshed = { ...auth, tokens: { ...auth.tokens, refresh_token: "fixture-rotated" }, last_refresh: "2021-01-01T00:00:00Z" };
     await transfer.onCredentials!({ type: "auth-file", provider: "codex", content: JSON.stringify(refreshed) });
@@ -26,7 +26,7 @@ describe("plugin Runner selected credentials", () => {
   it("transfers a selected API key without requiring refresh authority", async () => {
     const directory = await home({ OPENAI_API_KEY: "fixture-key" });
     const transfer = await preparePluginRunnerCredentials({ provider: "codex", identity: "revision", accountIdentity: "account", home: directory, environment: {} });
-    expect(transfer.needsWriteback).toBe(false);
+    expect(transfer.writeback).toBeUndefined();
     expect(transfer.credential).toEqual({ type: "auth-file", provider: "codex", content: JSON.stringify({ OPENAI_API_KEY: "fixture-key" }) });
   });
   it("transfers only the selected Claude authentication variable", async () => {
@@ -61,7 +61,7 @@ describe("plugin Runner Google Antigravity credentials", () => {
         GOOGLE_GEMINI_BASE_URL: "https://router.example.test", GEMINI_HOME: "/controller/private/gemini", XAI_API_KEY: "fixture-xai",
         HOME: "/controller/private", OTHER_SECRET: "fixture-unrelated" } });
     expect(transfer).toEqual({ accountIdentity: "account", credential: { type: "provider-env", provider: "antigravity", environment: { GEMINI_API_KEY: "fixture-gemini" } } });
-    expect(transfer.needsWriteback).toBeUndefined();
+    expect(transfer.writeback).toBeUndefined();
     expect(transfer.onCredentials).toBeUndefined();
   });
   it.each([
@@ -72,9 +72,9 @@ describe("plugin Runner Google Antigravity credentials", () => {
     const directory = await googleHome(JSON.stringify({ ...JSON.parse(saved), access_token: "fixture-access", expiry: "2020-01-01T00:00:00Z", email: "alice@example.test" }));
     const transfer = await preparePluginRunnerCredentials({ provider: "antigravity", identity: "revision", accountIdentity: "account",
       home: directory, environment: blankManagedEnvironment });
-    expect(transfer).toEqual({ accountIdentity: "account", needsWriteback: true,
-      credential: { type: "provider-env", provider: "antigravity", environment: { PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: saved } } });
-    const delivered = transfer.credential!.type === "provider-env" ? transfer.credential!.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET : "";
+    expect(transfer).toEqual({ accountIdentity: "account", writeback: { mode: "live", requiresGoogleGeneration: true },
+      credential: { type: "auth-file", provider: "antigravity", content: saved } });
+    const delivered = transfer.credential!.type === "auth-file" ? transfer.credential!.content : "";
     expect(delivered).not.toContain("fixture-access");
     expect(delivered).not.toContain("alice@example.test");
     expect(transfer.onCredentials).toBeUndefined();
@@ -84,7 +84,7 @@ describe("plugin Runner Google Antigravity credentials", () => {
     const transfer = await preparePluginRunnerCredentials({ provider: "antigravity", identity: "revision", home: directory,
       environment: { ...blankManagedEnvironment, GEMINI_API_KEY: "fixture-gemini" } });
     expect(transfer.credential).toEqual({ type: "provider-env", provider: "antigravity", environment: { GEMINI_API_KEY: "fixture-gemini" } });
-    expect(transfer.needsWriteback).toBeUndefined();
+    expect(transfer.writeback).toBeUndefined();
   });
   it.each([
     ["a sign-in supplied through the environment", { PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: "{\"refresh_token\":\"fixture-refresh\"}" }, "selected credential unavailable"],
@@ -128,7 +128,7 @@ describe("plugin Runner provider environment credentials", () => {
     const transfer = await preparePluginRunnerCredentials({ provider, identity: "revision", accountIdentity: "account",
       environment: { ...blanks, ...environment, OPENCODE_CONFIG_CONTENT: "{\"provider\":{}}" } });
     expect(transfer).toEqual({ accountIdentity: "account", credential: { type: "provider-env", provider, environment } });
-    expect(transfer.needsWriteback).toBeUndefined();
+    expect(transfer.writeback).toBeUndefined();
   });
   it("uses the credential revision as the account when no account identity is supplied", async () => {
     const transfer = await preparePluginRunnerCredentials({ provider: "copilot", identity: "revision", environment: { COPILOT_GITHUB_TOKEN: "fixture-copilot" } });
@@ -145,7 +145,7 @@ describe("plugin Runner provider environment credentials", () => {
     const directory = await home(grokAuth);
     const transfer = await preparePluginRunnerCredentials({ provider: "grok", identity: "revision", accountIdentity: "account",
       home: directory, environment: blanks });
-    expect(transfer).toEqual({ accountIdentity: "account", needsWriteback: true,
+    expect(transfer).toEqual({ accountIdentity: "account", writeback: { mode: "live" },
       credential: { type: "auth-file", provider: "grok", content: JSON.stringify(grokAuth) } });
   });
   it("refuses a Grok subscription without a usable sign-in file", async () => {
