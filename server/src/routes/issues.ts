@@ -10874,7 +10874,7 @@ export function issueRoutes(
         }
 
         let chatRetry: { actionId: string; issueId: string } | null = null;
-        if (!controllerContainment && outcome === "restored" && sourceIssueStatus === "todo") {
+        if (!controllerContainment && outcome === "restored" && (sourceIssueStatus === "todo" || (sourceIssueStatus === "in_review" && executionReconciliation))) {
           const [chatBinding] = await tx
             .select({ id: chatConversations.id })
             .from(chatConversations)

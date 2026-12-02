@@ -31,6 +31,10 @@ import {
   issueThreadInteractions,
   workspaceOperations,
   issues,
+  chatConversations,
+  chatEndpoints,
+  toolApplications,
+  toolConnections,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -2268,6 +2272,41 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await request(app).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
     expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action!.id)))[0]).toEqual(recorded);
     expect((await db.select().from(issues).where(eq(issues.id, sourceIssueId)))[0]!.executionState).toEqual(executionState);
+  });
+
+  it("routes a reconciled in_review restore of a restricted chat task through the authorized chat retry", async () => {
+    const { companyId, managerId, sourceIssueId } = await seedCompany();
+    const runId = randomUUID();
+    await seedHeartbeatRun({ companyId, agentId: managerId, runId, issueId: sourceIssueId, status: "cancelled" });
+    await db.update(issues).set({ status: "blocked", assigneeAgentId: managerId }).where(eq(issues.id, sourceIssueId));
+    const [application] = await db.insert(toolApplications).values({ companyId, applicationKey: randomUUID(), name: "Chat", type: "chat" }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: "Chat",
+      uid: randomUUID(), connectionPurpose: "channel", transport: "chat_sdk" }).returning();
+    const [endpoint] = await db.insert(chatEndpoints).values({ companyId, connectionId: connection!.id, provider: "slack",
+      publicId: randomUUID(), assignedAgentId: managerId, status: "active" }).returning();
+    await db.insert(chatConversations).values({ companyId, endpointId: endpoint!.id, issueId: sourceIssueId,
+      externalConversationId: "channel", externalThreadId: randomUUID(), externalLabel: "#review", state: "waiting" });
+    try {
+      const [action] = await db.insert(issueRecoveryActions).values({
+        companyId, sourceIssueId, kind: "active_run_watchdog", status: "active", ownerType: "board", returnOwnerAgentId: managerId,
+        cause: "legacy_execution_requires_reconciliation", fingerprint: runId,
+        nextAction: "Reconcile the stopped reviewer without repeating completed work.", evidence: { runId },
+      }).returning();
+      const res = await request(createApp()).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send({
+        actionId: action!.id, outcome: "restored", sourceIssueStatus: "in_review",
+        executionReconciliation: { runId, providerStopped: true, actionOutcome: "not_performed",
+          outcomeEvidence: "The queued reviewer was cancelled before provider startup; no external action was performed." },
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details?.code).toBe("chat_recovery_requires_authorized_context");
+      expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action!.id)))[0]!.status).toBe("active");
+      expect((await db.select().from(issues).where(eq(issues.id, sourceIssueId)))[0]!.status).toBe("blocked");
+    } finally {
+      await db.delete(chatConversations);
+      await db.delete(chatEndpoints);
+      await db.delete(toolConnections);
+      await db.delete(toolApplications);
+    }
   });
 
   async function seedReconciledDelivery() {
