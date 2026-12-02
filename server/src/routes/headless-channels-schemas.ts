@@ -99,6 +99,7 @@ import {
   serializeCommentView,
   touchChannelsLastActivity,
 } from "../services/headless-common.js";
+import { mintTimeOrderedUuid } from "../services/adaptive-company-batcher.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
 import {
   createBatchIssuesPlan,
@@ -773,6 +774,7 @@ export function headlessChannelsSchemasRoutes(
         const [inserted] = await tx
           .insert(issueComments)
           .values({
+            id: mintTimeOrderedUuid(now.getTime()),
             companyId: targetIssue.companyId,
             issueId: targetIssue.id,
             authorAgentId: actor.agentId,

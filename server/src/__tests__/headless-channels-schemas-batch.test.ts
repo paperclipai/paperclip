@@ -1673,13 +1673,9 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
     expect(mintedNumbers).toEqual(Array.from({ length: 11 }, (_, idx) => idx + 1));
     expect(companyRow!.issueCounter).toBe(11);
 
-    const nonIdemOrdered = orderedCreatedPosts.filter(
-      (r) => r.body.id !== validIdemRes.body.id,
-    );
-    for (let i = 1; i < nonIdemOrdered.length; i += 1) {
-      expect(Date.parse(nonIdemOrdered[i]!.body.createdAt as string)).toBeGreaterThan(
-        Date.parse(nonIdemOrdered[i - 1]!.body.createdAt as string),
-      );
+    const postBoundMs = Date.now();
+    for (const created of orderedCreatedPosts) {
+      expect(Date.parse(created.body.createdAt as string)).toBeLessThanOrEqual(postBoundMs);
     }
 
     const generalThreadsRes = await request(app)
@@ -1687,14 +1683,26 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
       .set("x-test-user-id", ownerUserId)
       .query({ channel: "general" })
       .expect(200);
-    const generalCreatedTimestamps = (
-      generalThreadsRes.body.items as Array<{ createdAt: string }>
-    ).map((t) => Date.parse(t.createdAt));
-    for (let i = 1; i < generalCreatedTimestamps.length; i += 1) {
-      expect(generalCreatedTimestamps[i]!).toBeLessThan(
-        generalCreatedTimestamps[i - 1]!,
-      );
+    const generalItems = generalThreadsRes.body.items as Array<{
+      id: string;
+      identifier: string;
+      createdAt: string;
+    }>;
+    expect(generalItems).toHaveLength(6);
+    const generalIssueNumbers = generalItems.map((t) =>
+      Number(String(t.identifier).split("-").pop()),
+    );
+    for (let i = 1; i < generalIssueNumbers.length; i += 1) {
+      expect(generalIssueNumbers[i]!).toBeLessThan(generalIssueNumbers[i - 1]!);
     }
+
+    const oldestGeneralPost = generalItems[generalItems.length - 1]!;
+    const afterOldestGeneralRes = await request(app)
+      .get(`/api/companies/${companyId}/channels/threads`)
+      .set("x-test-user-id", ownerUserId)
+      .query({ channel: "general", after: oldestGeneralPost.id })
+      .expect(200);
+    expect(afterOldestGeneralRes.body.items).toHaveLength(5);
 
     const anchorThread = autoSubBurstRes[0]!;
     expect(anchorThread.body.tagLabels).toEqual(["burst-tag-a", "burst-tag-b"]);
@@ -1766,11 +1774,55 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
         Number(String(a.body.cursor).replace("evt_", "")) -
         Number(String(b.body.cursor).replace("evt_", "")),
     );
-    for (let i = 1; i < repliesSortedBySeq.length; i += 1) {
-      expect(Date.parse(repliesSortedBySeq[i]!.body.createdAt as string)).toBeGreaterThan(
-        Date.parse(repliesSortedBySeq[i - 1]!.body.createdAt as string),
-      );
+    const replyBoundMs = Date.now();
+    for (const r of repliesSortedBySeq) {
+      expect(Date.parse(r.body.createdAt as string)).toBeLessThanOrEqual(replyBoundMs);
     }
+    for (let i = 1; i < repliesSortedBySeq.length; i += 1) {
+      const prevTime = Date.parse(repliesSortedBySeq[i - 1]!.body.createdAt as string);
+      const currTime = Date.parse(repliesSortedBySeq[i]!.body.createdAt as string);
+      expect(currTime).toBeGreaterThanOrEqual(prevTime);
+      if (currTime === prevTime) {
+        expect(String(repliesSortedBySeq[i]!.body.id) > String(repliesSortedBySeq[i - 1]!.body.id)).toBe(true);
+      }
+    }
+
+    const latestBurstReply = repliesSortedBySeq[repliesSortedBySeq.length - 1]!;
+    const serializedAfterValid = await request(app)
+      .post(`/api/issues/${anchorThread.body.identifier}/comments`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        text: "Serialized reply after coalesced burst",
+        after: latestBurstReply.body.id,
+      })
+      .expect(201);
+    expect(serializedAfterValid.body.identifier).toBe(anchorThread.body.identifier);
+
+    const serializedAfterStale = await request(app)
+      .post(`/api/issues/${anchorThread.body.identifier}/comments`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        text: "Stale reply reusing pre-serialized cursor",
+        after: latestBurstReply.body.id,
+      })
+      .expect(409);
+    expect(serializedAfterStale.body.code).toBe("stale_reply_cursor");
+    expect(serializedAfterStale.body.details.latestCommentId).toBe(
+      serializedAfterValid.body.id,
+    );
+
+    const threadDetailRes = await request(app)
+      .get(`/api/issues/${anchorThread.body.identifier}`)
+      .set("x-test-user-id", ownerUserId)
+      .query({ view: "thread" })
+      .expect(200);
+    const orderedThreadCommentIds = (
+      threadDetailRes.body.comments as Array<{ id: string }>
+    ).map((c) => c.id);
+    expect(orderedThreadCommentIds).toEqual([
+      ...repliesSortedBySeq.map((r) => r.body.id as string),
+      serializedAfterValid.body.id as string,
+    ]);
 
     const [afterFirstReplyBurst] = await db
       .select({ lastActivityAt: channels.lastActivityAt })
@@ -1857,7 +1909,7 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
       .select({ id: issueComments.id })
       .from(issueComments)
       .where(eq(issueComments.issueId, anchorThread.body.id as string));
-    expect(totalCommentsOnAnchor).toHaveLength(15);
+    expect(totalCommentsOnAnchor).toHaveLength(16);
 
     const storedEvents = await db
       .select({
@@ -1877,7 +1929,7 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
     const commentEventsForAnchor = storedEvents.filter(
       (e) => e.eventType === "comment.posted" && e.issueId === anchorThread.body.id,
     );
-    expect(commentEventsForAnchor).toHaveLength(15);
+    expect(commentEventsForAnchor).toHaveLength(16);
     for (const evt of commentEventsForAnchor) {
       const payload = evt.payload as Record<string, unknown>;
       expect(payload.kvLabels).toEqual({ lane: "fast" });

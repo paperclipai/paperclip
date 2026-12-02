@@ -1,8 +1,10 @@
+import { randomBytes } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { tooManyRequests } from "../errors.js";
 
 export const MAX_COALESCED_BATCH_SIZE = 64;
 export const MAX_PENDING_PER_COMPANY = 1024;
+const MAX_SUB_MS_SEQ = 0x3ffffff;
 
 export interface PendingEntry<TItem, TResult> {
   item: TItem;
@@ -20,34 +22,31 @@ interface CompanyBatchQueue<TItem, TResult> {
   pending: Array<PendingEntry<TItem, TResult>>;
 }
 
-const monotonicClockByDb = new WeakMap<object, Map<string, number>>();
+let lastUuidWallMs = -1;
+let subMsSeq = 0;
 
-export function allocateMonotonicTimestamps(
-  db: object,
-  companyId: string,
-  count: number,
-  nowMs = Date.now(),
-): Date[] {
-  if (count <= 0) return [];
-  let companyClocks = monotonicClockByDb.get(db);
-  if (!companyClocks) {
-    companyClocks = new Map();
-    monotonicClockByDb.set(db, companyClocks);
-  }
-  const prevMs = companyClocks.get(companyId) ?? -Infinity;
-  const startMs = Math.max(nowMs, prevMs + 1);
-  companyClocks.set(companyId, startMs + count - 1);
-
-  if (companyClocks.size > 2048) {
-    const staleBefore = nowMs - 60_000;
-    for (const [key, lastMs] of companyClocks) {
-      if (lastMs < staleBefore && key !== companyId) {
-        companyClocks.delete(key);
-      }
-    }
+export function mintTimeOrderedUuid(wallMs = Date.now()): string {
+  const ms = Math.max(0, Math.floor(wallMs));
+  if (ms === lastUuidWallMs && subMsSeq < MAX_SUB_MS_SEQ) {
+    subMsSeq += 1;
+  } else {
+    lastUuidWallMs = ms;
+    subMsSeq = 0;
   }
 
-  return Array.from({ length: count }, (_, idx) => new Date(startMs + idx));
+  const timeHighHex = Math.floor(ms / 0x10000)
+    .toString(16)
+    .padStart(8, "0");
+  const timeLowHex = (ms & 0xffff).toString(16).padStart(4, "0");
+  const versionAndSeqHighHex = (0x4000 | ((subMsSeq >>> 14) & 0x0fff))
+    .toString(16)
+    .padStart(4, "0");
+  const variantAndSeqLowHex = (0x8000 | (subMsSeq & 0x3fff))
+    .toString(16)
+    .padStart(4, "0");
+  const randomTailHex = randomBytes(6).toString("hex");
+
+  return `${timeHighHex}-${timeLowHex}-${versionAndSeqHighHex}-${variantAndSeqLowHex}-${randomTailHex}`;
 }
 
 export function forEachPostCommitSafely<T>(

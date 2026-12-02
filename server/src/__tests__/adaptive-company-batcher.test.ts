@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
 import {
-  allocateMonotonicTimestamps,
   createAdaptiveCompanyBatcher,
+  mintTimeOrderedUuid,
   type PendingEntry,
 } from "../services/adaptive-company-batcher.js";
 
@@ -83,22 +84,18 @@ describe("adaptive-company-batcher", () => {
     await expect(batcher(fakeDb, "co-cap", 10)).resolves.toBe(20);
   });
 
-  it("allocates strictly increasing monotonic timestamps within and across batches", () => {
-    const fakeDb = {};
+  it("mints RFC-valid ordered UUIDs within a single wall-clock millisecond without advancing timestamps", () => {
     const fixedWallMs = Date.parse("2099-01-01T00:00:00.000Z");
+    const sameMsIds = Array.from({ length: 128 }, () => mintTimeOrderedUuid(fixedWallMs));
+    const nextMsId = mintTimeOrderedUuid(fixedWallMs + 1);
 
-    const batch1 = allocateMonotonicTimestamps(fakeDb, "co-clock", 4, fixedWallMs);
-    const batch2 = allocateMonotonicTimestamps(fakeDb, "co-clock", 3, fixedWallMs);
+    for (const id of [...sameMsIds, nextMsId]) {
+      expect(isUuidLike(id)).toBe(true);
+    }
 
-    const combined = [...batch1, ...batch2].map((d) => d.getTime());
-    expect(combined).toEqual([
-      fixedWallMs,
-      fixedWallMs + 1,
-      fixedWallMs + 2,
-      fixedWallMs + 3,
-      fixedWallMs + 4,
-      fixedWallMs + 5,
-      fixedWallMs + 6,
-    ]);
+    for (let i = 1; i < sameMsIds.length; i += 1) {
+      expect(sameMsIds[i]! > sameMsIds[i - 1]!).toBe(true);
+    }
+    expect(nextMsId > sameMsIds[sameMsIds.length - 1]!).toBe(true);
   });
 });

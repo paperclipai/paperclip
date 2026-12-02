@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -23,9 +22,9 @@ import {
   type LogActivityInput,
 } from "./activity-log.js";
 import {
-  allocateMonotonicTimestamps,
   createAdaptiveCompanyBatcher,
   forEachPostCommitSafely,
+  mintTimeOrderedUuid,
   type PendingEntry,
 } from "./adaptive-company-batcher.js";
 import {
@@ -177,17 +176,11 @@ async function runCoalescedCommentsBatch(
         arr.push(r.name);
       }
 
-      const commentTimestamps = allocateMonotonicTimestamps(
-        db,
-        companyId,
-        activeEntries.length,
-        prelimNow.getTime(),
-      );
-      const batchTouchTime = commentTimestamps[commentTimestamps.length - 1]!;
-      const plannedComments = activeEntries.map((entry, idx) => ({
+      const nowMs = prelimNow.getTime();
+      const plannedComments = activeEntries.map((entry) => ({
         entry,
-        commentId: randomUUID(),
-        createdAt: commentTimestamps[idx]!,
+        commentId: mintTimeOrderedUuid(nowMs),
+        createdAt: prelimNow,
       }));
 
       const insertedRows = await tx
@@ -234,7 +227,7 @@ async function runCoalescedCommentsBatch(
       await touchChannelsLastActivity(
         tx,
         plannedComments.map((p) => p.entry.item.targetIssue.channelId),
-        batchTouchTime,
+        prelimNow,
       );
 
       const activityInputs: LogActivityInput[] = plannedComments.map(

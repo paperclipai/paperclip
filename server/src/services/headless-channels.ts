@@ -1171,7 +1171,23 @@ export async function listChannelThreads(
         afterTrimmed,
         companyId,
       );
-      issueConditions.push(gt(issues.createdAt, refIssue.createdAt));
+      issueConditions.push(
+        refIssue.issueNumber !== null
+          ? (or(
+              gt(issues.createdAt, refIssue.createdAt),
+              and(
+                eq(issues.createdAt, refIssue.createdAt),
+                gt(issues.issueNumber, refIssue.issueNumber),
+              ),
+            ) as SQL<boolean>)
+          : (or(
+              gt(issues.createdAt, refIssue.createdAt),
+              and(
+                eq(issues.createdAt, refIssue.createdAt),
+                gt(issues.id, refIssue.id),
+              ),
+            ) as SQL<boolean>),
+      );
     } else {
       const parsedDate = Date.parse(afterTrimmed);
       if (!Number.isFinite(parsedDate)) {
@@ -1190,7 +1206,7 @@ export async function listChannelThreads(
     .select()
     .from(issues)
     .where(and(...issueConditions))
-    .orderBy(desc(issues.createdAt), desc(issues.id))
+    .orderBy(desc(issues.createdAt), desc(issues.issueNumber), desc(issues.id))
     .limit(limit);
 
   const pageViews = await loadHeadlessIssueViews(db, candidateRows);

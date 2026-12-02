@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -27,9 +26,9 @@ import {
   type LogActivityInput,
 } from "./activity-log.js";
 import {
-  allocateMonotonicTimestamps,
   createAdaptiveCompanyBatcher,
   forEachPostCommitSafely,
+  mintTimeOrderedUuid,
   type PendingEntry,
 } from "./adaptive-company-batcher.js";
 import {
@@ -358,14 +357,14 @@ async function runCoalescedChannelPostsBatch(
         }
       }
 
-      const itemTimestamps = allocateMonotonicTimestamps(db, companyId, activeItems.length);
-      const batchTouchTime = itemTimestamps[itemTimestamps.length - 1]!;
+      const now = new Date();
+      const nowMs = now.getTime();
       const nextCounterExpr = buildNextIssueCounterSql(companyId, activeItems.length);
       const [companyRow] = await tx
         .update(companies)
         .set({
           issueCounter: nextCounterExpr,
-          updatedAt: batchTouchTime,
+          updatedAt: now,
         })
         .where(eq(companies.id, companyId))
         .returning({
@@ -383,8 +382,7 @@ async function runCoalescedChannelPostsBatch(
         const { item } = active.entry;
         const issueNumber = firstIssueNumber + idx;
         const identifier = `${companyRow!.issuePrefix}-${issueNumber}`;
-        const newIssueId = randomUUID();
-        const createdAt = itemTimestamps[idx]!;
+        const newIssueId = mintTimeOrderedUuid(nowMs);
         const scope: IssueScope = item.board ? "board" : "channel";
         const issueVisibility: "open" | "private" =
           active.channel.visibility === "private" ||
@@ -401,7 +399,7 @@ async function runCoalescedChannelPostsBatch(
           newIssueId,
           issueNumber,
           identifier,
-          createdAt,
+          createdAt: now,
           scope,
           issueVisibility,
           privacyRootIssueId,
@@ -446,7 +444,7 @@ async function runCoalescedChannelPostsBatch(
       await touchChannelsLastActivity(
         tx,
         preparedIssues.map((pi) => pi.channel.id),
-        batchTouchTime,
+        now,
       );
 
       const allTagNames = Array.from(
