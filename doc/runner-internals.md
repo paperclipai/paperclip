@@ -705,10 +705,18 @@ pnpm exec vitest run server/src/__tests__/native-session-resumption.test.ts -t '
 
 ## Native Runner credential refreshes
 
-Core handles PRP `auth.credentials.updated` notifications for managed Codex and
-Grok subscriptions across local, SSH, sandbox, and supported plugin Runner tasks.
-After validating the company, agent, run, session, and Runner binding, it exports
-the selected account and writes newer credentials directly to the tenant secret.
+Native credential preparation opts a harness into PRP `auth.credentials.updated`
+handling. Core validates the company, agent, run, session, and Runner binding
+before recording the event. A credential that supports live writeback also
+supplies its provider and synchronization callback.
+Core uses it only for a matching provider and the `harness-auth` binding.
+Managed Codex, Grok, and Antigravity subscriptions support live writeback on
+local, SSH, sandbox, and compatible plugin Runner tasks. Antigravity keeps the
+original OAuth settings and replaces only the refresh token. The agent and any
+process it starts are trusted not to substitute another account's token in the
+harness credential file. Core accepts a rotation from that file for the connection
+that seeded the run. The account update and the run's expected credential hash
+advance in the same database transaction.
 Grant, secret, version-selector, session-epoch, and provider freshness checks are
 shared across execution targets. Explicit reconnects and revoked grants win over
 old refreshes. Providers that do not emit this event keep their existing flow;
