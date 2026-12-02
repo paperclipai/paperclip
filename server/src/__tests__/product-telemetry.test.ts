@@ -213,6 +213,21 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
     expect(cloudEvents.map((entry) => entry.event)).toEqual(["chat.started"]);
   });
 
+  it("keeps a first message that resolved a confirmation card as the owner's first turn", async () => {
+    const chat = await issueService(db).create(companyId, {
+      title: "Chat with Coder", status: "in_review", conversationState: "waiting",
+      conversationAgentId: agentId, conversationUserId: "user-1", assigneeAgentId: agentId, createdByUserId: "user-1",
+    });
+    const first = await issueService(db).addComment(chat.id, "No, do it differently", { userId: "user-1" });
+    await db.insert(issueThreadInteractions).values({
+      companyId, issueId: chat.id, kind: "request_confirmation", status: "rejected", resolvedByUserId: "user-1",
+      payload: { version: 1, prompt: "Proceed?" } as never,
+      result: { version: 1, outcome: "rejected", commentId: first.id } as never,
+    });
+    await issueService(db).addComment(chat.id, "Second message", { userId: "user-1" });
+    expect(cloudEvents.map((entry) => entry.event)).toEqual(["chat.started"]);
+  });
+
   it("emits no chat.started for a first message whose transaction rolls back, or on a task", async () => {
     const chat = await issueService(db).create(companyId, {
       title: "Chat with Coder", status: "in_review", conversationState: "waiting",

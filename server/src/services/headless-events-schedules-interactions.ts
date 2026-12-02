@@ -911,9 +911,9 @@ async function resolveInteractionOnIssue(
       });
     }
 
-    // In a chat, the owner's one-line answer is a chat turn. A skip or
-    // rejection is not, the same as a cancelled card.
-    if (!actor.agentId && nextStatus === "answered") {
+    // In a chat, the owner's one-line answer or confirmation decision is a
+    // chat turn. Skipping a question card is not, the same as cancelling it.
+    if (!actor.agentId && !(isAsk && nextStatus === "rejected")) {
       await emitChatStartedIfFirstOwnerTurn(tx as unknown as Db, {
         issueId: issue.id,
         actor: { userId: actor.userId },

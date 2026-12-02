@@ -103,11 +103,14 @@ export async function emitChatStartedIfFirstOwnerTurn(
     eq(issueComments.authorType, "user"),
     eq(issueComments.authorUserId, person.userId),
     ...(commentIds.length > 0 ? [notInArray(issueComments.id, commentIds)] : []),
-    // A headless skip or rejection writes a user comment that records the
-    // decision (its id is in the card's result). It is not a chat turn.
-    sql`not exists (select 1 from ${issueThreadInteractions} decision
-      where decision.company_id = ${chat.companyId}::uuid and decision.issue_id = ${issueId}::uuid
-        and decision.status <> 'answered' and decision.result->>'commentId' = ${issueComments.id}::text)`,
+    // A headless skip of a question card writes a user comment that only
+    // records the skip (its id is in the card's result). It is not a chat
+    // turn. Comments linked from other cards, such as a real message that
+    // resolved a confirmation card, still count.
+    sql`not exists (select 1 from ${issueThreadInteractions} skipped
+      where skipped.company_id = ${chat.companyId}::uuid and skipped.issue_id = ${issueId}::uuid
+        and skipped.kind = 'ask_user_questions' and skipped.status = 'rejected'
+        and skipped.result->>'commentId' = ${issueComments.id}::text)`,
   )).limit(1);
   if (priorMessage) return;
   const [priorAnswer] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
