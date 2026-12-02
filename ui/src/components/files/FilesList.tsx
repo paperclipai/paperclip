@@ -14,6 +14,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type { ArtifactGroupBy, ArtifactKindFilter, CompanyArtifact, CompanyArtifactGroup } from "@/api/artifacts";
+import { Kbd } from "@/components/Kbd";
 import { Link } from "@/lib/router";
 import { timeAgo } from "@/lib/timeAgo";
 import { cn } from "@/lib/utils";
@@ -122,7 +123,7 @@ export function FilesHeader({ title, query, onQueryChange, searchRef, children }
           placeholder="Search files"
           className="h-full min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-(--rf-ink-3)"
         />
-        <kbd className="rounded border border-input px-1.5 font-mono text-xs">/</kbd>
+        <Kbd reveal keys="/" />
       </label>
       {children}
     </div>

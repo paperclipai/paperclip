@@ -215,7 +215,7 @@ export function LoopsHeader({
           placeholder="Find loops…"
           className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-(--rf-ink-3)"
         />
-        {query ? null : <span aria-hidden="true" className="font-mono text-xs">/</span>}
+        <Kbd reveal keys="/" />
       </label>
       <div className="ml-auto flex items-center gap-1">
         <DropdownMenu>
@@ -317,7 +317,7 @@ export function LoopsHeader({
         <Button variant="outline" size="sm" className="ml-1" onClick={onNewLoop}>
           <Plus />
           New loop
-          <Kbd keys="N" className="ml-1" />
+          <Kbd reveal keys="N" className="ml-1" />
         </Button>
       </div>
     </div>

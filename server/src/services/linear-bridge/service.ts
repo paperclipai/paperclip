@@ -209,11 +209,14 @@ export function linearBridgeService(db: Db, deps: LinearBridgeDeps = {}) {
         .where(and(eq(linearProjectLinks.companyId, companyId), eq(linearProjectLinks.projectId, projectId)));
     },
 
-    async syncProject(companyId: string, projectId: string, options: { dryRun?: boolean } = {}) {
+    async syncProject(companyId: string, projectId: string, options: { dryRun?: boolean; afterCurrent?: boolean } = {}) {
       await requireProject(companyId, projectId);
       const row = await activeLinkRow(companyId, projectId);
       if (!row) throw unprocessable("This project isn't linked to Linear");
-      const summary = await sync(row, options.dryRun ?? false);
+      const dryRun = options.dryRun ?? false;
+      // A caller that just committed a task needs a pass that reads after that commit.
+      if (options.afterCurrent) await running.get(`${projectId}:${dryRun ? "dry" : "live"}`)?.catch(() => {});
+      const summary = await sync(row, dryRun);
       const fresh = await activeLinkRow(companyId, projectId);
       return { summary, link: fresh ? toLink(fresh) : null };
     },

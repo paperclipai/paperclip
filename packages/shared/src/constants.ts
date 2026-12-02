@@ -427,11 +427,14 @@ export const ONBOARDING_WELCOME_CHOICE_KEY_PREFIX = "onboarding-welcome-choice:"
 /** Tasks the Linear project bridge created from a Linear issue (originId = Linear issue id). */
 export const LINEAR_BRIDGE_ORIGIN_KIND = "linear_bridge";
 
+export const RUN_FAILURE_ORIGIN_KIND = "run_failure";
+
 export const ISSUE_ORIGIN_KINDS = [
   "manual",
   "routine_execution",
   "stale_active_run_evaluation",
   "harness_liveness_escalation",
+  RUN_FAILURE_ORIGIN_KIND,
   // Historical origin only; automatic productivity reviews have been retired.
   "issue_productivity_review",
   "stranded_issue_recovery",

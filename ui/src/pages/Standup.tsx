@@ -1,3 +1,4 @@
+import { Kbd } from "@/components/Kbd";
 import { useEffect, useMemo } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, CalendarClock, CircleCheck, Loader2, OctagonAlert } from "lucide-react";
@@ -97,9 +98,6 @@ function HealthTag({ health }: { health: StandupHealth }) {
   </span>;
 }
 
-function Kbd({ children }: { children: string }) {
-  return <kbd className="ml-1.5 rounded border border-border px-1 font-mono text-[10px] leading-4 text-muted-foreground">{children}</kbd>;
-}
 
 function Section({ label, children, tone }: { label: string; children: string; tone?: "blocker" }) {
   return <div className={cn("grid grid-cols-[4.5rem_1fr] gap-3", tone === "blocker" && "rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2")}>
@@ -258,7 +256,7 @@ export function Standup() {
         </select>
         <Button size="sm" variant={blockersOnly ? "secondary" : "ghost"} aria-pressed={blockersOnly} onClick={() => setParam("blockers", blockersOnly ? null : "1")}
           className={cn(blockersOnly && "text-amber-500")}>
-          <OctagonAlert className="size-3.5" />Blockers only<Kbd>B</Kbd>
+          <OctagonAlert className="size-3.5" />Blockers only<Kbd reveal keys="B" />
         </Button>
         {blockedToday > 0 && !blockersOnly && <span className="text-xs text-amber-500">{blockedToday} blocked today</span>}
       </div>

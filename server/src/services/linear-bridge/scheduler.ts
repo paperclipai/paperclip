@@ -18,10 +18,13 @@ export function linearBridgeIntervalMs(raw: string | undefined): number {
  * is clamped to 2–5 minutes). Does nothing until a project is linked by hand.
  * PAPERCLIP_LINEAR_BRIDGE_SYNC=off turns the poller off; Sync now still works.
  */
-export function startLinearBridgeSync(db: Db, options: { isPaused?: () => boolean } = {}) {
+export function startLinearBridgeSync(db: Db, options: {
+  isPaused?: () => boolean;
+  service?: Pick<ReturnType<typeof linearBridgeService>, "syncAll">;
+} = {}) {
   if (process.env.PAPERCLIP_LINEAR_BRIDGE_SYNC === "off") return () => {};
   const intervalMs = linearBridgeIntervalMs(process.env.PAPERCLIP_LINEAR_BRIDGE_SYNC_MS);
-  const svc = linearBridgeService(db);
+  const svc = options.service ?? linearBridgeService(db);
   let running = false;
   let stopped = false;
 

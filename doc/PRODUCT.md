@@ -81,6 +81,20 @@ Paperclip supports several ways to run an agent's heartbeat:
 
 Agent runs can use project and execution workspaces, managed runtime services such as preview/dev servers, adapter-specific session state, and HTTP/webhook-style execution. We provide sensible defaults, but the adapter is still the boundary: if a runtime can be invoked, observed, and authorized, Paperclip can coordinate it.
 
+Paperclip opens an unassigned high-priority task for a terminal agent failure.
+Repeated failures of the same agent and cause share one open task and are
+summarized at most once per hour. Provider allowance failures and scheduled
+retries are excluded. The task goes to the most recently linked Linear project,
+or to the company task list when there is no linked project. The first scan
+establishes a baseline and later scans look back up to two hours. Each company
+can open up to ten failure tasks per rolling hour.
+
+`PAPERCLIP_RUN_FAILURE_TICKETS=off` disables the scan.
+`PAPERCLIP_RUN_FAILURE_TICKETS_MS` controls the interval, which defaults to one
+minute and is clamped to 30 seconds through 10 minutes.
+`PAPERCLIP_RUN_FAILURE_TICKETS_PROJECT_ID` overrides the destination for the
+company that owns that project.
+
 ### Task Management
 
 Task management is hierarchical. At any moment, every piece of work must trace back to the company's top-level goal through a chain of parent tasks:
@@ -652,3 +666,9 @@ actual bill. A background worker applies threshold holds and scoped Stop intent.
 Manual Stop and authorization remain independently enforced. Unknown charges
 remain visible, and stale unevaluated accounting blocks new limited-budget work
 until reconciliation catches up.
+
+## Workspace appearance
+
+Settings → Appearance saves the wallpaper on the current computer. Wallpaper
+variants follow the color mode. Dither is the default, and Blank restores the
+plain workspace background.

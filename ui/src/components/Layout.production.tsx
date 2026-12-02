@@ -1,3 +1,4 @@
+import { WorkspaceWallpaper } from "./wallpaper/WorkspaceWallpaper";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
 import { DesignSandboxSidebar } from "./DesignSandboxSidebar";
 import { BoardDialogs } from "./BoardDialogs";
@@ -44,8 +45,9 @@ import { useDialogActions } from "../context/DialogContext";
 import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
 import { useSidebar } from "../context/SidebarContext";
+import { useNewSession } from "@/hooks/useNewSession";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
-import { OPEN_SHORTCUTS_EVENT } from "../lib/nav-shortcuts";
+import { OPEN_SHORTCUTS_EVENT, resolveNavShortcutPath } from "../lib/nav-shortcuts";
 import { useCompanyPageMemory } from "../hooks/useCompanyPageMemory";
 import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
 import { useMobileVisualViewport } from "../hooks/useMobileVisualViewport";
@@ -332,7 +334,9 @@ export function Layout() {
 
   useCompanyPageMemory();
 
+  const openNewSession = useNewSession();
   useKeyboardShortcuts({
+    onNewSession: openNewSession,
     onNewIssue: () => openQuickAdd(),
     onQuickAdd: toggleQuickAdd,
     onSearch: openSearch,
@@ -341,6 +345,7 @@ export function Layout() {
     onShowShortcuts: () => setShortcutsOpen(true),
     onNavigateHistory: navigate,
     onGoToInbox: () => navigate("/inbox"),
+    onGoTo: (destination) => navigate(resolveNavShortcutPath(destination)),
   });
 
   // Swipe gesture to open/close sidebar on mobile
@@ -500,10 +505,10 @@ export function Layout() {
 
           {isMobile ? (
             <div
-              className={cn(
-                "fixed inset-y-0 left-0 z-50 flex flex-col overflow-hidden pt-(--sz-safe-top) transition-transform duration-100 ease-out",
-                sidebarOpen ? "translate-x-0" : "-translate-x-full",
-              )}
+              data-mobile-drawer="true"
+              inert={!sidebarOpen}
+              data-sidebar-slid-out={!sidebarOpen || undefined}
+              className="fixed inset-y-0 left-0 z-50 flex flex-col overflow-hidden pt-(--sz-safe-top)"
             >
               <div className="flex flex-1 min-h-0 overflow-hidden">
                 <div className="w-60 shrink-0 overflow-hidden">
@@ -537,6 +542,7 @@ export function Layout() {
               isMobile ? "w-full" : "h-full flex-1",
             )}
           >
+            <WorkspaceWallpaper />
             <div
               className={cn(
                 "app-breadcrumb",

@@ -10,6 +10,7 @@ import {
 } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { artifactsApi } from "@/api/artifacts";
+import { Kbd } from "@/components/Kbd";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { issuesApi } from "@/api/issues";
 import { useCoordinatorChatTaskHandoffs } from "@/components/coordinator/CoordinatorChatTaskHandoffs";
@@ -39,19 +40,6 @@ export const AGENT_CHAT_VIEWS: ReadonlyArray<{ id: AgentChatView; label: string;
 
 export function isAgentChatView(kind: string | null | undefined): kind is AgentChatView {
   return kind === "agent-tasks" || kind === "artifacts" || kind === "properties";
-}
-
-function Kbd({ children, className }: { children: ReactNode; className?: string }) {
-  return (
-    <kbd
-      className={cn(
-        "inline-flex h-4 min-w-4 items-center justify-center rounded-[4px] border border-border px-1 font-sans text-[10px] font-medium leading-none text-muted-foreground",
-        className,
-      )}
-    >
-      {children}
-    </kbd>
-  );
 }
 
 export function AgentChatViewSwitch({
@@ -93,7 +81,7 @@ export function AgentChatViewSwitch({
             id={`side-panel-tab-${view.id}`}
             aria-selected={selected}
             aria-controls={`side-panel-content-${view.id}`}
-            title={`${view.label} (${view.hotkey})`}
+            aria-keyshortcuts={view.hotkey}
             onClick={() => onSelect(view.id)}
             className={cn(
               "group flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[5px] px-2 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
@@ -103,7 +91,7 @@ export function AgentChatViewSwitch({
             )}
           >
             <span className="truncate">{view.label}</span>
-            <Kbd className={cn("hidden @[300px]/panel-header:inline-flex", selected ? "text-foreground/70" : "opacity-70")}>{view.hotkey}</Kbd>
+            <Kbd reveal keys={view.hotkey} className="ml-0 hidden @[300px]/panel-header:inline-flex" />
           </button>
         );
       })}

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { TooltipProvider } from "@/components/ui/tooltip";
 import type { AttentionFeed, AttentionItem } from "@paperclipai/shared";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
@@ -71,12 +72,14 @@ async function render(at = "/PAP/inbox/mine") {
   await act(async () => {
     root!.render(
       <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={[at]}>
-          <Probe />
-          <Routes>
-            <Route path="/:companyPrefix/inbox/*" element={<InboxThreads />} />
-          </Routes>
-        </MemoryRouter>
+        <TooltipProvider>
+          <MemoryRouter initialEntries={[at]}>
+            <Probe />
+            <Routes>
+              <Route path="/:companyPrefix/inbox/*" element={<InboxThreads />} />
+            </Routes>
+          </MemoryRouter>
+        </TooltipProvider>
       </QueryClientProvider>,
     );
   });

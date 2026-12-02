@@ -32,7 +32,7 @@ import { useInboxBadge } from "../hooks/useInboxBadge";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { cn } from "../lib/utils";
 import { HotkeyTooltip } from "./HotkeyTooltip";
-import { NewTaskPlusButton } from "./NewTaskPlusButton";
+import { NewSessionPlusButton } from "./NewTaskPlusButton";
 import { NotificationsBell } from "./NotificationsBell";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { SidebarNavItem } from "./SidebarNavItem";
@@ -105,7 +105,7 @@ export function SidebarRail() {
         aria-label="Sections"
         className="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto scrollbar-auto-hide pb-2"
       >
-        <NewTaskPlusButton variant="disc" side="right" className="size-10" />
+        <NewSessionPlusButton />
         <HotkeyTooltip label="Search" keys={commandMenuKeys()}>
           <button type="button" aria-label="Search" onClick={openCommandMenu} className={railButtonClass}>
             <Search className="size-4" />

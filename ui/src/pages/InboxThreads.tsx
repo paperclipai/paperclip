@@ -350,7 +350,7 @@ export function InboxThreads() {
               onClick={() => openNewIssue()}
               className="inline-flex h-8 items-center gap-2 rounded-lg border border-(--rf-hairline-strong) px-3 text-[13px] text-foreground hover:bg-(--rf-raised)"
             >
-              <PenLine className="size-3.5" />New thread<Kbd keys="N" className="ml-1" />
+              <PenLine className="size-3.5" />New thread<Kbd reveal keys="N" className="ml-1" />
             </button>
             <InboxFilterButton filter={filter} onChange={setFilter} shown={list.length} total={tabAll.length} />
           </>
@@ -363,7 +363,7 @@ export function InboxThreads() {
               className="flex h-12 items-center border-b border-(--rf-hairline-strong) text-left text-[15px] text-(--rf-ink-3) hover:text-muted-foreground"
             >
               Give an agent something to do…
-              <Kbd keys="N" className="ml-auto" />
+              <Kbd reveal keys="N" className="ml-auto" />
             </button>
             <span className="text-[13px] text-muted-foreground">
               Agents' questions, approvals, failed runs, and your Gmail, Calendar, Linear and Texts land here.

@@ -509,8 +509,12 @@ export function createRunnerdCodexAppServerArgs(input: {
       usesPreconfiguredHome(input.environment) && input.runtimeStateRoot ? [input.runtimeStateRoot] : [],
     ),
   ];
-  if (!input.args && usesPreconfiguredHome(input.environment) && input.workingDirectory) {
-    args.unshift("-c", `projects={${JSON.stringify(input.workingDirectory)}={trust_level="trusted"}}`);
+  if (!input.args) {
+    if (!usesPreconfiguredHome(input.environment)) {
+      args.splice(args.indexOf("app-server"), 0, "-c", "features.apps=false");
+    } else if (input.workingDirectory) {
+      args.unshift("-c", `projects={${JSON.stringify(input.workingDirectory)}={trust_level="trusted"}}`);
+    }
   }
   if (input.disableWebSearch || input.disableProjectInstructions) {
     // Apply Core's restriction after host overrides. Keep the override before

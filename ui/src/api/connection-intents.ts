@@ -5,9 +5,10 @@ import type {
 import { api } from "./client";
 
 export const connectionIntentsApi = {
-  setupOptions: (interactionId: string) =>
+  setupOptions: (interactionId: string, signal?: AbortSignal) =>
     api.get<ConnectionIntentSetupOptions>(
       `/connection-intents/${interactionId}/setup-options`,
+      { signal, timeoutMs: 15_000 },
     ),
   setPhase: (
     interactionId: string,

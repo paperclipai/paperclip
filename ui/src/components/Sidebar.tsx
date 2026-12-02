@@ -44,7 +44,7 @@ import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { SidebarRecentTasks } from "./SidebarRecentTasks";
-import { useDialogActions } from "../context/DialogContext";
+import { useNewSession } from "@/hooks/useNewSession";
 import { useCompany } from "../context/CompanyContext";
 import { heartbeatsApi } from "../api/heartbeats";
 import { instanceSettingsApi } from "../api/instanceSettings";
@@ -64,19 +64,19 @@ import { SidebarCollapseToggle, SidebarRail, openCommandMenu } from "./SidebarRa
 import { Kbd } from "./Kbd";
 import { useSidebarRail } from "@/hooks/useSidebarRail";
 import { useSidebar } from "../context/SidebarContext";
-import { QUICK_ADD_KEYS, commandMenuKeys, navShortcutKeys } from "@/lib/nav-shortcuts";
+import { NEW_SESSION_ARIA_SHORTCUT, newSessionKeys, commandMenuKeys, navShortcutKeys } from "@/lib/nav-shortcuts";
 
-export function Sidebar({ children }: { children?: ReactNode }) {
+export function Sidebar({ children, expanded = false }: { children?: ReactNode; expanded?: boolean }) {
   const { enabled } = useCoordinatorWorkspaceEnabled();
   const { collapsed } = useSidebarRail();
   const { isMobile } = useSidebar();
   // Collapsed on desktop: the icon rail stands in for either sidebar.
-  if (collapsed && !isMobile) return <SidebarRail />;
+  if (!expanded && collapsed && !isMobile) return <SidebarRail />;
   return enabled ? <CoordinatorSidebar>{children}</CoordinatorSidebar> : <ClassicSidebar>{children}</ClassicSidebar>;
 }
 
 function ClassicSidebar({ children }: { children?: ReactNode }) {
-  const { openQuickAdd } = useDialogActions();
+  const openNewSession = useNewSession();
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
   const chatNavigation = useAgentChatNavigation();
   const unreadChatCount = chatNavigation.chats.data?.filter(chat => chat.isUnreadForMe).length ?? 0;
@@ -206,20 +206,20 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
 
       <nav className={primarySidebarStyles.nav}>
         <div className={primarySidebarStyles.group}>
-          {/* New task and Search share the nav row rhythm; each shows its hotkey. */}
+          {/* New session and Search share the nav row rhythm; each shows its hotkey. */}
           <button
             type="button"
-            onClick={() => openQuickAdd()}
-            aria-keyshortcuts="Q"
+            onClick={openNewSession}
+            aria-keyshortcuts={NEW_SESSION_ARIA_SHORTCUT}
             data-slot="icon-button"
             className="flex min-h-8 items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:min-h-10 text-(length:--text-compact) font-medium text-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
           >
-            {/* Same disc as NewTaskPlusButton in the collapsed rail. */}
+            {/* Same disc as NewSessionPlusButton in the collapsed rail. */}
             <span className="flex size-4 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground" aria-hidden>
               <Plus className="size-3" />
             </span>
-            <span className="min-w-0 flex-1 truncate text-left">New task</span>
-            <Kbd keys={QUICK_ADD_KEYS} className="ml-0 pointer-coarse:hidden" />
+            <span className="min-w-0 flex-1 truncate text-left">New session</span>
+            <Kbd reveal keys={newSessionKeys()} className="ml-0" />
           </button>
           <button
             type="button"
@@ -228,7 +228,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
           >
             <Search className="h-4 w-4 shrink-0" />
             <span className="min-w-0 flex-1 truncate text-left">Search</span>
-            <Kbd keys={commandMenuKeys()} className="ml-0 pointer-coarse:hidden" />
+            <Kbd reveal keys={commandMenuKeys()} className="ml-0" />
           </button>
           {/* Your day: where you start, what needs you, what's on the list. */}
           {homeItem}

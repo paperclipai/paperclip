@@ -231,6 +231,7 @@ describe("IssueThreadInteractionCard", () => {
     await vi.waitFor(() =>
       expect(connectionIntentsApiMocks.setupOptions).toHaveBeenCalledWith(
         "interaction-connection-intent-default",
+        expect.any(AbortSignal),
       ),
     );
     // setupOptions being called precedes React Query publishing its result.
