@@ -224,6 +224,7 @@ import {
   afterStalledShutdownStep,
   closeHttpListenerForShutdown,
   coordinateHeartbeatSchedulerShutdown,
+  createPostDrainShutdownBudget,
   createPreDrainShutdownBudget,
   drainRunExecutionFinalizersForShutdown,
   finalizeServerShutdown,
@@ -2396,21 +2397,21 @@ async function startServerWithDatabaseTeardown(
       });
     }
 
-    await cancellationDelivery?.stop();
-    await runtimeResponseDelivery?.stop();
-    await deploymentHints?.stop();
-    await deliveryWork.stop();
-    await managedEnvironmentRecovery.stop();
+    // One deadline covers every stop from here through the application
+    // teardown, and each step is logged by name. A stalled stop must not keep
+    // a finished server alive until the platform's SIGKILL.
+    const postDrain = createPostDrainShutdownBudget({ signal, log: logger });
+    await postDrain.run("cancellation_delivery_stop", async () => { await cancellationDelivery?.stop(); });
+    await postDrain.run("runtime_response_delivery_stop", async () => { await runtimeResponseDelivery?.stop(); });
+    await postDrain.run("deployment_hints_stop", async () => { await deploymentHints?.stop(); });
+    await postDrain.run("delivery_work_final_stop", () => deliveryWork.stop());
+    await postDrain.run("managed_environment_recovery_stop", () => managedEnvironmentRecovery.stop());
 
     // Whatever the drain did not finalize (timed-out runs, the hot-restart
     // skip path) still has a local-only tail when the in-flight run-log
     // mirror is enabled; upload those tails now so an orderly restart
     // never loses run output. No-op when the mirror is off.
-    try {
-      await flushInFlightRunLogMirrors();
-    } catch (err) {
-      logger.error({ err, signal }, "run-log in-flight mirror flush failed");
-    }
+    await postDrain.run("run_log_mirror_flush", () => flushInFlightRunLogMirrors());
 
     const appShutdown = (app as { locals?: { paperclipShutdown?: () => Promise<void> } }).locals
       ?.paperclipShutdown;
@@ -2446,6 +2447,7 @@ async function startServerWithDatabaseTeardown(
       shutdownInstrumentation,
       shutdownSentry,
       log: logger,
+      postDrain,
     });
 
     if (!exitProcess && server.listening) {
