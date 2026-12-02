@@ -39,6 +39,8 @@ import { normalizeTaskViewKey, ORGANIZATION_SCOPED_PARAMS, taskView } from "@/li
 import type { Issue } from "@paperclipai/shared";
 
 const pageSize = 200;
+/** A user's own tasks load in one page (the API maximum), so none hide behind "Load more". */
+const createdByMePageSize = 1000;
 
 /** Coordinator's existing IA and attention feed, rendered with the production
  * components reviewed in Design proposals / Pages / Tasks. */
@@ -97,6 +99,10 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const originKind = routineTasksOnly ? "routine_execution" : undefined;
   const normalizedView = normalizeTaskViewKey(urlView);
   const presetStatuses = normalizedView && taskView(normalizedView).surface === "issues" ? taskView(normalizedView).statuses ?? [] : [];
+  // "Created by me" asks the server for every task this user created, so the
+  // list is complete instead of a client filter over the loaded pages.
+  const createdByMe = normalizedView ? taskView(normalizedView).createdByMe === true : false;
+  const listPageSize = createdByMe ? createdByMePageSize : pageSize;
   const initialStatuses: string[] = params.has("status") ? params.getAll("status") : presetStatuses;
   const previousUrlFilters = useRef({ assignee: urlAssignee, statuses: urlStatuses, labels: urlLabels, view: urlView, routineTasksOnly, updated: urlUpdated });
   const needsAttention = view === "blocked";
@@ -125,20 +131,21 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   useEffect(() => { setBreadcrumbs([{ label: "Tasks" }]); }, [setBreadcrumbs]);
 
   const tasks = useInfiniteQuery({
-    queryKey: [...queryKeys.issues.list(companyId!), "coordinator-table", "index", userId, deferredQuery, participantAgentId, workspaceIds, originKind, serverSortField, serverSortDir, includeBlockedBy, updatedBefore ?? "__any__", view === "unread", hideArchived, PERSONAL_ARCHIVE_QUERY_KEY, inboxArchive],
+    queryKey: [...queryKeys.issues.list(companyId!), "coordinator-table", "index", userId, deferredQuery, participantAgentId, workspaceIds, originKind, serverSortField, serverSortDir, includeBlockedBy, updatedBefore ?? "__any__", view === "unread", hideArchived, PERSONAL_ARCHIVE_QUERY_KEY, inboxArchive, createdByMe],
     queryFn: async ({ pageParam, signal }) => {
       const pages = await Promise.all((workspaceIds.length ? workspaceIds : [undefined]).map(workspaceId => issuesApi.listCompact(companyId!, {
-      projection: "index", limit: pageSize, offset: pageParam, includeAgentCreatedTasks: true, includeRoutineExecutions: true,
+      projection: "index", limit: listPageSize, offset: pageParam, includeAgentCreatedTasks: true, includeRoutineExecutions: true,
       sortField: serverSortField, sortDir: serverSortDir,
       includeBlockedBy: includeBlockedBy || undefined, updatedBefore, q: deferredQuery || undefined, participantAgentId, workspaceId, originKind,
       unreadForUserId: view === "unread" ? "me" : undefined,
       inboxArchivedByUserId: hideArchived && userId ? "me" : undefined,
       inboxArchive,
+      createdByUserId: createdByMe ? "me" : undefined,
       }, { signal })));
-      return { items: pages.flat(), hasNextPage: pages.some(page => page.length === pageSize) };
+      return { items: pages.flat(), hasNextPage: pages.some(page => page.length === listPageSize) };
     },
     initialPageParam: 0,
-    getNextPageParam: (last, _pages, offset) => last.hasNextPage ? offset + pageSize : undefined,
+    getNextPageParam: (last, _pages, offset) => last.hasNextPage ? offset + listPageSize : undefined,
     enabled: !!companyId && !needsAttention && (!archivedView || !!userId),
   });
   const attention = useQuery({ queryKey: coordinatorAttentionTasksQueryKey(companyId!, userId),
@@ -249,7 +256,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
       next.delete("status");
       for (const status of patch.statuses) next.append("status", status);
       const preset = normalizeTaskViewKey(next.get("view"));
-      if (preset && !archivedView && taskView(preset).surface === "issues") next.set("view", "all");
+      if (preset && !archivedView && taskView(preset).surface === "issues" && !taskView(preset).createdByMe) next.set("view", "all");
     }
     navigate({ search: next.toString(), hash: location.hash }, { replace: true });
   };
@@ -257,7 +264,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     collection.updateFilters(defaultIssueFilterState);
     const next = new URLSearchParams(params);
     for (const key of ["q", "assignee", "status", "label", "originKind", "updated", "updatedFrom", "updatedTo"]) next.delete(key);
-    if (!needsAttention && !archivedView) next.set("view", "all");
+    if (!needsAttention && !archivedView && !createdByMe) next.set("view", "all");
     navigate({ search: next.toString(), hash: location.hash }, { replace: true });
   };
   const cancelTask = useTaskCancellation();

@@ -205,6 +205,7 @@ export type IssueListFilters = {
   assigneeAgentId?: string;
   participantAgentId?: string;
   assigneeUserId?: string;
+  createdByUserId?: string;
   touchedByUserId?: string;
   inboxArchivedByUserId?: string;
   inboxArchive?: IssueInboxArchiveFilter;
@@ -251,6 +252,8 @@ function issueListSearchParams(filters?: IssueListFilters) {
     params.set("participantAgentId", filters.participantAgentId);
   if (filters?.assigneeUserId)
     params.set("assigneeUserId", filters.assigneeUserId);
+  if (filters?.createdByUserId)
+    params.set("createdByUserId", filters.createdByUserId);
   if (filters?.touchedByUserId)
     params.set("touchedByUserId", filters.touchedByUserId);
   if (filters?.inboxArchive) params.set("inboxArchive", filters.inboxArchive);
