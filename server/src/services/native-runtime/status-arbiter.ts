@@ -540,9 +540,11 @@ export function arbitrateNativeStatus(input: {
     input.assessment.reportedDisposition === "yielded" &&
     input.assessment.continuation?.kind === "response_wake" &&
     input.assessment.hasBlockingRemainingWork;
+  const authorizedMonitorWait = input.assessment.reportedDisposition === "yielded" && input.assessment.continuation?.kind === "monitor" &&
+    Boolean(input.monitorWaitAuthorized || input.monitorWaitDispatched || input.monitorWaitSuperseded || input.monitorWaitPreserved);
   if (
     input.hasUnresolvedIssueBlockers === true &&
-    (["done", "blocked"].includes(input.assessment.reportedDisposition) || unfinishedResponseWait || input.assessment.continuation?.kind === "monitor")
+    (["done", "blocked"].includes(input.assessment.reportedDisposition) || unfinishedResponseWait || (input.assessment.continuation?.kind === "monitor" && !authorizedMonitorWait))
   ) {
     const { owner, handoffAgentId } = resolveBlockerHandoff(
       input.assessment.blocker, input.agentId, input.blockerHandoffLocked,

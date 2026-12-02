@@ -30,10 +30,10 @@ import type {
   Agent,
   EnvBinding,
 } from "@paperclipai/shared";
-import { ADAPTER_AUTH_MISSING_CHECK_CODE, environmentLoginRequiresAgent, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
+import { ADAPTER_AUTH_MISSING_CHECK_CODE, preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { agentsApi } from "@/api/agents";
-import { useAgentComputerLogin } from "@/lib/agent-computer-login";
+import { agentComputerHostsLogin, useAgentComputerLogin } from "@/lib/agent-computer-login";
 import { ApiError } from "@/api/client";
 import { adaptersApi } from "@/api/adapters";
 import { environmentsApi } from "@/api/environments";
@@ -214,7 +214,7 @@ function Setup({
       const agent = query.state.data;
       if (!agent || agent.lifecycleError) return false;
       return (agent.pauseReason === "setup" && ["preparing", "pausing"].includes(agent.lifecycleState ?? ""))
-        || (screen === "saved" && !isDot && ["preparing", "verifying", "resuming", "pausing"].includes(agent.lifecycleState ?? "")) ? 1000 : false;
+        || (screen === "saved" && !isDot && ["preparing", "verifying", "resuming", "pausing"].includes(agent.lifecycleState ?? "")) ? 500 : false;
     },
   });
   const created =
@@ -371,13 +371,23 @@ function Setup({
       && transition.environmentId === environmentId && transition.runner === defaultRunner) return;
     resetTest();
   }, [companyId, environmentId, runner === "auto" ? defaultRunner : undefined]);
-  const loginOnComputer = environmentLoginRequiresAgent(environment);
-  const canLogin = environmentSupportsLoginPty(environment, caps.data, connectionAdapter ?? adapterType);
+  const ownLoginComputerReady = created && !environmentSaving &&
+    agentComputerHostsLogin(created, environmentId, settings.data?.defaultEnvironmentId ?? null);
+  const loginHostId = preferredLoginEnvironmentId(environment, connectionAdapter ?? adapterType, caps.data?.pluginLoginTargets,
+    { ownEnvironmentId: ownLoginComputerReady ? environmentId : null });
+  const loginHost = envs.data?.find(env => env.id === loginHostId);
+  const loginOnComputer = environmentLoginRequiresAgent(loginHost, caps.data);
+  const loginPluginKey = (loginHost?.pluginDriver ?? loginHost?.config)?.pluginKey;
+  const availableLoginComputer = loginOnComputer && typeof loginPluginKey === "string" &&
+    caps.data?.pluginLoginTargets?.[loginPluginKey]?.some(target => target.environmentId === loginHostId && target.automaticComputerAvailable);
+  const canLogin = environmentSupportsLoginPty(loginHost, caps.data, connectionAdapter ?? adapterType);
   const loginComputer = useAgentComputerLogin({
-    required: loginOnComputer,
+    required: loginOnComputer && loginHostId === environmentId,
     agent: created,
-    environmentId,
+    environmentId: loginHostId,
     instanceDefaultEnvironmentId: settings.data?.defaultEnvironmentId ?? null,
+    settled: !environmentSaving,
+    holdKey: connectionAdapter ?? adapterType,
   });
   const envKey =
     isKimi ? "KIMI_API_KEY" : SETUP_CREDENTIAL_KEYS[adapterType] ?? providerKeys[provider] ?? "API_KEY";
@@ -452,13 +462,14 @@ function Setup({
   const environmentSelectionSaved = nativeCursorCloud
     || (!environmentOverride && created?.defaultEnvironmentId == null)
       || (created?.defaultEnvironmentId ?? null) === (environmentOverride || (forced.forced || managedOnly ? environmentId : null));
-  const ready = (pendingAntigravity || Boolean(created) && environmentSelectionSaved) && !environmentSaving && !preparingComputer && connectionSettingsReady && (!needsCurrentSetup || (
+  const connectionReady = (pendingAntigravity || Boolean(created) && environmentSelectionSaved) && !environmentSaving && connectionSettingsReady && (!needsCurrentSetup || (
     envs.isSuccess && !envs.isFetching
     && settings.isSuccess && !settings.isFetching
     && experimental.isSuccess && !experimental.isFetching
     && general.isSuccess && !general.isFetching
     && (runner !== "auto" || (adapters.isSuccess && !adapters.isFetching))
   ));
+  const ready = connectionReady && !preparingComputer;
   const busy = testState === "running" || saving || environmentSaving;
 
   function buildConfig(
@@ -1069,15 +1080,16 @@ function Setup({
                         center
                       />
                     </div>
-                    {connectionSettingsReady ? <fieldset disabled={!ready} className="contents"><AgentProviderConnection
-                      key={environmentId ?? "local"}
+                    {connectionSettingsReady ? <fieldset disabled={!connectionReady} className="contents"><AgentProviderConnection
+                      key={JSON.stringify([companyId, connectionAdapter, environmentId])}
                       companyId={companyId}
                       adapterType={connectionAdapter}
-                      environmentId={environmentId}
+                      environmentId={loginHostId}
                       canLogin={canLogin}
                       requiresAgent={loginOnComputer}
                       agentId={loginOnComputer && loginComputer.ownComputer ? created?.id : undefined}
-                      loginHostPending={!loginComputer.ready}
+                      loginHostPending={!loginComputer.ready && !availableLoginComputer}
+                      testConnectionPending={preparingComputer}
                       localEnvironment={environment?.driver === "local"}
                       advancedConnection={{
                         value: aiBinding,
@@ -1549,7 +1561,7 @@ function Setup({
                       </div>
                       {connectionAdapter && !connection ? <Button
                         type="button"
-                        disabled={!ready || busy}
+                        disabled={!connectionReady || busy}
                         onClick={() => setScreen("connect")}
                       >
                         Connect model

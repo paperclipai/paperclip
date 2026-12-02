@@ -111,7 +111,7 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "googl
     const codeReady = new Promise<string>((resolve) => { deliverCode = resolve; });
     state.submitCode = (code) => { deliverCode?.(code); deliverCode = undefined; };
     void runSetupTokenLogin(driver, {
-      timeoutMs: 300_000, signal: controller.signal,
+      timeoutMs: 15 * 60_000, signal: controller.signal,
       onPrompt: (prompt) => { state.authorizationUrl = prompt.url; },
       provideCode: (signal) => new Promise<string>((resolve, reject) => {
         const abort = () => reject(new Error("Local sign-in cancelled"));
@@ -141,7 +141,7 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "googl
       .catch(() => { state.outcome = "failure"; });
   } else {
     void runDeviceLogin(driver, {
-      timeoutMs: 300_000, signal: controller.signal,
+      timeoutMs: 15 * 60_000, signal: controller.signal,
       onPrompt: (prompt) => { state.authorizationUrl = prompt.url; state.code = prompt.code; },
     }).then((result) => { state.outcome = result.outcome === "success" ? "success" : "failure"; })
       .catch(() => { state.outcome = "failure"; });

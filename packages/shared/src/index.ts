@@ -2149,6 +2149,7 @@ export {
   COMPANY_SEARCH_MAX_TOKENS,
   type CompanySearchExtractQuery,
   type CompanySearchQuery,
+  MAX_ISSUE_KV_LABELS,
   createIssueSchema,
   issueSummariesQuerySchema,
   issueChatBootstrapQuerySchema,
@@ -2458,6 +2459,8 @@ export {
   connectionTokenSubjectSchema,
   startConnectionAuthorizationSchema,
   createConnectionGrantDelegationSchema,
+  replaceDedicatedAccountAgentsSchema,
+  DEDICATED_ACCOUNT_SHARE_LIMIT,
   replaceConnectionGrantMembersSchema,
   toolConnectionTestCallSchema,
   toolPolicyTestRequestSchema,
@@ -2550,6 +2553,7 @@ export {
   type UpdateToolMcpGateway,
   type ConnectionTokenRequestInput,
   type CreateConnectionGrantDelegation,
+  type ReplaceDedicatedAccountAgents,
   type ReplaceConnectionGrantMembersInput,
   type ImportMcpJson,
   type ToolPolicyTestRequestInput,
@@ -2856,9 +2860,9 @@ export {
   getEnvironmentCapabilities,
   environmentSupportsLoginPty,
   environmentLoginRequiresAgent,
-  isPluginEnvironmentLoginAdapter,
-  pluginEnvironmentLoginReadsCredential,
-  PLUGIN_ENVIRONMENT_LOGIN_ADAPTER_TYPES,
+  preferredLoginEnvironmentId,
+  pluginLoginChoices,
+  type PluginLoginTarget,
   getAdapterEnvironmentSupport,
   isEnvironmentDriverSupportedForAdapter,
   isSandboxProviderSupportedForAdapter,
@@ -2866,6 +2870,14 @@ export {
   supportedEnvironmentDriversForAdapter,
   supportedSandboxProvidersForAdapter,
 } from "./environment-support.js";
+
+export {
+  ADAPTER_LOGIN_CREDENTIAL_SOURCE,
+  adapterLoginCommandKey,
+  adapterLoginTypes,
+  isAdapterLoginCommandKey,
+} from "./adapter-login.js";
+export type { AdapterLoginCommandKey } from "./adapter-login.js";
 
 export type {
   AdapterEnvironmentSupport,
@@ -3184,4 +3196,6 @@ export type { TailscaleConnection, TailscaleDeviceLogin } from "./types/tailscal
 export * from "./agent-setup-progress.js";
 export { antigravitySwarmAvailable, antigravitySwarmWorkModeAllows, isAntigravityAgent, parseLeadingUserCommand, SWARM_REQUEST_MAX_CHARS, type LeadingUserCommand } from "./leading-user-command.js";
 export * from "./cloud-inference.js";
+export * from "./onboarding-telemetry.js";
 export * from "./upstream-failure-codes.js";
+export * from "./headless/index.js";
