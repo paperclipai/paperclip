@@ -24,6 +24,7 @@ interface SidebarNavItemProps {
   className?: string;
   labelClassName?: string;
   badge?: number;
+  badgeStyle?: "count" | "dot";
   badgeTone?: "default" | "danger" | "warning";
   badgeLabel?: string;
   textBadge?: string;
@@ -59,6 +60,7 @@ export function SidebarNavItem({
   className,
   labelClassName,
   badge,
+  badgeStyle = "count",
   badgeTone = "default",
   badgeLabel,
   textBadge,
@@ -183,7 +185,9 @@ export function SidebarNavItem({
           )}
         </span>
       )}
-      {hasBadge && (
+      {hasBadge && badgeStyle === "dot" && <span className="ml-auto size-1.5 shrink-0 rounded-full bg-current"
+        role="img" aria-label={badgeLabel ? `${badge} ${badgeLabel}` : String(badge)} />}
+      {hasBadge && badgeStyle === "count" && (
         <Badge variant="ghost"
           aria-label={badgeLabel ? `${badge} ${badgeLabel}` : undefined}
           className={cn(
