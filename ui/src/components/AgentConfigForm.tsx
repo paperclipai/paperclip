@@ -1457,8 +1457,6 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   });
   const [testActionPending, setTestActionPending] = useState(false);
   const [testActionError, setTestActionError] = useState<string | null>(null);
-  // Saving a new environment sets the agent up again. A test cannot run until that
-  // finishes, so the shared lifecycle poll (the header status) holds the test back.
   const lifecycle = useAgentLifecycleStatus(props.mode === "edit" ? props.agent : undefined);
   const agentSettingUp = props.mode === "edit"
     && agentSetupInProgress(lifecycle.data?.lifecycleState ?? props.agent.lifecycleState);
@@ -1474,7 +1472,6 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const resetTestEnvironmentRef = useRef(testEnvironment.reset);
   resetTestEnvironmentRef.current = testEnvironment.reset;
 
-  // A result from before setup describes resources that setup replaces.
   useEffect(() => {
     if (!agentSettingUp) return;
     resetTestEnvironmentRef.current();

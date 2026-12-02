@@ -243,7 +243,6 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
           message: "The selected account will be verified on the agent computer after hire approval.",
         }], release: noopRelease,
       };
-      // Moving an agent to a new environment pauses it, runs setup again on resume, then verifies it.
       if (!agent || ["paused", "preparing", "pausing", "resuming"].includes(agent.state)) return {
         executionTarget: null, environmentName: environment.name, fallbackChecks: [{
           code: !input.agentId ? "environment_agent_required" : "environment_agent_preparing", level: "warn",
@@ -251,7 +250,6 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
             : "The agent computer is being prepared. Test the connection when preparation finishes.",
         }], release: noopRelease,
       };
-      // The agent is set up only for its saved environment, so an unsaved choice has nothing to test yet.
       const savedEnvironmentId = agent.environmentId ?? (await instanceSettings.get()).defaultEnvironmentId;
       const savedEnvironment = savedEnvironmentId ? await environmentsSvc.getById(savedEnvironmentId) : null;
       if (!sameAgentSetupTarget(await agentSetupTarget(db, savedEnvironment), await agentSetupTarget(db, environment))) return {
