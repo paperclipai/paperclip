@@ -5,7 +5,7 @@ const mocks = vi.hoisted(() => ({
   svc: { getByKey: vi.fn(), create: vi.fn(), rotate: vi.fn(), update: vi.fn(), createBinding: vi.fn() },
   provider: { healthCheck: vi.fn(), resolveVersion: vi.fn() },
 }));
-vi.mock("@paperclipai/db", () => ({ activityLog: {}, agents: {}, approvals: {}, companySecretBindings: {},
+vi.mock("@paperclipai/db", () => ({ activityLog: {}, agents: {}, approvals: {}, companyMemberships: {}, companySecretBindings: {},
   companySecretProposals: {}, companySecretVersions: {}, heartbeatRuns: {}, issues: {} }));
 vi.mock("../services/secrets.js", () => ({ secretService: () => mocks.svc }));
 vi.mock("../secrets/local-encrypted-provider.js", () => ({ localEncryptedProvider: mocks.provider }));
@@ -16,16 +16,16 @@ const policy: ProductionSecretPolicy = {
   serviceId: "synthetic-service", alias: "access.SYNTHETIC_TOKEN", targets: { operator: randomUUID() },
   secretKeys: { operator: "synthetic_operator_secret" },
 };
-const issueId = randomUUID(), runId = randomUUID();
-const actor = { type: "agent", source: "agent_jwt", companyId: policy.companyId, agentId: policy.operatorAgentId, runId };
+const issueId = randomUUID(), runId = randomUUID(), requester = randomUUID();
+const actor = { type: "agent", source: "agent_jwt", companyId: policy.companyId, agentId: policy.operatorAgentId, runId, onBehalfOfUserId: requester };
 const request = { operationId: randomUUID(), issueId, approvalId: policy.approvalId, operation: "audit", credentialRole: "operator",
   targetAgentId: policy.targets.operator, alias: policy.alias, expectedVersion: 0, expectedBindingId: null };
 const target = { id: policy.targets.operator, status: "idle", adapterConfig: { unrelated: "retained" } };
 const approval = { status: "approved", decidedByUserId: randomUUID(), payload: {
   proposalDocumentRevisionId: policy.decisionRevision, implementerAgentId: policy.operatorAgentId,
 } };
-const admission = () => [[approval], [{ status: "idle" }], [{ status: "running", responsibleUserId: randomUUID() }],
-  [{ assigneeAgentId: actor.agentId, checkoutRunId: runId, status: "in_progress" }], [target]];
+const admission = () => [[approval], [{ status: "idle" }], [{ status: "running", nativeIssueId: issueId, responsibleUserId: requester }],
+  [{ assigneeAgentId: actor.agentId, checkoutRunId: runId, responsibleUserId: requester, status: "in_progress" }], [{ status: "active" }], [target]];
 function database(rows: unknown[][]) {
   const tx = {
     execute: vi.fn(),
@@ -94,6 +94,18 @@ describe("scoped production secret operations", () => {
     const e = database(revoked);
     await expect(productionStaffSecretOperations(e.db, policy)(actor, policy.companyId, request)).rejects.toMatchObject({ status: 403 });
     expect(e.receipts).toHaveLength(0);
+  });
+  it.each(["foreign-task", "missing-requester", "changed-requester", "revoked-membership", "stale-jwt-requester"])("denies %s proof before replay or secret reads", async (kind) => {
+    const rows = admission();
+    let principal = actor;
+    if (kind === "foreign-task") rows[2] = [{ status: "running", nativeIssueId: randomUUID(), responsibleUserId: requester }];
+    if (kind === "missing-requester") rows[2] = [{ status: "running", nativeIssueId: issueId, responsibleUserId: null }];
+    if (kind === "changed-requester") rows[3] = [{ assigneeAgentId: actor.agentId, checkoutRunId: runId, status: "in_progress", responsibleUserId: randomUUID() }];
+    if (kind === "revoked-membership") rows[4] = [];
+    if (kind === "stale-jwt-requester") principal = { ...actor, onBehalfOfUserId: randomUUID() };
+    const d = database(rows);
+    await expect(productionStaffSecretOperations(d.db, policy)(principal, policy.companyId, request)).rejects.toMatchObject({ status: 403 });
+    expect(mocks.svc.getByKey).not.toHaveBeenCalled(); expect(d.receipts).toHaveLength(0);
   });
   it("replays only an exact same-actor request after reauthorization", async () => {
     const parsed = productionSecretRequestSchema(policy).parse(request);

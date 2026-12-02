@@ -170,6 +170,8 @@ import { onboardingChatRoutes } from "./routes/onboarding-chat.js";
 import { boardChatRoutes } from "./routes/board-chat.js";
 import { approvalRoutes } from "./routes/approvals.js";
 import { secretRoutes } from "./routes/secrets.js";
+import { staffSecretOperationRoutes } from "./routes/staff-secret-operations.js";
+import type { ProductionSecretPolicy } from "./services/staff-secret-production.js";
 import { toolAccessRoutes } from "./routes/tool-access.js";
 import {
   chatChannelRoutes,
@@ -484,6 +486,8 @@ export async function createApp(
   db: Db,
   opts: {
     cloudWarmStandby?: CloudWarmStandby;
+    /** Explicit standing grants. No policy is enabled by default. */
+    productionSecretPolicies?: readonly ProductionSecretPolicy[];
     uiMode: UiMode;
     serverPort: number;
     storageService: StorageService;
@@ -942,6 +946,7 @@ export async function createApp(
   api.use(voiceSessionRoutes(db, chatChannels.voice));
   api.use(approvalRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(secretRoutes(db));
+  api.use(staffSecretOperationRoutes(db, opts.productionSecretPolicies));
   api.use(managedAgentProfileRoutes(db));
   api.use(remoteAgentProfileRoutes(db));
   api.use(

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { activityLog, agents, approvals, companySecretBindings, companySecretProposals, companySecretVersions, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { activityLog, agents, approvals, companyMemberships, companySecretBindings, companySecretProposals, companySecretVersions, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { z } from "zod";
 import { conflict, forbidden, HttpError } from "../errors.js";
 import { secretService } from "./secrets.js";
@@ -41,7 +41,7 @@ export function productionSecretRequestSchema(policy: ProductionSecretPolicy) {
 }
 export type ProductionSecretActor = {
   type: string; source?: string; agentId?: string; companyId?: string; runId?: string;
-  keyScope?: { kind?: string };
+  keyScope?: { kind?: string }; onBehalfOfUserId?: string | null;
 };
 
 /**
@@ -77,7 +77,21 @@ export function productionStaffSecretOperations(db: Db, policy: ProductionSecret
         const [issue] = await tx.select().from(issues).where(and(eq(issues.id, b.issueId), eq(issues.companyId, companyId))).for("share");
         if (!operator || ["paused", "terminated"].includes(operator.status) || run?.status !== "running" ||
             !issue || issue.assigneeAgentId !== actor.agentId || (issue.checkoutRunId ?? issue.executionRunId) !== actor.runId ||
-            issue.status !== "in_progress") throw forbidden("Active assigned operator run required");
+            issue.status !== "in_progress" || (run.issueId ?? run.nativeIssueId) !== b.issueId) {
+          throw forbidden("Active assigned operator run required");
+        }
+        // Current database records, not a body principal or a stale JWT claim,
+        // establish the requester. Revocation is checked before receipt replay.
+        const requester = run.responsibleUserId;
+        if (!requester || issue.responsibleUserId !== requester
+            || (actor.onBehalfOfUserId != null && actor.onBehalfOfUserId !== requester)) {
+          throw forbidden("Current task and run requester proof required");
+        }
+        const [membership] = await tx.select().from(companyMemberships).where(and(
+          eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, requester), eq(companyMemberships.status, "active"),
+        )).for("share");
+        if (!membership) throw forbidden("Current requester membership required");
         const [target] = await tx.select().from(agents).where(and(eq(agents.id, b.targetAgentId), eq(agents.companyId, companyId))).for("update");
         if (!target || (["create", "rotate", "recover", "bind"].includes(b.operation) && ["paused", "terminated"].includes(target.status))) {
           throw forbidden("Production secret target unavailable");
