@@ -40,6 +40,17 @@ the authenticated Docker release smoke. Keep wizard, hire, welcome, and choice
 assertions in `tests/release-smoke/onboarding-scenario.ts` so both gates change
 together. Changes to the release smoke files also select the source E2E lane.
 
+The shard planner includes this extra case only when the trusted PR change plan
+contains onboarding, hiring, chat, authentication, shared UI or API, database,
+provider, or smoke-fixture changes. An unrelated page or service change keeps the
+existing browser test list. The path rules live beside shard selection in
+`scripts/e2e-shard.mjs`. Extend those rules and their tests when moving related
+code to a new module.
+
+Full CI, missing or malformed change plans, and plans for a different checkout
+keep the case. This preserves coverage when the planner cannot safely narrow it.
+Local unfiltered E2E runs also keep it. No separate browser job is added.
+
 Run the shared scenario before submitting onboarding changes:
 
 ```sh

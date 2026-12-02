@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -130,6 +131,42 @@ export function selectE2eShard(files, shardIndex, shardCount, durations = {}, op
   return partitionE2eShards(files, shardCount, durations, options)[shardIndex].files;
 }
 
+const onboardingInputs = [
+  "ui/src/App.tsx", "ui/src/main.tsx", "ui/src/index.css", "ui/src/api/**", "ui/src/context/**",
+  "ui/src/pages/AgentChat.tsx", "ui/src/pages/Auth.tsx", "ui/src/pages/IssueDetail*",
+  "ui/src/pages/IssueDetail/**", "ui/src/components/chat/**", "ui/src/components/issue-*/**",
+  "ui/src/components/ui/**", "ui/src/components/Issue*", "ui/src/components/*Chat*",
+  "ui/src/components/*Question*", "ui/src/components/Markdown*",
+  "ui/src/lib/router*", "ui/src/lib/queryKeys.ts", "ui/src/lib/utils.ts",
+  "server/src/app.ts", "server/src/config.ts", "server/src/index.ts",
+  "server/src/auth/**", "server/src/middleware/**",
+  "server/src/routes/agents*", "server/src/routes/agent-chats*", "server/src/routes/companies*",
+  "server/src/routes/approvals*", "server/src/routes/ai-connections*",
+  "server/src/services/agents*", "server/src/services/agent-*", "server/src/services/ai-*",
+  "server/src/services/access*", "server/src/services/approvals*", "server/src/services/issue*",
+  "server/src/services/companies*", "server/src/services/company-*", "server/src/services/secrets*",
+  "server/src/services/heartbeat*", "server/src/services/heartbeat/**",
+  "packages/shared/**", "packages/db/**", "packages/adapters/**", "packages/adapter-utils/**",
+  "packages/plugins/sdk/**", "packages/paperclip-runner/**",
+  "tests/release-smoke/**", "tests/e2e/release-onboarding.spec.ts",
+  "tests/e2e/playwright.config.ts", "tests/e2e/start-e2e-server.ts",
+  "tests/e2e/fixtures/ai-connection-provider.mjs",
+];
+
+export function selectE2eSpecsForPlan(files, serializedPlan, head) {
+  let plan;
+  try { plan = JSON.parse(serializedPlan); } catch { return files; }
+  if (plan?.version !== 1 || !["enabled", "shadow"].includes(plan.mode) || plan.forceReason !== null
+    || !/^[a-f0-9]{40}$/.test(head ?? "") || plan.diff?.head !== head
+    || !Array.isArray(plan.changed) || plan.changed.length === 0
+    || plan.changed.some(file => typeof file !== "string" || !file || file.startsWith("/")
+      || file.includes("\\") || file.includes("\0") || file.split("/").includes(".."))) return files;
+  const affected = plan.changed.some(file =>
+    (/^(?:ui|server)\/src\//.test(file) && /onboarding/i.test(file))
+    || onboardingInputs.some(glob => path.matchesGlob(file, glob)));
+  return affected ? files : files.filter(file => file !== "tests/e2e/release-onboarding.spec.ts");
+}
+
 function parseArgs(argv) {
   const args = { shardIndex: 0, shardCount: 1, parallelSpeedup: null, serialSlowdown: null };
   for (let index = 0; index < argv.length; index += 1) {
@@ -164,7 +201,13 @@ function main(argv) {
         ? envSlowdown
         : resolveSerialSlowdown();
 
-  const specs = listE2eSpecs();
+  let head;
+  try {
+    if (process.env.CI_PLAN) head = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {}
+  const specs = selectE2eSpecsForPlan(listE2eSpecs(), process.env.CI_PLAN, head);
   const durations = loadShardDurations(DURATIONS_MANIFEST);
   process.stdout.write(
     `${selectE2eShard(specs, shardIndex, shardCount, durations, {
