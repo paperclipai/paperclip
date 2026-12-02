@@ -1,5 +1,7 @@
 import { ModelSourceMark } from "./onboarding/ModelSourceMark";
 import { OnboardingSignInMark, OnboardingSignInRetry } from "./AdapterLoginChrome";
+import { claimOnboardingOffer } from "../lib/onboarding-auto-open";
+import { canContinueWithoutAgent, continueWithoutAgentPath } from "../lib/onboarding-continue-without-agent";
 import type { AiConnectionLoginIntent } from "@paperclipai/shared";
 import { cancelAdapterLoginSession, cancelPendingAdapterLogin, matchesAdapterLoginTarget } from "./useAdapterLoginCancellation";
 import { useQueryView } from "@/components/QueryView";
@@ -2245,6 +2247,18 @@ function OnboardingWizardInner({
     setRouteDismissed(true);
   }
 
+  function handleContinueWithoutAgent() {
+    if (!createdCompanyId || !canContinueWithoutAgent({ step, createdCompanyId, createdAgentId, loading })) return;
+    const companyId = createdCompanyId;
+    const prefix = createdCompanyPrefix;
+    claimOnboardingOffer(companyId);
+    setSelectedCompanyId(companyId, { source: "route_sync" });
+    handleClose();
+    if (routeOnboardingOptions !== null) {
+      navigate(continueWithoutAgentPath(prefix));
+    }
+  }
+
   /**
    * Whether the company an async handler started for is still the one in hand.
    *
@@ -4170,6 +4184,9 @@ function OnboardingWizardInner({
               {(isAgentArcStep || step === 1) && (
                 <FooterNav
                   compact={step === 4 && Boolean(showAdvancedSetup) && connectCardSpace}
+                  onSkip={canContinueWithoutAgent({ step, createdCompanyId, createdAgentId, loading })
+                    ? handleContinueWithoutAgent
+                    : undefined}
                   onBack={
                     // On the connect step Back unwinds the sign-in first, and
                     // only means "the previous step" once nothing is running.
