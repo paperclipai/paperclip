@@ -1,7 +1,7 @@
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 import { queryKeys } from "@/lib/queryKeys";
-import { syncProjectRouteAfterRename } from "./project-route";
+import { createProjectSaveSequence, syncProjectRouteAfterRename } from "./project-route";
 
 const PROJECT_ID = "11111111-2222-4333-8444-555555555555";
 
@@ -47,5 +47,16 @@ describe("syncProjectRouteAfterRename", () => {
       updated: { ...updated, name: "Renamed", urlKey: "renamed" },
     })).toBe(false);
     expect(navigate).not.toHaveBeenCalled();
+  });
+});
+
+describe("createProjectSaveSequence", () => {
+  it("treats only the newest save as current when responses arrive out of order", () => {
+    const sequence = createProjectSaveSequence();
+    const first = sequence.begin();
+    const second = sequence.begin();
+
+    expect(sequence.isLatest(first)).toBe(false);
+    expect(sequence.isLatest(second)).toBe(true);
   });
 });

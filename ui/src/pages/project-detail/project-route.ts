@@ -40,3 +40,17 @@ export function syncProjectRouteAfterRename<T extends RoutableProject>(
   navigate(`/projects/${nextRef}${tailPath}${search}`, { replace: true });
   return true;
 }
+
+/**
+ * Orders every save issued from one project detail page (title, configuration
+ * fields, archive toggle). Responses can arrive out of order; only the newest
+ * save may move the URL or seed the cache, or an older rename would send the
+ * user back to a URL key the server no longer resolves.
+ */
+export function createProjectSaveSequence() {
+  let latest = 0;
+  return {
+    begin: () => ++latest,
+    isLatest: (saveId: number) => saveId === latest,
+  };
+}
