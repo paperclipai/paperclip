@@ -2494,18 +2494,23 @@ export function recoveryService(
         // shouldPostEscalationComment above): look for the marker in any
         // prior system comment on this issue before posting another.
         const selfCheckCommentMarker = "## Orphan Blocker Needs Independent Owner";
+        // Existence query on the marker itself, not a bounded scan of recent
+        // system comments: a busy blocker can collect more newer system
+        // comments than any fixed window holds, which would push the original
+        // notice out of view and repost it. position() avoids LIKE wildcard
+        // escaping.
         const hasSelfCheckComment = await db
-          .select({ id: issueComments.id, body: issueComments.body })
+          .select({ id: issueComments.id })
           .from(issueComments)
           .where(
             and(
               eq(issueComments.issueId, candidate.id),
               eq(issueComments.authorType, "system"),
+              sql`position(${selfCheckCommentMarker} in ${issueComments.body}) > 0`,
             ),
           )
-          .orderBy(desc(issueComments.createdAt))
-          .limit(50)
-          .then((rows) => rows.some((row) => (row.body ?? "").includes(selfCheckCommentMarker)));
+          .limit(1)
+          .then((rows) => rows.length > 0);
 
         if (!hasSelfCheckComment) {
           await issuesSvc.addComment(
