@@ -50,30 +50,42 @@ async function readOrigin(cwd: string): Promise<string | null> {
   }).catch(() => null);
 }
 
-function repositoryIdentity(value: string): string | null {
+const defaultPorts: Record<string, string> = { "https:": "443", "http:": "80", "ssh:": "22", "git:": "9418" };
+
+type RepositoryIdentity = { protocol: string; host: string; port: string | null; path: string };
+
+function repositoryIdentity(value: string): RepositoryIdentity | null {
   const url = value.trim();
   const scpLike = url.includes("://") ? null : /^(?:[^@/\s]+@)?([^:/\s]+):(?!\/)(.+)$/.exec(url);
+  let protocol: string;
   let host: string;
+  let port: string | null = null;
   let repositoryPath: string;
   if (scpLike) {
+    protocol = "ssh:";
     host = scpLike[1]!;
     repositoryPath = scpLike[2]!;
   } else {
     let parsed: URL;
     try { parsed = new URL(url); } catch { return null; }
-    if (!["https:", "http:", "ssh:", "git:"].includes(parsed.protocol) || parsed.search || parsed.hash) return null;
+    if (!(parsed.protocol in defaultPorts) || parsed.search || parsed.hash) return null;
+    protocol = parsed.protocol;
     host = parsed.hostname;
+    port = parsed.port && parsed.port !== defaultPorts[parsed.protocol] ? parsed.port : null;
     repositoryPath = parsed.pathname;
   }
   const normalizedPath = repositoryPath.replace(/^\/+|\/+$/g, "").replace(/\.git$/, "");
-  return host && normalizedPath ? `${host.toLowerCase()}/${normalizedPath}` : null;
+  return host && normalizedPath ? { protocol, host: host.toLowerCase(), port, path: normalizedPath } : null;
 }
 
 function isSameRepository(origin: string | null, savedRepoUrl: string): boolean {
   if (origin === null) return false;
   if (origin === savedRepoUrl.trim()) return true;
-  const originIdentity = repositoryIdentity(origin);
-  return originIdentity !== null && originIdentity === repositoryIdentity(savedRepoUrl);
+  const actual = repositoryIdentity(origin);
+  const saved = repositoryIdentity(savedRepoUrl);
+  if (!actual || !saved || actual.host !== saved.host || actual.path !== saved.path) return false;
+  if (actual.port === null && saved.port === null) return true;
+  return actual.protocol === saved.protocol && actual.port === saved.port;
 }
 
 async function gitDirectory(cwd: string, flag: "--absolute-git-dir" | "--git-common-dir"): Promise<string | null> {

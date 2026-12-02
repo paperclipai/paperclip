@@ -107,6 +107,28 @@ describe("persisted Git workspace source", () => {
       } } });
     });
 
+  it.each([
+    ["https://example.invalid:8443/original.git", "https://example.invalid:8443/original"],
+    ["https://example.invalid:443/original.git", "git@example.invalid:original.git"],
+    ["ssh://git@example.invalid:22/original.git", "https://example.invalid/original"],
+  ])("accepts saved %s when the checkout's origin is %s", async (saved, origin) => {
+    const { original, input } = await fixture();
+    await exec("git", ["-C", original, "remote", "set-url", "origin", origin]);
+    expect(await resolvePersistedGitWorkspaceSource({ ...input, workspace: { ...input.workspace, repoUrl: saved } })).toBe(original);
+  });
+
+  it.each([
+    ["https://example.invalid:8443/original.git", "https://example.invalid:9443/original.git"],
+    ["https://example.invalid:8443/original.git", "git@example.invalid:original.git"],
+    ["https://example.invalid/original.git", "ssh://git@example.invalid:2222/original.git"],
+  ])("rejects saved %s when the checkout's origin is %s on another port", async (saved, origin) => {
+    const { original, input } = await fixture();
+    await exec("git", ["-C", original, "remote", "set-url", "origin", origin]);
+    await expect(resolvePersistedGitWorkspaceSource({ ...input, workspace: { ...input.workspace, repoUrl: saved } })).rejects.toMatchObject({
+      resultJson: { workspaceValidation: { reasonCode: "source_repository_mismatch" } },
+    });
+  });
+
   it("rejects a symlink that redirects a managed source into another repository", async () => {
     const { root, original, input } = await fixture();
     const alias = path.join(root, "scoped", "original");
