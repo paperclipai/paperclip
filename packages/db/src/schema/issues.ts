@@ -31,6 +31,8 @@ export const issues = pgTable(
     // Conversation identity and session boundaries are owned by the server.
     conversationAgentId: uuid("conversation_agent_id").references(() => agents.id),
     conversationUserId: text("conversation_user_id"),
+    // Null identifies the persistent conversation shown in the agent's Chat page.
+    conversationThreadId: uuid("conversation_thread_id"),
     conversationState: text("conversation_state").$type<"active" | "waiting">(),
     conversationSessionGeneration: integer("conversation_session_generation").notNull().default(0),
     conversationBoundaryCommentId: uuid("conversation_boundary_comment_id"),
@@ -104,7 +106,8 @@ export const issues = pgTable(
   (table) => ({
     visibilityCheck: check("issues_visibility_check", sql`${table.visibility} in ('open', 'private')`),
     scopeCheck: check("issues_scope_check", sql`${table.scope} in ('board', 'channel', 'agent', 'chat')`),
-    conversationIdentityIdx: uniqueIndex("issues_conversation_identity_idx").on(table.companyId, table.conversationAgentId, table.conversationUserId),
+    conversationIdentityIdx: uniqueIndex("issues_persistent_conversation_idx").on(table.companyId, table.conversationAgentId, table.conversationUserId).where(sql`${table.conversationThreadId} is null`),
+    conversationThreadIdx: uniqueIndex("issues_conversation_thread_idx").on(table.companyId, table.conversationAgentId, table.conversationUserId, table.conversationThreadId).where(sql`${table.conversationThreadId} is not null`),
     conversationIdentityCheck: check("issues_conversation_identity_check", sql`(
       ${table.conversationAgentId} is null and ${table.conversationUserId} is null and ${table.conversationState} is null
     ) or (
