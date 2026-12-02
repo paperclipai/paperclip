@@ -260,7 +260,7 @@
     "packages/shared/src/external-objects-server.ts": "f323ba3e5e0b1a2ad415bdb5e0ca99bf9d449821",
     "packages/shared/src/external-objects.test.ts": "aa55bd97d918b3bfc8ea3b47526a71684ef61cbd",
     "packages/shared/src/external-objects.ts": "a9953c4e3f77f2bad03cb7832914ffc0b1a1266a",
-    "packages/shared/src/fast-response.ts": "a81332a2b46b59c1f6953cfc4da659eae2326beb",
+    "packages/shared/src/fast-response.ts": "94bb5841a76535d1b6e38676be6b682a4e850231",
     "packages/shared/src/feature-catalog.test.ts": "d3e000c039492daad1fe0b7302b34e7c3816a8ce",
     "packages/shared/src/feature-catalog.ts": "ee5d2b79ecfb9285326dec314fecccc9b0b4cc7b",
     "packages/shared/src/frontmatter-runner-contract.test.ts": "cd121330e10aaa9da36c16293bcd9760561b6b41",
