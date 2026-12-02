@@ -14,7 +14,7 @@ import { assertActorCanReadCase, assertCaseTrustedForExecution } from "../case-a
 import { assertCaseHandoffSourceAuthority, lockCaseHandoffAuthorityRun } from "../case-handoff-authority.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
-import { cleanupHeartbeatRunScratch, type HeartbeatRunScratch } from "../run-scratch.js";
+import { cleanupHeartbeatRunScratch, isRunScratchDirName, type HeartbeatRunScratch } from "../run-scratch.js";
 
 const LEGACY_HANDOFF_CLEANUP_VERIFIED = "legacy.case_handoff_cleanup_verified";
 const LEGACY_HANDOFF_CLEANUP_SCHEMA = "paperclip.legacy-case-handoff-cleanup.v1";
@@ -103,7 +103,7 @@ async function recoverLegacyCaseHandoffCleanup(db: Db, run: typeof heartbeatRuns
   if (typeof scratch?.dir !== "string" || scratch.metadata?.companyId !== run.companyId ||
       scratch.metadata.agentId !== run.agentId || scratch.metadata.runId !== run.id || scratch.metadata.issueId !== issueId) return false;
   const relative = path.relative(path.resolve(tmpdir()), path.resolve(scratch.dir));
-  if (relative.startsWith("..") || path.isAbsolute(relative) || !path.basename(scratch.dir).startsWith("paperclip-run-")) return false;
+  if (relative.startsWith("..") || path.isAbsolute(relative) || !isRunScratchDirName(path.basename(scratch.dir))) return false;
   try { await lstat(scratch.dir); }
   catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
   // A crash immediately before removal can safely retry the same marked
