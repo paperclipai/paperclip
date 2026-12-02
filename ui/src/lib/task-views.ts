@@ -1,4 +1,5 @@
 import type { InboxTab } from "./inbox";
+import type { IssueFilterState } from "./issue-filters";
 
 /**
  * The single view registry behind the merged Tasks surface (PAP-670).
@@ -105,6 +106,18 @@ export function writeTaskStatusParams(params: URLSearchParams, statuses: readonl
   const preset = normalizeTaskViewKey(params.get(TASK_VIEW_PARAM));
   if (preset && preset !== "archived" && taskView(preset).surface === "issues") {
     params.set(TASK_VIEW_PARAM, "all");
+  }
+}
+
+export type TaskLinkFilters = Partial<Pick<IssueFilterState, "statuses" | "assignees" | "workspaces">>;
+
+export function writeTaskLinkFilters(params: URLSearchParams, filters: TaskLinkFilters): void {
+  if (filters.statuses) writeTaskStatusParams(params, filters.statuses);
+  // Only deep-linked scopes belong to the URL. Ordinary list selections stay in preferences.
+  for (const [key, values] of [["assignee", filters.assignees], ["workspace", filters.workspaces]] as const) {
+    if (!values || !params.has(key)) continue;
+    params.delete(key);
+    for (const value of values) params.append(key, value);
   }
 }
 

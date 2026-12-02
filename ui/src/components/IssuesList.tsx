@@ -480,7 +480,7 @@ interface IssuesListProps {
    * Used by the Tasks view presets (PAP-670).
    */
   initialStatuses?: string[];
-  onStatusesChange?: (statuses: string[]) => void;
+  onFiltersChange?: (filters: Partial<IssueFilterState>) => void;
   routineTasksOnly?: boolean;
   onRoutineTasksOnlyChange?: (checked: boolean) => void;
   /** URL sorting overrides the saved collection preference when supplied. */
@@ -742,7 +742,7 @@ function StreamlinedIssuesList({
   initialWorkspaces,
   initialStatuses,
   routineTasksOnly,
-  onStatusesChange,
+  onFiltersChange,
   onRoutineTasksOnlyChange,
   sort,
   onSortChange,
@@ -910,7 +910,7 @@ function StreamlinedIssuesList({
   ]);
 
   const updateView = useCallback((patch: Partial<IssueViewState>) => {
-    if (patch.statuses !== undefined) onStatusesChange?.(patch.statuses);
+    onFiltersChange?.(patch);
     if (patch.routineTasksOnly !== undefined) onRoutineTasksOnlyChange?.(patch.routineTasksOnly);
     if (patch.updatedWithin !== undefined || patch.updatedFrom !== undefined || patch.updatedTo !== undefined) {
       onUpdatedFilterChange?.({
@@ -939,7 +939,7 @@ function StreamlinedIssuesList({
     preferenceLocation.legacyColumnsStorageKey,
     preferenceLocation.legacyViewStorageKey,
     visibleIssueColumns,
-    onStatusesChange,
+    onFiltersChange,
     onRoutineTasksOnlyChange,
     onSortChange,
     onUpdatedFilterChange,
