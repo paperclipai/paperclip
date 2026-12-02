@@ -507,6 +507,40 @@ describe("Codex ACPX harness driver", () => {
     ]);
   });
 
+  it.each(["completed", "failed"])("starts a new Claude compaction after a %s banner is dropped", async ending => {
+    const drained = deferred<void>();
+    const banner = (text: string): AcpRuntimeEvent => ({
+      type: "text_delta", stream: "output", tag: "agent_message_chunk", text,
+    });
+    async function* runtimeEvents() {
+      yield banner("Compacting...");
+      yield banner(`Compacting ${ending}.`);
+      await drained.promise;
+      yield banner("Compacting...");
+      yield banner("Compacting completed.");
+    }
+    const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5" }, {
+      maxBufferedEvents: 7, terminalEventReserve: 3, runtimeEvents: runtimeEvents(),
+    });
+    const session = await fixture.driver.openSession({ runId: "run-compaction-drain", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    const { turnId } = await session.startTurn({ message: { role: "user", text: "Work" } });
+    await vi.waitFor(async () => expect(await session.transcript!()).toMatchObject({ complete: false }));
+    const before = await collectUntil(session.events(), "provider.notice.recorded");
+    const remaining = collectUntil(session.events(), "turn.completed");
+    drained.resolve();
+    fixture.finishTurn({ status: "completed" });
+    const events = [...before, ...await remaining];
+    await session.close({ reason: "checked separate compactions after backpressure" });
+    const notices = events.filter(event => event.payload.category === "context_compaction");
+    expect(notices.map(event => event.payload)).toMatchObject([
+      { noticeId: `${turnId}:compaction:1`, details: [{ name: "Phase", value: "running" }] },
+      { noticeId: `${turnId}:compaction:2`, details: [{ name: "Phase", value: "running" }] },
+      { noticeId: `${turnId}:compaction:2`, details: [{ name: "Phase", value: "completed" }] },
+    ]);
+    expect(events.filter(event => event.payload.code === "event_stream_retention_limit")).toHaveLength(1);
+    expect(isCanonicalTurnTerminal(events, turnId)).toHaveLength(1);
+  });
+
   it.each(["failed result", "broken event stream"])("settles an open Claude compaction notice on a %s", async failure => {
     const eventStreamFailure = failure === "broken event stream" ? deferred<void>() : undefined;
     const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5" }, {
@@ -3252,7 +3286,7 @@ describe("Codex ACPX harness driver", () => {
 function driverFixture(
   overrides: Partial<CodexAcpxDriverOptions> = {},
   fixtureOptions: {
-    runtimeEvents?: readonly AcpRuntimeEvent[];
+    runtimeEvents?: Iterable<AcpRuntimeEvent> | AsyncIterable<AcpRuntimeEvent>;
     runtimeEventFailure?: Promise<never>;
     closeSettlementTimeoutMs?: number;
     maxBufferedEvents?: number;

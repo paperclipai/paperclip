@@ -1806,9 +1806,9 @@ class CodexAcpxSession implements HarnessSession {
           const active = this.#activeCompaction?.turnId === turnId ? this.#activeCompaction : null;
           if (active && banner.phase === "running") return;
           const noticeId = active?.noticeId ?? `${turnId}:compaction:${++this.#compactionCount}`;
-          if (this.#emitClaudeStatus(turnId, noticeId, banner)) {
-            this.#activeCompaction = banner.phase === "running" ? { turnId, noticeId } : null;
-          }
+          const retained = this.#emitClaudeStatus(turnId, noticeId, banner);
+          // A terminal banner ends this compaction even if the consumer missed it.
+          this.#activeCompaction = banner.phase === "running" && retained ? { turnId, noticeId } : null;
         } else {
           this.#emitClaudeStatus(turnId, `${turnId}:status:${index}`, banner);
         }
