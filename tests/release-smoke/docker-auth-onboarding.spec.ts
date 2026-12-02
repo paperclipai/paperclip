@@ -288,20 +288,23 @@ test.describe("Docker authenticated onboarding smoke", () => {
       timeout: 20_000,
     });
 
-    // Once the chat paints in a visible tab, the UI requests a live welcome
-    // through the normal agent queue. The provider mock serves no completions,
-    // so assert only that the published artifact queued the welcome run, not
-    // what it says.
+    await expect(
+      page.getByText(
+        `Welcome to Paperclip! I’m ${AGENT_NAME}, your first agent teammate.`,
+        { exact: true },
+      ),
+    ).toBeVisible({ timeout: 20_000 });
+    const choices = page.getByTestId("task-chat-composer-takeover");
+    await expect(choices).toBeVisible({ timeout: 20_000 });
+    await expect(choices.getByRole("radio")).toHaveCount(3);
+    for (const label of [
+      "Interview me about my goals",
+      "Tell me what Paperclip can do",
+      "Help me accomplish a task",
+    ]) {
+      await expect(choices.getByRole("radio", { name: label, exact: true })).toBeVisible();
+    }
     const runsUrl = `${baseUrl}/api/companies/${company!.id}/heartbeat-runs?agentId=${leadAgent!.id}`;
-    await expect
-      .poll(
-        async () =>
-          (await getJson<Array<{ id: string }>>(page, runsUrl)).length,
-        {
-          message: "The onboarding chat must queue the lead's live welcome",
-          timeout: 30_000,
-        },
-      )
-      .toBeGreaterThan(0);
+    expect(await getJson<Array<{ id: string }>>(page, runsUrl)).toEqual([]);
   });
 });
