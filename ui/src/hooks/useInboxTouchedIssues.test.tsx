@@ -96,6 +96,48 @@ it("loads past 100 on scroll and by button, dedupes overlapping pages, and stops
   expect(api.publish.mock.lastCall?.[0]).toHaveLength(100);
 });
 
+it("bounds merge work across five pages and skips collection work on unchanged rerenders", async () => {
+  const { createIssue } = await vi.importActual<typeof import("../../storybook/fixtures/paperclipData")>("../../storybook/fixtures/paperclipData");
+  let reads = 0;
+  let readLimit = 0;
+  const tasks = Array.from({ length: 500 }, (_, index) => {
+    const id = `task-${index}`;
+    return Object.defineProperty(createIssue({ id, companyId: "company-1" }), "id", {
+      enumerable: true,
+      get() {
+        if (++reads > readLimit) throw new Error("Touched task pages exceeded their collection work limit");
+        return id;
+      },
+    });
+  });
+  api.listCompact.mockImplementation(async (_company, filters) => tasks.slice(filters.offset, filters.offset + filters.limit));
+  function Probe({ tick }: { tick: number }) {
+    current = useInboxTouchedIssues(options);
+    return <output data-tick={tick}>{current.issues.length}</output>;
+  }
+  const renderProbe = (tick: number) => act(async () => root.render(<QueryClientProvider client={client}><Probe tick={tick} /></QueryClientProvider>));
+
+  for (let page = 1; page <= 5; page++) {
+    const size = page * 100;
+    reads = 0;
+    readLimit = size * 6;
+    if (page === 1) await renderProbe(0);
+    else await act(async () => current.loadMore());
+    await vi.waitFor(() => expect(current.issues).toHaveLength(size));
+    expect(reads).toBeGreaterThan(0);
+    expect(reads).toBeLessThanOrEqual(size * 6);
+
+    const merged = current.issues;
+    const readsAfterMerge = reads;
+    readLimit = readsAfterMerge;
+    for (let tick = 1; tick <= 10; tick++) await renderProbe(tick);
+    expect(current.issues).toBe(merged);
+    expect(reads).toBe(readsAfterMerge);
+    expect(container.querySelector("output")?.textContent).toBe(String(size));
+  }
+  expect(api.listCompact.mock.calls.map(([, filters]) => filters.offset)).toEqual([0, 100, 200, 300, 400]);
+});
+
 it("keeps loaded rows visible after a page failure and retries that page without an automatic loop", async () => {
   let finishPage!: (rows: Issue[]) => void;
   api.listCompact.mockResolvedValueOnce(Array.from({ length: 100 }, (_, index) => issue(index)))
