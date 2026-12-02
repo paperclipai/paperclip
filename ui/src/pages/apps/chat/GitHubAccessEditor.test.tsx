@@ -115,6 +115,34 @@ describe("GitHubAccessEditor guest run connections", () => {
     });
   });
 
+  it("reads each connection a bounded number of times for a company-sized list", async () => {
+    const connectionCount = 500;
+    const idReadLimit = connectionCount * 12;
+    let idReads = 0;
+    const connections = Array.from({ length: connectionCount }, (_, index) => {
+      const listed = connection(`Connection ${index}`, index % 5 === 0 ? { credentialPolicy: "per_user" } : {});
+      const { id, ...rest } = listed;
+      return Object.defineProperty(rest, "id", {
+        enumerable: true,
+        get() {
+          idReads += 1;
+          if (idReads > idReadLimit) throw new Error(`connection ids were read more than ${idReadLimit} times`);
+          return id;
+        },
+      });
+    });
+    mocks.listConnections.mockResolvedValue({ connections });
+    const offeredIds = Array.from({ length: 15 }, (_, index) => `Connection ${index * 5 + 1}-id`);
+    const personalIds = ["Connection 0-id", "Connection 5-id", "Connection 10-id"];
+    render({ ...baseConfiguration, guestToolConnectionIds: [...offeredIds, ...personalIds, "deleted-1-id", "deleted-2-id"] });
+    await settle();
+    const section = container.querySelector('[aria-label="Connections for guest runs"]')!;
+    expect(section.querySelectorAll('[role="switch"]')).toHaveLength(400);
+    expect(section.querySelectorAll('[role="switch"][aria-checked="true"]')).toHaveLength(15);
+    expect(container.textContent).toContain("5 listed connections are ignored");
+    expect(idReads).toBeLessThanOrEqual(idReadLimit);
+  });
+
   it("removes listed connections that guest runs ignore", async () => {
     mocks.listConnections.mockResolvedValue({ connections: [
       connection("Code graph"),

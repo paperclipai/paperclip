@@ -593,7 +593,11 @@ function GitHubGuestConnections({
     queryKey: queryKeys.tools.connections(companyId),
     queryFn: () => toolsApi.listConnections(companyId),
   });
+  const connectionsView = useQueryView(connections);
+  const connectionsLoaded =
+    connectionsView.kind === "ready" || connectionsView.kind === "stale";
   const listed = configuration.guestToolConnectionIds ?? [];
+  const listedIds = new Set(listed);
   const offered = (connections.data?.connections ?? []).filter(
     (connection) =>
       connection.enabled &&
@@ -601,8 +605,9 @@ function GitHubGuestConnections({
       connection.connectionPurpose !== "channel" &&
       isGuestToolConnectionAllowed(connection),
   );
-  const ignored = connections.isSuccess
-    ? listed.filter((id) => !offered.some((connection) => connection.id === id))
+  const offeredIds = new Set(offered.map((connection) => connection.id));
+  const ignored = connectionsLoaded
+    ? listed.filter((id) => !offeredIds.has(id))
     : [];
   const setListed = (guestToolConnectionIds: string[]) =>
     onChange({ ...configuration, guestToolConnectionIds });
@@ -617,13 +622,16 @@ function GitHubGuestConnections({
           Guest runs get only this bot's tools and the connections you turn on here. Only shared and per-agent connections are offered, so a guest run never uses a person's credentials.
         </p>
       </div>
-      {connections.isError && (
-        <p className="text-sm text-destructive">
-          {describeError(connections.error).body}
-        </p>
+      {connectionsView.kind === "error" && (
+        <QueryErrorState
+          error={connections.error}
+          action="load connections"
+          onRetry={() => connectionsView.retry()}
+          retrying={connections.isFetching}
+        />
       )}
       {offered.map((connection) => {
-        const checked = listed.includes(connection.id);
+        const checked = listedIds.has(connection.id);
         return (
           <GitHubToggle
             key={connection.id}
@@ -645,7 +653,7 @@ function GitHubGuestConnections({
           />
         );
       })}
-      {connections.isSuccess && offered.length === 0 && (
+      {connectionsLoaded && offered.length === 0 && (
         <p className="text-xs text-muted-foreground">
           This company has no shared or per-agent connections.
         </p>
