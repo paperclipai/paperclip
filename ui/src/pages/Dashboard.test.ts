@@ -42,6 +42,20 @@ describe("derivePausedAgentBanner", () => {
     ]);
     expect(banner).toBeNull();
   });
+
+  it("ignores unfinished onboarding setup drafts and terminated agents", () => {
+    expect(
+      derivePausedAgentBanner([
+        agent({ id: "setup-1", status: "paused", pauseReason: "setup" }),
+      ]),
+    ).toBeNull();
+    expect(
+      derivePausedAgentBanner([
+        agent({ id: "setup-1", status: "paused", pauseReason: "setup" }),
+        agent({ id: "term-1", status: "terminated", pauseReason: null }),
+      ]),
+    ).toBeNull();
+  });
 });
 
 describe("dashboard recent tasks from the task index", () => {
