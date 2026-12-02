@@ -7,6 +7,7 @@ import {
   issueBatchIdempotencyKeys,
   issueRelations,
   issues,
+  primeDatabaseWorkTransactionId,
   projects,
 } from "@paperclipai/db";
 import {
@@ -20,6 +21,7 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, unprocessable } from "../errors.js";
 import {
+  createActivityDetailsRedactor,
   logActivity,
   publishActivity,
   type ActivityPublication,
@@ -33,8 +35,8 @@ import {
   appendBoardEvent,
   assertIssueChannelScopeAccess,
   assertProjectReadAccess,
+  buildNextIssueCounterSql,
   enforceHeadlessScopes,
-  loadHeadlessIssueView,
   loadHeadlessIssueViews,
   publishCommittedBoardEvent,
   resolveIssueByIdOrIdentifier,
@@ -241,6 +243,7 @@ export async function createBatchIssuesPlan(
   });
 
   const requestHash = hashCanonicalRequest(rawInput);
+  const activityRedactor = await createActivityDetailsRedactor(db);
   const publications: ActivityPublication[] = [];
   const committedEvents: BoardEventView[] = [];
 
@@ -344,44 +347,6 @@ export async function createBatchIssuesPlan(
       });
     }
 
-    // Atomically allocate issue numbers for the batch
-    const now = new Date();
-    const [maxRow] = await tx
-      .select({
-        maxNum: sql<number>`coalesce(max(${issues.issueNumber}), 0)`,
-      })
-      .from(issues)
-      .where(eq(issues.companyId, companyId));
-    const currentMax = Number(maxRow?.maxNum ?? 0);
-
-    const [companyRow] = await tx
-      .update(companies)
-      .set({
-        issueCounter: sql`greatest(${companies.issueCounter}, ${currentMax}) + ${plan.tasks.length}`,
-        updatedAt: now,
-      })
-      .where(eq(companies.id, companyId))
-      .returning({
-        issueCounter: companies.issueCounter,
-        issuePrefix: companies.issuePrefix,
-      });
-
-    const firstIssueNumber = companyRow!.issueCounter - plan.tasks.length + 1;
-
-    const createdByKey = new Map<string, typeof issues.$inferSelect>();
-    const createdRows: Array<typeof issues.$inferSelect> = [];
-    const pendingEvents: Array<{
-      issueId: string;
-      identifier: string;
-      key: string | null;
-      type: "task.created" | "task.ready";
-      payload: Record<string, unknown>;
-      isTaskCreated?: boolean;
-    }> = [];
-    const cursorByIssueId = new Map<string, string>();
-    const keyByIssueId = new Map<string, string | null>();
-
-    // Pre-fetch private project visibility for all referenced projects
     const referencedProjectIds = Array.from(
       new Set(
         resolvedTaskConfigs
@@ -404,6 +369,44 @@ export async function createBatchIssuesPlan(
         if (p.visibility === "private") privateProjectIds.add(p.id);
       }
     }
+
+    const now = new Date();
+    const nextBatchCounterExpr = buildNextIssueCounterSql(
+      companyId,
+      plan.tasks.length,
+    );
+
+    const [companyRow] = await tx
+      .update(companies)
+      .set({
+        issueCounter: nextBatchCounterExpr,
+        updatedAt: now,
+      })
+      .where(eq(companies.id, companyId))
+      .returning({
+        issueCounter: companies.issueCounter,
+        issuePrefix: companies.issuePrefix,
+        xid: sql<string>`pg_current_xact_id()::text`,
+      });
+
+    if (companyRow?.xid) {
+      primeDatabaseWorkTransactionId(tx, companyRow.xid);
+    }
+
+    const firstIssueNumber = companyRow!.issueCounter - plan.tasks.length + 1;
+
+    const createdByKey = new Map<string, typeof issues.$inferSelect>();
+    const createdRows: Array<typeof issues.$inferSelect> = [];
+    const pendingEvents: Array<{
+      issueId: string;
+      identifier: string;
+      key: string | null;
+      type: "task.created" | "task.ready";
+      payload: Record<string, unknown>;
+      isTaskCreated?: boolean;
+    }> = [];
+    const cursorByIssueId = new Map<string, string>();
+    const keyByIssueId = new Map<string, string | null>();
 
     for (let i = 0; i < plan.tasks.length; i += 1) {
       const task = plan.tasks[i]!;
@@ -462,9 +465,10 @@ export async function createBatchIssuesPlan(
         createdByKey.set(task.key, inserted!);
       }
 
-      if (task.tagLabels.length > 0) {
-        await attachTagLabels(tx, companyId, inserted!.id, task.tagLabels);
-      }
+      const attachedTagNames =
+        task.tagLabels.length > 0
+          ? await attachTagLabels(tx, companyId, inserted!.id, task.tagLabels)
+          : [];
 
       const blockerIds: string[] = [];
       let hasOpenBlocker = false;
@@ -530,6 +534,7 @@ export async function createBatchIssuesPlan(
           },
         },
         publications,
+        { redactor: activityRedactor },
       );
 
       pendingEvents.push({
@@ -542,6 +547,9 @@ export async function createBatchIssuesPlan(
           key: task.key,
           title: task.title,
           ...(description ? { description: description.slice(0, 4000) } : {}),
+          labels: task.labels,
+          kvLabels: task.labels,
+          tagLabels: attachedTagNames,
           blockedByIssueIds: blockerIds,
         },
       });
@@ -552,7 +560,11 @@ export async function createBatchIssuesPlan(
           identifier,
           key: task.key ?? null,
           type: "task.ready",
-          payload: { key: task.key },
+          payload: {
+            key: task.key,
+            kvLabels: task.labels,
+            tagLabels: attachedTagNames,
+          },
         });
       }
     }

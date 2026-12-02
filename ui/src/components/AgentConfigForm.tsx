@@ -1,4 +1,4 @@
-import { environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
+import { preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
 import {
   normalizeSubmittedBrowserCode,
   validateSubmittedBrowserCode,
@@ -19,6 +19,7 @@ import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, isAiConnec
 import { testAgentSetup } from "@/lib/test-agent-setup";
 import { setupEfforts } from "../lib/agent-setup-fields";
 import { RuntimeTestCard } from "./RuntimeTestCard";
+import { agentSetupInProgress, useAgentLifecycleStatus } from "./AgentLifecycleStatus";
 import { useState, useEffect, useRef, useMemo, useCallback, Children, isValidElement, type ReactNode } from "react";
 import type { AdapterConfigSection } from "../adapters/types";
 import { useConfigSchema } from "../adapters/schema-config-fields";
@@ -1456,9 +1457,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   });
   const [testActionPending, setTestActionPending] = useState(false);
   const [testActionError, setTestActionError] = useState<string | null>(null);
+  const lifecycle = useAgentLifecycleStatus(props.mode === "edit" ? props.agent : undefined);
+  const agentSettingUp = props.mode === "edit"
+    && agentSetupInProgress(lifecycle.data?.lifecycleState ?? props.agent.lifecycleState);
   const testActionLabel = "Test";
   const isSavePending = !isCreate && Boolean(props.isSaving);
-  const testEnvironmentDisabled = testActionPending || isSavePending || !selectedCompanyId;
+  const testEnvironmentDisabled = testActionPending || isSavePending || agentSettingUp || !selectedCompanyId;
 
   // Drop a stale Test result when the adapter type or the effective environment
   // changes. A held result would keep the login affordance visible for a target
@@ -1467,6 +1471,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // re-run on every render (the mutation object has a new identity each render).
   const resetTestEnvironmentRef = useRef(testEnvironment.reset);
   resetTestEnvironmentRef.current = testEnvironment.reset;
+
+  useEffect(() => {
+    if (!agentSettingUp) return;
+    resetTestEnvironmentRef.current();
+    setTestActionError(null);
+  }, [agentSettingUp]);
 
   // Clear a stale Claude login claim when the adapter type or the effective
   // environment changes. A login binds `CLAUDE_CODE_OAUTH_TOKEN` to one specific
@@ -1518,13 +1528,16 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // advertises the login pseudo-terminal capability. Read the capability for the
   // effective environment provider. The form reads the adapter login capability,
   // not the adapter name: every adapter login gates on this provider capability.
-  const providerSupportsLoginPty = environmentSupportsLoginPty(effectiveLoginEnvironment, environmentCapabilities, isRunnerHarness ? harnessType : adapterType);
-  const loginRequiresAgent = environmentLoginRequiresAgent(effectiveLoginEnvironment, environmentCapabilities);
+  const loginEnvironmentId = preferredLoginEnvironmentId(effectiveLoginEnvironment, isRunnerHarness ? harnessType : adapterType, environmentCapabilities?.pluginLoginTargets,
+    { ownEnvironmentId: !isCreate && (props.agent.lifecycleState === "ready" || props.agent.lifecycleState === "verifying") ? savedLoginEnvironmentId : null, allowAutomatic: false });
+  const loginEnvironment = environments.find(env => env.id === loginEnvironmentId);
+  const providerSupportsLoginPty = environmentSupportsLoginPty(loginEnvironment, environmentCapabilities, isRunnerHarness ? harnessType : adapterType);
+  const loginRequiresAgent = environmentLoginRequiresAgent(loginEnvironment, environmentCapabilities);
   const showAdapterLogin =
     (isCreate || !currentAiConnection) &&
     adapterSupportsSandboxLogin &&
-    !(isCreate && loginRequiresAgent) &&
-    Boolean(effectiveLoginEnvironmentId) &&
+    (!loginRequiresAgent || (!isCreate && savedLoginEnvironmentId === loginEnvironmentId)) &&
+    Boolean(loginEnvironmentId) &&
     Boolean(selectedCompanyId) &&
     Boolean(authMissingCheck) &&
     providerSupportsLoginPty;
@@ -1593,8 +1606,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       // `showAdapterLogin` already requires a selected company and a non-empty
       // environment id, so both are present here.
       login:
-        showAdapterLogin && selectedCompanyId && effectiveLoginEnvironmentId
-          ? { companyId: selectedCompanyId, adapterType: isRunnerHarness ? harnessType : adapterType, environmentId: effectiveLoginEnvironmentId }
+        showAdapterLogin && selectedCompanyId && loginEnvironmentId
+          ? { companyId: selectedCompanyId, adapterType: isRunnerHarness ? harnessType : adapterType, environmentId: loginEnvironmentId }
           : null,
     });
     return () => {
@@ -1608,7 +1621,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     showAdapterLogin,
     selectedCompanyId,
     adapterType,
-    effectiveLoginEnvironmentId,
+    loginEnvironmentId,
   ]);
 
   // Current model for display
@@ -2201,11 +2214,11 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           {showInlineAdapterTestEnvironmentFeedback && showAdapterLogin && (
             <AdapterLoginPanel
               requiresAgent={loginRequiresAgent}
-              agentId={!isCreate && loginRequiresAgent ? props.agent.id : undefined}
-              key={`${adapterType}:${effectiveLoginEnvironmentId}`}
+              agentId={!isCreate && loginRequiresAgent && savedLoginEnvironmentId === loginEnvironmentId ? props.agent.id : undefined}
+              key={`${adapterType}:${loginEnvironmentId}`}
               companyId={selectedCompanyId!}
               adapterType={isRunnerHarness ? harnessType : adapterType}
-              environmentId={effectiveLoginEnvironmentId!}
+              environmentId={loginEnvironmentId!}
               onStored={isCreate ? handleClaudeLoginStored : handleClaudeLoginStoredEdit}
               onApplyStored={
                 isCreate ? handleApplyStoredClaudeLogin : handleApplyStoredClaudeLoginEdit

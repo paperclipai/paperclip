@@ -76,7 +76,7 @@ const providerCredential = z.object({
   }
 });
 
-export const ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS = ["codex", "grok"] as const;
+export const ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS = ["codex", "grok", "antigravity"] as const;
 export type PluginEnvironmentTaskAuthFileProvider = typeof ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS[number];
 
 /** Only provider authentication is transferred. Paths and executable settings remain provider-owned. */

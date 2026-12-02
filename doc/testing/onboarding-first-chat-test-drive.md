@@ -31,3 +31,34 @@ PAPERCLIP_TELEMETRY_DISABLED=1 PAPERCLIP_FIRST_CHAT_MANUAL=1   pnpm exec playwri
 The script starts a separate loopback app and opens a headed browser with scripted model sign-in and scripted replies after submission. It uses the actual wizard, built-in personalized greeting, saved thread, and question response handler. When Playwright pauses, use the browser to follow the steps above. All three choices have scripted replies. After choosing one, type a follow-up such as “build a website” to receive the scripted acknowledgment. Reload and check that the messages keep their order. The fixture stops when Playwright exits.
 
 To run the automated fast-arrival and delayed/reduced-motion checks without the inspector, omit `PAPERCLIP_FIRST_CHAT_MANUAL` and `--debug`, and select both tests with `-g 'warms the welcome|welcome request is pending'`.
+
+## PR and release smoke coverage
+
+The required `ci / e2e` check runs `tests/e2e/release-onboarding.spec.ts` against
+the PR's source and built UI. It uses the same `completeOnboarding` scenario as
+the authenticated Docker release smoke. Keep wizard, hire, welcome, and choice
+assertions in `tests/release-smoke/onboarding-scenario.ts` so both gates change
+together. Changes to the release smoke files also select the source E2E lane.
+
+The shard planner omits this extra case only for changes confined to the Costs
+or Approvals UI pages, source unit tests, and audited prose. Shared components,
+hooks, libraries, server code, and new source paths keep the case by default.
+Mixed changes keep it when any source file falls outside the known unrelated
+set. The skip set lives in `scripts/e2e-shard.mjs`; extend it only after checking
+that the new path cannot affect onboarding.
+
+The browser and Vitest selectors share the source-diff eligibility check. Full
+or shadow CI, missing or malformed change plans, deleted or non-source inputs,
+and plans for a different checkout keep the case. Local unfiltered E2E runs also
+keep it. No separate browser job is added.
+
+Run the shared scenario before submitting onboarding changes:
+
+```sh
+pnpm exec playwright test --config tests/e2e/playwright.config.ts release-onboarding.spec.ts
+```
+
+The source run uses a disposable local instance and simulates only the upstream
+API key check with the existing provider fixture. It does not need model
+credentials. The release run also checks authentication and the published npm
+installation. A source E2E pass does not replace that installation check.

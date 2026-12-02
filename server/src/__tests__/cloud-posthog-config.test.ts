@@ -32,6 +32,7 @@ describe("resolveCloudPostHogConfig", () => {
       replayEnabled: false,
       replayWorkContentEnabled: false,
       cloudTrialInferenceEnabled: false,
+      onboardingVariant: "baseline",
     });
   });
 

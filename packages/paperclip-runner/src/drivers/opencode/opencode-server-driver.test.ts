@@ -3797,6 +3797,9 @@ describe("OpenCodeServerDriver", () => {
       expect(diagnostic?.payload.failure).toEqual({
         kind: "server_exited", signal: "SIGKILL", connectionError: "ECONNREFUSED",
         memoryKill: "observed", memoryLimitBytes: 8_589_934_592,
+        // The fixture never calls the model, so the proxy saw no traffic.
+        providerRequests: 0, providerResponsesCompleted: 0, providerResponsesInterrupted: 0,
+        providerRequestBytes: 0, providerResponseBytes: 0, providerInflightResponses: 0,
       });
       expect(eventRequests).toBe(4);
     } finally {

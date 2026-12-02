@@ -35,6 +35,11 @@ import {
   type OpenCodeMemoryKillProbePaths,
 } from "./memory-kill-evidence.js";
 import { createOpenCodeCompanyObservability } from "./company-observability.js";
+import {
+  createOpenCodeProviderTrafficMeter,
+  type OpenCodeProviderTrafficEvidence,
+  type OpenCodeProviderTrafficMeter,
+} from "./provider-traffic.js";
 import { startOpenCodePerformanceDiagnostics } from "./performance-diagnostics.js";
 import { PROVIDER_PERFORMANCE_ENV } from "../../contracts/provider-performance.js";
 import { annotateOmittedProviderText, parseOpenCodeSseFrames } from "./sse-frames.js";
@@ -250,6 +255,7 @@ interface OpenCodeRuntime {
   permissionMode: "allow" | "ask" | "deny";
   process: ChildProcess;
   memoryKillProbe: OpenCodeMemoryKillProbe | null;
+  providerTraffic: OpenCodeProviderTrafficMeter | null;
   bridge: OpenCodeMcpBridge;
   trace: ProviderTraceFileSink | null;
   sensitiveValues: readonly string[];
@@ -1753,7 +1759,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         if (attempts > 3) {
           await this.#completionSettlement;
           if (this.#closed) return;
-          const failure = await openCodeEventStreamFailure(error, this.#runtime.process, this.#runtime.memoryKillProbe);
+          const failure = await openCodeEventStreamFailure(error, this.#runtime.process, this.#runtime.memoryKillProbe, this.#runtime.providerTraffic);
           if (this.#closed) return;
           this.#emit("harness.diagnostic", {
             code: "opencode_sse_failed",
@@ -2569,6 +2575,8 @@ class OpenCodeHarnessSession implements HarnessSession {
 async function startOpenCodeProviderProxy(baseUrl: string, key: string, model: string, environment: NodeJS.ProcessEnv, onServed?: (served: UpstreamServed | null) => void, secretValues: readonly string[] = []) {
   const upstreamUrl = new URL(`${baseUrl.replace(/\/+$/, "")}/chat/completions`);
   const token = randomBytes(32).toString("base64url");
+  // Byte and request counts only, so a killed OpenCode can be compared with its model traffic.
+  const traffic = createOpenCodeProviderTrafficMeter();
   // Agent-local settings keep one runtime's transport configuration out of other sessions.
   const proxyEnv = {
     HTTP_PROXY: environment.http_proxy ?? environment.HTTP_PROXY ?? environment.all_proxy ?? environment.ALL_PROXY,
@@ -2628,6 +2636,9 @@ async function startOpenCodeProviderProxy(baseUrl: string, key: string, model: s
         if (redacted) body = redacted;
       }
       let served: UpstreamServed | null = null;
+      const metered = traffic.startRequest(body.length);
+      // A response OpenCode stops reading (for example, because it was killed) stays visible as interrupted.
+      let responseCompleted = false;
       try {
         const upstream = await new Promise<IncomingMessage>((resolve, reject) => {
           const outgoing = (upstreamUrl.protocol === "https:" ? requestHttps : requestHttp)(upstreamUrl, {
@@ -2652,10 +2663,12 @@ async function startOpenCodeProviderProxy(baseUrl: string, key: string, model: s
         }
         response.writeHead(status, headers);
         if (onServed && status >= 200 && status < 300) {
-          await pipeline(upstream, createUpstreamServedTap({ contentType: headers["content-type"], contentEncoding: headers["content-encoding"],
+          await pipeline(upstream, metered.counter(), createUpstreamServedTap({ contentType: headers["content-type"], contentEncoding: headers["content-encoding"],
             onServed: value => { served = value; } }), response);
-        } else await pipeline(upstream, response);
+        } else await pipeline(upstream, metered.counter(), response);
+        responseCompleted = true;
       } finally {
+        metered.end(responseCompleted);
         try { onServed?.(served); } catch { /* Recording never affects the response. */ }
       }
     })().catch(() => {
@@ -2678,6 +2691,7 @@ async function startOpenCodeProviderProxy(baseUrl: string, key: string, model: s
   return {
     baseURL: `http://127.0.0.1:${address.port}/v1`,
     token,
+    traffic,
     close: async () => {
       for (const controller of controllers) controller.abort();
       agent.destroy();
@@ -3016,6 +3030,7 @@ async function startRuntime(input: {
       permissionMode: input.options.permissionMode ?? "allow",
       process: child,
       memoryKillProbe,
+      providerTraffic: providerProxy?.traffic ?? null,
       bridge,
       trace: input.trace,
       sensitiveValues,
@@ -3628,7 +3643,7 @@ async function waitForExit(
 }
 
 /** Closed vocabulary for a lost OpenCode event stream. Never provider text. */
-export interface OpenCodeEventStreamFailure extends Partial<OpenCodeMemoryKillEvidence> {
+export interface OpenCodeEventStreamFailure extends Partial<OpenCodeMemoryKillEvidence>, Partial<OpenCodeProviderTrafficEvidence> {
   kind: "server_exited" | "connection_failed" | "http_error" | "stream_closed" | "stream_error";
   exitCode?: number;
   signal?: string;
@@ -3655,6 +3670,7 @@ async function openCodeEventStreamFailure(
   error: unknown,
   process: ChildProcess,
   memoryKillProbe: OpenCodeMemoryKillProbe | null = null,
+  providerTraffic: OpenCodeProviderTrafficMeter | null = null,
 ): Promise<OpenCodeEventStreamFailure> {
   const connectionError = connectionErrorCode(error);
   // A refused or reset connection usually means `opencode serve` has died.
@@ -3668,6 +3684,8 @@ async function openCodeEventStreamFailure(
       ...(connectionError ? { connectionError } : {}),
       // Only a signal death can be a kernel OOM kill; say whether it was one.
       ...(process.signalCode !== null ? memoryKillProbe?.evidence() ?? {} : {}),
+      // Model traffic through Runner's proxy, to tell a huge response or a request loop from OpenCode-side growth.
+      ...(process.signalCode !== null ? providerTraffic?.evidence() ?? {} : {}),
     };
   }
   const httpStatus = record(error).httpStatus;
@@ -3678,7 +3696,7 @@ async function openCodeEventStreamFailure(
   return { kind: "stream_error" };
 }
 
-export const openCodeServerDriverInternals = { parseSse, openCodeEventStreamFailure };
+export const openCodeServerDriverInternals = { parseSse, openCodeEventStreamFailure, startOpenCodeProviderProxy };
 
 class AsyncQueue<T> implements AsyncIterable<T> {
   #items: T[] = [];

@@ -1,45 +1,34 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, gt, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
   agents,
-  boardEvents,
   channels,
   companies,
   issueComments,
-  issueLabels,
   issues,
   issueThreadInteractions,
-  labels,
   projects,
   scheduledBoardPosts,
 } from "@paperclipai/db";
 import {
-  boardEventTypeSchema,
   deriveAgentUrlKey,
-  formatEventCursor,
   isUuidLike,
-  matchesLabelFilter,
   normalizeChannelPath,
-  normalizeIssueIdentifier,
   OneLineAskSchema,
   OneLineConfirmSchema,
   parseDurationMs,
-  parseEventCursor,
-  parseLabelFilterExpr,
-  parseSchemaRef,
+  ResolveInteractionInputSchema,
   SchedulePostSchema,
   splitMessageIntoTitleAndDescription,
   type AskUserQuestionsPayload,
   type AskUserQuestionsResult,
-  type BoardEventType,
   type BoardEventView,
   type InteractionView,
   type IssueThreadInteractionPayload,
   type IssueThreadInteractionResult,
-  type LabelFilterExpr,
   type RequestConfirmationPayload,
   type RequestConfirmationResult,
   type SchemaBlock,
@@ -65,11 +54,22 @@ import {
   getLatestCompanyEventCursor,
   publishCommittedBoardEvent,
   resolveIssueByIdOrIdentifier,
-  subscribeCompanyBoardEvents,
   type DbOrTx,
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
+export {
+  eventMatchesFiltersAndAccess,
+  filterBoardEventsBatchForSubscriber,
+  getCurrentCompanyMaxEventSeq,
+  parseBoardEventFilters,
+  queryBoardEventsAfter,
+  waitForBoardEvent,
+  type BoardEventFilterInput,
+  type IssueLabelCache,
+  type IssueLabelSnapshot,
+  type ParsedBoardEventFilters,
+} from "./headless-board-event-stream.js";
 
 const ISSUE_REF_RE = /^[A-Z][A-Z0-9]*-\d+$/i;
 
@@ -78,40 +78,7 @@ function isIssueReferenceTarget(target: string): boolean {
   return isUuidLike(trimmed) || ISSUE_REF_RE.test(trimmed);
 }
 
-export const ResolveInteractionInputSchema = z
-  .object({
-    note: z.string().optional(),
-    reason: z.string().optional(),
-    answer: z.string().optional(),
-    interactionId: z.string().uuid().optional(),
-  })
-  .strict();
-
-export interface BoardEventFilterInput {
-  channel?: string;
-  issueId?: string;
-  event?: BoardEventType[];
-  label?: string[];
-  mentions?: string;
-  schema?: string;
-  after?: string;
-}
-
-export interface ParsedBoardEventFilters {
-  afterSeq: number;
-  hasExplicitAfter: boolean;
-  channelNorm: { path: string; isSubtreePrefix: boolean } | null;
-  issueUuid: string | null;
-  issueIdentifierUpper: string | null;
-  eventTypes: Set<BoardEventType> | null;
-  labelExprs: LabelFilterExpr[];
-  mentionsName: string | null;
-  schemaFilter: { name: string; version: number | null } | null;
-}
-
-function escapeRegExp(input: string): string {
-  return input.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
+export { ResolveInteractionInputSchema };
 
 function isChannelAllowedByScopes(
   actor: HeadlessActorContext,
@@ -1125,565 +1092,6 @@ export async function rejectOnIssue(
   return resolveInteractionOnIssue(db, issueId, actor, rawInput, "reject", opts);
 }
 
-export function parseBoardEventFilters(
-  filters: BoardEventFilterInput,
-): ParsedBoardEventFilters {
-  let afterSeq = 0;
-  let hasExplicitAfter = false;
-  if (filters.after !== undefined && filters.after.trim() !== "") {
-    const parsed = parseEventCursor(filters.after);
-    if (parsed === null) {
-      throw badRequest(
-        `Invalid cursor "${filters.after}": expected evt_<non-negative-integer>`,
-      );
-    }
-    afterSeq = parsed;
-    hasExplicitAfter = true;
-  }
-
-  let channelNorm: { path: string; isSubtreePrefix: boolean } | null = null;
-  if (filters.channel && filters.channel.trim() !== "") {
-    try {
-      channelNorm = normalizeChannelPath(filters.channel, {
-        allowSubtreePrefix: true,
-      });
-    } catch (err) {
-      throw badRequest(err instanceof Error ? err.message : "Invalid channel");
-    }
-  }
-
-  let issueUuid: string | null = null;
-  let issueIdentifierUpper: string | null = null;
-  if (filters.issueId && filters.issueId.trim() !== "") {
-    const trimmed = filters.issueId.trim();
-    if (isUuidLike(trimmed)) {
-      issueUuid = trimmed.toLowerCase();
-    } else {
-      issueIdentifierUpper = (
-        normalizeIssueIdentifier(trimmed) ?? trimmed
-      ).toUpperCase();
-    }
-  }
-
-  let eventTypes: Set<BoardEventType> | null = null;
-  if (filters.event && filters.event.length > 0) {
-    eventTypes = new Set();
-    for (const raw of filters.event) {
-      const parsed = boardEventTypeSchema.safeParse(raw);
-      if (!parsed.success) {
-        throw badRequest(`Invalid board event type "${raw}"`);
-      }
-      eventTypes.add(parsed.data);
-    }
-  }
-
-  const labelExprs: LabelFilterExpr[] = [];
-  if (filters.label && filters.label.length > 0) {
-    for (const raw of filters.label) {
-      try {
-        labelExprs.push(parseLabelFilterExpr(raw));
-      } catch (err) {
-        throw badRequest(
-          err instanceof Error ? err.message : "Invalid label filter",
-        );
-      }
-    }
-  }
-
-  let mentionsName: string | null = null;
-  if (filters.mentions && filters.mentions.trim() !== "") {
-    mentionsName = filters.mentions.trim().replace(/^@/, "").toLowerCase();
-  }
-
-  let schemaFilter: { name: string; version: number | null } | null = null;
-  if (filters.schema && filters.schema.trim() !== "") {
-    const rawSchema = filters.schema.trim();
-    if (rawSchema.includes("@")) {
-      try {
-        const parsed = parseSchemaRef(rawSchema);
-        schemaFilter = { name: parsed.name, version: parsed.version };
-      } catch (err) {
-        throw badRequest(
-          err instanceof Error ? err.message : "Invalid schema filter",
-        );
-      }
-    } else {
-      schemaFilter = { name: rawSchema, version: null };
-    }
-  }
-
-  return {
-    afterSeq,
-    hasExplicitAfter,
-    channelNorm,
-    issueUuid,
-    issueIdentifierUpper,
-    eventTypes,
-    labelExprs,
-    mentionsName,
-    schemaFilter,
-  };
-}
-
-export async function getCurrentCompanyMaxEventSeq(
-  dbOrTx: DbOrTx,
-  companyId: string,
-): Promise<number> {
-  const cursor = await getLatestCompanyEventCursor(dbOrTx, companyId);
-  return parseEventCursor(cursor) ?? 0;
-}
-
-function serializeBoardEventRow(
-  row: typeof boardEvents.$inferSelect,
-): BoardEventView {
-  const seq = Number(row.seq);
-  return {
-    cursor: formatEventCursor(seq),
-    seq,
-    type: row.eventType,
-    companyId: row.companyId,
-    channel: row.channelPath ?? null,
-    issueId: row.issueId ?? null,
-    identifier: row.identifier ?? null,
-    actor: {
-      type: row.actorType,
-      id: row.actorId ?? null,
-      name: row.actorName ?? null,
-      profile: row.actorProfile ?? null,
-    },
-    payload: (row.payload ?? {}) as Record<string, unknown>,
-    createdAt: row.createdAt.toISOString(),
-  };
-}
-
-function matchesNonDbEventFilters(
-  ev: BoardEventView,
-  parsed: ParsedBoardEventFilters,
-): boolean {
-  if (ev.seq <= parsed.afterSeq) return false;
-
-  if (parsed.eventTypes && !parsed.eventTypes.has(ev.type)) {
-    return false;
-  }
-
-  if (parsed.channelNorm) {
-    if (!ev.channel) return false;
-    if (parsed.channelNorm.isSubtreePrefix) {
-      if (
-        ev.channel !== parsed.channelNorm.path &&
-        !ev.channel.startsWith(`${parsed.channelNorm.path}/`)
-      ) {
-        return false;
-      }
-    } else if (ev.channel !== parsed.channelNorm.path) {
-      return false;
-    }
-  }
-
-  if (parsed.issueUuid) {
-    if (!ev.issueId || ev.issueId.toLowerCase() !== parsed.issueUuid) {
-      return false;
-    }
-  } else if (parsed.issueIdentifierUpper) {
-    if (
-      !ev.identifier ||
-      ev.identifier.toUpperCase() !== parsed.issueIdentifierUpper
-    ) {
-      return false;
-    }
-  }
-
-  if (parsed.mentionsName) {
-    const mentionRegex = new RegExp(
-      `(^|\\s)@${escapeRegExp(parsed.mentionsName)}(\\b|$)`,
-      "i",
-    );
-    const candidateTexts = [
-      ev.payload.text,
-      ev.payload.body,
-      ev.payload.title,
-      ev.payload.message,
-      ev.payload.description,
-    ].filter((v): v is string => typeof v === "string");
-    if (!candidateTexts.some((txt) => mentionRegex.test(txt))) {
-      return false;
-    }
-  }
-
-  if (parsed.schemaFilter) {
-    const blocks = Array.isArray(ev.payload.blocks)
-      ? (ev.payload.blocks as Array<Partial<SchemaBlock>>)
-      : [];
-    const matched = blocks.some(
-      (b) =>
-        b &&
-        b.schema === parsed.schemaFilter!.name &&
-        (parsed.schemaFilter!.version === null ||
-          b.version === parsed.schemaFilter!.version),
-    );
-    if (!matched) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-async function canActorAccessEventChannel(
-  db: Db,
-  companyId: string,
-  actor: HeadlessActorContext,
-  channelPath: string | null,
-  cache?: Map<string, boolean>,
-): Promise<boolean> {
-  if (!channelPath) return true;
-  if (!isChannelAllowedByScopes(actor, channelPath)) return false;
-
-  const cached = cache?.get(channelPath);
-  if (cached !== undefined) return cached;
-
-  const [ch] = await db
-    .select({
-      id: channels.id,
-      companyId: channels.companyId,
-      visibility: channels.visibility,
-      createdByUserId: channels.createdByUserId,
-      createdByAgentId: channels.createdByAgentId,
-    })
-    .from(channels)
-    .where(and(eq(channels.companyId, companyId), eq(channels.path, channelPath)))
-    .limit(1);
-
-  const allowed = ch ? await canAccessChannel(db, ch, actor) : true;
-  cache?.set(channelPath, allowed);
-  return allowed;
-}
-
-async function eventMatchesLabelFilters(
-  db: Db,
-  ev: BoardEventView,
-  labelExprs: LabelFilterExpr[],
-  issueLabelCache: Map<
-    string,
-    { kvLabels: Record<string, string>; tagLabels: string[] }
-  >,
-): Promise<boolean> {
-  if (ev.type === "labels.changed" && ev.issueId) {
-    issueLabelCache.delete(ev.issueId);
-  }
-  if (labelExprs.length === 0) return true;
-
-  let kvLabels =
-    ev.payload.kvLabels &&
-    typeof ev.payload.kvLabels === "object" &&
-    !Array.isArray(ev.payload.kvLabels)
-      ? (ev.payload.kvLabels as Record<string, string>)
-      : ev.payload.current &&
-          typeof ev.payload.current === "object" &&
-          !Array.isArray(ev.payload.current)
-        ? (ev.payload.current as Record<string, string>)
-        : null;
-  let tagLabels = Array.isArray(ev.payload.tagLabels)
-    ? (ev.payload.tagLabels.filter((x): x is string => typeof x === "string"))
-    : undefined;
-
-  if (
-    !ev.payload.kvLabels &&
-    !(
-      ev.payload.current &&
-      typeof ev.payload.current === "object" &&
-      !Array.isArray(ev.payload.current)
-    ) &&
-    ev.issueId
-  ) {
-    // Re-check issue labels if not carried on payload
-    let cached = issueLabelCache.get(ev.issueId);
-    if (!cached) {
-      const [issueRow] = await db
-        .select({ kvLabels: issues.kvLabels })
-        .from(issues)
-        .where(eq(issues.id, ev.issueId))
-        .limit(1);
-      const tagRows = await db
-        .select({ name: labels.name })
-        .from(issueLabels)
-        .innerJoin(labels, eq(issueLabels.labelId, labels.id))
-        .where(eq(issueLabels.issueId, ev.issueId));
-      cached = {
-        kvLabels: (issueRow?.kvLabels ?? {}) as Record<string, string>,
-        tagLabels: tagRows.map((t) => t.name),
-      };
-      issueLabelCache.set(ev.issueId, cached);
-    }
-    kvLabels = cached.kvLabels;
-    tagLabels = cached.tagLabels;
-  }
-
-  const effectiveKv = kvLabels ?? {};
-  return labelExprs.every((expr) =>
-    matchesLabelFilter(effectiveKv, tagLabels, expr),
-  );
-}
-
-export async function eventMatchesFiltersAndAccess(
-  db: Db,
-  companyId: string,
-  actor: HeadlessActorContext,
-  ev: BoardEventView,
-  parsed: ParsedBoardEventFilters,
-  channelCache?: Map<string, boolean>,
-  issueLabelCache = new Map<
-    string,
-    { kvLabels: Record<string, string>; tagLabels: string[] }
-  >(),
-  readableIssueIds?: Set<string>,
-  authActor?: AuthorizationActor,
-): Promise<boolean> {
-  if (ev.type === "labels.changed" && ev.issueId) {
-    issueLabelCache.delete(ev.issueId);
-  }
-  if (!matchesNonDbEventFilters(ev, parsed)) return false;
-  if (!(await canActorAccessEventChannel(db, companyId, actor, ev.channel, channelCache))) {
-    return false;
-  }
-  if (ev.issueId) {
-    if (readableIssueIds) {
-      if (!readableIssueIds.has(ev.issueId)) {
-        return false;
-      }
-    } else {
-      const effectiveAuthActor = authActor ?? buildAuthActorFromHeadless(actor);
-      const readCondition = await issueReadSqlCondition(db, effectiveAuthActor);
-      const [readable] = await db
-        .select({ id: issues.id })
-        .from(issues)
-        .where(
-          and(
-            eq(issues.companyId, companyId),
-            eq(issues.id, ev.issueId),
-            readCondition,
-          ),
-        )
-        .limit(1);
-      if (!readable) {
-        return false;
-      }
-    }
-  }
-  if (!(await eventMatchesLabelFilters(db, ev, parsed.labelExprs, issueLabelCache))) {
-    return false;
-  }
-  return true;
-}
-
-export async function queryBoardEventsAfter(
-  db: Db,
-  companyId: string,
-  actor: HeadlessActorContext,
-  filtersOrParsed: BoardEventFilterInput | ParsedBoardEventFilters,
-  opts: { limit?: number; authActor?: AuthorizationActor } = {},
-): Promise<BoardEventView[]> {
-  enforceHeadlessScopes(actor, { action: "events.read" });
-  const parsed =
-    "afterSeq" in filtersOrParsed
-      ? filtersOrParsed
-      : parseBoardEventFilters(filtersOrParsed);
-  const limit = Math.min(Math.max(1, opts.limit ?? 100), 500);
-  const effectiveAuthActor = opts.authActor ?? buildAuthActorFromHeadless(actor);
-  const channelCache = new Map<string, boolean>();
-  const issueLabelCache = new Map<
-    string,
-    { kvLabels: Record<string, string>; tagLabels: string[] }
-  >();
-
-  const results: BoardEventView[] = [];
-  let cursorSeq = parsed.afterSeq;
-  const batchSize = 200;
-
-  while (results.length < limit) {
-    const conditions = [
-      eq(boardEvents.companyId, companyId),
-      gt(boardEvents.seq, cursorSeq),
-    ];
-    if (parsed.eventTypes && parsed.eventTypes.size > 0) {
-      conditions.push(inArray(boardEvents.eventType, Array.from(parsed.eventTypes)));
-    }
-    if (parsed.issueUuid) {
-      conditions.push(eq(boardEvents.issueId, parsed.issueUuid));
-    }
-
-    const rows = await db
-      .select()
-      .from(boardEvents)
-      .where(and(...conditions))
-      .orderBy(asc(boardEvents.seq))
-      .limit(batchSize);
-
-    if (rows.length === 0) break;
-
-    const batchIssueIds = Array.from(
-      new Set(rows.map((r) => r.issueId).filter((id): id is string => Boolean(id))),
-    );
-    const readableIssueIds = new Set<string>();
-    if (batchIssueIds.length > 0) {
-      const readCondition = await issueReadSqlCondition(db, effectiveAuthActor);
-      const readableRows = await db
-        .select({ id: issues.id })
-        .from(issues)
-        .where(
-          and(
-            eq(issues.companyId, companyId),
-            inArray(issues.id, batchIssueIds),
-            readCondition,
-          ),
-        );
-      for (const r of readableRows) {
-        readableIssueIds.add(r.id);
-      }
-    }
-
-    for (const row of rows) {
-      const ev = serializeBoardEventRow(row);
-      cursorSeq = Math.max(cursorSeq, ev.seq);
-      if (
-        await eventMatchesFiltersAndAccess(
-          db,
-          companyId,
-          actor,
-          ev,
-          parsed,
-          channelCache,
-          issueLabelCache,
-          readableIssueIds,
-          effectiveAuthActor,
-        )
-      ) {
-        results.push(ev);
-        if (results.length >= limit) break;
-      }
-    }
-
-    if (rows.length < batchSize) break;
-  }
-
-  return results;
-}
-
-export async function waitForBoardEvent(
-  db: Db,
-  companyId: string,
-  actor: HeadlessActorContext,
-  filters: BoardEventFilterInput,
-  opts: {
-    timeoutMs?: number;
-    signal?: AbortSignal;
-    authActor?: AuthorizationActor;
-    onResolvedCursor?: (cursor: string) => void;
-  } = {},
-): Promise<BoardEventView | null> {
-  enforceHeadlessScopes(actor, { action: "events.read" });
-  const parsed = parseBoardEventFilters(filters);
-  const timeoutMs = Math.min(Math.max(0, opts.timeoutMs ?? 30_000), 120_000);
-  const effectiveAuthActor = opts.authActor ?? buildAuthActorFromHeadless(actor);
-  const channelCache = new Map<string, boolean>();
-  const issueLabelCache = new Map<
-    string,
-    { kvLabels: Record<string, string>; tagLabels: string[] }
-  >();
-
-  const buffered: BoardEventView[] = [];
-  let checkingInitial = true;
-  let resolveWaiter: ((ev: BoardEventView | null) => void) | null = null;
-
-  const unsubscribe = subscribeCompanyBoardEvents(companyId, (ev) => {
-    if (checkingInitial) {
-      buffered.push(ev);
-      return;
-    }
-    if (ev.seq <= parsed.afterSeq) return;
-    void eventMatchesFiltersAndAccess(
-      db,
-      companyId,
-      actor,
-      ev,
-      parsed,
-      channelCache,
-      issueLabelCache,
-      undefined,
-      effectiveAuthActor,
-    )
-      .then((ok) => {
-        if (ok && resolveWaiter) {
-          const resolveFn = resolveWaiter;
-          resolveWaiter = null;
-          resolveFn(ev);
-        }
-      })
-      .catch(() => {});
-  });
-
-  try {
-    if (parsed.hasExplicitAfter) {
-      opts.onResolvedCursor?.(formatEventCursor(parsed.afterSeq));
-      const existing = await queryBoardEventsAfter(db, companyId, actor, parsed, {
-        limit: 1,
-        authActor: effectiveAuthActor,
-      });
-      if (existing.length > 0) {
-        return existing[0]!;
-      }
-    } else {
-      parsed.afterSeq = await getCurrentCompanyMaxEventSeq(db, companyId);
-      opts.onResolvedCursor?.(formatEventCursor(parsed.afterSeq));
-    }
-
-    // Drain any events buffered during the initial query while keeping
-    // checkingInitial=true so newly arriving events keep buffering until we
-    // synchronously install resolveWaiter below (zero missed-event window).
-    while (buffered.length > 0) {
-      const ev = buffered.shift()!;
-      if (
-        await eventMatchesFiltersAndAccess(
-          db,
-          companyId,
-          actor,
-          ev,
-          parsed,
-          channelCache,
-          issueLabelCache,
-          undefined,
-          effectiveAuthActor,
-        )
-      ) {
-        return ev;
-      }
-    }
-
-    if (timeoutMs <= 0 || opts.signal?.aborted) {
-      return null;
-    }
-
-    return await new Promise<BoardEventView | null>((resolve) => {
-      let settled = false;
-      const finish = (result: BoardEventView | null) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        opts.signal?.removeEventListener("abort", onAbort);
-        resolveWaiter = null;
-        resolve(result);
-      };
-      const onAbort = () => finish(null);
-      resolveWaiter = finish;
-      checkingInitial = false;
-      const timer = setTimeout(() => finish(null), timeoutMs);
-      opts.signal?.addEventListener("abort", onAbort, { once: true });
-    });
-  } finally {
-    unsubscribe();
-  }
-}
-
 export async function createSchedule(
   db: Db,
   companyId: string,
@@ -2300,6 +1708,7 @@ export function createScheduledBoardPostsWorker(
                       title,
                       body: row.message,
                       kvLabels: row.kvLabels ?? {},
+                      tagLabels: [],
                       blocks: row.schemaBlocks ?? [],
                       scheduleId: row.id,
                     },
@@ -2319,6 +1728,7 @@ export function createScheduledBoardPostsWorker(
                       title,
                       body: row.message,
                       kvLabels: row.kvLabels ?? {},
+                      tagLabels: [],
                       blocks: row.schemaBlocks ?? [],
                       scheduleId: row.id,
                     },
@@ -2335,6 +1745,7 @@ export function createScheduledBoardPostsWorker(
                     actor: scheduleActor,
                     payload: {
                       kvLabels: row.kvLabels ?? {},
+                      tagLabels: [],
                       scheduleId: row.id,
                     },
                   }),

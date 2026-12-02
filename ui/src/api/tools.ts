@@ -432,6 +432,11 @@ export const toolsApi = {
       `/tool-connections/${connectionId}/grants/${grantId}/members`,
       { memberUserIds },
     ),
+  replaceDedicatedAccountAgents: (connectionId: string, grantId: string, agentIds: string[]) =>
+    api.put<{ grantId: string; agentIds: string[] }>(
+      `/tool-connections/${connectionId}/grants/${grantId}/shared-agents`,
+      { agentIds },
+    ),
   /**
    * Start the signed-in user's own personal authorization. `subjectUserId` must
    * be the caller: the server refuses any other subject, so there is no way to

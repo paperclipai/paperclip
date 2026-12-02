@@ -59,17 +59,37 @@ export async function pluginForAgentEnvironment(db: Db, environment: AgentEnviro
   return plugin && pluginServesAgentEnvironment(plugin, environment) ? plugin : null;
 }
 
+export async function agentSetupTarget(db: Db, environment: AgentEnvironmentRef | null | undefined) {
+  const plugin = environment ? await pluginForAgentEnvironment(db, environment) : null;
+  return plugin ? { pluginId: plugin.id, driverKey: environment!.config?.driverKey } : null;
+}
+
+export function sameAgentSetupTarget(a: { pluginId: string; driverKey: unknown } | null, b: { pluginId: string; driverKey: unknown } | null) {
+  return a !== null && b !== null && a.pluginId === b.pluginId && a.driverKey === b.driverKey;
+}
+
+export async function environmentChangeRequiresAgentSetup(db: Db, before: AgentEnvironmentRef | null | undefined,
+  after: AgentEnvironmentRef | null | undefined, selectedPluginIds: string[] | null) {
+  const target = await agentSetupTarget(db, after);
+  if (!target) return false;
+  if (!selectedPluginIds?.includes(target.pluginId)) return true;
+  return !sameAgentSetupTarget(await agentSetupTarget(db, before), target);
+}
+
 /** Whether a saved environment change would give active agents a plugin that has not prepared them. */
 export async function agentsNeedSetupForEnvironmentChange(db: Db, before: AgentEnvironmentRef | null | undefined,
   after: AgentEnvironmentRef | null | undefined, users: { environmentId?: string; inheritsDefault: boolean }) {
-  const plugin = after ? await pluginForAgentEnvironment(db, after) : null;
-  if (!plugin || (before && (await pluginForAgentEnvironment(db, before))?.id === plugin.id)) return false;
+  const target = await agentSetupTarget(db, after);
+  if (!target) return false;
+  const previous = await agentSetupTarget(db, before);
+  if (sameAgentSetupTarget(previous, target)) return false;
   const usesEnvironment = or(users.environmentId ? eq(agents.defaultEnvironmentId, users.environmentId) : undefined,
     users.inheritsDefault ? isNull(agents.defaultEnvironmentId) : undefined);
   if (!usesEnvironment) return false;
+  const unprepared = previous?.pluginId === target.pluginId ? undefined
+    : sql`not coalesce(${agents.lifecycleRequiredPluginIds}, '[]'::jsonb) @> ${JSON.stringify([target.pluginId])}::jsonb`;
   const [waiting] = await db.select({ id: agents.id }).from(agents).where(and(usesEnvironment,
-    inArray(agents.lifecycleState, ["ready", "verifying"]),
-    sql`not coalesce(${agents.lifecycleRequiredPluginIds}, '[]'::jsonb) @> ${JSON.stringify([plugin.id])}::jsonb`)).limit(1);
+    inArray(agents.lifecycleState, ["ready", "verifying"]), unprepared)).limit(1);
   return Boolean(waiting);
 }
 
@@ -212,6 +232,7 @@ export interface ReadyPluginEnvironmentDriver {
   supportedAdapters?: string[];
   loginAdapters: string[];
   supportsAgentlessLogin?: boolean;
+  loginDriverPreference?: string[];
   supportsInteractiveSetup?: PluginEnvironmentDriverDeclaration["supportsInteractiveSetup"];
   interactiveSetupConnectionTypes?: PluginEnvironmentDriverDeclaration["interactiveSetupConnectionTypes"];
   supportsTemplateCapture?: PluginEnvironmentDriverDeclaration["supportsTemplateCapture"];
@@ -473,6 +494,7 @@ export async function listReadyPluginEnvironmentDrivers(input: {
           supportsTemplateDelete: driver.supportsTemplateDelete,
           supportsLoginPty: driver.kind === "environment_driver" ? pluginSupportsLoginPty(driver, [...workerMethods]) : sandboxProviderSupportsLoginPty(driver),
           ...(driver.supportsAgentlessLogin ? { supportsAgentlessLogin: true } : {}),
+          ...(plugin.manifestJson.loginDriverPreference ? { loginDriverPreference: plugin.manifestJson.loginDriverPreference } : {}),
           ...supportedAdapterFields(plugin.pluginKey, driver, [...workerMethods]),
         })),
     );

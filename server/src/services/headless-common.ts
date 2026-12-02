@@ -439,7 +439,6 @@ export async function resolveHeadlessActor(
       );
     }
 
-    // Check whether an active registered agent with this name or derived urlKey already exists.
     const profileLower = effectiveProfile.toLowerCase();
     const companyAgents = await db
       .select({
@@ -907,40 +906,100 @@ export async function resolveProjectReference(
   return resolvedId;
 }
 
-export async function resolveIssueByIdOrIdentifier(
-  dbOrTx: DbOrTx,
+export function buildNextIssueCounterSql(
+  companyId: string,
+  count: number,
+): SQL {
+  return sql`greatest(${companies.issueCounter}, coalesce((select max(${issues.issueNumber}) from ${issues} where ${issues.companyId} = ${companyId}), 0)) + ${count}`;
+}
+
+async function queryIssueByIdOrIdentifier<T>(
   idOrIdentifier: string,
-  expectedCompanyId?: string,
-) {
+  expectedCompanyId: string | undefined,
+  runQuery: (whereClause: SQL | undefined) => Promise<T[]>,
+): Promise<T> {
   const trimmed = idOrIdentifier.trim();
-  let row;
+  let row: T | undefined;
   if (isUuidLike(trimmed)) {
-    [row] = await dbOrTx
-      .select()
-      .from(issues)
-      .where(
-        expectedCompanyId
-          ? and(eq(issues.id, trimmed), eq(issues.companyId, expectedCompanyId))
-          : eq(issues.id, trimmed),
-      );
+    [row] = await runQuery(
+      expectedCompanyId
+        ? and(eq(issues.id, trimmed), eq(issues.companyId, expectedCompanyId))
+        : eq(issues.id, trimmed),
+    );
   } else {
-    const normalized = normalizeIssueIdentifier(trimmed) ?? trimmed.toUpperCase();
-    [row] = await dbOrTx
-      .select()
-      .from(issues)
-      .where(
+    const normalizedUpper = (
+      normalizeIssueIdentifier(trimmed) ?? trimmed
+    ).toUpperCase();
+    [row] = await runQuery(
+      expectedCompanyId
+        ? and(
+            eq(issues.identifier, normalizedUpper),
+            eq(issues.companyId, expectedCompanyId),
+          )
+        : eq(issues.identifier, normalizedUpper),
+    );
+    if (!row) {
+      [row] = await runQuery(
         expectedCompanyId
           ? and(
-              sql`upper(${issues.identifier}) = ${normalized.toUpperCase()}`,
+              sql`upper(${issues.identifier}) = ${normalizedUpper}`,
               eq(issues.companyId, expectedCompanyId),
             )
-          : sql`upper(${issues.identifier}) = ${normalized.toUpperCase()}`,
+          : sql`upper(${issues.identifier}) = ${normalizedUpper}`,
       );
+    }
   }
   if (!row) {
     throw notFound(`Issue '${idOrIdentifier}' not found`);
   }
   return row;
+}
+
+export async function resolveIssueByIdOrIdentifier(
+  dbOrTx: DbOrTx,
+  idOrIdentifier: string,
+  expectedCompanyId?: string,
+) {
+  return queryIssueByIdOrIdentifier(
+    idOrIdentifier,
+    expectedCompanyId,
+    (whereClause) => dbOrTx.select().from(issues).where(whereClause).limit(1),
+  );
+}
+
+const issueCommentTargetSelection = {
+  id: issues.id,
+  identifier: issues.identifier,
+  companyId: issues.companyId,
+  channelId: issues.channelId,
+  projectId: issues.projectId,
+  parentId: issues.parentId,
+  assigneeAgentId: issues.assigneeAgentId,
+  assigneeUserId: issues.assigneeUserId,
+  status: issues.status,
+  scope: issues.scope,
+  conversationAgentId: issues.conversationAgentId,
+};
+
+export async function resolveIssueCommentTarget(
+  dbOrTx: DbOrTx,
+  idOrIdentifier: string,
+  expectedCompanyId?: string,
+) {
+  return queryIssueByIdOrIdentifier(
+    idOrIdentifier,
+    expectedCompanyId,
+    (whereClause) =>
+      dbOrTx
+        .select(issueCommentTargetSelection)
+        .from(issues)
+        .where(whereClause)
+        .limit(1),
+  );
+}
+
+function isPlainObjectRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
 }
 
 export async function appendBoardEvent(
@@ -982,36 +1041,89 @@ export async function appendBoardEvent(
       ? input.actor.agentName ?? null
       : null;
   const actorProfile = input.actor.actorProfile ?? null;
+  const payloadObj = input.payload ?? {};
+  const payloadJson = JSON.stringify(payloadObj);
+  const issueIdVal = input.issueId ?? null;
 
-  await dbOrTx.execute(
-    sql`SELECT pg_advisory_xact_lock(hashtext('board_events'), hashtext(${input.companyId}))`,
-  );
+  const hasExplicitIssueKv =
+    isPlainObjectRecord(payloadObj.kvLabels) ||
+    (input.type === "labels.changed" && isPlainObjectRecord(payloadObj.current)) ||
+    ((input.type === "thread.posted" ||
+      input.type === "task.created" ||
+      input.type === "task.ready") &&
+      isPlainObjectRecord(payloadObj.labels));
+  const hasExplicitTagLabels = Array.isArray(payloadObj.tagLabels);
 
-  const [inserted] = await dbOrTx
-    .insert(boardEvents)
-    .values({
-      companyId: input.companyId,
-      eventType: input.type,
-      channelId: input.channelId ?? null,
-      channelPath: input.channelPath ?? null,
-      issueId: input.issueId ?? null,
-      identifier: input.identifier ?? null,
-      actorType,
-      actorId,
-      actorName,
-      actorProfile,
-      payload: input.payload ?? {},
-    })
-    .returning();
+  let payloadExpr: SQL = sql`${payloadJson}::jsonb`;
+  if (issueIdVal && (!hasExplicitIssueKv || !hasExplicitTagLabels)) {
+    const kvSelectSql = sql`coalesce((select ${issues.kvLabels} from ${issues} where ${issues.id} = ${issueIdVal}::uuid and ${issues.companyId} = ${input.companyId}::uuid), '{}'::jsonb)`;
+    const tagSelectSql = sql`coalesce((select jsonb_agg(${labels.name} order by ${labels.name}) from ${issueLabels} inner join ${labels} on ${labels.id} = ${issueLabels.labelId} where ${issueLabels.issueId} = ${issueIdVal}::uuid and ${issueLabels.companyId} = ${input.companyId}::uuid), '[]'::jsonb)`;
+    if (!hasExplicitIssueKv && !hasExplicitTagLabels) {
+      payloadExpr = sql`(${payloadJson}::jsonb || jsonb_build_object('kvLabels', ${kvSelectSql}, 'tagLabels', ${tagSelectSql}))`;
+    } else if (!hasExplicitIssueKv) {
+      payloadExpr = sql`(${payloadJson}::jsonb || jsonb_build_object('kvLabels', ${kvSelectSql}))`;
+    } else {
+      payloadExpr = sql`(${payloadJson}::jsonb || jsonb_build_object('tagLabels', ${tagSelectSql}))`;
+    }
+  }
+
+  const [inserted] = await dbOrTx.execute<{
+    seq: string | number;
+    created_at: Date | string;
+    payload: Record<string, unknown> | string;
+  }>(sql`
+    INSERT INTO ${boardEvents} (
+      ${sql.raw(boardEvents.companyId.name)},
+      ${sql.raw(boardEvents.eventType.name)},
+      ${sql.raw(boardEvents.channelId.name)},
+      ${sql.raw(boardEvents.channelPath.name)},
+      ${sql.raw(boardEvents.issueId.name)},
+      ${sql.raw(boardEvents.identifier.name)},
+      ${sql.raw(boardEvents.actorType.name)},
+      ${sql.raw(boardEvents.actorId.name)},
+      ${sql.raw(boardEvents.actorName.name)},
+      ${sql.raw(boardEvents.actorProfile.name)},
+      ${sql.raw(boardEvents.payload.name)}
+    )
+    SELECT
+      ${input.companyId}::uuid,
+      ${input.type},
+      ${input.channelId ?? null}::uuid,
+      ${input.channelPath ?? null},
+      ${issueIdVal}::uuid,
+      ${input.identifier ?? null},
+      ${actorType},
+      ${actorId},
+      ${actorName},
+      ${actorProfile},
+      ${payloadExpr}
+    FROM (
+      SELECT pg_advisory_xact_lock(hashtext('board_events'), hashtext(${input.companyId}))
+    ) AS _lock
+    RETURNING
+      ${sql.raw(boardEvents.seq.name)},
+      ${sql.raw(boardEvents.createdAt.name)},
+      ${sql.raw(boardEvents.payload.name)}
+  `);
 
   const seq = Number(inserted!.seq);
+  const createdAtIso =
+    inserted!.created_at instanceof Date
+      ? inserted!.created_at.toISOString()
+      : new Date(inserted!.created_at).toISOString();
+  const persistedPayload: Record<string, unknown> =
+    typeof inserted!.payload === "string"
+      ? (JSON.parse(inserted!.payload) as Record<string, unknown>)
+      : isPlainObjectRecord(inserted!.payload)
+        ? inserted!.payload
+        : payloadObj;
   return {
     cursor: formatEventCursor(seq),
     seq,
     type: input.type,
     companyId: input.companyId,
     channel: input.channelPath ?? null,
-    issueId: input.issueId ?? null,
+    issueId: issueIdVal,
     identifier: input.identifier ?? null,
     actor: {
       type: actorType,
@@ -1019,8 +1131,8 @@ export async function appendBoardEvent(
       name: actorName,
       profile: actorProfile,
     },
-    payload: (inserted!.payload ?? {}) as Record<string, unknown>,
-    createdAt: inserted!.createdAt.toISOString(),
+    payload: persistedPayload,
+    createdAt: createdAtIso,
   };
 }
 
@@ -1108,50 +1220,147 @@ export async function loadHeadlessIssueViews(
 
   return issueRows.map((row) => {
     const channelPath = row.channelId ? channelMap.get(row.channelId) ?? null : null;
-    const isPassivePost =
-      row.scope === "channel" &&
-      row.status === "backlog" &&
-      !row.assigneeAgentId &&
-      !row.assigneeUserId;
     const issueSeq = seqMap.get(row.id);
     const cursor =
       explicitCursor ??
       (issueSeq !== undefined ? formatEventCursor(issueSeq) : fallbackCursor);
 
-    return {
-      id: row.id,
-      companyId: row.companyId,
-      identifier: row.identifier ?? row.id,
-      title: row.title,
-      description: row.description ?? null,
-      status: row.status as IssueStatus,
-      scope: row.scope as IssueScope,
-      priority: row.priority as IssuePriority,
-      channelId: row.channelId ?? null,
-      channel: channelPath,
-      projectId: row.projectId ?? null,
-      assigneeAgentId: row.assigneeAgentId ?? null,
-      assigneeUserId: row.assigneeUserId ?? null,
-      actorProfile: row.createdByProfile ?? null,
-      kvLabels: (row.kvLabels ?? {}) as Record<string, string>,
+    return mapHeadlessIssueRowToView(row, {
+      channelPath,
       tagLabels: tagMap.get(row.id) ?? [],
-      blocks: (row.schemaBlocks ?? []) as SchemaBlock[],
-      resultSchemaRef: row.resultSchemaRef ?? null,
       blockedByIssueIds: blockerMap.get(row.id) ?? [],
-      isPassivePost,
-      claimEpoch: Number(row.claimEpoch ?? 0),
-      claimHolderProfile: row.claimHolderProfile ?? null,
-      claimHolderAgentId: row.claimHolderAgentId ?? null,
-      claimHolderUserId: row.claimHolderUserId ?? null,
-      claimLeaseExpiresAt: row.claimLeaseExpiresAt
-        ? row.claimLeaseExpiresAt.toISOString()
-        : null,
-      claimAttemptCount: row.claimAttemptCount ?? 0,
       cursor,
-      createdAt: row.createdAt.toISOString(),
-      updatedAt: row.updatedAt.toISOString(),
-    };
+    });
   });
+}
+
+function mapHeadlessIssueRowToView(
+  row: {
+    id: string;
+    companyId: string;
+    identifier: string | null;
+    title: string;
+    description: string | null;
+    status: string;
+    scope: string;
+    priority: string;
+    channelId: string | null;
+    projectId: string | null;
+    assigneeAgentId: string | null;
+    assigneeUserId: string | null;
+    createdByProfile: string | null;
+    kvLabels: Record<string, string> | null;
+    schemaBlocks: SchemaBlock[] | null;
+    resultSchemaRef: string | null;
+    claimEpoch?: number | null;
+    claimHolderProfile?: string | null;
+    claimHolderAgentId?: string | null;
+    claimHolderUserId?: string | null;
+    claimLeaseExpiresAt?: Date | null;
+    claimAttemptCount?: number | null;
+    createdAt: Date;
+    updatedAt: Date;
+  },
+  extra: {
+    channelPath: string | null;
+    tagLabels: string[];
+    blockedByIssueIds: string[];
+    cursor: string;
+  },
+): HeadlessIssueView {
+  const isPassivePost =
+    row.scope === "channel" &&
+    row.status === "backlog" &&
+    !row.assigneeAgentId &&
+    !row.assigneeUserId;
+
+  return {
+    id: row.id,
+    companyId: row.companyId,
+    identifier: row.identifier ?? row.id,
+    title: row.title,
+    description: row.description ?? null,
+    status: row.status as IssueStatus,
+    scope: row.scope as IssueScope,
+    priority: row.priority as IssuePriority,
+    channelId: row.channelId ?? null,
+    channel: extra.channelPath,
+    projectId: row.projectId ?? null,
+    assigneeAgentId: row.assigneeAgentId ?? null,
+    assigneeUserId: row.assigneeUserId ?? null,
+    actorProfile: row.createdByProfile ?? null,
+    kvLabels: (row.kvLabels ?? {}) as Record<string, string>,
+    tagLabels: extra.tagLabels,
+    blocks: (row.schemaBlocks ?? []) as SchemaBlock[],
+    resultSchemaRef: row.resultSchemaRef ?? null,
+    blockedByIssueIds: extra.blockedByIssueIds,
+    isPassivePost,
+    claimEpoch: Number(row.claimEpoch ?? 0),
+    claimHolderProfile: row.claimHolderProfile ?? null,
+    claimHolderAgentId: row.claimHolderAgentId ?? null,
+    claimHolderUserId: row.claimHolderUserId ?? null,
+    claimLeaseExpiresAt: row.claimLeaseExpiresAt
+      ? row.claimLeaseExpiresAt.toISOString()
+      : null,
+    claimAttemptCount: row.claimAttemptCount ?? 0,
+    cursor: extra.cursor,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+export function serializeCreatedHeadlessIssueView(input: {
+  id: string;
+  companyId: string;
+  identifier: string;
+  title: string;
+  description: string | null;
+  status: IssueStatus;
+  scope: IssueScope;
+  priority: IssuePriority;
+  channelId: string | null;
+  channel: string | null;
+  projectId: string | null;
+  assigneeAgentId: string | null;
+  assigneeUserId: string | null;
+  actorProfile: string | null;
+  kvLabels: Record<string, string>;
+  tagLabels: string[];
+  blocks: SchemaBlock[];
+  resultSchemaRef: string | null;
+  blockedByIssueIds: string[];
+  cursor: string;
+  createdAt: Date;
+  updatedAt: Date;
+}): HeadlessIssueView {
+  return mapHeadlessIssueRowToView(
+    {
+      id: input.id,
+      companyId: input.companyId,
+      identifier: input.identifier,
+      title: input.title,
+      description: input.description,
+      status: input.status,
+      scope: input.scope,
+      priority: input.priority,
+      channelId: input.channelId,
+      projectId: input.projectId,
+      assigneeAgentId: input.assigneeAgentId,
+      assigneeUserId: input.assigneeUserId,
+      createdByProfile: input.actorProfile,
+      kvLabels: input.kvLabels,
+      schemaBlocks: input.blocks,
+      resultSchemaRef: input.resultSchemaRef,
+      createdAt: input.createdAt,
+      updatedAt: input.updatedAt,
+    },
+    {
+      channelPath: input.channel,
+      tagLabels: input.tagLabels,
+      blockedByIssueIds: input.blockedByIssueIds,
+      cursor: input.cursor,
+    },
+  );
 }
 
 export async function loadHeadlessIssueView(

@@ -218,4 +218,33 @@ describe("product analytics", () => {
       { cloud_trial_inference_cohort: "treatment" },
     );
   });
+
+  it("registers multi-variant onboarding-flow super properties and initial_onboarding_variant on identify", async () => {
+    const variantConfig = {
+      ...config,
+      cloudTrialInferenceEnabled: true,
+      onboardingVariant: "free_inference_1",
+    } as BrowserAnalyticsConfig;
+    setProductAnalyticsUser({ id: "user-10", email: "sam@example.com", name: "Sam" });
+    startProductAnalytics(variantConfig, { load, schedule });
+    scheduled!();
+    await flush();
+
+    expect(client.register).toHaveBeenCalledWith({
+      deployment_source: "cloud",
+      environment: "staging",
+      cloud_trial_inference_enabled: true,
+      "$feature/cloud-trial-inference": "treatment",
+      onboarding_variant: "free_inference_1",
+      "$feature/onboarding-flow": "free_inference_1",
+    });
+    expect(client.identify).toHaveBeenCalledWith(
+      "user-10",
+      { email: "sam@example.com", name: "Sam" },
+      {
+        cloud_trial_inference_cohort: "treatment",
+        initial_onboarding_variant: "free_inference_1",
+      },
+    );
+  });
 });

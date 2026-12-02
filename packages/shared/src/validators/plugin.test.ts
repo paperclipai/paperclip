@@ -26,6 +26,16 @@ function buildSandboxProviderManifest(driver: Record<string, unknown>) {
   };
 }
 
+it("validates ordered login drivers against the same manifest", () => {
+  const manifest = buildSandboxProviderManifest({ kind: "environment_driver", supportsTasks: true, supportsLoginPty: true, creationOperationVersion: 1 });
+  const key = manifest.environmentDrivers[0]!.driverKey;
+  expect(pluginManifestV1Schema.safeParse({ ...manifest, loginDriverPreference: [key] }).success).toBe(true);
+  for (const preference of [[], [key, key], ["undeclared"]]) {
+    expect(pluginManifestV1Schema.safeParse({ ...manifest, loginDriverPreference: preference }).success).toBe(false);
+  }
+  expect(pluginManifestV1Schema.safeParse({ ...buildSandboxProviderManifest({}), loginDriverPreference: [key] }).success).toBe(false);
+});
+
 describe("plugin capability constants", () => {
   it("exposes each capability once", () => {
     expect(new Set(PLUGIN_CAPABILITIES).size).toBe(PLUGIN_CAPABILITIES.length);

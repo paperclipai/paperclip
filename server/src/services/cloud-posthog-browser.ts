@@ -9,7 +9,13 @@
 // The browser sends to `POSTHOG_PROXY_PATH` on its own origin, not to PostHog,
 // so ad blockers do not drop the events. See `routes/posthog-proxy.ts`.
 
-import type { BrowserAnalyticsConfig } from "@paperclipai/shared";
+import {
+  DEFAULT_ONBOARDING_VARIANT,
+  FREE_INFERENCE_ONBOARDING_VARIANT,
+  normalizeOnboardingVariant,
+  type BrowserAnalyticsConfig,
+  type OnboardingVariant,
+} from "@paperclipai/shared";
 import { isCloudStagingInstance, type CloudInstanceEnv } from "./cloud-instance.js";
 import { resolveCloudPostHogConfig, type CloudPostHogConfig } from "./cloud-posthog-config.js";
 
@@ -47,7 +53,7 @@ export function posthogUiHost(ingestHost: string): string | null {
 export function resolveBrowserAnalyticsConfig(
   env: CloudInstanceEnv = process.env,
   _headers: RequestHeaders = {},
-  options?: { cloudTrialInferenceEnabled?: boolean },
+  options?: { cloudTrialInferenceEnabled?: boolean; onboardingVariant?: OnboardingVariant },
 ): BrowserAnalyticsConfig | null {
   const config = resolveBrowserPostHogConfig(env);
   if (!config) return null;
@@ -58,6 +64,17 @@ export function resolveBrowserAnalyticsConfig(
     // An invalid host cannot be proxied either; keep browser analytics off.
     return null;
   }
+  const cloudTrialInferenceEnabled =
+    typeof options?.cloudTrialInferenceEnabled === "boolean"
+      ? options.cloudTrialInferenceEnabled
+      : config.cloudTrialInferenceEnabled;
+  const onboardingVariant = options?.onboardingVariant
+    ? normalizeOnboardingVariant(options.onboardingVariant)
+    : typeof options?.cloudTrialInferenceEnabled === "boolean"
+      ? (options.cloudTrialInferenceEnabled
+          ? FREE_INFERENCE_ONBOARDING_VARIANT
+          : DEFAULT_ONBOARDING_VARIANT)
+      : normalizeOnboardingVariant(config.onboardingVariant);
   return {
     token: config.token,
     apiHost: POSTHOG_PROXY_PATH,
@@ -71,9 +88,7 @@ export function resolveBrowserAnalyticsConfig(
     // Consent banner is disabled during private beta; sending false also keeps
     // any cached older UI bundle from prompting during rollout.
     consentRequired: false,
-    cloudTrialInferenceEnabled:
-      typeof options?.cloudTrialInferenceEnabled === "boolean"
-        ? options.cloudTrialInferenceEnabled
-        : config.cloudTrialInferenceEnabled,
+    cloudTrialInferenceEnabled,
+    onboardingVariant,
   };
 }
