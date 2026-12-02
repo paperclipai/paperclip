@@ -12,6 +12,7 @@ import {
   applyPaperclipWorkspaceEnv,
   appendWithByteCap,
   buildPersistentSkillSnapshot,
+  ensurePaperclipSkillSymlink,
   buildRuntimeMountedSkillSnapshot,
   buildInvocationEnvForLogs,
   buildPaperclipEnv,
@@ -658,6 +659,80 @@ describe("adapter skill snapshots", () => {
         state: "stale",
         managed: true,
       }),
+    );
+  });
+});
+
+describe("versioned managed skill installs", () => {
+  const skillId = randomUUID();
+  const versionA = randomUUID();
+  const versionB = randomUUID();
+
+  async function setup() {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-skill-versions-"));
+    const versions = path.join(root, "skills", "company", "__versions__", skillId);
+    const sourceA = path.join(versions, versionA);
+    const sourceB = path.join(versions, versionB);
+    await fs.mkdir(sourceA, { recursive: true });
+    await fs.mkdir(sourceB, { recursive: true });
+    const home = path.join(root, "home");
+    await fs.mkdir(home);
+    return { root, sourceA, sourceB, target: path.join(home, "my-skill") };
+  }
+
+  it("refreshes a link to another live version under the same skill", async () => {
+    const { root, sourceA, sourceB, target } = await setup();
+    try {
+      await fs.symlink(sourceA, target);
+      await expect(ensurePaperclipSkillSymlink(sourceB, target)).resolves.toBe("repaired");
+      await expect(fs.readlink(target)).resolves.toBe(sourceB);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the old link when the selected source is missing", async () => {
+    const { root, sourceA, sourceB, target } = await setup();
+    try {
+      await fs.rm(sourceB, { recursive: true });
+      await fs.symlink(sourceA, target);
+      await expect(ensurePaperclipSkillSymlink(sourceB, target)).resolves.toBe("skipped");
+      await expect(fs.readlink(target)).resolves.toBe(sourceA);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves live links to unrelated skills", async () => {
+    const { root, sourceB, target } = await setup();
+    try {
+      const other = path.join(root, "skills", "company", "__versions__", randomUUID(), randomUUID());
+      await fs.mkdir(other, { recursive: true });
+      await fs.symlink(other, target);
+      await expect(ensurePaperclipSkillSymlink(sourceB, target)).resolves.toBe("skipped");
+      await expect(fs.readlink(target)).resolves.toBe(other);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reports a different version of the same skill as stale and managed", () => {
+    const snapshot = buildPersistentSkillSnapshot({
+      adapterType: "opencode_local",
+      availableEntries: [
+        { key: "company/my-skill", runtimeName: "my-skill", source: `/s/__versions__/${skillId}/${versionB}` },
+      ],
+      desiredSkills: ["company/my-skill"],
+      installed: new Map([
+        ["my-skill", { targetPath: `/s/__versions__/${skillId}/${versionA}`, kind: "symlink" }],
+      ]),
+      skillsHome: "/home/me/.claude/skills",
+      missingDetail: "Configured but not linked.",
+      externalConflictDetail: "Name occupied externally.",
+      externalDetail: "Installed outside Paperclip management.",
+    });
+    expect(snapshot.entries).toContainEqual(
+      expect.objectContaining({ key: "company/my-skill", state: "stale", managed: true }),
     );
   });
 });

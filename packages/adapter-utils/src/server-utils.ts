@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, promises as fs, type Dirent } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
+import { CONNECTION_INTENT_AGENT_GUIDANCE, isUuidLike } from "@paperclipai/shared";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
 import {
   buildLocalProcessSandboxSpawnTarget,
@@ -4077,6 +4077,20 @@ export function buildRuntimeMountedSkillSnapshot(
   };
 }
 
+function areSiblingPaperclipSkillVersions(left: string, right: string): boolean {
+  const leftPath = path.resolve(left);
+  const rightPath = path.resolve(right);
+  const skillRoot = path.dirname(leftPath);
+  return (
+    leftPath !== rightPath &&
+    skillRoot === path.dirname(rightPath) &&
+    path.basename(path.dirname(skillRoot)) === "__versions__" &&
+    isUuidLike(path.basename(skillRoot)) &&
+    isUuidLike(path.basename(leftPath)) &&
+    isUuidLike(path.basename(rightPath))
+  );
+}
+
 export function buildPersistentSkillSnapshot(
   options: PersistentSkillSnapshotOptions,
 ): AdapterSkillSnapshot {
@@ -4127,6 +4141,13 @@ export function buildPersistentSkillSnapshot(
       managed = true;
       state = desired ? "installed" : "stale";
       detail = installedDetail ?? null;
+    } else if (
+      installedEntry?.kind === "symlink" &&
+      installedEntry.targetPath &&
+      areSiblingPaperclipSkillVersions(installedEntry.targetPath, available.source)
+    ) {
+      managed = true;
+      state = "stale";
     } else if (installedEntry) {
       state = "external";
       detail = desired ? externalConflictDetail : externalDetail;
@@ -4525,7 +4546,11 @@ export async function ensurePaperclipSkillSymlink(
     .then(() => true)
     .catch(() => false);
   if (linkedPathExists) {
-    return "skipped";
+    if (!areSiblingPaperclipSkillVersions(resolvedLinkedPath, source)) {
+      return "skipped";
+    }
+    const sourceExists = await fs.stat(source).then(() => true).catch(() => false);
+    if (!sourceExists) return "skipped";
   }
 
   await fs.unlink(target);
