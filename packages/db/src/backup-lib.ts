@@ -7,6 +7,9 @@ import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
+import { withPrivatePgPass } from "./backup-pgpass.js";
+import { validateDatabaseBackup } from "./backup-validation.js";
+import { writeDatabaseCopyStream } from "./backup-copy.js";
 
 export type BackupRetentionPolicy = {
   dailyDays: number;
@@ -70,8 +73,18 @@ type ExtensionDefinition = {
   schema_name: string;
 };
 
+// PostgreSQL text preserves microseconds and infinity that JavaScript Date loses.
+const backupTimestampText = {
+  to: 1184,
+  from: [1114, 1184],
+  serialize: (value: string) => value,
+  parse: (value: string) => value,
+};
+
 const DEFAULT_BACKUP_WRITE_BUFFER_BYTES = 1024 * 1024;
 const BACKUP_DATA_CURSOR_ROWS = 100;
+const BACKUP_COPY_STATEMENT_TIMEOUT_MS = 55_000;
+const BACKUP_COPY_HEAP_PAGES = 128;
 const BACKUP_CLI_STDERR_BYTES = 64 * 1024;
 const BACKUP_BREAKPOINT_DETECT_BYTES = 64 * 1024;
 
@@ -329,67 +342,73 @@ async function runPgDumpBackup(opts: {
   backupFile: string;
   connectTimeout: number;
 }): Promise<void> {
-  const pgDumpBin = process.env.PAPERCLIP_PG_DUMP_PATH || "pg_dump";
-  const child = spawn(
-    pgDumpBin,
-    [
-      `--dbname=${opts.connectionString}`,
-      "--format=plain",
-      "--clean",
-      "--if-exists",
-      "--no-owner",
-      "--no-privileges",
-    ],
-    {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        PGCONNECT_TIMEOUT: String(opts.connectTimeout),
+  return withPrivatePgPass(opts.connectionString, async (connectionString, childEnv) => {
+    const pgDumpBin = process.env.PAPERCLIP_PG_DUMP_PATH || "pg_dump";
+    const child = spawn(
+      pgDumpBin,
+      [
+        `--dbname=${connectionString}`,
+        "--format=plain",
+        "--clean",
+        "--if-exists",
+        "--no-owner",
+        "--no-privileges",
+      ],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...childEnv,
+          PGCONNECT_TIMEOUT: String(opts.connectTimeout),
+        },
       },
-    },
-  );
+    );
 
-  if (!child.stdout) {
-    throw new Error("pg_dump did not expose stdout");
-  }
+    if (!child.stdout) {
+      throw new Error("pg_dump did not expose stdout");
+    }
 
-  await Promise.all([
-    pipeline(child.stdout, createGzip(), createWriteStream(opts.backupFile)),
-    waitForChildExit(child, pgDumpBin),
-  ]);
+    const results = await Promise.allSettled([
+      pipeline(child.stdout, createGzip(), createWriteStream(opts.backupFile)),
+      waitForChildExit(child, pgDumpBin),
+    ]);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+  });
 }
 
 async function restoreWithPsql(opts: RunDatabaseRestoreOptions, connectTimeout: number): Promise<void> {
-  const psqlBin = process.env.PAPERCLIP_PSQL_PATH || "psql";
-  const child = spawn(
-    psqlBin,
-    [
-      `--dbname=${opts.connectionString}`,
-      "--set=ON_ERROR_STOP=1",
-      "--quiet",
-      "--no-psqlrc",
-    ],
-    {
-      stdio: ["pipe", "ignore", "pipe"],
-      env: {
-        ...process.env,
-        PGCONNECT_TIMEOUT: String(connectTimeout),
+  return withPrivatePgPass(opts.connectionString, async (connectionString, childEnv) => {
+    const psqlBin = process.env.PAPERCLIP_PSQL_PATH || "psql";
+    const child = spawn(
+      psqlBin,
+      [
+        `--dbname=${connectionString}`,
+        "--set=ON_ERROR_STOP=1",
+        "--quiet",
+        "--no-psqlrc",
+      ],
+      {
+        stdio: ["pipe", "ignore", "pipe"],
+        env: {
+          ...childEnv,
+          PGCONNECT_TIMEOUT: String(connectTimeout),
+        },
       },
-    },
-  );
+    );
 
-  if (!child.stdin) {
-    throw new Error("psql did not expose stdin");
-  }
+    if (!child.stdin) {
+      throw new Error("psql did not expose stdin");
+    }
 
-  const input = opts.backupFile.endsWith(".gz")
-    ? createReadStream(opts.backupFile).pipe(createGunzip())
-    : createReadStream(opts.backupFile);
+    const input = opts.backupFile.endsWith(".gz")
+      ? createReadStream(opts.backupFile).pipe(createGunzip())
+      : createReadStream(opts.backupFile);
 
-  await Promise.all([
-    pipeline(input, child.stdin),
-    waitForChildExit(child, psqlBin),
-  ]);
+    const results = await Promise.allSettled([
+      pipeline(input, child.stdin),
+      waitForChildExit(child, psqlBin),
+    ]);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+  });
 }
 
 async function hasStatementBreakpoints(backupFile: string): Promise<boolean> {
@@ -540,7 +559,11 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   const canUsePgDump = !hasBackupTransforms(opts);
   const excludedTableNames = normalizeTableNameSet(opts.excludeTables);
   const nullifiedColumnsByTable = normalizeNullifyColumnMap(opts.nullifyColumns);
-  let sql = postgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+  let sql = postgres(opts.connectionString, {
+    max: 1,
+    connect_timeout: connectTimeout,
+    types: { backupTimestampText },
+  });
   let sqlClosed = false;
   const closeSql = async () => {
     if (sqlClosed) return;
@@ -575,7 +598,11 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           throw error;
         }
         effectiveBackupEngine = "javascript";
-        sql = postgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+        sql = postgres(opts.connectionString, {
+          max: 1,
+          connect_timeout: connectTimeout,
+          types: { backupTimestampText },
+        });
         sqlClosed = false;
       }
       if (dumped) {
@@ -584,6 +611,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         // must retain their original error and must not reuse a closed writer.
         await writer.abort();
         const sizeBytes = statSync(backupFile).size;
+        await validateDatabaseBackup(backupFile);
         await opts.verifyBeforePrune?.(backupFile);
         const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
         return { backupFile, sizeBytes, prunedCount };
@@ -979,16 +1007,39 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       if (effectiveBackupEngine !== "javascript" && nullifiedColumns.size === 0) {
         emit(`COPY ${qualifiedTableName} (${colNames}) FROM stdin;`);
         await writer.writeRaw("\n");
-        const copySql = postgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+        const copySql = postgres(opts.connectionString, {
+          max: 1,
+          connect_timeout: connectTimeout,
+          connection: {
+            statement_timeout: BACKUP_COPY_STATEMENT_TIMEOUT_MS,
+            application_name: "paperclip-backup-copy",
+          },
+        });
         try {
-          const copyStream = await copySql
-            .unsafe(`COPY ${qualifiedTableName} (${colNames}) TO STDOUT`)
-            .readable();
-          for await (const chunk of copyStream) {
-            await writer.writeRaw(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+          // Materialize one table snapshot with native PostgreSQL I/O, then
+          // release that transaction before transferring its potentially large
+          // text/TOAST representation. A session-local heap stays immutable
+          // across COPY ranges; keyset rereads of the live table would not.
+          // Every statement, including materialization, has the same 55s cap.
+          const snapshotName = quoteIdentifier(`paperclip_backup_${randomUUID().replaceAll("-", "")}`);
+          await copySql.unsafe(`CREATE TEMP TABLE ${snapshotName} AS SELECT ${colNames} FROM ${qualifiedTableName}`);
+          const snapshotTable = `pg_temp.${snapshotName}`;
+          const [heap] = await copySql.unsafe<{ pages: string }[]>(
+            `SELECT ceil(pg_relation_size('${snapshotTable}')::numeric / current_setting('block_size')::int)::text AS pages`,
+          );
+          const pages = Number(heap!.pages);
+          if (!Number.isSafeInteger(pages) || pages < 0) throw new Error("Invalid backup snapshot heap size");
+          for (let first = 0; first < pages; first += BACKUP_COPY_HEAP_PAGES) {
+            const end = first + BACKUP_COPY_HEAP_PAGES;
+            const copyStream = await copySql.unsafe(
+              `COPY (SELECT ${colNames} FROM ${snapshotTable} WHERE ctid >= '(${first},0)'::tid AND ctid < '(${end},0)'::tid) TO STDOUT`,
+            ).readable();
+            await writeDatabaseCopyStream(copyStream, (chunk) => writer.writeRaw(chunk));
           }
+          // Closing the session also drops the heap after a COPY/disk error.
+          await copySql.unsafe(`DROP TABLE ${snapshotTable}`);
         } finally {
-          await copySql.end();
+          await copySql.end({ timeout: 5 });
         }
         await writer.writeRaw("\\.\n");
         emitStatementBoundary();
@@ -1074,6 +1125,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     unlinkSync(sqlFile);
 
     const sizeBytes = statSync(backupFile).size;
+    await validateDatabaseBackup(backupFile);
     await opts.verifyBeforePrune?.(backupFile);
     const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
 
