@@ -347,6 +347,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         const target = path.join(staging, assertSkillSnapshotPath(file.path));
         await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
         await fs.writeFile(target, skillFileBytes(file), { flag: "wx", mode: file.executable ? 0o555 : 0o444 });
+        await fs.chmod(target, file.executable ? 0o555 : 0o444);
       }
     }
     if (!await verifySkillPackageDirectory(staging, manifest.files)) throw new Error("Restored skill package does not match its manifest");
@@ -466,8 +467,8 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         }),
         new Promise<void>(resolve => { timer = setTimeout(resolve, 1_000); }),
       ]);
-    } catch {
-    } finally { clearTimeout(timer); }
+    } catch { return; }
+    finally { clearTimeout(timer); }
   }
   async function prepare(companyId: string, files: CompanySkillVersionFileInventoryEntry[], migrateLegacy = false, cancellation?: AbortSignal, restore?: SkillPackageRestoreRecipe): Promise<string> {
     cancellation?.throwIfAborted();
@@ -521,7 +522,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
             contentType: "application/gzip", body: createReadStream(archivePath), byteSize: archive.bytes, sha256: archive.sha256, sourceFile: archivePath, signal });
           await backend.putFile({ companyId, namespace: "skill-packages", objectKey: upload.manifestKey, originalFilename: "manifest.json",
             contentType: "application/json", body: manifestBuffer, signal });
-          const receipt: SkillPackageStorageReceipt = { format: "tar-gzip-v1", provider: backend.provider, ...(!restore ? { durable: true } : {}),
+          const receipt: SkillPackageStorageReceipt = { format: "tar-gzip-v1", provider: backend.provider, ...(restore ? {} : { durable: true }),
             archiveKey: upload.archiveKey, archiveSha256: archive.sha256, archiveBytes: archive.bytes,
             manifestKey: upload.manifestKey, manifestSha256: packageSha256(manifestBuffer), manifestBytes: manifestBuffer.length,
             fileCount: manifest.files.length, totalBytes: manifest.totalBytes };
@@ -554,7 +555,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     });
     {
       const [retained] = await db.update(snapshots).set({ maintenanceAt: new Date(Date.now() + 24 * 60 * 60_000),
-        ...(!restore ? { storage: sql`jsonb_set(${snapshots.storage}, '{durable}', 'true'::jsonb)` } : {}) })
+        ...(restore ? {} : { storage: sql`jsonb_set(${snapshots.storage}, '{durable}', 'true'::jsonb)` }) })
         .where(and(scope(companyId, preparedId), sql`${snapshots.storage} is not null`)).returning({ id: snapshots.id });
       if (!retained) return prepare(companyId, files, true, cancellation, restore);
     }

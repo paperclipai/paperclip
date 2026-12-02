@@ -40,6 +40,7 @@ export function skillExecutionContent(db: Db, options: { actor?: AuthorizationAc
             const target = path.join(staging, file.path);
             await fs.mkdir(path.dirname(target), { recursive: true });
             await fs.writeFile(target, skillFileBytes(file), { mode: file.executable ? 0o555 : 0o444 });
+            await fs.chmod(target, file.executable ? 0o555 : 0o444);
           }
           if (!await verifySkillPackageDirectory(staging, manifest.files)) throw new Error("Skill delivery verification failed");
           await fs.rm(directory, { recursive: true, force: true });

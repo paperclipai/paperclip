@@ -136,6 +136,7 @@ export async function extractSkillPackageArchive(filename: string, directory: st
       const digest = boundedHashStream(file.size);
       const output = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, file.executable ? 0o555 : 0o444);
       await pipeline(entry, digest.stream, output.createWriteStream(), { signal });
+      await fs.chmod(target, file.executable ? 0o555 : 0o444);
       const actual = digest.result();
       if (actual.bytes !== file.size || actual.sha256 !== file.sha256) throw new Error("Skill package file checksum mismatch");
     }
