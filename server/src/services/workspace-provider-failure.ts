@@ -107,6 +107,19 @@ export function findWorkspaceProviderFailure(error: unknown): WorkspaceProviderF
   return null;
 }
 
+/**
+ * Setup failure code for a workspace provider that reported its project storage
+ * still pending. The provider answers this reason before it starts any workspace
+ * effect, so setup retries the same workspace within the bounded bootstrap budget.
+ */
+export const WORKSPACE_STORAGE_PENDING_CODE = "workspace_storage_pending";
+
+/** Find a provider's pending-storage answer through setup's error wrappers. */
+export function findWorkspaceStoragePendingFailure(error: unknown): WorkspaceProviderFailureError | null {
+  const failure = findWorkspaceProviderFailure(error);
+  return failure?.kind === "provider" && failure.reason === "storage_pending" ? failure : null;
+}
+
 export type WorkspaceProviderFailureSummary = {
   kind: WorkspaceProviderFailureKind;
   reason: PluginWorkspaceOperationFailureReason | null;

@@ -159,16 +159,16 @@ test("pending Antigravity stays an explicit linux-x64 candidate when marked pend
   }
 });
 
-test("Antigravity pack builder keeps only this release's patched closure", async () => {
-  const distribution = { version: "1.5.2", closureSha256: "a".repeat(64), vendorClosureSha256: "b".repeat(64), patchVersion: "1.5.2-paperclip.2" };
+test("Antigravity pack builder keeps only this release's pinned closure", async () => {
+  const distribution = { version: profiles.profiles.antigravity.agentServerVersion, closureSha256: "a".repeat(64) };
   const calls = [];
   const build = result => async options => { calls.push(options); return result; };
   const accepted = await materializeAntigravityProviderPack({ outputRoot: "/pack/provider-assets/antigravity/linux-x64", platform: "linux", architecture: "x64", materialize: build(distribution) });
-  assert.deepEqual(accepted, { version: "1.5.2", profileDigest: profiles.profiles.antigravity.commandDigest, closureDigest: `sha256:${"a".repeat(64)}` });
+  assert.deepEqual(accepted, { version: profiles.profiles.antigravity.agentServerVersion, profileDigest: profiles.profiles.antigravity.commandDigest, closureDigest: `sha256:${"a".repeat(64)}` });
   assert.deepEqual(calls[0], { destination: "/pack/provider-assets/antigravity/linux-x64", platform: "linux", architecture: "x64" });
-  for (const wrong of [{ closureSha256: "b".repeat(64) }, { patchVersion: undefined }, { version: "1.4.3" }, { closureSha256: "short" }]) {
+  for (const wrong of [{ version: "1.4.3" }, { closureSha256: "short" }, { closureSha256: "b".repeat(64), vendorClosureSha256: "b".repeat(64), patchVersion: "legacy-patch" }]) {
     await assert.rejects(materializeAntigravityProviderPack({ outputRoot: "/pack", platform: "linux", architecture: "x64", materialize: build({ ...distribution, ...wrong }) }),
-      /patched runtime closure/);
+      /pinned runtime closure/);
   }
   calls.length = 0;
   await assert.rejects(materializeAntigravityProviderPack({ outputRoot: "/pack", platform: "darwin", architecture: "arm64", materialize: build(distribution) }), /only for linux-x64/);
@@ -177,7 +177,7 @@ test("Antigravity pack builder keeps only this release's patched closure", async
 
 test("Antigravity pack builder repeats only a failed download", async t => {
   t.mock.method(process.stderr, "write", () => true);
-  const distribution = { version: "1.5.2", closureSha256: "a".repeat(64), vendorClosureSha256: "b".repeat(64), patchVersion: "1.5.2-paperclip.2" };
+  const distribution = { version: profiles.profiles.antigravity.agentServerVersion, closureSha256: "a".repeat(64) };
   let attempts = 0;
   const flaky = async () => { if (++attempts < 3) throw new Error("Antigravity archive download failed: 503"); return distribution; };
   const result = await materializeAntigravityProviderPack({ outputRoot: "/pack", platform: "linux", architecture: "x64", materialize: flaky, retryDelayMs: 1 });

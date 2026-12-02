@@ -393,6 +393,22 @@ export function setupLiveEventsWebSocketServer(
       if (event.type === "external_object.updated") return { ...event, payload: { externalObjectId: payload.externalObjectId } };
       // Only the id: reading the checklist itself goes through the board-only API.
       if (event.type === "agent_setup_progress.updated") return { ...event, payload: { progressId: payload.progressId } };
+      // Safe, content-free gate status notification (no private issue titles/ids);
+      // the browser refetches `/api/companies/:companyId/cloud-inference/status`.
+      if (event.type === "cloud_trial.status.updated") {
+        return {
+          ...event,
+          payload: {
+            ...(typeof payload.status === "string" ? { status: payload.status } : {}),
+            ...(payload.gateReason === null || typeof payload.gateReason === "string"
+              ? { gateReason: payload.gateReason }
+              : {}),
+            ...(typeof payload.llmBlocked === "boolean" ? { llmBlocked: payload.llmBlocked } : {}),
+            ...(typeof payload.heldIssueCount === "number" ? { heldIssueCount: payload.heldIssueCount } : {}),
+            ...(typeof payload.migratedCount === "number" ? { migratedCount: payload.migratedCount } : {}),
+          },
+        };
+      }
       if (event.type.startsWith("plugin.")) return event;
       return null;
     }

@@ -24,7 +24,7 @@ import { validateAiApiKey } from "./ai-api-key-test.js";
 import { probeCopilotExecutionTarget } from "./copilot-connection-probe.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
-import { pluginEnvironmentRequiresAgent } from "./plugin-environment-driver.js";
+import { agentSetupTarget, pluginEnvironmentRequiresAgent, sameAgentSetupTarget } from "./plugin-environment-driver.js";
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 function finishManagedConnectionTest(adapterType: string, context: AdapterEnvironmentTestContext, result: AdapterEnvironmentTestResult): AdapterEnvironmentTestResult {
   const target = context.executionTarget;
@@ -231,9 +231,10 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     // agent lease) and archive it on release instead of deleting it, so the
     // operator can inspect the exact sandbox from the provider dashboard while
     // provider-side expiry reaps it later.
-    if (environment.driver === "plugin" && await pluginEnvironmentRequiresAgent(db, environment)) {
+    const requiresAgentSetup = environment.driver === "plugin" && await pluginEnvironmentRequiresAgent(db, environment);
+    if (requiresAgentSetup) {
       const [agent] = input.agentId ? await db.select({ state: agents.lifecycleState, pauseReason: agents.pauseReason,
-        requiresApproval: companies.requireBoardApprovalForNewAgents }).from(agents)
+        environmentId: agents.defaultEnvironmentId, requiresApproval: companies.requireBoardApprovalForNewAgents }).from(agents)
         .innerJoin(companies, eq(companies.id, agents.companyId))
         .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId))) : [];
       if (agent?.state === "paused" && agent.pauseReason === "setup" && agent.requiresApproval) return {
@@ -242,11 +243,19 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
           message: "The selected account will be verified on the agent computer after hire approval.",
         }], release: noopRelease,
       };
-      if (!agent || ["paused", "preparing"].includes(agent.state)) return {
+      if (!agent || ["paused", "preparing", "pausing", "resuming"].includes(agent.state)) return {
         executionTarget: null, environmentName: environment.name, fallbackChecks: [{
           code: !input.agentId ? "environment_agent_required" : "environment_agent_preparing", level: "warn",
           message: !input.agentId ? "This environment needs a saved agent before its connection can be tested."
             : "The agent computer is being prepared. Test the connection when preparation finishes.",
+        }], release: noopRelease,
+      };
+      const savedEnvironmentId = agent.environmentId ?? (await instanceSettings.get()).defaultEnvironmentId;
+      const savedEnvironment = savedEnvironmentId ? await environmentsSvc.getById(savedEnvironmentId) : null;
+      if (!sameAgentSetupTarget(await agentSetupTarget(db, savedEnvironment), await agentSetupTarget(db, environment))) return {
+        executionTarget: null, environmentName: environment.name, fallbackChecks: [{
+          code: "environment_agent_unsaved", level: "warn",
+          message: `Save the agent with "${environment.name}" first. The agent is set up for an environment when it is saved, then its connection can be tested.`,
         }], release: noopRelease,
       };
     }
@@ -294,7 +303,9 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
             level: "error",
             message: `Could not acquire a lease for environment "${environment.name}".`,
             detail: err instanceof Error ? err.message : String(err),
-            hint: "Check the environment's provider credentials and quota.",
+            hint: requiresAgentSetup
+              ? "Check the detail above. Pausing and resuming the agent runs its environment setup again."
+              : "Check the environment's provider credentials and quota.",
           },
         ],
         release: noopRelease,
@@ -546,7 +557,8 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     }
     const target = context.executionTarget;
     if (managed.credentialWriteback && target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask && target.leaseId) {
-      await registerPluginTaskCredentialHandoff(db, { companyId: context.companyId, leaseId: target.leaseId }, managed.sessionIdentity, managed.credentialWriteback);
+      await registerPluginTaskCredentialHandoff(db, { companyId: context.companyId, leaseId: target.leaseId }, managed.sessionIdentity, managed.credentialWriteback,
+        managed.credentialWriteback.google ? "antigravity" : binding.provider === "xai" ? "grok" : undefined);
     }
     const result = await probeManagedEnvironment(adapterType, context, binding, managed);
     // A provider rejection invalidates the tested credential generation. A

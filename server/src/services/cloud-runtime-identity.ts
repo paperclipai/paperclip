@@ -51,6 +51,26 @@ export type RuntimeIdentityClaims = {
 let initialized = false;
 let startupOrigin: string | null = null;
 let currentIdentity: CloudRuntimeIdentitySnapshot | null = null;
+const identityListeners = new Set<(identity: CloudRuntimeIdentitySnapshot) => void>();
+
+function notifyIdentityListeners(identity: CloudRuntimeIdentitySnapshot) {
+  for (const listener of identityListeners) {
+    try {
+      listener({ ...identity });
+    } catch {
+      // Best-effort listeners (such as telemetry) must never disrupt identity claims.
+    }
+  }
+}
+
+export function onCloudRuntimeIdentityChange(
+  listener: (identity: CloudRuntimeIdentitySnapshot) => void,
+): () => void {
+  identityListeners.add(listener);
+  return () => {
+    identityListeners.delete(listener);
+  };
+}
 
 function nonEmpty(value: string | undefined): string | null {
   const normalized = value?.trim();
@@ -193,6 +213,7 @@ export async function initializeCloudRuntimeIdentity(
   assertPersistedIdentityMatchesStack(row, env);
   currentIdentity = snapshot(row);
   applyCompatibilityEnvironment(currentIdentity, env);
+  notifyIdentityListeners(currentIdentity);
   return currentIdentity;
 }
 
@@ -418,8 +439,16 @@ export async function applyCloudRuntimeIdentityAssertion(input: {
     return durable;
   });
 
+  const previousIdentity = currentIdentity;
   currentIdentity = snapshot(row);
   applyCompatibilityEnvironment(currentIdentity, env);
+  if (
+    !previousIdentity ||
+    previousIdentity.stackSlug !== currentIdentity.stackSlug ||
+    previousIdentity.canonicalOrigin !== currentIdentity.canonicalOrigin
+  ) {
+    notifyIdentityListeners(currentIdentity);
+  }
   return { ...currentIdentity };
 }
 
@@ -428,6 +457,7 @@ export function resetCloudRuntimeIdentityForTests() {
   initialized = false;
   startupOrigin = null;
   currentIdentity = null;
+  identityListeners.clear();
 }
 
 // ---------------------------------------------------------------------------

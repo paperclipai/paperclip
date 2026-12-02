@@ -314,6 +314,7 @@ import {
   verifyToolArgumentsSignature,
 } from "./tool-content-guards.js";
 import { extendApprovedExecutionWaitDeadline } from "./approved-execution-wait.js";
+import { agentGrantPreference, agentGrantScope } from "./tool-access/connections/agent-grant.js";
 
 const DEFAULT_SESSION_TTL_MS = 15 * 60 * 1000;
 const MAX_SESSION_TTL_MS = 60 * 60 * 1000;
@@ -5592,10 +5593,11 @@ export function createToolGatewayService(
             eq(connectionGrants.companyId, connection.companyId),
             eq(connectionGrants.connectionId, connection.id),
             eq(connectionGrants.kind, "agent"),
-            eq(connectionGrants.subjectAgentId, session.agentId),
+            agentGrantScope(db, session.agentId),
             eq(connectionGrants.status, "active"),
           ),
         )
+        .orderBy(...agentGrantPreference(session.agentId))
         .limit(1);
       if (!agentGrant) {
         throw new ToolGatewayHttpError(

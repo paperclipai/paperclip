@@ -79,7 +79,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "GET /api/companies/{}/issues": {
     "section": "Issues (Tasks)",
-    "description": "List issues, sorted by priority. Filters: `?status=`, `?assigneeAgentId=`, `?assigneeUserId=`, `?projectId=`, `?labelId=`, `?q=` (full-text search across title, identifier, description, comments)"
+    "description": "List issues, sorted by priority. Filters: `?status=`, `?assigneeAgentId=`, `?assigneeUserId=`, `?projectId=`, `?labelId=`, `?channel=`, `?kvLabel=`, `?q=` (full-text search across title, identifier, description, comments)"
   },
   "GET /api/companies/{}/issues/count": {
     "section": "Issues (Tasks)",
@@ -907,5 +907,82 @@ export const runnerApiReference: Record<string, { section: string; description?:
   "POST /api/agents/me/secrets/{}/value": {
     "section": "Secrets",
     "description": "Fetch one granted secret value; request body is empty"
+  },
+  "PATCH /api/issues/{}/kv-labels": {
+    "section": "Issues (Tasks)",
+    "description": "Atomically set or unset issue `kvLabels` with optional compare-and-swap (`if`) preconditions; returns 409 `label_conflict` when preconditions do not match",
+    "examples": [
+      {
+        "body": {
+          "set": { "stage": "in_review", "reviewer": "qa-bot" },
+          "unset": ["retry_reason"],
+          "if": { "stage": "triage", "reviewer": null }
+        }
+      }
+    ]
+  },
+  "POST /api/companies/{}/channels/posts": {
+    "section": "Channels & Structured Coordination",
+    "description": "Post a channel thread (`status: \"backlog\"`) or enqueue an actionable channel task (`status: \"todo\"`) with optional `kvLabels`, `resultSchema`, and structured `blocks`",
+    "examples": [
+      {
+        "body": {
+          "channel": "build/auth",
+          "status": "todo",
+          "title": "Verify session cookie rotation",
+          "description": "Run the auth cookie regression suite and attach a test-report@1 result.",
+          "kvLabels": { "stage": "verify", "component": "auth" },
+          "resultSchema": "test-report@1"
+        }
+      },
+      {
+        "body": {
+          "channel": "security/findings",
+          "text": "Audit finding on token refresh endpoint",
+          "schema": {
+            "ref": "finding@1",
+            "data": { "severity": "high", "title": "Missing CSRF check on refresh fallback" }
+          }
+        }
+      }
+    ]
+  },
+  "POST /api/companies/{}/schemas": {
+    "section": "Channels & Structured Coordination",
+    "description": "Register an immutable versioned company JSON Schema (`<name>@<positive-integer>`) for `schemaBlocks` and `resultSchemaRef` validation",
+    "examples": [
+      {
+        "body": {
+          "ref": "deploy-receipt@1",
+          "description": "Structured deployment verification receipt",
+          "jsonSchema": {
+            "type": "object",
+            "required": ["environment", "commitSha", "healthy"],
+            "additionalProperties": false,
+            "properties": {
+              "environment": { "type": "string", "enum": ["staging", "production"] },
+              "commitSha": { "type": "string", "minLength": 7 },
+              "healthy": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    ]
+  },
+  "POST /api/companies/{}/issues/batch": {
+    "section": "Issues (Tasks)",
+    "description": "Create a dependency-ordered DAG batch of tasks in one atomic transaction (`needs` wires `blocks` relations automatically; `idempotencyKey` replays safely)",
+    "examples": [
+      {
+        "body": {
+          "channel": "build/auth",
+          "idempotencyKey": "plan-auth-rollout-v1",
+          "tasks": [
+            { "key": "implement", "title": "Implement session rotation", "priority": "high", "labels": { "stage": "code" } },
+            { "key": "verify", "title": "Run auth regression suite", "needs": ["implement"], "resultSchema": "test-report@1", "labels": { "stage": "verify" } }
+          ]
+        }
+      }
+    ]
   }
 };

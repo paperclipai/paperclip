@@ -483,7 +483,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
         await server.drain();
         await reserved`select pg_advisory_unlock(913701)`; reserved.release(); reserved = undefined;
         const issue = await pendingIssue;
-        await server.settled();
+        await settleClock(server);
         expect(providerRequests).toEqual([]);
         const [waiting] = await fixture.$client`select eo.company_id, eo.is_terminal, eo.last_resolved_at from external_objects eo
           join external_object_mentions em on em.object_id=eo.id where em.source_issue_id=${issue.id}`;
