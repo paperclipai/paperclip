@@ -1,5 +1,5 @@
 #!/bin/bash
-set -Eeuo pipefail
+set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/queue.sh"
 source "$scripts/release.sh"
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
@@ -17,6 +17,7 @@ listener=
 wrapper=
 target=
 restart_pid=
+failure_reported=false
 
 log() { printf '%s %s\n' "$(timestamp)" "$*"; }
 result() {
@@ -25,6 +26,7 @@ result() {
 }
 alert() { printf '%s %s\n' "$(timestamp)" "$*" >> "$queue/ALERT"; }
 block() {
+  failure_reported=true
   result "BLOCKED $*"
   alert "BLOCKED $*"
   exit 1
@@ -60,6 +62,10 @@ release_drain() {
 cleanup() {
   local rc=$?
   trap - EXIT
+  if [[ "$rc" != 0 && "$failure_reported" == false ]]; then
+    result "BLOCKED deployer command failed with exit $rc"
+    alert "BLOCKED deployer command failed with exit $rc"
+  fi
   if [[ "$rc" != 0 && -n "$drain_started" ]] && ! release_drain; then
     alert "Could not release task drain. Inspect $queue/drain"
   fi
