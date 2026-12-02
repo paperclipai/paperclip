@@ -60,6 +60,20 @@ function resolveFixtureCodexCommand(home: string): string {
   return result.command;
 }
 
+describe("Windows browser subscription login", () => {
+  it.each(["anthropic", "openai"] as const)("rejects %s sign-in immediately with supported-host guidance", (provider) => {
+    targetPlatform("win32", "x64");
+    const login = startLocalBrowserLogin(provider, os.tmpdir());
+    expect(login.outcome).toBe("failure");
+    expect(login.error).toBe("Subscription browser sign-in is not supported on native Windows because it requires a Unix terminal. Run Paperclip in WSL, Docker, or on a Linux or macOS host, then start sign-in again.");
+    expect(login.authorizationUrl).toBeUndefined();
+    expect(login.code).toBeUndefined();
+    expect(login.submitCode).toBeUndefined();
+    expect(resolveCodexCommand).not.toHaveBeenCalled();
+    expect(() => login.abort()).not.toThrow();
+  });
+});
+
 describe.skipIf(process.platform === "win32")("local browser subscription login", () => {
   it.each(["native", "arm32", "musl", "glibc-2.38", "glibc-3.0", "unknown"])("uses the selected Codex command with its credential home and ambient HOME/cwd (%s)", async platform => {
     const legacy = platform === "arm32";
