@@ -53,6 +53,15 @@ describe("persistent versioned skill installations", () => {
     expect(await fs.realpath(target)).toBe(previous);
   });
 
+  it("tolerates overlapping refreshes to the same selected version", async () => {
+    const { selected, target } = await makeInstallation();
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () => ensurePaperclipSkillSymlink(selected, target)),
+    );
+    expect(results).toContain("repaired");
+    expect(await fs.realpath(target)).toBe(selected);
+  });
+
   it("preserves a working version when the selected source is missing", async () => {
     const { previous, selected, target } = await makeInstallation();
     await fs.rm(selected, { recursive: true });

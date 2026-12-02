@@ -4553,8 +4553,18 @@ export async function ensurePaperclipSkillSymlink(
     if (!sourceExists) return "skipped";
   }
 
-  await fs.unlink(target);
-  await linkSkill(source, target);
+  await fs.unlink(target).catch((err: unknown) => {
+    if ((err as { code?: unknown }).code !== "ENOENT") throw err;
+  });
+  try {
+    await linkSkill(source, target);
+  } catch (err) {
+    if ((err as { code?: unknown }).code !== "EEXIST") throw err;
+    const concurrentLink = await fs.readlink(target).catch(() => null);
+    if (!concurrentLink || path.resolve(path.dirname(target), concurrentLink) !== source) {
+      throw err;
+    }
+  }
   return "repaired";
 }
 
