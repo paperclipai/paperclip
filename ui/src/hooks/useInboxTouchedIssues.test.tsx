@@ -1,0 +1,173 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { Issue } from "@paperclipai/shared";
+import { InboxTaskPagination } from "@/components/InboxTaskPagination";
+import { getRecentTouchedIssues } from "@/lib/inbox";
+import { queryKeys } from "@/lib/queryKeys";
+import { removeIssueFromInboxCaches, restoreIssueToInboxCaches, snapshotInboxIssueCaches } from "@/lib/inboxArchiveCache";
+import { useInboxTouchedIssues } from "./useInboxTouchedIssues";
+
+const api = vi.hoisted(() => ({ listCompact: vi.fn(), publish: vi.fn() }));
+vi.mock("@/api/issues", () => ({ issuesApi: api }));
+vi.mock("./useSharedPolling", () => ({
+  useSharedPollingQuery: () => ({}),
+  usePublishSharedQueryData: (_shared: unknown, data: unknown) => api.publish(data),
+}));
+
+const intersections = new Set<IntersectionObserverCallback>();
+let root: Root;
+let container: HTMLDivElement;
+let client: QueryClient;
+let current: ReturnType<typeof useInboxTouchedIssues>;
+let options: Parameters<typeof useInboxTouchedIssues>[0];
+let autoLoad: boolean;
+
+const issue = (index: number) => ({
+  id: `task-${index}`, title: `Task ${index}`, companyId: "company-1",
+  lastActivityAt: new Date(Date.UTC(2026, 10, 1) - index * 60_000),
+} as Issue);
+
+function Harness() {
+  current = useInboxTouchedIssues(options);
+  const visible = getRecentTouchedIssues(current.issues, options.paginate ? Number.POSITIVE_INFINITY : undefined);
+  return <>
+    <div data-testid="tasks">{visible.map(task => <span key={task.id}>{task.title}</span>)}</div>
+    <InboxTaskPagination hasMore={current.hasMore} isLoadingMore={current.isLoadingMore}
+      error={current.loadMoreError} loadMore={current.loadMore} autoLoad={autoLoad} />
+  </>;
+}
+
+const render = () => act(async () => root.render(<QueryClientProvider client={client}><Harness /></QueryClientProvider>));
+const intersect = () => act(async () => {
+  for (const callback of [...intersections]) callback([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+});
+const clickMore = () => act(async () => container.querySelector<HTMLButtonElement>("button")?.click());
+const visibleIds = () => [...container.querySelectorAll('[data-testid="tasks"] span')].map(node => node.textContent);
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  intersections.clear();
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(private callback: IntersectionObserverCallback) {}
+    observe() { intersections.add(this.callback); }
+    disconnect() { intersections.delete(this.callback); }
+  });
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  container = document.createElement("div");
+  root = createRoot(container);
+  options = { companyId: "company-1", userId: "user-1", hideArchived: false, enabled: true, paginate: true };
+  autoLoad = true;
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  client.clear();
+  vi.unstubAllGlobals();
+});
+
+it("loads past 100 on scroll and by button, dedupes overlapping pages, and stops at the last page", async () => {
+  api.listCompact.mockImplementation(async (_company, filters) => {
+    const start = filters.offset === 0 ? 0 : filters.offset - 1;
+    return Array.from({ length: Math.min(100, 215 - start) }, (_, index) => issue(start + index));
+  });
+  await render();
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(100));
+  expect(api.listCompact).toHaveBeenCalledTimes(1);
+  expect(container.textContent).toContain("Load more tasks");
+
+  await act(async () => {
+    const callbacks = [...intersections];
+    for (let index = 0; index < 2; index++) {
+      for (const callback of callbacks) callback([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+    }
+  });
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(199));
+  expect(api.listCompact).toHaveBeenCalledTimes(2);
+  await clickMore();
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(215));
+  expect(visibleIds()).toContain("Task 214");
+  expect(current.hasMore).toBe(false);
+  expect(container.querySelector("button")).toBeNull();
+  expect(api.listCompact.mock.calls.map(([, filters]) => filters.offset)).toEqual([0, 100, 200]);
+  expect(api.listCompact.mock.calls.every(([, filters, request]) => filters.limit === 100 && request.signal instanceof AbortSignal)).toBe(true);
+  expect(api.publish.mock.lastCall?.[0]).toHaveLength(100);
+});
+
+it("keeps loaded rows visible after a page failure and retries that page without an automatic loop", async () => {
+  let finishPage!: (rows: Issue[]) => void;
+  api.listCompact.mockResolvedValueOnce(Array.from({ length: 100 }, (_, index) => issue(index)))
+    .mockRejectedValueOnce(new Error("page failed"))
+    .mockImplementationOnce(() => new Promise<Issue[]>(resolve => { finishPage = resolve; }));
+  await render();
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(100));
+  await intersect();
+  await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("Couldn’t load more tasks"));
+  expect(visibleIds()).toHaveLength(100);
+  expect(intersections.size).toBe(0);
+  expect(api.listCompact).toHaveBeenCalledTimes(2);
+  await clickMore();
+  await vi.waitFor(() => expect(container.querySelector("button")?.disabled).toBe(true));
+  expect(visibleIds()).toHaveLength(100);
+  await act(async () => finishPage([issue(100)]));
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(101));
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(api.listCompact.mock.calls.map(([, filters]) => filters.offset)).toEqual([0, 100, 100]);
+});
+
+it("keeps each page compatible with archive rollback and live invalidation", async () => {
+  api.listCompact.mockImplementation(async (_company, filters) =>
+    Array.from({ length: filters.offset ? 5 : 100 }, (_, index) => issue(filters.offset + index)));
+  await render();
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(100));
+  await clickMore();
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(105));
+  const snapshot = snapshotInboxIssueCaches(client, "company-1");
+  expect(snapshot).toHaveLength(2);
+  expect(snapshot.every(([, data]) => Array.isArray(data))).toBe(true);
+  await act(async () => removeIssueFromInboxCaches(client, "company-1", "task-103"));
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(104));
+  await act(async () => restoreIssueToInboxCaches(client, snapshot, "task-103"));
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(105));
+  await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.issues.listTouchedByMe("company-1") }); });
+  expect(api.listCompact.mock.calls.map(([, filters]) => filters.offset)).toEqual([0, 100, 0, 100]);
+  expect(visibleIds()).toHaveLength(105);
+});
+
+it("lets filtered views and browsers without IntersectionObserver load older tasks by button", async () => {
+  autoLoad = false;
+  api.listCompact.mockImplementation(async (_company, filters) =>
+    Array.from({ length: filters.offset ? 1 : 100 }, (_, index) => issue(filters.offset + index)));
+  await render();
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(100));
+  expect(intersections.size).toBe(0);
+  vi.stubGlobal("IntersectionObserver", undefined);
+  autoLoad = true;
+  await render();
+  expect(container.textContent).toContain("Load more tasks");
+  await clickMore();
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(101));
+});
+
+it("resets history for another account, company, or bounded view", async () => {
+  api.listCompact.mockImplementation(async (companyId, filters) =>
+    Array.from({ length: 100 }, (_, index) => ({ ...issue(filters.offset + index), title: `${companyId} task ${filters.offset + index}` })));
+  await render();
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(100));
+  await clickMore();
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(200));
+  options = { ...options, userId: "user-2" };
+  await render();
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(100));
+  options = { ...options, companyId: "company-2" };
+  await render();
+  await vi.waitFor(() => expect(visibleIds()[0]).toBe("company-2 task 0"));
+  expect(visibleIds()).toHaveLength(100);
+  expect(api.listCompact.mock.calls.slice(-2).map(([, filters]) => filters.offset)).toEqual([0, 0]);
+  options = { ...options, paginate: false };
+  await render();
+  expect(current.hasMore).toBe(false);
+  expect(container.querySelector("button")).toBeNull();
+});

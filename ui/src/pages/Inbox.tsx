@@ -11,7 +11,7 @@ import { IssueRowDetailsNotice } from "../components/IssueRowDetailsNotice";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { deriveOriginatingActor, INBOX_MINE_ISSUE_STATUS_FILTER, isHeartbeatRunVisibleInMine } from "@paperclipai/shared";
+import { deriveOriginatingActor, isHeartbeatRunVisibleInMine } from "@paperclipai/shared";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { approvalsApi } from "../api/approvals";
 import { accessApi } from "../api/access";
@@ -103,6 +103,8 @@ import { BlockedInboxView } from "../components/BlockedInboxView";
 import { SwipeToArchive } from "../components/SwipeToArchive";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { Inbox as LegacyInbox } from "./LegacyInbox";
+import { useInboxTouchedIssues } from "../hooks/useInboxTouchedIssues";
+import { InboxTaskPagination } from "../components/InboxTaskPagination";
 
 import { StatusIcon } from "../components/StatusIcon";
 import { cn } from "../lib/utils";
@@ -1097,37 +1099,16 @@ function StreamlinedInbox({
   // refresh that array while another tab retained stale parent/failure context.
   // Each tab uses the authenticated aggregate read; the server coalesces it.
 
-  const touchedIssuesQueryKey = [
-    ...(isTasksUnread ? queryKeys.issues.listUnreadTouchedByMe(selectedCompanyId!) : queryKeys.issues.listTouchedByMe(selectedCompanyId!)),
-    "index", "with-routine-executions", "live-descendant-summary", INBOX_ISSUE_LIST_LIMIT, currentUserId,
-  ] as const;
-  const touchedIssuesQuery = useQuery({
-    queryKey: touchedIssuesQueryKey,
-    queryFn: () =>
-      issuesApi.listCompact(selectedCompanyId!, {
-        touchedByUserId: "me",
-        inboxArchivedByUserId: isTasksUnread ? "me" : undefined,
-        status: INBOX_MINE_ISSUE_STATUS_FILTER,
-        projection: "index",
-        sortField: "updated",
-        sortDir: "desc",
-        includeRoutineExecutions: true,
-        includeLiveDescendantSummary: true,
-        limit: INBOX_ISSUE_LIST_LIMIT,
-      }).then((rows) => rows as Issue[]),
-    enabled: !!selectedCompanyId && (tab !== "mine" && tab !== "blocked" || normalizedSearchQuery.length > 0),
-    refetchOnWindowFocus: false,
-    staleTime: INBOX_HOT_PATH_STALE_MS,
-  });
-  const { data: touchedIssuesRaw = NO_ISSUES, isLoading: isTouchedIssuesLoading, error: touchedIssuesError, dataUpdatedAt: touchedIssuesUpdatedAt } = touchedIssuesQuery;
-  const touchedIssuesView = useQueryView(touchedIssuesQuery);
-  const sharedTouchedIssues = useSharedPollingQuery<Issue[]>({
+  const touchedPages = useInboxTouchedIssues({
     companyId: selectedCompanyId,
-    resourceKey: isTasksUnread ? "inbox:unread-touched-issues" : "inbox:touched-issues",
-    queryKey: touchedIssuesQueryKey,
+    userId: currentUserId,
+    hideArchived: isTasksUnread,
     enabled: !!selectedCompanyId && (tab !== "mine" && tab !== "blocked" || normalizedSearchQuery.length > 0),
+    paginate: tab === "all",
   });
-  usePublishSharedQueryData(sharedTouchedIssues, touchedIssuesRaw, touchedIssuesUpdatedAt);
+  const { issues: touchedIssuesRaw } = touchedPages;
+  const { isLoading: isTouchedIssuesLoading, error: touchedIssuesError } = touchedPages.query;
+  const touchedIssuesView = useQueryView(touchedPages.query);
 
   const { data: otherHeartbeatRuns, isLoading: isOtherRunsLoading, error: otherRunsError } = useQuery({
     queryKey: [...queryKeys.heartbeats(selectedCompanyId!), "inbox-failures", INBOX_HEARTBEAT_RUN_LIMIT],
@@ -1268,8 +1249,8 @@ function StreamlinedInbox({
     [locallyArchivedIssueIds, mineIssuesRaw],
   );
   const touchedIssues = useMemo(
-    () => getRecentTouchedIssues(touchedIssuesRaw).filter((issue) => !locallyArchivedIssueIds.has(issue.id)),
-    [locallyArchivedIssueIds, touchedIssuesRaw],
+    () => getRecentTouchedIssues(touchedIssuesRaw, tab === "all" ? Number.POSITIVE_INFINITY : undefined).filter((issue) => !locallyArchivedIssueIds.has(issue.id)),
+    [locallyArchivedIssueIds, touchedIssuesRaw, tab],
   );
   const sourceSearchIds = useMemo(() => [...new Set([...mineIssuesRaw, ...touchedIssuesRaw].map((issue) => issue.id))].sort(), [mineIssuesRaw, touchedIssuesRaw]);
   const sourceSearchQuery = useQuery<Issue[]>({
@@ -3658,6 +3639,12 @@ function StreamlinedInbox({
             </div>
           </div>
         </>
+      )}
+
+      {tab === "all" && allLoaded && !listError && showTouchedCategory && (
+        <InboxTaskPagination hasMore={touchedPages.hasMore} isLoadingMore={touchedPages.isLoadingMore}
+          error={touchedPages.loadMoreError} loadMore={touchedPages.loadMore}
+          autoLoad={!normalizedSearchQuery && activeIssueFilterCount === 0} />
       )}
 
       {allLoaded && !listError && showAlertsSection && (

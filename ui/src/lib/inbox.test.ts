@@ -699,6 +699,20 @@ describe("inbox helpers", () => {
     expect(getUnreadTouchedIssues(recentIssues).map((issue) => issue.id)).toEqual(["1", "2", "3"]);
   });
 
+  it("keeps older pages in Everything while Recent stays bounded", () => {
+    const issues = Array.from({ length: 215 }, (_, index) => {
+      const issue = makeIssue(String(index), false);
+      issue.lastActivityAt = new Date(Date.UTC(2026, 2, 31) - index * 60_000);
+      return issue;
+    }).reverse();
+
+    const everything = getRecentTouchedIssues(issues, Number.POSITIVE_INFINITY);
+    expect(everything).toHaveLength(215);
+    expect(everything[0]?.id).toBe("0");
+    expect(everything.at(-1)?.id).toBe("214");
+    expect(getRecentTouchedIssues(issues)).toHaveLength(RECENT_ISSUES_LIMIT);
+  });
+
   it("matches workspace names when inbox issue search includes workspace labels", () => {
     const issue = makeIssue("workspace", false);
     issue.projectId = "project-1";
