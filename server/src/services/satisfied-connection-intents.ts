@@ -241,8 +241,8 @@ export function satisfiedConnectionIntentService(db: Db) {
             if (interaction) await enqueueTerminalIssueInteractionChatPublications(txDb, interaction);
             await tx.update(issues).set({ updatedAt: now }).where(and(eq(issues.id, task.id), eq(issues.companyId, task.companyId)));
             if (continues) {
-              await tx.insert(connectionIntentDeliveries).values({ interactionId: intent.id, companyId: task.companyId }).onConflictDoNothing();
               await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection);
+              await tx.insert(connectionIntentDeliveries).values({ interactionId: intent.id, companyId: task.companyId }).onConflictDoNothing();
             }
             await logActivity(txDb, { companyId: task.companyId, actorType: "system", actorId: "connection-reconciliation",
               action: "issue.thread_interaction_resolved", entityType: "issue", entityId: task.id,
