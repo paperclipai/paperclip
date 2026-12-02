@@ -11623,12 +11623,11 @@ export function createToolGatewayService(
       // run keeps it. Then withdraw the ended run's other requests for this
       // tool, as a new request would, so they cannot hold back its result.
       // Hold the request while recording the ask, so a concurrent cleanup
-      // either sees this run's ask or has already withdrawn the request. If
-      // it was withdrawn, ask afresh as if nothing had matched.
-      const stillPending = await db.transaction(async tx => {
+      // either sees this run's ask or has already withdrawn the request.
+      const lockedStatus = await db.transaction(async tx => {
         const [locked] = await tx.select({ status: toolActionRequests.status }).from(toolActionRequests)
           .where(eq(toolActionRequests.id, actionRequest.id)).for("update");
-        if (locked?.status !== "pending") return false;
+        if (locked?.status !== "pending") return locked?.status ?? null;
         await writeToolCallEvent({
           invocationId: invocation.id,
           actionRequestId: actionRequest.id,
@@ -11641,9 +11640,13 @@ export function createToolGatewayService(
           metadata: { actionRequestId: actionRequest.id, interactionId: actionRequest.interactionId, replay: true },
           executor: tx as unknown as Db,
         });
-        return true;
+        return "pending" as const;
       });
-      if (!stillPending) return null;
+      // Withdrawn or expired meanwhile: ask afresh as if nothing had matched.
+      if (lockedStatus === null || lockedStatus === "cancelled" || lockedStatus === "expired") return null;
+      // Answered meanwhile (approved, declined, running or done): match again
+      // and handle its current status, so an answered action is not asked again.
+      if (lockedStatus !== "pending") return replayMatchingAgentAction(input);
       await supersedeEarlierToolActionRequests({
         session: input.session,
         toolName: input.toolName,

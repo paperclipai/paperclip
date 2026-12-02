@@ -7505,6 +7505,40 @@ rl.on("line", (line) => {
     expect(await requestStatuses()).toEqual(["cancelled", "pending"]);
   });
 
+  it.each([
+    { answer: "rejected" as const, expectedCode: "action_declined" },
+    { answer: "approved" as const, expectedCode: null },
+  ])("does not ask again when the person answers ($answer) the request a repeat matched before the repeat records it", async ({ answer, expectedCode }) => {
+    const { firstRun, startRun, finishRun, requestFrom } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    await finishRun(firstRun.id);
+    const secondRun = await startRun();
+    const [requestA] = await db.select().from(toolActionRequests);
+    // The person answers A, but the answer has not committed when the repeat of A matches it.
+    const decision = heldTransaction(async tx => {
+      await tx.update(toolActionRequests).set({ status: answer, decidedAt: new Date() })
+        .where(eq(toolActionRequests.id, requestA!.id));
+    });
+    await decision.holding;
+    const gateway = createTestToolGatewayService(db);
+    const session = await gateway.createSession({ companyId: requestA!.companyId, agentId: secondRun.agentId, runId: secondRun.id });
+    const repeatA = gateway.executeTool({
+      sessionToken: session.token,
+      tool: "mcp-remote-fixture:update_note",
+      parameters: { noteId: "n1", body: "Draft A" },
+    }).then(() => null, (error: unknown) => error instanceof ToolGatewayHttpError ? error.reasonCode : String(error));
+    await untilWaitingOnLock(repeatA);
+    decision.commit();
+    await decision.done;
+
+    const outcome = await repeatA;
+    expect(outcome).not.toBe("approval_required");
+    if (expectedCode) expect(outcome).toBe(expectedCode);
+    // No second card for an action the person already answered.
+    expect(await db.select().from(toolActionRequests)).toHaveLength(1);
+  });
+
   it("never withdraws a request that was already approved", async () => {
     const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
 
