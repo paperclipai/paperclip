@@ -2,7 +2,7 @@ import { expect, type Page } from "@playwright/test";
 import { parseAgentMentionHref, parseProjectMentionHref } from "../../../packages/shared/src/project-mentions.js";
 import { JourneyError } from "./types.js";
 
-export async function sendHireHandoffMessage(page: Page, text: string, references: Readonly<{ teammate: string; project: string }>, deadlineAt: number) {
+export async function sendHireHandoffMessage(page: Page, text: string, references: Readonly<{ teammate: string; project: string }>, deadlineAt: number, beforeSubmit?: () => Promise<void>) {
   const timeout = () => {
     const remaining = Math.min(5_000, deadlineAt - Date.now());
     if (remaining <= 0) throw new JourneyError("failed", "hire_handoff_editor_not_ready");
@@ -54,5 +54,6 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
   if (suffix) await editable.pressSequentially(suffix);
   const hrefs = await editable.locator("a[data-mention-kind]").evaluateAll(nodes => nodes.map(node => node.getAttribute("href")));
   if (JSON.stringify(hrefs) !== JSON.stringify(tokens.map(token => token.href))) throw new JourneyError("failed", "hire_handoff_mention_mismatch");
+  await beforeSubmit?.();
   await page.getByTestId("task-chat-composer-send").last().click({ timeout: timeout() });
 }

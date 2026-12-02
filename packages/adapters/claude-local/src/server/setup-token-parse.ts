@@ -92,6 +92,10 @@ const CLIENT_ID_RE = /^[A-Za-z0-9._~-]{1,128}$/;
 const CODE_RE = /^[A-Za-z0-9._~-]{1,1024}$/;
 const CODE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/;
 const STATE_RE = /^[A-Za-z0-9_-]{16,256}$/;
+// `claude` 2.1.333+ emits a short opaque OAuth request token as the entire
+// query string (`https://claude.ai/oauth/authorize?<token>`), with no `=` or
+// `&` separators.
+const OPAQUE_AUTH_QUERY_RE = /^[A-Za-z0-9_-]{24,128}$/;
 // One `scope` token. The `scope` value is one to eight space-separated tokens.
 const SCOPE_TOKEN_RE = /^[A-Za-z0-9:._-]{1,64}$/;
 
@@ -278,6 +282,11 @@ function isValidRedirectUri(value: string): boolean {
  * characters. It rejects an API-key prefix in any decoded value.
  */
 function hasValidQuery(parsed: URL): boolean {
+  const rawQuery = parsed.search.startsWith("?") ? parsed.search.slice(1) : "";
+  if (OPAQUE_AUTH_QUERY_RE.test(rawQuery) && !API_KEY_RE.test(rawQuery)) {
+    return true;
+  }
+
   // Collect the values of each key, so the parser can reject a duplicate key and
   // read the one decoded value of each key.
   const byKey = new Map<string, string[]>();
