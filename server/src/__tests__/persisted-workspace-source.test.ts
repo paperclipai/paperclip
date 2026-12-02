@@ -91,6 +91,22 @@ describe("persisted Git workspace source", () => {
     expect(await resolvePersistedGitWorkspaceSource(input)).toBe(original);
   });
 
+  it.each(["git@example.invalid:original.git", "ssh://git@example.invalid/original.git", "https://example.invalid/original"])(
+    "accepts the saved repository when the checkout's origin is %s", async origin => {
+      const { original, input } = await fixture();
+      await exec("git", ["-C", original, "remote", "set-url", "origin", origin]);
+      expect(await resolvePersistedGitWorkspaceSource(input)).toBe(original);
+    });
+
+  it.each(["git@example.invalid:other.git", "git@elsewhere.invalid:original.git", "ssh://git@elsewhere.invalid/original.git"])(
+    "rejects an origin of %s for a different repository", async origin => {
+      const { original, input } = await fixture();
+      await exec("git", ["-C", original, "remote", "set-url", "origin", origin]);
+      await expect(resolvePersistedGitWorkspaceSource(input)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
+        reasonCode: "source_repository_mismatch",
+      } } });
+    });
+
   it("rejects a symlink that redirects a managed source into another repository", async () => {
     const { root, original, input } = await fixture();
     const alias = path.join(root, "scoped", "original");
@@ -253,6 +269,14 @@ describe("persisted Git workspace source", () => {
       resultJson: { workspaceValidation: { reasonCode: "source_repository_unavailable" } },
     });
   });
+  it("rebuilds a missing worktree from a retained source whose origin uses SSH", async () => {
+    const { original, replacement, worktree, input } = await fixture();
+    await exec("git", ["-C", original, "worktree", "remove", "--force", worktree]);
+    await exec("git", ["-C", original, "remote", "set-url", "origin", "git@example.invalid:original.git"]);
+    await exec("git", ["-C", replacement, "remote", "set-url", "origin", "git@example.invalid:replacement.git"]);
+    expect(await resolvePersistedGitWorkspaceSource({ ...input, candidateBaseCwds: [replacement, original] })).toBe(original);
+  });
+
   it("accepts a symlink for the configured instance root only", async () => {
     const { root, original, input } = await fixture();
     const alias = `${root}-alias`;
