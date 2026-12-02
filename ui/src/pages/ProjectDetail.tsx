@@ -34,7 +34,7 @@ import { StarToggle } from "../components/StarToggle";
 import { buildProjectWorkspaceSummaries } from "../lib/project-workspaces-tab";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { projectRouteRef } from "../lib/utils";
-import { createProjectSaveSequence, syncProjectRouteAfterRename } from "./project-detail/project-route";
+import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
 import { PROJECT_ICONS } from "../lib/project-icons";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { Button } from "@/components/ui/button";
@@ -463,16 +463,16 @@ export function ProjectDetail() {
     setSelectedCompanyId(project.companyId, { source: "route_sync" });
   }, [project?.companyId, selectedCompanyId, setSelectedCompanyId]);
 
-  const [projectSaveSequence] = useState(createProjectSaveSequence);
+  const [projectResponseOrder] = useState(createProjectResponseOrder);
   // Save callbacks can outlive the render that started them; read the live route.
   const liveRouteRef = useRef({ routeProjectRef, lookupCompanyId, pathname: location.pathname, search: location.search });
   liveRouteRef.current = { routeProjectRef, lookupCompanyId, pathname: location.pathname, search: location.search };
 
-  const invalidateProject = (updated?: Project | null, saveId?: number) => {
+  const invalidateProject = (updated?: Project | null) => {
     const route = liveRouteRef.current;
-    // An older save finishing after a newer one must not move the URL back or refetch
-    // a route ref that a pending rename is about to replace; the newest save handles both.
-    const isLatestSave = saveId === undefined || projectSaveSequence.isLatest(saveId);
+    // An older save response arriving after a newer one must not move the URL back or
+    // refetch a route ref the newer rename replaced; the newer response handled both.
+    const isLatestSave = !updated || projectResponseOrder.accept(updated.updatedAt);
     // A rename changes the name-derived URL key, so the old route ref would 404 on refetch.
     const redirected = updated && isLatestSave
       ? syncProjectRouteAfterRename(queryClient, navigate, { ...route, updated })
@@ -489,11 +489,10 @@ export function ProjectDetail() {
   const updateProject = useMutation({
     mutationFn: (data: Record<string, unknown>) =>
       projectsApi.update(projectLookupRef, data, resolvedCompanyId ?? lookupCompanyId),
-    onMutate: () => ({ saveId: projectSaveSequence.begin() }),
-    onSuccess: (updated, data, context) => {
+    onSuccess: (updated, data) => {
       const notice = configurationWarningMessages(updated);
       if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
-      invalidateProject(updated, context?.saveId);
+      invalidateProject(updated);
       if (data.visibility !== undefined) queryClient.invalidateQueries({ queryKey: ["issues"] });
     },
   });
@@ -505,9 +504,8 @@ export function ProjectDetail() {
         { archivedAt: archived ? new Date().toISOString() : null },
         resolvedCompanyId ?? lookupCompanyId,
       ),
-    onMutate: () => ({ saveId: projectSaveSequence.begin() }),
-    onSuccess: (updatedProject, archived, context) => {
-      invalidateProject(archived ? null : updatedProject, context?.saveId);
+    onSuccess: (updatedProject, archived) => {
+      invalidateProject(archived ? null : updatedProject);
       const name = updatedProject?.name ?? project?.name ?? "Project";
       if (archived) {
         pushToast({ title: `"${name}" has been archived`, tone: "success" });
@@ -624,12 +622,11 @@ export function ProjectDetail() {
     const requestId = (fieldSaveRequestIds.current[field] ?? 0) + 1;
     fieldSaveRequestIds.current[field] = requestId;
     setFieldState(field, "saving");
-    const saveId = projectSaveSequence.begin();
     try {
       const updated = await projectsApi.update(projectLookupRef, data, resolvedCompanyId ?? lookupCompanyId);
       const notice = configurationWarningMessages(updated);
       if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
-      invalidateProject(updated, saveId);
+      invalidateProject(updated);
       if (data.visibility !== undefined) queryClient.invalidateQueries({ queryKey: ["issues"] });
       if (fieldSaveRequestIds.current[field] !== requestId) return;
       setFieldState(field, "saved");
@@ -640,7 +637,7 @@ export function ProjectDetail() {
       scheduleFieldReset(field, 3000);
       throw error;
     }
-  }, [invalidateProject, lookupCompanyId, projectLookupRef, projectSaveSequence, pushToast, queryClient, resolvedCompanyId, scheduleFieldReset, setFieldState]);
+  }, [invalidateProject, lookupCompanyId, projectLookupRef, pushToast, queryClient, resolvedCompanyId, scheduleFieldReset, setFieldState]);
 
   const projectBudgetSummary = useMemo(() => {
     const matched = budgetOverview?.policies.find(

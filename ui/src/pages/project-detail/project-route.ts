@@ -42,15 +42,21 @@ export function syncProjectRouteAfterRename<T extends RoutableProject>(
 }
 
 /**
- * Orders every save issued from one project detail page (title, configuration
- * fields, archive toggle). Responses can arrive out of order; only the newest
- * save may move the URL or seed the cache, or an older rename would send the
- * user back to a URL key the server no longer resolves.
+ * Orders save responses from one project detail page (title, configuration
+ * fields, archive toggle) by the server's `updatedAt`. Responses can arrive out
+ * of order, and a later save can fail; only a response at least as new as the
+ * last one applied may move the URL or seed the cache, or an older rename would
+ * send the user back to a URL key the server no longer resolves.
  */
-export function createProjectSaveSequence() {
-  let latest = 0;
+export function createProjectResponseOrder() {
+  let lastAppliedAt = Number.NEGATIVE_INFINITY;
   return {
-    begin: () => ++latest,
-    isLatest: (saveId: number) => saveId === latest,
+    accept(updatedAt: Date | string | null | undefined): boolean {
+      const time = updatedAt == null ? Number.NaN : new Date(updatedAt).getTime();
+      if (Number.isNaN(time)) return true;
+      if (time < lastAppliedAt) return false;
+      lastAppliedAt = time;
+      return true;
+    },
   };
 }
