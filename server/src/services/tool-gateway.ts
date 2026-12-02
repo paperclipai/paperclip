@@ -11605,7 +11605,7 @@ export function createToolGatewayService(
     toolName: string;
     argumentsHash: string;
     parameters: unknown;
-  }) {
+  }): Promise<{ matched: true; result: unknown; invocationId: string } | null> {
     const match = await matchingAgentActionRequest(input);
     if (!match) return null;
     const { actionRequest, invocation } = match;
