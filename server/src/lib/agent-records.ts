@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { and, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import { agents, costEvents, type Db } from "@paperclipai/db";
+import { canonicalJson } from "@paperclipai/shared/portability-hash";
 import {
   agentAppearanceSchema, resolveAgentAppearance, agentAvatarUrl,
   AGENT_DEFAULT_MAX_CONCURRENT_RUNS, agentRuntimeConfigSchema, getAgentWorkEligibility,
@@ -121,7 +122,7 @@ export function isPlainRecord(value: unknown): value is Record<string, unknown> 
 }
 
 export function jsonEqual(left: unknown, right: unknown): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+  return canonicalJson(left) === canonicalJson(right);
 }
 
 export function buildConfigSnapshot(
@@ -260,10 +261,14 @@ export function configPatchFromSnapshot(snapshot: unknown): Partial<typeof agent
     throw unprocessable("Invalid revision snapshot: runtimeConfig");
   }
 
+  const appearance = agentAppearanceSchema.safeParse(snapshot.appearance);
+
   return {
     name: snapshot.name,
     role: snapshot.role,
     title: typeof snapshot.title === "string" || snapshot.title === null ? snapshot.title : null,
+    ...(typeof snapshot.icon === "string" || snapshot.icon === null ? { icon: snapshot.icon } : {}),
+    ...(appearance.success ? { appearance: appearance.data } : {}),
     reportsTo:
       typeof snapshot.reportsTo === "string" || snapshot.reportsTo === null ? snapshot.reportsTo : null,
     capabilities:

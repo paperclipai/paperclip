@@ -91,8 +91,15 @@ export function completedActivitySummary(items: Activity[]) {
         if (item.surface === "provider_activity" && item.family === "verification") {
           // A failed check stays visible even when the compact label truncates.
           if (item.status === "failed") add("Check failed", p.icon, -1);
-          else if (item.details.find((entry) => entry.label === "Status")?.value === "not_run") add("Skipped checks", p.icon, order);
-          else add("Ran checks", p.icon, order);
+          else if (item.details.find((entry) => entry.label === "Status")?.value === "not_run") {
+            const check = item.summary?.trim();
+            const named = check && !/^verification-\d+$/.test(check);
+            const label = named ? `Check not run: ${check}` : "Check not run";
+            const detail = item.details.find(entry => entry.label === "Detail")?.value.trim();
+            const reason = item.details.find(entry => entry.label === "Reason Code")?.value;
+            const why = detail || (reason && reason !== "other" ? reason.replaceAll("_", " ") : null);
+            add(why ? `${label} — ${why}` : label, p.icon, order);
+          } else add("Ran checks", p.icon, order);
           continue;
         }
         if (item.surface === "provider_activity" && item.eventType === "model.route.changed") {
