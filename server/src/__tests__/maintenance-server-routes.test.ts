@@ -483,9 +483,6 @@ describeDatabase("assembled maintenance server production wiring", () => {
         await server.drain();
         await reserved`select pg_advisory_unlock(913701)`; reserved.release(); reserved = undefined;
         const issue = await pendingIssue;
-        // api() freezes the child clock after the response. Let coalesced
-        // post-commit notifications reconcile before measuring quiet drain;
-        // their existing deadlines cannot fire while that clock is frozen.
         await settleClock(server);
         expect(providerRequests).toEqual([]);
         const [waiting] = await fixture.$client`select eo.company_id, eo.is_terminal, eo.last_resolved_at from external_objects eo
