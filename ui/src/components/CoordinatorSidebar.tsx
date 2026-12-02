@@ -21,7 +21,7 @@ import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { Kbd } from "./Kbd";
 import { HotkeyTooltip } from "./HotkeyTooltip";
 import { commandMenuKeys, navShortcutKeys, NEW_SESSION_ARIA_SHORTCUT, newSessionKeys, type NavShortcutId } from "@/lib/nav-shortcuts";
-import { SidebarCollapseToggle, openCommandMenu } from "./SidebarRail";
+import { openCommandMenu } from "./SidebarRail";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { useRetroPendingCount } from "./RetrosNavItem";
 import { RecentTaskNavItem, recentTaskPathRef } from "./RecentTaskNavItem";
@@ -207,7 +207,6 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     <div className="design-sidebar-brand">
       <SidebarCompanyMenu showChevron={false} />
       <HotkeyTooltip label="Search tasks, agents, projects" keys={commandMenuKeys()}><Button variant="ghost" size="icon-sm" className="design-sidebar-search" aria-label="Global search" onClick={openCommandMenu}><Search aria-hidden /></Button></HotkeyTooltip>
-      <SidebarCollapseToggle className="design-sidebar-search" />
     </div>
     <nav className="design-sidebar-navigation" aria-label="Workspace navigation">
       <div className="design-sidebar-primary">
