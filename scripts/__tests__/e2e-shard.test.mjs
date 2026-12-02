@@ -20,6 +20,7 @@ import {
   resolveEffectiveParallelSpeedup,
   resolveSerialSlowdown,
   selectE2eShard,
+  selectE2eSpecsForPlan,
 } from "../e2e-shard.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -36,8 +37,10 @@ const SHARD_COUNT = JSON.parse(readFileSync(ciTaskMatrixPath, "utf8")).e2e_shard
 const TARGET_AWS_SHARD_COUNT = 16;
 const TARGET_HOSTED_SHARD_COUNT = 4;
 
-function runShard(args) {
-  const result = spawnSync(process.execPath, [script, ...args], { cwd: repoRoot, encoding: "utf8" });
+function runShard(args, ciPlan = "") {
+  const result = spawnSync(process.execPath, [script, ...args], {
+    cwd: repoRoot, encoding: "utf8", env: { ...process.env, CI_PLAN: ciPlan },
+  });
   assert.equal(result.status, 0, `expected success for ${args.join(" ")}: ${result.stderr}`);
   return result.stdout.trim().split(/\s+/).filter(Boolean);
 }
@@ -130,6 +133,84 @@ test("the e2e shards form a complete, non-overlapping partition", () => {
   for (const shard of shards) {
     assert.ok(shard.length > 0, "no shard may be empty — Playwright fails a run with no matching specs");
   }
+});
+
+const planHead = "a".repeat(40);
+const scopedPlan = (changed, overrides = {}) => JSON.stringify({
+  version: 1, mode: "enabled", forceReason: null, changed,
+  diff: { head: planHead }, ...overrides,
+});
+
+test("release onboarding is omitted for unrelated changes without removing other browser specs", () => {
+  const files = listE2eSpecs();
+  const ordinary = files.filter(file => file !== "tests/e2e/release-onboarding.spec.ts");
+  for (const changed of [
+    ["ui/src/pages/Costs.tsx"],
+    ["ui/src/lib/onboarding-route.test.ts", "server/src/__tests__/onboarding-chat-route.test.ts"],
+    ["ui/src/pages/Approvals.tsx", "doc/testing/onboarding-first-chat-test-drive.md"],
+  ]) {
+    assert.deepEqual(selectE2eSpecsForPlan(files, scopedPlan(changed), planHead), ordinary);
+  }
+});
+
+test("release onboarding is retained for its flow, shared dependencies, and smoke fixtures", () => {
+  const files = listE2eSpecs();
+  for (const file of [
+    "ui/src/components/OnboardingWizard.tsx", "ui/src/components/onboarding/FooterNav.tsx",
+    "ui/src/lib/onboarding-route.ts", "ui/src/pages/AgentChat.tsx", "ui/src/pages/IssueDetail.tsx",
+    "ui/src/components/ui/button.tsx", "ui/src/api/agents.ts", "ui/src/context/CompanyContext.tsx",
+    "ui/src/index.css", "ui/src/pages/IssueDetail/history.ts",
+    "ui/src/components/task-chat/TaskChatComposer.tsx",
+    "ui/src/lib/new-agent-runtime-config.ts", "ui/src/components/ai-connections/AiConnectionField.tsx",
+    "ui/src/hooks/useAgentChatEnabled.ts", "ui/src/lib/recent-agent-chats.ts",
+    "server/src/routes/agents.ts", "server/src/services/onboarding-chat.ts",
+    "server/src/services/costs.ts",
+    "server/src/services/ai-api-key-test.ts", "server/src/services/agent-conversations.ts",
+    "packages/shared/src/question-set.ts", "packages/db/src/schema/agents.ts",
+    "tests/release-smoke/onboarding-scenario.ts", "tests/e2e/release-onboarding.spec.ts",
+    "tests/e2e/start-e2e-server.ts", "tests/e2e/fixtures/ai-connection-provider.mjs",
+  ]) {
+    assert.deepEqual(selectE2eSpecsForPlan(files, scopedPlan([file]), planHead), files, file);
+  }
+  for (const changed of [
+    ["ui/src/components/OnboardingWizard.tsx", "ui/src/components/SetupWizard.tsx"],
+    ["ui/src/pages/Costs.tsx", "ui/src/lib/new-agent-runtime-config.ts"],
+    ["ui/src/pages/Approvals.tsx", "ui/src/components/task-chat/TaskChatComposer.tsx"],
+  ]) assert.deepEqual(selectE2eSpecsForPlan(files, scopedPlan(changed), planHead), files);
+});
+
+test("release onboarding remains in full, unavailable, malformed, or stale plans", () => {
+  const files = listE2eSpecs();
+  for (const serialized of [
+    undefined, "", "{", "null", "[]", "{}",
+    scopedPlan([]), scopedPlan([null]), scopedPlan(["../outside.ts"]),
+    scopedPlan(["ui/src/pages/Costs.tsx"], { mode: "invalid" }),
+    scopedPlan(["ui/src/pages/Costs.tsx"], { mode: "shadow" }),
+    scopedPlan(["ui/src/pages/Costs.tsx"], { diff: null }),
+    scopedPlan(["ui/src/pages/Costs.tsx"], { version: 2 }),
+    scopedPlan(["ui/src/pages/Costs.tsx"], { mode: "full" }),
+    scopedPlan(["ui/src/pages/Costs.tsx"], { forceReason: "Diff unavailable" }),
+    scopedPlan(["ui/src/pages/Costs.tsx"], { diff: { head: "b".repeat(40) } }),
+  ]) {
+    assert.deepEqual(selectE2eSpecsForPlan(files, serialized, planHead), files);
+  }
+});
+
+test("conditional onboarding selection keeps an exact CLI shard partition", () => {
+  const result = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" });
+  assert.equal(result.status, 0);
+  const serialized = scopedPlan(["ui/src/pages/Costs.tsx"], { diff: { head: result.stdout.trim() } });
+  const expected = listE2eSpecs().filter(file => file !== "tests/e2e/release-onboarding.spec.ts");
+  const shards = Array.from({ length: TARGET_HOSTED_SHARD_COUNT }, (_, index) =>
+    runShard(["--shard-index", String(index), "--shard-count", String(TARGET_HOSTED_SHARD_COUNT)], serialized));
+  assert.deepEqual(shards.flat().sort(), expected);
+  assert.ok(shards.every(shard => shard.length > 0));
+});
+
+test("the PR browser step passes the trusted change plan to shard selection", () => {
+  const block = readWorkflowJobs(readTrustedPrWorkflow()).get("e2e_shards");
+  const step = block.split("      - name: Run e2e tests\n")[1].split("      - name:")[0];
+  assert.match(step, /CI_PLAN: \$\{\{ needs\.gate\.outputs\.plan \}\}/);
 });
 
 test("the ignored spec list matches playwright.config.ts testIgnore", () => {
