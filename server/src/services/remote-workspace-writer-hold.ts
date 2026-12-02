@@ -1,4 +1,4 @@
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { environmentLeases, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
   workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
@@ -183,6 +183,18 @@ export async function failedRunWorkspaceHoldRefusesStart(tx: Db, run: {
   const authority = row ? readRemoteWorkspaceAuthority(row.metadata as Record<string, unknown> | null) : null;
   if (!authority) return false;
   return remoteWorkspaceHoldRefusesStart(await readRemoteWorkspaceWriterHold(tx, { companyId: run.companyId, authority, runId: run.id }), now);
+}
+
+export async function agentTaskWorkspaceHoldRefusesStart(tx: Db, input: {
+  companyId: string; issueId: string; agentId: string;
+}, now = Date.now()): Promise<boolean> {
+  const [latest] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, errorCode: heartbeatRuns.errorCode,
+    error: heartbeatRuns.error, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`))
+    .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  if (!latest) return false;
+  return failedRunWorkspaceHoldRefusesStart(tx, { ...latest, issueId: input.issueId }, now);
 }
 
 /**
