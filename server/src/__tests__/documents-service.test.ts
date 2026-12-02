@@ -1,6 +1,10 @@
+import express, { type Request } from "express";
+import request from "supertest";
+import { asc, eq } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
+  activityLog,
   agents,
   companies,
   createDb,
@@ -15,6 +19,8 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { errorHandler } from "../middleware/error-handler.js";
+import { wikiRoutes } from "../routes/wiki.js";
 import { documentService } from "../services/documents.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -38,6 +44,7 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(activityLog);
     await db.delete(documentRevisions);
     await db.delete(issueDocuments);
     await db.delete(documents);
@@ -65,7 +72,7 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
     await db.insert(issues).values({
       id: issueId,
       companyId,
-      identifier: "PAP-1600",
+      identifier: `T${companyId.slice(0, 6)}-1600`,
       title: "System document filtering",
       description: "Validate document filtering",
       status: "in_progress",
@@ -293,5 +300,98 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
       body: "# Agent replacement plan",
       lockedAt: null,
     }));
+  });
+
+  function wikiClient(actor: Request["actor"]) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = actor;
+      next();
+    });
+    app.use("/api", wikiRoutes(db));
+    app.use(errorHandler);
+    return request(app);
+  }
+
+  it("allows the note keeper and board to edit while enforcing company scope and revision checks", async () => {
+    const { companyId } = await createIssueWithDocuments();
+    const otherCompany = await createIssueWithDocuments();
+    const keeperId = randomUUID(), peerId = randomUUID(), outsiderId = randomUUID();
+    await db.insert(agents).values([
+      { id: keeperId, companyId, name: "Bach" },
+      { id: peerId, companyId, name: "Peer" },
+      { id: outsiderId, companyId: otherCompany.companyId, name: "Outsider" },
+    ]);
+    const path = `/api/companies/${companyId}/wiki`;
+    const agent = (agentId: string, scope = companyId) => wikiClient({ type: "agent", agentId, companyId: scope, source: "agent_key" });
+    const board = wikiClient({ type: "board", userId: "board-user", companyIds: [companyId], source: "session" });
+    const viewer = wikiClient({
+      type: "board", userId: "viewer", companyIds: [companyId], source: "session",
+      memberships: [{ companyId, status: "active", membershipRole: "viewer" }],
+    });
+    const keeper = agent(keeperId);
+    const peer = agent(peerId);
+    const outsider = agent(outsiderId, otherCompany.companyId);
+
+    await peer.post(path).send({ title: "Private draft", section: "agent_notes", keeperAgentId: keeperId }).expect(403);
+    await keeper.post(path).send({ title: "Wrong keeper", keeperAgentId: outsiderId }).expect(400);
+    const created = (await keeper.post(path).send({
+      title: "Runbook notes", section: "agent_notes", body: "# First draft",
+    }).expect(201)).body;
+    const notes = `${path}/${created.slug}`;
+    expect(created).toMatchObject({ slug: "runbook-notes", latestRevisionNumber: 1, keeper: { id: keeperId, name: "Bach" } });
+    await outsider.get(notes).expect(403);
+    await outsider.get(`/api/companies/${otherCompany.companyId}/wiki/${created.id}`).expect(404);
+    await peer.get(notes).expect(200).expect(({ body }) => expect(body.canWrite).toBe(false));
+    await viewer.get(notes).expect(200).expect(({ body }) => expect(body.canWrite).toBe(false));
+
+    const edit = { body: "# Release protocol", baseRevisionId: created.latestRevisionId };
+    await peer.patch(notes).send(edit).expect(403);
+    await viewer.patch(notes).send(edit).expect(403);
+    await peer.patch(`${notes}/move`).send({ parentPageId: null, sortOrder: 0 }).expect(403);
+    await peer.delete(notes).expect(403);
+    await keeper.patch(`${notes}/keeper`).send({ keeperAgentId: peerId }).expect(403);
+    const revised = (await keeper.patch(notes).send(edit).expect(200)).body;
+    await board.patch(notes).send(edit).expect(409);
+    const updated = (await board.patch(notes).send({ title: "Release notes", baseRevisionId: revised.latestRevisionId }).expect(200)).body;
+    expect(updated).toMatchObject({ latestRevisionNumber: 3, body: edit.body, updatedByUserId: "board-user" });
+    await peer.get(path).query({ q: "release protocol" }).expect(200)
+      .expect(({ body }) => expect(body).toMatchObject([{ id: created.id }]));
+    const revisions = () => db.select().from(documentRevisions)
+      .where(eq(documentRevisions.documentId, created.documentId)).orderBy(asc(documentRevisions.revisionNumber));
+    expect(await revisions()).toMatchObject([
+      { title: "Runbook notes", body: "# First draft", createdByAgentId: keeperId },
+      { title: "Runbook notes", body: edit.body, createdByAgentId: keeperId },
+      { title: "Release notes", body: edit.body, createdByUserId: "board-user" },
+    ]);
+    await db.update(documents).set({ lockedAt: new Date() }).where(eq(documents.id, created.documentId));
+    await board.patch(notes).send({ body: "Locked", baseRevisionId: updated.latestRevisionId }).expect(409);
+    await board.delete(notes).expect(204);
+    await keeper.get(notes).expect(404);
+    expect(await revisions()).toHaveLength(3);
+    expect((await db.select().from(activityLog).where(eq(activityLog.entityId, created.id))).map((row) => row.action))
+      .toEqual(expect.arrayContaining(["wiki_page.created", "wiki_page.updated", "wiki_page.archived"]));
+  });
+
+  it("moves pages in sibling order and rejects cross-company, cross-section and cyclic parents", async () => {
+    const { companyId } = await createIssueWithDocuments();
+    const otherCompany = await createIssueWithDocuments();
+    const board = wikiClient({ type: "board", userId: "board-user", source: "local_implicit" });
+    const path = `/api/companies/${companyId}/wiki`;
+    const parent = (await board.post(path).send({ title: "Operations" }).expect(201)).body;
+    const child = (await board.post(path).send({ title: "Operations", parentPageId: parent.id }).expect(201)).body;
+    const sibling = (await board.post(path).send({ title: "Growth" }).expect(201)).body;
+    const foreign = (await board.post(`/api/companies/${otherCompany.companyId}/wiki`).send({ title: "Private" }).expect(201)).body;
+    expect(child.slug).toBe("operations-2");
+    await board.post(path).send({ title: "Notes", section: "agent_notes", parentPageId: parent.id }).expect(400);
+    await board.post(path).send({ title: "Other", parentPageId: foreign.id }).expect(400);
+    await board.patch(`${path}/${parent.id}/move`).send({ parentPageId: child.id, sortOrder: 0 }).expect(400);
+    await board.delete(`${path}/${parent.id}`).expect(409);
+    await board.patch(`${path}/${child.id}/move`).send({ parentPageId: null, sortOrder: 1 }).expect(200);
+    await board.get(path).expect(200).expect(({ body }) => {
+      expect(body.map((item: { id: string; parentPageId: string | null }) => [item.id, item.parentPageId]))
+        .toEqual([[parent.id, null], [child.id, null], [sibling.id, null]]);
+    });
   });
 });

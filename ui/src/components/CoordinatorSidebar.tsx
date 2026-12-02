@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Inbox, Boxes, ChartNoAxesColumn, CircleCheck, Compass, Folder, History, House, MessageCircle, MessagesSquare, MoreHorizontal, Network, Plus, Repeat, RotateCcw, Search, Settings, ShieldCheck, SquarePen, Unplug, UsersRound, type LucideIcon } from "lucide-react";
+import { Inbox, BookOpen, Boxes, ChartNoAxesColumn, CircleCheck, Compass, Folder, History, House, MessageCircle, MessagesSquare, MoreHorizontal, Network, Plus, Repeat, RotateCcw, Search, Settings, ShieldCheck, SquarePen, Unplug, UsersRound, type LucideIcon } from "lucide-react";
 import type { Agent, IssueSummary, Project } from "@paperclipai/shared";
 import { useApprovalQueue } from "@/hooks/useApprovalQueue";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
@@ -225,6 +225,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
           <SidebarNavItem className="design-sidebar-item" to="/chats" label="Agents" shortcut={navShortcutKeys("chats")} icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" />
           <SidebarNavItem className="design-sidebar-item" to="/sessions" label="Sessions" shortcut={navShortcutKeys("sessions")} icon={MessagesSquare} />
           {showResponsibilities ? <SidebarNavItem className="design-sidebar-item" to="/responsibilities" label="Responsibilities" icon={Compass} /> : null}
+          <SidebarNavItem className="design-sidebar-item" to="/wiki" label="Wiki" icon={BookOpen} />
           <SidebarNavItem className="design-sidebar-item" to="/overview" label="Overview" shortcut={navShortcutKeys("overview")} icon={ChartNoAxesColumn} />
           {orderedPins.length > 0 && <PinnedNavigationList key={`${companyId}:${userId}`} items={orderedPins} userId={userId} onReorder={pinnedNavigation.reorder} onUnpin={pinnedNavigation.toggle} />}
         </div>
