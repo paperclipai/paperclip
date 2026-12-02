@@ -1,4 +1,4 @@
-// Generated from acpx-profiles.json and cursor-distributions.json. Do not edit.
+// Generated from acpx-profiles.json, cursor-distributions.json and antigravity-distributions.json. Do not edit.
 export const QUALIFIED_ACPX_VERSION = "0.22.0" as const;
 export const ACPX_DRIVER_KIND = "acpx_runtime" as const;
 export const ACPX_DRIVER_PROTOCOL_VERSION = 1 as const;
@@ -9,13 +9,12 @@ export const QUALIFIED_ACPX_PROFILE_DATA = {
     "protocolVersion": 1,
     "acpxVersion": "0.22.0",
     "agent": "antigravity",
-    "agentProfileVersion": 1,
-    "agentServerPackage": "native:antigravity-acp",
-    "agentServerVersion": "1.4.3",
-    "agentRuntimePackage": "native:antigravity-localharness",
-    "agentRuntimeVersion": "1.4.3",
-    "commandDigest": "sha256:acf5f574b6b9ec4388ff9d081890caa330e66bf1ae3fe3b08e7f0fb0e851b9ce",
-    "qualificationStatus": "pending",
+    "agentProfileVersion": 3,
+    "agentServerPackage": "native:antigravity-cli",
+    "agentServerVersion": "1.5.19",
+    "agentRuntimePackage": null,
+    "agentRuntimeVersion": null,
+    "commandDigest": "sha256:7dd51fb0646187701141c5e1a2ddd6296518e5799117e59b5ad2227e64e8394d",
     "permissionPolicy": "interactive"
   },
   "grok": {
@@ -79,7 +78,7 @@ export const QUALIFIED_ACPX_PROFILE_DATA = {
     "agentServerPackage": "@agentclientprotocol/claude-agent-acp",
     "agentServerVersion": "0.73.0",
     "agentRuntimePackage": "@anthropic-ai/claude-agent-sdk",
-    "agentRuntimeVersion": "0.3.286",
+    "agentRuntimeVersion": "0.3.328",
     "commandDigest": "sha256:9d73d1f0f121fb96cc8badb28c22d5bff02d8582eb2e40360a81c189e1b9422a",
     "permissionPolicy": "interactive"
   },
@@ -92,7 +91,7 @@ export const QUALIFIED_ACPX_PROFILE_DATA = {
     "agentServerPackage": "@agentclientprotocol/codex-acp",
     "agentServerVersion": "1.6.2",
     "agentRuntimePackage": "@openai/codex",
-    "agentRuntimeVersion": "0.160.0",
+    "agentRuntimeVersion": "0.170.0",
     "commandDigest": "sha256:443491f4e814501a5dc47347e4510e84faeec9c9382e2d4e53bfe69386d5aabc",
     "permissionPolicy": "interactive"
   },
@@ -129,10 +128,35 @@ export const CURSOR_DISTRIBUTION_PINS = {
   }
 } as const;
 
+export const ANTIGRAVITY_RUNTIME_VERSION = "1.5.19" as const;
+
 export const ANTIGRAVITY_DISTRIBUTION_PINS = {
   "darwin-arm64": {
-    "closureSha256": "044792d793e203bc8b4524a418f1816c4d34db67bb41fa4bae5947a050c49b4a",
-    "executable": "agy_acp_server.par",
-    "args": []
+    "closureSha256": "83d5143264b2f6e944eae9dda9dbdb489e2a7805b2c5246990bf4756e0f6502c",
+    "executable": "agy",
+    "args": [
+      "acp"
+    ]
+  },
+  "darwin-x64": {
+    "closureSha256": "4d9bca68a74eefbea4aa2545eb50b36afbd5c5b81d9f1278388611f89ec0a0ca",
+    "executable": "agy",
+    "args": [
+      "acp"
+    ]
+  },
+  "linux-x64": {
+    "closureSha256": "8af424d013ce999900951e707888199ad63f4681ef8c5a5cd4ccae43ba60bfe6",
+    "executable": "agy",
+    "args": [
+      "acp"
+    ]
+  },
+  "linux-arm64": {
+    "closureSha256": "abbc84893dde911e12878bb611f9e068796686259efcaf9a2bd2e312a4626c8e",
+    "executable": "agy",
+    "args": [
+      "acp"
+    ]
   }
 } as const;

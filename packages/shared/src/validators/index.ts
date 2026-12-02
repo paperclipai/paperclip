@@ -409,6 +409,7 @@ export {
 
 export {
   createDocumentAnnotationCommentSchema,
+  documentAnnotationCommentReactionSchema,
   createDocumentAnnotationThreadSchema,
   documentAnnotationAnchorConfidenceSchema,
   documentAnnotationAnchorSelectorSchema,
@@ -423,6 +424,7 @@ export {
 } from "./document-annotation.js";
 
 export {
+  MAX_ISSUE_KV_LABELS,
   createIssueSchema,
   issueSummariesQuerySchema,
   issueChatBootstrapQuerySchema,
@@ -464,6 +466,7 @@ export {
   issueCommentMetadataSectionSchema,
   issueCommentMetadataSchema,
   addIssueCommentSchema,
+  addIssueSwarmCommentSchema,
   sendChatMessageSchema,
   markIssueReadSchema,
   issueThreadInteractionStatusSchema,
@@ -517,6 +520,7 @@ export {
   createIssueAttachmentMetadataSchema,
   issueDocumentFormatSchema,
   issueDocumentKeySchema,
+  issueDocumentBatchQuerySchema,
   upsertIssueDocumentSchema,
   restoreIssueDocumentRevisionSchema,
   upsertIssueWatchdogSchema,
@@ -649,6 +653,37 @@ export {
 } from "./goal.js";
 
 export {
+  createResponsibilitySchema,
+  proposeResponsibilitySchema,
+  updateResponsibilitySchema,
+  linkResponsibilitySchema,
+  delegateResponsibilitySchema,
+  listResponsibilitiesQuerySchema,
+  createResponsibilityAreaSchema,
+  updateResponsibilityAreaSchema,
+  listResponsibilityAreasQuerySchema,
+  responsibilityLinkLookupQuerySchema,
+  fileResponsibilityItemsSchema,
+  unfileResponsibilityItemsSchema,
+  deleteResponsibilityQuerySchema,
+  deleteResponsibilityAreaQuerySchema,
+  RESPONSIBILITY_FILE_ITEM_KINDS,
+  type ResponsibilityFileItemKind,
+  type FileResponsibilityItems,
+  type UnfileResponsibilityItems,
+  type CreateResponsibilityArea,
+  type UpdateResponsibilityArea,
+  type ListResponsibilityAreasQuery,
+  type ResponsibilityLinkLookupQuery,
+  type CreateResponsibility,
+  type ProposeResponsibility,
+  type UpdateResponsibility,
+  type LinkResponsibility,
+  type DelegateResponsibility,
+  type ListResponsibilitiesQuery,
+} from "./responsibility.js";
+
+export {
   applyOnboardingSeedSchema,
   type ApplyOnboardingSeed,
 } from "./onboarding-seed.js";
@@ -676,6 +711,10 @@ export {
 } from "./attention.js";
 
 export {
+  ENV_VAR_NAME_RE,
+  looksLikeCredentialToken,
+  SECRET_SHAPED_ENV_NAME_ERROR,
+  SECRET_SHAPED_ACCESS_ALIAS_ERROR,
   envBindingPlainSchema,
   envBindingSecretRefSchema,
   envBindingUserSecretRefSchema,
@@ -775,6 +814,7 @@ export {
   currentUserProfileSchema,
   authSessionSchema,
   browserTracingConfigSchema,
+  browserAnalyticsConfigSchema,
   updateCurrentUserProfileSchema,
   updateCompanyMemberSchema,
   updateCompanyMemberWithPermissionsSchema,
@@ -797,6 +837,7 @@ export {
   type CurrentUserProfile,
   type AuthSession,
   type BrowserTracingConfig,
+  type BrowserAnalyticsConfig,
   type UpdateCurrentUserProfile,
   type UpdateCompanyMember,
   type UpdateCompanyMemberWithPermissions,
@@ -906,6 +947,8 @@ export {
   connectionTokenSubjectSchema,
   startConnectionAuthorizationSchema,
   createConnectionGrantDelegationSchema,
+  replaceDedicatedAccountAgentsSchema,
+  DEDICATED_ACCOUNT_SHARE_LIMIT,
   replaceConnectionGrantMembersSchema,
   createToolTrustRuleFromActionRequestSchema,
   revokeToolTrustRuleSchema,
@@ -919,6 +962,15 @@ export {
   genericMcpOAuthClientSchema,
   type GenericMcpAuthMode,
   type GenericMcpOAuthClient,
+  MACHINE_SIGN_IN_METHODS,
+  machineSignInMethodSchema,
+  createMachineSignInSchema,
+  testMachineSignInSchema,
+  rotateMachineSignInSchema,
+  type MachineSignInMethod,
+  type CreateMachineSignIn,
+  type TestMachineSignIn,
+  type RotateMachineSignIn,
   reconnectToolAppSchema,
   finishToolAppSchema,
   finalizeOAuthAccessSchema,
@@ -989,6 +1041,7 @@ export {
   type UpsertToolCatalogEntry,
   type ConnectionTokenRequestInput,
   type CreateConnectionGrantDelegation,
+  type ReplaceDedicatedAccountAgents,
   type ReplaceConnectionGrantMembersInput,
   type ToolPolicyTestRequestInput,
   type CreateToolTrustRuleFromActionRequest,

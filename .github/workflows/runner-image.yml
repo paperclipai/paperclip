@@ -40,6 +40,7 @@ on:
       - patches/**
       - packages/paperclip-runner/**
       - packages/paperclip-eval-kernel/**
+      - packages/shared/src/antigravity-models.generated.ts
       - packages/shared/src/provider-failure.generated.ts
       - scripts/create-provider-pack-archive.mjs
       - scripts/link-plugin-dev-sdk.mjs
@@ -50,9 +51,11 @@ on:
       - scripts/standard-image-contract.mjs
       - docker/runner-image/**
   workflow_dispatch:
+  schedule:
+    - cron: "23 6 * * 3"
 
 # Least privilege: nothing at the workflow level. Only the publish job, which
-# runs no build, can write to the registry or sign.
+# runs no build, can write images to the registry or sign.
 permissions: {}
 
 # A newer push to a pull request replaces its older run. A master run has a
@@ -64,13 +67,14 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/paperclipai/paperclip-runner
+  BUILD_CACHE: ghcr.io/paperclipai/paperclip-runner-buildcache
 
 jobs:
   identity:
     name: Resolve the Runner image identity
     # A fork's own pushes do not run this workflow. Pull requests and manual
     # runs are not affected.
-    if: github.event_name != 'push' || (github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064')
+    if: (github.event_name != 'push' && github.event_name != 'schedule') || (github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -92,7 +96,7 @@ jobs:
           version: 9.15.4
           run_install: false
 
-      # No dependency cache: a restored cache must not reach a published image.
+      # No dependency cache: the Actions cache must not reach a published image.
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
@@ -209,7 +213,7 @@ jobs:
   # Multi-arch by native runner, not QEMU, as in docker.yml. GitHub-hosted
   # runners: the protected release fleets admit only docker.yml on master.
   #
-  # These legs cannot write to the registry on any event, and they read and
+  # These legs cannot write to the registry on any event, and they
   # write no registry build cache. The install runs dependency lifecycle
   # scripts; the only token in the job can read packages, and only the lookup
   # step receives it.
@@ -283,10 +287,30 @@ jobs:
         if: steps.published.outputs.exists != 'true'
         run: |
           set -euo pipefail
-          sudo apt-get clean || true
-          sudo rm -rf /usr/share/dotnet /usr/share/swift /usr/local/lib/android /usr/local/share/boost \
-            /usr/local/share/powershell /opt/ghc /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache/PyPy /opt/hostedtoolcache/Ruby || true
-          docker system prune -af || true
+          avail_kb="$(df -Pk / | awk 'NR==2 {print $4}')"
+          if [ "${avail_kb:-0}" -ge 52428800 ]; then
+            echo "Root filesystem already has >= 50 GiB free; skipping cleanup."
+            df -h
+            exit 0
+          fi
+          pids=()
+          (sudo apt-get clean || true) & pids+=("$!")
+          (docker system prune -af || true) & pids+=("$!")
+          for dir in \
+            /usr/share/dotnet \
+            /usr/share/swift \
+            /usr/local/lib/android \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /opt/hostedtoolcache/PyPy \
+            /opt/hostedtoolcache/Ruby; do
+            (sudo rm -rf "$dir" || true) & pids+=("$!")
+          done
+          for pid in "${pids[@]}"; do
+            wait "$pid" || true
+          done
           df -h
 
       - name: Set up Docker Buildx
@@ -317,6 +341,8 @@ jobs:
         timeout-minutes: 30
         run: |
           set -euo pipefail
+          cache=(--cache-from "type=registry,ref=$BUILD_CACHE:$ARCH")
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then cache=(--no-cache); fi
           for variant in full slim; do
             target=runner-artifacts
             if [ "$variant" = slim ]; then target=runner-artifacts-slim; fi
@@ -328,7 +354,9 @@ jobs:
               --provenance=false --sbom=false \
               --output "type=oci,dest=$RUNNER_TEMP/runner-image/$variant.oci.tar" \
               --metadata-file "$RUNNER_TEMP/runner-image/$variant.metadata.json" \
+              "${cache[@]}" \
               .
+            cache=()
           done
 
       # The trees the checks below read are the layers of those archives,
@@ -340,10 +368,17 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
+          pids=()
           for variant in full slim; do
             node scripts/runner-image-oci.mjs unpack "$RUNNER_TEMP/runner-image/$variant.oci.tar" \
-              --out "$RUNNER_TEMP/runner-image/$variant"
+              --out "$RUNNER_TEMP/runner-image/$variant" &
+            pids+=("$!")
           done
+          status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=1
+          done
+          exit "$status"
 
       # Against each unpacked tree, bound to this run: the digest the identity
       # job resolved, this commit and this leg's architecture. Checks every
@@ -357,13 +392,20 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
+          pids=()
           for variant in full slim; do
             node scripts/runner-image-layout.mjs check "$RUNNER_TEMP/runner-image/$variant" \
               --variant "$variant" \
               --expect-inputs-digest "$DIGEST" \
               --expect-source-revision "$GITHUB_SHA" \
-              --expect-architecture "$ARCH"
+              --expect-architecture "$ARCH" &
+            pids+=("$!")
           done
+          status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=1
+          done
+          exit "$status"
 
       # The full image must be the slim image's layers, as the same blobs,
       # then the transport layers, with nothing else in them. No file may be
@@ -382,16 +424,23 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       # On the slim tree: the daemon is in a layer both variants share, so
-      # one run covers both, and the slim tree is the smaller one to load.
-      # This command has one export, a few small files.
+      # one run covers both. Stage only the daemon binary for the smoke context
+      # (Dockerfile.smoke copies only /paperclip-runnerd) so BuildKit does not
+      # stream the ~1.5 GB provider pack. This command has one export, a few
+      # small files.
       - name: Run the daemon on every consumer base image
         if: steps.published.outputs.exists != 'true'
         timeout-minutes: 20
         run: |
+          set -euo pipefail
+          smoke_context="$RUNNER_TEMP/runner-image/smoke-context"
+          rm -rf "$smoke_context"
+          mkdir -p "$smoke_context"
+          cp -p "$RUNNER_TEMP/runner-image/slim/paperclip-runnerd" "$smoke_context/paperclip-runnerd"
           docker buildx build \
             --file docker/runner-image/Dockerfile.smoke \
             --platform "$PLATFORM" \
-            --build-context "runner-artifacts=$RUNNER_TEMP/runner-image/slim" \
+            --build-context "runner-artifacts=$smoke_context" \
             --output "type=local,dest=$RUNNER_TEMP/runner-image/smoke" \
             docker/runner-image
           ls -l "$RUNNER_TEMP/runner-image/smoke"
@@ -665,3 +714,59 @@ jobs:
       - name: Report images another run published first
         if: steps.early.outputs.exists == 'true' || steps.prepush.outputs.exists == 'true' || steps.gate.outputs.state == 'published'
         run: echo "\`$IMAGE:inputs-$DIGEST\` and its slim variant already exist. Another run published first; this run published nothing." >> "$GITHUB_STEP_SUMMARY"
+
+  cache:
+    name: Write the build cache (${{ matrix.arch }})
+    needs: [identity, publish]
+    if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master' && needs.identity.outputs.lock == 'current' && needs.identity.outputs.exists != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: runner-image-buildcache-${{ matrix.arch }}
+      cancel-in-progress: false
+    env:
+      ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
+        with:
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+
+      - name: Build the cached stages and write the cache
+        timeout-minutes: 20
+        run: |
+          docker buildx build \
+            --target runner-artifacts-runnerd \
+            --platform "$PLATFORM" \
+            --cache-from "type=registry,ref=$BUILD_CACHE:$ARCH" \
+            --cache-to "type=registry,ref=$BUILD_CACHE:$ARCH,mode=max" \
+            --output type=cacheonly \
+            .

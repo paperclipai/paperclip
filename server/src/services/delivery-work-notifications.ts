@@ -19,6 +19,7 @@ export const DELIVERY_QUEUES = {
   strandedAgentStatus: "stranded-agent-status",
   activeRunSilence: "active-run-silence",
   deferredExecutionReceipts: "deferred-execution-receipts",
+  nativeProviderTurnWaits: "native-provider-turn-waits",
   taskRetryReceiptSettlement: "task-retry-receipt-settlement",
   nativeStatusWakeIntents: "native-status-wake-intents",
   orphanBlockers: "orphan-blockers",
@@ -31,6 +32,7 @@ export const DELIVERY_QUEUES = {
   scheduledRetryDispatch: "scheduled-retry-dispatch",
   queuedRunDispatch: "queued-run-dispatch",
   runStartHandover: "run-start-handover",
+  reattachPhase: "reattach-phase",
   statusCardEvaluation: "status-card-evaluation",
   runEvidenceMigration: "run-evidence-migration",
   providerTraceRetention: "provider-trace-retention",
@@ -77,6 +79,9 @@ export const DELIVERY_QUEUES = {
 
   decisionArchiveDelivery: "decision-archive-delivery",
   toolConnectionHealth: "tool-connection-health",
+  toolConnectionContentDeletion: "tool-connection-content-deletion",
+  googlePendingRevocation: "google-pending-revocation",
+  googleTechnicalInformation: "google-technical-information",
   toolReviewProjection: "tool-review-projection",
   toolReviewInterruption: "tool-review-interruption",
   toolReviewRecovery: "tool-review-recovery",
@@ -133,6 +138,7 @@ export const DELIVERY_QUEUES = {
   museMaintenance: "muse-maintenance",
   mergedPullRequestConfirmations: "merged-pull-request-confirmations",
   mcpEvents: "mcp-events",
+  mcpTasks: "mcp-tasks",
   dotEvents: "dot-events",
   grokDispatch: "grok-dispatch",
   skillSourceSync: "skill-source-sync",
@@ -159,6 +165,9 @@ export const DELIVERY_QUEUES = {
   caseHandoffs: "case-handoffs",
   nativeHarnessBackupExpiration: "native-harness-backup-expiration",
   nativeCheckpointExpiration: "native-checkpoint-expiration",
+  claimLeaseExpiry: "claim-lease-expiry",
+  scheduledBoardPosts: "scheduled-board-posts",
+  managedChannelPools: "managed-channel-pools",
 } as const;
 export type DeliveryQueue = typeof DELIVERY_QUEUES[keyof typeof DELIVERY_QUEUES];
 
