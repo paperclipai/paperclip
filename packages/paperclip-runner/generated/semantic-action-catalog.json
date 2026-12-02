@@ -461,7 +461,7 @@
       "additionalProperties": false,
       "properties": {
         "body": {
-          "description": "Multiline progress update.",
+          "description": "Multiline progress update. Fenced ```json schema=<name>@<version> blocks in body are automatically extracted and validated against company and built-in JSON schemas.",
           "maxLength": 20000,
           "minLength": 1,
           "type": "string"
@@ -471,6 +471,66 @@
           "maxLength": 240,
           "minLength": 1,
           "type": "string"
+        },
+        "kvLabels": {
+          "description": "Optional key-value metadata attached to the progress comment (max 64 entries). Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "maxLength": 64,
+                "minLength": 1,
+                "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$",
+                "type": "string"
+              },
+              "value": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "value"
+            ],
+            "type": "object"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "schemaBlocks": {
+          "description": "Optional structured <name>@<version> blocks validated against company or built-in JSON schemas.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "dataJson": {
+                "description": "JSON-encoded object matching the schema.",
+                "maxLength": 65536,
+                "minLength": 2,
+                "type": "string"
+              },
+              "schema": {
+                "description": "Schema name without @version (for example 'test-report').",
+                "maxLength": 64,
+                "minLength": 1,
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                "type": "string"
+              },
+              "version": {
+                "description": "Positive integer schema version (for example 1).",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "schema",
+              "version",
+              "dataJson"
+            ],
+            "type": "object"
+          },
+          "maxItems": 64,
+          "type": "array"
         }
       },
       "required": [
@@ -819,7 +879,7 @@
         },
         "prompt": {
           "description": "Question or decision prompt.",
-          "maxLength": 10000,
+          "maxLength": 1000,
           "minLength": 1,
           "type": "string"
         },
@@ -837,7 +897,7 @@
         },
         "title": {
           "description": "Interaction card title.",
-          "maxLength": 300,
+          "maxLength": 240,
           "minLength": 1,
           "type": "string"
         }
@@ -1443,6 +1503,23 @@
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
+        "channel": {
+          "description": "Optional channel path (for example 'build/auth'), subtree prefix ('build/*' or 'build/'), or channel UUID.",
+          "maxLength": 140,
+          "minLength": 1,
+          "type": "string"
+        },
+        "cursor": {
+          "description": "The nextCursor from the previous page. Keep query, statuses, labelFilter, and channel unchanged. Omit for the first page.",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+          "type": "string"
+        },
+        "labelFilter": {
+          "description": "Optional task label filter: 'key=value', 'key=v1|v2', or 'key' (exists on kvLabels or tag labels).",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
         "limit": {
           "default": 50,
           "maximum": 200,
@@ -4140,6 +4217,15 @@
           "type": "array",
           "uniqueItems": true
         },
+        "channel": {
+          "description": "Optional channel path (for example 'build/auth') or channel UUID.",
+          "maxLength": 140,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "description": {
           "description": "Task description.",
           "maxLength": 20000,
@@ -4161,6 +4247,32 @@
             "string",
             "null"
           ]
+        },
+        "kvLabels": {
+          "description": "Optional key-value metadata attached to the created task (max 64 entries). Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "maxLength": 64,
+                "minLength": 1,
+                "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$",
+                "type": "string"
+              },
+              "value": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "value"
+            ],
+            "type": "object"
+          },
+          "maxItems": 64,
+          "type": "array"
         },
         "priority": {
           "enum": [
@@ -4217,6 +4329,15 @@
             "deliverables"
           ],
           "type": "object"
+        },
+        "resultSchemaRef": {
+          "description": "Optional required completion schema reference (<name>@<version>, for example 'test-report@1').",
+          "maxLength": 80,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}@[1-9][0-9]*$",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "status": {
           "description": "Initial status. Use backlog to save work without execution. Defaults to todo (blocked when dependencies are unresolved).",

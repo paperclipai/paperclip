@@ -144,9 +144,10 @@ describe("product analytics", () => {
       tracing_headers: ["acme.paperclip.app"],
       session_recording: { maskAllInputs: true, blockClass: "ph-no-capture" },
     });
-    // Replay masks text only inside customer content, secrets and editable content.
-    expect(options.session_recording?.maskTextSelector).toBe(".ph-mask, .ph-sensitive, .ph-no-capture, [contenteditable]:not([contenteditable=\"false\"])");
-    expect(options.session_recording).not.toHaveProperty("maskTextFn");
+    // Replay masks text only inside customer content, secrets, editable content
+    // and work content; maskTextFn shows work content when the page allows it.
+    expect(options.session_recording?.maskTextSelector).toBe(".ph-mask, .ph-sensitive, .ph-no-capture, [contenteditable]:not([contenteditable=\"false\"]), .ph-work-content");
+    expect(options.session_recording?.maskTextFn).toBeTypeOf("function");
     expect(options.session_recording?.maskAttributeFn).toBeTypeOf("function");
     expect(options).toMatchObject({ disable_surveys: true, disable_product_tours: true, disable_web_experiments: true, disable_conversations: true });
     expect(buildPostHogInitOptions({ ...config, replayEnabled: false }, "x").disable_session_recording).toBe(true);
@@ -193,5 +194,57 @@ describe("product analytics", () => {
     expect(out.timestamp).toBeInstanceOf(Date);
     expect(out.timestamp).toBe(timestamp);
     expect(out.properties.$current_url).toBe("https://a.paperclip.app/x");
+  });
+
+  it("registers cloud-trial-inference experiment super properties and $set_once cohort on identify", async () => {
+    const treatmentConfig: BrowserAnalyticsConfig = {
+      ...config,
+      cloudTrialInferenceEnabled: true,
+    };
+    setProductAnalyticsUser({ id: "user-9", email: "alex@example.com", name: "Alex" });
+    startProductAnalytics(treatmentConfig, { load, schedule });
+    scheduled!();
+    await flush();
+
+    expect(client.register).toHaveBeenCalledWith({
+      deployment_source: "cloud",
+      environment: "staging",
+      cloud_trial_inference_enabled: true,
+      "$feature/cloud-trial-inference": "treatment",
+    });
+    expect(client.identify).toHaveBeenCalledWith(
+      "user-9",
+      { email: "alex@example.com", name: "Alex" },
+      { cloud_trial_inference_cohort: "treatment" },
+    );
+  });
+
+  it("registers multi-variant onboarding-flow super properties and initial_onboarding_variant on identify", async () => {
+    const variantConfig = {
+      ...config,
+      cloudTrialInferenceEnabled: true,
+      onboardingVariant: "free_inference_1",
+    } as BrowserAnalyticsConfig;
+    setProductAnalyticsUser({ id: "user-10", email: "sam@example.com", name: "Sam" });
+    startProductAnalytics(variantConfig, { load, schedule });
+    scheduled!();
+    await flush();
+
+    expect(client.register).toHaveBeenCalledWith({
+      deployment_source: "cloud",
+      environment: "staging",
+      cloud_trial_inference_enabled: true,
+      "$feature/cloud-trial-inference": "treatment",
+      onboarding_variant: "free_inference_1",
+      "$feature/onboarding-flow": "free_inference_1",
+    });
+    expect(client.identify).toHaveBeenCalledWith(
+      "user-10",
+      { email: "sam@example.com", name: "Sam" },
+      {
+        cloud_trial_inference_cohort: "treatment",
+        initial_onboarding_variant: "free_inference_1",
+      },
+    );
   });
 });
