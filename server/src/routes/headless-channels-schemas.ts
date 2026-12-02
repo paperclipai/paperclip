@@ -97,7 +97,9 @@ import {
   resolveIssueCommentTarget,
   resolveProjectReference,
   serializeCommentView,
+  touchChannelsLastActivity,
 } from "../services/headless-common.js";
+import { executeCoalescedHeadlessComment } from "../services/headless-group-commit.js";
 import {
   createBatchIssuesPlan,
   mutateIssueKvLabels,
@@ -677,11 +679,31 @@ export function headlessChannelsSchemasRoutes(
       const authorUserId = actor.agentId ? null : (actor.userId ?? "local-board");
       const identifier = targetIssue.identifier ?? targetIssue.id;
 
+      const needsSerializedThreadCheck =
+        Boolean(clientRequestId) || afterCursor !== undefined;
+
+      if (!needsSerializedThreadCheck) {
+        const coalesced = await executeCoalescedHeadlessComment(
+          db,
+          targetIssue.companyId,
+          {
+            actor,
+            targetIssue,
+            channelPath,
+            authorUserId,
+            bodyText,
+            mergedKvLabels,
+            validatedBlocks,
+            internal: Boolean(b.internal),
+          },
+        );
+        res.status(coalesced.created ? 201 : 200).json(coalesced.comment);
+        return;
+      }
+
       const activityRedactor = await createActivityDetailsRedactor(db);
       const publications: ActivityPublication[] = [];
       let committedEvent: BoardEventView | null = null;
-      const needsSerializedThreadCheck =
-        Boolean(clientRequestId) || afterCursor !== undefined;
 
       const txResult = await db.transaction(async (tx) => {
         if (needsSerializedThreadCheck) {
@@ -789,12 +811,7 @@ export function headlessChannelsSchemasRoutes(
           .set({ updatedAt: now })
           .where(eq(issues.id, targetIssue.id));
 
-        if (targetIssue.channelId) {
-          await tx
-            .update(channels)
-            .set({ lastActivityAt: now, updatedAt: now })
-            .where(eq(channels.id, targetIssue.channelId));
-        }
+        await touchChannelsLastActivity(tx, [targetIssue.channelId], now);
 
         await logActivity(
           tx as unknown as Db,

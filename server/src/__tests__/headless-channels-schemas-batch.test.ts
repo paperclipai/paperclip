@@ -6,6 +6,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   agents,
   authUsers,
+  boardEvents,
+  channelAccessMembers,
+  channels,
   companies,
   companyMemberships,
   createDb,
@@ -1491,5 +1494,251 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
     ).rejects.toMatchObject({
       status: 409,
     });
+  });
+
+  it("11. coalesces concurrent channel posts and thread replies with gapless PAP-N identifiers, per-item error isolation, and debounced channel activity", async () => {
+    const app = express();
+    app.use(express.json());
+    app.use(
+      actorMiddleware(db, {
+        deploymentMode: "authenticated",
+        resolveSession: async (req) => {
+          const uid = req.header("x-test-user-id");
+          if (!uid) return null;
+          return {
+            session: { id: `sess-${uid}`, userId: uid },
+            user: { id: uid, name: uid, email: `${uid}@example.test` },
+          };
+        },
+      }),
+    );
+    app.use(
+      "/api",
+      headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }),
+    );
+    app.use(errorHandler);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "general" })
+      .expect(201);
+
+    const vaultRes = await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "vault", visibility: "private" })
+      .expect(201);
+
+    const sharedVaultRes = await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "shared-vault", visibility: "private" })
+      .expect(201);
+    await db.insert(channelAccessMembers).values({
+      companyId,
+      channelId: sharedVaultRes.body.id as string,
+      subjectType: "user",
+      subjectId: peerUserId,
+    });
+
+    const archivedRes = await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "legacy/archived" })
+      .expect(201);
+    await db
+      .update(channels)
+      .set({ archivedAt: new Date() })
+      .where(eq(channels.id, archivedRes.body.id as string));
+
+    const [lockedProj] = await db
+      .insert(projects)
+      .values({ companyId, name: "Secret Project", visibility: "private" })
+      .returning();
+
+    const postBurst = [
+      ...Array.from({ length: 5 }, (_, idx) =>
+        request(app)
+          .post(`/api/companies/${companyId}/channels/posts`)
+          .set("x-test-user-id", ownerUserId)
+          .send({ channel: "general", text: `General burst ${idx}` }),
+      ),
+      ...Array.from({ length: 3 }, (_, idx) =>
+        request(app)
+          .post(`/api/companies/${companyId}/channels/posts`)
+          .set("x-test-user-id", ownerUserId)
+          .send({
+            channel: "burst/auto-sub",
+            status: "todo",
+            title: `Burst task ${idx}`,
+            labels: { lane: "fast" },
+            tagLabels: ["burst-tag-b", "burst-tag-a"],
+          }),
+      ),
+      request(app)
+        .post(`/api/companies/${companyId}/channels/posts`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ channel: "vault", text: "Authorized private post" }),
+      request(app)
+        .post(`/api/companies/${companyId}/channels/posts`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          channel: "general",
+          text: "Idempotent sibling post",
+          idempotencyKey: "burst-idem-key-1",
+        }),
+      request(app)
+        .post(`/api/companies/${companyId}/channels/posts`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ channel: "shared-vault/sub", text: "Owner creates private child" }),
+      request(app)
+        .post(`/api/companies/${companyId}/channels/posts`)
+        .set("x-test-user-id", peerUserId)
+        .send({ channel: "shared-vault/sub", text: "Peer races on private child" }),
+      request(app)
+        .post(`/api/companies/${companyId}/channels/posts`)
+        .set("x-test-user-id", peerUserId)
+        .send({ channel: "vault", text: "Unauthorized private post" }),
+      request(app)
+        .post(`/api/companies/${companyId}/channels/posts`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ channel: "legacy/archived", text: "Post to archived channel" }),
+      request(app)
+        .post(`/api/companies/${companyId}/channels/posts`)
+        .set("x-test-user-id", peerUserId)
+        .send({
+          channel: "general",
+          text: "Post with inaccessible project",
+          projectId: lockedProj!.id,
+        }),
+      request(app)
+        .post(`/api/companies/${companyId}/channels/posts`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          channel: "general",
+          status: "todo",
+          title: "Unknown assignee task",
+          for: "missing-agent-handle",
+        }),
+    ];
+
+    const burstResponses = await Promise.all(postBurst);
+    const createdPosts = burstResponses.filter((r) => r.status === 201);
+    const rejectedPosts = burstResponses.filter((r) => r.status !== 201);
+
+    expect(createdPosts.length).toBeGreaterThanOrEqual(11);
+    expect(createdPosts.length + rejectedPosts.length).toBe(16);
+    for (const rej of rejectedPosts) {
+      expect(rej.status).toBe(404);
+    }
+
+    const [companyRow] = await db
+      .select({ issuePrefix: companies.issuePrefix, issueCounter: companies.issueCounter })
+      .from(companies)
+      .where(eq(companies.id, companyId));
+    const mintedNumbers = createdPosts
+      .map((r) => Number(String(r.body.identifier).split("-").pop()))
+      .sort((a, b) => a - b);
+
+    expect(mintedNumbers).toEqual(
+      Array.from({ length: createdPosts.length }, (_, idx) => idx + 1),
+    );
+    expect(companyRow!.issueCounter).toBe(createdPosts.length);
+
+    const anchorThread = createdPosts.find(
+      (r) => r.body.channel === "burst/auto-sub" && r.body.status === "todo",
+    )!;
+    expect(anchorThread.body.tagLabels).toEqual(["burst-tag-a", "burst-tag-b"]);
+    expect(anchorThread.body.kvLabels).toEqual({ lane: "fast" });
+
+    const [autoSubChannel] = await db
+      .select()
+      .from(channels)
+      .where(and(eq(channels.companyId, companyId), eq(channels.path, "burst/auto-sub")));
+    const staleTimestamp = new Date(Date.now() - 2_000);
+    await db
+      .update(channels)
+      .set({ lastActivityAt: staleTimestamp })
+      .where(eq(channels.id, autoSubChannel!.id));
+
+    const replyBurst = await Promise.all(
+      Array.from({ length: 12 }, (_, idx) =>
+        request(app)
+          .post(`/api/issues/${anchorThread.body.identifier}/comments`)
+          .set("x-test-user-id", ownerUserId)
+          .send({
+            text: `Concurrent reply ${idx}`,
+            labels: { seq_hint: String(idx) },
+          }),
+      ),
+    );
+    for (const r of replyBurst) {
+      expect(r.status).toBe(201);
+    }
+    const replyIds = new Set(replyBurst.map((r) => r.body.id as string));
+    const replyCursors = new Set(replyBurst.map((r) => r.body.cursor as string));
+    expect(replyIds.size).toBe(12);
+    expect(replyCursors.size).toBe(12);
+
+    const [afterFirstReplyBurst] = await db
+      .select({ lastActivityAt: channels.lastActivityAt })
+      .from(channels)
+      .where(eq(channels.id, autoSubChannel!.id));
+    expect(afterFirstReplyBurst!.lastActivityAt.getTime()).toBeGreaterThan(
+      staleTimestamp.getTime(),
+    );
+
+    const immediateFollowup = await request(app)
+      .post(`/api/issues/${anchorThread.body.identifier}/comments`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ text: "Immediate debounced followup" })
+      .expect(201);
+    expect(immediateFollowup.body.identifier).toBe(anchorThread.body.identifier);
+
+    const postWindowTimestamp = new Date(Date.now() - 500);
+    await db
+      .update(channels)
+      .set({ lastActivityAt: postWindowTimestamp })
+      .where(eq(channels.id, autoSubChannel!.id));
+    await request(app)
+      .post(`/api/issues/${anchorThread.body.identifier}/comments`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ text: "Post-debounce-window followup" })
+      .expect(201);
+
+    const [afterWindowReply] = await db
+      .select({ lastActivityAt: channels.lastActivityAt })
+      .from(channels)
+      .where(eq(channels.id, autoSubChannel!.id));
+    expect(afterWindowReply!.lastActivityAt.getTime()).toBeGreaterThan(
+      postWindowTimestamp.getTime(),
+    );
+
+    const storedEvents = await db
+      .select({
+        seq: boardEvents.seq,
+        eventType: boardEvents.eventType,
+        issueId: boardEvents.issueId,
+        payload: boardEvents.payload,
+      })
+      .from(boardEvents)
+      .where(eq(boardEvents.companyId, companyId))
+      .orderBy(boardEvents.seq);
+    const seqs = storedEvents.map((e) => Number(e.seq));
+    for (let i = 1; i < seqs.length; i += 1) {
+      expect(seqs[i]!).toBeGreaterThan(seqs[i - 1]!);
+    }
+
+    const commentEventsForAnchor = storedEvents.filter(
+      (e) => e.eventType === "comment.posted" && e.issueId === anchorThread.body.id,
+    );
+    expect(commentEventsForAnchor).toHaveLength(14);
+    for (const evt of commentEventsForAnchor) {
+      const payload = evt.payload as Record<string, unknown>;
+      expect(payload.kvLabels).toEqual({ lane: "fast" });
+      expect(payload.tagLabels).toEqual(["burst-tag-a", "burst-tag-b"]);
+    }
+    expect(vaultRes.body.visibility).toBe("private");
   });
 });

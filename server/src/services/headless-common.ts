@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { Request } from "express";
-import { and, desc, eq, inArray, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, lt, ne, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -979,6 +979,7 @@ const issueCommentTargetSelection = {
   status: issues.status,
   scope: issues.scope,
   conversationAgentId: issues.conversationAgentId,
+  kvLabels: issues.kvLabels,
 };
 
 export async function resolveIssueCommentTarget(
@@ -998,142 +999,292 @@ export async function resolveIssueCommentTarget(
   );
 }
 
+const CHANNEL_ACTIVITY_DEBOUNCE_MS = 250;
+
+export async function touchChannelsLastActivity(
+  dbOrTx: DbOrTx,
+  channelIds: Array<string | null | undefined>,
+  now: Date,
+): Promise<void> {
+  const uniqueIds = Array.from(
+    new Set(channelIds.filter((id): id is string => Boolean(id))),
+  ).sort();
+  if (uniqueIds.length === 0) return;
+
+  const cutoff = new Date(now.getTime() - CHANNEL_ACTIVITY_DEBOUNCE_MS);
+  if (uniqueIds.length === 1) {
+    await dbOrTx
+      .update(channels)
+      .set({ lastActivityAt: now, updatedAt: now })
+      .where(and(eq(channels.id, uniqueIds[0]!), lt(channels.lastActivityAt, cutoff)));
+    return;
+  }
+
+  const staleChannels = await dbOrTx
+    .select({ id: channels.id })
+    .from(channels)
+    .where(and(inArray(channels.id, uniqueIds), lt(channels.lastActivityAt, cutoff)))
+    .orderBy(asc(channels.id))
+    .for("no key update");
+  if (staleChannels.length > 0) {
+    await dbOrTx
+      .update(channels)
+      .set({ lastActivityAt: now, updatedAt: now })
+      .where(
+        inArray(
+          channels.id,
+          staleChannels.map((ch) => ch.id),
+        ),
+      );
+  }
+}
+
 function isPlainObjectRecord(val: unknown): val is Record<string, unknown> {
   return Boolean(val) && typeof val === "object" && !Array.isArray(val);
 }
 
+export interface AppendBoardEventInput {
+  companyId: string;
+  type: BoardEventType;
+  channelId?: string | null;
+  channelPath?: string | null;
+  issueId?: string | null;
+  identifier?: string | null;
+  actor:
+    | Pick<
+        HeadlessActorContext,
+        "principalType" | "userId" | "agentId" | "agentName" | "actorProfile"
+      >
+    | {
+        principalType: "system";
+        userId?: null;
+        agentId?: null;
+        agentName?: null;
+        actorProfile?: string | null;
+      };
+  payload?: Record<string, unknown>;
+}
+
+export async function appendBoardEvents(
+  dbOrTx: DbOrTx,
+  inputs: AppendBoardEventInput[],
+): Promise<BoardEventView[]> {
+  if (inputs.length === 0) return [];
+  const companyId = inputs[0]!.companyId;
+
+  const prepared = inputs.map((input, idx) => {
+    if (input.companyId !== companyId) {
+      throw new Error("appendBoardEvents requires all events to share companyId");
+    }
+    const actorType: "user" | "agent" | "system" =
+      input.actor.principalType === "agent"
+        ? "agent"
+        : input.actor.principalType === "system"
+          ? "system"
+          : "user";
+    const actorId =
+      input.actor.principalType === "agent"
+        ? input.actor.agentId ?? null
+        : input.actor.principalType === "system"
+          ? "system"
+          : input.actor.userId ?? null;
+    const actorName =
+      input.actor.principalType === "agent"
+        ? input.actor.agentName ?? null
+        : null;
+    const actorProfile = input.actor.actorProfile ?? null;
+    const payloadObj = input.payload ?? {};
+    const payloadJson = JSON.stringify(payloadObj);
+    const issueIdVal = input.issueId ?? null;
+
+    const hasExplicitIssueKv =
+      isPlainObjectRecord(payloadObj.kvLabels) ||
+      (input.type === "labels.changed" && isPlainObjectRecord(payloadObj.current)) ||
+      ((input.type === "thread.posted" ||
+        input.type === "task.created" ||
+        input.type === "task.ready") &&
+        isPlainObjectRecord(payloadObj.labels));
+    const hasExplicitTagLabels = Array.isArray(payloadObj.tagLabels);
+
+    let payloadExpr: SQL = sql`${payloadJson}::jsonb`;
+    if (issueIdVal && (!hasExplicitIssueKv || !hasExplicitTagLabels)) {
+      const kvSelectSql = sql`coalesce((select ${issues.kvLabels} from ${issues} where ${issues.id} = ${issueIdVal}::uuid and ${issues.companyId} = ${input.companyId}::uuid), '{}'::jsonb)`;
+      const tagSelectSql = sql`coalesce((select jsonb_agg(${labels.name} order by ${labels.name}) from ${issueLabels} inner join ${labels} on ${labels.id} = ${issueLabels.labelId} where ${issueLabels.issueId} = ${issueIdVal}::uuid and ${issueLabels.companyId} = ${input.companyId}::uuid), '[]'::jsonb)`;
+      if (!hasExplicitIssueKv && !hasExplicitTagLabels) {
+        payloadExpr = sql`(${payloadJson}::jsonb || jsonb_build_object('kvLabels', ${kvSelectSql}, 'tagLabels', ${tagSelectSql}))`;
+      } else if (!hasExplicitIssueKv) {
+        payloadExpr = sql`(${payloadJson}::jsonb || jsonb_build_object('kvLabels', ${kvSelectSql}))`;
+      } else {
+        payloadExpr = sql`(${payloadJson}::jsonb || jsonb_build_object('tagLabels', ${tagSelectSql}))`;
+      }
+    }
+
+    const rowSql = sql`(
+      ${idx}::int,
+      ${input.companyId}::uuid,
+      ${input.type}::text,
+      ${input.channelId ?? null}::uuid,
+      ${input.channelPath ?? null}::text,
+      ${issueIdVal}::uuid,
+      ${input.identifier ?? null}::text,
+      ${actorType}::text,
+      ${actorId}::text,
+      ${actorName}::text,
+      ${actorProfile}::text,
+      ${payloadExpr}::jsonb
+    )`;
+
+    return {
+      input,
+      issueIdVal,
+      actorType,
+      actorId,
+      actorName,
+      actorProfile,
+      payloadObj,
+      payloadExpr,
+      rowSql,
+    };
+  });
+
+  const insertedRows =
+    prepared.length === 1
+      ? await dbOrTx.execute<{
+          seq: string | number;
+          created_at: Date | string;
+          payload: Record<string, unknown> | string;
+        }>(sql`
+          INSERT INTO ${boardEvents} (
+            ${sql.raw(boardEvents.companyId.name)},
+            ${sql.raw(boardEvents.eventType.name)},
+            ${sql.raw(boardEvents.channelId.name)},
+            ${sql.raw(boardEvents.channelPath.name)},
+            ${sql.raw(boardEvents.issueId.name)},
+            ${sql.raw(boardEvents.identifier.name)},
+            ${sql.raw(boardEvents.actorType.name)},
+            ${sql.raw(boardEvents.actorId.name)},
+            ${sql.raw(boardEvents.actorName.name)},
+            ${sql.raw(boardEvents.actorProfile.name)},
+            ${sql.raw(boardEvents.payload.name)}
+          )
+          SELECT
+            ${companyId}::uuid,
+            ${prepared[0]!.input.type},
+            ${prepared[0]!.input.channelId ?? null}::uuid,
+            ${prepared[0]!.input.channelPath ?? null},
+            ${prepared[0]!.issueIdVal}::uuid,
+            ${prepared[0]!.input.identifier ?? null},
+            ${prepared[0]!.actorType},
+            ${prepared[0]!.actorId},
+            ${prepared[0]!.actorName},
+            ${prepared[0]!.actorProfile},
+            ${prepared[0]!.payloadExpr}
+          FROM (
+            SELECT pg_advisory_xact_lock(hashtext('board_events'), hashtext(${companyId}))
+          ) AS _lock
+          RETURNING
+            ${sql.raw(boardEvents.seq.name)},
+            ${sql.raw(boardEvents.createdAt.name)},
+            ${sql.raw(boardEvents.payload.name)}
+        `)
+      : await dbOrTx.execute<{
+          seq: string | number;
+          created_at: Date | string;
+          payload: Record<string, unknown> | string;
+        }>(sql`
+          INSERT INTO ${boardEvents} (
+            ${sql.raw(boardEvents.companyId.name)},
+            ${sql.raw(boardEvents.eventType.name)},
+            ${sql.raw(boardEvents.channelId.name)},
+            ${sql.raw(boardEvents.channelPath.name)},
+            ${sql.raw(boardEvents.issueId.name)},
+            ${sql.raw(boardEvents.identifier.name)},
+            ${sql.raw(boardEvents.actorType.name)},
+            ${sql.raw(boardEvents.actorId.name)},
+            ${sql.raw(boardEvents.actorName.name)},
+            ${sql.raw(boardEvents.actorProfile.name)},
+            ${sql.raw(boardEvents.payload.name)}
+          )
+          SELECT
+            v.company_id,
+            v.event_type,
+            v.channel_id,
+            v.channel_path,
+            v.issue_id,
+            v.identifier,
+            v.actor_type,
+            v.actor_id,
+            v.actor_name,
+            v.actor_profile,
+            v.payload
+          FROM (
+            SELECT pg_advisory_xact_lock(hashtext('board_events'), hashtext(${companyId}))
+          ) AS _lock
+          CROSS JOIN (
+            VALUES ${sql.join(
+              prepared.map((p) => p.rowSql),
+              sql`, `,
+            )}
+          ) AS v(
+            ord,
+            company_id,
+            event_type,
+            channel_id,
+            channel_path,
+            issue_id,
+            identifier,
+            actor_type,
+            actor_id,
+            actor_name,
+            actor_profile,
+            payload
+          )
+          ORDER BY v.ord ASC
+          RETURNING
+            ${sql.raw(boardEvents.seq.name)},
+            ${sql.raw(boardEvents.createdAt.name)},
+            ${sql.raw(boardEvents.payload.name)}
+        `);
+
+  return prepared.map((meta, idx) => {
+    const inserted = insertedRows[idx]!;
+    const seq = Number(inserted.seq);
+    const createdAtIso =
+      inserted.created_at instanceof Date
+        ? inserted.created_at.toISOString()
+        : new Date(inserted.created_at).toISOString();
+    const persistedPayload: Record<string, unknown> =
+      typeof inserted.payload === "string"
+        ? (JSON.parse(inserted.payload) as Record<string, unknown>)
+        : isPlainObjectRecord(inserted.payload)
+          ? inserted.payload
+          : meta.payloadObj;
+    return {
+      cursor: formatEventCursor(seq),
+      seq,
+      type: meta.input.type,
+      companyId: meta.input.companyId,
+      channel: meta.input.channelPath ?? null,
+      issueId: meta.issueIdVal,
+      identifier: meta.input.identifier ?? null,
+      actor: {
+        type: meta.actorType,
+        id: meta.actorId,
+        name: meta.actorName,
+        profile: meta.actorProfile,
+      },
+      payload: persistedPayload,
+      createdAt: createdAtIso,
+    };
+  });
+}
+
 export async function appendBoardEvent(
   dbOrTx: DbOrTx,
-  input: {
-    companyId: string;
-    type: BoardEventType;
-    channelId?: string | null;
-    channelPath?: string | null;
-    issueId?: string | null;
-    identifier?: string | null;
-    actor: Pick<
-      HeadlessActorContext,
-      "principalType" | "userId" | "agentId" | "agentName" | "actorProfile"
-    > | {
-      principalType: "system";
-      userId?: null;
-      agentId?: null;
-      agentName?: null;
-      actorProfile?: string | null;
-    };
-    payload?: Record<string, unknown>;
-  },
+  input: AppendBoardEventInput,
 ): Promise<BoardEventView> {
-  const actorType: "user" | "agent" | "system" =
-    input.actor.principalType === "agent"
-      ? "agent"
-      : input.actor.principalType === "system"
-        ? "system"
-        : "user";
-  const actorId =
-    input.actor.principalType === "agent"
-      ? input.actor.agentId ?? null
-      : input.actor.principalType === "system"
-        ? "system"
-        : input.actor.userId ?? null;
-  const actorName =
-    input.actor.principalType === "agent"
-      ? input.actor.agentName ?? null
-      : null;
-  const actorProfile = input.actor.actorProfile ?? null;
-  const payloadObj = input.payload ?? {};
-  const payloadJson = JSON.stringify(payloadObj);
-  const issueIdVal = input.issueId ?? null;
-
-  const hasExplicitIssueKv =
-    isPlainObjectRecord(payloadObj.kvLabels) ||
-    (input.type === "labels.changed" && isPlainObjectRecord(payloadObj.current)) ||
-    ((input.type === "thread.posted" ||
-      input.type === "task.created" ||
-      input.type === "task.ready") &&
-      isPlainObjectRecord(payloadObj.labels));
-  const hasExplicitTagLabels = Array.isArray(payloadObj.tagLabels);
-
-  let payloadExpr: SQL = sql`${payloadJson}::jsonb`;
-  if (issueIdVal && (!hasExplicitIssueKv || !hasExplicitTagLabels)) {
-    const kvSelectSql = sql`coalesce((select ${issues.kvLabels} from ${issues} where ${issues.id} = ${issueIdVal}::uuid and ${issues.companyId} = ${input.companyId}::uuid), '{}'::jsonb)`;
-    const tagSelectSql = sql`coalesce((select jsonb_agg(${labels.name} order by ${labels.name}) from ${issueLabels} inner join ${labels} on ${labels.id} = ${issueLabels.labelId} where ${issueLabels.issueId} = ${issueIdVal}::uuid and ${issueLabels.companyId} = ${input.companyId}::uuid), '[]'::jsonb)`;
-    if (!hasExplicitIssueKv && !hasExplicitTagLabels) {
-      payloadExpr = sql`(${payloadJson}::jsonb || jsonb_build_object('kvLabels', ${kvSelectSql}, 'tagLabels', ${tagSelectSql}))`;
-    } else if (!hasExplicitIssueKv) {
-      payloadExpr = sql`(${payloadJson}::jsonb || jsonb_build_object('kvLabels', ${kvSelectSql}))`;
-    } else {
-      payloadExpr = sql`(${payloadJson}::jsonb || jsonb_build_object('tagLabels', ${tagSelectSql}))`;
-    }
-  }
-
-  const [inserted] = await dbOrTx.execute<{
-    seq: string | number;
-    created_at: Date | string;
-    payload: Record<string, unknown> | string;
-  }>(sql`
-    INSERT INTO ${boardEvents} (
-      ${sql.raw(boardEvents.companyId.name)},
-      ${sql.raw(boardEvents.eventType.name)},
-      ${sql.raw(boardEvents.channelId.name)},
-      ${sql.raw(boardEvents.channelPath.name)},
-      ${sql.raw(boardEvents.issueId.name)},
-      ${sql.raw(boardEvents.identifier.name)},
-      ${sql.raw(boardEvents.actorType.name)},
-      ${sql.raw(boardEvents.actorId.name)},
-      ${sql.raw(boardEvents.actorName.name)},
-      ${sql.raw(boardEvents.actorProfile.name)},
-      ${sql.raw(boardEvents.payload.name)}
-    )
-    SELECT
-      ${input.companyId}::uuid,
-      ${input.type},
-      ${input.channelId ?? null}::uuid,
-      ${input.channelPath ?? null},
-      ${issueIdVal}::uuid,
-      ${input.identifier ?? null},
-      ${actorType},
-      ${actorId},
-      ${actorName},
-      ${actorProfile},
-      ${payloadExpr}
-    FROM (
-      SELECT pg_advisory_xact_lock(hashtext('board_events'), hashtext(${input.companyId}))
-    ) AS _lock
-    RETURNING
-      ${sql.raw(boardEvents.seq.name)},
-      ${sql.raw(boardEvents.createdAt.name)},
-      ${sql.raw(boardEvents.payload.name)}
-  `);
-
-  const seq = Number(inserted!.seq);
-  const createdAtIso =
-    inserted!.created_at instanceof Date
-      ? inserted!.created_at.toISOString()
-      : new Date(inserted!.created_at).toISOString();
-  const persistedPayload: Record<string, unknown> =
-    typeof inserted!.payload === "string"
-      ? (JSON.parse(inserted!.payload) as Record<string, unknown>)
-      : isPlainObjectRecord(inserted!.payload)
-        ? inserted!.payload
-        : payloadObj;
-  return {
-    cursor: formatEventCursor(seq),
-    seq,
-    type: input.type,
-    companyId: input.companyId,
-    channel: input.channelPath ?? null,
-    issueId: issueIdVal,
-    identifier: input.identifier ?? null,
-    actor: {
-      type: actorType,
-      id: actorId,
-      name: actorName,
-      profile: actorProfile,
-    },
-    payload: persistedPayload,
-    createdAt: createdAtIso,
-  };
+  const [single] = await appendBoardEvents(dbOrTx, [input]);
+  return single!;
 }
 
 export async function getLatestCompanyEventCursor(
