@@ -282,6 +282,34 @@ describe("authenticated health and version probes", () => {
     });
   });
 
+  it("retries /api/health without credentials when a stored board token is rejected", async () => {
+    setStoredBoardCredential({
+      apiBase: "http://127.0.0.1:3100",
+      token: "stale-board-token",
+    });
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.headers) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+      }
+      return new Response(JSON.stringify({
+        status: "ok",
+        deploymentMode: "authenticated",
+      }), { status: 200 });
+    });
+
+    const result = await probeLocalHealth("127.0.0.1", 3100, { fetchImpl: fetchMock as unknown as typeof fetch });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0]?.[1]).toEqual(
+      expect.objectContaining({ headers: { Authorization: "Bearer stale-board-token" } }),
+    );
+    expect(fetchMock.mock.calls[1]?.[1]).not.toHaveProperty("headers");
+    expect(result).toEqual({
+      ok: true,
+      serverVersion: null,
+      deploymentMode: "authenticated",
+    });
+  });
+
   it("waitForHealth accepts healthy authenticated responses whose serverVersion is redacted", async () => {
     const probe = vi.fn(async () => ({
       ok: true,

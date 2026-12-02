@@ -25,9 +25,18 @@ async function resolveManager(opts: CommonOptions): Promise<ServiceManager | nul
 }
 
 async function probeHealth(instanceId: string): Promise<HealthResult> {
-  process.env.PAPERCLIP_INSTANCE_ID = instanceId;
-  const config = readConfig(resolveConfigPath());
-  return probeLocalHealth(config?.server.host, config?.server.port ?? 3100);
+  try {
+    process.env.PAPERCLIP_INSTANCE_ID = instanceId;
+    const config = readConfig(resolveConfigPath());
+    return await probeLocalHealth(config?.server.host, config?.server.port ?? 3100);
+  } catch (error) {
+    return {
+      ok: false,
+      serverVersion: null,
+      deploymentMode: null,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 function isRedactedAuthenticatedHealth(health: HealthResult): boolean {

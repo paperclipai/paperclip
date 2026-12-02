@@ -29,7 +29,6 @@ function readLocalBoardAuthHeader(apiBase: string): Record<string, string> | und
       return { Authorization: `Bearer ${credential.token}` };
     }
   } catch {
-    // Ignore unreadable auth stores when probing local health.
   }
   return undefined;
 }
@@ -41,12 +40,18 @@ export async function probeLocalHealth(
 ): Promise<LocalHealthResult> {
   const apiBase = buildLocalAppUrl(host, port);
   const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 2_000;
   try {
     const headers = readLocalBoardAuthHeader(apiBase);
-    const response = await fetchImpl(`${apiBase}/api/health`, {
+    let response = await fetchImpl(`${apiBase}/api/health`, {
       ...(headers ? { headers } : {}),
-      signal: AbortSignal.timeout(options.timeoutMs ?? 2_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
+    if (headers && (response.status === 401 || response.status === 403)) {
+      response = await fetchImpl(`${apiBase}/api/health`, {
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    }
     const body = (await response.json()) as {
       status?: unknown;
       serverVersion?: unknown;
