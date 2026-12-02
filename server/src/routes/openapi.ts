@@ -315,6 +315,7 @@ import {
   testMachineSignInSchema,
   rotateMachineSignInSchema,
   configureRailwaySshSchema,
+  replaceDedicatedAccountAgentsSchema,
   createToolApplicationSchema,
   updateToolApplicationSchema,
   createToolConnectionSchema,
@@ -12934,6 +12935,25 @@ registerCurrentRoute({
   path: "/api/tool-connections/{connectionId}/grants/{grantId}/members",
   tags: ["tool-access"],
   summary: "Replace the member audience of a tool connection grant",
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "put",
+  path: "/api/tool-connections/{connectionId}/grants/{grantId}/shared-agents",
+  tags: ["tool-access"],
+  summary: "Replace the agents that share a dedicated account",
+  body: replaceDedicatedAccountAgentsSchema,
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
 });
 
 registerCurrentRoute({
