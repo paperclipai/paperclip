@@ -1588,7 +1588,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     if (!showAdapterTestEnvironmentButton || !props.onTestActionStateChange) return;
     props.onTestActionStateChange({
       disabled: testEnvironmentDisabled,
-      pending: testActionPending || agentSettingUp,
+      pending: testActionPending,
     });
     return () => {
       props.onTestActionStateChange?.({ disabled: true, pending: false });
@@ -1598,7 +1598,6 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     props.onTestActionStateChange,
     testEnvironmentDisabled,
     testActionPending,
-    agentSettingUp,
   ]);
 
   useEffect(() => {
@@ -2074,9 +2073,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               className="h-7 px-2.5 text-xs"
               onClick={triggerTestEnvironment}
               disabled={testEnvironmentDisabled}
-              aria-busy={agentSettingUp || undefined}
             >
-              {agentSettingUp ? <Loader2 aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" /> : null}
               {testActionPending ? `${testActionLabel}...` : testActionLabel}
             </Button>
           )}
@@ -2702,7 +2699,6 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           error={testActionError ?? (testEnvironment.error ? describeError(testEnvironment.error).body : null)}
           onTest={triggerTestEnvironment}
           disabled={testEnvironmentDisabled}
-          waiting={agentSettingUp}
         />
       )}
     </ConfigSections>

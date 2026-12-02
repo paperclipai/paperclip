@@ -52,7 +52,6 @@ export function RuntimeTestCard({
   error,
   onTest,
   disabled = false,
-  waiting = false,
   variant = "connection",
   metadataOnly = false,
   tone = "card",
@@ -62,8 +61,6 @@ export function RuntimeTestCard({
   error?: string | null;
   onTest: () => void;
   disabled?: boolean;
-  /** Something else must finish before a test can run: the button is disabled and shows a spinner. */
-  waiting?: boolean;
   variant?: "connection" | "prerequisites";
   metadataOnly?: boolean;
   tone?: "card" | "tile";
@@ -128,11 +125,9 @@ export function RuntimeTestCard({
             variant="outline"
             size="sm"
             className="shrink-0 self-start sm:self-center"
-            disabled={disabled || waiting || state === "running"}
-            aria-busy={waiting || undefined}
+            disabled={disabled || state === "running"}
             onClick={onTest}
           >
-            {waiting ? <Loader2 aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" /> : null}
             {content.action}
           </Button>
         </div>
