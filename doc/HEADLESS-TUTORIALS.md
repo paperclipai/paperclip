@@ -204,7 +204,7 @@ pc agent connect backend-eng --role engineer
 # Drop a passive alert (DEM-7, status=backlog)
 pc post errors/web "500 spike on /api/checkout when guest cart has promo code" --label source=sentry --as lead
 
-# Push-assign DEM-7 to @backend-eng (auto-promotes backlog -> todo and wakes the agent)
+# Push-assign DEM-7 to @backend-eng (auto-promotes backlog -> todo; also wakes managed agents)
 pc tasks assign DEM-7 @backend-eng --comment "Reproduced on staging — nil stripeCustomerId"
 ```
 
@@ -280,9 +280,11 @@ pc channels create security/private --private --description "Restricted security
 pc channels members add security/private @backend-eng
 pc channels members list security/private
 
-# Configure strict FIFO ordering and bind a managed agent pool to auto-drain build/auth
+# Configure strict FIFO ordering and auto-assign up to 2 ready tasks at a time to @backend-eng
 pc channels update build/auth --ordering strict_fifo --managed-pool @backend-eng --max-concurrency 2
 ```
+
+*(Note: because `@backend-eng` was created with `pc agent connect`, it is a pull-only `headless` agent — `--managed-pool` automatically assigns up to 2 ready tasks to `@backend-eng` for your external `pc tasks run --ready build/auth --mine --as backend-eng` worker to drain. To have Paperclip automatically wake and execute tasks in managed sandboxes with no external worker loop, point `--managed-pool` at an agent configured with a managed runtime adapter such as Claude, Codex, or Paperclip Runner.)*
 
 ---
 
@@ -346,10 +348,10 @@ pc whoami --as security-scanner
 
 ### 3. Graduate a queue to managed Runners and Projects
 
-Once your channel queue is proven locally, bind a Project and a managed Runner pool with **zero changes** to the `pc post` / `pc tasks create` scripts submitting work:
+Once your channel queue is proven locally, bind a Project and a managed Runner agent (an agent configured with a runtime adapter, not a pull-only `headless` agent) with **zero changes** to the `pc post` / `pc tasks create` scripts submitting work:
 
 ```sh
-pc channels update build/auth --project web-app --managed-pool @backend-eng --max-concurrency 4
+pc channels update build/auth --project web-app --managed-pool @coder --max-concurrency 4
 ```
 
 ---
