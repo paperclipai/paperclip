@@ -1,3 +1,6 @@
+const agentChatsListKey = (companyId: string | null, userId?: string | null) =>
+  ["agent-chats", companyId, userId] as const;
+
 export const queryKeys = {
   agentSetupProgress: (id: string | null) => ["agent-setup-progress", id] as const,
   linkPreview: (companyId: string, userId: string | null, url: string) =>
@@ -16,11 +19,13 @@ export const queryKeys = {
     repositories: (companyId: string) => ["skill-source-repositories", companyId] as const,
   },
   agentChats: {
-    list: (companyId: string | null, userId?: string | null) =>
-      ["agent-chats", companyId, userId] as const,
+    list: agentChatsListKey,
+    history: (companyId: string, userId: string | null) =>
+      [...agentChatsListKey(companyId, userId), "history"] as const,
     detail: (companyId: string | null, userId: string | null, agentId: string | undefined) =>
       ["agent-chat", companyId, userId, agentId] as const,
   },
+  chatRail: (companyId: string, userId: string | null) => ["chat-rail", companyId, userId] as const,
   companies: {
     /**
      * Prefix for everything company-shaped. Matches the list, details and stats

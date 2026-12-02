@@ -226,6 +226,44 @@ import {
       expect(owned.body.map((chat: { id: string }) => chat.id)).toEqual([resolved[0].body.id]);
       expect((await request(appFor(colleague)).get(listPath)).body).toEqual([]);
       expect((await request(appFor(randomUUID(), false)).get(listPath)).status).toBe(403);
+
+      const railPath = `/api/companies/${companyId}/chat-rail`;
+      const input = { requestId: randomUUID(), title: "Weekly wrap" };
+      const [first, retry] = await Promise.all([
+        request(app).post(`${path}/threads`).send(input),
+        request(app).post(`${path}/threads`).send(input),
+      ]);
+      expect(first.status).toBe(200);
+      expect(retry.body.id).toBe(first.body.id);
+      expect(first.body.id).not.toBe(resolved[0].body.id);
+      expect((await request(app).get(path)).body.id).toBe(resolved[0].body.id);
+      expect((await request(app).get(listPath)).body.map((chat: { id: string }) => chat.id)).toEqual([resolved[0].body.id]);
+      const more = await Promise.all(["Planning", "Roadmap"].map(title =>
+        request(app).post(`${path}/threads`).send({ requestId: randomUUID(), title })));
+      const pinOrder = [resolved[0].body.id, first.body.id, ...more.map(result => result.body.id)];
+      expect(new Set(pinOrder).size).toBe(4);
+      for (const issueId of pinOrder) {
+        expect((await request(app).put(railPath).send({ issueId, pinned: true })).status).toBe(200);
+      }
+      expect((await request(app).put(railPath).send({ issueId: first.body.id, pinned: true })).body.pinnedIds).toEqual(pinOrder.slice(1));
+      expect((await request(appFor(owner)).get(railPath)).body.pinnedIds).toEqual(pinOrder.slice(1));
+      expect((await request(appFor(colleague)).get(railPath)).body.pinnedIds).toEqual([]);
+      expect((await request(appFor(colleague)).put(railPath).send({ issueId: first.body.id, pinned: true })).status).toBe(404);
+      expect((await request(appFor(randomUUID(), false)).get(railPath)).status).toBe(403);
+      expect((await request(app).put(railPath).send({ issueId: first.body.id, pinned: false })).body.pinnedIds).toEqual(pinOrder.slice(2));
+      const recent = await request(app).get(`${listPath}?includeThreads=true`);
+      expect(recent.body.map((chat: { id: string }) => chat.id)).toEqual(expect.arrayContaining(pinOrder));
+      expect((await request(appFor(colleague)).get(`${listPath}?includeThreads=true`)).body).toEqual([]);
+
+      await db.insert(issueComments).values({
+        companyId, issueId: first.body.id, authorAgentId: agentId, body: "Here's the wrap.",
+      });
+      const unread = (await request(app).get(`${listPath}?includeThreads=true`)).body;
+      expect(unread.find((chat: { id: string }) => chat.id === first.body.id)?.isUnreadForMe).toBe(true);
+      expect((await request(app).post(`/api/issues/${first.body.id}/read`).send({})).status).toBe(200);
+      const read = (await request(app).get(`${listPath}?includeThreads=true`)).body;
+      expect(read.find((chat: { id: string }) => chat.id === first.body.id)?.isUnreadForMe).toBe(false);
+
       await instanceSettingsService(db).updateExperimental({ enableAgentChat: false });
       expect((await request(app).get(listPath)).status).toBe(200);
       await instanceSettingsService(db).updateExperimental({ enableAgentChat: true });
