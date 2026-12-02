@@ -87,25 +87,27 @@ export async function environmentChangeRequiresAgentSetup(db: Db, before: AgentE
   return !sameAgentSetupTarget(await agentSetupTarget(db, before), target);
 }
 
-/**
- * Whether a saved environment change needs setup for the active agents that use
- * it. As for one agent's move, setup is needed whenever the old and new setup
- * targets differ: an agent's selection keeps a plugin after it leaves that
- * plugin's environment, so a selection alone does not show the agent's setup.
- */
+/** Whether a saved environment change would give active agents a plugin, or a plugin driver, that has not prepared them. */
 export async function agentsNeedSetupForEnvironmentChange(db: Db, before: AgentEnvironmentRef | null | undefined,
   after: AgentEnvironmentRef | null | undefined, users: { environmentId?: string; inheritsDefault: boolean }) {
   const target = await agentSetupTarget(db, after);
-  if (!target || sameAgentSetupTarget(await agentSetupTarget(db, before), target)) return false;
+  if (!target) return false;
+  const previous = await agentSetupTarget(db, before);
+  if (sameAgentSetupTarget(previous, target)) return false;
   const usesEnvironment = or(users.environmentId ? eq(agents.defaultEnvironmentId, users.environmentId) : undefined,
     users.inheritsDefault ? isNull(agents.defaultEnvironmentId) : undefined);
   if (!usesEnvironment) return false;
+  // Under another driver of the same plugin, every active agent needs setup again, whatever its selection.
+  // From another plugin or none, a selection counts as setup. The host does not record which driver
+  // prepared an agent, so an agent that left one driver for an unserved environment passes this check.
+  const unprepared = previous?.pluginId === target.pluginId ? undefined
+    : sql`not coalesce(${agents.lifecycleRequiredPluginIds}, '[]'::jsonb) @> ${JSON.stringify([target.pluginId])}::jsonb`;
   const [waiting] = await db.select({ id: agents.id }).from(agents).where(and(usesEnvironment,
-    inArray(agents.lifecycleState, ["ready", "verifying"]))).limit(1);
+    inArray(agents.lifecycleState, ["ready", "verifying"]), unprepared)).limit(1);
   return Boolean(waiting);
 }
 
-/** Throws when a saved environment change needs setup for the active agents that use it. */
+/** Throws when a saved environment would give active agents a plugin, or a plugin driver, that has not prepared them. */
 export async function assertAgentsReadyForEnvironmentChange(db: Db, before: AgentEnvironmentRef | null | undefined,
   after: AgentEnvironmentRef | null | undefined, users: { environmentId?: string; inheritsDefault: boolean }) {
   if (await agentsNeedSetupForEnvironmentChange(db, before, after, users)) {
