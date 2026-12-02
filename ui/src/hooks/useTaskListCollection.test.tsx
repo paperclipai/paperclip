@@ -33,6 +33,20 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); host.remove(); localStorage.clear(); });
 
 describe("shared task-list collection behavior", () => {
+  it("opens a dashboard status link in all tasks even when another view was saved", () => {
+    act(() => collection.setView("unread"));
+    act(() => root.unmount());
+    root = createRoot(host);
+    render({
+      items: [{ ...items[0], issue: { ...items[0].issue, status: "in_progress" } }, ...items.slice(1)],
+      initialView: "all",
+      initialFilters: { statuses: ["in_progress"] },
+    });
+    expect(collection.view).toBe("all");
+    expect(collection.matchingItems.map(item => item.issue.id)).toEqual(["parent"]);
+    expect(localStorage.getItem(key)).toBe("unread");
+  });
+
   it("uses current live IDs for matching while retaining ancestor context", () => {
     render({ liveIssueIds: new Set(["child", "foreign"]) });
     act(() => collection.updateFilters({ liveOnly: true }));

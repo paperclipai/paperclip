@@ -20,6 +20,7 @@ import { formatUserLabel } from "@/lib/assignees";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
 import { queryKeys } from "@/lib/queryKeys";
 import { taskListViewStorageKey } from "@/lib/task-list-views";
+import { useSearchParams } from "@/lib/router";
 import type { Issue } from "@paperclipai/shared";
 
 const pageSize = 200;
@@ -27,6 +28,7 @@ const pageSize = 200;
 /** Real API adapter for the Design proposals / Pages / Tasks composition.
  * All visual and collection behavior comes from the reviewed shared subjects. */
 export function DesignSandboxTasks() {
+  const [params] = useSearchParams();
   const { selectedCompanyId: companyId } = useCompany();
   const { userId } = useAccountIdentity();
   const { openNewIssue } = useDialogActions();
@@ -80,6 +82,8 @@ export function DesignSandboxTasks() {
   }));
   const collection = useTaskListCollection({ items, companyId, userId,
     viewStorageKey: taskListViewStorageKey("design-integration-sandbox", userId ?? "local-board"),
+    initialView: params.get("view") === "all" ? "all" : undefined,
+    initialFilters: { statuses: params.getAll("status").filter(Boolean) },
   });
   const update = useMutation({
     mutationFn: ({ id, data }: { id: string; data: Record<string, unknown> }) => issuesApi.update(id, data),
