@@ -185,6 +185,22 @@ describePostgres("a task stranded behind its own workspace's ended writer", () =
     expect(wakesFor(f.task.id)).toHaveLength(1);
   }, 60_000);
 
+  it("the assigned-work sweep leaves the escalation to this pass while the hold refuses a start", async () => {
+    const f = await seedStrandedTask({ laterDecision: null });
+    const sweep = recoveryService(db, { enqueueWakeup: enqueueWakeup as never }).assignedWork;
+
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: f.task.id }))
+      .toMatchObject({ outcome: "left_to_hold_owner", verdict: { reason: "recovery_block" } });
+    expect(await issue(f.task.id)).toMatchObject({ status: "blocked" });
+    expect(await action(f.actionId)).toMatchObject({ status: "active", ownerType: "board" });
+    expect(wakesFor(f.task.id)).toEqual([]);
+
+    await f.releaseWriter();
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: f.task.id }))
+      .toMatchObject({ outcome: "repaired", verdict: { reason: "recovery_block" } });
+    expect(wakesFor(f.task.id)).toHaveLength(1);
+  }, 60_000);
+
   it("delivers a wake that a crash left pending, and keeps backing off a refused one", async () => {
     const f = await seedStrandedTask({ laterDecision: null });
     await f.releaseWriter();
