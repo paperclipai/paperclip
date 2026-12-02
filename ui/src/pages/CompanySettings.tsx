@@ -276,7 +276,7 @@ export function CompanySettings() {
         description="Your organization's name and look, who gets decisions, and how this Paperclip instance behaves."
       />
 
-      <SettingsGroup title="Organization" testId="company-settings-organization-section">
+      <SettingsGroup title="Organization" description="Manage your company profile." testId="company-settings-organization-section">
         <SettingsRow
           label="Name"
           htmlFor={nameInputId}
@@ -377,7 +377,7 @@ export function CompanySettings() {
         )}
       </SettingsGroup>
 
-      <SettingsGroup title="Hiring" testId="company-settings-team-section">
+      <SettingsGroup title="Hiring" description="Choose how new agents join the company." testId="company-settings-team-section">
         <SettingsRow
           label="Require board approval for new hires"
           description="New agent hires stay pending until the board approves them."
@@ -438,7 +438,7 @@ export function CompanySettings() {
 
       <InstanceGeneralSettings embedded />
 
-      <SettingsGroup title="Danger zone" tone="danger">
+      <SettingsGroup title="Danger zone" description="Manage the company’s availability." tone="danger">
         <SettingsRow
           label="Archive organization"
           description="Hides this organization from the sidebar. You can unarchive it from the organizations list."

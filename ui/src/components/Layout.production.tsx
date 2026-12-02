@@ -528,14 +528,14 @@ export function Layout() {
             >
               {designSandbox ? <DesignSandboxSidebar /> : <>
                 <div className="flex flex-1 min-h-0">
-                  <Sidebar />
+                  {isCompanySettingsRoute ? secondarySidebar : <Sidebar />}
                 </div>
                 <SidebarAccountMenu deploymentMode={health?.deploymentMode} />
               </>}
             </SidebarShell>
           )}
 
-          {!isMobile && hasSecondarySidebar ? (
+          {!isMobile && hasSecondarySidebar && !isCompanySettingsRoute ? (
             <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
           ) : null}
 

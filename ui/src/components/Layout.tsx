@@ -298,8 +298,8 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     || isAppsRoute
     || isToolsRoute
   );
-  const replacesPrimarySidebar = streamlinedUiEnabled && hasSecondarySidebar && !keepsPrimarySidebar;
-  const showsAdjacentSecondarySidebar = hasSecondarySidebar && (!streamlinedUiEnabled || keepsPrimarySidebar);
+  const replacesPrimarySidebar = hasSecondarySidebar && (isCompanySettingsRoute || (streamlinedUiEnabled && !keepsPrimarySidebar));
+  const showsAdjacentSecondarySidebar = hasSecondarySidebar && !isCompanySettingsRoute && (!streamlinedUiEnabled || keepsPrimarySidebar);
   const contextualSurface: ContextualSidebarSurface | null = !streamlinedUiEnabled || !hasSecondarySidebar
     ? null
     : routeSidebarSlot && !shellRoute.builtInContextualSurface

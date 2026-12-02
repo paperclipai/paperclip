@@ -4,9 +4,9 @@ import { buildSettingsNavGroups, matchesSettingsSearch } from "./SettingsNav";
 const everything = () => true;
 
 describe("buildSettingsNavGroups", () => {
-  it("groups every settings page under Personal, Agents, Workspace, Billing and Data", () => {
+  it("groups every settings page under Personal, Agents, Company, Connections, Billing and Data", () => {
     const groups = buildSettingsNavGroups({ showPage: everything, isCloud: false });
-    expect(groups.map((group) => group.label)).toEqual(["Personal", "Agents", "Workspace", "Billing", "Data"]);
+    expect(groups.map((group) => group.label)).toEqual(["Personal", "Agents", "Company", "Connections", "Billing", "Data"]);
     const labels = groups.flatMap((group) => group.items.map((item) => item.label));
     for (const label of [
       "Profile", "Appearance", "Shortcuts", "Notifications",
@@ -20,19 +20,19 @@ describe("buildSettingsNavGroups", () => {
       .toBe("/company/settings/instance/experimental");
   });
 
-  it("drops pages the operator hid, Import on cloud, and keeps plugin pages in Workspace", () => {
+  it("drops pages the operator hid, Import on cloud, and keeps plugin pages in Company", () => {
     const groups = buildSettingsNavGroups({
       showPage: (key) => key !== "company.secrets" && key !== "instance.experimental",
       isCloud: true,
       joinRequests: 2,
       pluginSlots: [{ id: "s1", pluginKey: "acme", displayName: "Billing portal", routePath: "billing" }],
     });
-    const workspace = groups.find((group) => group.label === "Workspace")!;
-    const labels = workspace.items.map((item) => item.label);
+    const company = groups.find((group) => group.label === "Company")!;
+    const labels = groups.flatMap((group) => group.items.map((item) => item.label));
     expect(labels).not.toContain("Secrets");
     expect(labels).not.toContain("Feature flags");
-    expect(labels).toContain("Billing portal");
-    expect(workspace.items.find((item) => item.label === "Members")?.badge).toBe(2);
+    expect(company.items.some((item) => item.label === "Billing portal")).toBe(true);
+    expect(company.items.find((item) => item.label === "Members")?.badge).toBe(2);
     expect(groups.find((group) => group.label === "Data")!.items.map((item) => item.label)).toEqual(["Export"]);
   });
 
