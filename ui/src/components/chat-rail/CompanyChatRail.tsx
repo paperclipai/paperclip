@@ -4,6 +4,7 @@ import { History, MessageCircle, X } from "lucide-react";
 import { CHAT_RAIL_PIN_LIMIT, type Issue } from "@paperclipai/shared";
 import { agentChatsApi } from "@/api/agentChats";
 import { useAccountIdentity } from "@/api/companies-query";
+import { ChatHistory } from "@/components/ChatHistory";
 import { QueryErrorState } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { useCompany } from "@/context/CompanyContext";
@@ -29,14 +30,16 @@ export function CompanyChatRailLayout({ children }: { children: ReactNode }) {
   const companyId = selectedCompany?.issuePrefix.toUpperCase() === companyPrefix?.toUpperCase() ? selectedCompany?.id : null;
   const showRail = !!companyId && current && enabled && !isMobile;
   return (
-    <div className={showRail ? "flex h-dvh flex-col" : "contents"}>
+    <div className={showRail ? "flex h-dvh flex-col [&_[data-floating-chat-history]]:hidden" : "contents"}>
       <div className={showRail ? "min-h-0 flex-1 [&>.paperclip-app-shell]:h-full" : "contents"}>{children}</div>
-      {showRail && <CompanyChatRail key={`${companyId}:${userId}`} companyId={companyId} userId={userId} />}
+      {showRail && <CompanyChatRail key={`${companyId}:${userId}`} companyId={companyId} userId={userId} historyFooter={<ChatHistory inline />} />}
     </div>
   );
 }
 
-export function CompanyChatRail({ companyId, userId }: { companyId: string; userId: string | null }) {
+export function CompanyChatRail({ companyId, userId, historyFooter }: {
+  companyId: string; userId: string | null; historyFooter?: ReactNode;
+}) {
   const [open, setOpen] = useState<OpenPanel | null>(null);
   const panelId = useId();
   const panel = useRef<HTMLElement>(null);
@@ -160,6 +163,7 @@ export function CompanyChatRail({ companyId, userId }: { companyId: string; user
                 </Button>
               </div>;
             })}
+            {historyFooter}
           </div>}
         </section>
       )}

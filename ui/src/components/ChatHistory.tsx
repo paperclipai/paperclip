@@ -83,15 +83,17 @@ function ChatHistoryRows() {
   </>;
 }
 
-export function ChatHistory() {
+export function ChatHistory({ inline = false }: { inline?: boolean }) {
   const [open, setOpen] = useState(false);
-  return <div className="fixed bottom-3 right-3 z-30">
+  return <div data-floating-chat-history={!inline || undefined} className={inline ? undefined : "fixed bottom-3 right-3 z-30"}>
     <DropdownMenu open={open} onOpenChange={setOpen}>
       <DropdownMenuTrigger asChild>
-        <Button type="button" variant="outline" size="icon-sm" className="rounded-full bg-background shadow-sm"
-          aria-label="Chat history" title="Chat history"><History aria-hidden /></Button>
+        {inline
+          ? <Button type="button" variant="ghost" size="sm">All chats and sessions</Button>
+          : <Button type="button" variant="outline" size="icon-sm" className="rounded-full bg-background shadow-sm"
+              aria-label="Chat history" title="Chat history"><History aria-hidden /></Button>}
       </DropdownMenuTrigger>
-      <DropdownMenuContent side="top" align="end" className="w-80 max-w-(--radix-dropdown-menu-content-available-width)">
+      <DropdownMenuContent side="top" align={inline ? "start" : "end"} className="w-80 max-w-(--radix-dropdown-menu-content-available-width)">
         <DropdownMenuLabel>Chat history</DropdownMenuLabel>
         <DropdownMenuSeparator />
         {open && <ChatHistoryRows />}
