@@ -65,6 +65,7 @@ export function useConnectionPermissionSave({ companyId, connectionId, connectio
       for (const queryKey of [
         queryKeys.tools.connectionInstalls(connectionId),
         queryKeys.tools.testAgentAccessesForConnection(connectionId),
+        queryKeys.tools.connectionGrants(connectionId),
         queryKeys.tools.connection(connectionId),
         queryKeys.tools.catalog(connectionId),
         queryKeys.tools.profiles(companyId!),
