@@ -1056,6 +1056,18 @@ export function recoveryService(
     startSavedWorkRecovery?: AssignedWorkDeps["startSavedWorkRecovery"];
     cancelStalledQueuedRun?: AssignedWorkDeps["cancelStalledQueuedRun"];
     beforeOrphanedRunTerminalWrite?: (runId: string) => Promise<void>;
+    /**
+     * Releases a terminalized run's environment leases the way a normal run
+     * exit does. Without it the lease stays active and recovery-actions/resolve
+     * refuses with 409 until someone edits the database by hand.
+     */
+    releaseEnvironmentLeasesForRun?: (input: {
+      runId: string;
+      companyId: string;
+      agentId: string;
+      status: string;
+      failureReason: string | null;
+    }) => Promise<unknown>;
     beforeStaleLockClear?: (issueId: string) => Promise<void>;
     afterStrandedLatestRunRead?: (input: { issueId: string; runId: string | null }) => Promise<void>;
   },
@@ -6833,6 +6845,26 @@ export function recoveryService(
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, run.id));
       return { terminalized: false, status: current?.status ?? run.status };
+    }
+
+    // A dead process cannot release its own lease. Release it here, through
+    // the same path a normal run exit uses, so the board can resolve the
+    // recovery action. A live process keeps its lease until its own exit path
+    // releases it. A failure is logged and the sweep continues: the run is
+    // already terminal, so the lock clear below must not wait on the lease.
+    if (processGone) {
+      await deps.releaseEnvironmentLeasesForRun?.({
+        runId: updated.id,
+        companyId: updated.companyId,
+        agentId: updated.agentId,
+        status: terminalStatus,
+        failureReason: updated.error ?? null,
+      }).catch((error: unknown) => {
+        logger.warn(
+          { err: error, runId: updated.id },
+          "recovery backstop could not release environment leases for terminalized run",
+        );
+      });
     }
 
     // Telemetry is best-effort background work; it must not delay clearing

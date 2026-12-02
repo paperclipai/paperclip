@@ -10,6 +10,7 @@ import {
   activityLog,
   agents,
   agentWakeupRequests,
+  environmentLeases,
   companies,
   completionContracts,
   createDb,
@@ -32,6 +33,7 @@ vi.mock("../telemetry.ts", () => ({ getTelemetryClient: () => mockTelemetryClien
 import { heartbeatService } from "../services/heartbeat.ts";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { recoveryService } from "../services/recovery/service.ts";
+import { LEASE_RELEASE_DEFERRAL_KEY } from "../services/environment-lease-release-deferral.ts";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_STALE_LOCK_TEST_DATABASE_URL");
 const embeddedPostgresSupport = external ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
@@ -613,6 +615,79 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     expect(await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, runningRunId))).toEqual([{ status: "running" }]);
     expect(mockTelemetryClient.track).not.toHaveBeenCalled();
+  });
+
+  async function seedOrphanedRunWithLease() {
+    const { companyId, agentId, runningRunId } = await seed();
+    // The recorded process is gone and the run is native, so the backstop's
+    // process-death authority terminalizes it.
+    await db
+      .update(heartbeatRuns)
+      .set({ processPid: 2_000_000_000, runtimeMode: "native" })
+      .where(eq(heartbeatRuns.id, runningRunId));
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Orphaned running run — release lease",
+      status: "in_progress",
+      priority: "high",
+      assigneeAgentId: agentId,
+      checkoutRunId: runningRunId,
+      executionRunId: runningRunId,
+      executionLockedAt: new Date(),
+    });
+    // The lease the run acquired before its process died. While it stays
+    // active, recovery-actions/resolve refuses with 409.
+    const leaseId = randomUUID();
+    await db.insert(environmentLeases).values({
+      id: leaseId,
+      companyId,
+      heartbeatRunId: runningRunId,
+      issueId,
+      status: "active",
+      leasePolicy: "ephemeral",
+      provider: "local",
+      providerLeaseId: `local-${leaseId}`,
+    });
+    return { companyId, agentId, runningRunId, leaseId };
+  }
+
+  it("asks the lease release path for the run the backstop terminalizes", async () => {
+    const { companyId, agentId, runningRunId } = await seedOrphanedRunWithLease();
+    const releaseEnvironmentLeasesForRun = vi.fn(async () => undefined);
+
+    const result = await recoveryService(db, { enqueueWakeup: vi.fn(), releaseEnvironmentLeasesForRun })
+      .sweepStaleIssueLocks();
+
+    expect(result.terminalizedRunIds).toEqual([runningRunId]);
+    expect(releaseEnvironmentLeasesForRun).toHaveBeenCalledOnce();
+    expect(releaseEnvironmentLeasesForRun).toHaveBeenCalledWith({
+      runId: runningRunId,
+      companyId,
+      agentId,
+      status: "interrupted",
+      failureReason: expect.stringContaining("process and sandbox gone"),
+    });
+  });
+
+  it("records a lease release for the orphaned run through the heartbeat release path", async () => {
+    const { runningRunId, leaseId } = await seedOrphanedRunWithLease();
+
+    const result = await heartbeatService(db).sweepStaleIssueLocks();
+
+    expect(result.terminalizedRunIds).toEqual([runningRunId]);
+    // A native run's release is deferred to the orphan-lease queue, exactly as
+    // its normal exit defers it. The deferral record proves the release was
+    // requested; the queue then retries it until the lease is released.
+    const lease = await db
+      .select({ metadata: environmentLeases.metadata })
+      .from(environmentLeases)
+      .where(eq(environmentLeases.id, leaseId))
+      .then((rows) => rows[0]);
+    expect(lease?.metadata).toEqual(
+      expect.objectContaining({ [LEASE_RELEASE_DEFERRAL_KEY]: expect.objectContaining({ reason: "release_skipped" }) }),
+    );
   });
 
   it("preserves a process-less native run while same-run resumption owns its retry", async () => {
