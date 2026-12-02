@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { Play } from "lucide-react";
 import type { IssueWorkProduct } from "@paperclipai/shared";
 import {
@@ -49,7 +51,7 @@ function OutputMediaPreview({
     <>
       {isVideo ? (
         <video
-          src={meta.contentPath}
+          src={withBasePath(meta.contentPath, appBasePath)}
           className="h-full w-full object-cover"
           muted
           playsInline
@@ -57,7 +59,7 @@ function OutputMediaPreview({
         />
       ) : (
         <img
-          src={meta.contentPath}
+          src={withBasePath(meta.contentPath, appBasePath)}
           alt={filename}
           className="h-full w-full object-cover"
           loading="lazy"
@@ -90,7 +92,7 @@ function OutputMediaPreview({
 
   return (
     <a
-      href={meta.openPath}
+      href={withBasePath(meta.openPath, appBasePath)}
       target="_blank"
       rel="noreferrer"
       className={className}

@@ -233,3 +233,10 @@ describe("withoutBasePath", () => {
     expect(withoutBasePath(withBasePath(raw, "/_paperclip"), "/_paperclip")).toBe(raw);
   });
 });
+
+describe("withBasePath with a missing URL", () => {
+  it("passes null and undefined through, so a failed safety check stays empty", () => {
+    expect(withBasePath(null, "/_paperclip")).toBeNull();
+    expect(withBasePath(undefined, "/_paperclip")).toBeUndefined();
+  });
+});

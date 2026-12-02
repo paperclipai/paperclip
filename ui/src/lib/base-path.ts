@@ -37,8 +37,10 @@ export function withoutBasePath(url: string, basePath: string): string {
   return url;
 }
 
-export function withBasePath(url: string, basePath: string): string {
-  if (basePath === "") return url;
+export function withBasePath(url: string, basePath: string): string;
+export function withBasePath(url: string | null | undefined, basePath: string): string | null | undefined;
+export function withBasePath(url: string | null | undefined, basePath: string): string | null | undefined {
+  if (typeof url !== "string" || basePath === "") return url;
   if (!url.startsWith("/") || url.startsWith("//")) return url;
 
   const end = url.search(/[?#]/);

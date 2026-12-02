@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import type { CSSProperties, ReactNode } from "react";
 import type { To } from "react-router-dom";
 import { Link } from "@/lib/router";
@@ -149,7 +151,7 @@ export function ArtifactRow({ subject, to, href, external = false, onClick, expa
     </>
   );
   const label = `Open ${name}`;
-  const safeHref = safeNavigableUrl(href);
+  const safeHref = withBasePath(safeNavigableUrl(href), appBasePath);
   const control = to ? (
     <Link to={to} aria-label={label} data-testid={`${testId}-open`} className={CONTROL_CLASS}>
       {content}
