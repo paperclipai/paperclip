@@ -19,6 +19,7 @@ import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, isAiConnec
 import { testAgentSetup } from "@/lib/test-agent-setup";
 import { setupEfforts } from "../lib/agent-setup-fields";
 import { RuntimeTestCard } from "./RuntimeTestCard";
+import { agentSetupInProgress, useAgentLifecycleStatus } from "./AgentLifecycleStatus";
 import { useState, useEffect, useRef, useMemo, useCallback, Children, isValidElement, type ReactNode } from "react";
 import type { AdapterConfigSection } from "../adapters/types";
 import { useConfigSchema } from "../adapters/schema-config-fields";
@@ -1456,9 +1457,14 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   });
   const [testActionPending, setTestActionPending] = useState(false);
   const [testActionError, setTestActionError] = useState<string | null>(null);
-  const testActionLabel = "Test";
+  // Saving a new environment sets the agent up again. A test cannot run until that
+  // finishes, so the shared lifecycle poll (the header status) holds the test back.
+  const lifecycle = useAgentLifecycleStatus(props.mode === "edit" ? props.agent : undefined);
+  const agentSettingUp = props.mode === "edit"
+    && agentSetupInProgress(lifecycle.data?.lifecycleState ?? props.agent.lifecycleState);
+  const testActionLabel = agentSettingUp ? "Setting up" : "Test";
   const isSavePending = !isCreate && Boolean(props.isSaving);
-  const testEnvironmentDisabled = testActionPending || isSavePending || !selectedCompanyId;
+  const testEnvironmentDisabled = testActionPending || isSavePending || agentSettingUp || !selectedCompanyId;
 
   // Drop a stale Test result when the adapter type or the effective environment
   // changes. A held result would keep the login affordance visible for a target
@@ -1467,6 +1473,13 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // re-run on every render (the mutation object has a new identity each render).
   const resetTestEnvironmentRef = useRef(testEnvironment.reset);
   resetTestEnvironmentRef.current = testEnvironment.reset;
+
+  // A result from before setup describes resources that setup replaces.
+  useEffect(() => {
+    if (!agentSettingUp) return;
+    resetTestEnvironmentRef.current();
+    setTestActionError(null);
+  }, [agentSettingUp]);
 
   // Clear a stale Claude login claim when the adapter type or the effective
   // environment changes. A login binds `CLAUDE_CODE_OAUTH_TOKEN` to one specific
@@ -1575,7 +1588,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     if (!showAdapterTestEnvironmentButton || !props.onTestActionStateChange) return;
     props.onTestActionStateChange({
       disabled: testEnvironmentDisabled,
-      pending: testActionPending,
+      pending: testActionPending || agentSettingUp,
     });
     return () => {
       props.onTestActionStateChange?.({ disabled: true, pending: false });
@@ -1585,6 +1598,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     props.onTestActionStateChange,
     testEnvironmentDisabled,
     testActionPending,
+    agentSettingUp,
   ]);
 
   useEffect(() => {
@@ -2061,7 +2075,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               onClick={triggerTestEnvironment}
               disabled={testEnvironmentDisabled}
             >
-              {testActionPending ? `${testActionLabel}...` : testActionLabel}
+              {testActionPending || agentSettingUp ? `${testActionLabel}...` : testActionLabel}
             </Button>
           )}
         </div>}
@@ -2681,7 +2695,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           tone={panels ? "tile" : "card"}
           variant={isExternalRunner ? "prerequisites" : "connection"}
           metadataOnly={accountBoundCatalog}
-          state={testActionPending ? "running" : testActionError || testEnvironment.error ? "fail" : testResult?.status ?? "idle"}
+          state={agentSettingUp ? "setup" : testActionPending ? "running" : testActionError || testEnvironment.error ? "fail" : testResult?.status ?? "idle"}
           result={testResult ?? null}
           error={testActionError ?? (testEnvironment.error ? describeError(testEnvironment.error).body : null)}
           onTest={triggerTestEnvironment}

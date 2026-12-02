@@ -36,6 +36,11 @@ const copy = {
     description: "Check your model and provider connection, then try again.",
     action: "Retry test",
   },
+  setup: {
+    title: "Setting up agent",
+    description: "The agent is being set up for its saved environment. You can test it when setup finishes.",
+    action: "Setting up…",
+  },
 } as const;
 
 const prerequisiteCopy = {
@@ -44,6 +49,7 @@ const prerequisiteCopy = {
   pass: { title: "Setup checks passed", description: "Review the setup details before assigning work.", action: "Check again" },
   warn: { title: "Pairing required", description: "Create this agent, then pair it and verify event delivery.", action: "Check again" },
   fail: { title: "Prerequisite check failed", description: "Review the setup details and retry.", action: "Retry check" },
+  setup: { title: "Setting up agent", description: "The agent is being set up for its saved environment. You can check it when setup finishes.", action: "Setting up…" },
 } as const;
 
 export function RuntimeTestCard({
@@ -56,7 +62,8 @@ export function RuntimeTestCard({
   metadataOnly = false,
   tone = "card",
 }: {
-  state: TestState | "warn";
+  /** `setup`: the agent's lifecycle is setting it up, so a test cannot run yet. */
+  state: TestState | "warn" | "setup";
   result: AdapterEnvironmentTestResult | null;
   error?: string | null;
   onTest: () => void;
@@ -71,13 +78,14 @@ export function RuntimeTestCard({
   const content = missingRuntime
     ? { ...copy.fail, title: "Runtime missing", description: missingRuntime.message }
     : (variant === "prerequisites" ? prerequisiteCopy : copy)[state];
+  const busy = state === "running" || state === "setup";
   const description = metadataOnly && state === "idle"
     ? "Verify your saved token, runtime installation, and selected model without sending a model prompt."
     : metadataOnly && state === "running"
       ? "Checking the saved token, runtime, and selected model…"
       : content.description;
   const Icon =
-    state === "running"
+    busy
       ? Loader2
       : state === "pass"
         ? CircleCheck
@@ -105,7 +113,7 @@ export function RuntimeTestCard({
           <Icon
             className={cn(
               "size-4",
-              state === "running" && "animate-spin motion-reduce:animate-none",
+              busy && "animate-spin motion-reduce:animate-none",
             )}
           />
         </span>
@@ -125,14 +133,14 @@ export function RuntimeTestCard({
             variant="outline"
             size="sm"
             className="shrink-0 self-start sm:self-center"
-            disabled={disabled || state === "running"}
+            disabled={disabled || busy}
             onClick={onTest}
           >
             {content.action}
           </Button>
         </div>
       </div>
-      {result && result.checks.length > 0 && (
+      {state !== "setup" && result && result.checks.length > 0 && (
         <details
           key={`${state}:${result.testedAt}`}
           className="group border-t border-border"

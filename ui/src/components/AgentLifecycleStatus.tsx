@@ -25,6 +25,11 @@ function pendingPhase(state?: AgentLifecycleState) {
   return state && state in phases ? phases[state as keyof typeof phases] : undefined;
 }
 
+/** Whether the lifecycle is still setting the agent's resources up, so a connection test cannot run yet. */
+export function agentSetupInProgress(state?: AgentLifecycleState) {
+  return state === "preparing" || state === "pausing" || state === "resuming";
+}
+
 export function agentLifecycleRefetchInterval(state?: AgentLifecycleState) {
   return pendingPhase(state) ? 2_000 : 30_000;
 }

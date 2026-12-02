@@ -248,7 +248,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
         executionTarget: null, environmentName: environment.name, fallbackChecks: [{
           code: !input.agentId ? "environment_agent_required" : "environment_agent_preparing", level: "warn",
           message: !input.agentId ? "This environment needs a saved agent before its connection can be tested."
-            : "The agent computer is being prepared. Test the connection when preparation finishes.",
+            : "The agent is being set up for this environment. Test the connection when setup finishes.",
         }], release: noopRelease,
       };
       // The agent is set up only for its saved environment, so an unsaved choice has nothing to test yet.
