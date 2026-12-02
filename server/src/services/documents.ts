@@ -222,9 +222,9 @@ export function documentService(db: Db) {
       return revision ? { ...revision, isLatest: revision.latestRevisionId === revision.id } : null;
     },
 
-    listIssueDocumentRevisions: async (issueId: string, rawKey: string) => {
+    listIssueDocumentRevisions: async (issueId: string, rawKey: string, options: { limit?: number } = {}) => {
       const key = normalizeDocumentKey(rawKey);
-      return db
+      const query = db
         .select({
           id: documentRevisions.id,
           companyId: documentRevisions.companyId,
@@ -246,6 +246,8 @@ export function documentService(db: Db) {
         .innerJoin(documentRevisions, eq(documentRevisions.documentId, documents.id))
         .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key)))
         .orderBy(desc(documentRevisions.revisionNumber));
+      // Newest first, so a limit keeps the most recent revisions.
+      return options.limit === undefined ? query : query.limit(options.limit);
     },
 
     upsertIssueDocument: async (input: {

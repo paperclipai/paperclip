@@ -1,9 +1,10 @@
+import { useLoginAttemptHost } from "../../lib/agent-computer-login";
 import { healthApi } from "@/api/health";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { useLocalAiLogin } from "../ai-connections/useLocalAiLogin";
 import type { AiConnectionBinding, AiConnectionLoginIntent } from "@paperclipai/shared";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Cable } from "lucide-react";
+import { Cable, Cpu, Loader2 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { motion } from "motion/react";
 import {
@@ -16,9 +17,14 @@ import { AdapterLoginPanel } from "../AgentConfigForm";
 import { AdapterMark } from "./AgentBasicsDialog";
 import {
   LocalProviderLoginInstructions,
+  OnboardingSignInMark,
+  ProviderSubscriptionCard,
   OnboardingCardField,
   OnboardingLoginCard,
+  useLocalLoginPrimaryAction,
 } from "../AdapterLoginChrome";
+import { Button } from "../ui/button";
+import { ModelSourceMark } from "../onboarding/ModelSourceMark";
 import { ModelSourceTiles, type ModelConnectionMode } from "../onboarding/ModelSourceTiles";
 import { useQueryView } from "../QueryView";
 import { CredentialModeLink } from "../onboarding/CredentialModeLink";
@@ -38,15 +44,17 @@ export type ProviderConnection = {
 export function AgentProviderConnection({
   companyId,
   adapterType,
-  environmentId,
-  canLogin,
-  requiresAgent = false,
-  agentId,
+  environmentId: candidateId,
+  canLogin: candidateCanLogin,
+  requiresAgent: candidateRequiresAgent = false,
+  agentId: candidateAgentId,
+  loginHostPending: candidatePending = false,
   localEnvironment = false,
   onConnected,
   onDraftChanged,
   onBack,
   testConnection,
+  testConnectionPending = false,
   testError,
   managedAccount,
   advancedConnection,
@@ -57,15 +65,28 @@ export function AgentProviderConnection({
   canLogin: boolean;
   requiresAgent?: boolean;
   agentId?: string;
+  loginHostPending?: boolean;
   localEnvironment?: boolean;
   onConnected: (connection: ProviderConnection) => void;
   onDraftChanged?: () => void;
   onBack: () => void;
   testConnection: (connection: ProviderConnection) => Promise<boolean>;
+  testConnectionPending?: boolean;
   testError?: string | null;
   advancedConnection?: { content: ReactNode; value?: AiConnectionBinding };
   /** Connections supplies its access intent; presentation and login controllers stay shared. */
   managedAccount?: {
+    defaultAccountDialog?: boolean;
+    preparingEnvironment?: boolean;
+    draft?: {
+      method: "subscription" | "api";
+      setMethod: (method: "subscription" | "api") => void;
+      apiKey: string;
+      setApiKey: (key: string) => void;
+    };
+    onOtherModels?: () => void;
+    accountFields?: ReactNode;
+    advancedProviders?: ReactNode;
     intent: AiConnectionLoginIntent;
     nameForMethod?: (method: "subscription" | "api_key") => string;
     initialMethod?: "subscription" | "api_key";
@@ -106,17 +127,19 @@ export function AgentProviderConnection({
     setLoginPhase("preparing");
     setLoginRequested(false);
   };
-  const [methodChoice, setMethod] = useState<"subscription" | "api" | null>(managedAccount?.initialMethod === "api_key" ? "api" : managedAccount ? "subscription" : null);
+  const [localMethodChoice, setLocalMethod] = useState<"subscription" | "api" | null>(managedAccount?.initialMethod === "api_key" ? "api" : managedAccount ? "subscription" : null);
+  const methodChoice = managedAccount?.draft?.method ?? localMethodChoice;
+  const setMethod = managedAccount?.draft?.setMethod ?? setLocalMethod;
   const [advanced, setAdvanced] = useState(false);
   // Connections already selected the provider before showing this step.
   const [opened, setOpened] = useState(Boolean(advancedConnection || managedAccount));
   const [loginRequested, setLoginRequested] = useState(false);
-  const automaticComputer = requiresAgent && !agentId;
-  const awaitingLoginRequest = automaticComputer && !loginRequested;
   const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null);
   const [loginPhase, setLoginPhase] = useState<"preparing" | "ready" | "waiting" | "connecting">("preparing");
   const phaseBeforeSubmit = useRef<"ready" | "waiting">("ready");
-  const [apiKey, setApiKey] = useState("");
+  const [localKey, setLocalKey] = useState("");
+  const apiKey = managedAccount?.draft?.apiKey ?? localKey;
+  const setApiKey = managedAccount?.draft?.setApiKey ?? setLocalKey;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [storedConnection, setStoredConnection] =
@@ -155,6 +178,17 @@ export function AgentProviderConnection({
     (savedKeys.subscriptions.length > 0 || (adapterType === "claude_local" && !savedSubscription && storedLogin.data))
       ? "subscription" : savedKeys.options.length ? "api" : "subscription"
   );
+  const host = useLoginAttemptHost(
+    JSON.stringify([companyId, adapterType]),
+    opened && !advanced && method === "subscription" && !storedConnection,
+    !savedKeys.loading && !savedSubscription && !storedLogin.data && !managedAccount?.preparingEnvironment &&
+      (!candidateRequiresAgent || Boolean(candidateAgentId) || loginRequested),
+    { environmentId: candidateId, canLogin: candidateCanLogin, requiresAgent: candidateRequiresAgent, agentId: candidateAgentId, ready: !candidatePending },
+  );
+  const { environmentId, canLogin, requiresAgent, agentId } = host;
+  const loginHostPending = !host.ready;
+  const automaticComputer = requiresAgent && !agentId;
+  const awaitingLoginRequest = automaticComputer && !loginRequested;
   const authMethod = method === "api" ? "api_key" : "subscription";
   // Reconnect preserves an account's method. Choosing another method creates
   // an account for the same provider; the task host selects it after sign-in.
@@ -188,7 +222,7 @@ export function AgentProviderConnection({
     enabled: !managedAccount && !advanced && adapterType !== "antigravity_runtime",
   });
   async function connect() {
-    if (busy || managedAccount?.disabled) return;
+    if (busy || testConnectionPending || managedAccount?.disabled) return;
     const run = ++epoch.current;
     setBusy(true);
     setError(null);
@@ -263,10 +297,34 @@ export function AgentProviderConnection({
     !savedKeys.loading &&
     !storedLogin.data &&
     (Boolean(managedAccount) || auth.data?.status !== "present" || subscriptionId === "");
+  const localLoginPrimary = useLocalLoginPrimaryAction({
+    enabled: opened && !advanced && !needsLogin && method === "subscription" && canUseLocalLogin && !savedSubscription && !storedLogin.data,
+    adapterType,
+    login: localLogin,
+    onBeforeRetry: () => setError(null),
+  });
+  const localLoginAction = localLoginPrimary.action;
+  const wizardCard = managedAccount?.defaultAccountDialog &&
+    (adapterType === "claude_local" || adapterType === "codex_local");
+  const inlineLogin = Boolean(wizardCard && opened && method === "subscription");
+  const localReady = inlineLogin && !needsLogin && canUseLocalLogin && localLogin.status === "ready";
+  const autoSaved = useRef(false);
+  useEffect(() => {
+    if (!localReady) {
+      autoSaved.current = false;
+    } else if (!managedAccount?.disabled && !autoSaved.current) {
+      autoSaved.current = true;
+      void connect();
+    }
+  }, [localReady, managedAccount?.disabled, connect]);
+  const providerMark = wizardCard
+    ? <ModelSourceMark type={adapterType} Fallback={Loader2} />
+    : <AdapterMark type={adapterType} />;
   const switchMode = (next: ModelConnectionMode) => {
     if (advancedConnection && next === (advanced ? "advanced" : method)) return;
     onDraftChanged?.();
     cancel();
+    localLoginPrimary.resetSubmitting();
     setAdvanced(next === "advanced");
     setOpened(advancedConnection ? true : opened);
     savedManagedAccount.current = null;
@@ -278,23 +336,26 @@ export function AgentProviderConnection({
   return (
     <div className="min-w-0 max-w-full">
       <ModelSourceTiles
+        animateLayout={!wizardCard}
         label={advancedConnection ? "Connection type" : "Connect your model provider"}
         sources={advancedConnection ? [
-          { id: "subscription", label: provider, icon: <AdapterMark type={adapterType} />, credentialMode: "subscription" },
-          { id: "api", label: provider, icon: <AdapterMark type={adapterType} />, credentialMode: "api" },
+          { id: "subscription", label: provider, icon: providerMark, credentialMode: "subscription" },
+          { id: "api", label: provider, icon: providerMark, credentialMode: "api" },
           { id: "advanced", label: "Advanced", icon: <Cable className="size-6 text-muted-foreground" />, credentialMode: "advanced" },
         ] : [
           {
             id: adapterType,
             label: provider,
-            icon: <AdapterMark type={adapterType} />,
+            icon: providerMark,
           },
+          ...(wizardCard && managedAccount?.onOtherModels ? [{ id: "other", label: "Other Models", icon: <Cpu className="size-5" /> }] : []),
         ]}
         mode={advanced ? "advanced" : method}
         selectedId={advancedConnection ? (advanced ? "advanced" : method) : opened ? adapterType : null}
-        collapsed={!advancedConnection && opened}
+        collapsed={!wizardCard && !advancedConnection && opened}
         onSelect={id => {
           if (managedAccount?.disabled) return;
+          if (id === "other") { managedAccount?.onOtherModels?.(); return; }
           if (advancedConnection) switchMode(id as ModelConnectionMode);
           else setOpened(true);
         }}
@@ -304,6 +365,7 @@ export function AgentProviderConnection({
           <CredentialModeLink mode={method} onChange={switchMode} />
         </div>
       )}
+      {managedAccount?.accountFields && <div className="mt-6 grid gap-6">{managedAccount.accountFields}</div>}
       {advanced && advancedConnection ? <>
         <div className="pt-5">{advancedConnection.content}</div>
         <FooterNav
@@ -335,6 +397,7 @@ export function AgentProviderConnection({
             />
           </div>
         )}
+      <OnboardingSignInMark.Provider value={inlineLogin ? providerMark : null}>
       <motion.div
         initial={false}
         animate={{ height: opened ? "auto" : 0, opacity: opened ? 1 : 0 }}
@@ -345,7 +408,11 @@ export function AgentProviderConnection({
           <div className="pt-5">
             {method === "api" ? (
               <OnboardingLoginCard
-                instruction={
+                revealTogether={wizardCard}
+                instruction={wizardCard ? <span className="grid gap-1">
+                  <span>Provide your {provider} API key to connect.</span>
+                  <span>This will be your default {provider} account.</span>
+                </span> :
                   savedKeys.options.length
                     ? "Choose a saved API key or enter a new one"
                     : `Provide your ${provider} API key to connect`
@@ -384,6 +451,24 @@ export function AgentProviderConnection({
                     disabled={busy}
                   />
                 )}
+              </OnboardingLoginCard>
+            ) : needsLogin && loginHostPending ? (
+              <p role="status" className="text-sm text-muted-foreground">
+                Sign-in starts when your agent's computer is ready.
+              </p>
+            ) : inlineLogin && (managedAccount?.preparingEnvironment || (needsHealth && health.isPending && !needsLogin) ||
+                (canUseLocalLogin && !needsLogin && !localLogin.error && localLogin.status !== "expired" && !localReady &&
+                  (localLogin.preparing || !localLogin.authorizationUrl))) ? (
+              <ProviderSubscriptionCard loading providerName={provider}
+                mode={adapterType === "claude_local" ? "submitted_code" : "displayed_code"}>
+                {null}
+              </ProviderSubscriptionCard>
+            ) : inlineLogin && needsLogin && awaitingLoginRequest ? (
+              <OnboardingLoginCard revealTogether instruction={`Connect your ${provider} subscription.`}>
+                <Button type="button" disabled={managedAccount?.disabled} className="w-fit gap-1 rounded-full py-0 pl-3 pr-6"
+                  onClick={() => setLoginRequested(true)}>
+                  <span className="size-(--sz-30px) shrink-0">{providerMark}</span>Prepare sign-in
+                </Button>
               </OnboardingLoginCard>
             ) : needsLogin ? !awaitingLoginRequest && (
               <AdapterLoginPanel
@@ -426,8 +511,17 @@ export function AgentProviderConnection({
                   onConnected(connection);
                 }}
               />
-            ) : savedSubscription ? null : canUseLocalLogin && !storedLogin.data ? (
-              <LocalProviderLoginInstructions adapterType={adapterType} hostedRedirect={googleHostedRedirect} login={{ ...localLogin, retry: () => { setError(null); localLogin.retry(); } }} />
+            ) : savedSubscription ? null : localReady ? (
+              <p role="status" className="text-sm text-muted-foreground">
+                {error ? "Retry saving your connected account." : "Saving your connected account…"}
+              </p>
+            ) : canUseLocalLogin && !storedLogin.data ? (
+              <LocalProviderLoginInstructions
+                adapterType={adapterType}
+                hostedRedirect={googleHostedRedirect}
+                {...localLoginPrimary.instructionsProps}
+                login={{ ...localLogin, retry: () => { setError(null); localLogin.retry(); } }}
+              />
             ) : (
               <p className="text-sm text-muted-foreground">
                 {storedLogin.data
@@ -440,6 +534,7 @@ export function AgentProviderConnection({
           </div>
         )}
       </motion.div>
+      </OnboardingSignInMark.Provider>
       {!managedAccount && method === "subscription" && storedLoginView.kind === "error" && (
         <p role="alert" className="mt-4 text-sm text-destructive">
           Could not check your saved Claude subscription. Try again.
@@ -453,16 +548,22 @@ export function AgentProviderConnection({
       {needsHealth && healthView.kind === "error" && (
         <p role="alert" className="mt-4 text-sm text-destructive">Could not prepare sign-in. Reload this page to try again.</p>
       )}
+      {managedAccount?.advancedProviders && <div className="pt-2">{managedAccount.advancedProviders}</div>}
       <FooterNav
         onBack={() => {
-          if (opened && !advancedConnection) cancel();
-          else onBack();
+          if (opened && !advancedConnection) {
+            localLoginPrimary.resetSubmitting();
+            cancel();
+          } else onBack();
         }}
+        compact={Boolean(wizardCard)}
         primaryLabel={
-          opened && needsLogin
+          inlineLogin ? (localReady && error ? "Retry" : "Next") : opened && needsLogin
             ? loginPhase === "waiting" ? adapterType === "codex_local" ? "Waiting for auth…" : "Waiting for code"
               : loginPhase === "connecting" ? "Connecting"
               : automaticComputer && authorizationUrl ? `Continue to ${provider}` : `Sign in to ${provider}`
+            : localLoginAction
+              ? localLoginAction.label
             : busy
             ? "Connecting"
             : method === "subscription" &&
@@ -473,16 +574,20 @@ export function AgentProviderConnection({
                 : "Connect"
         }
         primaryDisabled={
-          managedAccount?.disabled ||
+          (needsLogin ? loginHostPending : testConnectionPending) ||
+          (inlineLogin && !(localReady && error)) || managedAccount?.disabled ||
           (Boolean(managedAccount) && method === "subscription" && !canLogin && !canUseLocalLogin) ||
-          (needsHealth && health.isPending) || localLogin.preparing || Boolean(localLogin.error) ||
-          (method === "subscription" && canUseLocalLogin && !savedSubscription && !storedLogin.data && localLogin.status !== "ready") ||
+          (needsHealth && health.isPending) ||
           (!managedAccount && adapterType !== "antigravity_runtime" && auth.isPending) ||
           savedKeys.loading ||
           (adapterType === "claude_local" && storedLogin.isPending) ||
           // The saved-subscription chooser renders outside the opened section,
           // so reusing the visible choice must not wait for a tile click.
           (!opened && !(method === "subscription" && savedSubscription)) ||
+          (localLoginAction
+            ? localLoginAction.disabled
+            : localLogin.preparing || Boolean(localLogin.error) ||
+              (method === "subscription" && canUseLocalLogin && !savedSubscription && !storedLogin.data && localLogin.status !== "ready")) ||
           (Boolean(needsLogin) && !awaitingLoginRequest && (!authorizationUrl || loginPhase !== "ready")) ||
           (method === "api" &&
             !apiKey.trim() &&
@@ -490,7 +595,14 @@ export function AgentProviderConnection({
             !selectedKey)
         }
         loading={busy}
-        primaryIcon={opened && needsLogin && !awaitingLoginRequest ? loginPhase === "ready" ? "none" : "spinner" : undefined}
+        loadingLabel={inlineLogin ? "Next" : undefined}
+        primaryIcon={
+          inlineLogin ? "arrow" : opened && needsLogin && !awaitingLoginRequest
+            ? loginPhase === "ready" ? "none" : "spinner"
+            : localLoginAction
+              ? localLoginAction.icon
+              : undefined
+        }
         onPrimary={() => {
           if (needsLogin) {
             if (awaitingLoginRequest) {
@@ -500,6 +612,8 @@ export function AgentProviderConnection({
             if (!authorizationUrl || loginPhase !== "ready") return;
             window.open(authorizationUrl, "_blank", "noreferrer,noopener");
             setLoginPhase("waiting");
+          } else if (localLoginPrimary.runPrimary()) {
+            return;
           } else void connect();
         }}
       />

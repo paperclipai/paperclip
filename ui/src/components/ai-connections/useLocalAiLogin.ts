@@ -3,11 +3,13 @@ import type { AiConnectionLoginIntent, LocalAiLoginAttempt, LocalAiLoginStatus }
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { describeError } from "@/api/errors";
 
+type LoginAttempt = Pick<LocalAiLoginAttempt, "sessionId" | "command">;
+
 /** Every authentication host uses the same local credential check and login lifecycle. */
-export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLoginIntent, enabled: boolean) {
+export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLoginIntent, enabled: boolean, resumeSessionId?: string | null) {
   const isolated = true;
   const active = Boolean(companyId && enabled);
-  const [attempt, setAttempt] = useState<LocalAiLoginAttempt | null>(null);
+  const [attempt, setAttempt] = useState<LoginAttempt | null>(null);
   const [status, setStatus] = useState<LocalAiLoginStatus["status"] | null>(null);
   const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null);
   const [code, setCode] = useState<string | null>(null);
@@ -19,7 +21,7 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
   const checkRef = useRef<(() => Promise<void>) | null>(null);
   const fastPollRemaining = useRef(0);
   const pending = useRef<Promise<unknown>>(Promise.resolve());
-  const current = useRef<{ key: string; companyId: string; request: Promise<LocalAiLoginAttempt> } | null>(null);
+  const current = useRef<{ key: string; companyId: string; request: Promise<LoginAttempt> } | null>(null);
   function cancelCurrent() {
     const previous = current.current;
     current.current = null;
@@ -27,6 +29,8 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
       .then((result) => aiConnectionsApi.cancelLocalLogin(previous.companyId, result.sessionId)).catch(() => {});
   }
   latestIntent.current = intent;
+  const resumeId = useRef(resumeSessionId);
+  resumeId.current = resumeSessionId;
   // Renaming the account does not restart sign-in; access/target changes do.
   const target = JSON.stringify({ ...intent, name: undefined });
   useEffect(() => {
@@ -45,7 +49,10 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
       cancelCurrent();
       const input = { ...latestIntent.current, ...(restartRequested.current ? { restart: true } : {}) };
       restartRequested.current = false;
-      const request = pending.current.then(() => aiConnectionsApi.startLocalLogin(companyId, input));
+      const sessionId = resumeId.current;
+      const request = sessionId && !input.restart
+        ? Promise.resolve({ sessionId })
+        : pending.current.then(() => aiConnectionsApi.startLocalLogin(companyId, input));
       current.current = { key, companyId, request };
       pending.current = request.catch(() => {});
     }
@@ -69,7 +76,7 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
         setError(next.error ?? (next.status === "expired" ? "This sign-in attempt expired. Start sign-in again." : null));
         // Stop polling a verified account. Focus rechecks after the provider
         // browser visit; sign-in never requires repeated Connect clicks.
-        if (next.status === "sign_in_required") {
+        if (next.status === "sign_in_required" && !next.error) {
           const delayMs = fastPollRemaining.current > 0 ? 1000 : 5000;
           if (fastPollRemaining.current > 0) fastPollRemaining.current -= 1;
           timer = setTimeout(() => void check(), delayMs);
@@ -98,6 +105,7 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
   }, [companyId, active, isolated, target, generation]);
   return {
     isolated,
+    sessionId: attempt?.sessionId,
     command: attempt?.command,
     authorizationUrl,
     code,
