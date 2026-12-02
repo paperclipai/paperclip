@@ -318,6 +318,8 @@ export interface IssueRelationIssueSummary {
   assigneeUserId: string | null;
   /** True when the related task is hidden; absent otherwise. Lists that leave hidden tasks out filter on it. */
   hidden?: true;
+  /** When the related task was created. Present on blocks and blocked-by lists, which sort by it. */
+  createdAt?: Date;
   terminalBlockers?: IssueRelationIssueSummary[];
   activeRecoveryAction?: IssueRecoveryAction | null;
   scheduledRetry?: IssueScheduledRetry | null;

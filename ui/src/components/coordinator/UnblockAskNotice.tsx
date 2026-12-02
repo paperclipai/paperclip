@@ -31,23 +31,28 @@ const priorityRank = (priority: string | null | undefined) => {
   const index = (ISSUE_PRIORITIES as readonly string[]).indexOf(priority ?? "");
   return index === -1 ? ISSUE_PRIORITIES.length : index;
 };
-const identifierNumber = (identifier: string | null) => Number(identifier?.match(/(\d+)$/)?.[1] ?? Number.MAX_SAFE_INTEGER);
+/** Milliseconds since the epoch; JSON carries the date as a string. A missing date sorts last. */
+const createdTime = (createdAt: Date | string | null | undefined) => {
+  const time = createdAt ? new Date(createdAt).getTime() : Number.NaN;
+  return Number.isNaN(time) ? Number.MAX_SAFE_INTEGER : time;
+};
 
 /**
  * The held-up tasks to list: open ones the viewer can read, in the card's
- * order (highest priority first, then the oldest, lowest-numbered task).
+ * order (highest priority first, then the oldest task, then by ID), so opening
+ * the list keeps the tasks the card named first.
  * A private task comes back as a locked reference with no status, and a
  * hidden task comes back marked hidden; both are left out, as the card's own
  * count leaves them out. Each task's sort keys are
  * read once, before sorting, so a task holding up hundreds stays cheap.
  */
 export function openHeldUpTasks(tasks: ReadonlyArray<IssueRelationIssueSummary | IssueLockedStub>): IssueRelationIssueSummary[] {
-  const keyed: Array<{ task: IssueRelationIssueSummary; rank: number; number: number }> = [];
+  const keyed: Array<{ task: IssueRelationIssueSummary; rank: number; created: number }> = [];
   for (const entry of tasks) {
     if (isLockedIssueStub(entry) || entry.hidden || !isOpen(entry.status)) continue;
-    keyed.push({ task: entry, rank: priorityRank(entry.priority), number: identifierNumber(entry.identifier) });
+    keyed.push({ task: entry, rank: priorityRank(entry.priority), created: createdTime(entry.createdAt) });
   }
-  keyed.sort((left, right) => left.rank - right.rank || left.number - right.number);
+  keyed.sort((left, right) => left.rank - right.rank || left.created - right.created || left.task.id.localeCompare(right.task.id));
   return keyed.map((entry) => entry.task);
 }
 

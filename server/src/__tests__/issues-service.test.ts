@@ -4547,6 +4547,26 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     expect(blocks.find((relation) => relation.id === visibleId)).not.toHaveProperty("hidden");
   });
 
+  it("includes each related task's creation date, so a list can keep the card's order", async () => {
+    const companyId = randomUUID();
+    await seedIssueCompany(db, companyId);
+
+    const blockerId = randomUUID();
+    const dependentId = randomUUID();
+    const createdAt = new Date("2026-01-05T09:00:00.000Z");
+    await db.insert(issues).values([
+      { id: blockerId, companyId, identifier: "PAP-1", title: "Blocker", status: "blocked", priority: "medium" },
+      { id: dependentId, companyId, identifier: "PAP-2", title: "Dependent", status: "todo", priority: "medium", createdAt },
+    ]);
+    await svc.update(dependentId, { blockedByIssueIds: [blockerId] });
+
+    const { blocks } = await svc.getRelationSummaries(blockerId);
+    const { blockedBy } = await svc.getRelationSummaries(dependentId);
+
+    expect(blocks.find((relation) => relation.id === dependentId)?.createdAt).toEqual(createdAt);
+    expect(blockedBy.find((relation) => relation.id === blockerId)?.createdAt).toBeInstanceOf(Date);
+  });
+
   it("adds terminal blockers to immediate blocked-by summaries", async () => {
     const companyId = randomUUID();
     await seedIssueCompany(db, companyId);
