@@ -105,7 +105,6 @@ describe("Coordinator pinned pages", () => {
     await renderSidebar();
     await click("More workspace pages");
     expect(morePopover()).not.toBeNull();
-    // Another tab pins the last page while More is open here.
     await act(async () => {
       localStorage.setItem(pinStorageKey, JSON.stringify(allPages));
       window.dispatchEvent(new StorageEvent("storage", { key: pinStorageKey }));
