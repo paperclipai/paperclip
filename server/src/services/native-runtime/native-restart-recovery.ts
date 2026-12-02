@@ -1689,7 +1689,7 @@ export async function claimNativeRestartRecoveries(input: {
         (!hasCheckpoint || inheritedCheckpointOnly) &&
         (!hasProviderEvidence || inheritedCheckpointOnly);
       // Only a session that a settled earlier run of this session saved is
-      // inherited; any other carried session stays held.
+      // inherited; any other carried session keeps its existing recovery decision.
       if (unclaimedBootstrap && row.run.sessionIdBefore) {
         unclaimedBootstrap = await carriesSettledPredecessorSession(tx, row.run, checkpointRecord.providerSessionId);
       }

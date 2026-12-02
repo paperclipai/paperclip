@@ -3471,10 +3471,10 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
   // next follow-up's metadata_format source.
   it.each([
     { label: "restarts", mode: "rebound" },
-    { label: "keeps a provider session no settled earlier run saved held in", mode: "no_predecessor" },
-    { label: "keeps a carried active turn held in", mode: "active_turn" },
-    { label: "keeps a projected provider event held in", mode: "provider_event" },
-    { label: "keeps a sessionIdBefore that differs from its checkpoint held in", mode: "other_session" },
+    { label: "keeps the reattach decision when no settled earlier run saved the provider session in", mode: "no_predecessor" },
+    { label: "keeps the reattach decision for a carried active turn in", mode: "active_turn" },
+    { label: "keeps the reattach decision for a projected provider event in", mode: "provider_event" },
+    { label: "keeps the reattach decision when sessionIdBefore differs from the checkpoint in", mode: "other_session" },
   ] as const)("$label an unclaimed continued-session follow-up", async ({ mode }) => {
     const fixture = await seedUnlaunchedRemoteClaim(`UNCLAIMED-CONTINUED-${mode}`);
     await reboundFollowUpCheckpoint(fixture, mode === "active_turn" ? { activeTurnId: "turn-in-flight" } : {},
@@ -3488,13 +3488,18 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
       agentId, seq: 901, stream: "system", level: "info", eventType: "session.started" });
     const [claim] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
       restartKind: "hard", runIds: [fixture.runId] });
+    const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
     if (mode !== "rebound") {
-      expect(claim).not.toMatchObject({ kind: "bootstrap_incomplete" });
+      // Excluded shapes must reach the pre-existing reattach decision, not a
+      // recovery error that would also avoid bootstrap_incomplete.
+      expect(claim).toMatchObject({ kind: "reattach_remote_runner", runId: fixture.runId, providerAttempt: 0,
+        controllerGeneration: 1 });
+      expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: "remote_runner_requires_sandbox_verification",
+        disposition: "reattach_remote_runner" });
       return;
     }
     expect(claim).toMatchObject({ kind: "bootstrap_incomplete", runId: fixture.runId, providerAttempt: 0, controllerGeneration: 1 });
-    const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
-      .where(eq(nativeRunFinalizations.runId, fixture.runId));
     expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: "remote_execution_never_claimed" });
   });
 
