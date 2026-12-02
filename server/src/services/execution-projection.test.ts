@@ -78,6 +78,21 @@ describe("execution truth projection", () => {
     if (state === "continued") expect(projected.successorRunId).toBe("new");
   });
 
+  it.each(["recorded", "wrong-source"] as const)("projects a recorded legacy execution without a queued continuation: %s", state => {
+    const stopped = run({ id: "old", status: "cancelled", runtimeMode: "legacy", finishedAt: now });
+    const action = { status: "resolved" as const, cause: "legacy_execution_requires_reconciliation", nextAction: "Reconcile",
+      evidence: { continuationDelivery: "not_requested",
+        executionReconciliation: { runId: state === "recorded" ? "old" : "another-run", providerStopped: true,
+          continuation: "none", actionOutcome: "completed" } } };
+    const projected = projectExecution(stopped, undefined, [], action, now);
+    if (state === "recorded") {
+      expect(projected).toMatchObject({ phase: "completed", label: "Execution recorded", cause: null,
+        nextAction: null, successorRunId: null });
+    } else {
+      expect(projected.label).not.toBe("Execution recorded");
+    }
+  });
+
   it("offers Stop for every live run, including a long-silent native turn", () => {
     const silentSince = new Date(now.getTime() - 35 * 60_000);
     const silent = run({ lastUsefulActionAt: silentSince, startedAt: silentSince });

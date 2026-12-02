@@ -90,6 +90,8 @@ type ExecutionReconciliationInput = {
   /** Board-only source repair: never authorize a continuation of this run. */
   workspaceRepairOnly?: boolean;
   controllerContainment?: { actionId: string; actorId: string };
+  /** Board-only record of a stopped legacy run without retained files: never authorize a continuation. */
+  legacyRecordOnly?: boolean;
 };
 
 export async function validateExecutionReconciliation(input: ExecutionReconciliationInput) {
@@ -156,6 +158,10 @@ async function validateExecutionReconciliationInScope(input: ExecutionReconcilia
     throw conflict(
       "The recovery source or task owner changed. Inspect the current execution before continuing.",
     );
+  }
+  if (input.legacyRecordOnly && (decision.continuation !== "none" || run.runtimeMode !== "legacy"
+    || retainedWorkspace || hasWorkspaceRestoreFailure(run.resultJson))) {
+    throw conflict("Only a stopped legacy execution without retained workspace files can be recorded without continuing it.");
   }
   if (hasWorkspaceRestoreFailure(run.resultJson) &&
       (!decision.workspaceRepairEvidence || decision.workspaceRepairEvidence.trim().length < 20)) {
@@ -228,7 +234,7 @@ async function validateExecutionReconciliationInScope(input: ExecutionReconcilia
     throw conflict(
       "The previous execution environment has not finished releasing its authority.",
     );
-  if (!repairOnly) await buildExecutionContinuation({
+  if (!repairOnly && !input.legacyRecordOnly) await buildExecutionContinuation({
     db,
     companyId,
     issueId,
@@ -250,10 +256,13 @@ export async function markExecutionReconciliation(
   decision: ExecutionReconciliation,
   actorId: string,
   deliveryOwner?: { kind: "chat_failed_run_retry"; actionId: string },
-  options?: { workspaceRepairOnly?: boolean; controllerContainmentOnly?: boolean },
+  options?: { workspaceRepairOnly?: boolean; controllerContainmentOnly?: boolean; legacyRecordOnly?: boolean },
 ) {
   if (options?.controllerContainmentOnly && (!decision.controllerStopped || !decision.controllerAuthorityDigest || deliveryOwner))
     throw conflict("Controller containment records no automatic continuation.");
+  if (options?.legacyRecordOnly && (decision.continuation !== "none" || deliveryOwner))
+    throw conflict("A recorded legacy execution requests no automatic continuation.");
+  const recordOnly = options?.workspaceRepairOnly || options?.controllerContainmentOnly || options?.legacyRecordOnly;
   if (options?.workspaceRepairOnly && (deliveryOwner || !hasRequiredWorkspaceRecovery(action.evidence))) {
     throw conflict("Workspace repair must target the retained source without a continuation owner.");
   }
@@ -305,7 +314,7 @@ export async function markExecutionReconciliation(
             actorId,
             recordedAt: new Date().toISOString(),
           },
-          continuationDelivery: options?.workspaceRepairOnly || options?.controllerContainmentOnly ? "not_requested" : deliveryOwner ? "delegated" : "pending",
+          continuationDelivery: recordOnly ? "not_requested" : deliveryOwner ? "delegated" : "pending",
           ...(deliveryOwner ? { continuationDeliveryOwner: deliveryOwner } : {}),
         },
       })
@@ -320,19 +329,19 @@ export async function markExecutionReconciliation(
         kind: issueRecoveryActions.kind,
         evidence: issueRecoveryActions.evidence,
       });
-    if (options?.controllerContainmentOnly) {
+    if (options?.controllerContainmentOnly || options?.legacyRecordOnly) {
       // A Retry clicked before the operator reviewed the effects must not turn
-      // into an automatic replay after containment. Retain only that exact,
-      // unadmitted source receipt as skipped; newer/accepted intents are untouched.
+      // into an automatic replay after a record-only decision. Retain only that
+      // exact, unadmitted source receipt as skipped; newer/accepted intents are untouched.
       await tx.update(agentWakeupRequests).set({ status: "skipped", finishedAt: new Date(), updatedAt: new Date(),
-        error: "controller_containment_requires_new_retry" }).where(and(
+        error: options.controllerContainmentOnly ? "controller_containment_requires_new_retry" : "legacy_reconciliation_requires_new_retry" }).where(and(
         eq(agentWakeupRequests.companyId, action.companyId), isNull(agentWakeupRequests.runId),
         inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${action.sourceIssueId}`,
         sql`${agentWakeupRequests.payload}->'taskRetry'->>'schema' = 'paperclip.task-retry.v1'`,
         sql`${agentWakeupRequests.payload}->'taskRetry'->>'sourceRunId' = ${decision.runId}`,
       ));
-      return;
+      if (options.controllerContainmentOnly) return;
     }
     if (
       !source || options?.workspaceRepairOnly ||

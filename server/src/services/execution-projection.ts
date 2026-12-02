@@ -430,6 +430,14 @@ export function projectExecution(
       projection.nextAction = "The original execution was contained and its action outcomes reviewed. Use Retry to request another attempt.";
       return set("failed", "Execution contained");
     }
+    if (recoveryAction.evidence.continuationDelivery === "not_requested"
+      && reconciliation && typeof reconciliation === "object" && !Array.isArray(reconciliation)
+      && "runId" in reconciliation && reconciliation.runId === run.id
+      && "continuation" in reconciliation && reconciliation.continuation === "none") {
+      projection.cause = null;
+      projection.nextAction = null;
+      return set("completed", "Execution recorded");
+    }
     const deliveredRunId = text(recoveryAction.evidence.continuationRunId);
     projection.successorRunId = deliveredRunId;
     projection.cause = null;

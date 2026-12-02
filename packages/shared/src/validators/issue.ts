@@ -679,6 +679,7 @@ export const resolveIssueRecoveryActionSchema = z
         providerStopped: z.literal(true),
         controllerStopped: z.literal(true).optional(),
         controllerAuthorityDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+        continuation: z.literal("none").optional(),
         actionOutcome: z.enum(["completed", "not_performed", "mixed"]),
         outcomeEvidence: z.string().trim().min(20).max(12000),
         workspaceRepairEvidence: z.string().trim().min(20).max(12000).optional(),
@@ -704,11 +705,19 @@ export const resolveIssueRecoveryActionSchema = z
         message: "Controller containment requires the exact recovery action, both stop confirmations, and its authority digest" });
       return;
     }
+    const legacyRecordOnly = reconciliation?.continuation === "none";
+    if (legacyRecordOnly && (!value.actionId || value.outcome !== "restored" || controllerContainment
+      || value.workspaceBaseRef || reconciliation?.actionOutcome !== "completed")) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["executionReconciliation", "continuation"],
+        message: "Recording a completed legacy execution requires the exact recovery action and a completed action outcome" });
+      return;
+    }
     if (value.outcome === "restored") {
-      // Source repair and complete controller containment record evidence
-      // without changing task state. The route checks the exact locked source,
-      // unchanged status, board authority, lease expiry, and cleanup evidence.
-      if (value.executionReconciliation?.workspaceRepairEvidence || controllerContainment) return;
+      // Source repair, complete controller containment, and legacy record-only
+      // reconciliation record evidence without changing task state. The route
+      // checks the exact locked source, unchanged status, board authority,
+      // lease expiry, and cleanup evidence.
+      if (value.executionReconciliation?.workspaceRepairEvidence || controllerContainment || legacyRecordOnly) return;
       if (
         value.sourceIssueStatus !== "todo" &&
         value.sourceIssueStatus !== "done" &&
