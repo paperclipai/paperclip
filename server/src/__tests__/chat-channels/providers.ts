@@ -734,8 +734,6 @@ export function chatSdkProvider(provider: ChatProvider): ChatSdkProvider {
   return provider;
 }
 
-
-
 export function makeThread(input: {
   channelId: string;
   id: string;
@@ -835,5 +833,3 @@ export function routesApp(
   app.use(errorHandler);
   return app;
 }
-
-

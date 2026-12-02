@@ -8,8 +8,7 @@
 //
 // vi.mock() only applies to the file that declares it, so each suite keeps its
 // own environment-execution-target mock and passes its `targets` map in.
-import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
-import { recordRequiredWorkspaceRestoreFailure, terminalizeLegacyExecution } from "../legacy-execution-recovery.js";
+import { recordRequiredWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { environmentService } from "../environments.js";
 import { classifyEnvironmentCapabilities, environmentRuntimeService } from "../environment-runtime.js";
