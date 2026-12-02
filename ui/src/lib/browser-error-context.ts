@@ -29,6 +29,7 @@ export function readBrowserErrorState() {
     ready_state?: "loading" | "interactive" | "complete";
     visibility_state?: "visible" | "hidden";
     translation_marker?: boolean;
+    automation?: boolean;
   } = {};
   if (typeof document !== "undefined") {
     // Each read is optional. A DOM wrapper or extension must not prevent the
@@ -46,6 +47,9 @@ export function readBrowserErrorState() {
     try {
       browserState.translation_marker = readPageTranslationMarker();
     } catch { /* diagnostic unavailable */ }
+    try {
+      browserState.automation = navigator.webdriver === true;
+    } catch {}
   }
   return browserState;
 }
@@ -98,6 +102,33 @@ function bucketElapsed(ms: number): ElapsedBucket {
 /** Classify without reading the rejected value or calling into the promise. */
 export function classifyRejectionReason(reason: unknown) {
   return reason === null ? "null" : typeof reason;
+}
+
+export type ThrownValueKind =
+  | "error"
+  | "error_stackless"
+  | "string"
+  | "number"
+  | "boolean"
+  | "bigint"
+  | "symbol"
+  | "undefined"
+  | "null"
+  | "object"
+  | "function";
+
+const STACK_FRAME_LINE = /^\s+at \S|^[^@\n]*@\S+:\d+:\d+\r?$/m;
+
+export function classifyThrownValue(value: unknown): ThrownValueKind {
+  try {
+    if (value instanceof Error) {
+      const stack: unknown = value.stack;
+      return typeof stack === "string" && STACK_FRAME_LINE.test(stack) ? "error" : "error_stackless";
+    }
+  } catch {
+    return "object";
+  }
+  return value === null ? "null" : typeof value;
 }
 
 function classifyRejectionPromise(event: PromiseRejectionEvent): RejectionPromiseKind {

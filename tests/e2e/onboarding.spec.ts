@@ -74,8 +74,16 @@ test.describe("Onboarding wizard", () => {
     await expect(
       page.getByRole("heading", { name: "What is the name of your organization?" }),
     ).toBeVisible({ timeout: 15_000 });
-    await page.getByPlaceholder("e.g. Northwind Labs").fill(COMPANY_NAME);
+    const organizationName = page.getByRole("textbox", { name: "Name", exact: true });
+    await organizationName.fill(COMPANY_NAME);
     delayCompanyListRefetch = true;
+    // Plain-HTTP origins have no crypto.randomUUID; the setup ID must still be a UUID.
+    await page.evaluate(() => {
+      Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
+    });
+    const firstSetupResponse = page.waitForResponse(response =>
+      response.request().method() === "POST" && /^\/api\/companies\/[^/]+\/agents$/.test(new URL(response.url()).pathname),
+      { timeout: 30_000 });
     await page.getByRole("button", { name: /^Continue/ }).click();
 
     // Step 1's "Next" now creates the company and goes straight to the agent.
@@ -95,6 +103,17 @@ test.describe("Onboarding wizard", () => {
     );
     expect(company, `company ${COMPANY_NAME} should exist`).toBeTruthy();
 
+    await page.getByRole("button", { name: "Back", exact: true }).click();
+    await expect(organizationName).toHaveValue(COMPANY_NAME);
+    await organizationName.fill("");
+    await expect(organizationName).toHaveValue("");
+    await expect(page.getByPlaceholder("e.g. Acme Co., Marketing department, Bob's team")
+      .and(page.locator(":placeholder-shown"))).toBeVisible();
+    const continueButton = page.getByRole("button", { name: "Continue", exact: true });
+    await expect(continueButton).toBeDisabled();
+    await organizationName.fill(COMPANY_NAME);
+    await continueButton.click();
+
     // And no company-level goal, which is the point rather than an omission.
     // Onboarding no longer asks for a mission, so writing one here would mean
     // inventing a goal the customer never chose. The mission is collected later
@@ -112,18 +131,14 @@ test.describe("Onboarding wizard", () => {
       "onboarding must not invent a mission the customer never gave",
     ).toBeFalsy();
 
-    // Name submission persists an inactive record before the provider question.
-    await page.evaluate(() => {
-      Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
-    });
-    await page.locator("#onboarding-agent-name").fill("Ada");
-    const firstSetupResponse = page.waitForResponse(response =>
-      response.request().method() === "POST" && response.url().endsWith(`/api/companies/${company.id}/agents`));
-    await page.getByRole("button", { name: "Next", exact: true }).click();
     const firstSetup = await (await firstSetupResponse).json();
     await page.evaluate(() => { Reflect.deleteProperty(crypto, "randomUUID"); });
     expect(firstSetup.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-    expect(firstSetup).toMatchObject({ name: "Ada", pauseReason: "setup", metadata: { setupAdapterPending: true } });
+    expect(firstSetup).toMatchObject({ companyId: company.id, pauseReason: "setup", metadata: { setupAdapterPending: true } });
+    await page.locator("#onboarding-agent-name").fill("Ada");
+    await page.getByRole("button", { name: "Next", exact: true }).click();
+    await expect.poll(async () => (await (await page.request.get(`/api/agents/${firstSetup.id}?companyId=${company.id}`)).json()).name)
+      .toBe("Ada");
     await expect(page.getByRole("radio").first()).toBeVisible();
     await expect(page.locator('[role="radio"][aria-checked="true"]')).toHaveCount(0);
 
@@ -171,7 +186,7 @@ test.describe("Onboarding wizard", () => {
     await page.emulateMedia({ reducedMotion: "no-preference" });
     await page.clock.install();
     await page.goto("/onboarding");
-    await page.getByPlaceholder("e.g. Northwind Labs").fill(`E2E-Picker-${Date.now()}`);
+    await page.getByRole("textbox", { name: "Name", exact: true }).fill(`E2E-Picker-${Date.now()}`);
     await page.getByRole("button", { name: /^Continue/ }).click();
     await page.locator("#onboarding-agent-name").fill("Ada");
     await page.locator("#onboarding-agent-name").press("Enter");
@@ -379,7 +394,7 @@ test.describe("Onboarding wizard", () => {
     await expect(
       page.getByRole("heading", { name: "What is the name of your organization?" }),
     ).toBeVisible({ timeout: 15_000 });
-    await page.getByPlaceholder("e.g. Northwind Labs").fill(`${COMPANY_NAME}-auth-signal`);
+    await page.getByRole("textbox", { name: "Name", exact: true }).fill(`${COMPANY_NAME}-auth-signal`);
     await page.getByRole("button", { name: /^Continue/ }).click();
 
     await page.waitForSelector("#onboarding-agent-name", { timeout: 30_000 });
@@ -393,7 +408,7 @@ test.describe("Onboarding wizard", () => {
 
     // Nothing before the row is answered: the card is the answer to the tile,
     // and the button has nothing to do until there is a source to do it with.
-    const cardInstruction = page.getByText("then come back and enter authorization code");
+    const cardInstruction = page.getByText("Return to this window and enter the authorization code.");
     await expect(cardInstruction).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Next", exact: true })).toBeDisabled();
 
@@ -404,18 +419,16 @@ test.describe("Onboarding wizard", () => {
     await source.click();
 
     await expect(cardInstruction).toBeVisible({ timeout: 30_000 });
-    // One destination, two ways to it: the card's own link for anyone
-    // finishing in another browser, and the step's button for the flow.
-    const cardLink = page.getByRole("link", { name: /^Sign in to / });
-    await expect(cardLink).toBeVisible({ timeout: 15_000 });
-    await expect(cardLink).toHaveAttribute("href", /claude\.ai\/oauth\/authorize/);
+    const signInButton = page.getByRole("button", { name: "Sign in", exact: true });
+    await expect(signInButton).toBeVisible({ timeout: 15_000 });
+    await expect(signInButton).toBeEnabled();
     await expect.poll(() => persistedAgentStatus).toBe(200);
     const persisted = await page.request.get(`/api/agents/${persistedAgentId}`);
     expect(persisted.ok()).toBe(true);
     expect(await persisted.json()).toMatchObject({ id: persistedAgentId, name: "Ada", defaultEnvironmentId: null });
     await expect(
-      page.getByRole("button", { name: /^Sign in to / }),
-    ).toBeEnabled({ timeout: 15_000 });
+      page.getByRole("button", { name: "Next", exact: true }),
+    ).toBeDisabled({ timeout: 15_000 });
     // No "Use saved login" here: the hire step applies a stored login itself.
     await expect(page.getByRole("button", { name: "Use saved login" })).toHaveCount(0);
     expect(hireCalled).toBe(false);

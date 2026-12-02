@@ -8,7 +8,7 @@ import { createNativeCredentialStore } from "./native-credential-store.js";
 
 const execute = promisify(execFile), roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
-async function fixture(target: "local" | "ssh" | "sandbox", provider: "codex" | "grok" | "antigravity" = "codex") {
+async function fixture(target: "local" | "ssh" | "sandbox", filename: "auth.json" | "acp_token.json" = "auth.json") {
   const root = await realpath(await mkdtemp(join(tmpdir(), "native-credential-store-"))); roots.push(root);
   const localHome = join(root, "local"), remoteHome = join(root, "remote");
   await mkdir(localHome); await mkdir(remoteHome);
@@ -22,7 +22,7 @@ async function fixture(target: "local" | "ssh" | "sandbox", provider: "codex" | 
       return { exitCode: (error as { code: number }).code, stdout: "", stderr: "" };
     }
   }) };
-  return { home, runner, store: createNativeCredentialStore({ provider, localHome,
+  return { home, runner, store: createNativeCredentialStore({ filename, localHome,
     ...(target === "local" ? {} : { remoteHome, runner: runner as never }) }) };
 }
 
@@ -35,8 +35,8 @@ it.each(["local", "ssh", "sandbox"] as const)("exports %s snapshots only on dema
   await expect(store.read()).rejects.toMatchObject({ code: "ENOENT" });
 });
 
-it.each((["codex", "grok", "antigravity"] as const).flatMap(provider => (["local", "ssh", "sandbox"] as const).map(target => ({ provider, target }))))("uses the $provider close handoff for $target when primary token file is absent", async ({ target, provider }) => {
-  const { home, store } = await fixture(target, provider);
+it.each((["auth.json", "acp_token.json"] as const).flatMap(filename => (["local", "ssh", "sandbox"] as const).map(target => ({ filename, target }))))("uses the $filename close handoff for $target when primary token file is absent", async ({ target, filename }) => {
+  const { home, store } = await fixture(target, filename);
   await writeFile(join(home, "auth-refresh.json"), '{"synthetic":"refresh"}', { mode: 0o600 });
   expect(await store.read()).toBe('{"synthetic":"refresh"}');
   await store.remove();
@@ -44,7 +44,7 @@ it.each((["codex", "grok", "antigravity"] as const).flatMap(provider => (["local
 });
 
 it.each(["local", "ssh", "sandbox"] as const)("reads and removes antigravity acp_token.json on %s targets", async target => {
-  const { home, store } = await fixture(target, "antigravity");
+  const { home, store } = await fixture(target, "acp_token.json");
   await writeFile(join(home, "acp_token.json"), '{"refresh_token":"synthetic"}', { mode: 0o600 });
   expect(await store.read()).toBe('{"refresh_token":"synthetic"}');
   await store.remove();
@@ -52,7 +52,7 @@ it.each(["local", "ssh", "sandbox"] as const)("reads and removes antigravity acp
 });
 
 it.each(["local", "ssh", "sandbox"] as const)("rejects unsafe %s files without falling back to another credential", async target => {
-  const { home, store } = await fixture(target, "grok");
+  const { home, store } = await fixture(target, "auth.json");
   await writeFile(join(home, "auth-refresh.json"), "must-not-read", { mode: 0o600 });
   await writeFile(join(home, "auth.json"), "unsafe", { mode: 0o644 });
   await expect(store.read()).rejects.toThrow();
@@ -66,7 +66,7 @@ it.each(["local", "ssh", "sandbox"] as const)("rejects unsafe %s files without f
 
 it("rejects truncated remote replies and timeouts", async () => {
   const runner = { execute: vi.fn(async () => ({ exitCode: 0, stdout: "not-base64!", timedOut: false })) };
-  const store = createNativeCredentialStore({ provider: "codex", localHome: "/unused", remoteHome: "/owned", runner: runner as never });
+  const store = createNativeCredentialStore({ filename: "auth.json", localHome: "/unused", remoteHome: "/owned", runner: runner as never });
   await expect(store.read()).rejects.toThrow("export invalid");
   runner.execute.mockResolvedValue({ exitCode: 0, stdout: "", timedOut: true });
   await expect(store.read()).rejects.toThrow("export unavailable");

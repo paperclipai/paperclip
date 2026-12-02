@@ -26,15 +26,16 @@ describe("heartbeat task markdown rendering", () => {
     }
   });
 
-  it("carries signup context and proposal boundaries into every onboarding chat turn, greeting only on arrival", () => {
+  it("carries signup context and proposal boundaries into every onboarding chat turn, including legacy greeting runs", () => {
     const input = { issue: { ...issue, conversationAgentId: "agent", description: '{"initialIdea":"Launch a newsletter"}' },
       nativeRunner: true, coordinatorWorkspace: true, onboardingChat: true };
     const greeting = buildPaperclipTaskMarkdown({ ...input, onboardingGreeting: true });
     expect(greeting).toContain("Welcome turn:");
-    expect(greeting).toContain("so it streams to the user");
+    expect(greeting).toContain("Return only the conversational welcome");
     for (const includeDescription of [true, false]) {
       const followup = buildPaperclipTaskMarkdown({ ...input, includeDescription });
       expect(followup).toContain("Launch a newsletter");
+      expect(followup).toContain("use the task description submitted with the starting-point card");
       expect(followup).toContain("concrete goal and clear exit criteria");
       expect(followup).toContain("begin a structured interview only when they request");
       expect(followup).toContain('interactionKind: "suggest_tasks"');

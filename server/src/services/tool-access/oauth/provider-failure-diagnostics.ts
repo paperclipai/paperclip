@@ -16,3 +16,10 @@ export function recordOAuthProviderFailure<T extends Error>(error: T, diagnostic
 export function oauthProviderFailureDiagnosticsFor(error: unknown): Readonly<OAuthProviderFailureDiagnostics> | null {
   return error instanceof Error ? recorded.get(error) ?? null : null;
 }
+
+export function isExpectedOAuthProviderFailure(error: unknown): boolean {
+  const diagnostics = oauthProviderFailureDiagnosticsFor(error);
+  return diagnostics?.operation === "dynamic_client_registration"
+    && diagnostics.httpStatus === 400
+    && diagnostics.providerError === "invalid_redirect_uri";
+}

@@ -16,9 +16,19 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { spawn } = require('node:child_process');
+// A local git command runs with this launcher as GIT_ASKPASS. Git asks it only
+// when no credential helper answers a request, for example when it fetches a
+// blob that a blobless clone left at a private origin. Git passes one prompt.
+const askpassPrompt = process.env.PAPERCLIP_GITHUB_OPERATION_ACTIVE === 'local' && process.argv.length === 3
+  ? /^(Username|Password) for '([^']+)': $/.exec(process.argv[2]) : null;
+// Only GitHub over HTTPS gets an answer. A GitHub username needs no broker answer.
+const askpassUrl = askpassPrompt ? (() => { try { return new URL(askpassPrompt[2]); } catch { return null; } })() : null;
+const askpassGitHub = Boolean(askpassUrl && askpassUrl.protocol === 'https:'
+  && ['github.com', 'www.github.com'].includes(askpassUrl.hostname) && !askpassUrl.port);
 // A PATH shim can capture this launcher's absolute path and call it again.
 // Reject that cycle before resolving another executable or capturing authority.
-if (process.env.PAPERCLIP_GITHUB_OPERATION_ACTIVE) {
+// Only a prompt from a local operation, which holds no credential, may continue.
+if (process.env.PAPERCLIP_GITHUB_OPERATION_ACTIVE && !askpassPrompt) {
   process.stderr.write('Paperclip: GitHub launcher_recursion_rejected.\n');
   process.exit(126);
 }
@@ -57,7 +67,29 @@ function connectorRepositoryTool(args) {
   if (program !== 'gh' || args[0] !== 'repo' || args.includes('--help') || args.includes('-h')) return null;
   return connectorRepositoryTools.get(args[1]) || null;
 }
+// The local operation that set GIT_ASKPASS serves its password, so one
+// operation asks the broker at most once however many objects Git fetches.
+function askOperation(socketPath) {
+  return new Promise(resolve => {
+    let answer = '';
+    const socket = require('node:net').connect(socketPath, () => socket.end('password'));
+    socket.setEncoding('utf8');
+    socket.on('data', chunk => { answer += chunk; });
+    socket.once('error', () => resolve(null));
+    socket.once('close', hadError => { if (!hadError) resolve(answer); });
+  });
+}
 async function main() {
+  if (askpassPrompt) {
+    if (!askpassGitHub) { process.exitCode = 1; return; }
+    if (askpassPrompt[1] === 'Username') { process.stdout.write('x-access-token\n'); return; }
+    const answer = process.env.PAPERCLIP_GITHUB_ASKPASS_SOCKET ? await askOperation(process.env.PAPERCLIP_GITHUB_ASKPASS_SOCKET) : null;
+    if (answer !== null) {
+      if (answer && !/[\r\n]/.test(answer)) process.stdout.write(answer + '\n');
+      else process.exitCode = 1;
+      return;
+    }
+  }
   let env = { ...process.env };
   const anonymousLauncher = ${anonymousLauncher ? 'true' : 'false'};
   let brokerAnonymous = false;
@@ -92,6 +124,8 @@ ${options.brokerFile ? String.raw`
 `}
   const diagnostic = (code) => process.stderr.write('Paperclip: GitHub ' + code + '; continuing without managed credentials.\n');
   let connected = false;
+  let localOperation = false;
+  let closeAskpass = () => {};
   const configRoot = env.GH_CONFIG_DIR || os.tmpdir();
   // A missing/unwritable scratch directory must not break local Git. The
   // fallback deliberately cannot load the host's gh authentication files.
@@ -122,7 +156,55 @@ ${options.brokerFile ? String.raw`
       GIT_CONFIG_KEY_4: 'user.useConfigOnly', GIT_CONFIG_VALUE_4: 'true',
     });
     const base = env.PAPERCLIP_GITHUB_BROKER_URL || env.PAPERCLIP_API_URL;
-    const askBroker = !anonymousLauncher && !brokerAnonymous && !isLocalCommand(process.argv.slice(2));
+    const brokerAllowed = !anonymousLauncher && !brokerAnonymous;
+    localOperation = !askpassPrompt && isLocalCommand(process.argv.slice(2));
+    const askBroker = brokerAllowed && !localOperation;
+    // A local command asks no broker. It can still need GitHub when it reads an
+    // object that a partial clone did not download, so Git can ask the broker
+    // through this launcher then. Git runs GIT_ASKPASS directly, without a shell.
+    delete env.PAPERCLIP_GITHUB_ASKPASS_SOCKET;
+    if (localOperation && program === 'git' && brokerAllowed && base && env.PAPERCLIP_GITHUB_BROKER_TOKEN) {
+      const launcher = env.GIT_ASKPASS = fs.realpathSync(process.argv[1]);
+      // The first password prompt runs this launcher once more to ask the broker.
+      // Later prompts reuse that answer, which stays in this process's memory.
+      // Without the socket, each prompt asks the broker itself.
+      let password = null;
+      const askBrokerOnce = () => password || (password = new Promise(resolve => {
+        const request = spawn(launcher, ["Password for 'https://github.com': "], { env: { ...env,
+          PAPERCLIP_GITHUB_OPERATION_ACTIVE: 'local', PAPERCLIP_GITHUB_ASKPASS_SOCKET: '' }, stdio: ['ignore', 'pipe', 'inherit'] });
+        let output = '';
+        request.stdout.setEncoding('utf8');
+        request.stdout.on('data', chunk => { output += chunk; });
+        request.once('error', () => resolve(''));
+        request.once('close', code => resolve(code === 0 ? output.trim() : ''));
+      }));
+      const server = require('node:net').createServer({ allowHalfOpen: true }, socket => {
+        let request = '';
+        socket.setEncoding('utf8');
+        socket.on('error', () => {});
+        socket.on('data', chunk => { request += chunk; if (request.length > 64) socket.destroy(); });
+        socket.on('end', () => {
+          if (request !== 'password') { socket.end(); return; }
+          askBrokerOnce().then(answer => socket.end(answer));
+        });
+      });
+      // A socket path has a limit of about 100 bytes, and the launcher directory
+      // can use most of that. So the socket gets its own private temporary directory.
+      let socketPath = null;
+      try {
+        const socketDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'paperclip-askpass-'));
+        process.once('exit', () => { try { fs.rmSync(socketDirectory, { recursive: true, force: true }); } catch {} });
+        socketPath = path.join(socketDirectory, 'socket');
+      } catch {}
+      if (socketPath && await new Promise(resolve => {
+        server.once('error', () => resolve(false));
+        server.listen(socketPath, () => resolve(true));
+      })) {
+        server.unref();
+        env.PAPERCLIP_GITHUB_ASKPASS_SOCKET = socketPath;
+        closeAskpass = () => server.close();
+      }
+    }
     try {
     let response;
     if (askBroker && base && env.PAPERCLIP_GITHUB_BROKER_TOKEN) {
@@ -189,6 +271,13 @@ ${options.brokerFile ? String.raw`
     } else if (askBroker) { diagnostic('capability_missing'); }
     } catch { diagnostic('broker_transport_unavailable'); }
   }
+  if (askpassPrompt) {
+    // Without an answer, Git fails as it did before.
+    const token = connected ? env.PAPERCLIP_GIT_TOKEN : '';
+    if (token && !/[\r\n]/.test(token)) process.stdout.write(token + '\n');
+    else process.exitCode = 1;
+    return;
+  }
   const connectorTool = connected ? connectorRepositoryTool(process.argv.slice(2)) : null;
   if (connectorTool) {
     process.stderr.write("Paperclip: use the GitHub connection's " + connectorTool + " tool instead of gh repo " + process.argv[3] +
@@ -198,7 +287,8 @@ ${options.brokerFile ? String.raw`
     return;
   }
   // Only this invocation and its children inherit the captured credential.
-  env.PAPERCLIP_GITHUB_OPERATION_ACTIVE = '1';
+  // A local operation holds none, so only its askpass prompts may run the launcher again.
+  env.PAPERCLIP_GITHUB_OPERATION_ACTIVE = localOperation ? 'local' : '1';
   // Its Git children use the real binary, so steering cannot split a gh operation.
   env.PATH = originalPath.join(path.delimiter);
   // Nested shell aliases must not reload the parent launcher profile and
@@ -209,7 +299,7 @@ ${options.brokerFile ? String.raw`
   const child = spawn(executable, process.argv.slice(2), { env, stdio: 'inherit' });
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
   child.once('error', () => { process.stderr.write('Paperclip: GitHub command could not start.\n'); process.exitCode = 1; });
-  child.once('exit', (code, signal) => { process.exitCode = code === null ? 128 : code; });
+  child.once('exit', (code, signal) => { closeAskpass(); process.exitCode = code === null ? 128 : code; });
 }
 main().catch(() => { process.stderr.write('Paperclip: GitHub launcher_setup_failed.\n'); process.exitCode = 1; });
 `;
