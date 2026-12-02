@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { agents, companies, companyMemberships, createDb, issues } from "@paperclipai/db";
+import { agents, companies, companyMemberships, createDb, issues, issueThreadInteractions } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -177,6 +177,19 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
     expect(cloudEvents).toEqual([
       { event: "chat.started", properties: { surface: "onboarding_chat", agent_id: agentId }, context: { userId: "user-1", companyId } },
     ]);
+  });
+
+  it("still emits chat.started on the first message after the owner cancelled a question card", async () => {
+    const chat = await issueService(db).create(companyId, {
+      title: "Chat with Coder", originKind: "onboarding_chat", status: "in_review", conversationState: "waiting",
+      conversationAgentId: agentId, conversationUserId: "user-1", assigneeAgentId: agentId, createdByUserId: "user-1",
+    });
+    await db.insert(issueThreadInteractions).values({
+      companyId, issueId: chat.id, kind: "ask_user_questions", status: "cancelled", resolvedByUserId: "user-1",
+      payload: { version: 1, questions: [] } as never,
+    });
+    await issueService(db).addComment(chat.id, "Hi", { userId: "user-1" });
+    expect(cloudEvents.map((entry) => entry.event)).toEqual(["chat.started"]);
   });
 
   it("emits no chat.started for a first message whose transaction rolls back, or on a task", async () => {

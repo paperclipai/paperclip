@@ -10,7 +10,7 @@ vi.mock("../telemetry.js", () => ({
   },
 }));
 
-import { prepareChatStartedOnFirstPersonTurn } from "../services/product-telemetry.ts";
+import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.ts";
 
 type Rows = { issue: unknown[]; comments: unknown[]; answers: unknown[] };
 
@@ -26,7 +26,7 @@ function fakeTx(rows: Rows) {
       from: (table: unknown) => ({
         where: () => {
           const result = Promise.resolve(byTable.get(table) ?? []);
-          return Object.assign(result, { limit: () => result });
+          return Object.assign(result, { limit: () => result, for: () => result });
         },
       }),
     }),
@@ -46,25 +46,22 @@ describe("chat.started telemetry", () => {
   });
 
   it("emits once the chat owner's first turn is written", async () => {
-    const emit = await prepareChatStartedOnFirstPersonTurn(
-      fakeTx({ issue: [chat], comments: [], answers: [] }), "chat-1", { userId: "user-1" });
-    expect(cloudEvents).toEqual([]);
-    emit?.();
+    await emitChatStartedIfFirstOwnerTurn(
+      fakeTx({ issue: [chat], comments: [], answers: [] }), { issueId: "chat-1", actor: { userId: "user-1" }, commentIds: ["c-1"] });
     expect(cloudEvents).toEqual([
       { event: "chat.started", properties: { surface: "onboarding_chat", agent_id: "agent-1" }, context: { userId: "user-1", companyId: "company-1" } },
     ]);
   });
 
   it("uses the agent_chat surface outside onboarding", async () => {
-    const emit = await prepareChatStartedOnFirstPersonTurn(
-      fakeTx({ issue: [{ ...chat, originKind: "manual" }], comments: [], answers: [] }), "chat-1", { userId: "user-1" });
-    emit?.();
+    await emitChatStartedIfFirstOwnerTurn(
+      fakeTx({ issue: [{ ...chat, originKind: "manual" }], comments: [], answers: [] }), { issueId: "chat-1", actor: { userId: "user-1" } });
     expect(cloudEvents.map((entry) => entry.properties)).toEqual([{ surface: "agent_chat", agent_id: "agent-1" }]);
   });
 
   it.each([
     ["an earlier message", { issue: [chat], comments: [{ id: "c" }], answers: [] }, { userId: "user-1" }],
-    ["an earlier answer", { issue: [chat], comments: [], answers: [{ id: "i" }] }, { userId: "user-1" }],
+    ["an earlier answered card", { issue: [chat], comments: [], answers: [{ id: "i" }] }, { userId: "user-1" }],
     ["another person", { issue: [chat], comments: [], answers: [] }, { userId: "user-2" }],
     ["an agent", { issue: [chat], comments: [], answers: [] }, { userId: "user-1", agentId: "agent-1" }],
     ["a run", { issue: [chat], comments: [], answers: [] }, { userId: "user-1", runId: "run-1" }],
@@ -72,7 +69,7 @@ describe("chat.started telemetry", () => {
     ["a task", { issue: [{ ...chat, conversationAgentId: null }], comments: [], answers: [] }, { userId: "user-1" }],
     ["the local board", { issue: [{ ...chat, conversationUserId: "local-board" }], comments: [], answers: [] }, { userId: "local-board" }],
   ])("emits nothing after %s", async (_label, rows, actor) => {
-    const emit = await prepareChatStartedOnFirstPersonTurn(fakeTx(rows as Rows), "chat-1", actor);
-    expect(emit).toBeNull();
+    await emitChatStartedIfFirstOwnerTurn(fakeTx(rows as Rows), { issueId: "chat-1", actor });
+    expect(cloudEvents).toEqual([]);
   });
 });

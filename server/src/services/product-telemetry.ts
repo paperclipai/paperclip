@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne, notInArray } from "drizzle-orm";
 import { afterTransactionCommit, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import {
@@ -61,47 +61,62 @@ export const CHAT_STARTED_EVENT = "chat.started";
 type ChatTurnStore = Pick<Db, "select">;
 
 /**
- * Call inside the transaction that records a person's chat message or answer,
- * before writing it and while holding the chat's issue row lock. Returns a
- * function to call after the write, which emits `chat.started` once that
- * transaction commits; returns null when this is not the chat owner's first
- * turn. It goes through the Cloud direct PostHog path only, so it does nothing
- * on self-hosted installs and with `PAPERCLIP_POSTHOG_DIRECT=0`. The
- * properties hold no free text: only the chat surface and the agent id that
+ * Call inside the transaction that has just written a person's chat message
+ * or question answer, passing the ids it wrote. When that write is the chat
+ * owner's first turn in the chat, this emits `chat.started` once the
+ * transaction commits. It locks the chat's issue row first (a no-op for
+ * callers that already hold it), so two concurrent first turns cannot both
+ * count. Agent, run, and system writes, other people's writes, and cancelled
+ * or skipped question cards never count.
+ *
+ * It goes through the Cloud direct PostHog path only, so it does nothing on
+ * self-hosted installs and with `PAPERCLIP_POSTHOG_DIRECT=0`. The properties
+ * hold no free text: only the chat surface and the agent id that
  * `agent.task_run` also carries.
  */
-export async function prepareChatStartedOnFirstPersonTurn(
+export async function emitChatStartedIfFirstOwnerTurn(
   tx: ChatTurnStore,
-  issueId: string,
-  actor: { userId?: string | null; agentId?: string | null; runId?: string | null; systemId?: string | null },
-): Promise<(() => void) | null> {
-  if (!actor.userId || actor.agentId || actor.runId || actor.systemId) return null;
+  input: {
+    issueId: string;
+    actor: { userId?: string | null; agentId?: string | null; runId?: string | null; systemId?: string | null };
+    /** Owner comments this transaction wrote in the chat. */
+    commentIds?: string[];
+    /** The question card this transaction answered. */
+    interactionId?: string;
+  },
+): Promise<void> {
+  const { actor, issueId } = input;
+  if (!actor.userId || actor.agentId || actor.runId || actor.systemId) return;
   const [chat] = await tx.select({
     companyId: issues.companyId,
     originKind: issues.originKind,
     conversationAgentId: issues.conversationAgentId,
     conversationUserId: issues.conversationUserId,
-  }).from(issues).where(eq(issues.id, issueId));
-  if (!chat?.conversationAgentId || chat.conversationUserId !== actor.userId) return null;
+  }).from(issues).where(eq(issues.id, issueId)).for("update");
+  if (!chat?.conversationAgentId || chat.conversationUserId !== actor.userId) return;
   const person = resolveTelemetryPerson({ taskCreatedByUserId: chat.conversationUserId });
-  if (!person) return null;
+  if (!person) return;
+  const commentIds = input.commentIds ?? [];
   const [priorMessage] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, chat.companyId),
     eq(issueComments.issueId, issueId),
     eq(issueComments.authorType, "user"),
     eq(issueComments.authorUserId, person.userId),
+    ...(commentIds.length > 0 ? [notInArray(issueComments.id, commentIds)] : []),
   )).limit(1);
-  if (priorMessage) return null;
+  if (priorMessage) return;
   const [priorAnswer] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, chat.companyId),
     eq(issueThreadInteractions.issueId, issueId),
+    eq(issueThreadInteractions.status, "answered"),
     eq(issueThreadInteractions.resolvedByUserId, person.userId),
+    ...(input.interactionId ? [ne(issueThreadInteractions.id, input.interactionId)] : []),
   )).limit(1);
-  if (priorAnswer) return null;
+  if (priorAnswer) return;
   const surface: AgentChatSurface = chat.originKind === ONBOARDING_CHAT_ORIGIN_KIND ? "onboarding_chat" : "agent_chat";
   const properties = { surface, agent_id: chat.conversationAgentId };
   const context = { userId: person.userId, companyId: chat.companyId };
-  return () => afterTransactionCommit(() => {
+  afterTransactionCommit(() => {
     try {
       trackCloudPostHogEvent(CHAT_STARTED_EVENT, properties, context);
     } catch (err) {
