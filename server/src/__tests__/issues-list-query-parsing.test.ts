@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { expect, it } from "vitest";
-import { issues } from "@paperclipai/db";
+import { costEvents, issues } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
 import {
   describeEmbeddedPostgres,
@@ -19,7 +19,10 @@ import {
 
 describeEmbeddedPostgres("issue list status query parsing", () => {
   const ctx = useEmbeddedPostgres("paperclip-issues-list-query-parsing-", {
-    resetEach: resetCompanyIssueFixtures,
+    resetEach: async (db) => {
+      await db.delete(costEvents);
+      await resetCompanyIssueFixtures(db);
+    },
   });
 
   async function listStatuses(query: string) {
@@ -144,4 +147,36 @@ describeEmbeddedPostgres("issue list status query parsing", () => {
     expect(res.headers["x-paperclip-next-offset"]).toBe("500");
   });
 
+  it("reports unpriced descendant usage only on an opted-in finished-task index", async () => {
+    const { companyId, actor } = await seedCompanyWithBoardAccess(ctx.db, "Finished task pricing");
+    const parentId = randomUUID();
+    const childId = randomUUID();
+    const pricedId = randomUUID();
+    await ctx.db.insert(issues).values([
+      { id: parentId, companyId, title: "Finished parent", status: "done" },
+      { id: childId, companyId, parentId, title: "Child with unpriced usage", status: "done" },
+      { id: pricedId, companyId, title: "Finished task with priced usage", status: "done" },
+    ]);
+    const usage = { companyId, usageKind: "decision", provider: "test", model: "test", occurredAt: new Date() };
+    await ctx.db.insert(costEvents).values([
+      { ...usage, issueId: childId, costStatus: "unpriced", costCents: 0, inputTokens: 10 },
+      { ...usage, issueId: pricedId, costStatus: "reported", costCents: 1, inputTokens: 10 },
+    ]);
+    const app = routeApp(ctx.db, actor, issueRoutes);
+    const path = `/api/companies/${companyId}/issues?view=index&status=done`;
+    const ordinary = await request(app).get(`${path}&limit=10`).expect(200);
+    expect(ordinary.body).toHaveLength(3);
+    for (const issue of ordinary.body) expect(issue).not.toHaveProperty("costUnpriced");
+
+    const withPricing = await request(app)
+      .get(`${path}&limit=10&includeCostPricing=true`)
+      .set("If-None-Match", ordinary.headers.etag)
+      .expect(200);
+    expect(withPricing.body).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: parentId, costUnpriced: true }),
+      expect.objectContaining({ id: childId, costUnpriced: true }),
+      expect.objectContaining({ id: pricedId, costUnpriced: false }),
+    ]));
+    await request(app).get(`${path}&includeCostPricing=true`).expect(400);
+  });
 });
