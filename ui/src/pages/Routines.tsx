@@ -1,10 +1,11 @@
+import { TriggersPausedBanner } from "@/components/settings/TriggersPausedBanner";
 import { useRoutineListView } from "../hooks/useRoutineListView";
 import { routineFilterKeys } from "../lib/routine-list-view";
 import { buildRoutineFilterOptions, selectRoutineRows } from "../lib/routine-list-data";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Navigate, useNavigate, useSearchParams } from "@/lib/router";
+import { Link, Navigate, useNavigate, useSearchParams } from "@/lib/router";
 import { Bot, Box, Folder, Plus, Repeat, Sparkles } from "lucide-react";
 import {
   LOOP_TRIGGER_ORDER,
@@ -652,6 +653,10 @@ export function Routines() {
   const GroupIcon = GROUP_ICONS[effectiveGroupBy];
   return (
     <div className={cn("min-w-0 max-w-full space-y-4", emptyList && "empty-state-page")}>
+      <TriggersPausedBanner />
+      <Link className="inline-flex text-sm text-muted-foreground underline-offset-4 hover:underline" to="/company/settings/triggers">
+        View triggers
+      </Link>
       <LoopsHeader
         scope={scope}
         onScopeChange={setScope}

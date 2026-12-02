@@ -3,6 +3,7 @@ import {
   COMPANY_STATUSES,
   ISSUE_THREAD_INTERACTION_RESOLVER_POLICIES,
 } from "../constants.js";
+import { MODEL_ROUTER_EFFORT_ORDER } from "../model-router.js";
 import { objectWithoutDefaults } from "./partial.js";
 
 const logoAssetIdSchema = z.string().guid().nullable().optional();
@@ -35,6 +36,8 @@ export const updateCompanySchema = objectWithoutDefaults(
     .partial()
     .extend({
       status: z.enum(COMPANY_STATUSES).optional(),
+      triggersPaused: z.boolean().optional(),
+      defaultReasoningEffort: z.enum(MODEL_ROUTER_EFFORT_ORDER).nullable().optional(),
       spentMonthlyCents: z.number().int().nonnegative().optional(),
       // PAP-749 task 1d-lite: the default decision owner (a user). `null` clears
       // it, sending ownerless cards back to Unassigned.

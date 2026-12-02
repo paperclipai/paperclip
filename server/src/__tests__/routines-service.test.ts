@@ -3300,6 +3300,27 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect((await svc.runRoutine(routine.id, { source: "api" })).status).toBe("issue_created");
   });
 
+  it("pauses company schedules while allowing manual runs, then resumes", async () => {
+    const { companyId, routine, svc, wakeups } = await seedFixture();
+    const { trigger } = await svc.createTrigger(routine.id, {
+      kind: "schedule", enabled: true, cronExpression: "0 9 * * *", timezone: "UTC",
+    }, {});
+    const now = new Date();
+    const makeDue = () => db.update(routineTriggers).set({ nextRunAt: now }).where(eq(routineTriggers.id, trigger.id));
+
+    await db.update(companies).set({ triggersPaused: true }).where(eq(companies.id, companyId));
+    await makeDue();
+    expect(await svc.tickScheduledTriggers(now)).toEqual({ triggered: 0 });
+    expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, routine.id))).toHaveLength(0);
+    expect(wakeups).toHaveLength(0);
+    expect((await svc.runRoutine(routine.id, { source: "manual" })).status).toBe("issue_created");
+    expect(wakeups).toHaveLength(1);
+
+    await db.update(companies).set({ triggersPaused: false }).where(eq(companies.id, companyId));
+    await makeDue();
+    expect(await svc.tickScheduledTriggers(now)).toEqual({ triggered: 1 });
+  });
+
   it("suppresses scheduled ticks while the routine project is paused, then resumes when unpaused", async () => {
     const { companyId, projectId, routine, svc } = await seedFixture();
     const { trigger } = await svc.createTrigger(

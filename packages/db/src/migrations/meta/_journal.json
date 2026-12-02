@@ -3662,6 +3662,13 @@
       "when": 1796171964780,
       "tag": "0524_wiki_pages",
       "breakpoints": true
+    },
+    {
+      "idx": 525,
+      "version": "7",
+      "when": 1796174460385,
+      "tag": "0525_company_trigger_settings",
+      "breakpoints": true
     }
   ]
 }

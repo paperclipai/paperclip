@@ -1,3 +1,4 @@
+import { TriggersPausedBanner } from "@/components/settings/TriggersPausedBanner";
 import { useRoutineListView } from "../hooks/useRoutineListView";
 import { routineFilterKeys } from "../lib/routine-list-view";
 import { buildRoutineFilterOptions, selectRoutineRows } from "../lib/routine-list-data";
@@ -568,6 +569,10 @@ export function Routines() {
   return (
     <div className={cn("space-y-6", emptyList && "empty-state-page")}>
       <h1 className="sr-only">Loops</h1>
+      <TriggersPausedBanner />
+      <Link className="inline-flex text-sm text-muted-foreground underline-offset-4 hover:underline" to="/company/settings/triggers">
+        View triggers
+      </Link>
       <RoutinesToolbar
         showListControls={activeTab === "routines"}
         query={query} onQueryChange={query => updateRoutineView({ query })}

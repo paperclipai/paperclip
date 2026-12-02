@@ -1,0 +1,2 @@
+ALTER TABLE "companies" ADD COLUMN IF NOT EXISTS "triggers_paused" boolean DEFAULT false NOT NULL;--> statement-breakpoint
+ALTER TABLE "companies" ADD COLUMN IF NOT EXISTS "default_reasoning_effort" text;

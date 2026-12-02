@@ -397,7 +397,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const showCreateRunPolicySection = props.showCreateRunPolicySection ?? true;
   const hideInstructionsFile = props.hideInstructionsFile ?? false;
   const canConfigureProviderTrace = props.canConfigureProviderTrace === true;
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompany, selectedCompanyId } = useCompany();
   const queryClient = useQueryClient();
   const environmentVariablesEditorRef = useRef<EnvironmentVariablesEditorHandle | null>(null);
 
@@ -1654,6 +1654,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                     label: id === "xhigh" ? "X-High" : id[0].toUpperCase() + id.slice(1),
                   }))]
                 : claudeThinkingEffortOptions;
+  const companyEffort = selectedCompany?.defaultReasoningEffort;
+  const inheritsCompanyEffort = companyEffort && ["codex_local", "claude_local", "grok_local", "kimi_local", "opencode_local", "pi_local"].includes(harnessType)
+    && thinkingEffortOptions.some((option) => option.id !== "");
+  const displayedEffortOptions = inheritsCompanyEffort
+    ? thinkingEffortOptions.map((option) => option.id ? option : { ...option, label: `Company default (${companyEffort})` })
+    : thinkingEffortOptions;
   const currentThinkingEffort = isCreate
     ? val!.thinkingEffort
     : isCodexHarness || (adapterType === "paperclip_runner" && ["claude_local", "grok_local"].includes(harnessType))
@@ -2308,7 +2314,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 <>
                   <ThinkingEffortDropdown
                     value={currentThinkingEffort}
-                    options={thinkingEffortOptions}
+                    options={displayedEffortOptions}
                     onChange={(v) =>
                       isCreate
                         ? set!({ thinkingEffort: v })

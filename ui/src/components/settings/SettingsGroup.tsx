@@ -1,6 +1,4 @@
 import type { ReactNode } from "react";
-import { X } from "lucide-react";
-import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 
 /**
@@ -35,23 +33,15 @@ export function SettingsPageHeader({
   actions?: ReactNode;
 }) {
   return (
-    <div data-slot="settings-page-header" className="flex flex-col gap-3">
-      <div className="flex min-h-10 items-center gap-3 border-b border-border pb-3">
-        <h1 className="flex-1 text-lg font-semibold text-foreground">{title}</h1>
-        {actions}
-        <Link
-          to="/dashboard"
-          aria-label="Close settings"
-          title="Close (Esc)"
-          className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-        >
-          <X className="h-4 w-4" aria-hidden="true" />
-        </Link>
+    <header data-slot="settings-page-header" className="flex flex-wrap items-start justify-between gap-3">
+      <div className="flex min-w-0 flex-col gap-1">
+        <h1 className="text-xl font-semibold text-foreground">{title}</h1>
+        {description ? (
+          <p className="max-w-2xl text-sm leading-relaxed text-muted-foreground">{description}</p>
+        ) : null}
       </div>
-      {description ? (
-        <p className="max-w-2xl text-sm leading-relaxed text-muted-foreground">{description}</p>
-      ) : null}
-    </div>
+      {actions}
+    </header>
   );
 }
 

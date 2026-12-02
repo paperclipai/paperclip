@@ -26,6 +26,8 @@ export const companies = pgTable(
     // user's "For you" list (Raise limit / Keep paused) while the Company view
     // keeps showing it. Placement only; it grants no authority.
     budgetOwnerUserId: text("budget_owner_user_id"),
+    triggersPaused: boolean("triggers_paused").notNull().default(false),
+    defaultReasoningEffort: text("default_reasoning_effort"),
     requireBoardApprovalForNewAgents: boolean("require_board_approval_for_new_agents")
       .notNull()
       .default(false),
