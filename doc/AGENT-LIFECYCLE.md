@@ -198,10 +198,16 @@ plugins are selected for all agents, including a sandbox provider that declares
 `requiresAgent: true`.
 
 When an agent moves to such an environment, the host adds the plugin at the next
-`preparing` or `resuming` step. Moving a `ready` agent to an environment that
-needs a new plugin automatically pauses execution, waits for the host and
-existing plugins to stop, resumes with the new plugin, and verifies the saved
-configuration before admitting work. The change and pause request commit
+`preparing` or `resuming` step. The plugin prepares the agent for the
+environment's driver: each request carries `environmentDriverKey`, and nothing
+else about the environment. So an agent needs setup again when it moves to an
+environment whose plugin has not prepared it, or whose plugin prepared it for
+another driver. A move between two environments with the same plugin and driver
+needs no setup. A move back to the plugin's environment from an environment that
+the plugin does not serve also runs setup again. Moving a `ready` agent to an
+environment that needs setup automatically pauses execution, waits for the host
+and existing plugins to stop, resumes with the plugin set up for the new
+driver, and verifies the saved configuration before admitting work. The change and pause request commit
 together; retries and server restarts retain the pending operation. Manual,
 budget, and company holds still prevent automatic resume. An agent in
 `verifying` returns to `preparing`. An agent that moves away keeps the selection until it is terminated,
@@ -215,8 +221,22 @@ before the change; an unauthorized request cannot save the environment or pause
 the agent.
 
 Saving an environment or the instance default that gives such a plugin to `ready`
-or `verifying` agents without that selection returns a conflict. Pause those agents,
-save the change, and then resume them.
+or `verifying` agents without that selection returns a conflict. The same applies
+when the change keeps the plugin but changes its driver; then every `ready` or
+`verifying` agent on the environment needs setup. Pause those agents, save the
+change, and then resume them.
+
+This save check trusts a selection when the old environment uses another plugin
+or none. An agent keeps its selection after it leaves the plugin's environment.
+So an agent that was set up for one driver, then moved to an environment that
+the plugin does not serve, can follow a later environment or instance default
+save to another driver of the same plugin without setup. Its next lease on the
+new driver can fail. Pausing and resuming the agent runs setup for the new
+driver.
+
+A connection test on such an environment runs only for the environment that the
+agent has saved. A test of another plugin or driver, before the agent is saved
+with it, returns the `environment_agent_unsaved` warning without a lease.
 
 Each request contains these fields:
 

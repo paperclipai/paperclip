@@ -4,16 +4,23 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import type { Db } from "@paperclipai/db";
-import { CLOUD_TRIAL_EXHAUSTED_ERROR_CODE } from "@paperclipai/shared";
+import {
+  CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
+  CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
+} from "@paperclipai/shared";
 import { OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/shared/openrouter-attribution";
 import { unprocessable } from "../errors.js";
-import { instanceSettingsService } from "./instance-settings.js";
 import {
   CloudTrialExhaustedError,
+  CloudTrialWorkRequiresModelError,
   readJsonRecord,
   stripOpenRouterPrefix,
   type CloudTrialKeyStore,
 } from "./cloud-trial-key-store.js";
+import {
+  resolveEffectiveOnboardingConfig,
+  resolveHeldTrialIssues,
+} from "./cloud-trial-status.js";
 
 const PROXY_REQUEST_TIMEOUT_MS = 180_000;
 const MAX_PROXY_REQUEST_BYTES = 16 * 1024 * 1024;
@@ -82,12 +89,26 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       agentId: string;
       runId: string;
       model?: string;
+      probeOnly?: boolean;
     },
   ): Promise<PreparedCloudTrialRuntime> {
-    const experimental = await instanceSettingsService(db).getExperimental();
-    if (!experimental.enableCloudTrialInference) {
+    const effective = await resolveEffectiveOnboardingConfig(db, keyStore);
+    if (!effective.trialInferenceEnabled) {
       throw unprocessable("Cloud starter inference is not enabled on this instance.", {
         code: "cloud_trial_disabled",
+      });
+    }
+
+    const heldIssues =
+      keyStore.getGateReason(input.companyId) === "work_requires_model"
+        ? keyStore.getHeldIssues(input.companyId)
+        : await resolveHeldTrialIssues(db, input.companyId, keyStore, true);
+    if (heldIssues.length > 0) {
+      throw new CloudTrialWorkRequiresModelError(undefined, {
+        companyId: input.companyId,
+        agentId: input.agentId,
+        runId: input.runId,
+        heldIssueIds: heldIssues.map((h) => h.id),
       });
     }
 
@@ -129,7 +150,9 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
     const serverOrigin = (env.PAPERCLIP_API_URL?.trim() || "http://127.0.0.1:3100").replace(/\/+$/, "");
     const proxyUrl = `${serverOrigin}/api/internal/cloud-inference/v1`;
     const token = `${RUN_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
-    keyStore.recordRunPrepared();
+    if (!input.probeOnly) {
+      keyStore.recordRunPrepared();
+    }
 
     activeRunTokens.set(token, {
       token,
@@ -181,6 +204,21 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
               code === "proxy_token_not_found_on_instance"
                 ? "Trial proxy token is no longer active on this server instance"
                 : "Invalid or expired trial proxy token",
+          },
+        }),
+      );
+      return;
+    }
+
+    if (keyStore.getGateReason(tokenRecord.companyId) === "work_requires_model") {
+      activeRunTokens.delete(tokenRecord.token);
+      res.statusCode = 402;
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          error: {
+            code: CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
+            message: "Connect a model provider to run tasks and continue chatting.",
           },
         }),
       );

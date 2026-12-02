@@ -1,4 +1,6 @@
 import { Command } from "commander";
+import { handleBoardError, isPcBinary } from "../board/client.js";
+import { handleBoardWhoami } from "../board/agent-auth.js";
 import {
   addCommonClientOptions,
   apiPath,
@@ -364,16 +366,41 @@ export function registerAccessCommands(program: Command): void {
   );
 }
 
+interface WhoamiOptions extends BaseClientOptions {
+  as?: string;
+  company?: string;
+  companyId?: string;
+}
+
+function shouldUseBoardWhoami(opts: WhoamiOptions): boolean {
+  if (opts.as !== undefined) return true;
+  if (opts.company !== undefined) return true;
+  if (opts.companyId !== undefined) return true;
+  if (Boolean(process.env.PAPERCLIP_PROFILE?.trim())) return true;
+  if (isPcBinary()) return true;
+  return false;
+}
+
 function addWhoamiCommand(parent: Command): void {
   addCommonClientOptions(
     parent
       .command("whoami")
       .description("Show current CLI auth identity")
-      .action(async (opts: BaseClientOptions) => {
+      .option("--as <profile>", "Resolve identity for a profile or registered agent")
+      .option("--company <id-or-prefix>", "Company ID or issue prefix (e.g. PAP)")
+      .option("-C, --company-id <id>", "Company ID")
+      .action(async (opts: WhoamiOptions) => {
         try {
+          if (shouldUseBoardWhoami(opts)) {
+            await handleBoardWhoami(opts);
+            return;
+          }
           const ctx = resolveCommandContext(opts);
           printOutput(await ctx.api.get("/api/cli-auth/me"), { json: ctx.json });
         } catch (err) {
+          if (shouldUseBoardWhoami(opts)) {
+            handleBoardError(err, opts);
+          }
           handleCommandError(err);
         }
       }),

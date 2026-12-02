@@ -37,6 +37,7 @@ export async function notifyIssueRecovery(transaction: object,
     ...(scope.issueId ? { issueId: scope.issueId } : scope.everyTask ? { everyTask: true } : {}) });
   for (const queue of COMPANY_QUEUES) await notifyDeliveryWork(transaction, queue, companyHint);
   for (const queue of TASK_QUEUES) await notifyDeliveryWork(transaction, queue, taskHint);
+  await notifyDeliveryWork(transaction, DELIVERY_QUEUES.managedChannelPools, taskHint);
 }
 
 /** An agent status change: the company queues, and on the task queues only
@@ -46,6 +47,7 @@ export async function notifyAgentRecovery(transaction: object, scope: { companyI
   const agentHint = JSON.stringify({ companyId: scope.companyId, agentId: scope.agentId });
   for (const queue of COMPANY_QUEUES) await notifyDeliveryWork(transaction, queue, companyHint);
   for (const queue of TASK_QUEUES) await notifyDeliveryWork(transaction, queue, agentHint);
+  await notifyDeliveryWork(transaction, DELIVERY_QUEUES.managedChannelPools, agentHint);
 }
 
 export async function notifyCompanyRecovery(transaction: object, companyId: string) {
