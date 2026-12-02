@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Bold, Code, Italic, List, Paperclip, X } from "lucide-react";
 import { Dialog as DialogPrimitive } from "radix-ui";
+import { Kbd } from "@/components/Kbd";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { feedbackApi, type FeedbackAttachmentInput } from "@/api/feedback";
 import { useOptionalToastActions } from "@/context/ToastContext";
+import { modKeyLabel } from "@/lib/nav-shortcuts";
 import { cn } from "@/lib/utils";
 
 /**
@@ -337,7 +339,7 @@ export function FeedbackDialogContent({ onClose }: { onClose: () => void }) {
               className="flex h-8 items-center gap-2 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             >
               Send
-              <kbd className="font-sans text-xs opacity-70">⌘↵</kbd>
+              <Kbd reveal keys={[modKeyLabel(), "↵"]} className="ml-0 [&_kbd]:border-current [&_kbd]:text-current" />
             </button>
           </div>
         </div>
