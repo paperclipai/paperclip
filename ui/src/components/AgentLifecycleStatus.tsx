@@ -25,6 +25,10 @@ function pendingPhase(state?: AgentLifecycleState) {
   return state && state in phases ? phases[state as keyof typeof phases] : undefined;
 }
 
+export function agentSetupInProgress(state?: AgentLifecycleState) {
+  return state === "preparing" || state === "pausing" || state === "resuming";
+}
+
 export function agentLifecycleRefetchInterval(state?: AgentLifecycleState) {
   return pendingPhase(state) ? 2_000 : 30_000;
 }
@@ -64,7 +68,7 @@ export function AgentLifecycleStatus({ agent, onRetry, retryPending, refreshErro
         {retryPending ? "Retrying…" : "Retry now"}
       </Button>
     </div>}
-    {phase && agent.lifecycleError && <p className="text-muted-foreground">{agent.lifecycleState === "verifying"
+    {phase && agent.lifecycleError && <p className="text-muted-foreground">{agent.lifecycleState === "verifying" || agent.lifecycleState === "resuming"
       ? "Retry now checks the saved configuration again immediately."
       : "Paperclip retries automatically; Retry now checks again immediately."}</p>}
   </div>;
