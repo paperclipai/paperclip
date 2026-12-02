@@ -1,3 +1,5 @@
+import { HotkeyTooltip } from "./HotkeyTooltip";
+import { modKeyLabel } from "@/lib/nav-shortcuts";
 import { useState, type CSSProperties } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -24,7 +26,6 @@ import { userProfilePath } from "@/lib/userProfileLinks";
 import { useSidebar } from "../context/SidebarContext";
 import { Popover, PopoverTrigger } from "@/components/ui/popover";
 import { FlyoutContent, FlyoutHeader, FlyoutOptions } from "@/components/ui/flyout";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { cn } from "../lib/utils";
 import { ThemeToggle } from "./ThemeToggle";
@@ -280,8 +281,7 @@ export function SidebarAccountMenu({
           </FlyoutContent>
         </Popover>
         {slackFeedback && <SidebarSlackFeedback feedback={slackFeedback} className="hover:bg-sidebar-accent" />}
-        <Tooltip>
-          <TooltipTrigger asChild>
+        <HotkeyTooltip label="Send feedback" keys={[modKeyLabel(), "⇧", "F"]} side="top">
             <button
               type="button"
               onClick={openFeedbackDialog}
@@ -291,9 +291,7 @@ export function SidebarAccountMenu({
             >
               <MessageSquareText className="h-4 w-4" aria-hidden="true" />
             </button>
-          </TooltipTrigger>
-          <TooltipContent side="top">Send feedback <span className="ml-1 opacity-60">⌘⇧F</span></TooltipContent>
-        </Tooltip>
+        </HotkeyTooltip>
       </div>
     </div>
   );

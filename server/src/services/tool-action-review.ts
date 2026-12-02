@@ -30,6 +30,7 @@ export async function commitToolActionReview(
     interactionId?: string;
     decision: "approved" | "rejected";
     rememberAction?: boolean;
+    approveLinkedApproval?: (tx: Db, approvalId: string, publications: ActivityPublication[]) => Promise<void>;
     reason?: string;
     actor: { agentId?: string | null; userId?: string | null };
   },
@@ -142,6 +143,9 @@ export async function commitToolActionReview(
       });
       if (interaction.status !== "pending")
         throw conflict("This review has already been resolved");
+    }
+    if (input.decision === "approved" && current.approvalId) {
+      await input.approveLinkedApproval?.(tx as unknown as Db, current.approvalId, publications);
     }
     const now = new Date();
     if (interaction && issue) await notifyChatRunMilestones(tx, interaction);

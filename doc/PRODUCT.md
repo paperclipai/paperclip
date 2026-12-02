@@ -85,6 +85,20 @@ Paperclip supports several ways to run an agent's heartbeat:
 
 Agent runs can use project and execution workspaces, managed runtime services such as preview/dev servers, adapter-specific session state, and HTTP/webhook-style execution. We provide sensible defaults, but the adapter is still the boundary: if a runtime can be invoked, observed, and authorized, Paperclip can coordinate it.
 
+Paperclip opens an unassigned high-priority task for a terminal agent failure.
+Repeated failures of the same agent and cause share one open task and are
+summarized at most once per hour. Provider allowance failures and scheduled
+retries are excluded. The task goes to the most recently linked Linear project,
+or to the company task list when there is no linked project. The first scan
+establishes a baseline and later scans look back up to two hours. Each company
+can open up to ten failure tasks per rolling hour.
+
+`PAPERCLIP_RUN_FAILURE_TICKETS=off` disables the scan.
+`PAPERCLIP_RUN_FAILURE_TICKETS_MS` controls the interval, which defaults to one
+minute and is clamped to 30 seconds through 10 minutes.
+`PAPERCLIP_RUN_FAILURE_TICKETS_PROJECT_ID` overrides the destination for the
+company that owns that project.
+
 ### Task Management
 
 Task management is hierarchical. At any moment, every piece of work must trace back to the company's top-level goal through a chain of parent tasks:
@@ -527,6 +541,9 @@ Terminated agents and agents you have left are omitted unless you have history w
 filters by name, title, or role; **+** starts or reopens a conversation.
 Selecting an agent opens their persistent conversation; it does not reset history
 or create a task until the existing first-write flow requires one.
+The Tasks panel combines tasks handed off from that conversation with tasks
+currently assigned to the agent, including tasks added through New task on the
+agent profile. Each task appears once.
 
 When an artifact in the side panel leaves too little room for the conversation,
 the chat list collapses and **Browse chats** opens the chat picker from the
@@ -590,6 +607,14 @@ still include archived tasks. Use Undo after archiving, or open **Archived**
 from the Views menu and restore a task. New replies from other people, mentions,
 and other inbox activity such as a new decision request can bring a task back.
 
+### Approvals
+
+Approvals sits after Inbox in the main sidebar. Its badge and Pending tab count
+open board requests, plugin action reviews, task confirmations, human task
+reviews, and join requests. Personal archive or snooze leaves an open request
+in Approvals. Linked plugin confirmations appear once, with the plugin review
+actions. The All tab also retains board approval history.
+
 ### Combined Inbox + Task List
 
 In the Classic workspace, an opt-in setting (`enableCombinedInboxTasks`, off by default)
@@ -645,3 +670,9 @@ actual bill. A background worker applies threshold holds and scoped Stop intent.
 Manual Stop and authorization remain independently enforced. Unknown charges
 remain visible, and stale unevaluated accounting blocks new limited-budget work
 until reconciliation catches up.
+
+## Workspace appearance
+
+Settings → Appearance saves the wallpaper on the current computer. Wallpaper
+variants follow the color mode. Dither is the default, and Blank restores the
+plain workspace background.

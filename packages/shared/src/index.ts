@@ -490,6 +490,7 @@ export {
   RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
   LINEAR_BRIDGE_ORIGIN_KIND,
+  RUN_FAILURE_ORIGIN_KIND,
   ONBOARDING_CHAT_ORIGIN_KIND,
   ONBOARDING_WELCOME_CHOICE_KEY_PREFIX,
   ISSUE_WATCHDOG_DISCOVERY_KINDS,
@@ -3204,3 +3205,5 @@ export * from "./agent-setup-progress.js";
 export { antigravitySwarmAvailable, antigravitySwarmWorkModeAllows, isAntigravityAgent, parseLeadingUserCommand, SWARM_REQUEST_MAX_CHARS, type LeadingUserCommand } from "./leading-user-command.js";
 export * from "./cloud-inference.js";
 export * from "./upstream-failure-codes.js";
+
+export * from "./retros.js";

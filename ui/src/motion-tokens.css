@@ -5,6 +5,7 @@
   --motion-ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
   --motion-duration-instant: 80ms;
   --motion-duration-fast: 160ms;
+  --motion-shortcut-hint: 100ms;
   --onboarding-motion-step: 280ms;
   --onboarding-motion-capsule: 1000ms;
   --onboarding-motion-preview: 450ms;

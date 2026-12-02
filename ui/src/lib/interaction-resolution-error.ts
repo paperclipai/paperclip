@@ -115,6 +115,14 @@ export function describeInteractionResolutionFailure(
 ): InteractionResolutionFailure {
   const code = interactionResolutionErrorCode(error);
   const reason = serverReason(error);
+  const formalApprovalCode = "formal_approval_required";
+  if (code === formalApprovalCode || record(record(error)?.body)?.reasonCode === formalApprovalCode) {
+    return {
+      kind: "transient",
+      code: formalApprovalCode,
+      message: reason ?? "A board member must approve this tool action.",
+    };
+  }
 
   if (isInteractionAudienceDenial(error)) {
     // Only a *narrowed* audience has a responder worth naming. Appending the

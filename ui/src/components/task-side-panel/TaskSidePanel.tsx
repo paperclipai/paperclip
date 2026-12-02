@@ -906,7 +906,7 @@ function TaskSidePanelForScope({
   } else if (activeTab.payload.kind === "agent-tasks") {
     content = conversationAgentId ? (
       coordinatorWorkspaceEnabled
-        ? <AgentChatConversationTasks conversationIssueId={issue.id} />
+        ? <AgentChatConversationTasks conversationIssueId={issue.id} companyId={issue.companyId} agentId={conversationAgentId} />
         : <AgentChatAgentTasks companyId={issue.companyId} agentId={conversationAgentId} excludeIssueId={issue.id} />
     ) : null;
   } else if (activeTab.payload.kind === "artifacts" && conversationAgentId) {

@@ -24,6 +24,7 @@ import {
   parseNativeRuntimeContext,
   type NativeRuntimeContextSnapshot,
 } from "../contracts/runtime-context.js";
+import { createRunnerdCodexAppServerArgs } from "../live/runner-provider-launch.js";
 import {
   materializeNativeRuntimeSkills,
   prepareIsolatedCodexRecoveryHome,
@@ -145,6 +146,23 @@ describe("runtime context materialization", () => {
     expect(parse(config).mcp_servers).toBeUndefined();
     expect(config).not.toContain("Bearer ");
     expect(config).not.toContain("unassigned");
+  });
+
+  it("disables Codex account apps so assigned tools use the Paperclip relay", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-codex-apps-"));
+    roots.push(root);
+    const sourceCodexHome = join(root, "host-home");
+    const codexHome = join(root, "runner-home");
+    await mkdir(sourceCodexHome);
+    await writeFile(join(sourceCodexHome, "config.toml"), "[features]\napps = true\n");
+
+    await prepareIsolatedCodexHome({ context: null, codexHome, sourceCodexHome });
+
+    const config = parse(await readFile(join(codexHome, "config.toml"), "utf8"));
+    expect(config.features).toMatchObject({ apps: false });
+    expect(config.mcp_servers).toBeUndefined();
+    expect(createRunnerdCodexAppServerArgs({ codexHome, environment: {} }).slice(-3))
+      .toEqual(["-c", "features.apps=false", "app-server"]);
   });
 
   it("preserves a managed provider while excluding ambient auth, hooks, and tool configuration", async () => {

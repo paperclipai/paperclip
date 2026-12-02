@@ -5,7 +5,8 @@ import { aiConnectionsApi } from "@/api/ai-connections";
 import { describeError } from "@/api/errors";
 import { Button } from "@/components/ui/button";
 import { QuotaBar } from "@/components/QuotaBar";
-import { formatDateTime, formatNumber } from "@/lib/utils";
+import { USAGE_HOT_PERCENT } from "@/lib/settings-usage";
+import { cn, formatDateTime, formatNumber } from "@/lib/utils";
 
 const usageNumber = (value: number) => formatNumber(value, { maximumFractionDigits: 20 });
 const amount = (value: number, unit: string | null) => unit === "USD"
@@ -31,7 +32,12 @@ function limitValue(window: AiConnectionUsageLimit) {
   return "Not reported";
 }
 
-function limitDetails(window: AiConnectionUsageLimit) {
+function limitReset(window: AiConnectionUsageLimit) {
+  if (window.resetsAt) return `Resets ${formatDateTime(window.resetsAt, { includeYear: false })}`;
+  return window.resetInterval ? `Resets ${window.resetInterval}` : null;
+}
+
+function limitDetails(window: AiConnectionUsageLimit, includeReset = true) {
   const details: string[] = [];
   if (window.allowed === false) details.push("Blocked");
   else if (window.limitReached === true) details.push("Limit reached");
@@ -40,8 +46,8 @@ function limitDetails(window: AiConnectionUsageLimit) {
     if (window.remaining != null) details.push(`${amount(window.remaining, window.unit)} left`);
     if (window.limit != null) details.push(`${amount(window.limit, window.unit)} cap`);
   }
-  if (window.resetsAt) details.push(`Resets ${formatDateTime(window.resetsAt, { includeYear: false })}`);
-  else if (window.resetInterval) details.push(`Resets ${window.resetInterval}`);
+  const reset = includeReset ? limitReset(window) : null;
+  if (reset) details.push(reset);
   return details.join(" · ");
 }
 
@@ -73,7 +79,44 @@ function usageError(usage: AiConnectionUsage) {
   }
 }
 
-export function AiConnectionUsagePanel({ account, observation, cachedOnly = false }: { account: AiManagedConnectionSummary; observation?: AiConnectionUsage; cachedOnly?: boolean }) {
+function CompactLimit({ window }: { window: AiConnectionUsageLimit }) {
+  const label = limitLabel(window);
+  const value = limitValue(window);
+  const percent = window.usedPercent;
+  const reset = limitReset(window);
+  const details = limitDetails(window, false);
+  const showAmount = percent == null || value !== `${usageNumber(percent)}% used`;
+
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)_auto] items-center gap-x-3 gap-y-1 text-compact sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)_auto_minmax(0,2fr)]">
+        <span className="text-muted-foreground">{label}</span>
+        {percent != null ? (
+          <>
+            <div className="h-1.5 overflow-hidden rounded-full bg-foreground/10">
+              <div
+                role="progressbar"
+                aria-label={label}
+                aria-valuenow={Math.min(100, Math.max(0, percent))}
+                className={cn("h-full rounded-full", percent >= USAGE_HOT_PERCENT ? "bg-(--rf-held)" : "bg-muted-foreground")}
+                style={{ width: `${Math.min(100, Math.max(0, percent))}%` }}
+              />
+            </div>
+            <span className="text-right tabular-nums">{usageNumber(percent)}%</span>
+          </>
+        ) : (
+          <span className="col-span-2 text-right font-mono">{value}</span>
+        )}
+        <span className="col-span-full text-right text-xs text-muted-foreground sm:col-span-1 empty:hidden">{reset}</span>
+      </div>
+      {(percent != null && showAmount) || details ? (
+        <p className="text-xs text-muted-foreground">{[percent != null && showAmount ? value : null, details].filter(Boolean).join(" · ")}</p>
+      ) : null}
+    </div>
+  );
+}
+
+export function AiConnectionUsagePanel({ account, observation, cachedOnly = false, compact = false }: { account: AiManagedConnectionSummary; observation?: AiConnectionUsage; cachedOnly?: boolean; compact?: boolean }) {
   const probe = useMutation({
     mutationFn: () => aiConnectionsApi.probeUsage(account.companyId, account.id, account.grantId),
   });
@@ -83,7 +126,7 @@ export function AiConnectionUsagePanel({ account, observation, cachedOnly = fals
     <section aria-label="Account usage limits" className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h3 className="text-sm font-semibold">Usage</h3>
-        {supported && !cachedOnly && <Button variant="outline" size="sm" disabled={probe.isPending || account.status !== "connected"} onClick={() => probe.mutate()}>
+        {supported && !cachedOnly && <Button variant="outline" size="sm" className={compact ? "text-compact" : undefined} disabled={probe.isPending || account.status !== "connected"} onClick={() => probe.mutate()}>
           {probe.isPending ? "Checking…" : usage?.status === "ok" ? "Refresh" : "Check usage"}
         </Button>}
       </div>
@@ -95,6 +138,7 @@ export function AiConnectionUsagePanel({ account, observation, cachedOnly = fals
         <div className="space-y-3" aria-live="polite">
           {usage.limits.length === 0 && <p className="text-xs text-muted-foreground">Usage not reported.</p>}
           {usage.limits.map((window) => {
+            if (compact) return <CompactLimit key={window.id} window={window} />;
             const details = limitDetails(window);
             return <div key={window.id} className="space-y-1.5">
               {window.usedPercent != null ? <QuotaBar label={limitLabel(window)} percentUsed={window.usedPercent} leftLabel={limitValue(window)} />

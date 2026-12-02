@@ -16,6 +16,7 @@ import { isToolApprovalConnectionError, toolApprovalConnectionRevision, toolAppr
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { McpSkillVerificationError, mcpSkillContentBytes, mcpSkillManifestFile, mcpSkillsService, verifyMcpSkillFileBytes, verifyMcpSkillFrontmatter, type McpSkillRow } from "./mcp-skills.js";
 import { writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
+import { approvalResolutionRecords, resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { writeApprovalChange } from "./approval-work-notifications.js";
 import { toolReviewProjectionService } from "./tool-review-projection.js";
 import { toolReviewInterruptionService } from "./tool-review-interruption.js";
@@ -257,7 +258,6 @@ import {
 } from "./tool-access.js";
 import { assertGoogleChatToolArgumentsSupported, googleChatToolDescription } from "./google-chat-tool-policy.js";
 import { assertGmailArchiveToolArgumentsSupported, gmailArchiveToolDescription } from "./gmail-archive-tool-policy.js";
-import { targetsSliteIntegration } from "./slite-integration.js";
 import { parseRemoteHttpEndpoint } from "./remote-http-endpoint-guard.js";
 import {
   guardedRemoteHttpFetch,
@@ -8382,10 +8382,6 @@ export function createToolGatewayService(
     // and connections whose stored grant/catalog predates scope reduction.
     assertGoogleChatToolArgumentsSupported(connection, entry.toolName, parameters);
     assertGmailArchiveToolArgumentsSupported(connection, entry.toolName, parameters);
-    if (targetsSliteIntegration(tool.applicationKey, sourceTemplateKey, entry.toolName, parameters)
-      && !(await instanceSettingsService(db).getExperimentalReadOnly()).enableSliteIntegration) {
-      throw new ToolGatewayHttpError(403, "Slite integration is off in Settings → Feature flags → Custom.", "connector_unavailable");
-    }
     if (useDefaultTimeout) ms = DEFAULT_REMOTE_HTTP_RESPONSE_TIMEOUT_MS;
     if (useDefaultTimeout && isRailwayConnection(connection) && entry.toolName === `${RAILWAY_TOOL_PREFIX}run-command`) {
       ms = railwayCommandBudgetMs(parameters);
@@ -13195,25 +13191,21 @@ export function createToolGatewayService(
           "action_request_invalidated",
         );
       }
-      if (actionRequest.approvalId) {
+      const formalApprovalRequired = (approvalId: string, status?: string) => new ToolGatewayHttpError(
+        409,
+        status === "pending" || status === "revision_requested"
+          ? "A board member must approve the linked board approval before this tool action can run"
+          : "Required formal board approval is unavailable or was declined. Submit a new action for review.",
+        "formal_approval_required",
+        { approvalId },
+      );
+      if (actionRequest.approvalId && (actionRequest.status === "approved" || input.recoveringApprovedReview)) {
         const [formalApproval] = await db
           .select({ status: approvals.status })
           .from(approvals)
-          .where(
-            and(
-              eq(approvals.id, actionRequest.approvalId),
-              eq(approvals.companyId, input.companyId),
-            ),
-          )
-          .limit(1);
-        if (!formalApproval || formalApproval.status !== "approved") {
-          throw new ToolGatewayHttpError(
-            409,
-            "Tool action request requires formal board approval before execution",
-            "formal_approval_required",
-            { approvalId: actionRequest.approvalId },
-          );
-        }
+          .where(and(eq(approvals.id, actionRequest.approvalId), eq(approvals.companyId, input.companyId)));
+        if (formalApproval?.status !== "approved")
+          throw formalApprovalRequired(actionRequest.approvalId, formalApproval?.status);
       }
       if (actionRequest.status === "approved") {
         if (invocation.errorCode === TOOL_APPROVAL_CONNECTION_REQUIRED &&
@@ -13331,6 +13323,37 @@ export function createToolGatewayService(
       const updated = await commitToolActionReview(db, {
         ...input,
         decision: "approved",
+        approveLinkedApproval: async (tx, approvalId, publications) => {
+          const [formalApproval] = await tx.select().from(approvals).where(and(
+            eq(approvals.id, approvalId),
+            eq(approvals.companyId, input.companyId),
+            eq(approvals.type, "request_board_approval"),
+          )).for("update");
+          if (formalApproval?.status === "approved") return;
+
+          // Both human review routes require a board actor and company write access.
+          const userId = input.actor.userId;
+          if (!userId || input.recoveringApprovedReview ||
+            !formalApproval || !resolvableApprovalStatuses.includes(formalApproval.status)) {
+            throw formalApprovalRequired(approvalId, formalApproval?.status);
+          }
+          await approvalResolutionRecords(tx).resolveApproval(
+            approvalId, "approved", userId, "Approved from the tool review card (Allow once)",
+          );
+          await logActivity(tx, {
+            companyId: input.companyId,
+            actorType: "user",
+            actorId: userId,
+            action: "approval.approved",
+            entityType: "approval",
+            entityId: approvalId,
+            details: {
+              type: formalApproval.type,
+              requestedByAgentId: formalApproval.requestedByAgentId,
+              actionRequestId: actionRequest.id,
+            },
+          }, publications);
+        },
       });
       await reflectToolActionInteractionLifecycle({
         actionRequestId: updated.id,

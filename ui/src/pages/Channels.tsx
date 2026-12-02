@@ -1,3 +1,4 @@
+import { modKeyLabel } from "@/lib/nav-shortcuts";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -533,7 +534,7 @@ function ThreadView({
                 className="w-full resize-none bg-transparent px-4 py-2.5 text-[15px] leading-[1.5] outline-none placeholder:text-muted-foreground"
               />
               {!open && !draft ? (
-                <span aria-hidden="true" className="pointer-events-none absolute left-[66px] top-2.5"><Kbd>R</Kbd></span>
+                <Kbd reveal keys="R" className="absolute left-[66px] top-2.5" />
               ) : null}
             </div>
             {open ? (
@@ -542,10 +543,9 @@ function ThreadView({
                   {notifies ? `Notifies ${notifies} participant${notifies === 1 ? "" : "s"}` : "No one else is in this thread yet"}
                   {hint ? ` · ${hint}` : ""}
                 </span>
-                <span className="ml-auto shrink-0 font-mono text-[11px] text-muted-foreground">⌘↵</span>
-                <Button size="sm" onMouseDown={(e) => e.preventDefault()} onClick={submit} disabled={send.isPending}>
+                <Button size="sm" className="ml-auto" onMouseDown={(e) => e.preventDefault()} onClick={submit} disabled={send.isPending}>
                   {send.isPending ? <Loader2 className="size-3.5 animate-spin" /> : null}
-                  Reply
+                  Reply <Kbd reveal keys={[modKeyLabel(), "↵"]} className="ml-0" />
                 </Button>
               </div>
             ) : null}
@@ -693,7 +693,7 @@ function NewThread({ channels, initialChannelId, companyId }: { channels: Channe
             <Button variant="outline" size="sm" className="ml-auto" onClick={cancel}>Cancel</Button>
             <Button size="sm" onClick={submit} disabled={post.isPending}>
               {post.isPending ? <Loader2 className="size-3.5 animate-spin" /> : null}
-              Post<span className="font-mono text-[11px] opacity-60">⌘↵</span>
+              Post <Kbd reveal keys={[modKeyLabel(), "↵"]} className="ml-0" />
             </Button>
           </div>
           {post.error ? <span className="text-sm text-destructive">{(post.error as Error).message}</span> : null}
@@ -811,7 +811,7 @@ function ThreadList({
         sub={channel.description}
         right={channel.joined ? (
           <Button variant="outline" size="sm" onClick={() => navigate(`/channels/new?channel=${channel.id}`)}>
-            <Plus className="size-[13px]" />New thread
+            <Plus className="size-[13px]" />New thread <Kbd reveal keys="N" className="ml-0" />
           </Button>
         ) : (
           <Button size="sm" onClick={() => onJoin(channel)}>Join #{channel.name}</Button>
@@ -841,7 +841,7 @@ function ThreadList({
         <div className="flex flex-col items-start gap-3 px-5 py-6">
           <span className="text-[15px] font-medium">No threads yet</span>
           <span className="text-sm text-muted-foreground">Threads keep one topic and its context together. Start the first one.</span>
-          <Button size="sm" onClick={() => navigate(`/channels/new?channel=${channel.id}`)}>Start a thread</Button>
+          <Button size="sm" onClick={() => navigate(`/channels/new?channel=${channel.id}`)}>Start a thread <Kbd reveal keys="N" className="ml-0" /></Button>
         </div>
       );
     } else if (section === "unread") {
@@ -1061,7 +1061,7 @@ function ChannelsSidebar({
       >
         <span className="flex size-5 items-center justify-center rounded-full bg-primary text-primary-foreground"><Plus className="size-[13px]" /></span>
         New thread
-        <span className="ml-auto font-mono text-xs text-muted-foreground">N</span>
+        <Kbd reveal keys="N" />
       </button>
       <button type="button" aria-current={section === "unread"} onClick={() => navigate("/channels/unread")} className={cn(rowButton, "mt-2")}>
         <Inbox className="size-[17px]" />Unread
@@ -1162,14 +1162,14 @@ export function Channels() {
   // Keyboard: N starts a thread, R replies, Esc goes back to the channel.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey || isTyping(event.target)) return;
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || isTyping(event.target)) return;
       if (document.querySelector("[role=dialog]")) return;
       if (event.key === "n" || event.key === "N") { event.preventDefault(); newThread(); }
       else if ((event.key === "r" || event.key === "R") && section === "t") { event.preventDefault(); replyRef.current?.focus(); }
       else if (event.key === "Escape" && section === "t" && currentChannelId) { navigate(`/channels/c/${currentChannelId}`); }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [newThread, section, currentChannelId, navigate]);
 
   if (!selectedCompanyId) {

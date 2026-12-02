@@ -149,6 +149,12 @@ describe("describeInteractionResolutionFailure", () => {
     expect(failure.message).not.toMatch(/try again/i);
   });
 
+  it("shows who must approve a tool action without prompting a retry", () => {
+    const message = "A board member must approve the linked board approval before this tool action can run";
+    const error = new ApiError(message, 409, { error: message, reasonCode: "formal_approval_required" });
+    expect(interactionResolutionErrorMessage(error)).toBe(`${message}.`);
+  });
+
   it("keeps the retry prompt for a genuinely transient failure", () => {
     expect(
       describeInteractionResolutionFailure(new ApiError("Request failed: 503", 503, null), humanOnlyAudience),

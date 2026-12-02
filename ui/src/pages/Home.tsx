@@ -22,6 +22,7 @@ import { getLastProjectId, trackRecentProject } from "../lib/recent-projects";
 import { queryKeys } from "../lib/queryKeys";
 import { createUuid } from "../lib/uuid";
 import { cn } from "../lib/utils";
+import { useLocation } from "@/lib/router";
 
 /** "Good morning" before noon, "Good afternoon" until 6pm, then "Good evening". */
 export function greetingFor(date: Date): string {
@@ -68,6 +69,11 @@ function HomeComposer({ companyId }: { companyId: string }) {
   const { companies } = useCompany();
   const primaryAgent = usePrimaryAgentPresentation(companyId);
   const inputRef = useRef<HTMLInputElement>(null);
+  const { key: locationKey, state } = useLocation();
+  const focusFromNewSession = state?.focusHomeComposer === true;
+  useEffect(() => {
+    if (focusFromNewSession) inputRef.current?.focus();
+  }, [focusFromNewSession, locationKey]);
   const [title, setTitle] = useState("");
   const [agentId, setAgentId] = useState<string | null>(null);
   const [projectId, setProjectId] = useState<string | null>(null);

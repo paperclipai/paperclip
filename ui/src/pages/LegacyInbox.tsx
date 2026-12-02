@@ -1,3 +1,4 @@
+import { Kbd } from "@/components/Kbd";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { describeError } from "../api/errors";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
@@ -2287,7 +2288,7 @@ export function Inbox() {
     <div className="space-y-6">
       <div className="space-y-2">
         {/* Search — full-width row on mobile, inline on desktop */}
-        <div className="relative sm:hidden">
+        <label className="relative block sm:hidden">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
           <Input
             type="search"
@@ -2311,10 +2312,11 @@ export function Inbox() {
                 e.currentTarget.blur();
               }
             }}
-            className="h-8 w-full pl-8 text-xs"
+            className="h-8 w-full pl-8 pr-9 pointer-coarse:pr-3 text-xs"
             data-page-search-target="true"
           />
-        </div>
+          <Kbd reveal keys="/" className="absolute right-2 top-1/2 -translate-y-1/2" />
+        </label>
         <div className="flex flex-wrap items-center justify-between gap-2">
         <Tabs value={tab} onValueChange={(value) => navigate(`/inbox/${value}`)}>
           <PageTabBar
@@ -2337,7 +2339,7 @@ export function Inbox() {
         </Tabs>
 
         <div className="flex items-center gap-2">
-          <div className="relative hidden sm:block">
+          <label className="relative hidden sm:block">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input
               type="search"
@@ -2361,10 +2363,11 @@ export function Inbox() {
                   e.currentTarget.blur();
                 }
               }}
-              className="h-8 w-(--sz-220px) pl-8 text-xs"
+              className="h-8 w-(--sz-220px) pl-8 pr-9 pointer-coarse:pr-3 text-xs"
               data-page-search-target="true"
             />
-          </div>
+            <Kbd reveal keys="/" className="absolute right-2 top-1/2 -translate-y-1/2" />
+          </label>
           {tab === "blocked" ? (
             <>
               <IssueFiltersPopover

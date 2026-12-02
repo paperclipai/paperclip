@@ -10,6 +10,7 @@ import {
 } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { artifactsApi } from "@/api/artifacts";
+import { Kbd } from "@/components/Kbd";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { issuesApi } from "@/api/issues";
 import { useCoordinatorChatTaskHandoffs } from "@/components/coordinator/CoordinatorChatTaskHandoffs";
@@ -39,19 +40,6 @@ export const AGENT_CHAT_VIEWS: ReadonlyArray<{ id: AgentChatView; label: string;
 
 export function isAgentChatView(kind: string | null | undefined): kind is AgentChatView {
   return kind === "agent-tasks" || kind === "artifacts" || kind === "properties";
-}
-
-function Kbd({ children, className }: { children: ReactNode; className?: string }) {
-  return (
-    <kbd
-      className={cn(
-        "inline-flex h-4 min-w-4 items-center justify-center rounded-[4px] border border-border px-1 font-sans text-[10px] font-medium leading-none text-muted-foreground",
-        className,
-      )}
-    >
-      {children}
-    </kbd>
-  );
 }
 
 export function AgentChatViewSwitch({
@@ -93,7 +81,7 @@ export function AgentChatViewSwitch({
             id={`side-panel-tab-${view.id}`}
             aria-selected={selected}
             aria-controls={`side-panel-content-${view.id}`}
-            title={`${view.label} (${view.hotkey})`}
+            aria-keyshortcuts={view.hotkey}
             onClick={() => onSelect(view.id)}
             className={cn(
               "group flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[5px] px-2 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
@@ -103,7 +91,7 @@ export function AgentChatViewSwitch({
             )}
           >
             <span className="truncate">{view.label}</span>
-            <Kbd className={cn("hidden @[300px]/panel-header:inline-flex", selected ? "text-foreground/70" : "opacity-70")}>{view.hotkey}</Kbd>
+            <Kbd reveal keys={view.hotkey} className="ml-0 hidden @[300px]/panel-header:inline-flex" />
           </button>
         );
       })}
@@ -373,38 +361,85 @@ function TaskList({
   );
 }
 
-/** Tasks the coordinator created from this conversation. */
-export function AgentChatConversationTasks({ conversationIssueId }: { conversationIssueId: string }) {
+/** Tasks handed off from the chat and work assigned directly to the agent. */
+export function AgentChatConversationTasks({ conversationIssueId, companyId, agentId }: {
+  conversationIssueId: string;
+  companyId: string;
+  agentId: string;
+}) {
   const tasks = useCoordinatorChatTaskHandoffs(conversationIssueId);
-  const view = useQueryView(tasks);
-  const rows = useMemo<TaskRowSource[]>(() => [...tasks.handoffs]
-    .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime())
-    .map((task) => ({
-      id: task.id,
-      href: `/issues/${task.identifier ?? task.issueId}`,
-      identifier: task.identifier,
-      title: task.title,
-      status: task.status,
-      at: task.createdAt,
-    })), [tasks.handoffs]);
+  const assigned = useQuery({
+    queryKey: queryKeys.issues.listChatAssignedTasks(companyId, agentId),
+    queryFn: () => issuesApi.list(companyId, { assigneeAgentId: agentId, sortField: "created", sortDir: "desc", limit: AGENT_TASK_LIMIT }),
+  });
+  const handoffsView = useQueryView(tasks);
+  const assignedView = useQueryView(assigned);
+  const assignedTasks = assignedView.kind === "error" ? EMPTY_TASKS : assigned.data ?? EMPTY_TASKS;
+  const rows = useMemo(() => {
+    const byIssue = new Map<string, TaskRowSource>();
+    for (const task of tasks.handoffs) {
+      byIssue.set(task.issueId, {
+        id: task.issueId,
+        href: `/issues/${task.identifier ?? task.issueId}`,
+        identifier: task.identifier,
+        title: task.title,
+        status: task.status,
+        at: task.createdAt,
+      });
+    }
+    for (const task of assignedTasks) {
+      if (task.id === conversationIssueId) continue;
+      byIssue.set(task.id, {
+        id: task.id,
+        href: `/issues/${task.identifier ?? task.id}`,
+        identifier: task.identifier,
+        title: task.title,
+        status: task.status,
+        displayStatus: task.displayStatus ?? null,
+        externalConversationState: task.externalConversationState ?? null,
+        blockerAttention: task.blockerAttention ?? undefined,
+        at: byIssue.get(task.id)?.at ?? task.createdAt,
+      });
+    }
+    return [...byIssue.values()].sort((left, right) => new Date(right.at).getTime() - new Date(left.at).getTime());
+  }, [assignedTasks, conversationIssueId, tasks.handoffs]);
+  const errors = (
+    <>
+      {handoffsView.kind === "error" && (
+        <QueryErrorState error={tasks.error} action="load tasks handed off from this chat" onRetry={handoffsView.retry} retrying={handoffsView.isFetching} />
+      )}
+      {assignedView.kind === "error" && (
+        <QueryErrorState error={assigned.error} action="load assigned tasks" onRetry={assignedView.retry} retrying={assignedView.isFetching} />
+      )}
+    </>
+  );
+  const hasError = handoffsView.kind === "error" || assignedView.kind === "error";
+
   return (
     <TaskList
       tasks={rows}
-      loading={view.kind === "loading" || view.kind === "reconnecting"}
-      error={view.kind === "error" ? (
-        <QueryErrorState error={tasks.error} action="load this chat's tasks" onRetry={() => void tasks.refetch()} retrying={tasks.isFetching} />
-      ) : null}
-      emptyText="Tasks created from this chat will show up here."
-      footer={tasks.hasNextPage ? (
-        <button
-          type="button"
-          disabled={tasks.isFetchingNextPage}
-          onClick={() => void tasks.fetchNextPage()}
-          className="mx-4 my-2 text-xs font-medium text-muted-foreground hover:text-foreground disabled:opacity-60"
-        >
-          {tasks.isFetchingNextPage ? "Loading…" : "Load more"}
-        </button>
-      ) : null}
+      loading={rows.length === 0 && !hasError && (
+        handoffsView.kind === "loading" || handoffsView.kind === "reconnecting"
+        || assignedView.kind === "loading" || assignedView.kind === "reconnecting"
+      )}
+      error={rows.length === 0 && hasError ? errors : null}
+      emptyText="Assigned tasks and tasks created from this chat will show up here."
+      footer={<>
+        {rows.length > 0 && hasError ? <div className="p-4">{errors}</div> : null}
+        {assignedTasks.length >= AGENT_TASK_LIMIT ? (
+          <p className="px-4 py-2 text-xs text-muted-foreground">Showing the {AGENT_TASK_LIMIT} newest tasks assigned to this agent.</p>
+        ) : null}
+        {tasks.hasNextPage ? (
+          <button
+            type="button"
+            disabled={tasks.isFetchingNextPage}
+            onClick={() => void tasks.fetchNextPage()}
+            className="mx-4 my-2 text-xs font-medium text-muted-foreground hover:text-foreground disabled:opacity-60"
+          >
+            {tasks.isFetchingNextPage ? "Loading…" : "Load more"}
+          </button>
+        ) : null}
+      </>}
     />
   );
 }

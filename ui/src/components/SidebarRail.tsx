@@ -5,6 +5,7 @@ import {
   Compass,
   FolderOpen,
   Inbox,
+  ShieldCheck,
   House,
   MessageCircle,
   Package,
@@ -26,11 +27,12 @@ import {
 } from "@/lib/nav-shortcuts";
 import { useCompany } from "../context/CompanyContext";
 import { useSidebar } from "../context/SidebarContext";
+import { useApprovalQueue } from "../hooks/useApprovalQueue";
 import { useInboxBadge } from "../hooks/useInboxBadge";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { cn } from "../lib/utils";
 import { HotkeyTooltip } from "./HotkeyTooltip";
-import { NewTaskPlusButton } from "./NewTaskPlusButton";
+import { NewSessionPlusButton } from "./NewTaskPlusButton";
 import { NotificationsBell } from "./NotificationsBell";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { SidebarNavItem } from "./SidebarNavItem";
@@ -83,6 +85,7 @@ export function SidebarRail() {
   const { enabled: combinedInboxTasks } = useCombinedInboxTasksEnabled();
   const { enabled: showResponsibilities } = useResponsibilitiesEnabled();
   const inboxBadge = useInboxBadge(selectedCompanyId);
+  const pendingApprovals = useApprovalQueue(selectedCompanyId).entries.length;
   const inboxTone = inboxBadge.failedRuns > 0 ? "danger" : "default";
 
   return (
@@ -102,7 +105,7 @@ export function SidebarRail() {
         aria-label="Sections"
         className="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto scrollbar-auto-hide pb-2"
       >
-        <NewTaskPlusButton variant="disc" side="right" className="size-10" />
+        <NewSessionPlusButton />
         <HotkeyTooltip label="Search" keys={commandMenuKeys()}>
           <button type="button" aria-label="Search" onClick={openCommandMenu} className={railButtonClass}>
             <Search className="size-4" />
@@ -131,6 +134,7 @@ export function SidebarRail() {
             shortcut={navShortcutKeys("inbox")}
           />
         )}
+        <SidebarNavItem compact to="/approvals" label="Approvals" icon={ShieldCheck} badge={pendingApprovals} badgeLabel="pending approvals" shortcut={navShortcutKeys("approvals")} />
         <SidebarNavItem
           compact
           to="/issues"

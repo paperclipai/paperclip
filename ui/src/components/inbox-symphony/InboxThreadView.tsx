@@ -1,5 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Ban, Check, ChevronDown, ChevronLeft, ChevronUp, Clock, Ellipsis, ExternalLink, Send } from "lucide-react";
+import { modKeyLabel } from "@/lib/nav-shortcuts";
+import { HotkeyTooltip } from "@/components/HotkeyTooltip";
 import { Kbd } from "@/components/Kbd";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
@@ -16,32 +18,35 @@ import { PRIORITY_NAMES, SOURCE_WHERE, laterOptions, type InboxThread } from "./
 
 function BarIcon({ label, keyHint, onClick, disabled, children }: { label: string; keyHint?: string; onClick?: () => void; disabled?: boolean; children: ReactNode }) {
   return (
-    <button
-      type="button"
-      title={keyHint ? `${label} (${keyHint})` : label}
-      aria-label={label}
-      aria-keyshortcuts={keyHint}
-      disabled={disabled}
-      onClick={onClick}
-      className="flex size-8 items-center justify-center rounded-full border border-(--rf-hairline-strong) text-muted-foreground transition-[background-color,scale] hover:bg-(--rf-raised) hover:text-foreground enabled:active:scale-[0.97] disabled:opacity-40"
-    >
-      {children}
-    </button>
+    <HotkeyTooltip label={label} keys={keyHint ? [keyHint] : undefined} side="bottom">
+      <button
+        type="button"
+        aria-label={label}
+        aria-keyshortcuts={keyHint}
+        disabled={disabled}
+        onClick={onClick}
+        className="flex size-8 items-center justify-center rounded-full border border-(--rf-hairline-strong) text-muted-foreground transition-[background-color,scale] hover:bg-(--rf-raised) hover:text-foreground enabled:active:scale-[0.97] disabled:opacity-40"
+      >
+        {children}
+      </button>
+    </HotkeyTooltip>
   );
 }
 
 function NavIcon({ label, keyHint, onClick, disabled, children }: { label: string; keyHint: string; onClick: () => void; disabled: boolean; children: ReactNode }) {
   return (
-    <button
-      type="button"
-      title={`${label} (${keyHint})`}
-      aria-label={label}
-      disabled={disabled}
-      onClick={onClick}
-      className="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-[background-color,scale] hover:bg-(--rf-raised) hover:text-foreground enabled:active:scale-[0.97] disabled:opacity-40"
-    >
-      {children}
-    </button>
+    <HotkeyTooltip label={label} keys={[keyHint]} side="bottom">
+      <button
+        type="button"
+        aria-keyshortcuts={keyHint}
+        aria-label={label}
+        disabled={disabled}
+        onClick={onClick}
+        className="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-[background-color,scale] hover:bg-(--rf-raised) hover:text-foreground enabled:active:scale-[0.97] disabled:opacity-40"
+      >
+        {children}
+      </button>
+    </HotkeyTooltip>
   );
 }
 
@@ -69,15 +74,17 @@ export function InboxThreadView({ thread, pos, total, onBack, onNav, onDone, onL
   return (
     <div className="flex min-h-[calc(100dvh-3rem)] min-w-0 flex-1 flex-col" data-testid="inbox-thread-view" data-thread={thread.id}>
       <div className="sticky top-0 z-10 flex h-14 shrink-0 items-center gap-3 border-b border-border bg-background px-4 sm:px-7">
-        <button
-          type="button"
-          title="Back to inbox (Esc)"
-          aria-label="Back to inbox"
-          onClick={onBack}
-          className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-[background-color,scale] hover:bg-(--rf-raised) hover:text-foreground active:scale-[0.97]"
-        >
-          <ChevronLeft className="size-4" />
-        </button>
+        <HotkeyTooltip label="Back to inbox" keys={["esc"]} side="bottom">
+          <button
+            type="button"
+            aria-keyshortcuts="Escape"
+            aria-label="Back to inbox"
+            onClick={onBack}
+            className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-[background-color,scale] hover:bg-(--rf-raised) hover:text-foreground active:scale-[0.97]"
+          >
+            <ChevronLeft className="size-4" />
+          </button>
+        </HotkeyTooltip>
         <span className="hidden shrink-0 font-mono text-[11px] font-medium uppercase tracking-[0.14em] text-(--rf-ink-3) sm:inline">Inbox /</span>
         <span className="min-w-0 max-w-[380px] truncate font-mono text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">{thread.title}</span>
         <div className="ml-auto flex shrink-0 items-center gap-2">
@@ -99,7 +106,7 @@ export function InboxThreadView({ thread, pos, total, onBack, onNav, onDone, onL
           </span>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <button type="button" aria-label="More" title="More (.)" className="flex size-8 items-center justify-center rounded-full border border-(--rf-hairline-strong) text-muted-foreground hover:bg-(--rf-raised) hover:text-foreground">
+              <button type="button" aria-label="More" className="flex size-8 items-center justify-center rounded-full border border-(--rf-hairline-strong) text-muted-foreground hover:bg-(--rf-raised) hover:text-foreground">
                 <Ellipsis className="size-4" />
               </button>
             </DropdownMenuTrigger>
@@ -108,7 +115,7 @@ export function InboxThreadView({ thread, pos, total, onBack, onNav, onDone, onL
               {onOpenSource && thread.openLabel ? (
                 <DropdownMenuItem onSelect={onOpenSource}>
                   {thread.openLabel}
-                  <Kbd keys="O" />
+                  <Kbd reveal keys="O" />
                 </DropdownMenuItem>
               ) : null}
             </DropdownMenuContent>
@@ -246,11 +253,18 @@ export function InboxReplyBox({
   const [body, setBody] = useState("");
   const [area, setArea] = useState<HTMLTextAreaElement | null>(null);
   const [open, setOpen] = useState(!compact);
+  const [focusOnOpen, setFocusOnOpen] = useState(false);
   useEffect(() => {
     if (!autoFocusSignal) return;
     setOpen(true);
     area?.focus();
   }, [autoFocusSignal, area]);
+  useEffect(() => {
+    if (focusOnOpen && area) {
+      area.focus();
+      setFocusOnOpen(false);
+    }
+  }, [area, focusOnOpen]);
   const send = async () => {
     if (!body.trim() || busy) return;
     await onSend(body);
@@ -261,12 +275,11 @@ export function InboxReplyBox({
       <button
         type="button"
         data-inbox-reply="folded"
-        onClick={() => setOpen(true)}
-        onFocus={() => setOpen(true)}
+        onClick={() => { setOpen(true); setFocusOnOpen(true); }}
         className="flex h-12 w-full items-center gap-3 rounded-xl border border-border bg-(--rf-panel) px-4 text-left text-sm text-muted-foreground hover:border-(--rf-hairline-strong)"
       >
         <span className="flex-1">{placeholder ?? `Reply to ${to}…`}</span>
-        <Kbd keys="R" />
+        <Kbd reveal keys="R" />
       </button>
     );
   }
@@ -319,7 +332,7 @@ export function InboxReplyBox({
         >
           <Send className="size-3.5" />
           {sendLabel}
-          <span className="text-xs opacity-60">⌘↵</span>
+          <Kbd reveal keys={[modKeyLabel(), "↵"]} className="ml-0" />
         </button>
       </div>
     </div>
@@ -336,7 +349,7 @@ export function InboxOpenSourceButton({ label, onOpen }: { label: string; onOpen
     >
       {label}
       <ExternalLink className="size-3.5 text-muted-foreground" />
-      <Kbd keys="O" className="ml-1" />
+      <Kbd reveal keys="O" className="ml-1" />
     </button>
   );
 }
@@ -373,7 +386,7 @@ export function InboxLaterPicker({ onPick, onClose, now }: { onPick: (until: str
             className={cn("flex h-10 items-center justify-between rounded-lg px-3 text-left text-sm text-foreground hover:bg-accent", index === 2 && "bg-accent")}
           >
             {option.label}
-            <Kbd keys={String(index + 1)} />
+            <Kbd reveal keys={String(index + 1)} />
           </button>
         ))}
       </div>

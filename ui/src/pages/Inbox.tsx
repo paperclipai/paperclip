@@ -1,3 +1,4 @@
+import { Kbd } from "@/components/Kbd";
 import { errorCodes, isTransientError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
@@ -2697,7 +2698,7 @@ function StreamlinedInbox({
           />
         )}
         search={(
-          <div className="relative ml-auto w-full sm:w-(--sz-220px)">
+          <label className="relative ml-auto w-full sm:w-(--sz-220px)">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input
               type="search"
@@ -2721,10 +2722,11 @@ function StreamlinedInbox({
                   e.currentTarget.blur();
                 }
               }}
-              className="h-8 w-full pl-8 text-sm"
+              className="h-8 w-full pl-8 pr-9 pointer-coarse:pr-3 text-sm"
               data-page-search-target="true"
             />
-          </div>
+            <Kbd reveal keys="/" className="absolute right-2 top-1/2 -translate-y-1/2" />
+          </label>
         )}
         controls={(
           <>
@@ -2869,6 +2871,11 @@ function StreamlinedInbox({
                   },
                 } : undefined}
               />
+              {tab === "all" && allCategoryFilter === "approvals" && (
+                <Button asChild size="sm" variant="ghost">
+                  <Link to="/approvals">See all approvals</Link>
+                </Button>
+              )}
               <Popover>
                 <PopoverTrigger asChild>
                   <Button

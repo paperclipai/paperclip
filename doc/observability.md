@@ -185,12 +185,16 @@ component and leave the other inactive.
 
 ### Slow load warnings
 
-When Sentry is active, Paperclip sends warning events for successful agent runs
-with startup over 60 seconds and completed API requests over 5 seconds.
+When Sentry is active, Paperclip sends a warning when an agent startup exceeds
+60 seconds before the agent starts working. It groups ongoing starts by the
+current startup stage and includes the name and elapsed time of the active
+host preparation step when available. If first activity reaches the server before a delayed
+warning timer, Paperclip groups the measured start by the longest recorded
+preparation phase. Both use the tag `event_kind:slow_agent_start`.
+Completed API requests over 5 seconds also generate warnings, grouped by
+method and matched route template, with live streams and log tails excluded.
 Override these defaults with `PAPERCLIP_SENTRY_SLOW_START_MS` and
-`PAPERCLIP_SENTRY_SLOW_REQUEST_MS`, respectively. Startup is grouped by the
-longest recorded preparation phase. API requests are grouped by method and
-matched route template, with live streams and log tails excluded.
+`PAPERCLIP_SENTRY_SLOW_REQUEST_MS`, respectively.
 
 The browser reports foreground hard loads and client navigations over 4 seconds,
 grouped by the router's page template. Each runtime sends at most one warning

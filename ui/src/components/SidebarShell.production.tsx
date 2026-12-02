@@ -139,8 +139,10 @@ export function SidebarShell({
   return (
     <div className={cn("relative h-full shrink-0", className)} style={sidebarStyle}>
       <div
-        className="absolute inset-y-0 left-0 flex flex-col overflow-hidden z-0"
-        style={sidebarStyle}
+        className="sidebar-shell-panel absolute inset-y-0 left-0 flex flex-col overflow-hidden z-0"
+        style={{ width }}
+        inert={!open}
+        data-sidebar-slid-out={!open || undefined}
       >
         {children}
         {canResize ? (

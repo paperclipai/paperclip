@@ -1066,11 +1066,11 @@ describe("TaskChatComposer", () => {
       '[data-testid="task-chat-composer-input"]',
     )?.parentElement;
 
-    expect(composer?.className).toContain("p-(--sz-18px)");
+    expect(composer?.className).toContain("p-(--control-inset-3)");
     expect(composer?.className).not.toContain("p-2");
   });
 
-  it("leaves an 8px token gap between the editor and action row", () => {
+  it("uses the shared control inset between the editor and action row", () => {
     renderComposer({
       onAdd: async () => {},
       workMode: "planning",
@@ -1081,8 +1081,7 @@ describe("TaskChatComposer", () => {
       '[data-testid="task-chat-composer-actions"]',
     );
 
-    expect(actions?.classList).toContain("mt-2");
-    expect(actions?.classList).not.toContain("mt-1");
+    expect(actions?.classList).toContain("mt-(--control-inset-2)");
   });
 
   it("renders a light card shell while preserving the borderless dark treatment", () => {
@@ -1129,7 +1128,7 @@ describe("TaskChatComposer", () => {
   it("uses a compact mobile editor that can grow with the message", () => {
     render(<TaskChatComposer onAdd={vi.fn()} workMode="standard" mobile />);
 
-    expect(editable().dataset.contentClassName).toContain("min-h-(--sz-48px)");
+    expect(editable().dataset.contentClassName).toContain("min-h-(--control-size-10)");
     expect(editable().dataset.contentClassName).toContain("max-h-(--tc-composer-editor-max-height)");
   });
 

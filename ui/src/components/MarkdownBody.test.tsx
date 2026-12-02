@@ -102,6 +102,13 @@ function renderMarkdown(
 }
 
 describe("MarkdownBody", () => {
+  it("renders a Details excerpt as a closed disclosure with literal text", () => {
+    const html = renderMarkdown("+++ Details\n\n    Error: <script>bad()</script>\n\n+++");
+    expect(html).toContain("<details><summary>Details</summary>");
+    expect(html).toContain("Error: &lt;script&gt;bad()&lt;/script&gt;");
+    expect(html).not.toContain("+++");
+  });
+
   it("renders a company link written as //PREFIX/... as that company path", () => {
     mockUseOptionalCompany.mockReturnValue({ companies: [{ issuePrefix: "RUN" }] });
     const html = renderMarkdown("[Failed run](//RUN/agents/agent-1/runs/run-1)");
