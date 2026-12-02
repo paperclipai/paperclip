@@ -6,6 +6,7 @@ import type {
   ConnectionGrantsResponse,
   ToolConnectionCredentialPolicy,
 } from "@paperclipai/shared";
+import { DEDICATED_ACCOUNT_SHARE_LIMIT } from "@paperclipai/shared";
 import { Button } from "@/components/ui/button";
 import { Identity } from "@/components/Identity";
 import { GithubIcon } from "@/components/icons/github-icon";
@@ -156,6 +157,7 @@ export function IdentitiesSection({
       ?? null,
     [dedicatedAgent?.id, grants],
   );
+  const [shareLimitError, setShareLimitError] = useState<string | null>(null);
   const shareOptions = useMemo(
     () => shareAgents?.agents.filter((agent) => agent.id !== dedicatedAgent?.id) ?? [],
     [dedicatedAgent?.id, shareAgents?.agents],
@@ -243,8 +245,16 @@ export function IdentitiesSection({
                 ? `Shared with ${identityAgents.length - 1} ${identityAgents.length === 2 ? "agent" : "agents"}`
                 : "Share this account with other agents"}
               emptyMessage="No other agents yet."
-              onSave={(agentIds) => shareAgents.onSave([...agentIds])}
+              onSave={(agentIds) => {
+                if (agentIds.size > DEDICATED_ACCOUNT_SHARE_LIMIT) {
+                  setShareLimitError(`Share this account with ${DEDICATED_ACCOUNT_SHARE_LIMIT} agents or fewer. Nothing was saved.`);
+                  return;
+                }
+                setShareLimitError(null);
+                shareAgents.onSave([...agentIds]);
+              }}
             />
+            {shareLimitError ? <p className="mt-2 text-xs text-destructive">{shareLimitError}</p> : null}
           </div>
         ) : null}
         {github ? <GitHubConnectionSummary grant={agentGrant} onRefreshAccess={onRefreshAccess} refreshPending={refreshAccessPending} /> : null}

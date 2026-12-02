@@ -15,6 +15,7 @@ import {
   toolConnections,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { DEDICATED_ACCOUNT_SHARE_LIMIT, replaceDedicatedAccountAgentsSchema } from "@paperclipai/shared";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { createAgentGrantStore } from "../services/tool-access/connections/agent-grant.js";
 import { errorHandler } from "../middleware/index.js";
@@ -105,6 +106,8 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(byConnector.body).toEqual({ grantId: input.grantId, agentIds: [input.shared] });
     expect(await sharedWith(input.grantId)).toEqual([input.shared]);
 
+    expect(replaceDedicatedAccountAgentsSchema.safeParse({ agentIds: Array.from({ length: DEDICATED_ACCOUNT_SHARE_LIMIT }, () => randomUUID()) }).success).toBe(true);
+    expect(replaceDedicatedAccountAgentsSchema.safeParse({ agentIds: Array.from({ length: DEDICATED_ACCOUNT_SHARE_LIMIT + 1 }, () => randomUUID()) }).success).toBe(false);
     const byAdmin = await share(input, "admin", []);
     expect(byAdmin.status).toBe(200);
     expect(await sharedWith(input.grantId)).toEqual([]);

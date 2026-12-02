@@ -75,8 +75,9 @@ export const createConnectionGrantDelegationSchema = z.object({
   agentId: z.string().guid(),
 });
 export type CreateConnectionGrantDelegation = z.infer<typeof createConnectionGrantDelegationSchema>;
+export const DEDICATED_ACCOUNT_SHARE_LIMIT = 1000;
 export const replaceDedicatedAccountAgentsSchema = z.object({
-  agentIds: z.array(z.string().guid()).max(200),
+  agentIds: z.array(z.string().guid()).max(DEDICATED_ACCOUNT_SHARE_LIMIT),
 }).strict();
 export type ReplaceDedicatedAccountAgents = z.infer<typeof replaceDedicatedAccountAgentsSchema>;
 export const toolConnectionCredentialPolicySchema = z.enum(["shared", "per_user", "per_user_with_fallback", "per_agent"]);

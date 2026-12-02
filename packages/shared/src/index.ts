@@ -2460,6 +2460,7 @@ export {
   startConnectionAuthorizationSchema,
   createConnectionGrantDelegationSchema,
   replaceDedicatedAccountAgentsSchema,
+  DEDICATED_ACCOUNT_SHARE_LIMIT,
   replaceConnectionGrantMembersSchema,
   toolConnectionTestCallSchema,
   toolPolicyTestRequestSchema,

@@ -37,7 +37,7 @@ import { accessApi } from "@/api/access";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
 import { installStateFrom, type InstallState } from "@/lib/tool-installs";
 import { useAuthorizationWindow } from "@/hooks/useAuthorizationWindow";
-import { useDedicatedIdentityAgents } from "@/hooks/useDedicatedIdentityAgents";
+import { useDedicatedAccountSharing } from "@/hooks/useDedicatedIdentityAgents";
 import { useGoogleWorkspaceServiceGate } from "@/features/connections/GoogleWorkspaceServices";
 import { connectionRemovalToast } from "@/features/connections/googleAccessRemoval";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -330,11 +330,8 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const access = permissionDraft?.access ?? savedAccess;
   const managesRemoteMcpAccess = isRemoteMcpConnectorMethod(connection?.config?.sourceTemplateKey, connection?.config?.connectionMethodKey);
   const agents = agentsQuery.data ?? [];
-  const identityAgents = useDedicatedIdentityAgents(agentsQuery.data, grantsQuery.data?.dedicatedAgentIds);
-  const shareableAgents = useMemo(
-    () => (agentsQuery.data ?? []).filter((agent) => agent.status !== "terminated"),
-    [agentsQuery.data],
-  );
+  const dedicatedSharing = useDedicatedAccountSharing(connectionId, agentsQuery.data, grantsQuery.data?.dedicatedAgentIds,
+    (error) => pushToast({ title: "Couldn't share this account", body: describeError(error).body, tone: "error" }));
   const disconnectRemote = useMutation({
     mutationFn: () => toolsApi.archiveConnection(connectionId),
     onSuccess: (removed) => {
@@ -398,12 +395,6 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     queryClient.invalidateQueries({ queryKey: queryKeys.tools.connectionGrants(connectionId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.tools.connection(connectionId) });
   };
-  const shareDedicatedAccount = useMutation({
-    mutationFn: ({ grantId, agentIds }: { grantId: string; agentIds: string[] }) =>
-      toolsApi.replaceDedicatedAccountAgents(connectionId, grantId, agentIds),
-    onSuccess: invalidateGrants,
-    onError: (error) => pushToast({ title: "Couldn't share this account", body: describeError(error).body, tone: "error" }),
-  });
 
   /**
    * "Connect as me" and "Reconnect" for the signed-in user's own identity. The
@@ -703,12 +694,9 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                 dedicatedAgent={managedIdentityGrant?.kind === "agent"
                   ? agents.find((agent) => agent.id === managedIdentityGrant.subjectAgentId) ?? null
                   : null}
-                sharedWithAgents={identityAgents}
-                shareAgents={managedIdentityGrant?.kind === "agent" ? {
-                  agents: shareableAgents,
-                  pending: shareDedicatedAccount.isPending,
-                  onSave: (agentIds) => shareDedicatedAccount.mutate({ grantId: managedIdentityGrant.id, agentIds }),
-                } : undefined}
+                sharedWithAgents={dedicatedSharing.identityAgents}
+                shareAgents={managedIdentityGrant?.kind === "agent" ? { agents: dedicatedSharing.shareableAgents, pending: dedicatedSharing.pending,
+                  onSave: (agentIds) => dedicatedSharing.share(managedIdentityGrant.id, agentIds) } : undefined}
                 grantsQuery={grantsQuery.data}
                 loading={grantsPending}
                 error={grantsView.kind === "error"}
