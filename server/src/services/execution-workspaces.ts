@@ -4300,7 +4300,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             checkedAt: new Date(inspectionStartedAt).toISOString(), recheckAt: recheckAt === null ? null : new Date(recheckAt).toISOString() };
           await recordTerminalWorkspaceHold(db, workspace.id, hold);
           setTerminalWorkspaceDeadline(workspace.id, recheckAt, pendingCompactionAt);
-        }
+        } else if (keepReason && !reopenPending) setTerminalWorkspaceDeadline(workspace.id, null, pendingCompactionAt);
         if (keepReason === "local_data") {
           result.skippedUndelivered += 1;
           continue;
