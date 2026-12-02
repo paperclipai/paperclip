@@ -80,19 +80,67 @@ export function subscribeCompanyBoardEvents(
   return () => boardEventEmitter.off(companyId, safeListener);
 }
 
+function mapBoardEventTypeToActivityAction(type: BoardEventType): string {
+  switch (type) {
+    case "interaction.created":
+      return "issue.thread_interaction_created";
+    case "interaction.resolved":
+      return "issue.thread_interaction_resolved";
+    case "approval.resolved":
+      return "approval.decided";
+    default:
+      return `board.${type}`;
+  }
+}
+
+export function buildBoardEventLiveActivityPayload(
+  event: BoardEventView,
+): Record<string, unknown> {
+  const approvalId =
+    event.type === "approval.resolved" &&
+    typeof event.payload.approvalId === "string"
+      ? event.payload.approvalId
+      : null;
+  const entityType = event.issueId
+    ? "issue"
+    : event.type === "approval.resolved"
+      ? "approval"
+      : "channel";
+  const entityId = event.issueId ?? approvalId ?? event.channel ?? null;
+  const commentId =
+    typeof event.payload.commentId === "string" ? event.payload.commentId : null;
+
+  return {
+    action: mapBoardEventTypeToActivityAction(event.type),
+    entityType,
+    entityId,
+    actorType: event.actor.type,
+    actorId: event.actor.id ?? null,
+    details: {
+      ...(event.identifier ? { identifier: event.identifier } : {}),
+      ...(event.channel ? { channel: event.channel } : {}),
+      ...(event.actor.profile ? { actorProfile: event.actor.profile } : {}),
+      ...(commentId ? { commentId } : {}),
+      boardEventType: event.type,
+      boardEventSeq: event.seq,
+      boardEventCursor: event.cursor,
+      source: "headless",
+    },
+    boardEventSeq: event.seq,
+    boardEventCursor: event.cursor,
+    boardEventType: event.type,
+    channel: event.channel,
+    issueId: event.issueId,
+    identifier: event.identifier,
+  };
+}
+
 export function publishCommittedBoardEvent(event: BoardEventView): void {
   boardEventEmitter.emit(event.companyId, event);
   publishLiveEvent({
     companyId: event.companyId,
     type: "activity.logged",
-    payload: {
-      boardEventSeq: event.seq,
-      boardEventCursor: event.cursor,
-      boardEventType: event.type,
-      channel: event.channel,
-      issueId: event.issueId,
-      identifier: event.identifier,
-    },
+    payload: buildBoardEventLiveActivityPayload(event),
   });
 }
 
