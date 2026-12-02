@@ -80,4 +80,13 @@ for (const surface of ["Chat", "Tasks"]) test(`long mobile approval cards scroll
   }
   const action = card.getByRole("button", { name: "Approve test request", exact: true });
   await expect(action).toBeInViewport({ ratio: 1 });
+  const compactHeight = await card.evaluate(node => {
+    const shell = node.closest<HTMLElement>(".paperclip-app-shell")!;
+    const original = shell.style.getPropertyValue("--mobile-chat-viewport-height");
+    shell.style.setProperty("--mobile-chat-viewport-height", "420px");
+    const maxHeight = getComputedStyle(node).maxHeight;
+    shell.style.setProperty("--mobile-chat-viewport-height", original);
+    return maxHeight;
+  });
+  expect(compactHeight).toBe("210px");
 });

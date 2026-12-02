@@ -1323,7 +1323,7 @@ export function TaskChatComposer({
             "relative rounded-xl border border-border bg-card p-(--sz-18px) shadow-sm",
             onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
             "overflow-y-auto scrollbar-auto-hide",
-            mobile ? "max-h-[calc(var(--mobile-chat-viewport-height)*0.5)] overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h)",
+            mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h)",
           )}
           ref={takeoverElement}
           inert={Boolean(onWelcomeChoicesRevealed) && !revealChoices}
