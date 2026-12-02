@@ -115,11 +115,90 @@ export const issueDocumentSelect = {
   updatedAt: documents.updatedAt,
 };
 
+type DocumentTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+type DocumentContent = {
+  companyId: string;
+  title: string | null;
+  format: string;
+  body: string;
+  changeSummary?: string | null;
+  createdByAgentId?: string | null;
+  createdByUserId?: string | null;
+  createdByRunId?: string | null;
+  sourceTrust?: typeof documents.$inferInsert.sourceTrust;
+};
+
+// The owning feature authorizes the actor and supplies the same transaction as its link.
+async function writeDocumentRevision(
+  tx: DocumentTransaction,
+  input: DocumentContent,
+  now: Date,
+  existing?: { id: string; latestRevisionNumber: number },
+) {
+  const { companyId, title, format, body } = input;
+  const revisionNumber = (existing?.latestRevisionNumber ?? 0) + 1;
+  const content = {
+    title, format, latestBody: body, latestRevisionNumber: revisionNumber,
+    updatedByAgentId: input.createdByAgentId ?? null,
+    updatedByUserId: input.createdByUserId ?? null,
+    sourceTrust: input.sourceTrust ?? null,
+    updatedAt: now,
+  };
+  const document = existing ?? (await tx.insert(documents).values({
+    ...content, companyId,
+    createdByAgentId: input.createdByAgentId ?? null,
+    createdByUserId: input.createdByUserId ?? null,
+    createdAt: now,
+  }).returning())[0];
+  const [revision] = await tx.insert(documentRevisions).values({
+    companyId, documentId: document.id, revisionNumber, title, format, body,
+    changeSummary: input.changeSummary ?? null,
+    createdByAgentId: input.createdByAgentId ?? null,
+    createdByUserId: input.createdByUserId ?? null,
+    createdByRunId: input.createdByRunId ?? null,
+    createdAt: now,
+  }).returning();
+  const [updated] = await tx.update(documents)
+    .set(existing ? { ...content, latestRevisionId: revision.id } : { latestRevisionId: revision.id })
+    .where(eq(documents.id, document.id)).returning();
+  return { document: updated, revision };
+}
+
 export function documentService(db: Db) {
   const filterSystemDocuments = <T extends { key: string }>(rows: T[], includeSystem: boolean) =>
     includeSystem ? rows : rows.filter((row) => !isSystemIssueDocumentKey(row.key));
 
   return {
+    createStandaloneDocument: (tx: DocumentTransaction, input: DocumentContent) =>
+      writeDocumentRevision(tx, input, new Date()),
+
+    editStandaloneDocument: async (
+      tx: DocumentTransaction,
+      input: Omit<DocumentContent, "title" | "body" | "format"> & {
+        documentId: string;
+        baseRevisionId: string;
+        title?: string;
+        body?: string;
+      },
+    ) => {
+      const [existing] = await tx.select().from(documents)
+        .where(and(eq(documents.companyId, input.companyId), eq(documents.id, input.documentId)))
+        .for("update");
+      if (!existing) throw notFound("Document not found");
+      if (existing.lockedAt) throw conflict("Document is locked");
+      if (existing.latestRevisionId !== input.baseRevisionId) {
+        throw conflict("Document was updated by someone else", { currentRevisionId: existing.latestRevisionId });
+      }
+      return writeDocumentRevision(tx, {
+        ...input,
+        title: input.title ?? existing.title,
+        body: input.body ?? existing.latestBody,
+        format: existing.format,
+        sourceTrust: existing.sourceTrust,
+      }, new Date(), existing);
+    },
+
     getIssueDocumentPayload: async (
       issue: { id: string; description: string | null },
       options: { includeSystem?: boolean } = {},
@@ -426,38 +505,10 @@ export function documentService(db: Db) {
             }
 
             await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
-            const nextRevisionNumber = existing.latestRevisionNumber + 1;
-            const [revision] = await tx
-              .insert(documentRevisions)
-              .values({
-                companyId: issue.companyId,
-                documentId: existing.id,
-                revisionNumber: nextRevisionNumber,
-                title: input.title ?? null,
-                format: input.format,
-                body: input.body,
-                changeSummary: input.changeSummary ?? null,
-                createdByAgentId: input.createdByAgentId ?? null,
-                createdByUserId: input.createdByUserId ?? null,
-                createdByRunId: input.createdByRunId ?? null,
-                createdAt: now,
-              })
-              .returning();
-
-            await tx
-              .update(documents)
-              .set({
-                title: input.title ?? null,
-                format: input.format,
-                latestBody: input.body,
-                latestRevisionId: revision.id,
-                latestRevisionNumber: nextRevisionNumber,
-                updatedByAgentId: input.createdByAgentId ?? null,
-                updatedByUserId: input.createdByUserId ?? null,
-                sourceTrust: input.sourceTrust ?? null,
-                updatedAt: now,
-              })
-              .where(eq(documents.id, existing.id));
+            const { revision } = await writeDocumentRevision(tx, {
+              ...input, companyId: issue.companyId, title: input.title ?? null,
+            }, now, existing);
+            const nextRevisionNumber = revision.revisionNumber;
 
             await tx
               .update(issueDocuments)
@@ -490,49 +541,9 @@ export function documentService(db: Db) {
           }
 
           await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
-          const [document] = await tx
-            .insert(documents)
-            .values({
-              companyId: issue.companyId,
-              title: input.title ?? null,
-              format: input.format,
-              latestBody: input.body,
-              latestRevisionId: null,
-              latestRevisionNumber: 1,
-              createdByAgentId: input.createdByAgentId ?? null,
-              createdByUserId: input.createdByUserId ?? null,
-              updatedByAgentId: input.createdByAgentId ?? null,
-              updatedByUserId: input.createdByUserId ?? null,
-              lockedAt: null,
-              lockedByAgentId: null,
-              lockedByUserId: null,
-              sourceTrust: input.sourceTrust ?? null,
-              createdAt: now,
-              updatedAt: now,
-            })
-            .returning();
-
-          const [revision] = await tx
-            .insert(documentRevisions)
-            .values({
-              companyId: issue.companyId,
-              documentId: document.id,
-              revisionNumber: 1,
-              title: input.title ?? null,
-              format: input.format,
-              body: input.body,
-              changeSummary: input.changeSummary ?? null,
-              createdByAgentId: input.createdByAgentId ?? null,
-              createdByUserId: input.createdByUserId ?? null,
-              createdByRunId: input.createdByRunId ?? null,
-              createdAt: now,
-            })
-            .returning();
-
-          await tx
-            .update(documents)
-            .set({ latestRevisionId: revision.id })
-            .where(eq(documents.id, document.id));
+          const { document, revision } = await writeDocumentRevision(tx, {
+            ...input, companyId: issue.companyId, title: input.title ?? null,
+          }, now);
 
           await tx.insert(issueDocuments).values({
             companyId: issue.companyId,
