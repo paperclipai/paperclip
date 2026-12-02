@@ -9394,6 +9394,20 @@ export function issueRoutes(
       res.status(400).json({ error: "updatedSince must be a valid ISO 8601 timestamp when provided" });
       return;
     }
+    const updatedBefore = req.query.updatedBefore as string | undefined;
+    if (updatedBefore !== undefined && !Number.isFinite(new Date(updatedBefore).getTime())) {
+      res.status(400).json({ error: "updatedBefore must be a valid ISO 8601 timestamp when provided" });
+      return;
+    }
+    const inboxArchive = req.query.inboxArchive;
+    if (inboxArchive !== undefined && ((inboxArchive !== "include" && inboxArchive !== "archived") || attention)) {
+      res.status(400).json({ error: "inboxArchive must be include or archived and cannot be used with attention" });
+      return;
+    }
+    if (inboxArchive && (req.actor.type !== "board" || !req.actor.userId)) {
+      res.status(403).json({ error: "inboxArchive requires board authentication" });
+      return;
+    }
 
     const countUuidQuery = parseIssueListUuidQueryParams(req.query);
     if (!countUuidQuery.ok) {
@@ -9422,6 +9436,10 @@ export function issueRoutes(
       inboxArchivedByUserId: userFilters.inboxArchivedByUserId,
       unreadForUserId: userFilters.unreadForUserId,
       updatedSince,
+      updatedBefore,
+      inboxArchive: inboxArchive && req.actor.type === "board" && req.actor.userId
+        ? { mode: inboxArchive as "include" | "archived", userId: req.actor.userId }
+        : undefined,
       projectId: countUuidFilters.projectId,
       workspaceId: countUuidFilters.workspaceId,
       executionWorkspaceId: countUuidFilters.executionWorkspaceId,
@@ -9471,6 +9489,10 @@ export function issueRoutes(
         return;
       }
 
+      if (attention !== "blocked") {
+        res.status(403).json({ error: "issues/count requires company read scope unless attention=blocked" });
+        return;
+      }
       let offset = 0;
       let visibleCount = 0;
       while (true) {

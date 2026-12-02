@@ -1,7 +1,7 @@
 import { useQueries } from "@tanstack/react-query";
 import type { IssueDisplayStatus } from "@paperclipai/shared";
 import { issuesApi, type IssueCountFilters } from "../api/issues";
-import type { IssueFilterState } from "../lib/issue-filters";
+import { issueUpdatedTimeRange, type IssueFilterState } from "../lib/issue-filters";
 import { queryKeys } from "../lib/queryKeys";
 
 /**
@@ -21,7 +21,8 @@ export function useBoardColumnCounts({
 }) {
   const hasClientOnlyFilters = viewState.priorities.length > 0 || viewState.assignees.length > 0
     || viewState.creators.length > 0 || viewState.labels.length > 0 || viewState.projects.length > 0
-    || viewState.workspaces.length > 0 || !!viewState.liveOnly || viewState.externalObjectStatuses.length > 0;
+    || viewState.workspaces.length > 0 || !!viewState.liveOnly || viewState.externalObjectStatuses.length > 0
+    || issueUpdatedTimeRange(viewState) !== null;
   const canCount = enabled && !!companyId && !hasClientOnlyFilters;
   const includesStatus = (status: IssueDisplayStatus) => viewState.statuses.length === 0 || viewState.statuses.includes(status);
   const queries = useQueries({
