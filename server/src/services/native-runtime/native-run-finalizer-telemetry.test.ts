@@ -643,7 +643,7 @@ describeEmbeddedPostgres("native run finalizer / status decision committer — a
     try {
       const checking = work.check(entry);
       const outcome = await Promise.race([checking.then(() => "returned" as const),
-        new Promise<"waited">(resolve => setTimeout(() => resolve("waited"), 2_000))]);
+        new Promise<"waited">(resolve => setTimeout(() => resolve("waited"), 1_000))]);
       expect(outcome).toBe("returned");
       recheck = await checking;
     } finally {
