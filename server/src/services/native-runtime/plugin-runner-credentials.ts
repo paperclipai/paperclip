@@ -31,8 +31,12 @@ export async function preparePluginRunnerCredentials(input: {
     url: input.environment.PAPERCLIP_GITHUB_BROKER_URL ?? "",
     token: input.environment.PAPERCLIP_GITHUB_BROKER_TOKEN,
   } } : {};
-  if (!input.identity) return github;
-  const accountIdentity = input.accountIdentity ?? input.identity;
+  const hasCloudTrialOpenRouterProxy =
+    input.provider === "opencode" &&
+    Boolean(input.environment.PAPERCLIP_OPENROUTER_PROXY_URL?.trim()) &&
+    Boolean(input.environment.PAPERCLIP_OPENROUTER_PROXY_TOKEN?.trim());
+  if (!input.identity && !hasCloudTrialOpenRouterProxy) return github;
+  const accountIdentity = input.accountIdentity ?? input.identity ?? "cloud-trial";
   if (input.provider === "codex") {
     if (!input.home) throw new Error("Plugin Runner selected credential home unavailable");
     const hostAuthPath = join(await realpath(input.home), "auth.json");

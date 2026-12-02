@@ -124,6 +124,7 @@ describe("plugin Runner provider environment credentials", () => {
     ["copilot", { COPILOT_GITHUB_TOKEN: "fixture-copilot" }],
     ["opencode", { OPENROUTER_API_KEY: "fixture-openrouter" }],
     ["opencode", { PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example.test/v1", PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
+    ["opencode", { PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1", PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture" }],
   ] as const)("transfers only the selected %s variables", async (provider, environment) => {
     const transfer = await preparePluginRunnerCredentials({ provider, identity: "revision", accountIdentity: "account",
       environment: { ...blanks, ...environment, OPENCODE_CONFIG_CONTENT: "{\"provider\":{}}" } });
@@ -165,11 +166,37 @@ describe("plugin Runner provider environment credentials", () => {
     ["opencode", { PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example.test/v1" }],
     ["opencode", { PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
     ["opencode", { OPENROUTER_API_KEY: "fixture-openrouter", PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example.test/v1", PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
+    ["opencode", { PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1" }],
+    ["opencode", { PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture" }],
+    ["opencode", { OPENROUTER_API_KEY: "fixture-openrouter", PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1", PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture" }],
     ["opencode", { OPENROUTER_API_KEY: "fixture\0value" }],
   ] as const)("fails closed for an incomplete or ambiguous %s credential", async (provider, environment) => {
     const result = preparePluginRunnerCredentials({ provider, identity: "revision", environment: { ...blanks, ...environment } });
     await expect(result).rejects.toThrow("Plugin Runner selected credential unavailable");
     await result.catch((error: Error) => expect(error.message).not.toContain("fixture"));
+  });
+  it("transfers Cloud starter-trial OpenRouter proxy credentials for OpenCode even without a managed AI connection identity", async () => {
+    const transfer = await preparePluginRunnerCredentials({
+      provider: "opencode",
+      environment: {
+        ...blanks,
+        OPENROUTER_API_KEY: "",
+        PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1",
+        PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture_token",
+      },
+    });
+    expect(transfer).toEqual({
+      accountIdentity: "cloud-trial",
+      credential: {
+        type: "provider-env",
+        provider: "opencode",
+        environment: {
+          PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1",
+          PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture_token",
+        },
+      },
+    });
+    expect(transfer.writeback).toBeUndefined();
   });
 });
 
