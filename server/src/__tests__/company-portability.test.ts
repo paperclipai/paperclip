@@ -6386,6 +6386,33 @@ describe("company portability", () => {
     const stringDisabledConfig = agentSvc.create.mock.calls[3]?.[1]?.adapterConfig as Record<string, unknown>;
     expect(stringDisabledConfig.devicePrivateKeyPem).toBeUndefined();
 
+    await portability.importBundle({
+      ...baseRequest,
+      adapterOverrides: {
+        claudecoder: {
+          adapterType: "openclaw_gateway",
+          adapterConfig: { url: "wss://gateway.example.com/ws", disableDeviceAuth: "1" },
+        },
+      },
+    }, "user-1");
+    const numericStringDisabledConfig = agentSvc.create.mock.calls[4]?.[1]?.adapterConfig as Record<string, unknown>;
+    expect(numericStringDisabledConfig.devicePrivateKeyPem).toBeUndefined();
+
+    for (const [offset, nonRuntimeFlag] of ([1, "yes", "on"] as const).entries()) {
+      await portability.importBundle({
+        ...baseRequest,
+        adapterOverrides: {
+          claudecoder: {
+            adapterType: "openclaw_gateway",
+            adapterConfig: { url: "wss://gateway.example.com/ws", disableDeviceAuth: nonRuntimeFlag },
+          },
+        },
+      }, "user-1");
+      const generatedForRuntimeEnabled = agentSvc.create.mock.calls[5 + offset]?.[1]?.adapterConfig as Record<string, unknown>;
+      expect(typeof generatedForRuntimeEnabled.devicePrivateKeyPem).toBe("string");
+      expect(createPrivateKey(generatedForRuntimeEnabled.devicePrivateKeyPem as string).asymmetricKeyType).toBe("ed25519");
+    }
+
     const explicitKey = "-----BEGIN PRIVATE KEY-----\nexplicit-key\n-----END PRIVATE KEY-----";
     await portability.importBundle({
       ...baseRequest,
@@ -6396,7 +6423,7 @@ describe("company portability", () => {
         },
       },
     }, "user-1");
-    const explicitConfig = agentSvc.create.mock.calls[4]?.[1]?.adapterConfig as Record<string, unknown>;
+    const explicitConfig = agentSvc.create.mock.calls[8]?.[1]?.adapterConfig as Record<string, unknown>;
     expect(explicitConfig.devicePrivateKeyPem).toBe(explicitKey);
   });
 

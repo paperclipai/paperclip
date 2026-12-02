@@ -8,10 +8,11 @@ function asNonEmptyString(value: unknown): string | null {
 
 export function isGatewayDeviceAuthDisabled(value: unknown): boolean {
   if (typeof value === "boolean") return value;
-  if (typeof value === "number") return value === 1;
-  if (typeof value !== "string") return false;
-  const normalized = value.trim().toLowerCase();
-  return normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on";
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    return normalized === "true" || normalized === "1";
+  }
+  return false;
 }
 
 function generateEd25519PrivateKeyPem(): string {
