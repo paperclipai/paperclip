@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useLayoutEffect, useState, type R
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useLocation, useNavigate, useNavigationType } from "react-router-dom";
 import { HotkeyTooltip } from "./HotkeyTooltip";
+import { RecentlyViewed } from "./RecentlyViewed";
 import { Button } from "./ui/button";
 
 const HistoryContext = createContext<{
@@ -48,6 +49,7 @@ export function AppNavigationHistory() {
   const { back, forward, go } = useContext(HistoryContext);
   return (
     <div className="mr-2 flex shrink-0 items-center gap-1" role="group" aria-label="Navigation history">
+      <RecentlyViewed />
       <HotkeyTooltip label="Back" keys={["⌘", "["]} side="bottom">
         <span className="inline-flex">
           <Button type="button" variant="ghost" size="icon-sm" aria-label="Back" aria-keyshortcuts="Meta+[" disabled={!back} onClick={() => go(-1)}>

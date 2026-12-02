@@ -1,3 +1,4 @@
+import { useRecordRecentlyViewed } from "@/hooks/useRecentlyViewed";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { describeError } from "../api/errors";
 import { useSelectedHeartbeatRun } from "../hooks/useSelectedHeartbeatRun";
@@ -401,6 +402,8 @@ export function AgentDetail() {
     enabled: canFetchAgent,
   });
   const { data: agent, isLoading, error } = agentQuery;
+  useRecordRecentlyViewed(agent ? { kind: "Agent", id: agent.id, title: agent.name,
+    to: `/agents/${encodeURIComponent(agentRouteRef(agent))}` } : null, agent?.companyId);
   const agentView = useQueryView(agentQuery);
   const lifecycle = useAgentLifecycleStatus(agent);
   const resolvedCompanyId = agent?.companyId ?? selectedCompanyId;

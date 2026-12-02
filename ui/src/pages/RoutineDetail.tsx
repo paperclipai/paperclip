@@ -1,3 +1,4 @@
+import { useRecordRecentlyViewed } from "@/hooks/useRecentlyViewed";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Issue, RoutineDetail as RoutineDetailType, RoutineTrigger } from "@paperclipai/shared";
@@ -117,6 +118,8 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   });
   const routineView = useQueryView(routineQuery);
   const routine = routineView.data;
+  useRecordRecentlyViewed(routine ? { kind: "Routine", id: routine.id, title: routine.title,
+    to: `/routines/${encodeURIComponent(routine.id)}` } : null, routine?.companyId);
   const routineRef = useRef(routine);
   routineRef.current = routine;
 

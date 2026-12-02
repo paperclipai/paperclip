@@ -1,4 +1,5 @@
 import { agentChatUnavailableReason } from "../lib/agent-chat-availability";
+import { useRecordRecentlyViewed } from "@/hooks/useRecentlyViewed";
 import { createUuid } from "@/lib/uuid";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
@@ -3898,6 +3899,15 @@ export function TaskDetailSurface({ conversation, tasksTab, issueRef }: { tasksT
     enabled: !!selectedCompanyId,
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
+  const sessionVisit = /\/sessions\/[^/]+\/?$/.test(location.pathname);
+  useRecordRecentlyViewed(loadedIssue && !conversation && !loadedIssue.hiddenAt && routeIssueId
+    && (!issueRef || issueRef === routeIssueId) ? {
+      kind: sessionVisit ? "Session" : "Issue",
+      id: loadedIssue.id,
+      title: loadedIssue.title,
+      label: sessionVisit ? undefined : loadedIssue.identifier ?? undefined,
+      to: `/${sessionVisit ? "sessions" : "issues"}/${encodeURIComponent(loadedIssue.identifier ?? loadedIssue.id)}`,
+    } : null, loadedIssue?.companyId);
   const recentTaskVisit = useRef<string | null>(null);
   useEffect(() => {
     if (!(streamlinedUiEnabled || coordinatorWorkspaceEnabled) || !loadedIssue || !sessionResolved
