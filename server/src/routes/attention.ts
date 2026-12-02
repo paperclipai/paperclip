@@ -1,3 +1,4 @@
+import { satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
 import { attentionRunHistory } from "../services/attention-provider-limits.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { Router, type Request } from "express";
@@ -48,6 +49,7 @@ export function attentionRoutes(
 ) {
   const router = Router();
   const svc = attentionService(db);
+  const connections = satisfiedConnectionIntentService(db);
   const runHistoryRateLimiter = createCompanySearchRateLimiter();
   const heartbeat = heartbeatService(db, { pluginWorkerManager: options.pluginWorkerManager });
   const decisions = decisionService(db, options.decisionServiceOptions ?? {
@@ -157,6 +159,9 @@ export function attentionRoutes(
     const limitValue = optionalQueryString(req.query.limit, "limit");
     const limit = limitValue === undefined ? undefined : Number(limitValue);
     if (limit !== undefined && !Number.isInteger(limit)) throw badRequest("limit must be an integer");
+    if (!archived && view !== "archived") {
+      await connections.sweepPending({ companyId, userId: req.actor.userId });
+    }
     const feed = await svc.list(companyId, {
       userId: req.actor.userId,
       includeDismissed,

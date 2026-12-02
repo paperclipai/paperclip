@@ -1,3 +1,4 @@
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyLoginSessionChanged } from "./login-cleanup-notifications.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE } from "@paperclipai/adapter-utils/workspace-restore-merge";
@@ -222,6 +223,7 @@ export function aiConnectionService(db: Db) {
           target: [aiProviderDefaults.companyId, aiProviderDefaults.userId, aiProviderDefaults.provider],
           set: { grantId, updatedAt: new Date() },
         });
+      if (previous?.grantId !== grantId) await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection);
       return { previousGrantId: previous?.grantId ?? null };
     });
   }
@@ -411,6 +413,7 @@ export function aiConnectionService(db: Db) {
       throw forbidden("This connection is not permitted for this agent");
     return {
       ...row,
+      selectionUpdatedAt: defaultRow?.updatedAt,
       attribution: {
         connectionId: connection.id,
         grantId: grant.id,
@@ -989,6 +992,7 @@ export function aiConnectionService(db: Db) {
           ownerUserId: userId,
         });
       }
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection);
       return { connectionId: id, grantId };
     }));
     // Quota refresh can hold this lock through a 60-second token exchange.

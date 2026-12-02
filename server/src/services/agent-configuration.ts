@@ -204,7 +204,9 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
 
   const priorRuntime = isPlainRecord(existing.runtimeConfig) ? existing.runtimeConfig : {};
   const nextRuntime = isPlainRecord(updated.runtimeConfig) ? updated.runtimeConfig : {};
-  if (!isDeepStrictEqual(priorRuntime.aiConnection, nextRuntime.aiConnection)) {
+  const changedAiConnection = !isDeepStrictEqual(priorRuntime.aiConnection, nextRuntime.aiConnection);
+  if (changedAiConnection || changedExecution) await notifyDeliveryWork(txDb, DELIVERY_QUEUES.connection);
+  if (changedAiConnection) {
     // A usage limit belongs to the account it was reported on. Work held for
     // it rechecks now, against the account the agent uses from here on.
     const actorAgentId = options?.recordRevision?.createdByAgentId;
