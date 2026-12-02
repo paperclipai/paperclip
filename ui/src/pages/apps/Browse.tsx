@@ -1119,6 +1119,19 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   );
   const connectActionFor = (row: ConnectorRowModel) => {
     if (row.networkConnections || !setupEnabledFor(row)) return null;
+    const needsSetup = row.connections.find((connection) => {
+      const kind = connectionState(connection).kind;
+      return kind === "draft" || kind === "attention";
+    });
+    if (needsSetup) {
+      const state = connectionState(needsSetup);
+      return {
+        label: state.kind === "draft" ? "Finish setup" : needsSetup.requiresReauthorization === false ? "Retry access" : "Reconnect",
+        onSelect: () => navigate(accountActionHref(row, needsSetup)),
+      };
+    }
+    const channel = row.chatEndpoints.find((endpoint) => chatEndpointAttention(endpoint) !== null);
+    if (channel) return { label: "Review setup", onSelect: () => navigate(`/apps/chat/${channel.id}`) };
     const action = connectorAction(row, chatProviderVisible(row.slug, chatConnectorsEnabled), preselectedChatAgentId);
     return {
       label: action.label,

@@ -5203,6 +5203,7 @@ export function CompanySkills() {
           key={previewSkill.id}
           companyId={selectedCompanyId}
           skill={previewSkill}
+          routeSkills={installedSkills}
           onRemove={(detail) => {
             setDeleteTargetSkillId(detail.id);
             setDeleteTargetDetail(detail);

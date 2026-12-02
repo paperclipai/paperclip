@@ -3248,12 +3248,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
 
     // Routine dispatch checks scheduling and webhooks while holding its transaction open.
-    // Its assignment wake also carries explicit Run now requests.
+    // Its assignment wake also carries explicit Run now requests. User attribution
+    // on other assignments does not make incoming connector events manual.
     if (
       company.triggersPaused &&
       !opts.manualUserWake &&
       enrichedContextSnapshot.source !== "routine.dispatch" &&
-      (source === "timer" || source === "automation" || (source === "assignment" && opts.requestedByActorType !== "user"))
+      (source === "timer" || source === "automation" || source === "assignment")
     ) {
       await writeSkippedRequest("company.triggers_paused", { error: "Company triggers are paused" });
       return null;

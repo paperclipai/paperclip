@@ -5,8 +5,9 @@ import type { CompanySkillDetail, CompanySkillListItem } from "@paperclipai/shar
 import { companySkillsApi } from "@/api/companySkills";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { Button } from "@/components/ui/button";
-import { skillStudioRoute } from "@/lib/company-skill-routes";
+import { skillRoute, skillStudioRoute, type CompanySkillRouteSubject } from "@/lib/company-skill-routes";
 import { queryKeys } from "@/lib/queryKeys";
+import { skillFileLinkHref } from "@/lib/skill-file-links";
 import { Link, useSearchParams } from "@/lib/router";
 import { useCompany } from "@/context/CompanyContext";
 
@@ -81,10 +82,11 @@ export function CompactSkillGrid<T extends GridSkill>({ cards, onOpen }: {
 }
 
 export function SkillPreviewPanel({
-  companyId, skill, onRemove,
+  companyId, skill, routeSkills, onRemove,
 }: {
   companyId: string;
   skill: CompanySkillListItem;
+  routeSkills: CompanySkillRouteSubject[];
   onRemove: (detail: CompanySkillDetail) => void;
 }) {
   const [, setParams] = useSearchParams();
@@ -92,7 +94,6 @@ export function SkillPreviewPanel({
   const detail = useQuery({
     queryKey: queryKeys.companySkills.detail(companyId, skill.id),
     queryFn: () => companySkillsApi.detail(companyId, skill.id),
-    enabled: skill.editable,
   });
   function close() {
     setParams((current) => {
@@ -109,6 +110,7 @@ export function SkillPreviewPanel({
           <h2 className="break-words font-mono text-sm font-semibold">{skill.name}</h2>
           {skill.sourceLabel ? <p className="text-xs text-muted-foreground">{skill.sourceLabel}</p> : null}
         </div>
+        <Button asChild size="sm" variant="ghost"><Link to={skillRoute(skill, routeSkills)}>Open skill</Link></Button>
         {skill.editable ? <Button asChild size="sm" variant="outline"><Link to={skillStudioRoute(skill.id)}>Edit</Link></Button> : null}
         {detail.data?.editable ? (
           <Button size="sm" variant="ghost" onClick={() => onRemove(detail.data!)}>Remove</Button>
@@ -116,7 +118,7 @@ export function SkillPreviewPanel({
         <Button size="icon-sm" variant="ghost" aria-label="Close skill preview" onClick={close}><X className="size-4" /></Button>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
-        {file.data ? <MarkdownBody>{file.data.content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "")}</MarkdownBody>
+        {file.data ? <MarkdownBody resolveLinkHref={(href) => skillFileLinkHref(detail.data ?? { ...skill, metadata: null }, "SKILL.md", href, routeSkills)}>{file.data.content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "")}</MarkdownBody>
           : file.isError ? <p role="alert" className="text-sm text-destructive">Could not load SKILL.md.</p>
           : <p role="status" className="text-sm text-muted-foreground">Opening SKILL.md…</p>}
       </div>

@@ -41,6 +41,7 @@ interface TriggerRow {
   agent: Agent | undefined;
   href: string;
   lastResult: string | null;
+  hasRunHistory?: boolean;
   lastRunAt: Date | string | null;
 }
 
@@ -73,7 +74,7 @@ function routineTriggerRows(routines: RoutineListItem[], agents: Map<string, Age
 }
 
 export function CompanyTriggers() {
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, selectedCompany } = useCompany();
   const [search, setSearch] = useState("");
   const [params, setParams] = useSearchParams();
   const [createOpen, setCreateOpen] = useState(false);
@@ -129,6 +130,7 @@ export function CompanyTriggers() {
         href: `/apps/chat/${endpoint.id}`,
         lastResult: null,
         lastRunAt: null,
+        hasRunHistory: false,
       });
     }
     return items.sort((a, b) => Number(b.state === "Needs setup") - Number(a.state === "Needs setup") || a.name.localeCompare(b.name));
@@ -183,9 +185,9 @@ export function CompanyTriggers() {
                       <td className="px-3 py-2">
                         {row.agent ? <span className="inline-flex items-center gap-2"><AgentAvatar agent={row.agent} size={20} />{row.agent.name}</span> : <span className="text-muted-foreground">Unassigned</span>}
                       </td>
-                      <td className="px-3 py-2"><Badge variant={row.state === "On" ? "secondary" : "outline"}>{row.state}</Badge></td>
+                      <td className="px-3 py-2"><Badge variant={row.state === "On" && !selectedCompany?.triggersPaused ? "secondary" : "outline"}>{row.state === "On" && selectedCompany?.triggersPaused ? "Paused" : row.state}</Badge></td>
                       <td className="px-3 py-2 text-muted-foreground">
-                        {row.lastRunAt ? [row.lastResult?.replaceAll("_", " ").replace(/^./, (first) => first.toUpperCase()), timeAgo(row.lastRunAt)].filter(Boolean).join(" · ") : "Never run"}
+                        {row.lastRunAt ? [row.lastResult?.replaceAll("_", " ").replace(/^./, (first) => first.toUpperCase()), timeAgo(row.lastRunAt)].filter(Boolean).join(" · ") : row.hasRunHistory === false ? "Unavailable" : "Never run"}
                       </td>
                     </tr>
                   ))}

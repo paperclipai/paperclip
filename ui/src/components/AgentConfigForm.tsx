@@ -1655,7 +1655,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                   }))]
                 : claudeThinkingEffortOptions;
   const companyEffort = selectedCompany?.defaultReasoningEffort;
-  const inheritsCompanyEffort = companyEffort && harnessType !== "cursor" && thinkingEffortOptions.some((option) => option.id !== "");
+  const inheritsCompanyEffort = companyEffort && ["codex_local", "claude_local", "grok_local", "kimi_local", "opencode_local", "pi_local"].includes(harnessType)
+    && thinkingEffortOptions.some((option) => option.id !== "");
   const displayedEffortOptions = inheritsCompanyEffort
     ? thinkingEffortOptions.map((option) => option.id ? option : { ...option, label: `Company default (${companyEffort})` })
     : thinkingEffortOptions;

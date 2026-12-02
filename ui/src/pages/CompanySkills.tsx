@@ -5251,6 +5251,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           key={previewSkill.id}
           companyId={selectedCompanyId}
           skill={previewSkill}
+          routeSkills={installedSkills}
           onRemove={(detail) => {
             setDeleteTargetSkillId(detail.id);
             setDeleteTargetDetail(detail);
