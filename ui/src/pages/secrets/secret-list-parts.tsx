@@ -1,7 +1,6 @@
 import type { ReactNode } from "react";
 import type { Agent } from "@paperclipai/shared";
 import { Building2, ChevronRight, CircleHelp, Users } from "lucide-react";
-import { AgentAvatar } from "../../components/AgentAvatar";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "../../lib/utils";
 import type { SecretOriginGroup } from "./secret-origin";
@@ -17,13 +16,11 @@ export function SecretUsedBy({ agents, otherUseCount = 0 }: { agents: readonly A
   }
   return (
     <span className="flex min-w-0 items-center gap-2 text-sm">
-      <span className="flex shrink-0 -space-x-1.5">
-        {agents.slice(0, 3).map((agent) => (
-          <AgentAvatar key={agent.id} agent={agent} size={24} className="ring-2 ring-background" />
-        ))}
+      <span className="flex shrink-0 items-center rounded-full bg-muted px-1.5 py-0.5" title={agents.map((agent) => agent.name).join(", ")}>
+        <Users className="size-3.5" aria-hidden="true" />
       </span>
       <span className="truncate text-muted-foreground">
-        {agents.length === 1 ? agents[0].name : `${agents.length} agents`}
+        {agents.map((agent) => agent.name).join(", ")}
       </span>
     </span>
   );
