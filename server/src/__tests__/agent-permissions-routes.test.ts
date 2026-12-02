@@ -1766,8 +1766,13 @@ describe("agent permission routes", () => {
     const res = await requestApp(app, send);
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("only a board user can terminate an agent");
-    expect(res.body.error).toContain(`[the agent's profile](/PAP/agents/${agentId})`);
+    // POST /terminate uses the approval guard; PATCH uses legacy board check.
+    if (_route === "POST terminate") {
+      expect(res.body.error).toContain("approvalIssueId");
+    } else {
+      expect(res.body.error).toContain("only a board user can terminate an agent");
+      expect(res.body.error).toContain(`[the agent's profile](/PAP/agents/${agentId})`);
+    }
     expect(mockAgentService.terminate).not.toHaveBeenCalled();
     expect(mockAgentService.update).not.toHaveBeenCalled();
     expect(mockHeartbeatService.cancelInvocationsForAgents).not.toHaveBeenCalled();
@@ -1810,10 +1815,15 @@ describe("agent permission routes", () => {
     const res = await requestApp(app, send);
 
     expect(res.status, JSON.stringify(res.body)).toBe(403);
-    expect(res.body.error).toBe("Board access required");
-    expect(res.body.code).toBe("board_access_required");
-    expect(res.body.remediation).toContain("this denial is final");
-    expect(res.body.remediation).toContain(`[Open the agent's profile](/<prefix>/agents/${agentId})`);
+    // POST /pause uses the approval guard; PATCH uses legacy board check.
+    if (_route === "POST pause") {
+      expect(res.body.error).toContain("approvalIssueId");
+    } else {
+      expect(res.body.error).toBe("Board access required");
+      expect(res.body.code).toBe("board_access_required");
+      expect(res.body.remediation).toContain("this denial is final");
+      expect(res.body.remediation).toContain(`[Open the agent's profile](/<prefix>/agents/${agentId})`);
+    }
     expect(mockAgentService.updateAndTransition).not.toHaveBeenCalled();
     expect(mockAgentService.update).not.toHaveBeenCalled();
     expect(mockHeartbeatService.cancelActiveForAgent).not.toHaveBeenCalled();
