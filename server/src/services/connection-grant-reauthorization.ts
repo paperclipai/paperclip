@@ -1,12 +1,12 @@
 import { and, eq, ne, type SQL } from "drizzle-orm";
 import { connectionGrants, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, type ActivityPublication } from "./activity-log.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type ConnectionGrantReauthorizationDb = Db | DbTransaction;
 
-export interface MarkGrantNeedsReauthorizationInput {
+export type MarkGrantNeedsReauthorizationInput = {
   companyId: string;
   grantId: string;
   reason: string;
@@ -20,8 +20,10 @@ export interface MarkGrantNeedsReauthorizationInput {
   agentId?: string | null;
   runId?: string | null;
   issueId?: string | null;
-  inTransaction?: boolean;
-}
+} & (
+  | { inTransaction?: false; postCommitPublications?: ActivityPublication[] }
+  | { inTransaction: true; postCommitPublications: ActivityPublication[] }
+);
 
 export async function markGrantNeedsReauthorization(
   db: ConnectionGrantReauthorizationDb,
@@ -60,24 +62,28 @@ export async function markGrantNeedsReauthorization(
   );
 
   const recordActivity = () =>
-    logActivity(db as Db, {
-      companyId: updated.companyId,
-      actorType: input.actorType ?? "system",
-      actorId: input.actorId ?? "system",
-      action: "connection_grant.needs_reauthorization",
-      entityType: "tool_connection",
-      entityId: updated.connectionId,
-      agentId: input.agentId ?? updated.subjectAgentId ?? null,
-      runId: input.runId ?? null,
-      issueId: input.issueId ?? null,
-      details: {
-        grantId: updated.id,
-        grantKind: updated.kind,
-        subjectAgentId: updated.subjectAgentId,
-        subjectUserId: updated.subjectUserId,
-        reason: input.reason,
+    logActivity(
+      db as Db,
+      {
+        companyId: updated.companyId,
+        actorType: input.actorType ?? "system",
+        actorId: input.actorId ?? "system",
+        action: "connection_grant.needs_reauthorization",
+        entityType: "tool_connection",
+        entityId: updated.connectionId,
+        agentId: input.agentId ?? updated.subjectAgentId ?? null,
+        runId: input.runId ?? null,
+        issueId: input.issueId ?? null,
+        details: {
+          grantId: updated.id,
+          grantKind: updated.kind,
+          subjectAgentId: updated.subjectAgentId,
+          subjectUserId: updated.subjectUserId,
+          reason: input.reason,
+        },
       },
-    });
+      input.postCommitPublications,
+    );
 
   if (input.inTransaction) {
     await recordActivity();

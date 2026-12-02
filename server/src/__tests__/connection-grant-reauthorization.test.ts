@@ -1,12 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
-import { activityLog, companies, connectionGrants, instanceSettings, type Db } from "@paperclipai/db";
+import { activityLog, companies, connectionGrants, instanceSettings, toolConnections, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
+import * as liveEvents from "../services/live-events.js";
 import { markGrantNeedsReauthorization } from "../services/connection-grant-reauthorization.js";
 import { createGitHubGrantContinuity } from "../services/tool-access/github-grant-continuity.js";
 import { createVercelCredentialService } from "../services/tool-access/vercel-credentials.js";
 import { createOAuthGrantRefresh } from "../services/tool-access/oauth/grant-refresh.js";
+import { PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
 import { VercelConnectClientError, type VercelConnectClient } from "../services/vercel-connect.js";
 
 const dialect = new PgDialect();
@@ -25,9 +27,25 @@ type GrantRecord = {
   updatedAt: Date;
 };
 
+function matchesStatusPredicates(status: string, sqlText: string, params: unknown[]) {
+  for (const match of sqlText.matchAll(/"status"\s*(=|<>|!=)\s*\$(\d+)/gi)) {
+    const op = match[1];
+    const expected = params[Number(match[2]) - 1];
+    if (op === "=" && status !== expected) return false;
+    if ((op === "<>" || op === "!=") && status === expected) return false;
+  }
+  for (const match of sqlText.matchAll(/"status"\s*(=|<>|!=)\s*'([^']*)'/gi)) {
+    const op = match[1];
+    const expected = match[2];
+    if (op === "=" && status !== expected) return false;
+    if ((op === "<>" || op === "!=") && status === expected) return false;
+  }
+  return true;
+}
+
 function createFakeReauthDb(
   initialGrants: GrantRecord[],
-  options: { failActivityInsert?: boolean } = {},
+  options: { failActivityInsert?: boolean; failConnectionUpdate?: boolean } = {},
 ) {
   const grants = new Map(initialGrants.map((grant) => [grant.id, { ...grant }]));
   const insertedActivities: Array<Record<string, unknown>> = [];
@@ -36,14 +54,18 @@ function createFakeReauthDb(
   function runUpdate(table: unknown, setValues: Record<string, unknown>, cond: SQL | undefined) {
     const query = cond ? dialect.sqlToQuery(cond) : { sql: "", params: [] };
     updateCalls.push({ set: setValues, sqlText: query.sql, params: query.params });
+    if (table === toolConnections) {
+      if (options.failConnectionUpdate) {
+        throw new Error("connection update failed");
+      }
+      return [{ id: "connection-updated", companyId: query.params[1] ?? "company" }];
+    }
     if (table !== connectionGrants) return [];
-    const checksNotNeedsReauth =
-      query.sql.includes("<>") || query.sql.includes("!=") || query.params.includes("needs_reauthorization");
     const matched: GrantRecord[] = [];
     for (const grant of grants.values()) {
       const idMatches = query.params.length === 0 || query.params.includes(grant.id);
       if (!idMatches) continue;
-      if (checksNotNeedsReauth && grant.status === "needs_reauthorization") continue;
+      if (!matchesStatusPredicates(grant.status, query.sql, query.params)) continue;
       const next = { ...grant, ...setValues };
       grants.set(grant.id, next);
       matched.push(next);
@@ -52,12 +74,20 @@ function createFakeReauthDb(
   }
 
   function makeDb(): Db {
+    const queryResult = (rows: unknown[]) =>
+      Object.assign(Promise.resolve(rows), {
+        for: () =>
+          Object.assign(Promise.resolve(rows), {
+            limit: async (limitCount: number) => rows.slice(0, limitCount),
+          }),
+        limit: async (limitCount: number) => rows.slice(0, limitCount),
+      });
     const db: Record<string, unknown> = {
       select: vi.fn(() => ({
-        from: (table: unknown) => ({
-          where: () => {
+        from: (table: unknown) => {
+          const where = (cond?: SQL) => {
             if (table === instanceSettings) {
-              return Promise.resolve([
+              return queryResult([
                 {
                   id: "default-settings",
                   singletonKey: "default",
@@ -67,11 +97,26 @@ function createFakeReauthDb(
               ]);
             }
             if (table === companies) {
-              return Promise.resolve([{ defaultResponsibleUserId: "user-owner" }]);
+              return queryResult([{ defaultResponsibleUserId: "user-owner" }]);
             }
-            return Promise.resolve([]);
-          },
-        }),
+            if (table === toolConnections) {
+              return queryResult([{ id: "connection-locked" }]);
+            }
+            if (table === connectionGrants) {
+              const query = cond ? dialect.sqlToQuery(cond) : { sql: "", params: [] };
+              return queryResult(
+                [...grants.values()].filter((grant) =>
+                  matchesStatusPredicates(grant.status, query.sql, query.params),
+                ),
+              );
+            }
+            return queryResult([]);
+          };
+          return {
+            where,
+            innerJoin: () => ({ where }),
+          };
+        },
       })),
       insert: vi.fn((table: unknown) => ({
         values: vi.fn((row: Record<string, unknown>) => {
@@ -93,15 +138,38 @@ function createFakeReauthDb(
       update: vi.fn((table: unknown) => ({
         set: (setValues: Record<string, unknown>) => ({
           where: (cond?: SQL) => {
-            const matched = runUpdate(table, setValues, cond);
-            return Object.assign(Promise.resolve(matched), {
-              returning: vi.fn(async () => matched),
-            });
+            try {
+              const matched = runUpdate(table, setValues, cond);
+              return Object.assign(Promise.resolve(matched), {
+                returning: vi.fn(async () => matched),
+              });
+            } catch (error) {
+              const rejected = Promise.reject(error);
+              rejected.catch(() => {});
+              return Object.assign(rejected, {
+                returning: vi.fn(async () => {
+                  throw error;
+                }),
+              });
+            }
           },
         }),
       })),
     };
-    db.transaction = vi.fn(async (fn: (tx: Db) => Promise<unknown>) => fn(db as unknown as Db));
+    db.transaction = vi.fn(async (fn: (tx: Db) => Promise<unknown>) => {
+      const grantsSnapshot = new Map([...grants.entries()].map(([id, grant]) => [id, { ...grant }]));
+      const activitiesLength = insertedActivities.length;
+      try {
+        return await fn(db as unknown as Db);
+      } catch (error) {
+        grants.clear();
+        for (const [id, grant] of grantsSnapshot.entries()) {
+          grants.set(id, grant);
+        }
+        insertedActivities.length = activitiesLength;
+        throw error;
+      }
+    });
     return db as unknown as Db;
   }
 
@@ -172,6 +240,7 @@ describe("connection_grant.needs_reauthorization activity logging", () => {
     });
 
     expect(fake.grants.get(grantId)?.status).toBe("needs_reauthorization");
+    expect(fake.updateCalls[0]?.sqlText).toMatch(/"status"\s*(?:<>|!=)\s*\$\d+/i);
     expect(fake.insertedActivities).toHaveLength(1);
     expect(fake.insertedActivities[0]).toMatchObject({
       companyId,
@@ -408,7 +477,137 @@ describe("connection_grant.needs_reauthorization activity logging", () => {
         grantId,
         reason: "credential_owner_membership_removed",
         inTransaction: true,
+        postCommitPublications: [],
       }),
     ).rejects.toThrow("activity insert unavailable");
+  });
+
+  it("defers activity.logged publication until the outer transaction commits and emits nothing on rollback", async () => {
+    const grantId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const companyId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const connectionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const initialGrant: GrantRecord = {
+      id: grantId,
+      companyId,
+      connectionId,
+      kind: "user",
+      subjectAgentId: null,
+      subjectUserId: "user-cloud",
+      status: "active",
+      providerTenant: {
+        oauth: {
+          accessTokenExpiresAt: "2026-12-01T00:00:00Z",
+          refreshLease: { id: "lease-cloud" },
+        },
+      },
+      credentialSecretRefs: [
+        { configPath: "oauth.access_token", secretId: "cloud-acc" },
+        { configPath: "oauth.refresh_token", secretId: "cloud-ref" },
+      ],
+      externalCredential: null,
+      updatedAt: new Date("2026-12-01T00:00:00Z"),
+    };
+
+    const connection = {
+      id: connectionId,
+      companyId,
+      authKind: "oauth",
+      credentialSource: "paperclip_vault",
+      status: "active",
+      enabled: true,
+      config: {
+        oauth: {
+          strategy: "paperclip_cloud_connector",
+          connectorProfile: "github.code",
+        },
+      },
+      credentialRefs: [],
+      credentialSecretRefs: [],
+    } as never;
+
+    const connector: PaperclipCloudConnector = {
+      refresh: vi.fn(async () => {
+        throw new PaperclipCloudConnectorError("Managed authorization must be reconnected", "REAUTHORIZATION_REQUIRED");
+      }),
+    } as unknown as PaperclipCloudConnector;
+
+    const buildRefresh = (fake: ReturnType<typeof createFakeReauthDb>) =>
+      createOAuthGrantRefresh(fake.db, {
+        now: () => new Date("2026-12-02T10:00:00Z"),
+        store: {
+          getOAuthGrantRow: vi.fn(async () => fake.grants.get(grantId)! as never),
+          resolveOAuthGrantSecret: vi.fn(async () => ({ value: "refresh-token" } as never)),
+          createOrRotateOAuthSecret: vi.fn(),
+          oauthClientForConnection: vi.fn(),
+          syncCredentialBindings: vi.fn(),
+        },
+        leases: {
+          acquireOAuthGrantRefreshLease: vi.fn(async (_c, grant) => ({
+            grant,
+            leaseId: "lease-cloud",
+          })),
+          clearOAuthGrantRefreshLease: vi.fn(async () => fake.grants.get(grantId)! as never),
+        },
+        currentCloudConnector: () => connector,
+        getConnectionRow: vi.fn(async () => connection),
+        exchangeOAuthToken: vi.fn(),
+      });
+
+    vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const liveEventSpy = vi.spyOn(liveEvents, "publishLiveEvent").mockImplementation((input) => ({
+      id: 1,
+      companyId: input.companyId,
+      type: input.type,
+      createdAt: "2026-12-02T10:00:00.000Z",
+      payload: input.payload ?? {},
+    }));
+
+    const rollingBackFake = createFakeReauthDb([initialGrant], { failConnectionUpdate: true });
+    await expect(
+      buildRefresh(rollingBackFake)({
+        companyId,
+        connectionId,
+        grantId,
+        forceRefresh: true,
+      }),
+    ).rejects.toThrow("connection update failed");
+
+    expect(rollingBackFake.grants.get(grantId)?.status).toBe("active");
+    expect(rollingBackFake.insertedActivities).toHaveLength(0);
+    expect(liveEventSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        companyId,
+        type: "activity.logged",
+      }),
+    );
+
+    liveEventSpy.mockClear();
+    const committedFake = createFakeReauthDb([initialGrant]);
+    await expect(
+      buildRefresh(committedFake)({
+        companyId,
+        connectionId,
+        grantId,
+        forceRefresh: true,
+      }),
+    ).rejects.toMatchObject({
+      status: 422,
+      details: { code: "oauth_reauthorization_required" },
+    });
+
+    expect(committedFake.grants.get(grantId)?.status).toBe("needs_reauthorization");
+    expect(committedFake.insertedActivities).toHaveLength(1);
+    expect(liveEventSpy).toHaveBeenCalledTimes(1);
+    expect(liveEventSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        companyId,
+        type: "activity.logged",
+        payload: expect.objectContaining({
+          action: "connection_grant.needs_reauthorization",
+          entityType: "tool_connection",
+          entityId: connectionId,
+        }),
+      }),
+    );
   });
 });

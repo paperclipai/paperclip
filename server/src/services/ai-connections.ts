@@ -46,7 +46,7 @@ import { aiConnectionConfigurationFailure, aiConnectionCredentialNotSharedFailur
 import { quotaCredentialRecovery, quotaCredentialHash } from "./quota-credential-recovery.js";
 import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravity-runner-credentials.js";
 import { logger } from "../middleware/logger.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { secretService } from "./secrets.js";
 import { probeAiConnectionUsage } from "./ai-connection-usage.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
@@ -1122,6 +1122,7 @@ export function aiConnectionService(db: Db) {
   }) {
     return withAccountHomeSecretMutationLock(undefined, input.companyId, async () => {
       let recovered = false;
+      const postCommitPublications: ActivityPublication[] = [];
       await db.transaction(async (tx) => {
         const { attribution } = input;
         const [grant] = await tx.select().from(connectionGrants).where(and(
@@ -1158,6 +1159,7 @@ export function aiConnectionService(db: Db) {
           agentId: input.agentId,
           runId: input.runId,
           inTransaction: true,
+          postCommitPublications,
         });
         await tx.update(toolConnections).set({ healthStatus: "error", healthMessage: "Sign in again to restore this AI connection.", updatedAt: new Date() })
           .where(eq(toolConnections.id, connection.id));
@@ -1166,8 +1168,11 @@ export function aiConnectionService(db: Db) {
           agentId: input.agentId, runId: input.runId, action: "ai_connection.authentication_failed",
           entityType: "tool_connection", entityId: connection.id,
           details: { provider: attribution.provider, grantId: grant.id },
-        });
+        }, postCommitPublications);
       });
+      for (const publication of postCommitPublications) {
+        publishActivity(publication);
+      }
       if (recovered) await quotaCredentialRecovery(input.companyId, input.attribution.grantId).clear()
         .catch(error => logger.warn({ err: error, grantId: input.attribution.grantId }, "Saved failed-run credential recovery cleanup pending"));
     });

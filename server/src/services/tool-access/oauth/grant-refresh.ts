@@ -1,4 +1,5 @@
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
+import { publishActivity, type ActivityPublication } from "../../activity-log.js";
 import { markGrantNeedsReauthorization } from "../../connection-grant-reauthorization.js";
 import { writeToolConnectionHealthChange } from "../../tool-connection-health-notifications.js";
 import type { ActorInfo, DbTransaction } from "../types.js";
@@ -184,6 +185,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                 const accessEndedAtGoogle = profile.provider === "google"
                   && error.code === "REAUTHORIZATION_REQUIRED"
                   && error.brokerReason === "PROVIDER_REAUTHORIZATION_REQUIRED";
+                const postCommitPublications: ActivityPublication[] = [];
                 const needsSignIn = await db.transaction(async (tx) => {
                   const marked = await markGrantNeedsReauthorization(tx, {
                     companyId: grant.companyId,
@@ -198,6 +200,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                     runId: input.heartbeatRunId,
                     issueId: input.issueId,
                     inTransaction: true,
+                    postCommitPublications,
                     additionalWhere: and(
                       eq(connectionGrants.status, "active"),
                       sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
@@ -206,6 +209,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                   if (marked && accessEndedAtGoogle) await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "provider_access_ended");
                   return marked ? markConnectionNeedsSignInWhenNoGrantIsActive(tx as unknown as Db, connection) : null;
                 });
+                for (const publication of postCommitPublications) publishActivity(publication);
                 if (needsSignIn) emitConnectionUpdated(needsSignIn, connection, "credential_refresh");
                 throw unprocessable(
                   cloudOnly ? `Reconnect required. ${GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE}` : "Managed authorization must be reconnected",
@@ -394,6 +398,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                   ref.configPath !== "oauth.refresh_token",
               );
             const accessEndedAtGoogle = asRecord(error.details).providerError === "invalid_grant";
+            const postCommitPublications: ActivityPublication[] = [];
             const [marked] = await db.transaction(async (tx) => {
               const updatedGrant = await markGrantNeedsReauthorization(tx, {
                 companyId: grant.companyId,
@@ -406,6 +411,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                 runId: input.heartbeatRunId,
                 issueId: input.issueId,
                 inTransaction: true,
+                postCommitPublications,
                 set: {
                   providerTenant: sql`${connectionGrants.providerTenant} #- '{oauth,refreshLease}' #- '{oauth,accessTokenExpiresAt}'`,
                   credentialSecretRefs: retainedCredentialSecretRefs,
@@ -424,6 +430,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
               if (updatedGrant && accessEndedAtGoogle) await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "provider_access_ended");
               return updatedGrant ? [updatedGrant] : [];
             });
+            for (const publication of postCommitPublications) publishActivity(publication);
             if (!marked) {
               const latest = await getOAuthGrantRow(input);
               const latestExpiresAt = oauthGrantExpiresAtMs(latest, connection);
