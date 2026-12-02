@@ -5,6 +5,7 @@ import request from "supertest";
 import { describe, expect, it } from "vitest";
 
 import { basePathRewrite, stripBasePath, stripBasePathOnUpgrade } from "../middleware/base-path.js";
+import { secretSensitiveRouteFamily } from "../middleware/http-log-policy.js";
 
 describe("stripBasePath", () => {
   it("returns the URL unchanged at the site root", () => {
@@ -133,5 +134,34 @@ describe("upgrade listener order", () => {
     server.emit("upgrade", { url: "/_paperclip/api/plugins/x/api/y" }, null, null);
 
     expect(seenByLaterHandler).toBe("/api/plugins/x/api/y");
+  });
+});
+
+describe("secret-sensitive route policies under a base path", () => {
+  function classify(basePath: string | null) {
+    const a = express();
+    if (basePath !== null) a.use(basePathRewrite(basePath));
+    a.use((req, res) => {
+      res.json({ family: secretSensitiveRouteFamily(req.method, req.originalUrl) });
+    });
+    return a;
+  }
+
+  it("still classifies a sensitive API route reached through the base path", async () => {
+    const res = await request(classify("/_paperclip")).post("/_paperclip/api/instance/ephemeral-enrollment");
+
+    expect(res.body.family).toBe("ephemeral_enrollment");
+  });
+
+  it("would miss the same route if the base path reached the policy unstripped", async () => {
+    const res = await request(classify(null)).post("/_paperclip/api/instance/ephemeral-enrollment");
+
+    expect(res.body.family).toBeNull();
+  });
+
+  it("classifies the route identically at the site root", async () => {
+    const res = await request(classify("")).post("/api/instance/ephemeral-enrollment");
+
+    expect(res.body.family).toBe("ephemeral_enrollment");
   });
 });
