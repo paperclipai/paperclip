@@ -79,6 +79,7 @@ import { registerTerminalWorkspaceWork, TERMINAL_WORKSPACE_RETRY_MS } from "./se
 import { isIdleTaskDrainActive, readTaskDrain, beginIdleTrackedWork, trackIdleWork, registerTaskDrainExpiryWork } from "./services/task-admission.js";
 import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/idle-local-work.js";
 import { idleBackupWakeMarker } from "./services/idle-database-backup.js";
+import { latestBackupAt } from "./services/database-backup-health.js";
 import { createDatabaseBackupOwner } from "./services/database-backup-owner.js";
 import { cloudWarmStandbyServerOptions } from "./middleware/cloud-warm-standby.js";
 import { createCloudWarmStandby } from "./services/cloud-warm-standby.js";
@@ -2149,6 +2150,7 @@ async function startServerWithDatabaseTeardown(
     trackHeartbeatSchedulerWork(startupTimeline.background("database_backups", () => registerDatabaseBackupWork(deliveryWork, {
       intervalMs: backupIntervalMs,
       run: () => runServerDatabaseBackup("scheduled"),
+      lastBackupAt: latestBackupAt(config.databaseBackupDir),
     }).ready));
   }
   

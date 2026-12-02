@@ -152,4 +152,19 @@ describe("automatic database backup scheduling", () => {
     expect(next.run).toHaveBeenCalledOnce();
     expect(s.run).not.toHaveBeenCalled();
   });
+
+  it("schedules after a restart from the last backup instead of a full new interval", async () => {
+    const s = setup(), now = Date.now();
+    await registerDatabaseBackupWork(s.coordinator, { intervalMs, run: s.run, lastBackupAt: now - intervalMs + 1000 }).ready;
+    expect(s.coordinator.nextWakeAt()).toBe(now + 1000);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(s.run).toHaveBeenCalledOnce();
+  });
+
+  it("runs promptly after a restart when the last backup is overdue", async () => {
+    const s = setup(), now = Date.now();
+    await registerDatabaseBackupWork(s.coordinator, { intervalMs, run: s.run, lastBackupAt: now - 3 * intervalMs }).ready;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(s.run).toHaveBeenCalledOnce();
+  });
 });

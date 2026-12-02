@@ -102,6 +102,15 @@ function findLatestBackup(backupDir: string, nowMs: number) {
   };
 }
 
+export function latestBackupAt(backupDir: string): number | null {
+  try {
+    const latest = findLatestBackup(backupDir, Date.now());
+    return latest ? Date.parse(latest.mtime) : null;
+  } catch {
+    return null;
+  }
+}
+
 export function inspectDatabaseBackupHealth(
   opts: InspectDatabaseBackupHealthOptions,
 ): DatabaseBackupHealthStatus {

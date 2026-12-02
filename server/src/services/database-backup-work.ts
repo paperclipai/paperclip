@@ -4,12 +4,14 @@ import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 
 export function registerDatabaseBackupWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
-  options: { intervalMs: number; run: () => Promise<unknown> },
+  options: { intervalMs: number; run: () => Promise<unknown>; lastBackupAt?: number | null },
 ) {
   const { intervalMs } = options;
 
 
-  let nextAt = Date.now() + intervalMs;
+  let nextAt = options.lastBackupAt == null
+    ? Date.now() + intervalMs
+    : Math.max(Date.now(), options.lastBackupAt + intervalMs);
   return coordinator.register(DELIVERY_QUEUES.databaseBackups, {
     retryMs: intervalMs,
     pausePassiveMaintenance: true,
