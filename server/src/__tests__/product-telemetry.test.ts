@@ -160,43 +160,42 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
     expect(sent("task.created")).toEqual([]);
   });
 
-  it("emits Cloud chat.started instead of task.created for each committed chat", async () => {
-    await issueService(db).create(companyId, {
+  it("emits Cloud chat.started on the chat owner's first message, not when the chat is created", async () => {
+    const chat = await issueService(db).create(companyId, {
       title: "Chat with Coder", originKind: "onboarding_chat", status: "in_review", conversationState: "waiting",
       conversationAgentId: agentId, conversationUserId: "user-1", assigneeAgentId: agentId, createdByUserId: "user-1",
     });
-    await issueService(db).create(companyId, {
-      title: "Chat with Coder", status: "in_review", conversationState: "waiting",
-      conversationAgentId: agentId, conversationUserId: "user-2", assigneeAgentId: agentId, createdByUserId: "user-2",
-    });
-
     expect(sent("task.created")).toEqual([]);
+    expect(cloudEvents).toEqual([]);
+
+    await issueService(db).addComment(chat.id, "Welcome!", {}, { authorType: "system" });
+    await issueService(db).addComment(chat.id, "Not the owner", { userId: "user-2" });
+    expect(cloudEvents).toEqual([]);
+
+    await issueService(db).addComment(chat.id, "Hi", { userId: "user-1" });
+    await issueService(db).addComment(chat.id, "Hi again", { userId: "user-1" });
     expect(cloudEvents).toEqual([
       { event: "chat.started", properties: { surface: "onboarding_chat", agent_id: agentId }, context: { userId: "user-1", companyId } },
-      { event: "chat.started", properties: { surface: "agent_chat", agent_id: agentId }, context: { userId: "user-2", companyId } },
     ]);
   });
 
-  it("emits no chat.started for a chat whose transaction rolls back or that already exists", async () => {
-    const chat = {
-      title: "Chat with Coder", status: "in_review" as const, conversationState: "waiting" as const,
+  it("emits no chat.started for a first message whose transaction rolls back, or on a task", async () => {
+    const chat = await issueService(db).create(companyId, {
+      title: "Chat with Coder", status: "in_review", conversationState: "waiting",
       conversationAgentId: agentId, conversationUserId: "user-1", assigneeAgentId: agentId, createdByUserId: "user-1",
-    };
+    });
     await expect(db.transaction(async (tx) => {
-      await issueService(tx as unknown as typeof db).create(companyId, chat, tx);
+      await issueService(tx as unknown as typeof db).addComment(chat.id, "Hi", { userId: "user-1" }, undefined, tx);
       throw new Error("rollback");
     })).rejects.toThrow("rollback");
+    const task = await issueService(db).create(companyId, { title: "Task", createdByUserId: "user-1" });
+    await issueService(db).addComment(task.id, "On a task", { userId: "user-1" });
     expect(cloudEvents).toEqual([]);
 
-    await issueService(db).create(companyId, chat);
-    await expect(issueService(db).create(companyId, chat)).rejects.toThrow();
-    expect(cloudEvents.map((entry) => entry.event)).toEqual(["chat.started"]);
-  });
-
-  it("emits no chat.started for an ordinary task", async () => {
-    await issueService(db).create(companyId, { title: "Task", createdByUserId: "user-1" });
-    expect(cloudEvents).toEqual([]);
-    expect(sent("task.created")).toHaveLength(1);
+    await issueService(db).addComment(chat.id, "Hi", { userId: "user-1" });
+    expect(cloudEvents).toEqual([
+      { event: "chat.started", properties: { surface: "agent_chat", agent_id: agentId }, context: { userId: "user-1", companyId } },
+    ]);
   });
 
   it("emits task.completed once per transition to done", async () => {

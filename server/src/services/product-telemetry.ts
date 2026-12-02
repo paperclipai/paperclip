@@ -1,4 +1,5 @@
-import { afterTransactionCommit } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { afterTransactionCommit, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import {
   ONBOARDING_CHAT_ORIGIN_KIND,
@@ -48,41 +49,61 @@ function emitAfterCommit(
 }
 
 /**
- * Cloud-only event for a new chat with an agent. `task.created` skips chats on
- * purpose, so without this event a person who only chats never shows a
- * "chat launched" step in server-side funnels.
+ * Cloud-only event for the moment a person starts a chat with an agent: their
+ * first message, or their first answer to a question card (such as the
+ * onboarding welcome card), in that chat. Opening or preparing a chat is not
+ * enough, because onboarding prepares the chat before the person launches it.
+ * `task.created` skips chats on purpose, so without this event a person who
+ * only chats has no server-side "chat started" step.
  */
 export const CHAT_STARTED_EVENT = "chat.started";
 
+type ChatTurnStore = Pick<Db, "select">;
+
 /**
- * Emits `chat.started` once for each committed chat (one per agent and person,
- * enforced by the conversation identity index). It goes through the Cloud
- * direct PostHog path only: on self-hosted installs and with
- * `PAPERCLIP_POSTHOG_DIRECT=0` it does nothing. The properties hold no free
- * text: only the chat surface and the agent id that `agent.task_run` also
- * carries.
+ * Call inside the transaction that records a person's chat message or answer,
+ * before writing it and while holding the chat's issue row lock. Returns a
+ * function to call after the write, which emits `chat.started` once that
+ * transaction commits; returns null when this is not the chat owner's first
+ * turn. It goes through the Cloud direct PostHog path only, so it does nothing
+ * on self-hosted installs and with `PAPERCLIP_POSTHOG_DIRECT=0`. The
+ * properties hold no free text: only the chat surface and the agent id that
+ * `agent.task_run` also carries.
  */
-export function emitChatStartedAfterCommit(issue: {
-  companyId: string;
-  originKind: string | null;
-  conversationAgentId: string | null;
-  conversationUserId: string | null;
-  createdByUserId: string | null;
-}): void {
-  if (!issue.conversationAgentId) return;
-  const agentId = issue.conversationAgentId;
-  const surface: AgentChatSurface = issue.originKind === ONBOARDING_CHAT_ORIGIN_KIND ? "onboarding_chat" : "agent_chat";
-  const person = resolveTelemetryPerson({
-    taskCreatedByUserId: issue.conversationUserId,
-    taskAssignedByUserId: issue.createdByUserId,
-  });
-  afterTransactionCommit(() => {
+export async function prepareChatStartedOnFirstPersonTurn(
+  tx: ChatTurnStore,
+  issueId: string,
+  actor: { userId?: string | null; agentId?: string | null; runId?: string | null; systemId?: string | null },
+): Promise<(() => void) | null> {
+  if (!actor.userId || actor.agentId || actor.runId || actor.systemId) return null;
+  const [chat] = await tx.select({
+    companyId: issues.companyId,
+    originKind: issues.originKind,
+    conversationAgentId: issues.conversationAgentId,
+    conversationUserId: issues.conversationUserId,
+  }).from(issues).where(eq(issues.id, issueId));
+  if (!chat?.conversationAgentId || chat.conversationUserId !== actor.userId) return null;
+  const person = resolveTelemetryPerson({ taskCreatedByUserId: chat.conversationUserId });
+  if (!person) return null;
+  const [priorMessage] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, chat.companyId),
+    eq(issueComments.issueId, issueId),
+    eq(issueComments.authorType, "user"),
+    eq(issueComments.authorUserId, person.userId),
+  )).limit(1);
+  if (priorMessage) return null;
+  const [priorAnswer] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, chat.companyId),
+    eq(issueThreadInteractions.issueId, issueId),
+    eq(issueThreadInteractions.resolvedByUserId, person.userId),
+  )).limit(1);
+  if (priorAnswer) return null;
+  const surface: AgentChatSurface = chat.originKind === ONBOARDING_CHAT_ORIGIN_KIND ? "onboarding_chat" : "agent_chat";
+  const properties = { surface, agent_id: chat.conversationAgentId };
+  const context = { userId: person.userId, companyId: chat.companyId };
+  return () => afterTransactionCommit(() => {
     try {
-      trackCloudPostHogEvent(
-        CHAT_STARTED_EVENT,
-        { surface, agent_id: agentId },
-        { userId: person?.userId ?? null, companyId: issue.companyId },
-      );
+      trackCloudPostHogEvent(CHAT_STARTED_EVENT, properties, context);
     } catch (err) {
       logger.warn({ err, event: CHAT_STARTED_EVENT }, "failed to emit product telemetry");
     }
@@ -94,15 +115,11 @@ export function emitTaskCreatedAfterCommit(issue: {
   originKind: string | null;
   parentId: string | null;
   conversationAgentId: string | null;
-  conversationUserId: string | null;
   createdByAgentId: string | null;
   createdByUserId: string | null;
   responsibleUserId: string | null;
 }): void {
-  if (issue.conversationAgentId) {
-    emitChatStartedAfterCommit(issue);
-    return;
-  }
+  if (issue.conversationAgentId) return;
   const createdByKind = issue.originKind === "routine_execution"
     ? "routine"
     : issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND

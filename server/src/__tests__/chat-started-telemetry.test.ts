@@ -1,64 +1,78 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
 
 const cloudEvents = vi.hoisted(() => [] as Array<{ event: string; properties: unknown; context: unknown }>);
-const track = vi.hoisted(() => vi.fn());
 
 vi.mock("../telemetry.js", () => ({
-  getTelemetryClient: () => ({ track }),
+  getTelemetryClient: () => null,
   trackCloudPostHogEvent: (event: string, properties?: unknown, context?: unknown) => {
     cloudEvents.push({ event, properties, context });
   },
 }));
 
-import { emitChatStartedAfterCommit, emitTaskCreatedAfterCommit } from "../services/product-telemetry.ts";
+import { prepareChatStartedOnFirstPersonTurn } from "../services/product-telemetry.ts";
 
-const base = {
+type Rows = { issue: unknown[]; comments: unknown[]; answers: unknown[] };
+
+/** Minimal stand-in for the select chains the helper runs. */
+function fakeTx(rows: Rows) {
+  const byTable = new Map<unknown, unknown[]>([
+    [issues, rows.issue],
+    [issueComments, rows.comments],
+    [issueThreadInteractions, rows.answers],
+  ]);
+  return {
+    select: () => ({
+      from: (table: unknown) => ({
+        where: () => {
+          const result = Promise.resolve(byTable.get(table) ?? []);
+          return Object.assign(result, { limit: () => result });
+        },
+      }),
+    }),
+  } as never;
+}
+
+const chat = {
   companyId: "company-1",
-  originKind: null as string | null,
-  parentId: null,
-  conversationAgentId: null as string | null,
-  conversationUserId: null as string | null,
-  createdByAgentId: null,
-  createdByUserId: null as string | null,
-  responsibleUserId: null,
+  originKind: "onboarding_chat",
+  conversationAgentId: "agent-1",
+  conversationUserId: "user-1",
 };
 
 describe("chat.started telemetry", () => {
   beforeEach(() => {
     cloudEvents.length = 0;
-    track.mockClear();
   });
 
-  it("emits chat.started with the chat surface and person for a new chat, and no task.created", () => {
-    emitTaskCreatedAfterCommit({
-      ...base, originKind: "onboarding_chat", conversationAgentId: "agent-1", conversationUserId: "user-1", createdByUserId: "user-1",
-    });
-    emitTaskCreatedAfterCommit({
-      ...base, originKind: "manual", conversationAgentId: "agent-2", conversationUserId: "user-2", createdByUserId: "user-2",
-    });
-
+  it("emits once the chat owner's first turn is written", async () => {
+    const emit = await prepareChatStartedOnFirstPersonTurn(
+      fakeTx({ issue: [chat], comments: [], answers: [] }), "chat-1", { userId: "user-1" });
+    expect(cloudEvents).toEqual([]);
+    emit?.();
     expect(cloudEvents).toEqual([
       { event: "chat.started", properties: { surface: "onboarding_chat", agent_id: "agent-1" }, context: { userId: "user-1", companyId: "company-1" } },
-      { event: "chat.started", properties: { surface: "agent_chat", agent_id: "agent-2" }, context: { userId: "user-2", companyId: "company-1" } },
-    ]);
-    expect(track).not.toHaveBeenCalled();
-  });
-
-  it("falls back to the creator, and never attributes to the local board", () => {
-    emitChatStartedAfterCommit({ ...base, conversationAgentId: "agent-1", createdByUserId: "user-3" });
-    emitChatStartedAfterCommit({ ...base, conversationAgentId: "agent-1", conversationUserId: "local-board" });
-
-    expect(cloudEvents.map((entry) => entry.context)).toEqual([
-      { userId: "user-3", companyId: "company-1" },
-      { userId: null, companyId: "company-1" },
     ]);
   });
 
-  it("emits nothing for an ordinary task", () => {
-    emitTaskCreatedAfterCommit({ ...base, createdByUserId: "user-1" });
-    emitChatStartedAfterCommit({ ...base, createdByUserId: "user-1" });
+  it("uses the agent_chat surface outside onboarding", async () => {
+    const emit = await prepareChatStartedOnFirstPersonTurn(
+      fakeTx({ issue: [{ ...chat, originKind: "manual" }], comments: [], answers: [] }), "chat-1", { userId: "user-1" });
+    emit?.();
+    expect(cloudEvents.map((entry) => entry.properties)).toEqual([{ surface: "agent_chat", agent_id: "agent-1" }]);
+  });
 
-    expect(cloudEvents).toEqual([]);
-    expect(track).toHaveBeenCalledTimes(1);
+  it.each([
+    ["an earlier message", { issue: [chat], comments: [{ id: "c" }], answers: [] }, { userId: "user-1" }],
+    ["an earlier answer", { issue: [chat], comments: [], answers: [{ id: "i" }] }, { userId: "user-1" }],
+    ["another person", { issue: [chat], comments: [], answers: [] }, { userId: "user-2" }],
+    ["an agent", { issue: [chat], comments: [], answers: [] }, { userId: "user-1", agentId: "agent-1" }],
+    ["a run", { issue: [chat], comments: [], answers: [] }, { userId: "user-1", runId: "run-1" }],
+    ["the system", { issue: [chat], comments: [], answers: [] }, { userId: "user-1", systemId: "onboarding" }],
+    ["a task", { issue: [{ ...chat, conversationAgentId: null }], comments: [], answers: [] }, { userId: "user-1" }],
+    ["the local board", { issue: [{ ...chat, conversationUserId: "local-board" }], comments: [], answers: [] }, { userId: "local-board" }],
+  ])("emits nothing after %s", async (_label, rows, actor) => {
+    const emit = await prepareChatStartedOnFirstPersonTurn(fakeTx(rows as Rows), "chat-1", actor);
+    expect(emit).toBeNull();
   });
 });

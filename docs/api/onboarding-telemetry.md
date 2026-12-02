@@ -65,10 +65,10 @@ Example:
 
 ## Server-Emitted Chat Event
 
-The browser events above depend on the wizard and on the browser. A person can reach a chat without them (for example, a resumed or skipped wizard). So Paperclip Cloud also emits `chat.started` from the server, with no browser request.
+The browser events above depend on the wizard and on the browser. So Paperclip Cloud also emits `chat.started` from the server when a person actually starts a chat.
 
 | Event | When | Properties |
 | --- | --- | --- |
-| `chat.started` | A new chat between one person and one agent commits. It fires once per agent and person. A rolled-back or duplicate create emits nothing. | `surface`: `onboarding_chat` \| `agent_chat`; `agent_id` |
+| `chat.started` | The chat owner's first turn in a chat with an agent commits: their first message, or their first answer to a question card such as the onboarding welcome card. It fires once per chat. Opening or preparing a chat, system or agent messages, other people's messages, and rolled-back writes emit nothing. | `surface`: `onboarding_chat` \| `agent_chat`; `agent_id` |
 
-`task.created` does not fire for chats, so `chat.started` is the server-side "chat launched" step for activation funnels. The event goes only through direct PostHog delivery. Self-hosted installs and `PAPERCLIP_POSTHOG_DIRECT=0` emit nothing. The event uses the chat person's user id as its distinct id, the same as the other server-side Cloud events.
+Onboarding prepares the chat before the person clicks Launch, so chat creation is not used as the signal. `task.created` does not fire for chats, so `chat.started` is the server-side "chat started" step for activation funnels. The event goes only through direct PostHog delivery. Self-hosted installs and `PAPERCLIP_POSTHOG_DIRECT=0` emit nothing. The event uses the chat owner's user id as its distinct id, the same as the other server-side Cloud events.
