@@ -1564,6 +1564,7 @@ const ISSUE_RELATION_SUMMARY_ACTIVITY_ACTIONS = new Set([
   "issue.recovery_generation_replaced",
   "issue.retry_requested",
   "issue.scheduled_retry_retry_now",
+  "board.task.ready",
   "board.task.dependencies_changed",
   "board.task.completed",
   "board.task.failed",
@@ -1573,6 +1574,10 @@ const ISSUE_RELATION_SUMMARY_ACTIVITY_ACTIONS = new Set([
   "board.task.reopened",
   "board.task.claimed",
   "board.task.lease_released",
+  "board.task.lease_expired_requeued",
+  "board.task.lease_poison_blocked",
+  "board.task.assigned",
+  "board.task.handed_off",
 ]);
 
 const BOARD_DECISION_PROJECTION_ACTIONS = new Set([
@@ -1590,6 +1595,23 @@ const BOARD_DECISION_PROJECTION_ACTIONS = new Set([
   "board.task.handed_off",
   "board.task.cancelled",
   "board.task.reopened",
+  "board.task.dependencies_changed",
+]);
+
+// Headless board actions that can persist a comment on the issue without
+// emitting a separate `issue.comment_added` event.
+const BOARD_COMMENT_PRODUCING_ACTIONS = new Set([
+  "board.comment.posted",
+  "board.task.lease_released",
+  "board.task.completed",
+  "board.task.failed",
+  "board.task.assigned",
+  "board.task.handed_off",
+  "board.task.cancelled",
+  "board.task.reopened",
+  "board.task.dependencies_changed",
+  "issue.thread_interaction_created",
+  "issue.thread_interaction_resolved",
 ]);
 
 /**
@@ -1840,15 +1862,17 @@ function invalidateActivityQueries(
             : undefined;
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref), ...invalidationOptions });
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref), ...invalidationOptions });
+        const isBoardCommentAction =
+          !!action && BOARD_COMMENT_PRODUCING_ACTIONS.has(action);
         if (
           action === "issue.comment_added" ||
-          action === "board.comment.posted" ||
+          isBoardCommentAction ||
           action === "issue.conversation_session_started" ||
           visibleConversation
         ) {
           queryClient.invalidateQueries({
             queryKey: queryKeys.issues.comments(ref),
-            ...(visibleConversation || action === "board.comment.posted" ? undefined : invalidationOptions),
+            ...(visibleConversation || isBoardCommentAction ? undefined : invalidationOptions),
           });
         }
         if (action?.startsWith("issue.attachment_") || action?.startsWith("issue.work_product_")) {

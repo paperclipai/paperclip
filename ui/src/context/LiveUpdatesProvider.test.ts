@@ -1565,6 +1565,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
 
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.detail("DEM-1") });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.activity("DEM-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments("DEM-1") });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
     expect(invalidate).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1572,6 +1573,56 @@ describe("LiveUpdatesProvider issue invalidation", () => {
         predicate: expect.any(Function),
       }),
     );
+    client.clear();
+  });
+
+  it("refreshes open comments, related blockers, and attention views on pc fail, handoff, and dependency changes", () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.issues.detail("DEM-1"), {
+      id: "issue-dem-1",
+      companyId: "company-1",
+      identifier: "DEM-1",
+      title: "Demo blocker",
+    });
+    client.setQueryData(queryKeys.issues.detail("DEM-2"), {
+      id: "issue-dem-2",
+      companyId: "company-1",
+      identifier: "DEM-2",
+      title: "Blocked downstream task",
+      blockedBy: [{ id: "issue-dem-1", identifier: "DEM-1" }],
+    });
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+
+    for (const action of [
+      "board.task.failed",
+      "board.task.handed_off",
+      "board.task.dependencies_changed",
+    ] as const) {
+      invalidate.mockClear();
+      __liveUpdatesTestUtils.invalidateActivityQueries(
+        client,
+        "company-1",
+        {
+          entityType: "issue",
+          entityId: "issue-dem-1",
+          action,
+          actorType: "user",
+          actorId: "local-board",
+        },
+        { userId: "local-board", agentId: null },
+        { pathname: "/DEM/issues/DEM-1", isForegrounded: false },
+      );
+
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.detail("DEM-1") });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments("DEM-1") });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
+      expect(invalidate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          queryKey: ["issues", "detail"],
+          predicate: expect.any(Function),
+        }),
+      );
+    }
     client.clear();
   });
 
