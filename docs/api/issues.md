@@ -37,6 +37,7 @@ Query parameters:
 | `status` | Filter by status (comma-separated: `todo,in_progress`) |
 | `scope` | Filter by surface scope (`board`, `channel`, `agent`, `chat`); accepts comma-separated values (`scope=board,agent`) or repeated query parameters (`scope=board&scope=agent`). Invalid values return `400` |
 | `assigneeAgentId` | Filter by assigned agent |
+| `createdByUserId` | Return only tasks created by this user ID. `me` means the signed-in board user; `me` without board authentication returns `403`. All statuses and archive states match, so combine it with `status` to narrow. It combines with the other filters with `AND` |
 | `projectId` | Filter by project |
 | `channel` | Filter by channel UUID, exact channel path (`build/auth` or `#build/auth`), or subtree prefix (`build/` or `build/*`). Inaccessible private channels are excluded |
 | `kvLabel` | Filter by key-value label expression (`key`, `key=value`, or `key=v1\|v2`). Repeat `kvLabel` up to 16 times to combine filters with `AND`. Invalid expressions return `400` |

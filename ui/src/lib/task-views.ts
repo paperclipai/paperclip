@@ -102,8 +102,21 @@ export function normalizeTaskViewKey(value: string | null | undefined): TaskView
 }
 
 export function taskViewPath(key: TaskViewKey): string {
-  const params = new URLSearchParams({ [TASK_VIEW_PARAM]: key, ...taskView(key).params });
-  return `/issues?${params.toString()}`;
+  return `/issues?${withTaskViewDefaults(new URLSearchParams(), key).toString()}`;
+}
+
+/**
+ * Sets `?view=` and adds the view's default params (e.g. its sort) that the
+ * URL does not already carry, so a restored or bookmarked view opens the same
+ * way as one picked from the Views menu.
+ */
+export function withTaskViewDefaults(current: URLSearchParams, key: TaskViewKey): URLSearchParams {
+  const next = new URLSearchParams(current);
+  next.set(TASK_VIEW_PARAM, key);
+  for (const [name, value] of Object.entries(taskView(key).params ?? {})) {
+    if (!next.has(name)) next.set(name, value);
+  }
+  return next;
 }
 
 /** Inbox tab → view key, for redirecting the retired `/inbox/*` URLs. */

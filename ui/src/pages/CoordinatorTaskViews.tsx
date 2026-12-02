@@ -6,7 +6,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { useDialogActions } from "@/context/DialogContext";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { loadTaskListView, taskListViewStorageKey } from "@/lib/task-list-views";
-import { DEFAULT_TASK_VIEW, ORGANIZATION_SCOPED_PARAMS, normalizeTaskViewKey, resolveInitialTaskView, taskView, taskViewPath, type TaskViewKey } from "@/lib/task-views";
+import { DEFAULT_TASK_VIEW, ORGANIZATION_SCOPED_PARAMS, normalizeTaskViewKey, resolveInitialTaskView, taskView, taskViewPath, withTaskViewDefaults, type TaskViewKey } from "@/lib/task-views";
 import { Navigate, useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { CoordinatorTasks } from "./CoordinatorTasks";
 import { Inbox } from "./Inbox";
@@ -41,9 +41,9 @@ export function CoordinatorTaskViews() {
     try { localStorage.setItem(key, view); } catch {}
     setPreference(current => current.key === key && current.view === view ? current : { key, view });
   }, [key, loaded, userId, selectedCompanyId, view]);
-  if ((loaded || organizationScoped) && params.get("view") !== view) {
-    const next = new URLSearchParams(params);
-    next.set("view", view);
+  const withDefaults = withTaskViewDefaults(params, view);
+  if ((loaded || organizationScoped) && withDefaults.toString() !== params.toString()) {
+    const next = withDefaults;
     return <Navigate to={`/issues?${next.toString()}${location.hash}`} replace />;
   }
   const views = <TaskViewsMenu coordinator value={view} onChange={next => navigate(taskViewPath(next))} />;

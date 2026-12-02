@@ -41,6 +41,7 @@ import {
   saveLastTaskView,
   taskView,
   taskViewPath,
+  withTaskViewDefaults,
   type TaskViewKey,
 } from "../lib/task-views";
 import { useTaskArchiveAction } from "../hooks/useTaskArchiveAction";
@@ -132,14 +133,11 @@ function StreamlinedTasks() {
   // Make the resolved view addressable without dropping the params that
   // brought the user here — and correct a requested view that was overridden
   // (an inbox view carrying an organization filter opens All tasks).
+  const missingViewDefaults = withTaskViewDefaults(searchParams, view).toString() !== searchParams.toString();
   useEffect(() => {
-    if (normalizeTaskViewKey(requestedView) === view) return;
-    setSearchParams((current) => {
-      const next = new URLSearchParams(current);
-      next.set(TASK_VIEW_PARAM, view);
-      return next;
-    }, { replace: true });
-  }, [requestedView, view, setSearchParams]);
+    if (normalizeTaskViewKey(requestedView) === view && !missingViewDefaults) return;
+    setSearchParams((current) => withTaskViewDefaults(current, view), { replace: true });
+  }, [requestedView, view, missingViewDefaults, setSearchParams]);
 
   const selectView = useCallback((next: TaskViewKey) => {
     saveLastTaskView(next);
@@ -170,7 +168,9 @@ function StreamlinedTasks() {
     );
   }
 
-  return <OrganizationIssues toolbarContext={viewsMenu} initialStatuses={definition.statuses} archiveView={view === "archived" ? "archived" : "include"} createdByMe={definition.createdByMe} />;
+  // Key by view: a view switch starts clean, so the last view's status filter
+  // cannot hide part of the next view (both may preset `statuses: []`).
+  return <OrganizationIssues key={view} toolbarContext={viewsMenu} initialStatuses={definition.statuses} archiveView={view === "archived" ? "archived" : "include"} createdByMe={definition.createdByMe} />;
 }
 
 function OrganizationIssues({
