@@ -49,7 +49,7 @@ export function PluginsHeader({ options, onNavigate }: { options: PluginsAddOpti
   return (
     <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
       <div className="flex min-w-0 flex-col gap-1">
-        <p className="text-2xl leading-8 font-semibold tracking-tight text-foreground">Plugins</p>
+        <h1 className="text-xl font-semibold text-foreground">Connectors</h1>
         <p className="text-sm leading-5 text-muted-foreground">
           Connect the apps your agents work in. Some come with skills you can add along the way.
         </p>
