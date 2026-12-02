@@ -15,6 +15,7 @@ import {
 } from "@paperclipai/db";
 import {
   createActivityDetailsRedactor,
+  logActivitiesBatch,
   logActivity,
   persistActivity,
   resolveResponsibleUserIdForActivity,
@@ -323,6 +324,130 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
         (stored?.details as Record<string, unknown> | null)?.workspacePath ?? "",
       );
       expect(workspacePath).not.toContain(currentUsername);
+    } finally {
+      await instanceSettingsService(db).updateGeneral({
+        censorUsernameInLogs: false,
+      });
+    }
+  });
+
+  it("persists multi-row batches via logActivitiesBatch with redaction, attribution, and mcpEvents notifications", async () => {
+    const companyId = randomUUID();
+    const issueA = randomUUID();
+    const issueB = randomUUID();
+    const currentUsername = os.userInfo().username;
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "BatchActivityCo",
+      issuePrefix: `B${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      defaultResponsibleUserId: "batch-default-user",
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(issues).values([
+      {
+        id: issueA,
+        companyId,
+        title: "Batch issue A",
+        status: "todo",
+        scope: "channel",
+        responsibleUserId: "owner-a",
+      },
+      {
+        id: issueB,
+        companyId,
+        title: "Batch issue B",
+        status: "todo",
+        scope: "channel",
+        responsibleUserId: "owner-b",
+      },
+    ]);
+
+    await instanceSettingsService(db).updateGeneral({
+      censorUsernameInLogs: true,
+    });
+    try {
+      const redactor = await createActivityDetailsRedactor(db);
+      const publications: ActivityPublication[] = [];
+      const settledHints: string[] = [];
+      const unsubscribe = subscribeDatabaseWork(
+        db,
+        DELIVERY_QUEUES.mcpEvents,
+        (event, hints) => {
+          if (event === "settled" && hints) {
+            settledHints.push(...hints);
+          }
+        },
+      );
+
+      try {
+        await db.transaction(async (tx) => {
+          const nestedTxSpy = vi.spyOn(tx, "transaction");
+          const inserted = await logActivitiesBatch(
+            tx as unknown as Db,
+            [
+              {
+                companyId,
+                actorType: "user",
+                actorId: "owner-a",
+                action: "channel.post_created",
+                entityType: "issue",
+                entityId: issueA,
+                issueId: issueA,
+                responsibleUserIdOverride: "owner-a",
+                details: {
+                  identifier: "BAT-1",
+                  path: `/Users/${currentUsername}/alpha`,
+                },
+              },
+              {
+                companyId,
+                actorType: "user",
+                actorId: "owner-b",
+                action: "issue.created",
+                entityType: "issue",
+                entityId: issueB,
+                issueId: issueB,
+                responsibleUserIdOverride: "owner-b",
+                details: {
+                  identifier: "BAT-2",
+                  path: `/Users/${currentUsername}/beta`,
+                },
+              },
+            ],
+            publications,
+            { redactor },
+          );
+          expect(inserted).toHaveLength(2);
+          expect(nestedTxSpy).not.toHaveBeenCalled();
+        });
+      } finally {
+        unsubscribe();
+      }
+
+      expect(settledHints).toContain(`task:${issueA}`);
+      expect(settledHints).toContain(`task:${issueB}`);
+      expect(publications).toHaveLength(2);
+      expect(publications.map((p) => p.payload.entityId)).toEqual([issueA, issueB]);
+
+      const stored = await db
+        .select({
+          entityId: activityLog.entityId,
+          responsibleUserId: activityLog.responsibleUserId,
+          details: activityLog.details,
+        })
+        .from(activityLog)
+        .where(eq(activityLog.companyId, companyId));
+      expect(stored).toHaveLength(2);
+      const responsibleByEntity = new Map(
+        stored.map((row) => [row.entityId, row.responsibleUserId]),
+      );
+      expect(responsibleByEntity.get(issueA)).toBe("owner-a");
+      expect(responsibleByEntity.get(issueB)).toBe("owner-b");
+      for (const row of stored) {
+        const serialized = JSON.stringify(row.details ?? {});
+        expect(serialized).not.toContain(currentUsername);
+      }
     } finally {
       await instanceSettingsService(db).updateGeneral({
         censorUsernameInLogs: false,
