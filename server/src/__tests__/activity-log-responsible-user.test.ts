@@ -406,6 +406,36 @@ describeEmbeddedPostgres("logActivity attribution stamping", () => {
     ]));
   });
 
+  it("keeps coalesced batch rows on their own keys instead of the flushing request key", async () => {
+    const companyId = randomUUID();
+    const flushingKeyId = randomUUID();
+    const explicitKeyId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip Batch Keys",
+      issuePrefix: `K${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await withRequestActor({ type: "board", userId: "flusher", keyId: flushingKeyId, source: "board_key" }, () =>
+      logActivitiesBatch(db, [
+        activityInput({ companyId, actorType: "user", actorId: "other-request", agentId: null, entityType: "company", entityId: companyId }),
+        activityInput({ companyId, actorType: "user", actorId: "explicit-key", agentId: null, entityType: "company", entityId: companyId, apiKeyId: explicitKeyId }),
+      ], []));
+
+    const rows = await db
+      .select({ actorId: activityLog.actorId, apiKeyId: activityLog.apiKeyId })
+      .from(activityLog)
+      .where(eq(activityLog.companyId, companyId));
+
+    expect(rows).toEqual(expect.arrayContaining([
+      { actorId: "other-request", apiKeyId: null },
+      { actorId: "explicit-key", apiKeyId: explicitKeyId },
+    ]));
+    expect(rows).toHaveLength(2);
+  });
+
   it("reuses a supplied redactor and skips nested savepoints when persistActivity runs inside a PgTransaction", async () => {
     const companyId = randomUUID();
     const issueId = randomUUID();

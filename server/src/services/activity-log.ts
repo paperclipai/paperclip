@@ -357,10 +357,9 @@ export async function logActivitiesBatch(
     return single ? [single] : [];
   }
 
-  const requestApiKeyId = currentRequestApiKeyId();
   const redactor = options?.redactor ?? (await createActivityDetailsRedactor(db));
   const preparedRows = await Promise.all(
-    inputs.map((input) => prepareActivityRow(db, input, redactor, requestApiKeyId)),
+    inputs.map((input) => prepareActivityRow(db, input, redactor, null)),
   );
 
   const insertBatch = async (runner: Db) => {
