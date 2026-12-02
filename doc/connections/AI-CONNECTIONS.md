@@ -57,7 +57,8 @@ aborted read hides the session ID, a separate owner lookup releases the attempt
 before a replacement can start. Cleanup checks the abandoned environment and
 account intent, so a conflicting settings sign-in stays active.
 Selecting a subscription again starts a fresh attempt. Reloading the page can
-still resume a sign-in that was not cancelled.
+resume a sign-in that is still in progress. After Claude stores the credential,
+you can immediately start sign-in for another account.
 
 Storybook's simulated controllers and page annotations do not run in the app.
 

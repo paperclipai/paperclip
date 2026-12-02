@@ -54,6 +54,10 @@ start execution. This preference does not change the org chart or permissions.
 
 ### Agent Execution
 
+New agents, including the first agent hired during onboarding, default to no
+timer heartbeat. On-demand wakes remain enabled. Reconnecting an existing agent
+through onboarding preserves its saved heartbeat policy.
+
 Agents have an **Advanced** tab for editing their settings across all configuration tabs
 as a versioned YAML document. Instructions, skills, tools, channels, trust,
 secret operations, API keys, and revision restore use their existing domain APIs.

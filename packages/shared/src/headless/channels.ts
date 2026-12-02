@@ -112,3 +112,47 @@ export const channelPostInputSchema = z
   .strict();
 
 export type ChannelPostInput = z.input<typeof channelPostInputSchema>;
+
+export const updateChannelInputSchema = z
+  .object({
+    channel: exactChannelPathSchema.optional(),
+    description: z.string().max(1000).nullable().optional(),
+    defaultProjectId: z.string().min(1).nullable().optional(),
+    archived: z.boolean().optional(),
+    queueConfig: channelQueueConfigSchema.nullable().optional(),
+    managedPool: z
+      .union([
+        z
+          .object({
+            agent: z.string().min(1),
+            maxConcurrency: z.number().int().min(1).max(100).default(1),
+          })
+          .strict(),
+        z.null(),
+      ])
+      .optional(),
+  })
+  .strict();
+
+export type UpdateChannelInput = z.input<typeof updateChannelInputSchema>;
+
+export const channelMemberInputSchema = z
+  .object({
+    channel: exactChannelPathSchema,
+    agent: z.string().min(1).optional(),
+    userId: z.string().min(1).optional(),
+    subjectType: z.enum(["user", "agent"]).optional(),
+    subjectId: z.string().min(1).optional(),
+  })
+  .strict();
+
+export type ChannelMemberInput = z.input<typeof channelMemberInputSchema>;
+
+export interface ChannelMemberView {
+  id: string;
+  channelId: string;
+  subjectType: "user" | "agent";
+  subjectId: string;
+  displayName: string | null;
+  createdAt: string;
+}

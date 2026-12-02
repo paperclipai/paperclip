@@ -2,6 +2,7 @@ import { parseDurationMs, parseSchemaRef } from "../headless/pure.js";
 import type {
   BatchCreateIssuesResult,
   BoardEventView,
+  ChannelMemberView,
   ChannelPage,
   ChannelView,
   ClientScopes,
@@ -19,8 +20,12 @@ import type {
   SchemaBlock,
   SchedulePostInput,
   ScheduleView,
+  TaskAssignInput,
+  TaskCancelInput,
   TaskClaimView,
   TaskCompleteInput,
+  TaskDependenciesView,
+  TaskReleaseInput,
   ThreadDetailView,
   WhoAmIView,
 } from "../headless/index.js";
@@ -317,19 +322,40 @@ function createHandle(state: InternalClientState): PaperclipHandle {
         return view;
       },
 
-      async release(comment) {
+      async release(commentOrOpts) {
+        const payload: Omit<TaskReleaseInput, "claimToken" | "claimEpoch"> =
+          typeof commentOrOpts === "string"
+            ? { comment: commentOrOpts }
+            : { ...(commentOrOpts ?? {}) };
         return requestJson<{ released: boolean; cursor: string }>(
           `/api/issues/${encodeURIComponent(currentTask.id)}/claim/release`,
           {
             method: "POST",
             headers: { "x-paperclip-claim-token": currentClaimToken },
             body: JSON.stringify({
+              ...payload,
               claimToken: currentClaimToken,
               claimEpoch: currentClaimEpoch,
-              ...(comment !== undefined ? { comment } : {}),
             }),
           },
         );
+      },
+
+      async handoff(opts) {
+        const updated = await requestJson<HeadlessIssueView>(
+          `/api/issues/${encodeURIComponent(currentTask.id)}/handoff`,
+          {
+            method: "POST",
+            headers: { "x-paperclip-claim-token": currentClaimToken },
+            body: JSON.stringify({
+              ...opts,
+              claimToken: currentClaimToken,
+              claimEpoch: currentClaimEpoch,
+            }),
+          },
+        );
+        currentTask = updated;
+        return updated;
       },
 
       async complete(opts) {
@@ -453,6 +479,59 @@ function createHandle(state: InternalClientState): PaperclipHandle {
 
       async ensure(path, opts) {
         return this.create(path, opts);
+      },
+
+      async update(path, opts) {
+        const companyId = await resolveCompanyId();
+        return requestJson<ChannelView>(
+          `/api/companies/${encodeURIComponent(companyId)}/channels`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({
+              ...(opts ?? {}),
+              channel: path,
+            }),
+          },
+        );
+      },
+
+      members: {
+        async list(channel) {
+          const companyId = await resolveCompanyId();
+          const res = await requestJson<{ items: ChannelMemberView[] }>(
+            `/api/companies/${encodeURIComponent(companyId)}/channels/members?channel=${encodeURIComponent(channel)}`,
+            { method: "GET" },
+          );
+          return res.items;
+        },
+
+        async add(channel, member) {
+          const companyId = await resolveCompanyId();
+          return requestJson<ChannelMemberView>(
+            `/api/companies/${encodeURIComponent(companyId)}/channels/members`,
+            {
+              method: "POST",
+              body: JSON.stringify({
+                ...member,
+                channel,
+              }),
+            },
+          );
+        },
+
+        async remove(channel, member) {
+          const companyId = await resolveCompanyId();
+          return requestJson<{ removed: boolean }>(
+            `/api/companies/${encodeURIComponent(companyId)}/channels/members`,
+            {
+              method: "DELETE",
+              body: JSON.stringify({
+                ...member,
+                channel,
+              }),
+            },
+          );
+        },
       },
     },
 
@@ -718,11 +797,22 @@ function createHandle(state: InternalClientState): PaperclipHandle {
             ? Math.max(0, parseDurationMs(opts.wait) / 1000)
             : undefined);
 
+        const statuses = [
+          ...(opts.statuses ?? []),
+          ...(opts.status
+            ? Array.isArray(opts.status)
+              ? opts.status
+              : [opts.status]
+            : []),
+        ];
+
         const body: Record<string, unknown> = {
           ...(isId ? { issueId: idOrReadyQuery } : { ready: opts.ready ?? true }),
           ...(opts.channel ? { channel: opts.channel } : {}),
           ...(opts.projectId ? { projectId: opts.projectId } : {}),
           ...(labels.length > 0 ? { labels } : {}),
+          ...(statuses.length > 0 ? { statuses } : {}),
+          ...(opts.assignee ? { assignee: opts.assignee } : {}),
           ...(leaseSec !== undefined ? { leaseSec } : {}),
           ...(waitSec !== undefined ? { waitSec } : {}),
           ...(opts.includeUntrusted !== undefined
@@ -743,6 +833,80 @@ function createHandle(state: InternalClientState): PaperclipHandle {
         }
         const claimView = (await res.json()) as TaskClaimView;
         return buildClaimedTask(claimView);
+      },
+
+      async assign(id, assigneeOrOpts, maybeOpts) {
+        const payload: TaskAssignInput =
+          typeof assigneeOrOpts === "string" || assigneeOrOpts === null
+            ? { ...(maybeOpts ?? {}), assignee: assigneeOrOpts }
+            : assigneeOrOpts;
+        return requestJson<HeadlessIssueView>(
+          `/api/issues/${encodeURIComponent(id)}/assign`,
+          {
+            method: "POST",
+            body: JSON.stringify(payload),
+          },
+        );
+      },
+
+      async handoff(id, opts) {
+        return requestJson<HeadlessIssueView>(
+          `/api/issues/${encodeURIComponent(id)}/handoff`,
+          {
+            method: "POST",
+            headers: opts.claimToken
+              ? { "x-paperclip-claim-token": opts.claimToken }
+              : undefined,
+            body: JSON.stringify(opts),
+          },
+        );
+      },
+
+      async cancel(id, reasonOrOpts) {
+        const payload: TaskCancelInput =
+          typeof reasonOrOpts === "string"
+            ? { reason: reasonOrOpts }
+            : { ...(reasonOrOpts ?? {}) };
+        return requestJson<HeadlessIssueView>(
+          `/api/issues/${encodeURIComponent(id)}/cancel`,
+          {
+            method: "POST",
+            headers: payload.claimToken
+              ? { "x-paperclip-claim-token": payload.claimToken }
+              : undefined,
+            body: JSON.stringify(payload),
+          },
+        );
+      },
+
+      async reopen(id, opts) {
+        return requestJson<HeadlessIssueView>(
+          `/api/issues/${encodeURIComponent(id)}/reopen`,
+          {
+            method: "POST",
+            body: JSON.stringify(opts ?? {}),
+          },
+        );
+      },
+
+      async dependencies(id) {
+        return requestJson<TaskDependenciesView>(
+          `/api/issues/${encodeURIComponent(id)}/dependencies`,
+          { method: "GET" },
+        );
+      },
+
+      async updateDependencies(id, mutation) {
+        return requestJson<TaskDependenciesView>(
+          `/api/issues/${encodeURIComponent(id)}/dependencies`,
+          {
+            method: "POST",
+            headers: mutation.claimToken
+              ? { "x-paperclip-claim-token": mutation.claimToken }
+              : undefined,
+            body: JSON.stringify(mutation),
+          },
+        );
       },
     },
 

@@ -75,12 +75,11 @@ The `credential` field has one of these types:
 
 | `type` | Contents | Harness |
 | --- | --- | --- |
-| `auth-file` | `provider` and `content`: the provider's saved sign-in file, as written | `codex` or `grok` |
+| `auth-file` | `provider` and `content`: the provider's saved sign-in file, as written | `codex`, `grok`, or `antigravity` |
 | `claude-env` | `environment`: exactly one of `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` | `claude` |
 | `provider-env` | `provider` and `environment`: one complete variable set for that provider | `grok`, `copilot`, `opencode` or `antigravity` |
 
-An `auth-file` credential is the `auth.json` that the provider's sign-in saved:
-a Codex subscription or API-key account, or a Grok subscription. Install it as
+An `auth-file` carries a saved Codex, Grok, or Google sign-in. Install it as
 written in the provider's home. When the provider refreshes it, the `credentials`
 operation returns the refreshed copy in the same form, and Core saves it to the
 account. `ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS` exports the provider list.
@@ -115,18 +114,12 @@ binding. For `antigravity`, the Runner also removes every other `GOOGLE_*` and
 `GEMINI_*` variable before it starts the provider, so a configured variable
 cannot redirect the key.
 
-For a Google Antigravity agent bound to a Google sign-in, the
-`antigravity` credential carries `PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET`.
-Its value is the saved sign-in as a JSON document: the client ID, client
-secret, refresh token, token URI, the `scopes` list, and `project_id` when the
-account has one. It never contains an access token or the account email. Set it
-in the private environment of that task's Runner process only, and name it in
-`PAPERCLIP_ACPX_CREDENTIAL_BINDING`. Never put it in a file, a log, a
-configured environment, or the environment of another task. The Runner writes
-it to `<runtime root>/antigravity-home/antigravity-acp/acp_token.json` (directory
-0700, file 0600) and does not pass it to the provider process. When the provider
-lease closes, the Runner writes the newest sign-in to `auth-refresh.json` in
-the same directory and removes `acp_token.json`. See "Credential writeback".
+For a saved Google sign-in, install the canonical OAuth document in a private
+task-owned file (mode 0600) and pass its absolute path to Runner in
+`PAPERCLIP_ACPX_AUTH_JSON_FILE`. The ACP server uses
+`antigravity-acp/acp_token.json`. The unified CLI uses
+`antigravity-cli/antigravity-oauth-token`. Runner observes the native file and
+writes refresh-token changes back to the bound file before notifying Core.
 
 ## Configured environment
 
@@ -534,14 +527,11 @@ restarted. It uses the existing account comparison and secret service. A
 revoked grant, replaced account, or changed session epoch discards the old
 refresh.
 
-For a Google sign-in, `credentials` returns the same `provider-env` type with
-`provider: "antigravity"` and only `PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET`,
-set to the contents of the Runner's `auth-refresh.json` (or `acp_token.json`
-if the lease has not closed). Core saves it only when the saved connection
-still holds the exact sign-in that the task started with, and only after
-Google confirms that the refreshed sign-in belongs to the connection's account.
-A sign-in for another account is not saved; Core records that in the activity
-log.
+For a Google sign-in sent as an `auth-file`, return the current private file
+with `provider: "antigravity"` on both live and final export. Core accepts a
+rotation only while the original grant and saved credential generation still
+match. Previously admitted `provider-env` sign-ins retain their stopped export
+and Google account verification.
 
 Keep file synchronization and backup outside this API. The provider must retain
 recoverable credential state until task completion succeeds.
@@ -643,6 +633,18 @@ declare `supportsAgentlessLogin: true`. Core can then acquire a
 `purpose: "login"` lease without an agent ID, including for a company's first
 connection. The driver scopes the login and its cleanup to that allocation.
 `requiresAgent` continues to govern ordinary agent provisioning.
+
+A plugin can set an ordered `loginDriverPreference` array on its manifest.
+Use distinct keys of its own login-capable environment drivers. Starting a login
+on that plugin selects an active environment available to the company whose
+running driver supports the harness. Within one driver the requested environment
+wins, then environment ID breaks ties. Agentless drivers use no agent disk.
+Core skips computer targets without an eligible agent for the caller. An empty
+selection fails before login starts. Lease acquisition, credential readback,
+and cleanup use the selected environment; a provider failure never starts a
+second login. Task and workspace routing continue to use the task environment.
+In New Agent setup, sign-in can use a sandbox or another eligible computer
+while the draft computer prepares. Tests that use the draft computer wait for it.
 
 ## Login allocations on an existing computer
 
