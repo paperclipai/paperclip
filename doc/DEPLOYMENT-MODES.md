@@ -87,6 +87,11 @@ every `/api/...` rule keeps working. WebSocket upgrades do not pass through that
 chain, so the server strips them separately, before any upgrade handler reads the
 URL.
 
+A request that does not carry the base path passes through untouched. The MCP
+ingress and its `/.well-known/...` discovery documents therefore stay reachable at
+the host root as well as under the base path. Those endpoints still advertise
+host-root URLs, so proxy them at the host root for remote MCP clients.
+
 The server also rewrites the asset URLs in `index.html`, rewrites `start_url`,
 `scope` and the icon paths in `site.webmanifest`, and publishes the base path to the
 browser in a `paperclip-base-path` meta tag. The client reads that tag once, and uses

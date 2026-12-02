@@ -72,8 +72,23 @@ describe("basePathRewrite", () => {
     expect(res.body.basePath).toBe("");
   });
 
-  it("refuses a request outside the base path", async () => {
-    expect((await request(app("/_paperclip")).get("/api/companies")).status).toBe(404);
+  it("leaves a host-root request for a root-served route reachable", async () => {
+    const a = express();
+    a.use(basePathRewrite("/_paperclip"));
+    a.get("/mcp/setup", (req, res) => res.json({ path: req.path }));
+    a.get("/.well-known/oauth-authorization-server", (_req, res) => res.json({ ok: true }));
+
+    expect((await request(a).get("/mcp/setup")).body.path).toBe("/mcp/setup");
+    expect((await request(a).get("/.well-known/oauth-authorization-server")).status).toBe(200);
+  });
+
+  it("serves the same route under the base path and at the host root", async () => {
+    const a = express();
+    a.use(basePathRewrite("/_paperclip"));
+    a.get("/mcp/setup", (req, res) => res.json({ path: req.path }));
+
+    expect((await request(a).get("/_paperclip/mcp/setup")).body.path).toBe("/mcp/setup");
+    expect((await request(a).get("/mcp/setup")).body.path).toBe("/mcp/setup");
   });
 });
 

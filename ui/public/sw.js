@@ -8,7 +8,7 @@ const BUILD_ID = "__PAPERCLIP_BUILD_ID__";
 const OFFLINE_STYLES = "__PAPERCLIP_OFFLINE_STYLES__";
 // Separate this allowlisted cache from older workers that cached arbitrary URLs.
 const CACHE_NAME = `paperclip-public-assets-${BUILD_ID}`;
-const SCOPE = self.location.pathname.replace(/\/sw\.js$/, "");
+const SCOPE = (self.location.pathname || "").replace(/\/sw\.js$/, "");
 const scoped = (pathname) => (SCOPE && pathname.startsWith(`${SCOPE}/`) ? pathname.slice(SCOPE.length) : pathname);
 const privateRequests = new Set();
 const privateCacheControl = /(?:^|,)\s*(?:no-store|private)(?:\s*(?:,|=)|\s*$)/i;

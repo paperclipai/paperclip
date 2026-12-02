@@ -24,18 +24,21 @@ export function artifactNumber(
   return null;
 }
 
+import { appBasePath } from "./base-path-boot";
+import { withBasePath } from "./base-path";
+
 export function artifactUrl(value: string | null | undefined): string {
   if (!value || /[\u0000-\u0020\\]/.test(value)) return "";
-  const safe = value.startsWith("/") && !value.startsWith("//")
-    ? safeNavigableUrl(value)
-    : safeExternalHttpUrl(value);
-  return safe ?? "";
+  const rootAbsolute = value.startsWith("/") && !value.startsWith("//");
+  const safe = rootAbsolute ? safeNavigableUrl(value) : safeExternalHttpUrl(value);
+  if (safe === null || safe === undefined) return "";
+  return rootAbsolute ? withBasePath(safe, appBasePath) : safe;
 }
 
 /** Optional link thumbnails and video posters must not contact producer-chosen hosts. */
 export function artifactPreviewUrl(value: string): string {
   return /^\/api\/attachments\/[a-zA-Z0-9-]+\/content$/.test(value)
-    ? value
+    ? withBasePath(value, appBasePath)
     : "";
 }
 

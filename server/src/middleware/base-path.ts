@@ -21,7 +21,7 @@ export function stripBasePath(url: string, basePath: string): string | null {
 }
 
 export function basePathRewrite(basePath: string): RequestHandler {
-  return (req, res, next) => {
+  return (req, _res, next) => {
     if (basePath === "" || req.paperclipBasePath !== undefined) {
       next();
       return;
@@ -29,7 +29,7 @@ export function basePathRewrite(basePath: string): RequestHandler {
 
     const stripped = stripBasePath(req.url, basePath);
     if (stripped === null) {
-      res.status(404).end();
+      next();
       return;
     }
 

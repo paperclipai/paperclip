@@ -7,6 +7,8 @@ import {
   AttachmentTitle,
   AttachmentTrigger,
 } from "@/components/ui/attachment";
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { ArtifactPreview } from "@/components/artifacts/ArtifactCard";
 import { fileKindForAttachment, formatFileSize } from "@/components/task-chat/task-chat-attachments";
 import { isImageAttachment } from "@/lib/issue-attachments";
@@ -39,7 +41,7 @@ export function ThreadAttachments({ artifacts }: { artifacts: LabArtifact[] }) {
                 aria-label={`Open ${ref.name || `image ${index + 1}`}`}
               >
                 <img
-                  src={ref.openPath ?? ref.url}
+                  src={withBasePath(ref.openPath ?? ref.url, appBasePath)}
                   alt={ref.name}
                   loading="lazy"
                   className="h-full w-full object-cover transition-transform group-hover:scale-(--s-1_02)"
@@ -83,7 +85,7 @@ export function ThreadAttachments({ artifacts }: { artifacts: LabArtifact[] }) {
                   </AttachmentContent>
                   <AttachmentTrigger
                     aria-label={`Open ${ref.name}`}
-                    render={video ? <button type="button" /> : <a href={ref.openPath ?? ref.url} target="_blank" rel="noreferrer" />}
+                    render={video ? <button type="button" /> : <a href={withBasePath(ref.openPath ?? ref.url, appBasePath)} target="_blank" rel="noreferrer" />}
                   />
                 </Attachment>
               );
