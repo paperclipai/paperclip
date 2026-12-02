@@ -363,8 +363,10 @@ describe("AgentConfigForm session replay masking", () => {
     });
     await flushReact();
     const testButton = () => container.querySelector<HTMLButtonElement>('section[aria-label="Runtime test"] button');
-    expect(container.querySelector('section[aria-label="Runtime test"] h3')?.textContent).toBe("Setting up agent");
-    expect(testButton()).toMatchObject({ disabled: true, textContent: "Setting up…" });
+    expect(container.querySelector('section[aria-label="Runtime test"] h3')?.textContent).toBe("Test your agent");
+    expect(testButton()).toMatchObject({ disabled: true, textContent: "Run test" });
+    expect(testButton()?.getAttribute("aria-busy")).toBe("true");
+    expect(testButton()?.querySelector("svg.animate-spin")).not.toBeNull();
     await act(async () => { testButton()?.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
     expect(mockAgentsApi.testEnvironment).not.toHaveBeenCalled();
 
@@ -374,6 +376,7 @@ describe("AgentConfigForm session replay masking", () => {
     });
     await flushReact();
     expect(testButton()).toMatchObject({ disabled: false, textContent: "Run test" });
+    expect(testButton()?.querySelector("svg.animate-spin")).toBeNull();
   });
 
   it("offers Google Antigravity in the Harness dropdown, displays its logo, exposes Daytona and Unikraft environments, and saves native ACPX config", async () => {

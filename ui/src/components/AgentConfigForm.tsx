@@ -1462,7 +1462,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const lifecycle = useAgentLifecycleStatus(props.mode === "edit" ? props.agent : undefined);
   const agentSettingUp = props.mode === "edit"
     && agentSetupInProgress(lifecycle.data?.lifecycleState ?? props.agent.lifecycleState);
-  const testActionLabel = agentSettingUp ? "Setting up" : "Test";
+  const testActionLabel = "Test";
   const isSavePending = !isCreate && Boolean(props.isSaving);
   const testEnvironmentDisabled = testActionPending || isSavePending || agentSettingUp || !selectedCompanyId;
 
@@ -2074,8 +2074,10 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               className="h-7 px-2.5 text-xs"
               onClick={triggerTestEnvironment}
               disabled={testEnvironmentDisabled}
+              aria-busy={agentSettingUp || undefined}
             >
-              {testActionPending || agentSettingUp ? `${testActionLabel}...` : testActionLabel}
+              {agentSettingUp ? <Loader2 aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" /> : null}
+              {testActionPending ? `${testActionLabel}...` : testActionLabel}
             </Button>
           )}
         </div>}
@@ -2695,11 +2697,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           tone={panels ? "tile" : "card"}
           variant={isExternalRunner ? "prerequisites" : "connection"}
           metadataOnly={accountBoundCatalog}
-          state={agentSettingUp ? "setup" : testActionPending ? "running" : testActionError || testEnvironment.error ? "fail" : testResult?.status ?? "idle"}
+          state={testActionPending ? "running" : testActionError || testEnvironment.error ? "fail" : testResult?.status ?? "idle"}
           result={testResult ?? null}
           error={testActionError ?? (testEnvironment.error ? describeError(testEnvironment.error).body : null)}
           onTest={triggerTestEnvironment}
           disabled={testEnvironmentDisabled}
+          waiting={agentSettingUp}
         />
       )}
     </ConfigSections>
