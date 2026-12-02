@@ -1,6 +1,6 @@
 import { describe, expect, it, beforeEach } from "vitest";
 import { validateReturnPlan, hasApprovalMarker, isExemptActor, RETURN_PLAN_FIELDS } from "./terminate-pause-approval.js";
-import { RETURN_PLAN_REQUIRED_FIELDS, EXEMPT_AGENT_IDS } from "./terminate-pause-approval-config.js";
+import { RETURN_PLAN_REQUIRED_FIELDS, EXEMPT_AGENT_IDS, APPROVAL_MARKER } from "./terminate-pause-approval-config.js";
 import type { Request } from "express";
 
 describe("validateReturnPlan", () => {
