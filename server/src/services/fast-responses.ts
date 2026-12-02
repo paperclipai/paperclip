@@ -43,7 +43,6 @@ import {
   unitsToCents,
   updateFastResponseSchema,
   FAST_RESPONSE_DEADLINE_MS,
-  FAST_RESPONSE_DEFAULT_MODEL,
   type AiConnectionMetadata,
   type AiProvider,
   type FastResponseSettings,
@@ -52,10 +51,12 @@ import {
   type FastResponseTestResult,
 } from "@paperclipai/shared";
 import { aiConnectionService } from "./ai-connections.js";
-import {
-  getDefaultCloudTrialInferenceController,
-  type PreparedCloudTrialFastResponse,
-} from "./cloud-trial-inference.js";
+import type { PreparedCloudTrialFastResponse } from "./cloud-trial-proxy.js";
+
+async function getCloudTrialController() {
+  const { getDefaultCloudTrialInferenceController } = await import("./cloud-trial-inference.js");
+  return getDefaultCloudTrialInferenceController();
+}
 import { instanceSettingsService } from "./instance-settings.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./recovery/pause-hold-guard.js";
 import { accessService } from "./access.js";
@@ -184,7 +185,7 @@ export async function enqueueFastResponse(tx: Db, source: FastResponseSource) {
   } else {
     if (
       source.sponsored ||
-      !(await getDefaultCloudTrialInferenceController().isCloudTrialFastResponseEligible(
+      !(await (await getCloudTrialController()).isCloudTrialFastResponseEligible(
         tx,
         source.companyId,
       ))
@@ -236,7 +237,7 @@ export async function fastResponseSourceCurrent(tx: Db, request: Request) {
     if (
       config ||
       request.sponsored ||
-      !(await getDefaultCloudTrialInferenceController().isCloudTrialFastResponseEligible(
+      !(await (await getCloudTrialController()).isCloudTrialFastResponseEligible(
         tx,
         request.companyId,
       ))
@@ -382,10 +383,11 @@ export function fastResponseService(
     if (row) {
       return { ...row, provider: row.provider as AiProvider };
     }
-    const cloudTrialEligible = await getDefaultCloudTrialInferenceController().isCloudTrialFastResponseEligible(
+    const cloudTrialController = await getCloudTrialController();
+    const cloudTrialEligible = await cloudTrialController.isCloudTrialFastResponseEligible(
       db,
       companyId,
-      { checkHeldIssues: true },
+      { checkHeldIssues: true, allowRemoteFetch: true },
     );
     if (cloudTrialEligible) {
       return {
@@ -394,7 +396,7 @@ export function fastResponseService(
         connectionId: null,
         grantId: null,
         provider: "openrouter",
-        model: FAST_RESPONSE_DEFAULT_MODEL,
+        model: cloudTrialController.getFastResponseModel(),
         allowSponsored: false,
         usingCloudTrialDefault: true,
       };
@@ -494,6 +496,7 @@ export function fastResponseService(
       .where(eq(companyFastResponses.companyId, request.companyId));
     const [config] = await (lockConfiguration ? configQuery.for("share") : configQuery);
     const usingCloudTrial = !config;
+    let cloudTrialModel: string | null = null;
     if (usingCloudTrial) {
       if (request.connectionId || request.grantId) {
         throw forbidden("configuration_changed");
@@ -501,13 +504,15 @@ export function fastResponseService(
       if (request.sponsored) {
         throw forbidden("sponsorship_disabled");
       }
-      if (request.model && request.model !== FAST_RESPONSE_DEFAULT_MODEL) {
+      const cloudTrialController = await getCloudTrialController();
+      cloudTrialModel = cloudTrialController.getFastResponseModel();
+      if (request.model && request.model !== cloudTrialModel) {
         throw forbidden("configuration_changed");
       }
-      const eligible = await getDefaultCloudTrialInferenceController().isCloudTrialFastResponseEligible(
+      const eligible = await cloudTrialController.isCloudTrialFastResponseEligible(
         tx,
         request.companyId,
-        { checkHeldIssues: true },
+        { checkHeldIssues: true, allowRemoteFetch: !lockConfiguration },
       );
       if (!eligible) {
         throw unprocessable("disabled");
@@ -600,7 +605,7 @@ export function fastResponseService(
     if (usingCloudTrial) {
       return {
         mode: "cloud_trial" as const,
-        model: FAST_RESPONSE_DEFAULT_MODEL,
+        model: cloudTrialModel!,
         provider: "openrouter" as AiProvider,
         issue,
       };
@@ -884,7 +889,7 @@ export function fastResponseService(
           message: "Fix the border around the settings panel.",
         });
       if (selected.mode === "cloud_trial") {
-        cloudTrial = await getDefaultCloudTrialInferenceController().prepareCloudTrialFastResponse(
+        cloudTrial = await (await getCloudTrialController()).prepareCloudTrialFastResponse(
           db,
           {
             companyId: request.companyId,

@@ -60,6 +60,7 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
     prepareCloudTrialRuntime: proxy.prepareCloudTrialRuntime,
     isCloudTrialFastResponseEligible: proxy.isCloudTrialFastResponseEligible,
     prepareCloudTrialFastResponse: proxy.prepareCloudTrialFastResponse,
+    getFastResponseModel: proxy.getFastResponseModel,
     proxyOpenRouterRequest: proxy.proxyOpenRouterRequest,
     resolveOnboardingConfig: (db: Db, options: { forceRefresh?: boolean } = {}) =>
       resolveEffectiveOnboardingConfig(db, keyStore, options),

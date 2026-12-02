@@ -1085,4 +1085,124 @@ describe("fast response accepted turns", () => {
       });
     }
   });
+
+  it("uses configurable starter fast-response model, respects custom OpenRouter upstream base, and never fetches Cloud config inside enqueueFastResponse", async () => {
+    await instanceSettingsService(db).updateExperimental({
+      enableFastResponses: false,
+      enableCloudTrialInference: true,
+    });
+    const customModel = "openai/gpt-4o-mini";
+    const customUpstream = "https://openrouter-proxy.example.test/api/v1";
+    const observedUrls: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      const target = String(url);
+      observedUrls.push(target);
+      if (target.endsWith("/key")) {
+        return new Response(JSON.stringify({ data: { usage: 0.01, limit: 1.0 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const controller = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
+        PAPERCLIP_CLOUD_STACK_ID: "stack-test-fast",
+        PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+        PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: Buffer.alloc(32, 7).toString("base64url"),
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-custom-upstream",
+        PAPERCLIP_CLOUD_TRIAL_FAST_RESPONSE_MODEL: `openrouter/${customModel}`,
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_BASE_URL: customUpstream,
+      },
+      fetchImpl: fetchMock,
+    });
+    setDefaultCloudTrialInferenceController(controller);
+    try {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const issueId = randomUUID();
+      await db.insert(companies).values({
+        id: companyId,
+        name: "Custom Upstream Fast Response Co",
+        issuePrefix: `CU${++sequence}`,
+      });
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "Chief of Staff",
+        adapterType: "paperclip_runner",
+        runtimeConfig: { cloudTrialInference: true },
+      });
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: "alice",
+        membershipRole: "owner",
+        status: "active",
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Custom upstream chat",
+        status: "in_progress",
+        originKind: "onboarding_first_task",
+        assigneeAgentId: agentId,
+        issueNumber: 1,
+        identifier: `CU${sequence}-1`,
+      });
+      const [comment] = await db
+        .insert(issueComments)
+        .values({
+          companyId,
+          issueId,
+          authorUserId: "alice",
+          body: "Ping",
+        })
+        .returning();
+
+      // enqueueFastResponse must NOT trigger remote /v1/tenant/onboarding-config inside the transaction
+      await db.transaction((tx) =>
+        enqueueFastResponse(tx as unknown as typeof db, {
+          companyId,
+          issueId,
+          agentId,
+          responsibleUserId: "alice",
+          sourceCommentId: comment.id,
+          sourceKey: `comment:${comment.id}`,
+          acceptedAt: new Date(),
+        }),
+      );
+      expect(observedUrls.some((u) => u.includes("/v1/tenant/onboarding-config"))).toBe(false);
+
+      const provider = vi.fn(async (input, opts?: { fetch?: typeof fetch }) => {
+        expect(input.model).toBe(customModel);
+        await opts?.fetch?.("https://openrouter.ai/api/v1/chat/completions", { method: "POST" });
+        return structuredClone(outcome);
+      });
+      const service = fastResponseService(db, { provider });
+      expect(await service.settings(companyId)).toMatchObject({
+        enabled: true,
+        model: customModel,
+        usingCloudTrialDefault: true,
+      });
+
+      const [request] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.companyId, companyId));
+      const result = await service.process(request!);
+      expect(result.status).toBe("succeeded");
+      expect(observedUrls).toContain(`${customUpstream}/chat/completions`);
+    } finally {
+      setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+      await instanceSettingsService(db).updateExperimental({
+        enableCloudTrialInference: false,
+      });
+    }
+  });
 });

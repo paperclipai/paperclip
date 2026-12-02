@@ -7,7 +7,6 @@ import type { Db } from "@paperclipai/db";
 import {
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
-  FAST_RESPONSE_DEFAULT_MODEL,
   type AiConnectionMetadata,
 } from "@paperclipai/shared";
 import { OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/shared/openrouter-attribution";
@@ -437,13 +436,18 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
    * Fast check for whether a company is currently eligible to use the Cloud
    * starter inference key for default fast responses (active trial-only
    * company, no llmBlocked gate, starter key not exhausted).
+   *
+   * Defaults `allowRemoteFetch` to `false` so callers inside chat-save
+   * transactions never block on a Cloud onboarding-config HTTP request.
    */
   async function isCloudTrialFastResponseEligible(
     db: Db,
     companyId: string,
-    options: { checkHeldIssues?: boolean } = {},
+    options: { checkHeldIssues?: boolean; allowRemoteFetch?: boolean } = {},
   ): Promise<boolean> {
-    const effective = await resolveEffectiveOnboardingConfig(db, keyStore);
+    const effective = await resolveEffectiveOnboardingConfig(db, keyStore, {
+      allowRemoteFetch: options.allowRemoteFetch === true,
+    });
     if (!effective.trialInferenceEnabled) return false;
     const { trialOnly } = await isCompanyOnTrialOnlyInference(db, companyId);
     if (!trialOnly) return false;
@@ -529,8 +533,19 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       });
     }
 
+    const upstreamBase = keyStore.upstreamBaseUrl();
+    const defaultOpenRouterBase = "https://openrouter.ai/api/v1";
     const guardedFetch: typeof fetch = async (url, init) => {
-      const response = await fetchImpl(url, init);
+      const rawUrl =
+        typeof url === "string"
+          ? url
+          : url instanceof URL
+            ? url.toString()
+            : url.url;
+      const targetUrl = rawUrl.startsWith(defaultOpenRouterBase)
+        ? `${upstreamBase}${rawUrl.slice(defaultOpenRouterBase.length)}`
+        : url;
+      const response = await fetchImpl(targetUrl, init);
       if (
         !response.ok &&
         (response.status === 402 || response.status === 403 || response.status === 429)
@@ -554,7 +569,7 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
         method: "api_key",
       },
       credential: state.apiKey,
-      model: FAST_RESPONSE_DEFAULT_MODEL,
+      model: keyStore.configuredFastResponseModel(),
       fetch: guardedFetch,
       cleanup: async () => {
         void keyStore.probeOpenRouterUsage(input.companyId, false);
@@ -566,6 +581,7 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
     prepareCloudTrialRuntime,
     isCloudTrialFastResponseEligible,
     prepareCloudTrialFastResponse,
+    getFastResponseModel: keyStore.configuredFastResponseModel,
     proxyOpenRouterRequest,
     clearTokens: () => activeRunTokens.clear(),
   };
