@@ -22,7 +22,7 @@ import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { createAcpxSidecarHostEnvironment, createSanitizedAcpxSpawnInput } from "../drivers/acpx/environment.js";
 import { createKimiMessageProjection } from "../drivers/acpx/kimi-message-boundary.js";
-import { classifyClaudeStatusBanner } from "../drivers/acpx/claude-status-banners.js";
+import { classifyClaudeStatusBanner, stoppedClaudeCompaction } from "../drivers/acpx/claude-status-banners.js";
 import { acpxGoalProjection } from "../drivers/acpx/session-goals.js";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -879,30 +879,51 @@ describe("qualified ACPX runtime sidecar", () => {
     const source = readFileSync(fileURLToPath(new URL("./acpx-runtime-sidecar.ts", import.meta.url)), "utf8");
     const sanitizer = source.slice(source.indexOf("function sanitizeRuntimeEvent"), source.indexOf("function claudeStatusBannerNotice"));
     // The banner check runs before the text_delta projection.
-    expect(sanitizer.indexOf("claudeStatusBannerNotice(event)")).toBeGreaterThan(0);
-    expect(sanitizer.indexOf("claudeStatusBannerNotice(event)")).toBeLessThan(sanitizer.indexOf('if (event.type === "text_delta")'));
+    expect(sanitizer.indexOf("claudeStatusBannerNotice(event, compaction)")).toBeGreaterThan(0);
+    expect(sanitizer.indexOf("claudeStatusBannerNotice(event, compaction)")).toBeLessThan(sanitizer.indexOf('if (event.type === "text_delta")'));
     const start = source.indexOf("function claudeStatusBannerNotice");
     const end = source.indexOf("\nfunction sanitizeRuntimeStatus", start);
     expect(start).toBeGreaterThan(0);
     const fn = stripTypeScriptTypes(source.slice(start, end));
-    const make = (agent: string) => new Function("classifyClaudeStatusBanner",
-      `let initializedAgent = ${JSON.stringify(agent)}; let claudeCompactionCount = 0; ${fn} return claudeStatusBannerNotice;`,
-    )(classifyClaudeStatusBanner) as (event: Record<string, unknown>) => Record<string, unknown> | null;
-    const notice = make("claude");
+    const terminal = stripTypeScriptTypes(source.slice(source.indexOf("function emitSettledTurnTerminal("), source.indexOf("\nfunction emitTurnTerminal(")));
+    const emit = vi.fn();
+    const make = (agent: string) => new Function("initializedAgent", "classifyClaudeStatusBanner", "stoppedClaudeCompaction", "emit", "emitTurnTerminal",
+      `let claudeCompactionCount = 0; const planProposalTurns = new Set();
+       ${fn} ${terminal}
+       const compaction = {}; return { notice: event => claudeStatusBannerNotice(event, compaction),
+         settle: status => emitSettledTurnTerminal("t", {status}, {}, compaction) };`,
+    )(agent, classifyClaudeStatusBanner, stoppedClaudeCompaction, emit, (id: string) => emit("terminal", id));
+    const { notice, settle } = make("claude");
     const chunk = (text: string, messageId?: string) => ({ type: "text_delta", stream: "output", text, ...(messageId ? { messageId } : {}) });
     const started = notice(chunk("Compacting..."));
+    expect(notice(chunk("Compacting..."))).toMatchObject({ noticeKey: "compaction-1" });
     const completed = notice(chunk("\n\nCompacting completed."));
     const next = notice(chunk("Compacting..."));
     expect(started).toMatchObject({ type: "provider_notice", category: "context_compaction", noticeKey: "compaction-1",
       details: [{ name: "Phase", value: "running" }] });
     expect(completed).toMatchObject({ noticeKey: "compaction-1", details: [{ name: "Phase", value: "completed" }] });
     expect(next).toMatchObject({ noticeKey: "compaction-2" });
+    const failed = notice(chunk("Compacting failed: out of space"));
+    expect(failed).toMatchObject({ noticeKey: "compaction-2", details: [{ name: "Phase", value: "failed" }] });
+    settle("failed");
+    expect(emit.mock.calls).toEqual([["terminal", "t"]]);
+    for (const status of ["completed", "cancelled", "failed"]) {
+      const turn = make("claude");
+      const { noticeKey } = turn.notice(chunk("Compacting..."));
+      emit.mockClear();
+      turn.settle(status);
+      expect(emit.mock.calls).toEqual([
+        ["runtime.event", expect.objectContaining({ noticeKey, details: [{ name: "Phase", value: "stopped" }] }), "t"],
+        ["terminal", "t"],
+      ]);
+      emit.mockClear();
+    }
     expect(notice(chunk("**Warning:** Stop hook blocked continuation"))).toMatchObject({
       type: "provider_notice", category: "provider_informational", severity: "warning", summary: "Stop hook blocked continuation",
     });
     expect(notice(chunk("Compacting...", "msg_01"))).toBeNull();
     expect(notice({ ...chunk("Compacting..."), stream: "thought" })).toBeNull();
-    expect(make("codex")(chunk("Compacting..."))).toBeNull();
+    expect(make("codex").notice(chunk("Compacting..."))).toBeNull();
   });
   it("passes only validated Pi native boundaries and history through the real text sanitizer", () => {
     const source = readFileSync(fileURLToPath(new URL("./acpx-runtime-sidecar.ts", import.meta.url)), "utf8");

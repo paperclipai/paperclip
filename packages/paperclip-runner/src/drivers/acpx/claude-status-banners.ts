@@ -16,7 +16,18 @@ export interface ClaudeStatusBanner {
   summary: string;
   details: Array<{ name: string; value: string }>;
   /** Compaction start and end update the same notice. */
-  phase?: "running" | "completed" | "failed";
+  phase?: "running" | "completed" | "failed" | "stopped";
+}
+
+/** A terminal turn without an end banner does not confirm that compaction succeeded. */
+export function stoppedClaudeCompaction(turnFailed: boolean): ClaudeStatusBanner {
+  return {
+    category: "context_compaction",
+    severity: turnFailed ? "warning" : "info",
+    summary: "Context compaction stopped",
+    phase: "stopped",
+    details: [],
+  };
 }
 
 const INFORMATIONAL = /^\*\*(Notice|Suggestion|Warning):\*\* ([\s\S]+)$/;

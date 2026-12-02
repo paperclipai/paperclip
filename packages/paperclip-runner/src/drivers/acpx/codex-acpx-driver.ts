@@ -1,6 +1,6 @@
 import { type CopilotToolEvidence } from "./copilot-tool-evidence.js";
 import { RUNNER_TOOL_BRIDGE_DIAGNOSTIC_CODE } from "../tool-input-coercion.js";
-import { classifyClaudeStatusBanner, type ClaudeStatusBanner } from "./claude-status-banners.js";
+import { classifyClaudeStatusBanner, stoppedClaudeCompaction, type ClaudeStatusBanner } from "./claude-status-banners.js";
 import { resolveCompletionContinuation } from "../completion-continuation.js";
 import { isProviderMode } from "../../contracts/provider-mode.js";
 import { acpxProfileActivity, type AcpxActivityAdapter, type AcpxToolEvidence } from "./profile-activity.js";
@@ -1727,15 +1727,9 @@ class CodexAcpxSession implements HarnessSession {
     };
     this.#pendingTerminal = terminal;
     if (this.#activeCompaction?.turnId === turnId) {
-      const completed = eventType === "turn.completed";
       const reservedAfter = this.#eventStreamOmitted ? 2 : 1;
-      if (this.#emitClaudeStatus(turnId, this.#activeCompaction.noticeId, {
-        category: "context_compaction",
-        severity: completed ? "info" : "warning",
-        summary: completed ? "Context compaction ended" : "Context compaction stopped",
-        phase: completed ? "completed" : "failed",
-        details: [],
-      }, reservedAfter)) this.#activeCompaction = null;
+      if (this.#emitClaudeStatus(turnId, this.#activeCompaction.noticeId,
+        stoppedClaudeCompaction(eventType !== "turn.completed"), reservedAfter)) this.#activeCompaction = null;
     }
     if (!this.#emit(terminal.eventType, terminal.payload, { turnId })) {
       // The persisted terminal index is the driver's settlement authority.

@@ -523,7 +523,7 @@ describe("Codex ACPX harness driver", () => {
     const notices = events.filter(event => event.eventType === "provider.notice.recorded" && event.payload.category === "context_compaction");
     expect(notices.map(event => event.payload)).toMatchObject([
       { details: [{ name: "Phase", value: "running" }] },
-      { noticeId: notices[0]?.payload.noticeId, details: [{ name: "Phase", value: "failed" }] },
+      { noticeId: notices[0]?.payload.noticeId, severity: "warning", details: [{ name: "Phase", value: "stopped" }] },
     ]);
   });
 
@@ -561,7 +561,7 @@ describe("Codex ACPX harness driver", () => {
       { details: [{ name: "Phase", value: "running" }] },
       {
         noticeId: compactionNotices[0]?.payload.noticeId,
-        details: [{ name: "Phase", value: status }],
+        details: [{ name: "Phase", value: "stopped" }],
       },
     ]);
   });
@@ -610,7 +610,7 @@ describe("Codex ACPX harness driver", () => {
       { eventType: "run.result.proposed" },
       earlierLoss
         ? { eventType: "harness.diagnostic", payload: { code: "event_stream_retention_limit" } }
-        : { eventType: "provider.notice.recorded", payload: { category: "context_compaction", details: [{ name: "Phase", value: "completed" }] } },
+        : { eventType: "provider.notice.recorded", payload: { category: "context_compaction", details: [{ name: "Phase", value: "stopped" }] } },
       { eventType: "turn.completed", turnId },
     ]);
   });
