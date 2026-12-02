@@ -14,9 +14,6 @@ prepare_release() (
   git -C "$checkout" archive "$sha" | tar -xf - -C "$release" || exit 1
   printf '%s\n' "$sha" > "$release/.paperclip-build-commit" || exit 1
   cd "$release" || exit 1
-  log "Installing locked dependencies for $sha"
-  CI=true pnpm install --frozen-lockfile || exit 1
-
   while IFS= read -r dist; do
     relative=${dist#"$base/"}
     [[ -d "${relative%/dist}" ]] || continue
@@ -25,14 +22,21 @@ prepare_release() (
   done < <(find "$base/packages" \( -name node_modules -o -name target \) -prune \
     -o -type d -name dist -print -prune)
 
+  log "Installing locked dependencies for $sha"
+  CI=true pnpm install --frozen-lockfile --prefer-offline || exit 1
+
   if ! git -C "$checkout" diff --quiet "$base_sha" "$sha" -- \
     packages/paperclip-runner packages/paperclip-eval-kernel patches \
     package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json; then
     log "Building changed Runner inputs for $sha"
     wait_for_tsc || exit 1
-    node scripts/agent-preflight.mjs --skip-rust-debug || exit 1
-  else
-    (cd packages/paperclip-runner && node scripts/install-copilot-assets.mjs) || exit 1
+    pnpm --filter @paperclipai/paperclip-runner build:typescript || exit 1
+  fi
+  if ! git -C "$checkout" diff --quiet "$base_sha" "$sha" -- \
+    packages/paperclip-runner/runner packages/paperclip-runner/rust-toolchain.toml \
+    packages/paperclip-runner/scripts/stage-runner-binary.mjs; then
+    log "Building changed native Runner for $sha"
+    pnpm --filter @paperclipai/paperclip-runner build:binary || exit 1
   fi
 
   log "Checking plugin SDK build for $sha"
