@@ -3171,7 +3171,7 @@ describe("AI connection recovery delivery", () => {
 });
 
 describe("AI connection repaired outside the card (ORG-1406)", () => {
-  it.each(["connected elsewhere", "still unavailable", "provider changed", "provider changed and unavailable"])("a blocked AI card resumes only when the agent's connection works: %s", async (scenario) => {
+  it.each(["connected elsewhere", "default changed", "still unavailable", "provider changed", "provider changed and unavailable"])("a blocked AI card resumes only when the agent's connection works: %s", async (scenario) => {
     const userId = `outside-${randomUUID()}`;
     const agentId = randomUUID();
     const issueId = randomUUID();
@@ -3180,14 +3180,17 @@ describe("AI connection repaired outside the card (ORG-1406)", () => {
     await db.insert(agents).values({ id: agentId, companyId, name: "Outside repair agent", status: "active", adapterType: "claude_local", runtimeConfig: { aiConnection: binding } });
     await db.insert(issues).values({ id: issueId, companyId, title: "Repair outside the card", status: "in_progress", assigneeAgentId: agentId });
     await db.insert(heartbeatRuns).values({ id: failedRunId, companyId, agentId, status: "running", responsibleUserId: userId, contextSnapshot: { issueId } });
+    const existing = scenario === "default changed" ? await create(userId, `Existing ${issueId}`) : null;
+    if (existing) await db.delete(aiProviderDefaults).where(and(eq(aiProviderDefaults.companyId, companyId), eq(aiProviderDefaults.userId, userId)));
     const intents = connectionIntentService(db);
     const pending = await intents.request({ sub: agentId, company_id: companyId, run_id: failedRunId, responsible_user_id: userId }, "anthropic", { purpose: "ai" });
     await db.update(heartbeatRuns).set({ status: "failed", errorCode: "configuration_incomplete", resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable" } } }).where(eq(heartbeatRuns.id, failedRunId));
     await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
     await issueRecoveryActionService(db).upsertSourceScoped({ companyId, sourceIssueId: issueId, kind: "configuration_validation", cause: "configuration_incomplete", fingerprint: `ai:${issueId}`, nextAction: "Reconnect", ownerType: "board", evidence: { latestRunId: failedRunId } });
     // The account is saved from Settings → AI accounts, never through this card.
-    const valid = scenario === "connected elsewhere" || scenario === "provider changed";
-    if (valid) await create(userId, `Outside ${issueId}`);
+    const valid = scenario === "connected elsewhere" || scenario === "provider changed" || existing !== null;
+    if (existing) await service.setDefault(companyId, userId, existing.grantId);
+    else if (valid) await create(userId, `Outside ${issueId}`);
     if (scenario.startsWith("provider changed")) {
       const [original] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, pending.interactionId!));
       await db.update(issueThreadInteractions).set({

@@ -372,12 +372,17 @@ export function connectionIntentService(db: Db) {
     sourceRunId?: string | null;
     agentSetup?: true;
     agentSetupOperationId?: string;
+    aiChangedAfter?: Date | string;
     inventory?: Awaited<ReturnType<typeof connectionInventory>>;
   }) {
     const managed = input.purpose === "ai" ? await managedAgent(input.companyId, input.agentId, input.serviceSlug, { sourceRunId: input.sourceRunId, agentSetup: input.agentSetup, agentSetupOperationId: input.agentSetupOperationId }) : null;
     if (managed) {
       try {
         const selected = await aiConnectionService(db).select({ companyId: input.companyId, agentId: input.agentId, userId: input.responsibleUserId, adapterType: managed.agent.adapterType, model: managed.adapterConfig.model, runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent, binding: managed.binding });
+        // A validated selection can be new even when the account already existed.
+        const changedAfter = input.aiChangedAfter;
+        if (changedAfter && ![managed.agent.updatedAt, selected.connection.updatedAt, selected.grant.updatedAt, selected.selectionUpdatedAt]
+          .some((updatedAt) => updatedAt && updatedAt.getTime() > new Date(changedAfter).getTime())) return null;
         return access.getConnection(selected.connection.id, input.companyId);
       } catch (error) { if ([403, 404, 422].includes((error as { status?: number }).status ?? 0)) return null; throw error; }
     }

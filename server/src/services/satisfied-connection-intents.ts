@@ -109,15 +109,9 @@ async function findRepairedAiConnection(db: Db, task: Task, intent: Intent,
     ));
     if (membership?.status !== "active" || !membership.membershipRole || membership.membershipRole === "viewer") return null;
   }
-  const [agent] = await db.select({ runtimeConfig: agents.runtimeConfig, updatedAt: agents.updatedAt }).from(agents)
-    .where(and(eq(agents.id, payload.requestingAgentId), eq(agents.companyId, task.companyId)));
-  if (!agent) return null;
-  const connection = await connectionIntentService(db).usableConnectionForAgent({ companyId: task.companyId,
+  return connectionIntentService(db).usableConnectionForAgent({ companyId: task.companyId,
     agentId: payload.requestingAgentId, responsibleUserId: intent.addresseeUserId, serviceSlug: payload.serviceSlug,
-    purpose: "ai", sourceRunId: intent.sourceRunId ?? null });
-  if (!connection) return null;
-  const changedAt = Math.max(new Date(connection.updatedAt).getTime(), agent.updatedAt.getTime());
-  return changedAt > new Date(intent.createdAt).getTime() ? connection : null;
+    purpose: "ai", sourceRunId: intent.sourceRunId ?? null, aiChangedAfter: intent.createdAt });
 }
 
 export async function findSatisfiedToolConnection(db: Db, task: Task, intent: Intent, policyRunId?: string | null) {

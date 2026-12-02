@@ -413,6 +413,7 @@ export function aiConnectionService(db: Db) {
       throw forbidden("This connection is not permitted for this agent");
     return {
       ...row,
+      selectionUpdatedAt: defaultRow?.updatedAt,
       attribution: {
         connectionId: connection.id,
         grantId: grant.id,
