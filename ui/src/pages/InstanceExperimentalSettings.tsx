@@ -8,9 +8,10 @@ import type {
   ManagedSettingMetadata,
   PatchInstanceExperimentalSettings,
 } from "@paperclipai/shared";
-import { experimentalSettingKey } from "@paperclipai/shared";
+import { experimentalSettingKey, INSTANCE_FEATURE_CATALOG } from "@paperclipai/shared";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { getWorktreeInstanceId, isWorktreeRuntime } from "../lib/worktree-branding";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -94,7 +95,14 @@ function ExperimentalToggleCard({
   ariaLabel: string;
 }) {
   const { hidden: hiddenSettings } = useHiddenSettings();
+  const cloud = useCloudInstance();
   const isManaged = managed?.managed === true;
+  const feature = INSTANCE_FEATURE_CATALOG[settingKey];
+  const defaultValue = cloud?.managed ? feature.cloudDefault : feature.selfHostedDefault;
+  const overridden = !isManaged && checked !== defaultValue;
+  const workInProgress = !defaultValue && ![
+    "enableClassicTaskInterface", "enableLegacyComposerSubmit", "enableGoalsSidebarLink",
+  ].includes(settingKey);
   if (hiddenSettings.has(experimentalSettingKey(settingKey))) return null;
   return (
     <div
@@ -106,20 +114,37 @@ function ExperimentalToggleCard({
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-sm font-normal text-foreground">{title}</h3>
+            {workInProgress ? <Badge variant="outline" className="text-muted-foreground">Work in progress</Badge> : null}
             {isManaged ? <ManagedByCloudBadge /> : null}
           </div>
+          <p className="text-xs text-muted-foreground">
+            {overridden ? "Overridden for this instance · " : ""}Default {defaultValue ? "on" : "off"}
+          </p>
           <p className="max-w-2xl text-(length:--text-compact) leading-normal text-muted-foreground">{description}</p>
           {footnote ? <p className="max-w-2xl text-xs text-muted-foreground">{footnote}</p> : null}
         </div>
-        <ToggleSwitch
-          checked={checked}
-          onCheckedChange={(next) => {
-            if (isManaged) return;
-            onCheckedChange(next);
-          }}
-          disabled={disabled || isManaged}
-          aria-label={ariaLabel}
-        />
+        <div className="flex shrink-0 flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-3">
+          {overridden ? (
+            <Button
+              variant="link"
+              size="sm"
+              className="h-auto p-0 text-xs text-muted-foreground"
+              disabled={disabled}
+              onClick={() => onCheckedChange(defaultValue)}
+            >
+              Reset to default
+            </Button>
+          ) : null}
+          <ToggleSwitch
+            checked={checked}
+            onCheckedChange={(next) => {
+              if (isManaged) return;
+              onCheckedChange(next);
+            }}
+            disabled={disabled || isManaged}
+            aria-label={ariaLabel}
+          />
+        </div>
       </div>
     </div>
   );
