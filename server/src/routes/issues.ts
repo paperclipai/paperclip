@@ -13606,10 +13606,14 @@ export function issueRoutes(
         res.status(404).json({ error: "Project not found" });
         return;
       }
+      const bridge = isTaskBridgeKeyActor(req);
       const projectDecision = await access.decide({
         actor: req.actor,
-        action: "project:read",
-        resource: { type: "project", companyId, projectId: selectedProject.id },
+        action: bridge ? "tasks:assign" : "project:read",
+        resource: bridge
+          ? { type: "issue", companyId, projectId: selectedProject.id, parentIssueId: null,
+              assigneeAgentId: createBody.assigneeAgentId ?? null, assigneeUserId: createBody.assigneeUserId ?? null }
+          : { type: "project", companyId, projectId: selectedProject.id },
       });
       if (!projectDecision.allowed) {
         res.status(404).json({ error: "Project not found" });
