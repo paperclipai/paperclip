@@ -140,8 +140,26 @@ healthy() {
   ' >/dev/null
 }
 
+wait_for_listener() {
+  local started=$SECONDS pid
+  # A cold source-mode boot can take time before binding the socket. If it is
+  # still booting, let it reach the listener before starting the health window.
+  log "Waiting for the launchd listener"
+  while (( SECONDS - started < 300 )); do
+    if [[ -n "$(find_listener)" ]]; then return 0; fi
+    if (( SECONDS - started >= 20 )); then
+      pid=$(cat "$data/ppc.pid" 2>/dev/null) || return 0
+      [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null || return 0
+    fi
+    sleep 3
+  done
+  return 0
+}
+
 verify_release() {
-  local sha=$1 previous=$2 until=$((SECONDS + 120)) next
+  local sha=$1 previous=$2 next until
+  wait_for_listener
+  until=$((SECONDS + 120))
   log "Checking local and public health for $sha"
   while (( SECONDS < until )); do
     if healthy "$local_url" "$sha" 2>/dev/null && healthy "$public_url" "$sha" 2>/dev/null &&

@@ -66,3 +66,21 @@ if jq '.upgradeReadiness.activeRuns=1' <<< "$idle" | drain_is_empty; then
   exit 1
 fi
 echo "deploy queue drain response checks passed"
+
+# Use real macOS awk with deterministic pgrep and sleep responses.
+(
+  pgrep() {
+    if [[ "$*" != "-fl tsc" ]]; then return 2; fi
+    if [[ ! -e "$scratch/compiler-waited" ]]; then
+      echo "1234 /opt/homebrew/bin/node --max-old-space-size=4096 /repo/typescript/bin/tsc -p ."
+    else
+      echo "4321 /bin/bash /tmp/job/typecheck.sh mentioning tsc"
+    fi
+  }
+  sleep() { touch "$scratch/compiler-waited"; }
+  wait_for_tsc
+  test -f "$scratch/compiler-waited"
+  pgrep() { return 2; }
+  if wait_for_tsc; then echo "Compiler probe failed open" >&2; exit 1; fi
+)
+echo "deploy queue compiler wait checks passed"

@@ -25,20 +25,19 @@ prepare_release() (
   done < <(find "$base/packages" \( -name node_modules -o -name target \) -prune \
     -o -type d -name dist -print -prune)
 
-  if ! git -C "$checkout" diff --quiet "$base_sha" "$sha" -- packages pnpm-lock.yaml pnpm-workspace.yaml patches package.json; then
-    log "Building changed runtime packages for $sha"
+  if ! git -C "$checkout" diff --quiet "$base_sha" "$sha" -- \
+    packages/paperclip-runner packages/paperclip-eval-kernel patches \
+    package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json; then
+    log "Building changed Runner inputs for $sha"
     wait_for_tsc || exit 1
     node scripts/agent-preflight.mjs --skip-rust-debug || exit 1
-    # A cached Runner dist can replace the tree without its native executable.
-    mkdir -p packages/paperclip-runner/dist/bin || exit 1
-    cp -p "$base/packages/paperclip-runner/dist/bin/paperclip-runnerd" \
-      packages/paperclip-runner/dist/bin/paperclip-runnerd || exit 1
-  fi
-  if ! git -C "$checkout" diff --quiet "$base_sha" "$sha" -- packages/paperclip-runner/runner; then
-    log "Building changed native Runner for $sha"
-    pnpm --filter @paperclipai/paperclip-runner build:binary || exit 1
+  else
+    (cd packages/paperclip-runner && node scripts/install-copilot-assets.mjs) || exit 1
   fi
 
+  log "Checking plugin SDK build for $sha"
+  wait_for_tsc || exit 1
+  node scripts/ensure-plugin-build-deps.mjs || exit 1
   if git -C "$checkout" diff --quiet "$base_sha" "$sha" -- ui packages/shared pnpm-lock.yaml pnpm-workspace.yaml patches package.json &&
      [[ -s "$base/ui/dist/index.html" ]]; then
     mkdir -p ui/dist || exit 1
@@ -52,16 +51,13 @@ prepare_release() (
     fi
   fi
 
-  log "Checking plugin SDK build for $sha"
-  wait_for_tsc || exit 1
-  node scripts/ensure-plugin-build-deps.mjs || exit 1
   test -s ui/dist/index.html || exit 1
   test -x packages/paperclip-runner/dist/bin/paperclip-runnerd || exit 1
   touch .deploy-ready
 )
 
 wait_for_tsc() {
-  local matches rc
+  local matches active rc
   while true; do
     matches=$(pgrep -fl tsc) || {
       rc=$?
@@ -69,19 +65,16 @@ wait_for_tsc() {
       return "$rc"
     }
     # pgrep -f also finds job prompts and scripts that mention the compiler.
-    if ! awk '$1 ~ /^[0-9]+$/ && (
-      $2 ~ /(^|\/)(_?tsc|tsgo)(\.(js|mjs|cjs))?$/ ||
-      $2 ~ /(^|\/)node$/
-    ) {
-      if ($2 !~ /(^|\/)node$/) found=1
-      else {
+    active=$(awk '$1 ~ /^[0-9]+$/ {
+      command=$2
+      if (command ~ /(^|\/)node$/) {
         i=3
         while (i <= NF && $i ~ /^-/) i++
-        if ($i ~ /(^|\/)(_?tsc|tsgo)(\.(js|mjs|cjs))?$/) found=1
+        command=$i
       }
-    } END { exit !found }' <<< "$matches"; then
-      return 0
-    fi
+      if (command ~ /(^|\/)(_?tsc|tsgo)(\.(js|mjs|cjs))?$/) print $1
+    }' <<< "$matches") || return 1
+    [[ -z "$active" ]] && return 0
     sleep 5
   done
 }
