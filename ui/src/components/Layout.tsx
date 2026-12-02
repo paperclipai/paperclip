@@ -13,6 +13,7 @@ import { ArrowLeft } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { Outlet, useLocation, useNavigate, useNavigationType, useParams } from "@/lib/router";
 import { Sidebar } from "./Sidebar";
+import { SidebarRail } from "./SidebarRail";
 import { CompanySettingsSidebar } from "./CompanySettingsSidebar";
 import { CompanySettingsNav } from "./access/CompanySettingsNav";
 import { AppsMobileNav, AppsSidebar, appsRouteHasMobileNav, useAppsDeveloperTabs } from "./AppsSidebar";
@@ -601,6 +602,12 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           <SidebarShell
             open={sidebarOpen}
             collapsed={railCollapsed}
+            rail={sidebarOpen && railCollapsed ? (
+              <>
+                <div className="flex min-h-0 flex-1"><SidebarRail /></div>
+                <SidebarAccountMenu deploymentMode={health?.deploymentMode} compact />
+              </>
+            ) : undefined}
             resizable
             storageKey={designSandbox ? "paperclip.design-proposals.sandbox.sidebar-width" : coordinatorWorkspaceEnabled ? "paperclip.coordinator.sidebar-width" : undefined}
           >
@@ -608,19 +615,14 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               <div className="flex flex-1 min-h-0">
                 {/* Collapsed, the rail stays and a contextual sidebar that
                     would replace it moves beside it instead. */}
-                {replacesPrimarySidebar && !railCollapsed ? (
-                  <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
+                {replacesPrimarySidebar ? (
+                  railCollapsed ? null : <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
                 ) : (
-                  <Sidebar>{sidebarSections}</Sidebar>
+                  <Sidebar expanded>{sidebarSections}</Sidebar>
                 )}
               </div>
-              {sidebarOpen && !railCollapsed ? (
-                <AnnouncementWell health={health} placement="sidebar" />
-              ) : null}
-              <SidebarAccountMenu
-                deploymentMode={health?.deploymentMode}
-                compact={railCollapsed}
-              />
+              <AnnouncementWell health={health} placement="sidebar" />
+              <SidebarAccountMenu deploymentMode={health?.deploymentMode} />
             </>}
           </SidebarShell>
         ) : null}
@@ -745,10 +747,8 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
         <div
           data-mobile-drawer="true"
           inert={!sidebarOpen}
-          className={cn(
-            "fixed inset-y-0 left-0 z-50 flex flex-col overflow-hidden bg-background pt-(--sz-safe-top) transition-transform duration-100 ease-out",
-            sidebarOpen ? "translate-x-0" : "-translate-x-full",
-          )}
+          data-sidebar-slid-out={!sidebarOpen || undefined}
+          className="fixed inset-y-0 left-0 z-50 flex flex-col overflow-hidden bg-background pt-(--sz-safe-top)"
         >
           {hasSecondarySidebar ? (
             <div

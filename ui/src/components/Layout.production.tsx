@@ -501,10 +501,10 @@ export function Layout() {
 
           {isMobile ? (
             <div
-              className={cn(
-                "fixed inset-y-0 left-0 z-50 flex flex-col overflow-hidden pt-(--sz-safe-top) transition-transform duration-100 ease-out",
-                sidebarOpen ? "translate-x-0" : "-translate-x-full",
-              )}
+              data-mobile-drawer="true"
+              inert={!sidebarOpen}
+              data-sidebar-slid-out={!sidebarOpen || undefined}
+              className="fixed inset-y-0 left-0 z-50 flex flex-col overflow-hidden pt-(--sz-safe-top)"
             >
               <div className="flex flex-1 min-h-0 overflow-hidden">
                 <div className="w-60 shrink-0 overflow-hidden">

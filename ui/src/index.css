@@ -532,6 +532,8 @@
   --motion-pane-reveal: var(--motion-duration-slow);
   --motion-ease-pane-reveal: var(--motion-ease-out-expo);
   --wallpaper-dither-fallback-opacity: 0.55;
+  --motion-sidebar-exit: 200ms;
+  --motion-ease-sidebar-exit: cubic-bezier(0.32, 0.72, 0, 1);
   --motion-pane-width-reset: 200ms;
   --motion-ease-pane-width-reset: ease-in-out;
   --motion-side-panel-tab: var(--motion-duration-fast);
@@ -1597,6 +1599,28 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 
 .dark [data-workspace-wallpaper="dither"] .workspace-wallpaper-fallback {
   mix-blend-mode: screen;
+}
+
+/* The sidebar spacer changes width immediately. Only the panel gets an
+   exit transition, so opening and the content reflow land in one frame. */
+/* Also disables the global reduced-motion fallback transition. */
+.sidebar-shell-panel,
+[data-mobile-drawer] {
+  transition-property: none;
+}
+
+[data-sidebar-slid-out] {
+  transform: translateX(-100%);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-sidebar-slid-out] {
+    transition: transform var(--motion-sidebar-exit) var(--motion-ease-sidebar-exit);
+  }
+}
+
+.sidebar-shell-panel[data-sidebar-slid-out] {
+  z-index: 30;
 }
 
 .sidebar-shell[data-width-resetting="true"],

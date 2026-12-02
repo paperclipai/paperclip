@@ -66,12 +66,12 @@ import { useSidebarRail } from "@/hooks/useSidebarRail";
 import { useSidebar } from "../context/SidebarContext";
 import { QUICK_ADD_KEYS, commandMenuKeys, navShortcutKeys } from "@/lib/nav-shortcuts";
 
-export function Sidebar({ children }: { children?: ReactNode }) {
+export function Sidebar({ children, expanded = false }: { children?: ReactNode; expanded?: boolean }) {
   const { enabled } = useCoordinatorWorkspaceEnabled();
   const { collapsed } = useSidebarRail();
   const { isMobile } = useSidebar();
   // Collapsed on desktop: the icon rail stands in for either sidebar.
-  if (collapsed && !isMobile) return <SidebarRail />;
+  if (!expanded && collapsed && !isMobile) return <SidebarRail />;
   return enabled ? <CoordinatorSidebar>{children}</CoordinatorSidebar> : <ClassicSidebar>{children}</ClassicSidebar>;
 }
 
