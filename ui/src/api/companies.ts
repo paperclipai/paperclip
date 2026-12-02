@@ -112,6 +112,8 @@ export const companiesApi = {
         | "interactionResolverGovernance"
         | "feedbackDataSharingEnabled"
         | "logoAssetId"
+        | "triggersPaused"
+        | "defaultReasoningEffort"
       >
     >,
   ) => api.patch<Company>(`/companies/${companyId}`, data),
