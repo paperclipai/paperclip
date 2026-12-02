@@ -16,6 +16,11 @@ import {
   updateIssueSchema,
   upsertIssueDocumentSchema,
   linkIssueApprovalSchema,
+  wikiCreateSchema,
+  wikiEditSchema,
+  wikiMoveSchema,
+  wikiQuerySchema,
+  wikiReferenceSchema,
 } from "@paperclipai/shared";
 import { PaperclipApiClient } from "./client.js";
 import { formatErrorResponse, formatTextResponse } from "./format.js";
@@ -268,7 +273,44 @@ async function getIssueWorkspaceRuntime(client: PaperclipApiClient, issueId: str
 }
 
 export function createToolDefinitions(client: PaperclipApiClient): ToolDefinition[] {
+  const wikiPath = (companyId?: string | null) => `/companies/${client.resolveCompanyId(companyId)}/wiki`;
   return [
+    makeTool(
+      "wiki_list",
+      "List company Wiki pages and their parent IDs. Read company knowledge before asking the board.",
+      z.object({ companyId: companyIdOptional }),
+      async ({ companyId }) => client.requestJson("GET", wikiPath(companyId)),
+    ),
+    makeTool(
+      "wiki_get",
+      "Read a company Wiki page by ID or slug, including its Markdown, keeper and latest revision ID.",
+      z.object({ companyId: companyIdOptional, page: wikiReferenceSchema }),
+      async ({ companyId, page }) => client.requestJson("GET", `${wikiPath(companyId)}/${encodeURIComponent(page)}`),
+    ),
+    makeTool(
+      "wiki_search",
+      "Search company Wiki titles and Markdown.",
+      z.object({ companyId: companyIdOptional, query: wikiQuerySchema }),
+      async ({ companyId, query }) => client.requestJson("GET", `${wikiPath(companyId)}?${new URLSearchParams({ q: query })}`),
+    ),
+    makeTool(
+      "wiki_write",
+      "Create, edit or move a Wiki page. For durable company knowledge, update the page you keep or ask its keeper.",
+      z.object({
+        companyId: companyIdOptional,
+        change: z.discriminatedUnion("action", [
+          z.object({ action: z.literal("create"), content: wikiCreateSchema }),
+          z.object({ action: z.literal("edit"), page: wikiReferenceSchema, content: wikiEditSchema }),
+          z.object({ action: z.literal("move"), page: wikiReferenceSchema, content: wikiMoveSchema }),
+        ]),
+      }),
+      async ({ companyId, change }) => {
+        const path = wikiPath(companyId);
+        if (change.action === "create") return client.requestJson("POST", path, { body: change.content });
+        const suffix = change.action === "move" ? "/move" : "";
+        return client.requestJson("PATCH", `${path}/${encodeURIComponent(change.page)}${suffix}`, { body: change.content });
+      },
+    ),
     makeTool(
       "connections_search",
       CONNECTIONS_SEARCH_TOOL_DESCRIPTION,

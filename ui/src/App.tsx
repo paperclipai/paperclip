@@ -97,6 +97,7 @@ const RoutineDetail = lazy(() => import("./pages/RoutineDetail").then((module) =
 const UserProfile = lazy(() => import("./pages/UserProfile").then((module) => ({ default: module.UserProfile })));
 const ExecutionWorkspaceDetail = lazy(() => import("./pages/ExecutionWorkspaceDetail").then((module) => ({ default: module.ExecutionWorkspaceDetail })));
 const Ideas = lazy(() => import("./pages/Ideas").then((module) => ({ default: module.Ideas })));
+const Wiki = lazy(() => import("./pages/Wiki").then((module) => ({ default: module.Wiki })));
 const Retros = lazy(() => import("./pages/Retros").then((module) => ({ default: module.Retros })));
 const Goals = lazy(() => import("./pages/Goals").then((module) => ({ default: module.Goals })));
 const Artifacts = lazy(() => import("./pages/Artifacts").then((module) => ({ default: module.Artifacts })));
@@ -415,6 +416,7 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       </Route>
       <Route path="ideas" element={<Ideas />} />
       <Route path="goals" element={<Goals />} />
+      <Route path="wiki/:page?" element={<Wiki />} />
       <Route path="retros" element={<Retros />} />
       <Route path="goals/:goalId" element={<GoalDetail />} />
       <Route path="artifacts" element={<Artifacts />} />

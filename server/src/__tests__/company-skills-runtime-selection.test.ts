@@ -67,6 +67,26 @@ describeDatabase("selected runtime skill reconciliation", () => {
     }
   }, 30_000);
 
+  it("delivers the bundled Codex Cloud skill only by default for Claude local runs", async () => {
+    const service = companySkillService(db);
+    const key = "paperclipai/paperclip/codex-cloud";
+    for (const adapterType of ["claude_local", "codex_local"]) {
+      const entries = await service.listRuntimeSkillEntries(companyId, {
+        selectionConfig: { paperclipSkillSync: { desiredSkills: [] } },
+        includeLegacy: true,
+        adapterType,
+        snapshotLatest: true,
+      });
+      const skill = entries.find(entry => entry.key === key);
+      if (adapterType === "claude_local") {
+        expect(skill).toMatchObject({ sourceStatus: "available", versionId: expect.any(String) });
+        await fs.access(path.join(skill!.source, "scripts", "codex-cloud.sh"));
+      } else {
+        expect(skill).toBeUndefined();
+      }
+    }
+  }, 30_000);
+
   it("reuses installed explicit selections without importing the company inventory again", async () => {
     const service = companySkillService(db);
     const initial = await service.listRuntimeSkillEntries(companyId, { includeLegacy:true, snapshotLatest:true });
