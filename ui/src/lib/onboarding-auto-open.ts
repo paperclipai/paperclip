@@ -1,4 +1,5 @@
 import type { Agent } from "@paperclipai/shared";
+import { firstAgentResumeStep } from "./onboarding-state";
 import { ONBOARDING_AGENT_STEP } from "./onboarding-route";
 
 /** Resume only the draft this browser saved, while no completed agent exists. */
@@ -14,7 +15,7 @@ export function dashboardOnboardingOptions(
     const draft = JSON.parse(rawDraft ?? "null");
     if (draft?.createdCompanyId !== companyId || draft.createdAgentId
       || !agents.some(agent => agent.id === draft.setupAgentId && agent.companyId === companyId)) return null;
-    return { companyId, initialStep: 4 };
+    return { companyId, initialStep: firstAgentResumeStep(draft) };
   } catch {
     return null;
   }

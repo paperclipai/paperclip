@@ -1,3 +1,9 @@
+/** A provisional agent already exists while its owner is still choosing a name. */
+export function firstAgentResumeStep(draft: Record<string, unknown>): 3 | 4 {
+  if (draft.step === 3 || typeof draft.agentName !== "string" || !draft.agentName.trim()) return 3;
+  return 4;
+}
+
 /**
  * localStorage is scoped per ORIGIN, not per account, so a browser that already
  * ran onboarding will happily hand a previous company's id to a brand new
@@ -27,7 +33,11 @@ export function restoreOnboardingState(
   const companyId = saved.createdCompanyId;
   if (typeof companyId !== "string" || companyId === "") return saved;
 
-  return companies.some((c) => c.id === companyId) ? saved : null;
+  if (!companies.some((c) => c.id === companyId)) return null;
+  if (saved.step === 4 && saved.setupAgentId && !saved.createdAgentId) {
+    saved.step = firstAgentResumeStep(saved);
+  }
+  return saved;
 }
 
 // Exported so tests write/read the exact key the component uses, instead of
