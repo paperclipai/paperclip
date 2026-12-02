@@ -161,7 +161,6 @@ function SidebarAgentItem({
       label={agent.name}
       iconNode={<AgentAvatar agent={agent} size={16} className="shrink-0 h-4 w-4"/>}
       active={isActive}
-      statusIndicator={<WorkStatusIndicator status={forAgent(agent)} />}
       labelClassName={showBuiltInLifecycle ? "min-w-(--sz-4_5rem) flex-initial" : undefined}
       className={cn(
         "min-w-0 flex-1",
@@ -179,9 +178,10 @@ function SidebarAgentItem({
           </span>
         ) : undefined
       }
-      liveAccessory={
-        agent.pauseReason === "budget" ? <BudgetSidebarMarker title="Agent paused by budget" /> : undefined
-      }
+      liveAccessory={<>
+        {agent.pauseReason === "budget" && <BudgetSidebarMarker title="Agent paused by budget" />}
+        <WorkStatusIndicator status={forAgent(agent)} />
+      </>}
     />
   );
 
