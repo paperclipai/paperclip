@@ -1,3 +1,4 @@
+import { ChatHistory } from "./ChatHistory";
 import { WorkspaceWallpaper } from "./wallpaper/WorkspaceWallpaper";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
 import { DesignSandboxSidebar } from "./DesignSandboxSidebar";
@@ -612,6 +613,7 @@ export function Layout() {
             </div>
           </div>
         </div>
+        {!isMobile && selectedCompanyId && <ChatHistory key={selectedCompanyId} />}
         {isMobile && <MobileBottomNav visible={mobileNavVisible} />}
         <CommandPalette />
         <BoardDialogs />

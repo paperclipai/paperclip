@@ -1,3 +1,4 @@
+import { ChatHistory } from "./ChatHistory";
 import { WorkspaceWallpaper } from "./wallpaper/WorkspaceWallpaper";
 import { CoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
 import { CoordinatorChatReferencesProvider } from "./coordinator/CoordinatorChatReferences";
@@ -736,6 +737,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           </div>
         </div>
       </div>
+      {!isMobile && selectedCompanyId && <ChatHistory key={selectedCompanyId} />}
       {isMobile && <MobileBottomNav visible={mobileNavVisible && !sidebarOpen} />}
       {isMobile && sidebarOpen && (
         <button

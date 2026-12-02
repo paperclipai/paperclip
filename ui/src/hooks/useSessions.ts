@@ -85,12 +85,10 @@ export function useSelectedSessionRef() {
   return match ? decodeURIComponent(match[1]!) : null;
 }
 
-export function useSessions() {
+export function useSessionRows() {
   const { selectedCompanyId: companyId } = useCompany();
   const session = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
   const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
-  const url = useSessionsUrlState();
-  const pins = usePinnedNavigation(userId);
   const active = useQuery({
     queryKey: sessionsQueryKey(companyId ?? "", false),
     queryFn: () => fetchSessions(companyId!, false),
@@ -101,6 +99,13 @@ export function useSessions() {
     queryFn: () => fetchSessions(companyId!, true),
     enabled: !!companyId && session.isSuccess,
   });
+  return { companyId, userId, session, active, archived };
+}
+
+export function useSessions() {
+  const { companyId, userId, session, active, archived } = useSessionRows();
+  const url = useSessionsUrlState();
+  const pins = usePinnedNavigation(userId);
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId!),
     queryFn: () => agentsApi.list(companyId!),
