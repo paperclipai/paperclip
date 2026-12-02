@@ -603,6 +603,18 @@ or cancelled result must retire that session and collect its managed files befor
 heartbeat stops the reusable sandbox. A later retry can resume the same sandbox
 without inheriting the stopped provider transport.
 
+A stopped run keeps the task's existing session link, because only an accepted
+result moves that link. A task's first run has no link yet, so
+`publishStoppedNativeSession` saves one after its environment lease is released.
+It does so only for an acknowledged Stop whose turn ended with no request or
+background work waiting, whose controller journal is settled, and whose provider
+reports that the task stopped and kept its session state. A newer run, a reset,
+a conversation or any missing evidence leaves the task without a link, and the
+next run starts a new session. The outcome is logged as `stopped run's task
+session`. If the provider later confirms that the retained state is
+gone, the next run retires the stopped run's controller state and starts a new
+session.
+
 A rejected warm-session close retains its owner, even when no managed instruction
 copy exists. Idle expiry, failed-turn release, and restart must not report that
 owner as quiet or launch a replacement over it. The next retirement attempt uses

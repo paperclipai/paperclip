@@ -20083,6 +20083,9 @@ describe("runnerd provider runtime wiring", () => {
     "stopped-availability-omitted",
     "stop-unconfirmed",
     "stopped-lease-unreleased",
+    "run-stopped-state-unavailable",
+    "run-stopped-unacknowledged",
+    "run-stopped-other-failure",
   ] as const)(
     "handles unconfirmed plugin checkpoint status on replacement lease: %s",
     async mode => {
@@ -20112,16 +20115,27 @@ describe("runnerd provider runtime wiring", () => {
       const ordinarySelect = db.select.bind(db);
       const { currentNativeControllerIdentity } = await import("./native-restart-recovery.js");
       const controller = await currentNativeControllerIdentity();
+      const runStopped = mode.startsWith("run-stopped");
       const committedPrior = {
         run: {
           id: first.binding.runId, companyId: first.binding.companyId, agentId: first.binding.agentId,
-          nativeIssueId: first.binding.issueId, runtimeMode: "native", status: "succeeded",
+          nativeIssueId: first.binding.issueId, runtimeMode: "native", status: runStopped ? "cancelled" : "succeeded",
+          resultJson: runStopped ? { nativeCancellation: {
+            schema: "paperclip.native-cancellation.v1", runId: first.binding.runId, companyId: first.binding.companyId,
+            issueId: first.binding.issueId, scope: "run", reasonCode: "cancellation_run_only", dispatched: true,
+            dispatchState: mode === "run-stopped-unacknowledged" ? "requested" : "acknowledged",
+            intentAuditId: "intent", acknowledgementAuditId: "acknowledgement",
+          } } : null,
           runnerProfileJson: { nativeExecutionInput: first },
           processPid: null, processGroupId: null, processStartedAt: null,
         },
         owner: {
           runId: first.binding.runId, companyId: first.binding.companyId, issueId: first.binding.issueId,
-          phase: "committed", resultId: "result-1", leaseOwner: null, recoveryState: null,
+          ...(runStopped
+            ? { phase: "terminal_failure", resultId: null,
+                failureCode: mode === "run-stopped-other-failure" ? "provider_failed" : "native_retry_cancelled" }
+            : { phase: "committed", resultId: "result-1", failureCode: null }),
+          leaseOwner: null, recoveryState: null,
           controllerPid: controller.pid, controllerProcessStartedAt: controller.processStartedAt,
           controllerBootId: controller.bootId,
         },
@@ -20150,7 +20164,7 @@ describe("runnerd provider runtime wiring", () => {
       };
       db.select = ((fields?: Record<string, unknown>) => {
         if (fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson) {
-          return priorNativeRunDb(first, "succeeded").select(fields as never);
+          return priorNativeRunDb(first, committedPrior.run.status).select(fields as never);
         }
         if (fields && "run" in fields && "owner" in fields) {
           return {
@@ -20202,10 +20216,14 @@ describe("runnerd provider runtime wiring", () => {
             sandboxLeaseAcquisition: { outcome: "replacement", providerLeaseId: "replacement-task" },
           } as never,
         };
-        if (mode === "stopped-state-unavailable") {
+        if (mode === "stopped-state-unavailable" || mode === "run-stopped-state-unavailable") {
           await expect(createRunnerdBackend(launch)).resolves.toBeDefined();
           expect(state.createBackend).toHaveBeenCalledOnce();
           expect(existsSync(join(scoped, "continuity-breaks"))).toBe(true);
+        } else if (runStopped) {
+          await expect(createRunnerdBackend(launch)).rejects.toThrow("retirement_refused=owner_terminal_failure");
+          expect(state.createBackend).not.toHaveBeenCalled();
+          expect(existsSync(join(scoped, "continuity-breaks"))).toBe(false);
         } else if (mode === "stopped-lease-unreleased") {
           await expect(createRunnerdBackend(launch)).rejects.toThrow("retirement_refused=prior_lease_active");
           expect(state.createBackend).not.toHaveBeenCalled();
