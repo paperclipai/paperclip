@@ -12,15 +12,16 @@ vi.mock("../../sentry.js", () => ({
   captureRunFailure: mockCaptureRunFailure,
 }));
 
-import { environmentResumeErrorData, JsonRpcCallError } from "@paperclipai/plugin-sdk";
+import { environmentResumeErrorData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, PluginWorkspaceOperationError, workspaceOperationErrorData } from "@paperclipai/plugin-sdk";
 import { reportRunFailure } from "../run-failure-report.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE, ReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
+import { WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
 
 const testDatabaseUrl = process.env.PAPERCLIP_TEST_DATABASE_URL;
 const embeddedPostgresSupport = testDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
-describeEmbeddedPostgres("reportRunFailure sandbox resume provider outages", () => {
+describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let companyId!: string;
@@ -127,5 +128,56 @@ describeEmbeddedPostgres("reportRunFailure sandbox resume provider outages", () 
     await reportRunFailure(db, run, { phase: "setup", error: providerOutage(), ...(sandboxResumeRetry ? { sandboxResumeRetry } : {}) });
     expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
     expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
+  });
+
+  // The workspace provider answered `storage_pending` before any workspace
+  // effect. Only the closed reason crosses JSON-RPC; provider text never does.
+  const storagePending = () => workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+    message: "private provider text", data: workspaceOperationErrorData(new PluginWorkspaceOperationError("storage_pending")) }));
+
+  function storagePendingRun(
+    overrides: Partial<typeof heartbeatRuns.$inferSelect> = {},
+  ): typeof heartbeatRuns.$inferSelect {
+    return {
+      id: randomUUID(),
+      companyId,
+      agentId,
+      status: "failed",
+      error: "Project storage is still being prepared; retry the same workspace shortly",
+      errorCode: WORKSPACE_STORAGE_PENDING_CODE,
+      runtimeMode: "legacy",
+      executionStage: "preparing",
+      nativeIssueId: null,
+      contextSnapshot: null,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        workspaceProviderFailure: { kind: "provider", reason: "storage_pending", retryable: true } },
+      ...overrides,
+    } as unknown as typeof heartbeatRuns.$inferSelect;
+  }
+
+  it("keeps pending project storage local until its retry decision, and after a scheduled retry", async () => {
+    const run = storagePendingRun();
+    const error = storagePending();
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStoragePendingRetry: "pending" });
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStoragePendingRetry: "scheduled" });
+    // The setup path reports once more with its decision, so a pending write stays local in every mode.
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "all");
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStoragePendingRetry: "pending" });
+    expect(mockCaptureRunFailure).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no retry was scheduled", {}, "not_scheduled", "unexpected"],
+    ["the decision is unknown", {}, undefined, "unexpected"],
+    ["every run failure is reported", {}, "scheduled", "all"],
+    ["the run failed for another reason", { errorCode: "setup_failed" }, "scheduled", "unexpected"],
+  ] as const)("reports pending project storage when %s", async (_label, overrides, workspaceStoragePendingRetry, mode) => {
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", mode);
+    const run = storagePendingRun(overrides);
+    await reportRunFailure(db, run, { phase: "setup", error: storagePending(),
+      ...(workspaceStoragePendingRetry ? { workspaceStoragePendingRetry } : {}) });
+    expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
+    expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
+    expect(JSON.stringify(mockCaptureRunFailure.mock.calls[0]![0])).not.toContain("private provider text");
   });
 });

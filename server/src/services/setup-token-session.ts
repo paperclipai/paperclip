@@ -393,7 +393,7 @@ export const DEFAULT_SETUP_TOKEN_SESSION_CAPS: SetupTokenSessionCaps = {
 };
 
 /** The default host timeout for one login session. */
-export const DEFAULT_SETUP_TOKEN_SESSION_TTL_MS = 5 * 60_000;
+export const DEFAULT_SETUP_TOKEN_SESSION_TTL_MS = 15 * 60_000;
 
 /**
  * The default retention window for a completed token. The service releases the

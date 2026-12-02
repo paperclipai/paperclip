@@ -72,6 +72,11 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
         await notifyChatInboundWakeNotices(tx, { companyId });
         await notifyBudgetResumeAgentReady(tx, agentId);
         await readmitAgentContinuations(tx, { companyId, agentId });
+        await notifyDeliveryWork(
+          tx,
+          DELIVERY_QUEUES.managedChannelPools,
+          JSON.stringify({ companyId, agentId }),
+        );
       }
     },
     reportFailure(context, error) {
@@ -110,6 +115,13 @@ export function initializeImportedAgentConfigurationInTransaction(tx: Db, public
 export function requestAgentHireInTransaction(tx: Db, publications: ActivityPublication[],
   ...args: Parameters<ReturnType<typeof createAgentLifecycle>["requestHire"]>) {
   return lifecycle.requestAgentHireInTransaction(tx, createAgentLifecycleEffects(), publications, ...args);
+}
+
+export function createHeadlessAgentInTransaction(
+  tx: Db,
+  input: Parameters<typeof lifecycle.createHeadlessAgentInTransaction>[2],
+) {
+  return lifecycle.createHeadlessAgentInTransaction(tx, createAgentLifecycleEffects(), input);
 }
 
 function trackedDriver(driver: lifecycle.LifecycleDriver): lifecycle.LifecycleDriver {
