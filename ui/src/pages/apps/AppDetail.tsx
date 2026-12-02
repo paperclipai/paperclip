@@ -37,6 +37,7 @@ import { accessApi } from "@/api/access";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
 import { installStateFrom, type InstallState } from "@/lib/tool-installs";
 import { useAuthorizationWindow } from "@/hooks/useAuthorizationWindow";
+import { useDedicatedIdentityAgents } from "@/hooks/useDedicatedIdentityAgents";
 import { useGoogleWorkspaceServiceGate } from "@/features/connections/GoogleWorkspaceServices";
 import { connectionRemovalToast } from "@/features/connections/googleAccessRemoval";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -329,10 +330,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const access = permissionDraft?.access ?? savedAccess;
   const managesRemoteMcpAccess = isRemoteMcpConnectorMethod(connection?.config?.sourceTemplateKey, connection?.config?.connectionMethodKey);
   const agents = agentsQuery.data ?? [];
-  const identityAgents = useMemo(() => {
-    const served = new Set(grantsQuery.data?.dedicatedAgentIds ?? []);
-    return (agentsQuery.data ?? []).filter((agent) => served.has(agent.id) && agent.status !== "terminated");
-  }, [agentsQuery.data, grantsQuery.data?.dedicatedAgentIds]);
+  const identityAgents = useDedicatedIdentityAgents(agentsQuery.data, grantsQuery.data?.dedicatedAgentIds);
   const disconnectRemote = useMutation({
     mutationFn: () => toolsApi.archiveConnection(connectionId),
     onSuccess: (removed) => {
