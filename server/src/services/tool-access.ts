@@ -3129,7 +3129,12 @@ export function toolAccessService(
         // later fails: another retry may already be using the committed grant.
         personalPublicSetupEstablished = true;
       }
-      const restoreDraftDefaults = Boolean(revivedConnectionPrevious);
+      // A saved setup draft has no access selection to restore. Manufacturing
+      // defaults here would bind it to the whole company before finish, which
+      // must then authorize every agent just to save the chosen audience.
+      const restoreDraftDefaults = Boolean(
+        revivedConnectionPrevious && revivedConnectionPrevious.status !== "draft",
+      );
       const refreshOptions = {
         enableAllByDefault: restoreDraftDefaults && !remoteMcpConnector,
         restoreDraftDefaults,
