@@ -48,6 +48,34 @@ export async function agentPickedConnectionIds(
   ]);
 }
 
+export async function dedicatedIdentityAgentIds(
+  db: Pick<Db, "select">,
+  connection: { id: string; companyId: string; credentialPolicy: string },
+  grants: Array<Pick<ConnectionGrant, "kind" | "status" | "subjectAgentId">>,
+): Promise<string[]> {
+  if (connection.credentialPolicy !== "per_agent") return [];
+  const signedIn = grants.filter((grant) => grant.kind === "agent" && grant.status === "active" && grant.subjectAgentId)
+    .map((grant) => grant.subjectAgentId!);
+  if (signedIn.length === 0) return [];
+  const [installs, bindings] = await Promise.all([
+    db.select({ agentId: toolConnectionInstalls.targetId }).from(toolConnectionInstalls).where(and(
+      eq(toolConnectionInstalls.companyId, connection.companyId),
+      eq(toolConnectionInstalls.connectionId, connection.id),
+      eq(toolConnectionInstalls.targetType, "agent"),
+    )),
+    db.select({ agentId: toolProfileBindings.targetId }).from(toolProfileBindings)
+      .innerJoin(toolProfiles, eq(toolProfiles.id, toolProfileBindings.profileId))
+      .where(and(
+        eq(toolProfileBindings.companyId, connection.companyId),
+        eq(toolProfiles.companyId, connection.companyId),
+        eq(toolProfiles.status, "active"),
+        eq(toolProfiles.profileKey, `${APP_PROFILE_PREFIX}${connection.id}`),
+        eq(toolProfileBindings.targetType, "agent"),
+      )),
+  ]);
+  return [...new Set([...signedIn, ...installs.map((row) => row.agentId), ...bindings.map((row) => row.agentId)])];
+}
+
 export async function agentGrantScope(
   db: Pick<Db, "select">,
   connection: { id: string; companyId: string },

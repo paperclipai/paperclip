@@ -566,8 +566,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       const input = await seed();
       const personal = await grant(input, "A");
       const robot = await grant(input, "robot", true);
-      const [installed, bound, unpicked] = [randomUUID(), randomUUID(), randomUUID()];
-      await db.insert(agents).values([installed, bound, unpicked].map((id) => ({
+      const [installed, bound, unpicked, former] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+      await db.insert(agents).values([installed, bound, unpicked, former].map((id) => ({
         id, companyId: input.companyId, name: id, role: "engineer", adapterType: "codex_local",
       })));
       await db.insert(toolConnectionInstalls).values([installed, bound, unpicked].map((targetId) => ({
@@ -581,6 +581,12 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       }).returning();
       await db.insert(toolProfileBindings).values({
         companyId: input.companyId, profileId: profile!.id, targetType: "agent", targetId: bound,
+      });
+      const [robotGrant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, robot.id));
+      await db.insert(connectionGrants).values({
+        companyId: input.companyId, connectionId: robot.connectionId, kind: "agent", subjectAgentId: former,
+        status: "revoked", credentialSecretRefs: robotGrant!.credentialSecretRefs,
+        providerTenant: { ...robotGrant!.providerTenant, github: { ...robotGrant!.providerTenant!.github!, userId: "former-robot", login: "former-robot" } },
       });
       for (const agentId of [installed, bound]) {
         expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId, responsibleUserId: "A" }))

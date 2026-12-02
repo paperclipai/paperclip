@@ -108,6 +108,7 @@ import { trustedBoardMutationOrigin } from "../middleware/board-mutation-guard.j
 import { connectionIntentService } from "../services/connection-intents.js";
 import { redactRemoteUrlCredential } from "../services/remote-url-credentials.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
+import { dedicatedIdentityAgentIds } from "../services/tool-access/connections/agent-grant.js";
 import type { heartbeatService } from "../services/heartbeat.js";
 
 const COMPANY_INSTALL_DENIAL_REASON =
@@ -2067,6 +2068,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       members: capabilities.canConfigure
         ? await svc.listConnectionAudienceMembers(connection.companyId)
         : [],
+      dedicatedAgentIds: await dedicatedIdentityAgentIds(db, connection, listed.grants),
     });
   });
 

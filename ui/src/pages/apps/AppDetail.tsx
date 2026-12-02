@@ -330,10 +330,9 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const managesRemoteMcpAccess = isRemoteMcpConnectorMethod(connection?.config?.sourceTemplateKey, connection?.config?.connectionMethodKey);
   const agents = agentsQuery.data ?? [];
   const identityAgents = useMemo(() => {
-    if (connection?.credentialPolicy !== "per_agent" || savedAccess.mode !== "specific") return [];
-    const picked = new Set([...savedAccess.agentIds, ...install.agentIds]);
-    return (agentsQuery.data ?? []).filter((agent) => picked.has(agent.id) && agent.status !== "terminated");
-  }, [agentsQuery.data, connection?.credentialPolicy, install.agentIds, savedAccess]);
+    const served = new Set(grantsQuery.data?.dedicatedAgentIds ?? []);
+    return (agentsQuery.data ?? []).filter((agent) => served.has(agent.id) && agent.status !== "terminated");
+  }, [agentsQuery.data, grantsQuery.data?.dedicatedAgentIds]);
   const disconnectRemote = useMutation({
     mutationFn: () => toolsApi.archiveConnection(connectionId),
     onSuccess: (removed) => {

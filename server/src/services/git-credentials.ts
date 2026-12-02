@@ -418,9 +418,13 @@ export async function resolveManagedGitHubIdentitySelection(
   const ownDedicated = context.agentId
     ? grants.filter((grant) => grant.kind === "agent" && grant.subjectAgentId === context.agentId)
     : [];
-  const dedicated = ownDedicated.length > 0 || !context.agentId
-    ? ownDedicated
+  const sharedDedicated = ownDedicated.length > 0 || !context.agentId
+    ? []
     : grants.filter((grant) => grant.kind === "agent" && pickedConnectionIds.has(grant.connectionId));
+  const liveSharedDedicated = sharedDedicated.filter((grant) => grant.status === "active");
+  const dedicated = ownDedicated.length > 0
+    ? ownDedicated
+    : liveSharedDedicated.length > 0 ? liveSharedDedicated : sharedDedicated;
   // Connections are already restricted above to the owner-selected install
   // targets. Within that consent boundary the server-resolved responsible user
   // is authoritative; standing delegation is only an ownerless-run fallback.

@@ -13,7 +13,11 @@ import {
   toolProfiles,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { agentGrantPreference, agentGrantScope } from "../services/tool-access/connections/agent-grant.js";
+import {
+  agentGrantPreference,
+  agentGrantScope,
+  dedicatedIdentityAgentIds,
+} from "../services/tool-access/connections/agent-grant.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -86,6 +90,16 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await grantFor(input, input.installed, false)).toBe(input.active.id);
     expect(await grantFor(input, input.former, false)).toBe(input.revoked.id);
     expect(await grantFor(input, input.former)).toBeNull();
+  });
+
+  it("lists every agent that the dedicated account serves", async () => {
+    const input = await seed();
+    const connection = { id: input.connectionId, companyId: input.companyId, credentialPolicy: "per_agent" };
+    const grants = await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, input.connectionId));
+    expect(new Set(await dedicatedIdentityAgentIds(db, connection, grants)))
+      .toEqual(new Set([input.owner, input.installed, input.bound]));
+    expect(await dedicatedIdentityAgentIds(db, { ...connection, credentialPolicy: "per_user" }, grants)).toEqual([]);
+    expect(await dedicatedIdentityAgentIds(db, connection, grants.filter((grant) => grant.status !== "active"))).toEqual([]);
   });
 
   it("stops serving an agent once its access profile is no longer active", async () => {
