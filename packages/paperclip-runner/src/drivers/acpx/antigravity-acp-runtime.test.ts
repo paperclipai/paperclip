@@ -529,7 +529,7 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
   }, 15_000);
 
   it("passes AcpxRuntimeHost admission and resume for ordinary turns without a provider mode", async () => {
-    const { root, cwd, openOptions } = await makeFixture("ok");
+    const { root, cwd, logFile, openOptions } = await makeFixture("ok");
     const runtimeDirectory = join(root, "runtime");
     const { mkdir } = await import("node:fs/promises");
     await mkdir(runtimeDirectory, { recursive: true });
@@ -538,6 +538,7 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       verifyInstallation: async () => ({
         commandDigest: QUALIFIED_ACPX_PROFILES.antigravity.commandDigest,
         agentServerPackageJsonPath: null,
+        agentRuntimePackageJsonPath: null,
         openCommand: async () => baseCommand,
       }),
       openRuntime: (opts: AcpxRuntimePortOpenOptions) =>
@@ -575,6 +576,18 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     } finally {
       await resumed.close({ reason: "resumed turn done" });
     }
+
+    const rpcLog = (await readFile(logFile, "utf8"))
+      .trim()
+      .split("\n")
+      .map(line => JSON.parse(line) as { method?: string; params?: { sessionId?: string } });
+    expect(rpcLog.filter(entry => entry.method === "session/new")).toHaveLength(1);
+    expect(rpcLog.filter(entry => entry.method === "session/resume")).toEqual([
+      expect.objectContaining({
+        method: "session/resume",
+        params: expect.objectContaining({ sessionId: "sess-ordinary-1" }),
+      }),
+    ]);
   });
 
   it("rejects non-empty provider mode passed directly to openAntigravityAcpRuntime", async () => {
