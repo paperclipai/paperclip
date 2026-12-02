@@ -45,6 +45,24 @@ export async function sharedAgentGrantIds(
   return new Map(rows.map((row) => [row.grantId, row.connectionId]));
 }
 
+export async function reauthorizeAgentGrant(
+  tx: Pick<Db, "delete">,
+  grant: Pick<ConnectionGrant, "id" | "companyId" | "kind" | "createdByUserId" | "providerTenant">,
+  next: { authorizingUserId: string | null; externalId?: string | null },
+): Promise<{ createdByUserId?: string }> {
+  if (grant.kind !== "agent") return {};
+  const previousExternalId = grant.providerTenant?.externalId ?? null;
+  const accountChanged = Boolean(next.externalId && previousExternalId && next.externalId !== previousExternalId);
+  const authorizerChanged = Boolean(next.authorizingUserId && next.authorizingUserId !== grant.createdByUserId);
+  if (accountChanged || authorizerChanged) {
+    await tx.delete(connectionGrantDelegations).where(and(
+      eq(connectionGrantDelegations.companyId, grant.companyId),
+      eq(connectionGrantDelegations.grantId, grant.id),
+    ));
+  }
+  return next.authorizingUserId ? { createdByUserId: next.authorizingUserId } : {};
+}
+
 export function dedicatedIdentityAgentIds(
   connection: { credentialPolicy: string },
   grants: Array<Pick<ConnectionGrant, "kind" | "status" | "subjectAgentId"> & { delegations?: Array<{ agentId: string }> }>,
@@ -93,10 +111,14 @@ export function createAgentGrantStore(db: Db) {
         );
       }
       const previous = grants.find((grant) => grant.subjectAgentId === input.subjectAgentId) ?? null;
+      const authorizer = previous
+        ? await reauthorizeAgentGrant(tx, previous, { authorizingUserId: connectionActorUserId(input.actor) })
+        : {};
       const [current] = previous
         ? await tx
             .update(connectionGrants)
             .set({
+              ...authorizer,
               credentialSecretRefs: input.credentialSecretRefs,
               status: "active",
               revokedAt: null,

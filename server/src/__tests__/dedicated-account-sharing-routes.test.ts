@@ -10,11 +10,13 @@ import {
   connectionGrantDelegations,
   connectionGrants,
   createDb,
+  principalPermissionGrants,
   toolApplications,
   toolConnections,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
+import { createAgentGrantStore } from "../services/tool-access/connections/agent-grant.js";
 import { errorHandler } from "../middleware/index.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -44,6 +46,10 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(companyMemberships).values(Object.entries(roles).map(([userId, membershipRole]) => ({
       companyId, principalType: "user", principalId: `${companyId}-${userId}`, status: "active", membershipRole,
     })));
+    await db.insert(principalPermissionGrants).values({
+      companyId, principalType: "user", principalId: `${companyId}-operator`, permissionKey: "tools:manage_connections",
+      scope: null, grantedByUserId: `${companyId}-admin`,
+    });
     await db.insert(agents).values([subject, shared].map((id) => ({
       id, companyId, name: id, role: "engineer", adapterType: "codex_local",
     })));
@@ -90,6 +96,8 @@ const support = await getEmbeddedPostgresTestSupport();
       const refused = await share(input, user, [input.shared]);
       expect(refused.status).toBe(403);
     }
+    expect((await share(input, "operator", [input.shared])).body.error)
+      .toBe("Only the person who connected this account or a company admin can share it with other agents");
     expect(await sharedWith(input.grantId)).toEqual([]);
 
     const byConnector = await share(input, "connector", [input.shared]);
@@ -111,5 +119,25 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(forConnector.body.canShareDedicatedIdentity).toBe(true);
     const forOperator = await request(app(input.companyId, "operator")).get(`/api/tool-connections/${input.connectionId}/grants`);
     expect(forOperator.body.canShareDedicatedIdentity).toBe(false);
+  });
+
+  it("moves share authority to the person who reconnects the account and clears the old shares", async () => {
+    const input = await seed();
+    await share(input, "connector", [input.shared]);
+    const store = createAgentGrantStore(db);
+    await store.upsertConnectAgentGrant({
+      companyId: input.companyId, connectionId: input.connectionId, subjectAgentId: input.subject,
+      credentialSecretRefs: [], actor: { actorType: "user", actorId: `${input.companyId}-connector` },
+    });
+    expect(await sharedWith(input.grantId)).toEqual([input.shared]);
+
+    await store.upsertConnectAgentGrant({
+      companyId: input.companyId, connectionId: input.connectionId, subjectAgentId: input.subject,
+      credentialSecretRefs: [], actor: { actorType: "user", actorId: `${input.companyId}-operator` },
+    });
+    expect(await sharedWith(input.grantId)).toEqual([]);
+    expect((await share(input, "connector", [input.shared])).status).toBe(403);
+    expect((await share(input, "operator", [input.shared])).status).toBe(200);
+    expect(await sharedWith(input.grantId)).toEqual([input.shared]);
   });
 });

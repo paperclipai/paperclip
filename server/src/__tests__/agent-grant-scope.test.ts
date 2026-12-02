@@ -20,6 +20,7 @@ import {
   agentGrantScope,
   createAgentGrantStore,
   dedicatedIdentityAgentIds,
+  reauthorizeAgentGrant,
 } from "../services/tool-access/connections/agent-grant.js";
 import { toolAccessService } from "../services/tool-access.js";
 
@@ -114,6 +115,22 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(shares.map((row) => row.agentId)).toEqual([input.shared]);
     expect(await grantFor(input, input.shared)).toBeNull();
     expect(await grantFor(input, input.shared, false)).toBe(input.active.id);
+  });
+
+  it("clears the share list when a reconnect brings a different account or a different authorizer", async () => {
+    const input = await seed();
+    const shares = () => db.select().from(connectionGrantDelegations).where(eq(connectionGrantDelegations.grantId, input.active.id));
+    const grant = { ...input.active, providerTenant: { externalId: "github-1" } };
+    expect(await reauthorizeAgentGrant(db, grant, { authorizingUserId: "user-owner", externalId: "github-1" }))
+      .toEqual({ createdByUserId: "user-owner" });
+    expect(await shares()).toHaveLength(1);
+    expect(await reauthorizeAgentGrant(db, grant, { authorizingUserId: "user-owner", externalId: "github-2" }))
+      .toEqual({ createdByUserId: "user-owner" });
+    expect(await shares()).toHaveLength(0);
+    await db.insert(connectionGrantDelegations).values({ companyId: input.companyId, grantId: input.active.id, agentId: input.shared, createdByUserId: "user-owner" });
+    expect(await reauthorizeAgentGrant(db, grant, { authorizingUserId: "user-other" })).toEqual({ createdByUserId: "user-other" });
+    expect(await shares()).toHaveLength(0);
+    expect(await reauthorizeAgentGrant(db, { ...grant, kind: "user" }, { authorizingUserId: "user-other" })).toEqual({});
   });
 
   it("replaces the share list with active agents of the company and records an audit event", async () => {
