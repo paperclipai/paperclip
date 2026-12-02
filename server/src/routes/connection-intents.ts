@@ -1,3 +1,4 @@
+import { satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
 import { Router, type Request } from "express";
 import type { Db } from "@paperclipai/db";
@@ -181,7 +182,10 @@ export function connectionIntentBoardRoutes(db: Db, heartbeat: Heartbeat) {
   }
 
   router.get("/connection-intents/:interactionId/setup-options", async (req, res) => {
-    const { loaded } = await addressedIntent(req);
+    const { loaded, userId } = await addressedIntent(req);
+    if (loaded.interaction.status === "pending" && loaded.interaction.payload.purpose === "ai") {
+      await satisfiedConnectionIntentService(db).sweepPending({ companyId: loaded.issue.companyId, userId, interactionId: loaded.interaction.id });
+    }
     res.json(await service.setupOptions(req.params.interactionId as string, {
       canManageOrganizationGrant: await canManageCompanyConnections(req, loaded.issue.companyId),
     }));
