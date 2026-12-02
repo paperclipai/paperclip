@@ -67,5 +67,9 @@ export const DashboardDesktop: Story = {
   play: async () => {
     const page = within(document.body);
     await expect(await page.findByText("Total Agents")).toBeVisible();
+    await expect(page.getByRole("link", { name: /Tasks In Progress/ })).toHaveAttribute(
+      "href",
+      "/PAP/issues?view=all&status=in_progress",
+    );
   },
 };
