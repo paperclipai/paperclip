@@ -4526,6 +4526,47 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     expect(child.blockedBy).toEqual([]);
   });
 
+  it("marks a hidden task in relation summaries, so a list can leave it out", async () => {
+    const companyId = randomUUID();
+    await seedIssueCompany(db, companyId);
+
+    const blockerId = randomUUID();
+    const visibleId = randomUUID();
+    const hiddenId = randomUUID();
+    await db.insert(issues).values([
+      { id: blockerId, companyId, identifier: "PAP-1", title: "Blocker", status: "blocked", priority: "medium" },
+      { id: visibleId, companyId, identifier: "PAP-2", title: "Visible", status: "todo", priority: "medium" },
+      { id: hiddenId, companyId, identifier: "PAP-3", title: "Hidden", status: "todo", priority: "medium", hiddenAt: new Date() },
+    ]);
+    await svc.update(visibleId, { blockedByIssueIds: [blockerId] });
+    await svc.update(hiddenId, { blockedByIssueIds: [blockerId] });
+
+    const { blocks } = await svc.getRelationSummaries(blockerId);
+
+    expect(blocks.find((relation) => relation.id === hiddenId)?.hidden).toBe(true);
+    expect(blocks.find((relation) => relation.id === visibleId)).not.toHaveProperty("hidden");
+  });
+
+  it("includes each related task's creation date, so a list can keep the card's order", async () => {
+    const companyId = randomUUID();
+    await seedIssueCompany(db, companyId);
+
+    const blockerId = randomUUID();
+    const dependentId = randomUUID();
+    const createdAt = new Date("2026-01-05T09:00:00.000Z");
+    await db.insert(issues).values([
+      { id: blockerId, companyId, identifier: "PAP-1", title: "Blocker", status: "blocked", priority: "medium" },
+      { id: dependentId, companyId, identifier: "PAP-2", title: "Dependent", status: "todo", priority: "medium", createdAt },
+    ]);
+    await svc.update(dependentId, { blockedByIssueIds: [blockerId] });
+
+    const { blocks } = await svc.getRelationSummaries(blockerId);
+    const { blockedBy } = await svc.getRelationSummaries(dependentId);
+
+    expect(blocks.find((relation) => relation.id === dependentId)?.createdAt).toEqual(createdAt);
+    expect(blockedBy.find((relation) => relation.id === blockerId)?.createdAt).toBeInstanceOf(Date);
+  });
+
   it("adds terminal blockers to immediate blocked-by summaries", async () => {
     const companyId = randomUUID();
     await seedIssueCompany(db, companyId);

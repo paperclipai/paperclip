@@ -158,6 +158,7 @@
       "priority": "medium",
       "assigneeAgentId": null,
       "assigneeUserId": null,
+      "createdAt": "<time>",
       "scheduledRetry": null,
       "activeRecoveryAction": null
     }
