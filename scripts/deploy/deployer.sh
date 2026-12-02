@@ -37,7 +37,11 @@ drain_api() {
 }
 
 find_listener() {
-  lsof -nP -t -iTCP:3200 -sTCP:LISTEN | sort -u
+  local pids status=0
+  # lsof returns 1 when the port has no listener during an ordinary restart.
+  pids=$(lsof -nP -t -iTCP:3200 -sTCP:LISTEN) || status=$?
+  if (( status > 1 )); then return "$status"; fi
+  if [[ -n "$pids" ]]; then sort -u <<< "$pids"; fi
 }
 
 release_drain() {
