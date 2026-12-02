@@ -337,6 +337,12 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
             ? { actorType: "user", actorId: grant.subjectUserId }
             : input.actor;
         const grantOauth = oauthGrantConfig(grant);
+        const oauthTokenRefKey = (refs: ToolCredentialSecretRef[]) => refs
+          .filter((ref) => ref.configPath === "oauth.access_token" || ref.configPath === "oauth.refresh_token")
+          .map((ref) => `${ref.configPath}:${ref.secretId}:${ref.versionSelector ?? "latest"}`)
+          .sort()
+          .join(",");
+        const startingTokenRefs = oauthTokenRefKey(grant.credentialSecretRefs);
         let token: Awaited<ReturnType<typeof exchangeOAuthToken>>;
         try {
           if (machineSignIn) {
@@ -385,7 +391,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
               const [current] = await tx.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
                 .where(and(eq(connectionGrants.id, grant.id), eq(connectionGrants.companyId, grant.companyId)))
                 .for("update");
-              if (!current) return [];
+              if (!current || oauthTokenRefKey(current.refs) !== startingTokenRefs) return [];
               const rows = await tx
               .update(connectionGrants)
               .set({
@@ -483,7 +489,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                   ),
                 );
               await syncCredentialBindings(
-                connection,
+                await getConnectionRow(connection.id, connection.companyId),
                 activeGrantRefs.flatMap((row) => row.refs),
               );
             }
@@ -592,7 +598,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
           const [current] = await tx.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
             .where(and(eq(connectionGrants.id, grant.id), eq(connectionGrants.companyId, grant.companyId)))
             .for("update");
-          if (!current) return [];
+          if (!current || oauthTokenRefKey(current.refs) !== startingTokenRefs) return [];
           return tx
             .update(connectionGrants)
             .set({
@@ -614,7 +620,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
         const [updated] = machineSignIn
           ? await withAccountHomeSecretMutationLock(undefined, connection.companyId, () =>
             writeToolConnectionHealthChange(db, connection, async (tx) => {
-              const [owned] = await tx.select({ id: connectionGrants.id }).from(connectionGrants)
+              const [owned] = await tx.select({ id: connectionGrants.id, refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
                 .where(and(
                   eq(connectionGrants.id, grant.id),
                   eq(connectionGrants.companyId, grant.companyId),
@@ -622,7 +628,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                   sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
                 ))
                 .for("update");
-              if (!owned) return [];
+              if (!owned || oauthTokenRefKey(owned.refs) !== startingTokenRefs) return [];
               return commitGrant(tx, await writeAccessToken(tx as unknown as DbTransaction));
             }))
           : await writeToolConnectionHealthChange(db, connection, (tx) => commitGrant(tx, accessRef!));
@@ -705,7 +711,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
               ),
             );
           await syncCredentialBindings(
-            connection,
+            await getConnectionRow(connection.id, connection.companyId),
             activeGrantRefs.flatMap((row) => row.refs),
           );
         }
