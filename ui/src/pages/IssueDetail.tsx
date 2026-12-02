@@ -1,3 +1,4 @@
+import { agentChatUnavailableReason } from "../lib/agent-chat-availability";
 import { createUuid } from "@/lib/uuid";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
@@ -6153,6 +6154,7 @@ export function TaskDetailSurface({ conversation, tasksTab, issueRef }: { tasksT
   });
 
   const conversationAgent = conversation?.agent ?? agents?.find(agent => agent.id === issue?.conversationAgentId);
+  const conversationUnavailable = conversationAgent ? agentChatUnavailableReason(conversationAgent) : null;
   // The onboarding chat opens on its own welcome turn, so it gets no starters.
   const onboardingConversation = issue?.originKind === "onboarding_chat";
   const conversationEmptyState = useMemo(
@@ -8910,6 +8912,7 @@ export function TaskDetailSurface({ conversation, tasksTab, issueRef }: { tasksT
                   onRefreshLatestComments={refetchLatestComments}
                   composerRef={commentComposerRef}
                   composerAccessory={
+                    conversationUnavailable ? <p role="status" className="text-sm text-muted-foreground">{conversationUnavailable}</p> :
                     hasVisibleMonitorSurface(issue) ? (
                       <IssueMonitorComposerStrip
                         issue={issue}
@@ -8954,7 +8957,7 @@ export function TaskDetailSurface({ conversation, tasksTab, issueRef }: { tasksT
                     } : undefined,
                     resumeHref: !activePauseHold.isRoot ? createIssueDetailPath(activePauseHoldRoot?.identifier ?? activePauseHold.rootIssueId) : undefined,
                   } : null}
-                  composerDisabledReason={issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat ? "Agent Chat is disabled in Experimental settings." : treeControlStateError ? "Couldn’t check whether this task is paused. Refresh to try again." : null}
+                  composerDisabledReason={issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat ? "Agent Chat is disabled in Experimental settings." : treeControlStateError ? "Couldn’t check whether this task is paused. Refresh to try again." : conversationUnavailable}
                   composerHint={composerHint}
                   queuedCommentReason={queuedCommentReason}
                   onVote={handleCommentVote}

@@ -1,6 +1,7 @@
 import { Router } from "express";
 import type { Db } from "@paperclipai/db";
 import {
+  channelThreadsInboxQuerySchema,
   createChannelSchema,
   createChannelThreadSchema,
   postChannelThreadMessageSchema,
@@ -46,7 +47,7 @@ export function channelRoutes(db: Db) {
   async function loadThread(req: Req, id: string) {
     const row = await svc.getThreadRow(id);
     if (!row || row.archivedAt) throw notFound("Thread not found");
-    assertCompanyAccess(req, row.companyId);
+    await loadChannel(req, row.channelId);
     return row;
   }
 
@@ -158,6 +159,19 @@ export function channelRoutes(db: Db) {
     assertCompanyAccess(req, companyId);
     const view = String(req.query.view ?? "");
     const channelId = typeof req.query.channelId === "string" ? req.query.channelId : null;
+    if (view === "inbox") {
+      const actor = requireBoardUser(req);
+      const cursor = channelThreadsInboxQuerySchema.safeParse(req.query);
+      if (!cursor.success) throw badRequest("Invalid thread inbox cursor");
+      const { before, beforeId } = cursor.data;
+      res.json(await svc.listInbox(companyId, actor.actorId, before && beforeId ? { before, beforeId } : undefined));
+      return;
+    }
+    if (view === "timeline" && channelId) {
+      const actor = requireBoardUser(req);
+      res.json(await svc.listTimeline(companyId, channelId, actor.actorId));
+      return;
+    }
     let parsed: ChannelThreadView;
     if (channelId) parsed = { kind: "channel", channelId };
     else if (view === "unread" || view === "saved") parsed = { kind: view };
@@ -219,7 +233,7 @@ export function channelRoutes(db: Db) {
   router.post("/channel-threads/:id/messages", validate(postChannelThreadMessageSchema), async (req, res) => {
     const row = await loadThread(req, req.params.id as string);
     const actor = requireBoardUser(req);
-    const { comment } = await svc.postMessage(row.id, req.body.body, actor.actorId, req.body.clientRequestId);
+    const { comment } = await svc.postMessage(row.id, req.body, actor.actorId);
     await logCommentAdded(req, row, comment.id);
     res.status(201).json({ id: comment.id });
   });

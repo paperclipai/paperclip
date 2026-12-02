@@ -13823,6 +13823,8 @@ export function issueService(db: Db) {
         sourceTrust?: typeof issueComments.$inferInsert.sourceTrust;
         createdAt?: Date | string | null;
         clientRequestId?: string;
+        /** Server-only channel timeline projection for a reply. */
+        channelReplySharedTo?: string;
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
         /** Server-only: authenticated Paperclip messages also belong in the Slack thread. */
         mirrorToSlack?: boolean;
@@ -13912,6 +13914,9 @@ export function issueService(db: Db) {
           if (existing.body !== redactedBody) throw conflict("Message request ID was already used for different content");
           return existing;
         }
+      }
+      if (options?.metadata?.channelReplySharedTo) {
+        throw forbidden("Channel reply sharing is server-owned");
       }
       if (options?.metadata?.chatMessage && !options.proactiveChatMessage) {
         throw forbidden("Chat message provenance is server-owned");
@@ -14085,7 +14090,9 @@ export function issueService(db: Db) {
                 options?.metadata ?? null,
                 options?.authorizationReason,
               )
-            : (options?.metadata ?? null),
+            : options?.channelReplySharedTo
+              ? { version: 1, sections: [], channelReplySharedTo: options.channelReplySharedTo }
+              : (options?.metadata ?? null),
         );
       let comment: typeof issueComments.$inferSelect | null = null;
       if (createdByRunId && !options?.proactiveChatMessage && !(actor.userId && options?.clientRequestId)) {
