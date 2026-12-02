@@ -7,6 +7,7 @@ import {
   type wikiMoveSchema,
 } from "@paperclipai/shared";
 import type { z } from "zod";
+import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import { documentService } from "./documents.js";
@@ -50,7 +51,7 @@ function documentActor(actor: WikiActor) {
   return {
     createdByAgentId: actor.agentId,
     createdByUserId: actor.actorType === "user" ? actor.actorId : null,
-    createdByRunId: actor.runId,
+    createdByRunId: actor.actorType === "agent" ? actor.runId : null,
   };
 }
 
@@ -106,6 +107,10 @@ export function wikiService(db: Db) {
   ) {
     const publications: ActivityPublication[] = [];
     const result = await db.transaction(async (tx) => {
+      if (actor.actorType === "agent" && actor.runId) {
+        const run = await assertAgentRunWriteAllowed(tx as unknown as Db, companyId, actor);
+        if (!run) throw forbidden("Run binding unavailable");
+      }
       // Serialize tree changes and permission checks against keeper reassignment.
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`wiki:${companyId}`}, 0))`);
       const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));

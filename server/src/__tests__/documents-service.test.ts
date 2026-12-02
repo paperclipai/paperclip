@@ -7,6 +7,7 @@ import {
   activityLog,
   agents,
   companies,
+  companyMemberships,
   createDb,
   documentRevisions,
   documents,
@@ -14,7 +15,7 @@ import {
   issueDocuments,
   issues,
 } from "@paperclipai/db";
-import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
+import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -45,6 +46,7 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
 
   afterEach(async () => {
     await db.delete(activityLog);
+    await db.delete(companyMemberships);
     await db.delete(documentRevisions);
     await db.delete(issueDocuments);
     await db.delete(documents);
@@ -323,6 +325,10 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
       { id: peerId, companyId, name: "Peer" },
       { id: outsiderId, companyId: otherCompany.companyId, name: "Outsider" },
     ]);
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: "board-user", membershipRole: "owner" },
+      { companyId, principalType: "user", principalId: "viewer", membershipRole: "viewer" },
+    ]);
     const path = `/api/companies/${companyId}/wiki`;
     const agent = (agentId: string, scope = companyId) => wikiClient({ type: "agent", agentId, companyId: scope, source: "agent_key" });
     const board = wikiClient({ type: "board", userId: "board-user", companyIds: [companyId], source: "session" });
@@ -393,5 +399,60 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
       expect(body.map((item: { id: string; parentPageId: string | null }) => [item.id, item.parentPageId]))
         .toEqual([[parent.id, null], [child.id, null], [sibling.id, null]]);
     });
+  });
+
+  it("honors the company-wide authorization boundary for scoped and low-trust callers", async () => {
+    const { companyId, issueId } = await createIssueWithDocuments();
+    const agentId = randomUUID(), restrictedId = randomUUID();
+    await db.insert(agents).values([
+      { id: agentId, companyId, name: "Standard" },
+      {
+        id: restrictedId, companyId, name: "Restricted",
+        permissions: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          authorizationPolicy: { trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, projectIds: [randomUUID()] } },
+        },
+      },
+    ]);
+    const path = `/api/companies/${companyId}/wiki`;
+    const board = wikiClient({ type: "board", source: "local_implicit" });
+    const page = (await board.post(path).send({ title: "Operations" }).expect(201)).body;
+    const callers: Request["actor"][] = [
+      { type: "agent", source: "agent_key", companyId, agentId, keyId: randomUUID(), keyScope: { kind: "task_bridge", parentIssueId: issueId } },
+      { type: "agent", source: "agent_jwt", companyId, agentId, keyScope: { kind: "skill_test", issueId } },
+      { type: "agent", source: "agent_key", companyId, agentId: restrictedId },
+    ];
+    for (const actor of callers) {
+      const client = wikiClient(actor);
+      await client.get(path).expect(403);
+      await client.get(`${path}/${page.id}`).expect(403);
+      await client.get(path).query({ q: "Operations" }).expect(403);
+      await client.post(path).send({ title: "New page" }).expect(403);
+    }
+  });
+
+  it("requires run write authority before committing Wiki changes", async () => {
+    const { companyId } = await createIssueWithDocuments();
+    const agentId = randomUUID(), stoppedId = randomUUID(), replacedId = randomUUID(), runningId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: "Writer" });
+    await db.insert(heartbeatRuns).values([
+      { id: stoppedId, companyId, agentId, status: "cancelled", invocationSource: "assignment" },
+      { id: replacedId, companyId, agentId, status: "failed", invocationSource: "assignment",
+        resultJson: { freshContinuationSupersededAt: new Date().toISOString() } },
+      { id: runningId, companyId, agentId, status: "running", invocationSource: "assignment" },
+    ]);
+    const path = `/api/companies/${companyId}/wiki`;
+    const agent = (runId: string) => wikiClient({ type: "agent", source: "agent_jwt", companyId, agentId, runId });
+    const active = agent(runningId);
+    const page = (await active.post(path).send({ title: "Operations" }).expect(201)).body;
+    for (const runId of [stoppedId, replacedId, randomUUID()]) {
+      const client = agent(runId);
+      await client.post(path).send({ title: "New page" }).expect(403);
+      await client.patch(`${path}/${page.id}`).send({
+        body: "Draft from a run without write authority", baseRevisionId: page.latestRevisionId,
+      }).expect(403);
+    }
+    await active.get(`${path}/${page.id}`).expect(200)
+      .expect(({ body }) => expect(body.latestRevisionNumber).toBe(1));
   });
 });
