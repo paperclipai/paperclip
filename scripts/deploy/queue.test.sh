@@ -95,8 +95,9 @@ echo "deploy queue compiler wait checks passed"
 # A normal cold start has no listener yet and must never invoke the ERR trap.
 (
   lsof() { return 1; }
-  trap 'echo "Unexpected lsof error"' ERR
+  trap 'touch "$scratch/unexpected-probe-error"' ERR
   [[ -z "$(find_listener)" ]]
+  test ! -e "$scratch/unexpected-probe-error"
   lsof() { printf '%s\n' 123 123 456; }
   [[ "$(find_listener)" == $'123\n456' ]]
 )
