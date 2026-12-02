@@ -31,6 +31,7 @@ import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService, type AuthorizationActor, type AuthorizationResource } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
 import { deleteGoogleContentWhenAccessEnds } from "./tool-access/connections/google-content-retention.js";
+import { markGrantNeedsReauthorization } from "./connection-grant-reauthorization.js";
 
 type MembershipRow = typeof companyMemberships.$inferSelect;
 type GrantInput = {
@@ -313,18 +314,35 @@ export function accessService(db: Db) {
           (ref) => !refsToRemove.has(ref.secretId),
         );
         if (credentialSecretRefs.length !== grant.credentialSecretRefs.length) {
-          await tx.update(connectionGrants).set({
-            credentialSecretRefs,
-            ...(ownedGrantIds.has(grant.id) || grant.status === "revoked" ? {
+          if (ownedGrantIds.has(grant.id) || grant.status === "revoked") {
+            await tx.update(connectionGrants).set({
+              credentialSecretRefs,
               status: "revoked" as const,
               isDefault: false,
-            } : {
-              status: "needs_reauthorization" as const,
-              isDefault: false,
-            }),
-            updatedAt: now,
-          })
-            .where(eq(connectionGrants.id, grant.id));
+              updatedAt: now,
+            })
+              .where(eq(connectionGrants.id, grant.id));
+          } else {
+            const marked = await markGrantNeedsReauthorization(tx, {
+              companyId,
+              grantId: grant.id,
+              reason: "credential_owner_membership_removed",
+              updatedAt: now,
+              inTransaction: true,
+              set: {
+                credentialSecretRefs,
+                isDefault: false,
+              },
+            });
+            if (!marked) {
+              await tx.update(connectionGrants).set({
+                credentialSecretRefs,
+                isDefault: false,
+                updatedAt: now,
+              })
+                .where(and(eq(connectionGrants.id, grant.id), eq(connectionGrants.companyId, companyId)));
+            }
+          }
         }
       }
       for (const connection of connectionRefs) {

@@ -1,4 +1,5 @@
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
+import { markGrantNeedsReauthorization } from "../../connection-grant-reauthorization.js";
 import { writeToolConnectionHealthChange } from "../../tool-connection-health-notifications.js";
 import type { ActorInfo, DbTransaction } from "../types.js";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
@@ -184,18 +185,24 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                   && error.code === "REAUTHORIZATION_REQUIRED"
                   && error.brokerReason === "PROVIDER_REAUTHORIZATION_REQUIRED";
                 const needsSignIn = await db.transaction(async (tx) => {
-                  const [marked] = await tx
-                    .update(connectionGrants)
-                    .set({ status: "needs_reauthorization", updatedAt: now() })
-                    .where(
-                      and(
-                        eq(connectionGrants.id, grant.id),
-                        eq(connectionGrants.companyId, grant.companyId),
-                        eq(connectionGrants.status, "active"),
-                        sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
-                      ),
-                    )
-                    .returning({ id: connectionGrants.id });
+                  const marked = await markGrantNeedsReauthorization(tx, {
+                    companyId: grant.companyId,
+                    grantId: grant.id,
+                    reason: cloudOnly
+                      ? "google_sign_in_cloud_only"
+                      : (error.brokerReason ? error.brokerReason.toLowerCase() : "provider_reauthorization_required"),
+                    updatedAt: now(),
+                    actorType: input.actor?.actorType,
+                    actorId: input.actor?.actorId ?? undefined,
+                    agentId: input.actor?.actorType === "agent" ? input.actor.actorId : undefined,
+                    runId: input.heartbeatRunId,
+                    issueId: input.issueId,
+                    inTransaction: true,
+                    additionalWhere: and(
+                      eq(connectionGrants.status, "active"),
+                      sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
+                    ),
+                  });
                   if (marked && accessEndedAtGoogle) await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "provider_access_ended");
                   return marked ? markConnectionNeedsSignInWhenNoGrantIsActive(tx as unknown as Db, connection) : null;
                 });
@@ -388,18 +395,22 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
               );
             const accessEndedAtGoogle = asRecord(error.details).providerError === "invalid_grant";
             const [marked] = await db.transaction(async (tx) => {
-              const rows = await tx
-              .update(connectionGrants)
-              .set({
-                status: "needs_reauthorization",
-                providerTenant: sql`${connectionGrants.providerTenant} #- '{oauth,refreshLease}' #- '{oauth,accessTokenExpiresAt}'`,
-                credentialSecretRefs: retainedCredentialSecretRefs,
+              const updatedGrant = await markGrantNeedsReauthorization(tx, {
+                companyId: grant.companyId,
+                grantId: grant.id,
+                reason: accessEndedAtGoogle ? "provider_invalid_grant" : "oauth_reauthorization_required",
                 updatedAt: now(),
-              })
-              .where(
-                and(
-                  eq(connectionGrants.id, grant.id),
-                  eq(connectionGrants.companyId, grant.companyId),
+                actorType: input.actor?.actorType,
+                actorId: input.actor?.actorId ?? undefined,
+                agentId: input.actor?.actorType === "agent" ? input.actor.actorId : undefined,
+                runId: input.heartbeatRunId,
+                issueId: input.issueId,
+                inTransaction: true,
+                set: {
+                  providerTenant: sql`${connectionGrants.providerTenant} #- '{oauth,refreshLease}' #- '{oauth,accessTokenExpiresAt}'`,
+                  credentialSecretRefs: retainedCredentialSecretRefs,
+                },
+                additionalWhere: and(
                   eq(connectionGrants.status, "active"),
                   sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
                   sql`exists (
@@ -409,10 +420,9 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                   and ${companySecrets.latestVersion} = ${refreshSecret.latestVersion}
               )`,
                 ),
-              )
-              .returning();
-              if (rows[0] && accessEndedAtGoogle) await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "provider_access_ended");
-              return rows;
+              });
+              if (updatedGrant && accessEndedAtGoogle) await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "provider_access_ended");
+              return updatedGrant ? [updatedGrant] : [];
             });
             if (!marked) {
               const latest = await getOAuthGrantRow(input);
@@ -501,8 +511,17 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
         }
         if (connection.config.sourceTemplateKey === "google-workspace"
           && !isGoogleWorkspaceScopeGrant(normalizeOauthScopes(token.scope))) {
-          await db.update(connectionGrants).set({ status: "needs_reauthorization", updatedAt: now() })
-            .where(and(eq(connectionGrants.id, grant.id), eq(connectionGrants.companyId, connection.companyId)));
+          await markGrantNeedsReauthorization(db, {
+            companyId: connection.companyId,
+            grantId: grant.id,
+            reason: "google_workspace_scopes_missing",
+            updatedAt: now(),
+            actorType: input.actor?.actorType,
+            actorId: input.actor?.actorId ?? undefined,
+            agentId: input.actor?.actorType === "agent" ? input.actor.actorId : undefined,
+            runId: input.heartbeatRunId,
+            issueId: input.issueId,
+          });
           throw unprocessable("Google did not return verifiable permissions. Reconnect Google Workspace.", { code: "oauth_reauthorization_required" });
         }
         let nextRefreshRef: ToolCredentialSecretRef | null = null;
