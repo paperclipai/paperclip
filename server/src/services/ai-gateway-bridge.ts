@@ -300,6 +300,7 @@ export function handleAiGatewayBridgeClientFrame(
       pending.res.writeHead(frame.status, responseHeaders(frame.headers));
     } catch (err) {
       finishPending(session, pending, frame.requestId);
+      abortPending(pending, "The local gateway returned an invalid response.");
       logger.warn(
         { err, bridgeId: session.bridgeId, requestId: frame.requestId },
         "failed to start ai gateway bridge response",
@@ -324,6 +325,7 @@ export function handleAiGatewayBridgeClientFrame(
         });
       } catch (err) {
         finishPending(session, pending, frame.requestId);
+        abortPending(pending, "The local gateway returned an invalid response.");
         logger.warn(
           { err, bridgeId: session.bridgeId, requestId: frame.requestId },
           "failed to start ai gateway bridge chunk response",
