@@ -150,6 +150,20 @@ function ordinalSuffix(n: number): string {
   return s[(v - 20) % 10] || s[v] || s[0];
 }
 
+export function matchSchedulePhrase(phrase: string): string[] {
+  const match = /^(?:every )?(day|daily|weekdays?|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/.exec(phrase.trim().toLowerCase());
+  if (!match) return [];
+  const [, frequency, hourText, minuteText = "0", meridiem] = match;
+  const hour = Number(hourText);
+  const minute = Number(minuteText);
+  if (minute > 59 || (meridiem ? hour < 1 || hour > 12 : hour > 23)) return [];
+  const hours = meridiem ? [hour % 12 + (meridiem === "pm" ? 12 : 0)]
+    : !phrase.includes(":") && hour >= 1 && hour <= 12 ? [hour % 12, hour % 12 + 12] : [hour];
+  const weekday = DAYS_OF_WEEK.find((day) => day.label.toLowerCase() === frequency)?.value;
+  const preset = weekday ? "weekly" : frequency.startsWith("weekday") ? "weekdays" : "every_day";
+  return hours.map((entry) => buildCron(preset, String(entry), String(minute), weekday ?? "1", "1"));
+}
+
 export { describeSchedule };
 
 export function getScheduleCronValidation(cron: string): {
@@ -206,6 +220,8 @@ export function ScheduleEditor({
   /** Extra control placed after the time controls, such as a time zone picker. */
   trailing?: ReactNode;
 }) {
+  const [phrase, setPhrase] = useState("");
+  const suggestions = matchSchedulePhrase(phrase);
   const parsed = useMemo(() => parseCronToPreset(value), [value]);
   const [preset, setPreset] = useState<SchedulePreset>(parsed.preset);
   const [hour, setHour] = useState(parsed.hour);
@@ -252,6 +268,27 @@ export function ScheduleEditor({
 
   return (
     <div className={inline ? "flex flex-wrap items-center gap-2" : "space-y-3"}>
+      <div className="min-w-48 space-y-1.5">
+        <Input
+          value={phrase}
+          onChange={(event) => setPhrase(event.target.value)}
+          placeholder="Weekdays at 6pm"
+          aria-label="Schedule in plain language"
+        />
+        {suggestions.map((cron) => (
+          <button
+            key={cron}
+            type="button"
+            className="block rounded-md px-2 py-1 text-left text-sm hover:bg-accent focus-visible:outline-ring"
+            onClick={() => {
+              onChange(cron);
+              setPhrase("");
+            }}
+          >
+            {describeSchedule(cron)}
+          </button>
+        ))}
+      </div>
       <Select value={preset} onValueChange={(v) => handlePresetChange(v as SchedulePreset)}>
         <SelectTrigger className={inline ? "w-36" : "w-full"} aria-label="Schedule frequency">
           <SelectValue placeholder="Choose frequency..." />

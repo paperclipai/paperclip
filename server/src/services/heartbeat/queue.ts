@@ -3227,7 +3227,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         : await getWorktreeExecutionCutoff();
 
     const company = await db
-      .select({ status: companies.status })
+      .select({ status: companies.status, triggersPaused: companies.triggersPaused })
       .from(companies)
       .where(eq(companies.id, agent.companyId))
       .then((rows) => rows[0] ?? null);
@@ -3244,6 +3244,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       await writeSkippedRequest("company.inactive", {
         error: `Wake suppressed because company status is ${companyStatus}`,
       }, { companyStatus });
+      return null;
+    }
+
+    // Routine dispatch checks scheduling and webhooks while holding its transaction open.
+    // Its assignment wake also carries explicit Run now requests.
+    if (
+      company.triggersPaused &&
+      !opts.manualUserWake &&
+      enrichedContextSnapshot.source !== "routine.dispatch" &&
+      (source === "timer" || source === "automation" || (source === "assignment" && opts.requestedByActorType !== "user"))
+    ) {
+      await writeSkippedRequest("company.triggers_paused", { error: "Company triggers are paused" });
       return null;
     }
 

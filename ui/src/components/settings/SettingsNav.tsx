@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, Bell, BookOpen, Bot, ChartNoAxesColumn, ChevronRight, Download, FlaskConical, Globe, KeyRound, Keyboard, Landmark, Monitor, Palette, Plug, Search, Settings, ShieldCheck, Upload, UserRound, UsersRound, type LucideIcon } from "lucide-react";
+import { ArrowLeft, Bell, BookOpen, Bot, ChartNoAxesColumn, ChevronRight, Download, FlaskConical, Globe, KeyRound, Keyboard, Landmark, Monitor, Palette, Plug, Repeat, Search, Settings, ShieldCheck, Upload, UserRound, UsersRound, type LucideIcon } from "lucide-react";
 import type { PluginRecord } from "@paperclipai/shared";
 import { sidebarBadgesApi } from "@/api/sidebarBadges";
 import { pluginsApi } from "@/api/plugins";
@@ -86,6 +86,7 @@ export function buildSettingsNavGroups({
       label: "Company",
       items: items(
         { key: "general", label: "General", to: "/company/settings", end: true, keywords: "company organization name hiring decisions" },
+        { key: "triggers", label: "Triggers", to: "/company/settings/triggers", end: true, keywords: "routines loops schedules webhooks events pause" },
         showPage("company.members") && { key: "members", label: "Members", to: "/company/settings/members", end: true, badge: joinRequests, keywords: "team people invites join" },
         ...pluginSlots
           .filter((slot) => slot.routePath)
@@ -140,7 +141,7 @@ function isTypingTarget(target: EventTarget | null): boolean {
 const settingsIcons: Record<string, LucideIcon> = {
   profile: UserRound, appearance: Palette, shortcuts: Keyboard, notifications: Bell,
   "agent-defaults": Bot, "ai-accounts": KeyRound, instructions: BookOpen, adapters: Monitor,
-  general: Settings, members: UsersRound, connections: Plug, finance: Landmark, secrets: KeyRound,
+  general: Settings, triggers: Repeat, members: UsersRound, connections: Plug, finance: Landmark, secrets: KeyRound,
   environments: Globe, access: ShieldCheck, "feature-flags": FlaskConical, plugins: Plug,
   usage: ChartNoAxesColumn, export: Download, import: Upload,
 };

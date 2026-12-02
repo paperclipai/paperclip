@@ -1,3 +1,5 @@
+import { MODEL_ROUTER_EFFORT_ORDER } from "@paperclipai/shared";
+import { TriggersPausedBanner } from "@/components/settings/TriggersPausedBanner";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ChangeEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { AgentObservabilitySettingsSection } from "../components/observability/AgentObservabilitySettings";
@@ -106,6 +108,17 @@ export function CompanySettings() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
     }
+  });
+
+  const pauseTriggers = useMutation({
+    mutationFn: (paused: boolean) => companiesApi.update(selectedCompanyId!, { triggersPaused: paused }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: queryKeys.companies.all }),
+  });
+
+  const saveReasoningEffort = useMutation({
+    mutationFn: (effort: (typeof MODEL_ROUTER_EFFORT_ORDER)[number] | null) =>
+      companiesApi.update(selectedCompanyId!, { defaultReasoningEffort: effort }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: queryKeys.companies.all }),
   });
 
   // Members populate the default decision owner and budget owner pickers.
@@ -275,6 +288,51 @@ export function CompanySettings() {
         title="General"
         description="Your organization's name and look, who gets decisions, and how this Paperclip instance behaves."
       />
+
+      <TriggersPausedBanner />
+
+      <SettingsGroup title="Automation" description="Control automatic starts for this company.">
+        <SettingsRow
+          label="Pause all triggers"
+          htmlFor="company-triggers-paused"
+          description="Pause routine schedules, agent heartbeats and event wakeups."
+        >
+          <ToggleSwitch
+            id="company-triggers-paused"
+            checked={selectedCompany.triggersPaused === true}
+            disabled={pauseTriggers.isPending}
+            onCheckedChange={(checked) => pauseTriggers.mutate(checked)}
+          />
+        </SettingsRow>
+        {pauseTriggers.error ? (
+          <p role="alert" className="px-4 py-2 text-xs text-destructive">{describeError(pauseTriggers.error).body}</p>
+        ) : null}
+      </SettingsGroup>
+
+      <SettingsGroup title="Agent runs" description="Choose the defaults agents inherit.">
+        <SettingsRow
+          label="Default reasoning effort"
+          htmlFor="company-reasoning-effort"
+          description="Used for agents that inherit reasoning effort and support this control."
+        >
+          <select
+            id="company-reasoning-effort"
+            className={settingsInputClassName}
+            value={selectedCompany.defaultReasoningEffort ?? ""}
+            disabled={saveReasoningEffort.isPending}
+            onChange={(event) => {
+              const value = MODEL_ROUTER_EFFORT_ORDER.find((entry) => entry === event.target.value);
+              saveReasoningEffort.mutate(value ?? null);
+            }}
+          >
+            <option value="">Adapter default</option>
+            {MODEL_ROUTER_EFFORT_ORDER.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
+          </select>
+        </SettingsRow>
+        {saveReasoningEffort.error ? (
+          <p role="alert" className="px-4 py-2 text-xs text-destructive">{describeError(saveReasoningEffort.error).body}</p>
+        ) : null}
+      </SettingsGroup>
 
       <SettingsGroup title="Organization" description="Manage your company profile." testId="company-settings-organization-section">
         <SettingsRow

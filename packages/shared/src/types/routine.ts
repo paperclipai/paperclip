@@ -270,7 +270,7 @@ export interface RoutineRunWorkspaceContext {
 }
 
 export interface RoutineListItem extends Routine {
-  triggers: Pick<RoutineTrigger, "id" | "kind" | "label" | "enabled" | "cronExpression" | "timezone" | "nextRunAt" | "lastFiredAt" | "lastResult">[];
+  triggers: Array<Pick<RoutineTrigger, "id" | "kind" | "label" | "enabled" | "cronExpression" | "timezone" | "nextRunAt" | "lastFiredAt" | "lastResult" | "setupPending"> & Partial<Pick<RoutineTrigger, "signingMode">>>;
   lastRun: RoutineRunSummary | null;
   activeIssue: RoutineIssueSummary | null;
 }
