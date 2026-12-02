@@ -6,12 +6,12 @@ const parentUuid = "11111111-1111-4111-8111-111111111111";
 const parentIdentifier = "PAP-4382";
 
 const mockIssueService = vi.hoisted(() => ({
-  list: vi.fn(async () => [] as unknown[]),
+  list: vi.fn(async (..._args: unknown[]) => [] as unknown[]),
   count: vi.fn(async () => 0),
   getByIdentifier: vi.fn(async () => null),
 }));
 
-const mockAccessDecide = vi.hoisted(() => vi.fn(async () => ({ allowed: true }) as { allowed: boolean; reason?: string }));
+const mockAccessDecide = vi.hoisted(() => vi.fn(async (_input?: unknown) => ({ allowed: true }) as { allowed: boolean; reason?: string }));
 
 vi.mock("../services/index.js", () => ({
   accessService: () => ({
@@ -126,10 +126,10 @@ describe("GET /api/companies/:companyId/issues — parentId / descendantOf resol
     expect(res.status).toBe(200);
     expect(res.body).toEqual([]);
     expect(mockIssueService.getByIdentifier).not.toHaveBeenCalled();
-    expect(mockIssueService.list).toHaveBeenCalledWith(
+    expect(mockIssueService.list.mock.calls[0]?.slice(0, 2)).toEqual([
       "company-1",
       expect.objectContaining({ parentId: parentUuid }),
-    );
+    ]);
   });
 
   it("resolves an identifier parentId to a UUID before calling the service", async () => {
@@ -147,10 +147,10 @@ describe("GET /api/companies/:companyId/issues — parentId / descendantOf resol
     expect(res.status).toBe(200);
     expect(res.body).toEqual([]);
     expect(mockIssueService.getByIdentifier).toHaveBeenCalledWith(parentIdentifier);
-    expect(mockIssueService.list).toHaveBeenCalledWith(
+    expect(mockIssueService.list.mock.calls[0]?.slice(0, 2)).toEqual([
       "company-1",
       expect.objectContaining({ parentId: parentUuid }),
-    );
+    ]);
   });
 
   it("returns 404 with parent_not_found when an identifier parentId does not resolve", async () => {
@@ -231,10 +231,10 @@ describe("GET /api/companies/:companyId/issues — parentId / descendantOf resol
 
     expect(res.status).toBe(200);
     expect(mockIssueService.getByIdentifier).toHaveBeenCalledWith(parentIdentifier);
-    expect(mockIssueService.list).toHaveBeenCalledWith(
+    expect(mockIssueService.list.mock.calls[0]?.slice(0, 2)).toEqual([
       "company-1",
       expect.objectContaining({ descendantOf: parentUuid }),
-    );
+    ]);
   });
 
   it("returns 404 with descendant_not_found when an identifier descendantOf does not resolve", async () => {
@@ -284,9 +284,9 @@ describe("GET /api/companies/:companyId/issues — parentId / descendantOf resol
       .query({ parentIssueId: parentIdentifier });
 
     expect(res.status).toBe(200);
-    expect(mockIssueService.list).toHaveBeenCalledWith(
+    expect(mockIssueService.list.mock.calls[0]?.slice(0, 2)).toEqual([
       "company-1",
       expect.objectContaining({ parentId: parentUuid }),
-    );
+    ]);
   });
 });
