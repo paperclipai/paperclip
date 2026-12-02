@@ -3696,13 +3696,13 @@ async function recordAgentChildTaskRead(db: Db, req: Request, issue: { id: strin
     .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the child task a run read"));
 }
 
-async function agentCommentWakeHeldByWorkspace(db: Db, input: {
+async function agentWakeHeldByWorkspace(db: Db, input: {
   actorType: string; companyId: string; issueId: string; assigneeAgentId: string;
 }): Promise<boolean> {
   if (input.actorType !== "agent") return false;
   return agentTaskWorkspaceHoldRefusesStart(db, { companyId: input.companyId, issueId: input.issueId, agentId: input.assigneeAgentId })
     .catch(error => {
-      logger.warn({ err: error, issueId: input.issueId }, "could not read the task workspace hold before an agent comment wake");
+      logger.warn({ err: error, issueId: input.issueId }, "could not read the task workspace hold before an agent-requested wake");
       return false;
     });
 }
@@ -17425,13 +17425,23 @@ export function issueRoutes(
           });
         }
 
+        let assigneeWakeHeld: Promise<boolean> | null = null;
+        const assigneeWakeHeldByWorkspace = (assigneeAgentId: string) =>
+          (assigneeWakeHeld ??= agentWakeHeldByWorkspace(db, {
+            actorType: actor.actorType,
+            companyId: issue.companyId,
+            issueId: issue.id,
+            assigneeAgentId,
+          }));
+
         if (
           !assigneeChanged &&
           (statusChangedFromBacklog ||
             statusChangedFromBlockedToTodo ||
             statusChangedFromClosedToTodo ||
             userResumedFromReviewToTodo) &&
-          issue.assigneeAgentId
+          issue.assigneeAgentId &&
+          !(await assigneeWakeHeldByWorkspace(issue.assigneeAgentId))
         ) {
           addWakeup(issue.assigneeAgentId, {
             source: "automation",
@@ -17484,12 +17494,7 @@ export function issueRoutes(
             !assigneeChanged &&
             !goalCommentSteered &&
             shouldWakeAssigneeForComment &&
-            !(await agentCommentWakeHeldByWorkspace(db, {
-              actorType: actor.actorType,
-              companyId: issue.companyId,
-              issueId: issue.id,
-              assigneeAgentId: assigneeId,
-            }))
+            !(await assigneeWakeHeldByWorkspace(assigneeId))
           ) {
             addWakeup(assigneeId, {
               source: "automation",
@@ -20996,7 +21001,7 @@ export function issueRoutes(
           assigneeId &&
           !goalCommentSteered &&
           shouldWakeAssigneeForComment &&
-          !(await agentCommentWakeHeldByWorkspace(db, {
+          !(await agentWakeHeldByWorkspace(db, {
             actorType: actor.actorType,
             companyId: currentIssue.companyId,
             issueId: currentIssue.id,

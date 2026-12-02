@@ -661,6 +661,28 @@ describe("issue comment reopen routes", () => {
         agentId === issue.assigneeAgentId && wake.reason === "issue_commented")).toHaveLength(wakes));
     });
 
+  it.each([[true, 0], [false, 1]] as const)(
+    "an agent PATCH moving a blocked task to todo with a comment behind a refusing workspace hold (%s) wakes the assignee %i time(s)",
+    async (refuses, wakes) => {
+      const issue = makeIssue("blocked");
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) =>
+        makeIssueUpdateReceipt(issue, patch));
+      mockAgentTaskWorkspaceHoldRefusesStart.mockReset().mockResolvedValue(refuses);
+      mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
+        allowed: input.action !== "tasks:manage_active_checkouts", action: input.action,
+        reason: "allow_visible_issue_write", explanation: "Allowed by the shared visible-issue write rule." }));
+      const app = request(await installActor(createApp(),
+        { ...agentActor("33333333-3333-4333-8333-333333333333"), runId: "77777777-7777-4777-8777-777777777777" }));
+
+      const res = await app.patch(`/api/issues/${issue.id}`).send({ comment: "note", status: "todo" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAgentTaskWorkspaceHoldRefusesStart).toHaveBeenCalledTimes(1);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(mockHeartbeatService.wakeup.mock.calls.filter(([agentId]) => agentId === issue.assigneeAgentId)).toHaveLength(wakes);
+    });
+
   it.each(["comment", "update"])("accepts an authorized cross-task %s without restoring the target's files", async operation => {
     const issue = { ...makeIssue("done"), executionWorkspaceId: "33333333-3333-4333-8333-333333333333" };
     const actor = { ...agentActor(), source: "agent_jwt", runId: "66666666-6666-4666-8666-666666666666" };
