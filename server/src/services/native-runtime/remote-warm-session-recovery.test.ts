@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { agents, companies, completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+import { ISSUE_STATUSES } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
@@ -64,18 +65,12 @@ describeEmbeddedPostgres("warm session recovery revalidation", () => {
     return { issueId, runId, revalidate: () => recovery!.revalidate("owner") };
   }
 
-  // A comment starts a run on a task that stays in review until the agent checks
-  // it out, and a verified answer runs on a task that stays blocked.
-  it.each(["todo", "in_progress", "in_review", "blocked"])("resumes the saved session of a task that is %s", async status => {
+  // Run dispatch decides which tasks a run may start on. A comment starts one on a task that stays in review, and a
+  // task can be closed or parked while its run starts.
+  it.each(ISSUE_STATUSES)("resumes the saved session of a task that is %s", async status => {
     const f = await fixture();
     await db.update(issues).set({ status }).where(eq(issues.id, f.issueId));
     await expect(f.revalidate()).resolves.toBeUndefined();
-  });
-
-  it.each(["done", "cancelled", "backlog"])("refuses a task that became %s while the run started", async status => {
-    const f = await fixture();
-    await db.update(issues).set({ status }).where(eq(issues.id, f.issueId));
-    await expect(f.revalidate()).rejects.toThrow("warm_recovery_refused=current_run_not_admitted");
   });
 
   it.each([
@@ -84,9 +79,8 @@ describeEmbeddedPostgres("warm session recovery revalidation", () => {
     ["the run ended", (f: { runId: string }) => db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, f.runId))],
     ["the run is being cancelled", (f: { runId: string }) => db.update(heartbeatRuns).set({ resultJson: { nativeCancellation: { requested: true } } })
       .where(eq(heartbeatRuns.id, f.runId))],
-  ] as const)("refuses an in-review task when %s", async (_label, change) => {
+  ] as const)("refuses when %s", async (_label, change) => {
     const f = await fixture();
-    await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, f.issueId));
     await change(f);
     await expect(f.revalidate()).rejects.toThrow("warm_recovery_refused=current_run_not_admitted");
   });

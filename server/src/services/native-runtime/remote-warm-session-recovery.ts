@@ -168,12 +168,6 @@ export function describeFailedAttachment(failureMessage: unknown): string | null
   return `This run could not attach to its provider session: ${cause}. A later run may start a new provider thread.`;
 }
 
-/** Task statuses a run may resume from. Run dispatch decides which runs start, and
- * some start without a checkout: a comment leaves a task in review until the agent
- * checks it out, and a verified answer runs on a task that stays blocked. A task
- * that was finished, cancelled or parked while the run started is not resumed. */
-const WARM_RECOVERY_ISSUE_STATUSES: ReadonlySet<string> = new Set(["todo", "in_progress", "in_review", "blocked"]);
-
 type WarmRecoveryRefusal = "identity_incomplete" | "target_not_resumed_sandbox" | "owner_unsettled" | "execution_mismatch"
   | "checkpoint_unsettled" | "journal_unsettled" | "controller_not_stopped" | "prior_lease_mismatch"
   | "current_run_not_admitted" | "current_owner_changed" | "owner_changed" | "current_lease_changed";
@@ -293,11 +287,12 @@ export async function inspectRemoteWarmSessionRecovery(input: {
         eq(nativeRunFinalizations.runId, identity.runId), eq(nativeRunFinalizations.companyId, binding.companyId),
         eq(nativeRunFinalizations.issueId, binding.issueId),
       ));
+      // The task's status is not checked. Run dispatch decides which tasks a run may
+      // start on, and refusing here would not stop the run, only lose its session.
       if (!current || current.run.status !== "running" || current.run.resultJson?.nativeCancellation ||
           current.company.status !== "active" || current.agent.lifecycleState !== "ready" ||
           ["paused", "terminated", "pending_approval"].includes(current.agent.status) ||
-          current.issue.executionRunId !== binding.runId || current.issue.assigneeAgentId !== binding.agentId ||
-          !WARM_RECOVERY_ISSUE_STATUSES.has(current.issue.status)) return refuseCurrentRun("current_run_not_admitted");
+          current.issue.executionRunId !== binding.runId || current.issue.assigneeAgentId !== binding.agentId) return refuseCurrentRun("current_run_not_admitted");
       if (current.owner.leaseOwner !== leaseOwner || !current.owner.leaseExpiresAt ||
           current.owner.leaseExpiresAt <= new Date() || current.owner.resultId ||
           current.owner.controllerBootId !== controller.bootId || current.owner.controllerPid !== controller.pid) {
