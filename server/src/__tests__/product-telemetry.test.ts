@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { agents, companies, companyMemberships, createDb, issues, issueThreadInteractions } from "@paperclipai/db";
+import { agents, companies, companyMemberships, createDb, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -188,6 +188,27 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
       companyId, issueId: chat.id, kind: "ask_user_questions", status: "cancelled", resolvedByUserId: "user-1",
       payload: { version: 1, questions: [] } as never,
     });
+    await issueService(db).addComment(chat.id, "Hi", { userId: "user-1" });
+    expect(cloudEvents.map((entry) => entry.event)).toEqual(["chat.started"]);
+  });
+
+  it("does not treat a headless skip's decision comment as the owner's first message", async () => {
+    const chat = await issueService(db).create(companyId, {
+      title: "Chat with Coder", status: "in_review", conversationState: "waiting",
+      conversationAgentId: agentId, conversationUserId: "user-1", assigneeAgentId: agentId, createdByUserId: "user-1",
+    });
+    // What a headless one-line reject leaves behind: a user comment recording
+    // the decision, referenced from the skipped card's result.
+    const [decision] = await db.insert(issueComments).values({
+      companyId, issueId: chat.id, authorType: "user", authorUserId: "user-1", body: "Rejected",
+    }).returning();
+    await db.insert(issueThreadInteractions).values({
+      companyId, issueId: chat.id, kind: "ask_user_questions", status: "rejected", resolvedByUserId: "user-1",
+      payload: { version: 1, questions: [] } as never,
+      result: { version: 1, outcome: "skipped", answers: [], commentId: decision.id } as never,
+    });
+    expect(cloudEvents).toEqual([]);
+
     await issueService(db).addComment(chat.id, "Hi", { userId: "user-1" });
     expect(cloudEvents.map((entry) => entry.event)).toEqual(["chat.started"]);
   });

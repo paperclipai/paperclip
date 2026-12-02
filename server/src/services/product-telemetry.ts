@@ -1,4 +1,4 @@
-import { and, eq, ne, notInArray } from "drizzle-orm";
+import { and, eq, ne, notInArray, sql } from "drizzle-orm";
 import { afterTransactionCommit, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import {
@@ -103,6 +103,11 @@ export async function emitChatStartedIfFirstOwnerTurn(
     eq(issueComments.authorType, "user"),
     eq(issueComments.authorUserId, person.userId),
     ...(commentIds.length > 0 ? [notInArray(issueComments.id, commentIds)] : []),
+    // A headless skip or rejection writes a user comment that records the
+    // decision (its id is in the card's result). It is not a chat turn.
+    sql`not exists (select 1 from ${issueThreadInteractions} decision
+      where decision.company_id = ${chat.companyId}::uuid and decision.issue_id = ${issueId}::uuid
+        and decision.status <> 'answered' and decision.result->>'commentId' = ${issueComments.id}::text)`,
   )).limit(1);
   if (priorMessage) return;
   const [priorAnswer] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
