@@ -1417,7 +1417,7 @@ export function TaskChatComposer({
       ) : null}
       <div
         data-editor-autocomplete-anchor=""
-        className={taskChatComposerSurfaceClasses(mobile, streamlined)}
+        className={taskChatComposerSurfaceClasses(streamlined)}
         onKeyDownCapture={(e) => {
         // Capture mode shortcuts on the wrapper so they work while the rich
         // editor is focused and win over Lexical/browser bindings. Match the
@@ -1509,8 +1509,8 @@ export function TaskChatComposer({
               className={cn(disabled && "opacity-60")}
               contentClassName={
                 mobile
-                  ? "max-h-(--tc-composer-editor-max-height) min-h-(--sz-48px) overflow-y-auto px-1 py-1 text-base scrollbar-auto-hide"
-                  : "max-h-(--sz-28dvh) min-h-(--sz-48px) overflow-y-auto px-1 py-1 text-sm scrollbar-auto-hide"
+                  ? "max-h-(--tc-composer-editor-max-height) min-h-(--control-size-10) overflow-y-auto px-(--control-inset-1) py-(--control-inset-1) text-base scrollbar-auto-hide"
+                  : "max-h-(--sz-28dvh) min-h-(--control-size-10) overflow-y-auto px-(--control-inset-1) py-(--control-inset-1) text-sm scrollbar-auto-hide"
               }
             />
           </div>
@@ -1615,7 +1615,7 @@ export function TaskChatComposer({
           {creation?.details}
 
           <div
-            className={cn("mt-2 flex items-center gap-x-2 gap-y-3", mobile && !queuedEdit ? "flex-nowrap" : "flex-wrap")}
+            className={cn("mt-(--control-inset-2) flex items-center gap-x-(--control-inset-2) gap-y-(--control-inset-3)", mobile && !queuedEdit ? "flex-nowrap" : "flex-wrap")}
             data-testid="task-chat-composer-actions"
           >
             <div className="flex min-w-0 max-w-full items-center gap-2">
@@ -1686,7 +1686,7 @@ export function TaskChatComposer({
                 onChange={updatePendingAssignee}
                 disabled={disabled}
                 triggerTestId="task-chat-composer-assignee"
-                className="h-8 gap-1.5 border-0 bg-transparent px-2.5 text-xs shadow-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-0"
+                className="h-(--control-size-8) gap-1.5 border-0 bg-transparent px-2.5 text-xs shadow-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-0"
                 renderTriggerValue={(option) => {
                   return (
                     <>
@@ -1727,7 +1727,7 @@ export function TaskChatComposer({
                 type="button"
                 onClick={onCancelQueuedEdit}
                 disabled={submitting}
-                className="h-8 shrink-0 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+                className="h-(--control-size-8) shrink-0 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
               >
                 Cancel
               </button>
@@ -1784,7 +1784,7 @@ export function TaskChatComposer({
               }
               aria-busy={submitting}
               className={cn(
-                "flex size-8 min-h-8 min-w-8 shrink-0 aspect-square items-center justify-center rounded-full transition-transform hover:scale-105 disabled:scale-100",
+                "flex size-(--control-size-8) min-h-(--control-size-8) min-w-(--control-size-8) shrink-0 aspect-square items-center justify-center rounded-full transition-transform hover:scale-105 disabled:scale-100",
                 streamlined
                   ? "bg-foreground text-background disabled:bg-foreground disabled:text-background disabled:opacity-100"
                   : "bg-primary text-primary-foreground disabled:bg-muted disabled:text-muted-foreground",

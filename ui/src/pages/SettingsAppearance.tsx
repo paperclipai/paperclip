@@ -39,7 +39,7 @@ export function SettingsAppearance() {
             {WALLPAPERS.map(({ id, name }) => {
               const selected = id === wallpaperId;
               return (
-                <label key={id} className="group flex min-w-0 cursor-pointer flex-col gap-1">
+                <label key={id} className="group relative flex min-w-0 cursor-pointer flex-col gap-1">
                   <input
                     type="radio"
                     name="workspace-wallpaper"
@@ -62,7 +62,7 @@ export function SettingsAppearance() {
                     {id === DEFAULT_WALLPAPER_ID ? (
                       <span className="rounded border border-border px-1 text-muted-foreground">Default</span>
                     ) : null}
-                    {selected ? <Check aria-hidden="true" className="ml-auto size-3 shrink-0" /> : null}
+                    {selected ? <Check aria-hidden="true" className="ml-auto size-3 shrink-0 max-sm:absolute max-sm:right-1 max-sm:top-1" /> : null}
                   </span>
                 </label>
               );

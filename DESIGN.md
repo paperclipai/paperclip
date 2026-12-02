@@ -59,6 +59,13 @@ background. A failed save reopens that draft with an actionable error. If the
 person has started another draft, keep that draft and offer recovery for the
 failed request. A background receipt must not clear or close a later draft.
 
+## Shared control sizes
+
+Buttons, inputs, menus, settings rows, and the task composer use the shared
+control spacing tokens in `ui/src/index.css`. The control unit is 0.23rem,
+the base corner radius is 10px, and compact captions use 13px. Page layout
+spacing continues to use the standard grid.
+
 ## Mobile navigation and text fields
 
 The fixed bottom navigation uses an opaque surface so scrolling content cannot

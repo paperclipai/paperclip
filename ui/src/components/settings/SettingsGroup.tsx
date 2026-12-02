@@ -97,7 +97,7 @@ export function SettingsGroup({
       <div
         data-slot="settings-group-card"
         className={cn(
-          "flex flex-col overflow-hidden rounded-xl border",
+          "flex flex-col overflow-hidden rounded-md border",
           tone === "danger" ? "border-destructive/40" : "border-border",
         )}
       >
@@ -135,12 +135,12 @@ export function SettingsRow({
       data-slot="settings-row"
       data-testid={testId}
       className={cn(
-        "flex border-b border-border px-5 py-4 last:border-b-0",
-        stacked ? "flex-col gap-3" : "flex-wrap items-center gap-x-6 gap-y-3",
+        "flex border-b border-border px-(--control-inset-4) py-(--control-inset-3) last:border-b-0",
+        stacked ? "flex-col gap-(--control-inset-3)" : "flex-wrap items-center gap-x-(--control-inset-4) gap-y-(--control-inset-2)",
         className,
       )}
     >
-      <span className={cn("flex min-w-0 flex-col gap-1", !stacked && "flex-1 basis-60")}>
+      <span className={cn("flex min-w-0 flex-col", !stacked && "flex-1 basis-60")}>
         {htmlFor ? (
           <label htmlFor={htmlFor} className="text-sm text-foreground">
             {label}
@@ -149,7 +149,7 @@ export function SettingsRow({
           <span className="text-sm text-foreground">{label}</span>
         )}
         {description ? (
-          <span className="text-(length:--text-compact) leading-normal text-muted-foreground">{description}</span>
+          <span className="text-xs leading-normal text-muted-foreground">{description}</span>
         ) : null}
       </span>
       {children !== undefined && children !== null && children !== false ? (
@@ -222,7 +222,7 @@ export function SettingsChoice<T extends string | number>({
             disabled={disabled}
             onClick={() => onChange(option.value)}
             className={cn(
-              "rounded-md px-3 py-1 text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-60",
+              "min-h-(--control-size-7) rounded-md px-(--control-inset-3) py-(--control-inset-1) text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-60",
               active
                 ? "bg-background font-medium text-foreground shadow-xs"
                 : "text-muted-foreground hover:text-foreground",
@@ -238,4 +238,4 @@ export function SettingsChoice<T extends string | number>({
 
 /** Text input styled to sit inside a settings row. */
 export const settingsInputClassName =
-  "w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30";
+  "min-h-(--control-size-10) w-full rounded-md border border-border bg-background px-(--control-inset-3) py-(--control-inset-1) text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30";
