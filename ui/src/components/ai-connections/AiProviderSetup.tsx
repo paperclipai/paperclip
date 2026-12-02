@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Network, Monitor } from "lucide-react";
 import {
+  aiConnectionCatalogSlug,
   aiProviderRoutingSchema,
   createAiConnectionSchema,
   type AiProvider,
@@ -15,6 +16,7 @@ import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ConnectionChoiceList } from "@/features/connections/ConnectionChoiceList";
 import { ConnectionAccessDefaults, connectionDefaultSummarySentence } from "@/features/connections/ConnectionSetupFlow";
+import { PluginTile } from "@/pages/apps/PluginMarketplace";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -40,7 +42,7 @@ const providers = [
     name: "Anthropic",
     description: "Claude subscription or API key",
   },
-  { id: "google", name: "Google", description: "Antigravity sign-in or Gemini API key" },
+  { id: "google", name: "Antigravity", description: "Antigravity sign-in or Gemini API key" },
   { id: "xai", name: "xAI", description: "Grok subscription or API key" },
   {
     id: "openrouter",
@@ -77,6 +79,9 @@ export function AiProviderSetup({
   initialProtocol,
   providerLabel,
   advancedOnly = false,
+  providerGrid = false,
+  hideCancel = false,
+  hideProviderHeading = false,
   submitLabel,
   reconnect,
   onCancel,
@@ -89,6 +94,9 @@ export function AiProviderSetup({
   initialProtocol?: AiProviderRouting["protocol"];
   providerLabel?: string;
   advancedOnly?: boolean;
+  providerGrid?: boolean;
+  hideCancel?: boolean;
+  hideProviderHeading?: boolean;
   submitLabel?: string;
   reconnect?: AiManagedConnectionSummary;
   onCancel: () => void;
@@ -215,34 +223,33 @@ export function AiProviderSetup({
       setApiKey("");
     },
   });
-  const choices = (advancedOnly: boolean) => (
-    <ConnectionChoiceList
-      choices={providers
-        .filter((p) => Boolean("advanced" in p && p.advanced) === advancedOnly)
-        .map((p) => ({
-          ...p,
-          icon:
-            p.id === "gateway" || p.id === "local" ? (
-              <span className="flex size-9 items-center justify-center rounded-lg bg-muted">
-                {p.id === "gateway" ? (
-                  <Network className="size-5" />
-                ) : (
-                  <Monitor className="size-5" />
-                )}
-              </span>
-            ) : (
-              <AppLogo name={p.name} brandKey={p.id} />
-            ),
-        }))}
-      onSelect={(id) => {
-        setProvider(id as ProviderChoice);
-        setStep("connect");
-        setApiKey("");
-        setAuth("bearer");
-        save.reset();
-      }}
-    />
-  );
+  function selectProvider(id: string) {
+    setProvider(id as ProviderChoice);
+    setStep("connect");
+    setApiKey("");
+    setAuth("bearer");
+    save.reset();
+  }
+  function choices(advancedFilter?: boolean) {
+    const options = providers
+      .filter(p => advancedFilter === undefined || ("advanced" in p) === advancedFilter)
+      .map(p => ({
+        ...p,
+        icon: p.id === "gateway" || p.id === "local" ? (
+          <span className="flex size-9 items-center justify-center rounded-lg bg-muted">
+            {p.id === "gateway" ? <Network className="size-5" /> : <Monitor className="size-5" />}
+          </span>
+        ) : <AppLogo name={p.name} brandKey={aiConnectionCatalogSlug(p.id)} />,
+      }));
+    if (providerGrid) return (
+      <div role="list" aria-label="Model providers" className="grid gap-2 sm:grid-cols-2">
+        {options.map(p => <PluginTile key={p.id} slug={p.id} name={p.name}
+          description={p.description} brandKey={p.id} icon={p.icon}
+          state="available" statusLabel="" action={null} onOpen={() => selectProvider(p.id)} />)}
+      </div>
+    );
+    return <ConnectionChoiceList choices={options} onSelect={selectProvider} />;
+  }
   const modelSettings = (
     <label className="block space-y-2 text-xs text-muted-foreground">
       Model IDs (comma separated)
@@ -282,17 +289,19 @@ export function AiProviderSetup({
   if (!reconnect && accountsView.kind === "error") return <QueryErrorState error={accounts.error} action="load connection permissions" onRetry={accountsView.retry} retrying={accountsView.isFetching} />;
   return (
     <div className="mx-auto w-full max-w-2xl space-y-6" onSubmit={(event) => event.stopPropagation()}>
-      <div className="space-y-2">
-        <h2 className="text-xl font-semibold">
-          {step === "provider"
-            ? "Connect a model provider"
-            : `${reconnect ? "Reconnect" : "Connect"} ${label}`}
-        </h2>
-      </div>
+      {!(step === "provider" && hideProviderHeading) && (
+        <div className="space-y-2">
+          <h2 className="text-xl font-semibold">
+            {step === "provider"
+              ? "Connect a model provider"
+              : `${reconnect ? "Reconnect" : "Connect"} ${label}`}
+          </h2>
+        </div>
+      )}
       {agentsView.kind === "error" && <QueryErrorState size="inline" error={agents.error} action="load agents" onRetry={agentsView.retry} retrying={agentsView.isFetching} />}
       {step === "provider" ? (
         <>
-          {advancedOnly ? choices(true) : <>
+          {providerGrid ? choices(advancedOnly || undefined) : advancedOnly ? choices(true) : <>
           {choices(false)}
           <details>
             <summary className="cursor-pointer text-sm text-muted-foreground">
@@ -301,12 +310,15 @@ export function AiProviderSetup({
             <div className="pt-4">{choices(true)}</div>
           </details>
           </>}
-          <Button type="button" variant="ghost" onClick={onCancel}>
-            Cancel
-          </Button>
+          {!hideCancel && (
+            <Button type="button" variant="ghost" onClick={onCancel}>
+              Cancel
+            </Button>
+          )}
         </>
       ) : !advanced ? (
         <AiConnectionCredentialStep
+          inlineOpenAiSubscription={providerGrid && nativeProvider === "openai"}
           companyId={companyId}
           provider={nativeProvider}
           connectionId={reconnect?.id}

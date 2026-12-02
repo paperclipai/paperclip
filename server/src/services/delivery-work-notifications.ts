@@ -81,6 +81,7 @@ export const DELIVERY_QUEUES = {
   toolConnectionHealth: "tool-connection-health",
   toolConnectionContentDeletion: "tool-connection-content-deletion",
   googlePendingRevocation: "google-pending-revocation",
+  googleTechnicalInformation: "google-technical-information",
   toolReviewProjection: "tool-review-projection",
   toolReviewInterruption: "tool-review-interruption",
   toolReviewRecovery: "tool-review-recovery",
@@ -164,6 +165,9 @@ export const DELIVERY_QUEUES = {
   caseHandoffs: "case-handoffs",
   nativeHarnessBackupExpiration: "native-harness-backup-expiration",
   nativeCheckpointExpiration: "native-checkpoint-expiration",
+  claimLeaseExpiry: "claim-lease-expiry",
+  scheduledBoardPosts: "scheduled-board-posts",
+  managedChannelPools: "managed-channel-pools",
 } as const;
 export type DeliveryQueue = typeof DELIVERY_QUEUES[keyof typeof DELIVERY_QUEUES];
 

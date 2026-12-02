@@ -30,20 +30,27 @@ import { AgentAvatar } from "@/components/AgentAvatar";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { clearLegacyChatMessageRequests } from "@/lib/chat-message-request";
+import { isOnboardingWelcomeChoice, OnboardingWelcomeContext, type WelcomeAnimation } from "@/lib/onboarding-chat";
 import { agentChatDraft } from "@/lib/agent-chat-draft";
+import { captureAgentChatMessageSent } from "@/lib/analytics/onboarding-analytics";
 import { trackRecentProject } from "@/lib/recent-projects";
 import { ExecutionBlockerNotice } from "../components/ExecutionBlockerNotice";
 import type { TaskComposerPause } from "../components/task-chat/TaskChatPausedTakeover";
 import { TaskDetailTasksPanel } from "@/components/task-detail/TaskDetailTasksPanel";
 import { IssueCreatedFromNote } from "@/components/task-detail/IssueCreatedFromNote";
 import { EmailThreadProvider } from "../components/EmailMessageCard";
+import { TaskTranscriptAgents } from "../components/task-chat/TaskChatBubble";
 import { EmailTaskActivity } from "../components/EmailTaskActivity";
 import { TaskChatScrollNavigation, taskChatScrollEntry } from "@/components/task-chat/scroll-navigation";
+import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
+import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
+import { requestCloudTrialConnectModal } from "@/lib/cloud-trial-gate";
 import {
   lazy,
   memo,
   Suspense,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -252,6 +259,7 @@ import {
 } from "../lib/issue-output";
 import { IssueSiblingNavigation } from "../components/IssueSiblingNavigation";
 import type { MarkdownExternalReferenceMap } from "../components/MarkdownBody";
+import { StandaloneSchemaBlockList } from "../components/SchemaBlockCard";
 import { IssuesList } from "../components/IssuesList";
 import { IssueReferenceActivitySummary } from "../components/IssueReferenceActivitySummary";
 import { IssueFieldChangeReceipt } from "../components/IssueFieldChangeReceipt";
@@ -1502,6 +1510,26 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   externalReferences,
   linkCaseReferences,
 }: IssueDetailChatTabProps) {
+  const welcome = useContext(OnboardingWelcomeContext);
+  const welcomeChoice = welcome ? interactions.find(isOnboardingWelcomeChoice) : undefined;
+  const firstUserComment = welcome ? comments.find(comment =>
+    comment.authorType === "user" && !comment.deletedAt && !comment.createdByRunId) : undefined;
+  const animateWelcome = Boolean(welcome?.animate && !firstUserComment);
+  const awaitingWelcomeReceipt = animateWelcome && !welcomeChoice && !welcome?.runId;
+  const welcomeComment = welcome && comments.find(comment => !comment.deletedAt && (
+    welcomeChoice?.sourceCommentId === comment.id ||
+    (comment.authorType === "system" && comment.metadata?.onboardingWelcomeAgentId) ||
+    (comment.authorType === "agent" && (awaitingWelcomeReceipt || (welcome.runId != null && comment.createdByRunId === welcome.runId)))
+  ));
+  const welcomeRunId = welcomeComment ? welcomeComment.createdByRunId ?? welcome?.runId : welcome?.runId;
+  const onboardingWelcomeAnimation: WelcomeAnimation | undefined = animateWelcome && welcomeComment && welcome
+    ? { phase: "welcome", commentId: welcomeComment.id, onComplete: welcome.completeAnimation }
+    : welcome?.revealingChoices && !firstUserComment
+      ? { phase: "choices", onComplete: welcome.completeChoices }
+      : undefined;
+  const presentedInteractions = useMemo(() => interactions.filter(interaction =>
+    !isOnboardingWelcomeChoice(interaction) || interaction.status !== "pending"
+      || (!animateWelcome && !firstUserComment)), [interactions, animateWelcome, firstUserComment]);
   // Preserve master's Classic Task Interface seam: Streamlined UI changes the
   // TaskChatThread presentation but never swaps it for IssueChatThread.
   const { classicTaskInterfaceEnabled, streamlinedTaskDetailEnabled } =
@@ -1966,6 +1994,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }
     }
     const projectedComments = commentsToProject.map((comment) => {
+      if (comment.authorType === "system" && conversationMode && comment.metadata?.onboardingWelcomeAgentId) {
+        return { ...comment, authorType: "agent" as const, authorAgentId: comment.metadata.onboardingWelcomeAgentId, runId: null };
+      }
       if (comment.metadata?.chatMessage) return { ...comment, runId: null };
       const activityMeta = runMetaByCommentId.get(comment.id);
       // Internal run finalization can persist a reply without a separate
@@ -1986,7 +2017,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
                 : null,
           }
         : activityMeta;
-      const inputPlacement = inputPlacementByCommentId.get(comment.id);
+      const inputPlacement = comment.id === welcomeChoice?.sourceCommentId
+        ? undefined
+        : inputPlacementByCommentId.get(comment.id);
       const submittedAtMs = new Date(comment.createdAt).getTime();
       // Older activity rows may predate the explicit followUpRequested flag.
       // A run-start input is a provable queued follow-up only when it was
@@ -2196,6 +2229,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         });
     return [...projectedComments, ...responseComments];
   }, [
+    conversationMode,
+    welcomeChoice?.sourceCommentId,
     authoritativeQueuedCommentQueue,
     comments,
     classicTaskInterfaceEnabled,
@@ -2670,6 +2705,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           }}
         >
           <EmailThreadProvider companyId={companyId} issueId={issueId}>
+          <TaskTranscriptAgents.Provider value={conversationMode ? null : agentMap}>
           <ThreadComponent
             {...(!classicTaskInterfaceEnabled ? {
               compactHistory: !historyExpanded,
@@ -2734,14 +2770,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             }
             issueBrief={issueBrief}
             comments={commentsForThread}
-            interactions={interactions}
+            interactions={presentedInteractions}
+            {...(onboardingWelcomeAnimation ? { onboardingWelcomeAnimation } : {})}
             documents={documents}
             workProducts={workProducts}
             attachments={attachments}
             feedbackVotes={feedbackVotes}
             feedbackDataSharingPreference={feedbackDataSharingPreference}
             feedbackTermsUrl={feedbackTermsUrl}
-            linkedRuns={timelineRuns}
+            linkedRuns={welcomeRunId ? timelineRuns.filter(run => run.runId !== welcomeRunId) : timelineRuns}
             onRetryFailedRun={(runId) =>
               retryFailedRun.mutateAsync(runId).then(() => undefined)
             }
@@ -2750,8 +2787,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             }
             timelineEvents={timelineEvents}
             workModeChanges={workModeChanges}
-            liveRuns={resolvedLiveRuns}
-            activeRun={resolvedActiveRun}
+            liveRuns={welcomeRunId ? resolvedLiveRuns.filter(run => run.id !== welcomeRunId) : resolvedLiveRuns}
+            activeRun={welcomeRunId && resolvedActiveRun?.id === welcomeRunId ? null : resolvedActiveRun}
             issueId={issueId}
             blockedBy={blockedBy ?? []}
             liveIssueIds={liveIssueIds}
@@ -2871,6 +2908,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             externalReferences={externalReferences}
             linkCaseReferences={linkCaseReferences}
           />
+          </TaskTranscriptAgents.Provider>
           </EmailThreadProvider>
         </TaskChatScrollNavigation.Provider>
       )}
@@ -3330,7 +3368,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     setOpenSkill((current) => current?.id === skillId ? null : current);
   }, []);
   const [documentDeepLink, setDocumentDeepLink] = useState<
-    (IssuePropertiesDocumentDeepLink & { issueId: string }) | null
+    (IssuePropertiesDocumentDeepLink & { issueId: string; focusActivePlan?: boolean }) | null
   >(null);
   const [fileViewerPromptOpen, setFileViewerPromptOpen] = useState(false);
   const [detailTab, setDetailTab] = useState("chat");
@@ -3899,6 +3937,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queryFn: () => instanceSettingsApi.getExperimental(),
     enabled: !!issueId,
   });
+  const cloudTrial = useCloudTrialStatus(issue?.companyId ?? selectedCompanyId);
   // Experimental Cases: linkify `PAP-C7` chips in this issue's comment bodies.
   const casesChipsEnabled = instanceExperimentalSettings?.enableCases === true;
   const feedbackDataSharingPreference =
@@ -4253,12 +4292,17 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     onArrival: registerArtifactTab,
   });
   const toggleTaskSidePanel = useCallback(() => {
+    if (isMobile) {
+      setMobilePropsOpen((open) => !open);
+      return;
+    }
     if (!panelVisible || suppressPanelUntilPlan) {
       openTaskSidePanel();
       return;
     }
     setPanelVisible(false);
   }, [
+    isMobile,
     openTaskSidePanel,
     panelVisible,
     setPanelVisible,
@@ -5148,8 +5192,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   });
 
   const addComment = useAccountBoundMutation({
-    mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings }: {
-      body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings;
+    mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand }: {
+      body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm";
     }, { assertCurrentAccount }) => {
       if (issue?.conversationAgentId) clearLegacyChatMessageRequests(`${issue.companyId}:${currentUserId}:${issue.conversationAgentId}`);
       const writableIssueId = await resolveWritableIssueId();
@@ -5171,7 +5215,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         assertCurrentAccount();
         queryClient.setQueryData(queryKeys.issues.detail(writableIssueId), updated);
       }
-      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid());
+      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand);
     },
     onMutate: async ({ body, reopen, interrupt }) => {
       // Start cache cancellation immediately but do not put it in front of the
@@ -5263,6 +5307,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         void queryClient.invalidateQueries({
           queryKey: queryKeys.issues.queuedComments(issueId ?? comment.issueId),
         });
+      }
+      if (issue?.conversationAgentId) {
+        captureAgentChatMessageSent(
+          issue.originKind === "onboarding_chat" ? "onboarding_chat" : "agent_chat",
+        );
       }
       if (context?.optimisticCommentId) {
         commentRenderKeys.current.set(comment.id, context.optimisticCommentId);
@@ -6155,19 +6204,22 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ]);
 
   useEffect(() => {
-    if (!streamlinedTaskDetailEnabled || !taskChatShellEnabled || !issue?.id) {
+    if ((!streamlinedTaskDetailEnabled && !isAgentChatRoute) || !taskChatShellEnabled || !issue?.id) {
       setBreadcrumbPanelControl(null);
       return;
     }
 
     setBreadcrumbPanelControl({
-      open: panelVisible && !suppressPanelUntilPlan,
+      open: isMobile ? mobilePropsOpen : panelVisible && !suppressPanelUntilPlan,
       onToggle: toggleTaskSidePanel,
     });
 
     return () => setBreadcrumbPanelControl(null);
   }, [
+    isAgentChatRoute,
+    isMobile,
     issue?.id,
+    mobilePropsOpen,
     panelVisible,
     setBreadcrumbPanelControl,
     streamlinedTaskDetailEnabled,
@@ -6642,8 +6694,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // the issue param so navigating to another issue with an identical hash
   // still maximizes the destination pane.
   const lastMaximizeRequestKeyRef = useRef<string | null>(null);
+  const planExpandNavigation = useRef<{ pathname: string; hash: string } | null>(null);
   const routeIssueDocumentDeepLink = useCallback(
-    (hash: string) => {
+    (hash: string, focusActivePlan = false) => {
       const resolvedRoute = resolveIssueDocumentDeepLink(hash);
       // A handoff is a saved document too. Opening it must not switch the
       // conversation to full activity just because it has a legacy hash.
@@ -6686,6 +6739,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         issueId: targetIssueId,
         tab: route.tab,
         documentKey: route.documentKey,
+        focusActivePlan,
         requestId:
           current?.issueId === targetIssueId ? current.requestId + 1 : 1,
       }));
@@ -6704,7 +6758,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
 
   useEffect(() => {
-    if (!routeIssueDocumentDeepLink(location.hash)) {
+    const expand = planExpandNavigation.current;
+    planExpandNavigation.current = null;
+    if (!routeIssueDocumentDeepLink(location.hash, expand?.pathname === location.pathname && expand.hash === location.hash)) {
       setDocumentDeepLink(null);
       // The deep link ended (hash cleared or issue changed): drop any
       // maximize request the panel never consumed so it cannot maximize a
@@ -6715,6 +6771,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   }, [
     issueId,
     location.hash,
+    location.pathname,
     routeIssueDocumentDeepLink,
     clearPanelMaximizeRequest,
   ]);
@@ -6758,9 +6815,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       event.preventDefault();
       // Let link handlers close any hovered task preview. Router links and
       // popover triggers honor defaultPrevented and skip their navigation.
+      const focusActivePlan = anchor.hasAttribute("data-plan-expand") && !isMobile && panelVisible && !suppressPanelUntilPlan;
       if (hash === location.hash) {
-        routeIssueDocumentDeepLink(hash);
+        routeIssueDocumentDeepLink(hash, focusActivePlan);
       } else {
+        planExpandNavigation.current = focusActivePlan ? { pathname: location.pathname, hash } : null;
         navigate(`${location.pathname}${location.search}${hash}`, {
           preventScrollReset: true,
           state: {
@@ -6779,6 +6838,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     issue?.identifier,
     issueId,
     persistedAgentChat,
+    isMobile,
+    panelVisible,
+    suppressPanelUntilPlan,
     navigate,
     location.hash,
     location.key,
@@ -7042,7 +7104,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       attachmentIds?: string[],
       clientRequestId?: string,
       runSettings?: ComposerRunSettings,
+      nativeCommand?: "swarm",
     ) => {
+      // A swarm request always uses the comments endpoint, which checks it.
+      if (nativeCommand) {
+        await addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, nativeCommand });
+        return;
+      }
       if (!issue?.conversationAgentId && (reassignment || runSettings)) {
         await addCommentAndReassign.mutateAsync({
           body,
@@ -7760,7 +7828,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       )}
     >
       {streamlinedTaskDetailEnabled ? (
-        <div className="flex min-w-0 items-start gap-2 md:items-center md:pr-8">
+        <div
+          className={cn(
+            "flex min-w-0 items-start gap-2 md:items-center md:pr-8",
+            !(isMobile && isFromInbox) ? "pr-16" : "pr-8",
+          )}
+        >
           {!proposedTaskHeader ? (
             <div className="hidden md:block">{issueStatusControl}</div>
           ) : null}
@@ -8042,14 +8115,31 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               />
             </TooltipProvider>
           ) : null}
-          <div
-            data-slot="task-title-actions"
-            className={cn(
-              streamlinedTaskDetailEnabled &&
-                "absolute right-0 top-0 flex h-7 items-center",
-            )}
-          >
-            <IssuePrivacyActions
+        </div>
+        <div
+          data-slot="task-title-actions"
+          className={cn(
+            "flex shrink-0 items-center gap-0.5",
+            streamlinedTaskDetailEnabled
+              ? "absolute right-0 top-0 h-7"
+              : isMobile && isFromInbox
+                ? "ml-auto md:ml-0"
+                : undefined,
+          )}
+        >
+          {streamlinedTaskDetailEnabled && !(isMobile && isFromInbox) ? (
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="md:hidden shrink-0"
+              onClick={() => setMobilePropsOpen(true)}
+              aria-label="Properties"
+              title="Properties"
+            >
+              <SlidersHorizontal className="h-4 w-4" />
+            </Button>
+          ) : null}
+          <IssuePrivacyActions
                 issue={issue}
                 companyId={issue.companyId}
                 canManage={canManagePrivacy}
@@ -8190,7 +8280,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             </Popover>
                 )}
               </IssuePrivacyActions>
-          </div>
         </div>
       </div>
 
@@ -8225,30 +8314,37 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       />
 
       {taskChatShellEnabled ? null : (
-        <InlineEditor
-          value={issue.description ?? ""}
-          onSave={(description) => updateIssue.mutateAsync({ description })}
-          draftKey={`issue:${issue.id}:description`}
-          readCurrentValue={async () => (await issuesApi.getCore(issue.id, { cache: "no-store", fresh: true })).description ?? ""}
-          as="p"
-          className="text-sm leading-7 text-foreground"
-          placeholder="Add a description..."
-          multiline
-          foldable
-          mentions={mentionOptions}
-          externalReferences={
-            externalObjectsState.isEnabled
-              ? externalObjectsState.markdownReferences
-              : undefined
-          }
-          imageUploadHandler={async (file) => {
-            const attachment = await uploadAttachment.mutateAsync(file);
-            return attachment.contentPath;
-          }}
-          onDropFile={async (file) => {
-            await uploadAttachment.mutateAsync(file);
-          }}
-        />
+        <>
+          <InlineEditor
+            value={issue.description ?? ""}
+            onSave={(description) => updateIssue.mutateAsync({ description })}
+            draftKey={`issue:${issue.id}:description`}
+            readCurrentValue={async () => (await issuesApi.getCore(issue.id, { cache: "no-store", fresh: true })).description ?? ""}
+            as="p"
+            className="text-sm leading-7 text-foreground"
+            placeholder="Add a description..."
+            multiline
+            foldable
+            replayContent="work"
+            mentions={mentionOptions}
+            externalReferences={
+              externalObjectsState.isEnabled
+                ? externalObjectsState.markdownReferences
+                : undefined
+            }
+            imageUploadHandler={async (file) => {
+              const attachment = await uploadAttachment.mutateAsync(file);
+              return attachment.contentPath;
+            }}
+            onDropFile={async (file) => {
+              await uploadAttachment.mutateAsync(file);
+            }}
+          />
+          <StandaloneSchemaBlockList
+            markdown={issue.description}
+            schemaBlocks={issue.schemaBlocks}
+          />
+        </>
       )}
     </div>
   );
@@ -8356,6 +8452,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           )}
           {resolvedDetailTab === "chat" && (
             <ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy}
+              hideQuestionReminder={issue.originKind === "onboarding_chat" && (interactionsLoading ||
+                interactions.some(interaction => interaction.status === "pending" && isOnboardingWelcomeChoice(interaction)))}
               issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name} projectName={issue.project?.name}
               canRetry={canResolveBoardRecoveryAction && !(issue.executionBlocker?.workspaceRepairRequired
                 && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry)} onRetry={taskRetry.retry}
@@ -8710,6 +8808,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                           onSave: (description) =>
                             updateIssue.mutateAsync({ description }),
                           mentions: mentionOptions,
+                          schemaBlocks: issue.schemaBlocks,
                           externalReferences: externalObjectsState.isEnabled
                             ? externalObjectsState.markdownReferences
                             : undefined,
@@ -8803,16 +8902,27 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onRefreshLatestComments={refetchLatestComments}
                   composerRef={commentComposerRef}
                   composerAccessory={
-                    hasVisibleMonitorSurface(issue) ? (
-                      <IssueMonitorComposerStrip
-                        issue={issue}
-                        hasActiveRun={hasLiveRuns}
-                        workProducts={workProducts}
-                        checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
-                        onCheckNow={() => checkIssueMonitorNow.mutate()}
-                        checkingNow={checkIssueMonitorNow.isPending}
-                      />
-                    ) : null
+                    <>
+                      {cloudTrial.llmBlocked ? (
+                        <CloudTrialBlockedBanner
+                          gateReason={cloudTrial.gateReason}
+                          heldIssues={cloudTrial.heldIssues}
+                          canMigrate={cloudTrial.status?.canMigrate !== false}
+                          onConnect={requestCloudTrialConnectModal}
+                          className="mb-2"
+                        />
+                      ) : null}
+                      {hasVisibleMonitorSurface(issue) ? (
+                        <IssueMonitorComposerStrip
+                          issue={issue}
+                          hasActiveRun={hasLiveRuns}
+                          workProducts={workProducts}
+                          checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
+                          onCheckNow={() => checkIssueMonitorNow.mutate()}
+                          checkingNow={checkIssueMonitorNow.isPending}
+                        />
+                      ) : null}
+                    </>
                   }
                   footer={
                     !taskChatShellEnabled && siblingNavigation ? (
@@ -8846,7 +8956,15 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     } : undefined,
                     resumeHref: !activePauseHold.isRoot ? createIssueDetailPath(activePauseHoldRoot?.identifier ?? activePauseHold.rootIssueId) : undefined,
                   } : null}
-                  composerDisabledReason={issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat ? "Agent Chat is disabled in Experimental settings." : treeControlStateError ? "Couldn’t check whether this task is paused. Refresh to try again." : null}
+                  composerDisabledReason={
+                    issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat
+                      ? "Agent Chat is disabled in Experimental settings."
+                      : cloudTrial.llmBlocked
+                        ? "Connect a model provider to send messages."
+                        : treeControlStateError
+                          ? "Couldn’t check whether this task is paused. Refresh to try again."
+                          : null
+                  }
                   composerHint={composerHint}
                   queuedCommentReason={queuedCommentReason}
                   onVote={handleCommentVote}

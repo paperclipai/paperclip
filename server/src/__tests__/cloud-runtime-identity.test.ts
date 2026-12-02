@@ -21,6 +21,7 @@ import { cloudRuntimeIdentityMiddleware } from "../middleware/cloud-runtime-iden
 import { idleAdmissionMiddleware, trackIdleRequestHandlers } from "../middleware/idle-admission.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 import { healthRoutes } from "../routes/health.js";
+import { createPostHogDirectTransport, type PostHogNodeClient } from "../services/posthog-direct/transport.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -162,6 +163,146 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
       status: "active",
       origins: [CANONICAL_ORIGIN],
     });
+  });
+
+  it("re-identifies the PostHog workspace group with the claimed slug and host", async () => {
+    const groupIdentifies: Array<Parameters<PostHogNodeClient["capture"]>[0]> = [];
+    const flush = vi.fn(async () => {});
+    const fakeClient: PostHogNodeClient = {
+      capture: (message) => {
+        if (message.event === "$groupidentify") groupIdentifies.push(message);
+      },
+      groupIdentify: () => {},
+      flush,
+      shutdown: async () => {},
+    };
+    const transport = createPostHogDirectTransport(
+      {
+        token: "phc_test",
+        host: "http://127.0.0.1:1",
+        environment: "staging",
+        stackId: STACK_ID,
+        directEnabled: true,
+        browserEnabled: false,
+        replayEnabled: false,
+        replayWorkContentEnabled: false,
+        cloudTrialInferenceEnabled: false,
+      },
+      { factory: async () => fakeClient },
+    );
+
+    try {
+      await transport.announceWorkspace({
+        stackSlug: "pool-123",
+        primaryHost: "pool-123.staging.paperclip.app",
+        app: "paperclip",
+        schemaVersion: "1",
+        version: "1.0.0",
+        installId: "install-1",
+        installHash: "hash-1",
+      });
+
+      expect(groupIdentifies).toHaveLength(1);
+      expect(groupIdentifies[0]?.properties?.$group_set).toMatchObject({
+        stack_slug: "pool-123",
+        primary_host: "pool-123.staging.paperclip.app",
+      });
+
+      await applyCloudRuntimeIdentityAssertion({
+        db,
+        compactJws: assertion(),
+        now: NOW,
+      });
+
+      await vi.waitFor(() => {
+        expect(groupIdentifies).toHaveLength(2);
+      });
+      expect(groupIdentifies[1]?.properties).toMatchObject({
+        $group_type: "workspace",
+        $group_key: STACK_ID,
+        $group_set: {
+          stack_slug: "gonzo",
+          primary_host: "gonzo.staging.paperclip.app",
+          environment: "staging",
+        },
+      });
+      expect(flush).toHaveBeenCalledTimes(2);
+
+      // Idempotent retry of the same claim does not spam duplicate groupIdentify calls.
+      await applyCloudRuntimeIdentityAssertion({
+        db,
+        compactJws: assertion(),
+        now: NOW,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(groupIdentifies).toHaveLength(2);
+    } finally {
+      await transport.shutdown();
+    }
+  });
+
+  it("uses the claimed slug and host when the claim arrives while PostHog client loading is in flight", async () => {
+    const groupIdentifies: Array<Parameters<PostHogNodeClient["capture"]>[0]> = [];
+    const fakeClient: PostHogNodeClient = {
+      capture: (message) => {
+        if (message.event === "$groupidentify") groupIdentifies.push(message);
+      },
+      groupIdentify: () => {},
+      flush: async () => {},
+      shutdown: async () => {},
+    };
+    let resolveFactory!: (client: PostHogNodeClient) => void;
+    const factoryPromise = new Promise<PostHogNodeClient>((resolve) => {
+      resolveFactory = resolve;
+    });
+    const transport = createPostHogDirectTransport(
+      {
+        token: "phc_test",
+        host: "http://127.0.0.1:1",
+        environment: "staging",
+        stackId: STACK_ID,
+        directEnabled: true,
+        browserEnabled: false,
+        replayEnabled: false,
+        replayWorkContentEnabled: false,
+        cloudTrialInferenceEnabled: false,
+      },
+      { factory: () => factoryPromise },
+    );
+
+    try {
+      const announcePromise = transport.announceWorkspace({
+        stackSlug: "pool-123",
+        primaryHost: "pool-123.staging.paperclip.app",
+        app: "paperclip",
+        schemaVersion: "1",
+        version: "1.0.0",
+        installId: "install-1",
+        installHash: "hash-1",
+      });
+
+      await applyCloudRuntimeIdentityAssertion({
+        db,
+        compactJws: assertion(),
+        now: NOW,
+      });
+
+      resolveFactory(fakeClient);
+      await announcePromise;
+
+      expect(groupIdentifies).toHaveLength(1);
+      expect(groupIdentifies[0]?.properties).toMatchObject({
+        $group_type: "workspace",
+        $group_key: STACK_ID,
+        $group_set: {
+          stack_slug: "gonzo",
+          primary_host: "gonzo.staging.paperclip.app",
+          environment: "staging",
+        },
+      });
+    } finally {
+      await transport.shutdown();
+    }
   });
 
   it("applies the assertion on the existing health request and acknowledges the exact origin", async () => {

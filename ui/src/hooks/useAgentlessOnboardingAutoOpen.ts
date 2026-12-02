@@ -4,7 +4,13 @@ import { useLocation } from "@/lib/router";
 import { agentsApi } from "@/api/agents";
 import { useCompany } from "@/context/CompanyContext";
 import { useDialogActions } from "@/context/DialogContext";
-import { claimOnboardingOffer, dashboardOnboardingOptions } from "@/lib/onboarding-auto-open";
+import { captureOnboardingWorkspaceLoaded } from "@/lib/analytics/onboarding-analytics";
+import {
+  claimOnboardingOffer,
+  claimOnboardingWorkspaceReport,
+  dashboardOnboardingOptions,
+  hasClaimedOnboardingOffer,
+} from "@/lib/onboarding-auto-open";
 import { shouldRouteAgentlessCompanyToOnboarding } from "@/lib/onboarding-route";
 import { onboardingDraftStorage } from "@/lib/onboarding-state";
 import { queryKeys } from "@/lib/queryKeys";
@@ -52,13 +58,47 @@ export function useAgentlessOnboardingAutoOpen() {
     agentCount: onboardingOptions ? 0 : agents?.length ?? 0,
   });
 
-  // Auto-open once per company. Every input sits behind a query, so a refetch
-  // re-runs this, and the customer can navigate away and back; both would
-  // otherwise reopen a wizard that was deliberately closed.
-  // `claimOnboardingOffer` holds the companies already offered.
+  // Auto-open once per company and report workspace arrival with the exact
+  // same lifetime as `claimOnboardingOffer` so remounts never falsely report
+  // `willAutoOpen: true` after the offer was already claimed.
   useEffect(() => {
-    if (!shouldOpenOnboarding || !selectedCompanyId || !onboardingInitialStep) return;
-    if (!claimOnboardingOffer(selectedCompanyId)) return;
-    openOnboarding({ companyId: selectedCompanyId, initialStep: onboardingInitialStep });
-  }, [shouldOpenOnboarding, selectedCompanyId, onboardingInitialStep, openOnboarding]);
+    if (!selectedCompanyId || agents === undefined || agentsRefreshing) return;
+    const alreadyOffered = hasClaimedOnboardingOffer(selectedCompanyId);
+    const canOpen = Boolean(shouldOpenOnboarding && onboardingInitialStep);
+    const willAutoOpen = canOpen && !alreadyOffered && claimOnboardingOffer(selectedCompanyId);
+    if (claimOnboardingWorkspaceReport(selectedCompanyId)) {
+      const hasAgent = !onboardingOptions && agents.length > 0;
+      const isMobile =
+        typeof window !== "undefined" && typeof window.matchMedia === "function"
+          ? window.matchMedia("(min-width: 40rem)").matches === false
+          : undefined;
+      captureOnboardingWorkspaceLoaded({
+        companyId: selectedCompanyId,
+        hasCompany: true,
+        hasAgent,
+        willAutoOpen,
+        ...(!willAutoOpen
+          ? {
+              skipReason: canOpen && alreadyOffered
+                ? "already_offered"
+                : hasAgent
+                  ? "has_agent"
+                  : "not_home_route",
+            }
+          : {}),
+        ...(typeof isMobile === "boolean" ? { isMobile } : {}),
+      });
+    }
+    if (willAutoOpen && onboardingInitialStep) {
+      openOnboarding({ companyId: selectedCompanyId, initialStep: onboardingInitialStep });
+    }
+  }, [
+    selectedCompanyId,
+    agents,
+    agentsRefreshing,
+    onboardingOptions,
+    shouldOpenOnboarding,
+    onboardingInitialStep,
+    openOnboarding,
+  ]);
 }

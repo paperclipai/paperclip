@@ -12,6 +12,10 @@
  * by hand-rolled fetches (health, uploads) classify the same way.
  */
 
+import {
+  isRetryableUpstreamFailure,
+  isUpstreamBadGatewayFailureCode,
+} from "@paperclipai/shared";
 import { CancelledError } from "@tanstack/react-query";
 
 export type ErrorKind =
@@ -170,6 +174,34 @@ export function errorCodes(err: unknown): string[] {
   return [...new Set(codes.filter((code): code is string => code !== null))];
 }
 
+function structuredApplicationCodes(err: unknown): string[] {
+  const body = record(record(err)?.body);
+  if (!body) return [];
+  const codes = [
+    stringField(body.code),
+    stringField(record(body.details)?.code),
+  ];
+  return [...new Set(codes.filter((code): code is string => code !== null))];
+}
+
+function isStructuredUpstreamBadGateway(err: unknown): boolean {
+  if (isApiUnavailableError(err) || errorStatus(err) !== 502) return false;
+  const codes = structuredApplicationCodes(err);
+  if (!codes.some((code) => isUpstreamBadGatewayFailureCode(code))) return false;
+  return !errorCodes(err).some((code) => TRANSIENT_CODES.has(code));
+}
+
+function isRetryableUpstreamBadGateway(err: unknown): boolean {
+  const details = record(record(record(err)?.body)?.details);
+  const upstreamStatus = typeof details?.status === "number" && Number.isFinite(details.status)
+    ? details.status
+    : null;
+  return isRetryableUpstreamFailure(structuredApplicationCodes(err), {
+    providerError: stringField(details?.providerError),
+    status: upstreamStatus,
+  });
+}
+
 /**
  * True for a machine code (`tenant_app_unavailable`, `WORKER_UNAVAILABLE`,
  * `TIMEOUT`) rather than a sentence a person wrote. Single readable words such
@@ -226,6 +258,7 @@ export function classifyError(err: unknown): ErrorKind {
 
   const status = errorStatus(err);
   if (status === null) return "unknown";
+  if (isStructuredUpstreamBadGateway(err)) return "unknown";
   if (TRANSIENT_STATUSES.has(status)) return "transient";
   if (status === 401) return "auth";
   if (status === 403) return "forbidden";
@@ -248,6 +281,7 @@ export function isTransientError(err: unknown): boolean {
 export function isConnectivityError(err: unknown): boolean {
   if (isApiUnavailableError(err) || isNetworkTypeError(err)) return true;
   if (errorCodes(err).some((code) => CONNECTIVITY_CODES.has(code))) return true;
+  if (isStructuredUpstreamBadGateway(err)) return false;
   const status = errorStatus(err);
   if (status === null || !CONNECTIVITY_STATUSES.has(status)) return false;
   // A plugin worker 503 is one route, not the server.
@@ -291,7 +325,9 @@ export function errorRetryAfterMs(err: unknown): number | null {
  */
 export function describeError(err: unknown, options: DescribeErrorOptions = {}): ErrorDescription {
   const kind = classifyError(err);
-  const retryable = kind === "transient" || kind === "unknown";
+  const retryable = isStructuredUpstreamBadGateway(err)
+    ? isRetryableUpstreamBadGateway(err)
+    : (kind === "transient" || kind === "unknown");
   const coded = errorCodes(err).map((code) => CODE_COPY[code]).find(Boolean);
   const fallback = KIND_COPY[kind];
 

@@ -63,6 +63,45 @@ export async function requestAgentHireInTransaction(tx: Db, effects: LifecycleEf
   return records.create(...args);
 }
 
+export async function createHeadlessAgentInTransaction(
+  tx: Db,
+  effects: LifecycleEffects,
+  input: {
+    companyId: string;
+    name: string;
+    role: string;
+    createdByUserId: string | null;
+  },
+) {
+  if (!("nestedIndex" in tx)) {
+    throw new AgentLifecycleConflict("Headless agent creation requires a database transaction");
+  }
+  const [inserted] = await tx
+    .insert(agents)
+    .values({
+      companyId: input.companyId,
+      name: input.name,
+      role: input.role,
+      adapterType: "headless",
+      status: "active",
+      lifecycleState: "ready",
+      lifecycleVersion: 1,
+      lifecycleHolds: [],
+      runtimeConfig: {
+        heartbeat: {
+          enabled: false,
+          wakeOnAssignment: false,
+          wakeOnOnDemand: false,
+          wakeOnAutomation: false,
+        },
+      },
+      createdByUserId: input.createdByUserId,
+    })
+    .returning();
+  await effects.recordCreation(tx, input.companyId, inserted!.id);
+  return inserted!;
+}
+
 export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
   assertRootDatabase(db);
   const records = agentRecords(db, effects);

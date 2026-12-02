@@ -26,12 +26,12 @@ export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects
   assertConfigurationFields(patch);
   const changed = ["adapterType", "adapterConfig", "runtimeConfig", "defaultEnvironmentId"].some(key =>
     Object.prototype.hasOwnProperty.call(patch, key) && !jsonEqual(patch[key as keyof typeof patch], current[key as keyof typeof current]));
-  const needsNewPlugin = ["ready", "verifying"].includes(current.lifecycleState)
+  const needsEnvironmentSetup = ["ready", "verifying"].includes(current.lifecycleState)
     && Object.prototype.hasOwnProperty.call(patch, "defaultEnvironmentId")
     && patch.defaultEnvironmentId !== current.defaultEnvironmentId
-    && await effects.environmentRequiresNewPlugin(tx, patch.defaultEnvironmentId, current.lifecycleRequiredPluginIds);
-  const pauseForEnvironment = needsNewPlugin && current.lifecycleState === "ready";
-  const prepareEnvironment = needsNewPlugin && !current.lifecycleHolds.includes("setup");
+    && await effects.environmentChangeRequiresSetup(tx, current.defaultEnvironmentId, patch.defaultEnvironmentId, current.lifecycleRequiredPluginIds);
+  const pauseForEnvironment = needsEnvironmentSetup && current.lifecycleState === "ready";
+  const prepareEnvironment = needsEnvironmentSetup && !current.lifecycleHolds.includes("setup");
   const prepareSetup = changed && current.lifecycleHolds.length === 1 && current.lifecycleHolds[0] === "setup"
     && ["paused", "preparing", "verifying"].includes(current.lifecycleState)
     && await effects.setupRequiresPreparation(tx, current.companyId,
