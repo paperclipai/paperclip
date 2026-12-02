@@ -1279,6 +1279,8 @@ export interface IssueCommentMetadataSection {
 export interface IssueCommentMetadata {
   version: 1;
   onboardingWelcomeAgentId?: string;
+  /** Channel in which this thread reply was also posted. */
+  channelReplySharedTo?: string;
   chatMessage?: {
     sourceTaskId: string;
     sourceTaskIdentifier: string;

@@ -482,6 +482,12 @@ takes the reader to the owning task's detail page with its task breadcrumb.
 The breadcrumb uses the short UUID for conversation-backed tasks without a
 task number.
 
+### Channels and the Threads inbox
+
+The Channels sidebar opens existing agent chats. Its presence dots use the agent roster and configuration. The Threads tab lists threads you start, reply to, save, or mute in channels you can access, with the latest activity first. Opening a thread marks the displayed messages as read. A New divider shows where unread messages begin in the thread and in the channel timeline.
+
+Use **Also send to #channel** when a reply belongs in the channel timeline. The timeline shows the reply with a link to its place in the thread.
+
 ### Slack task progress
 
 Slack threads reuse one editable progress message for each active run. Native

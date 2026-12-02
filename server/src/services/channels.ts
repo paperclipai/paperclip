@@ -18,8 +18,13 @@ import {
   type ChannelThread,
   type ChannelThreadDetail,
   type ChannelThreadMessage,
+  type ChannelThreadsInboxCursor,
+  type ChannelThreadsInboxPage,
+  type ChannelTimelineEntry,
+  type PostChannelThreadMessage,
   type CreateChannel,
   type UpdateChannel,
+  type UpdateChannelThreadState,
 } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { issueService } from "./issues.js";
@@ -30,6 +35,11 @@ type ThreadRow = typeof channelThreads.$inferSelect;
 
 const MESSAGE_PAGE = 300;
 const LIST_LIMIT = 200;
+const INBOX_PAGE_SIZE = 30;
+
+// Preserve the database precision in the cursor, even for pre-existing rows
+// whose timestamps were set by Postgres rather than a JavaScript Date.
+const activityCursor = sql<string>`to_char(${channelThreads.lastActivityAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 
 function preview(body: string) {
   const flat = body
@@ -161,13 +171,12 @@ export function channelService(db: Db) {
     return sql`(select count(*) from issue_comments c where c.issue_id = ${channelThreads.issueId} and c.deleted_at is null and c.created_at > coalesce(${channelThreadStates.lastReadAt}, '-infinity'::timestamptz) and c.author_user_id is distinct from ${userId})`;
   }
 
-  async function threadSummaries(where: ReturnType<typeof and>, userId: string | null, extra?: { unreadOnly?: boolean; savedOnly?: boolean }) {
+  async function threadSummaries(where: ReturnType<typeof and>, userId: string | null, extra?: { unreadOnly?: boolean; savedOnly?: boolean; openingPost?: boolean; limit?: number }) {
     const uid = userId ?? "";
     const rows = await db
       .select({
         thread: channelThreads,
         channelName: channels.name,
-        lastReadAt: channelThreadStates.lastReadAt,
         saved: channelThreadStates.saved,
         muted: channelThreadStates.muted,
         replyCount: sql<number>`(select count(*) from issue_comments c where c.issue_id = ${channelThreads.issueId} and c.deleted_at is null)::int`,
@@ -194,20 +203,19 @@ export function channelService(db: Db) {
           sql`exists (select 1 from channel_members m where m.channel_id = ${channels.id} and m.user_id = ${uid})`,
         ),
       ))
-      .orderBy(desc(channelThreads.lastActivityAt))
-      .limit(LIST_LIMIT);
-    return toThreads(rows);
+      .orderBy(desc(extra?.openingPost ? channelThreads.createdAt : channelThreads.lastActivityAt), desc(channelThreads.id))
+      .limit(extra?.limit ?? LIST_LIMIT);
+    return toThreads(rows, extra?.openingPost);
   }
 
   async function toThreads(rows: Array<{
     thread: ThreadRow;
     channelName: string;
-    lastReadAt: Date | null;
     saved: boolean | null;
     muted: boolean | null;
     replyCount: number;
     unreadCount: number;
-  }>): Promise<ChannelThread[]> {
+  }>, openingPost = false): Promise<ChannelThread[]> {
     if (rows.length === 0) return [];
     const issueIds = rows.map((row) => row.thread.issueId);
     const authors = await db
@@ -218,6 +226,7 @@ export function channelService(db: Db) {
       })
       .from(issueComments)
       .where(and(inArray(issueComments.issueId, issueIds), isNull(issueComments.deletedAt)));
+    const order = openingPost ? asc : desc;
     const latest = await db
       .selectDistinctOn([issueComments.issueId], {
         issueId: issueComments.issueId,
@@ -227,7 +236,7 @@ export function channelService(db: Db) {
       })
       .from(issueComments)
       .where(and(inArray(issueComments.issueId, issueIds), isNull(issueComments.deletedAt)))
-      .orderBy(issueComments.issueId, desc(issueComments.createdAt), desc(issueComments.id));
+      .orderBy(issueComments.issueId, order(issueComments.createdAt), order(issueComments.id));
     const users = await userNames([
       ...authors.map((a) => a.authorUserId),
       ...latest.map((l) => l.authorUserId),
@@ -276,7 +285,7 @@ export function channelService(db: Db) {
     });
   }
 
-  async function listMessages(issueId: string): Promise<ChannelThreadMessage[]> {
+  async function listMessages(thread: ThreadRow, userId: string | null) {
     const rows = await db
       .select({
         id: issueComments.id,
@@ -284,12 +293,20 @@ export function channelService(db: Db) {
         authorAgentId: issueComments.authorAgentId,
         authorUserId: issueComments.authorUserId,
         createdAt: issueComments.createdAt,
+        unread: userId ? sql<boolean>`${issueComments.authorUserId} is distinct from ${userId}
+          and ${issueComments.createdAt} > coalesce(${channelThreadStates.lastReadAt}, '-infinity'::timestamptz)` : sql<boolean>`false`,
       })
       .from(issueComments)
-      .where(and(eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt)))
+      .leftJoin(channelThreadStates, and(eq(channelThreadStates.threadId, thread.id), eq(channelThreadStates.userId, userId ?? "")))
+      .where(and(eq(issueComments.issueId, thread.issueId), isNull(issueComments.deletedAt)))
       .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
       .limit(MESSAGE_PAGE);
     rows.reverse();
+    return { messages: await toMessages(rows), firstUnreadMessageId: rows.find(row => row.unread)?.id ?? null };
+  }
+
+  async function toMessages(rows: Array<Pick<typeof issueComments.$inferSelect,
+    "id" | "body" | "authorAgentId" | "authorUserId" | "createdAt">>): Promise<ChannelThreadMessage[]> {
     const users = await userNames(rows.map((r) => r.authorUserId).filter((id): id is string => !!id));
     const agentMap = await agentInfo(rows.map((r) => r.authorAgentId).filter((id): id is string => !!id));
     return rows.map((r) => ({
@@ -306,13 +323,17 @@ export function channelService(db: Db) {
     }));
   }
 
-  async function setState(thread: ThreadRow, userId: string, patch: Partial<{ lastReadAt: Date | null; saved: boolean; muted: boolean }>) {
+  async function setState(thread: ThreadRow, userId: string, patch: Partial<{ lastReadAt: Date | null | ReturnType<typeof sql>; saved: boolean; muted: boolean }>, advanceRead = false) {
     await db
       .insert(channelThreadStates)
       .values({ threadId: thread.id, companyId: thread.companyId, userId, ...patch, updatedAt: new Date() })
       .onConflictDoUpdate({
         target: [channelThreadStates.threadId, channelThreadStates.userId],
-        set: { ...patch, updatedAt: new Date() },
+        set: {
+          ...patch,
+          ...(advanceRead ? { lastReadAt: sql`greatest(${channelThreadStates.lastReadAt}, excluded.last_read_at)` } : {}),
+          updatedAt: new Date(),
+        },
       });
   }
 
@@ -432,6 +453,99 @@ export function channelService(db: Db) {
       );
     },
 
+    async listInbox(companyId: string, userId: string, cursor?: ChannelThreadsInboxCursor): Promise<ChannelThreadsInboxPage> {
+      const rows = await db
+        .select({
+          thread: channelThreads,
+          channelName: channels.name,
+          saved: channelThreadStates.saved,
+          muted: channelThreadStates.muted,
+          cursor: activityCursor,
+          replyCount: sql<number>`greatest(0, (select count(*) from issue_comments c where c.issue_id = ${channelThreads.issueId} and c.deleted_at is null) - 1)::int`,
+          unreadCount: sql<number>`${unreadCountSql(userId)}::int`,
+        })
+        .from(channelThreads)
+        .innerJoin(channels, and(eq(channels.id, channelThreads.channelId), eq(channels.companyId, companyId)))
+        .leftJoin(channelThreadStates, and(eq(channelThreadStates.threadId, channelThreads.id), eq(channelThreadStates.userId, userId)))
+        .leftJoin(channelMembers, and(eq(channelMembers.channelId, channels.id), eq(channelMembers.userId, userId), eq(channelMembers.companyId, companyId)))
+        .where(and(
+          eq(channelThreads.companyId, companyId),
+          isNull(channelThreads.archivedAt),
+          isNull(channels.archivedAt),
+          or(eq(channels.isPrivate, false), eq(channelMembers.userId, userId)),
+          or(
+            eq(channelThreads.createdByUserId, userId),
+            eq(channelThreadStates.saved, true),
+            eq(channelThreadStates.muted, true),
+            sql`exists (select 1 from issue_comments c where c.issue_id = ${channelThreads.issueId} and c.author_user_id = ${userId} and c.deleted_at is null)`,
+          ),
+          cursor ? sql`(${channelThreads.lastActivityAt}, ${channelThreads.id}) < (${cursor.before}::timestamptz, ${cursor.beforeId}::uuid)` : undefined,
+        ))
+        .orderBy(desc(channelThreads.lastActivityAt), desc(channelThreads.id))
+        .limit(INBOX_PAGE_SIZE + 1);
+
+      const page = rows.slice(0, INBOX_PAGE_SIZE);
+      const last = rows.length > INBOX_PAGE_SIZE ? page.at(-1) : undefined;
+      return {
+        threads: await toThreads(page, true),
+        nextCursor: last ? { before: last.cursor, beforeId: last.thread.id } : null,
+      };
+    },
+
+    async listTimeline(companyId: string, channelId: string, userId: string): Promise<ChannelTimelineEntry[]> {
+      const channel = await getChannelRow(channelId);
+      if (!channel || channel.companyId !== companyId || channel.archivedAt) throw notFound("Channel not found");
+      await assertCanSee(channel, userId);
+      const roots = await threadSummaries(eq(channelThreads.channelId, channelId), userId, { openingPost: true });
+      const openingPost = db
+        .selectDistinctOn([issueComments.issueId], {
+          issueId: issueComments.issueId,
+          authorUserId: issueComments.authorUserId,
+          createdAt: issueComments.createdAt,
+        })
+        .from(issueComments)
+        .where(and(inArray(issueComments.issueId, roots.map(root => root.issueId)), isNull(issueComments.deletedAt)))
+        .orderBy(issueComments.issueId, asc(issueComments.createdAt), asc(issueComments.id))
+        .as("opening_post");
+      const unreadRoots = await db.select({ id: channelThreads.id })
+        .from(channelThreads)
+        .innerJoin(openingPost, eq(openingPost.issueId, channelThreads.issueId))
+        .leftJoin(channelThreadStates, and(eq(channelThreadStates.threadId, channelThreads.id), eq(channelThreadStates.userId, userId)))
+        .where(and(
+          sql`${openingPost.authorUserId} is distinct from ${userId}`,
+          sql`${openingPost.createdAt} > coalesce(${channelThreadStates.lastReadAt}, '-infinity'::timestamptz)`,
+        ));
+      const unreadRootIds = new Set(unreadRoots.map(root => root.id));
+      const shared = await db.select({
+        threadId: channelThreads.id,
+        threadTitle: channelThreads.title,
+        comment: issueComments,
+        unread: sql<boolean>`${issueComments.authorUserId} is distinct from ${userId} and ${issueComments.createdAt} > coalesce(${channelThreadStates.lastReadAt}, '-infinity'::timestamptz)`,
+      })
+        .from(channelThreads)
+        .innerJoin(issueComments, eq(issueComments.issueId, channelThreads.issueId))
+        .leftJoin(channelThreadStates, and(eq(channelThreadStates.threadId, channelThreads.id), eq(channelThreadStates.userId, userId)))
+        .where(and(
+          eq(channelThreads.companyId, companyId),
+          eq(channelThreads.channelId, channelId),
+          isNull(channelThreads.archivedAt),
+          isNull(issueComments.deletedAt),
+          sql`${issueComments.metadata}->>'channelReplySharedTo' = ${channelId}`,
+        ))
+        .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
+        .limit(LIST_LIMIT);
+      const messages = await toMessages(shared.map(row => row.comment));
+      const entries: ChannelTimelineEntry[] = [
+        ...roots.map((thread): ChannelTimelineEntry => ({
+          kind: "thread", thread, createdAt: thread.createdAt, unread: unreadRootIds.has(thread.id),
+        })),
+        ...shared.map(({ threadId, threadTitle, unread }, index): ChannelTimelineEntry => ({
+          kind: "sharedReply", threadId, threadTitle, unread, message: messages[index]!, createdAt: messages[index]!.createdAt,
+        })),
+      ];
+      return entries.sort((a, b) => a.createdAt.localeCompare(b.createdAt)).slice(-LIST_LIMIT);
+    },
+
     async getThread(id: string, userId: string | null): Promise<ChannelThreadDetail> {
       const row = await getThreadRow(id);
       if (!row || row.archivedAt) throw notFound("Thread not found");
@@ -448,7 +562,7 @@ export function channelService(db: Db) {
           .where(and(eq(channelThreadStates.threadId, id), eq(channelThreadStates.userId, userId)));
         lastReadAt = iso(state?.lastReadAt ?? null);
       }
-      return { ...summary, lastReadAt, messages: await listMessages(row.issueId) };
+      return { ...summary, lastReadAt, ...await listMessages(row, userId) };
     },
 
     async createThread(channelId: string, input: { title: string; body?: string }, userId: string) {
@@ -493,7 +607,7 @@ export function channelService(db: Db) {
       return { thread, channel, comment };
     },
 
-    async postMessage(id: string, body: string, userId: string, clientRequestId?: string) {
+    async postMessage(id: string, input: PostChannelThreadMessage, userId: string) {
       const row = await getThreadRow(id);
       if (!row || row.archivedAt) throw notFound("Thread not found");
       const channel = await getChannelRow(row.channelId);
@@ -501,13 +615,20 @@ export function channelService(db: Db) {
       await assertCanSee(channel, userId);
       const comment = await issuesSvc.addComment(
         row.issueId,
-        await linkMentions(channel, body),
+        await linkMentions(channel, input.body),
         { userId },
-        clientRequestId ? { clientRequestId } : undefined,
+        {
+          clientRequestId: input.clientRequestId,
+          channelReplySharedTo: input.alsoSendToChannel ? row.channelId : undefined,
+        },
       );
-      const now = new Date();
-      await db.update(channelThreads).set({ lastActivityAt: now, updatedAt: now }).where(eq(channelThreads.id, id));
-      await setState(row, userId, { lastReadAt: now });
+      await db.update(channelThreads).set({
+        lastActivityAt: sql`greatest(${channelThreads.lastActivityAt}, (select created_at from issue_comments where id = ${comment.id}))`,
+        updatedAt: new Date(),
+      }).where(eq(channelThreads.id, id));
+      await setState(row, userId, {
+        lastReadAt: sql`(select created_at from issue_comments where id = ${comment.id})`,
+      }, true);
       return { thread: row, channel, comment };
     },
 
@@ -546,16 +667,20 @@ export function channelService(db: Db) {
       return row;
     },
 
-    async updateThreadState(id: string, userId: string, patch: { saved?: boolean; muted?: boolean; read?: boolean }) {
+    async updateThreadState(id: string, userId: string, patch: UpdateChannelThreadState) {
       const row = await getThreadRow(id);
       if (!row || row.archivedAt) throw notFound("Thread not found");
       const channel = await getChannelRow(row.channelId);
       if (!channel) throw notFound("Thread not found");
       await assertCanSee(channel, userId);
-      const next: Partial<{ lastReadAt: Date | null; saved: boolean; muted: boolean }> = {};
+      const next: Partial<{ lastReadAt: Date | null | ReturnType<typeof sql>; saved: boolean; muted: boolean }> = {};
       if (patch.saved !== undefined) next.saved = patch.saved;
       if (patch.muted !== undefined) next.muted = patch.muted;
-      if (patch.read === true) next.lastReadAt = new Date();
+      if (patch.read === true) {
+        next.lastReadAt = patch.throughMessageId
+          ? sql`(select created_at from issue_comments where id = ${patch.throughMessageId} and issue_id = ${row.issueId})`
+          : new Date();
+      }
       if (patch.read === false) {
         // Unread from the newest comment on, so the thread shows one new message.
         const [latest] = await db
@@ -566,7 +691,7 @@ export function channelService(db: Db) {
           .limit(1);
         next.lastReadAt = latest ? new Date(new Date(latest.createdAt).getTime() - 1) : null;
       }
-      if (Object.keys(next).length) await setState(row, userId, next);
+      if (Object.keys(next).length) await setState(row, userId, next, patch.read === true);
       return { ok: true as const };
     },
 

@@ -2,6 +2,9 @@ import type {
   Channel,
   ChannelThread,
   ChannelThreadDetail,
+  ChannelThreadsInboxCursor,
+  ChannelThreadsInboxPage,
+  ChannelTimelineEntry,
   CreateChannel,
   CreateChannelThread,
   PostChannelThreadMessage,
@@ -34,6 +37,16 @@ export const channelsApi = {
     const qs = "channelId" in query ? `channelId=${enc(query.channelId)}` : `view=${query.view}`;
     return api.get<ChannelThread[]>(`/companies/${enc(companyId)}/channel-threads?${qs}`, options);
   },
+  threadsInbox: (companyId: string, cursor?: ChannelThreadsInboxCursor, options?: RequestOptions) => {
+    const params = new URLSearchParams({ view: "inbox" });
+    if (cursor) {
+      params.set("before", cursor.before);
+      params.set("beforeId", cursor.beforeId);
+    }
+    return api.get<ChannelThreadsInboxPage>(`/companies/${enc(companyId)}/channel-threads?${params}`, options);
+  },
+  timeline: (companyId: string, channelId: string, options?: RequestOptions) =>
+    api.get<ChannelTimelineEntry[]>(`/companies/${enc(companyId)}/channel-threads?view=timeline&channelId=${enc(channelId)}`, options),
   markAllRead: (companyId: string) =>
     api.post<{ count: number }>(`/companies/${enc(companyId)}/channel-threads/read-all`, {}),
   createThread: (channelId: string, payload: CreateChannelThread) =>
