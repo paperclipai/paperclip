@@ -25,17 +25,18 @@ let subMsSeq = 0;
 
 export function mintTimeOrderedUuid(wallMs = Date.now()): string {
   const ms = Math.max(0, Math.floor(wallMs));
-  if (ms === lastUuidWallMs && subMsSeq < MAX_SUB_MS_SEQ) {
+  const effectiveMs = Math.max(ms, lastUuidWallMs);
+  if (effectiveMs === lastUuidWallMs && subMsSeq < MAX_SUB_MS_SEQ) {
     subMsSeq += 1;
   } else {
-    lastUuidWallMs = ms;
+    lastUuidWallMs = effectiveMs;
     subMsSeq = 0;
   }
 
-  const timeHighHex = Math.floor(ms / 0x10000)
+  const timeHighHex = Math.floor(effectiveMs / 0x10000)
     .toString(16)
     .padStart(8, "0");
-  const timeLowHex = (ms & 0xffff).toString(16).padStart(4, "0");
+  const timeLowHex = (effectiveMs & 0xffff).toString(16).padStart(4, "0");
   const versionAndSeqHighHex = (0x4000 | ((subMsSeq >>> 14) & 0x0fff))
     .toString(16)
     .padStart(4, "0");
@@ -45,6 +46,20 @@ export function mintTimeOrderedUuid(wallMs = Date.now()): string {
   const randomTailHex = randomBytes(6).toString("hex");
 
   return `${timeHighHex}-${timeLowHex}-${versionAndSeqHighHex}-${variantAndSeqLowHex}-${randomTailHex}`;
+}
+
+export function forEachPostCommitSafely<T>(
+  items: readonly T[],
+  publish: (item: T) => void,
+  onError: (item: T, err: unknown) => void,
+): void {
+  for (const item of items) {
+    try {
+      publish(item);
+    } catch (err) {
+      onError(item, err);
+    }
+  }
 }
 
 const boardEventEmitter = new EventEmitter();

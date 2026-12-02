@@ -85,12 +85,19 @@ describe("adaptive-company-batcher", () => {
     await expect(batcher(fakeDb, "co-cap", 10)).resolves.toBe(20);
   });
 
-  it("mints RFC-valid ordered UUIDs within a single wall-clock millisecond without advancing timestamps", () => {
+  it("mints RFC-valid ordered UUIDs within a single wall-clock millisecond and under stale-input interleaving", () => {
     const fixedWallMs = Date.parse("2099-01-01T00:00:00.000Z");
     const sameMsIds = Array.from({ length: 128 }, () => mintTimeOrderedUuid(fixedWallMs));
     const nextMsId = mintTimeOrderedUuid(fixedWallMs + 1);
+    const staleInterleavedId = mintTimeOrderedUuid(fixedWallMs);
+    const resumedNextMsId = mintTimeOrderedUuid(fixedWallMs + 1);
 
-    for (const id of [...sameMsIds, nextMsId]) {
+    for (const id of [
+      ...sameMsIds,
+      nextMsId,
+      staleInterleavedId,
+      resumedNextMsId,
+    ]) {
       expect(isUuidLike(id)).toBe(true);
     }
 
@@ -98,5 +105,7 @@ describe("adaptive-company-batcher", () => {
       expect(sameMsIds[i]! > sameMsIds[i - 1]!).toBe(true);
     }
     expect(nextMsId > sameMsIds[sameMsIds.length - 1]!).toBe(true);
+    expect(staleInterleavedId > nextMsId).toBe(true);
+    expect(resumedNextMsId > staleInterleavedId).toBe(true);
   });
 });

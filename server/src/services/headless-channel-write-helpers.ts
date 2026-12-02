@@ -206,14 +206,18 @@ export async function resolveAssigneeAgent(
   return null;
 }
 
+export function normalizeTagLabelNames(tagNames: string[]): string[] {
+  return Array.from(
+    new Set(tagNames.map((t) => t.trim()).filter((t) => t.length > 0)),
+  ).sort();
+}
+
 export async function ensureCompanyTagLabels(
   tx: DbOrTx,
   companyId: string,
   tagNames: string[],
 ): Promise<Array<{ id: string; name: string }>> {
-  const uniqueNames = Array.from(
-    new Set(tagNames.map((t) => t.trim()).filter((t) => t.length > 0)),
-  ).sort();
+  const uniqueNames = normalizeTagLabelNames(tagNames);
   if (uniqueNames.length === 0) return [];
 
   await tx
@@ -235,29 +239,77 @@ export async function ensureCompanyTagLabels(
     .where(and(eq(labels.companyId, companyId), inArray(labels.name, uniqueNames)));
 }
 
+export async function attachTagLabelsToIssues(
+  tx: DbOrTx,
+  companyId: string,
+  items: Array<{ issueId: string; tagNames: string[] }>,
+): Promise<Map<string, string[]>> {
+  const normalizedByIssue = items.map((item) => ({
+    issueId: item.issueId,
+    names: normalizeTagLabelNames(item.tagNames),
+  }));
+  const allTagNames = Array.from(
+    new Set(normalizedByIssue.flatMap((entry) => entry.names)),
+  ).sort();
+  const result = new Map<string, string[]>();
+  for (const entry of normalizedByIssue) {
+    result.set(entry.issueId, []);
+  }
+  if (allTagNames.length === 0) {
+    return result;
+  }
+
+  const labelRows = await ensureCompanyTagLabels(tx, companyId, allTagNames);
+  const tagIdByName = new Map(labelRows.map((row) => [row.name, row.id]));
+  const issueLabelValues: Array<{
+    issueId: string;
+    labelId: string;
+    companyId: string;
+  }> = [];
+
+  for (const entry of normalizedByIssue) {
+    const attached: string[] = [];
+    for (const name of entry.names) {
+      const labelId = tagIdByName.get(name);
+      if (labelId) {
+        attached.push(name);
+        issueLabelValues.push({
+          issueId: entry.issueId,
+          labelId,
+          companyId,
+        });
+      }
+    }
+    result.set(entry.issueId, attached);
+  }
+
+  issueLabelValues.sort((a, b) =>
+    a.issueId !== b.issueId
+      ? a.issueId.localeCompare(b.issueId)
+      : a.labelId.localeCompare(b.labelId),
+  );
+  if (issueLabelValues.length > 0) {
+    await tx
+      .insert(issueLabels)
+      .values(issueLabelValues)
+      .onConflictDoNothing({
+        target: [issueLabels.issueId, issueLabels.labelId],
+      });
+  }
+
+  return result;
+}
+
 export async function attachTagLabels(
   tx: DbOrTx,
   companyId: string,
   issueId: string,
   tagNames: string[],
 ): Promise<string[]> {
-  const labelRows = await ensureCompanyTagLabels(tx, companyId, tagNames);
-  if (labelRows.length === 0) return [];
-
-  await tx
-    .insert(issueLabels)
-    .values(
-      labelRows.map((l) => ({
-        issueId,
-        labelId: l.id,
-        companyId,
-      })),
-    )
-    .onConflictDoNothing({
-      target: [issueLabels.issueId, issueLabels.labelId],
-    });
-
-  return labelRows.map((l) => l.name);
+  const attachedMap = await attachTagLabelsToIssues(tx, companyId, [
+    { issueId, tagNames },
+  ]);
+  return attachedMap.get(issueId) ?? [];
 }
 
 async function addChannelCreatorMembership(

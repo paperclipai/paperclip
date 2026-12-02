@@ -13,25 +13,12 @@ export interface PendingEntry<TItem, TResult> {
 export interface AdaptiveBatcherOptions {
   maxBatchSize?: number;
   maxPending?: number;
+  backpressureMessage?: string;
 }
 
 interface CompanyBatchQueue<TItem, TResult> {
   inFlight: boolean;
   pending: Array<PendingEntry<TItem, TResult>>;
-}
-
-export function forEachPostCommitSafely<T>(
-  items: readonly T[],
-  publish: (item: T) => void,
-  onError: (item: T, err: unknown) => void,
-): void {
-  for (const item of items) {
-    try {
-      publish(item);
-    } catch (err) {
-      onError(item, err);
-    }
-  }
 }
 
 export function createAdaptiveCompanyBatcher<TItem, TResult>(
@@ -45,6 +32,9 @@ export function createAdaptiveCompanyBatcher<TItem, TResult>(
 ) {
   const maxBatchSize = Math.max(1, options?.maxBatchSize ?? MAX_COALESCED_BATCH_SIZE);
   const maxPending = Math.max(maxBatchSize, options?.maxPending ?? MAX_PENDING_PER_COMPANY);
+  const backpressureMessage =
+    options?.backpressureMessage ??
+    "Too many concurrent writes queued for this company; retry shortly";
   const queuesByDb = new WeakMap<
     object,
     Map<string, CompanyBatchQueue<TItem, TResult>>
@@ -86,13 +76,10 @@ export function createAdaptiveCompanyBatcher<TItem, TResult>(
     }
     if (queue.pending.length >= maxPending) {
       return Promise.reject(
-        tooManyRequests(
-          "Too many concurrent channel writes queued for this company; retry shortly",
-          {
-            error: "rate_limited",
-            code: "write_queue_full",
-          },
-        ),
+        tooManyRequests(backpressureMessage, {
+          error: "rate_limited",
+          code: "write_queue_full",
+        }),
       );
     }
     return new Promise<TResult>((resolve, reject) => {

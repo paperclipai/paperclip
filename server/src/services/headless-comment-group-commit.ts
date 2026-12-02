@@ -23,9 +23,9 @@ import {
 } from "./activity-log.js";
 import {
   createAdaptiveCompanyBatcher,
-  forEachPostCommitSafely,
   type PendingEntry,
 } from "./adaptive-company-batcher.js";
+import { forEachPostCommitSafely } from "./headless-board-events-write.js";
 import {
   appendBoardEvents,
   mintTimeOrderedUuid,
@@ -131,33 +131,9 @@ async function runCoalescedCommentsBatch(
         return [];
       }
 
-      const now = new Date();
-      const nowMs = now.getTime();
       const activeIssueIds = Array.from(
         new Set(activeEntries.map((e) => e.item.targetIssue.id)),
       );
-
-      if (activeIssueIds.length === 1) {
-        await tx
-          .update(issues)
-          .set({ updatedAt: now })
-          .where(
-            and(
-              eq(issues.companyId, companyId),
-              eq(issues.id, activeIssueIds[0]!),
-            ),
-          );
-      } else {
-        await tx
-          .update(issues)
-          .set({ updatedAt: now })
-          .where(
-            and(
-              eq(issues.companyId, companyId),
-              inArray(issues.id, activeIssueIds),
-            ),
-          );
-      }
 
       const tagsByIssueId = new Map<string, string[]>();
       const tagRows = await tx
@@ -180,11 +156,35 @@ async function runCoalescedCommentsBatch(
         arr.push(r.name);
       }
 
+      const now = new Date();
+      const nowMs = now.getTime();
       const plannedComments = activeEntries.map((entry) => ({
         entry,
         commentId: mintTimeOrderedUuid(nowMs),
         createdAt: now,
       }));
+
+      if (activeIssueIds.length === 1) {
+        await tx
+          .update(issues)
+          .set({ updatedAt: now })
+          .where(
+            and(
+              eq(issues.companyId, companyId),
+              eq(issues.id, activeIssueIds[0]!),
+            ),
+          );
+      } else {
+        await tx
+          .update(issues)
+          .set({ updatedAt: now })
+          .where(
+            and(
+              eq(issues.companyId, companyId),
+              inArray(issues.id, activeIssueIds),
+            ),
+          );
+      }
 
       const insertedRows = await tx
         .insert(issueComments)
@@ -342,4 +342,7 @@ async function runCoalescedCommentsBatch(
 export const executeCoalescedHeadlessComment = createAdaptiveCompanyBatcher<
   CoalescedCommentInput,
   CoalescedCommentResult
->(runCoalescedCommentsBatch);
+>(runCoalescedCommentsBatch, {
+  backpressureMessage:
+    "Too many concurrent channel replies queued for this company; retry shortly",
+});

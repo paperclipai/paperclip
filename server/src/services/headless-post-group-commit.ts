@@ -3,7 +3,6 @@ import type { Db } from "@paperclipai/db";
 import {
   channels,
   companies,
-  issueLabels,
   issues,
   primeDatabaseWorkTransactionId,
   projects,
@@ -27,13 +26,13 @@ import {
 } from "./activity-log.js";
 import {
   createAdaptiveCompanyBatcher,
-  forEachPostCommitSafely,
   type PendingEntry,
 } from "./adaptive-company-batcher.js";
+import { forEachPostCommitSafely } from "./headless-board-events-write.js";
 import {
+  attachTagLabelsToIssues,
   collectChannelAndAncestorPaths,
   ensureChannel,
-  ensureCompanyTagLabels,
   resolveAssigneeAgent,
   validateChannelPathWriteFromMap,
 } from "./headless-channel-write-helpers.js";
@@ -375,9 +374,6 @@ async function runCoalescedChannelPostsBatch(
             ? "private"
             : "open";
         const privacyRootIssueId = issueVisibility === "private" ? newIssueId : null;
-        const normalizedTags = Array.from(
-          new Set(item.tagLabelsInput.map((t) => t.trim()).filter((t) => t.length > 0)),
-        ).sort();
 
         return {
           ...active,
@@ -388,7 +384,6 @@ async function runCoalescedChannelPostsBatch(
           scope,
           issueVisibility,
           privacyRootIssueId,
-          normalizedTags,
         };
       });
 
@@ -432,46 +427,14 @@ async function runCoalescedChannelPostsBatch(
         now,
       );
 
-      const allTagNames = Array.from(
-        new Set(preparedIssues.flatMap((pi) => pi.normalizedTags)),
-      ).sort();
-      const tagIdByName = new Map<string, string>();
-      if (allTagNames.length > 0) {
-        const labelRows = await ensureCompanyTagLabels(tx, companyId, allTagNames);
-        for (const row of labelRows) {
-          tagIdByName.set(row.name, row.id);
-        }
-        const issueLabelValues: Array<{
-          issueId: string;
-          labelId: string;
-          companyId: string;
-        }> = [];
-        for (const pi of preparedIssues) {
-          for (const name of pi.normalizedTags) {
-            const labelId = tagIdByName.get(name);
-            if (labelId) {
-              issueLabelValues.push({
-                issueId: pi.newIssueId,
-                labelId,
-                companyId,
-              });
-            }
-          }
-        }
-        issueLabelValues.sort((a, b) =>
-          a.issueId !== b.issueId
-            ? a.issueId.localeCompare(b.issueId)
-            : a.labelId.localeCompare(b.labelId),
-        );
-        if (issueLabelValues.length > 0) {
-          await tx
-            .insert(issueLabels)
-            .values(issueLabelValues)
-            .onConflictDoNothing({
-              target: [issueLabels.issueId, issueLabels.labelId],
-            });
-        }
-      }
+      const attachedTagsByIssueId = await attachTagLabelsToIssues(
+        tx,
+        companyId,
+        preparedIssues.map((pi) => ({
+          issueId: pi.newIssueId,
+          tagNames: pi.entry.item.tagLabelsInput,
+        })),
+      );
 
       const activityInputs: LogActivityInput[] = preparedIssues.map((pi) => {
         const { item } = pi.entry;
@@ -509,7 +472,7 @@ async function runCoalescedChannelPostsBatch(
 
       for (const pi of preparedIssues) {
         const { item } = pi.entry;
-        const attachedTagNames = pi.normalizedTags.filter((n) => tagIdByName.has(n));
+        const attachedTagNames = attachedTagsByIssueId.get(pi.newIssueId) ?? [];
         const isReadyTask =
           item.requestedStatus === "todo" && pi.assigneeAgentId === null;
 
@@ -557,7 +520,7 @@ async function runCoalescedChannelPostsBatch(
 
       return preparedIssues.map((pi, idx) => {
         const { item } = pi.entry;
-        const attachedTagNames = pi.normalizedTags.filter((n) => tagIdByName.has(n));
+        const attachedTagNames = attachedTagsByIssueId.get(pi.newIssueId) ?? [];
         const lastCursor = appendedEvents[lastEventIndexByItem[idx]!]!.cursor;
         const view = serializeCreatedHeadlessIssueView({
           id: pi.newIssueId,
@@ -622,7 +585,10 @@ async function runCoalescedChannelPostsBatch(
 export const executeCoalescedChannelPost = createAdaptiveCompanyBatcher<
   CoalescedChannelPostInput,
   CoalescedChannelPostResult
->(runCoalescedChannelPostsBatch);
+>(runCoalescedChannelPostsBatch, {
+  backpressureMessage:
+    "Too many concurrent channel posts queued for this company; retry shortly",
+});
 
 export function executeImmediateChannelPost(
   db: Db,
