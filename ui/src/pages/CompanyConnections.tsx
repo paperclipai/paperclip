@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link2 } from "lucide-react";
 import { useCompany } from "../context/CompanyContext";
@@ -13,13 +13,21 @@ export function CompanyConnections() {
   const { selectedCompany, selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { enabled } = useFastResponsesEnabled();
+  const [trialFastResponseCompanyId, setTrialFastResponseCompanyId] = useState<string | null>(null);
   const fastResponseQuery = useQuery({
     queryKey: ["fast-response", selectedCompanyId],
     queryFn: () => fastResponsesApi.settings(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId) && !enabled,
   });
+  useEffect(() => {
+    if (selectedCompanyId && fastResponseQuery.data?.settings?.usingCloudTrialDefault === true) {
+      setTrialFastResponseCompanyId(selectedCompanyId);
+    }
+  }, [selectedCompanyId, fastResponseQuery.data?.settings?.usingCloudTrialDefault]);
   const showFastResponseSettings =
-    enabled || fastResponseQuery.data?.settings?.usingCloudTrialDefault === true;
+    enabled ||
+    fastResponseQuery.data?.settings?.usingCloudTrialDefault === true ||
+    (Boolean(selectedCompanyId) && trialFastResponseCompanyId === selectedCompanyId);
 
   useEffect(() => {
     setBreadcrumbs([
