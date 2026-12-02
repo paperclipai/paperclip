@@ -1314,7 +1314,7 @@ function OnboardingWizardInner({
     environmentId: candidateHostId,
     instanceDefaultEnvironmentId: instanceSettingsForLogin?.defaultEnvironmentId ?? null,
     settled: loginAgentSettled,
-    holdKey: adapterType,
+    holdKey: JSON.stringify([adapterType, model.trim()]),
   });
   const inLoginStep = effectiveOnboardingOpen && step === 4 && credentialMode !== "api" && connectPhase !== "idle";
   const host = useLoginAttemptHost(
