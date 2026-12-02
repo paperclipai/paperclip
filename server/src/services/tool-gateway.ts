@@ -3580,8 +3580,14 @@ export function createToolGatewayService(
       );
     }
     const guestBotConnection = await githubGuestBotConnectionForSession(db, session);
-    if (guestBotConnection && !guestRunMayUseTool(tool, guestBotConnection, await githubGuestToolConnectionIds(db, session.companyId, guestBotConnection)))
-      throw new ToolGatewayHttpError(403, "Sponsored GitHub runs can only use their bot's governed connection and the connections that bot lists; sponsorship does not grant personal credentials", "guest_connection_denied");
+    const guestAllowedConnections = guestBotConnection
+      ? await githubGuestToolConnectionIds(db, session.companyId, guestBotConnection)
+      : new Set<string>();
+    const assertGuestMayUseTool = (candidate: ToolGatewayDescriptor) => {
+      if (guestBotConnection && !guestRunMayUseTool(candidate, guestBotConnection, guestAllowedConnections))
+        throw new ToolGatewayHttpError(403, "Sponsored GitHub runs can only use their bot's governed connection and the connections that bot lists; sponsorship does not grant personal credentials", "guest_connection_denied");
+    };
+    assertGuestMayUseTool(tool);
     if (session.identityContextId && session.agentId && tool.connectionId) {
       const [connection] = await db
         .select()
@@ -3630,6 +3636,7 @@ export function createToolGatewayService(
               "This GitHub tool is unavailable for the responsible person",
               "github_tool_unavailable",
             );
+          assertGuestMayUseTool(target);
           const [selectedConnection] = await db
             .select()
             .from(toolConnections)
