@@ -197,6 +197,8 @@ export interface PluginEnvironmentDriverDeclaration {
   requiresAgent?: boolean;
   /** Provides Runner execution, resource preparation, and PRP connections via environmentTask. */
   supportsTasks?: boolean;
+  /** Per-agent concurrency default for new agents using this Runner task driver, from 1 to 50. */
+  defaultMaxConcurrentRuns?: number;
   supportedAdapters?: string[];
   freshWorkspaceVersion?: 1;
   creationOperationVersion?: 1;

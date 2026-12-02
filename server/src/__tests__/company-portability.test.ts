@@ -3678,7 +3678,6 @@ describe("company portability", () => {
         },
         heartbeat: {
           enabled: false,
-          maxConcurrentRuns: 20,
         },
       },
     });
@@ -3753,7 +3752,6 @@ describe("company portability", () => {
       runtimeConfig: {
         heartbeat: {
           enabled: false,
-          maxConcurrentRuns: 20,
         },
       },
     }), { createdByUserId: "user-1" });
