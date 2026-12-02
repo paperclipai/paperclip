@@ -6170,6 +6170,7 @@ export function createToolGatewayService(
           error instanceof PaperclipCloudConnectorError &&
           error.code === "REAUTHORIZATION_REQUIRED"
         ) {
+          const publications: ActivityPublication[] = [];
           await db.transaction(async (tx) => {
             const [currentGrant] = await tx
               .select({
@@ -6198,8 +6199,10 @@ export function createToolGatewayService(
               runId: session.runId,
               issueId: session.issueId,
               inTransaction: true,
+              postCommitPublications: publications,
             });
           });
+          for (const publication of publications) publishActivity(publication);
           throw new ToolGatewayHttpError(
             409,
             "Managed authorization must be reconnected",
