@@ -31,7 +31,7 @@ import { SidebarNavItem } from "./SidebarNavItem.production";
 import { SidebarAgents } from "./SidebarAgents.production";
 import { SidebarProjects } from "./SidebarProjects";
 import { SidebarStarredProjects } from "./SidebarStarredProjects.production";
-import { useDialogActions } from "../context/DialogContext";
+import { useNewSession } from "@/hooks/useNewSession";
 import { useCompany } from "../context/CompanyContext";
 import { heartbeatsApi } from "../api/heartbeats";
 import { instanceSettingsApi } from "../api/instanceSettings";
@@ -44,13 +44,13 @@ import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSh
 import { PluginSlotOutlet } from "@/plugins/slots";
 import { PluginLauncherOutlet } from "@/plugins/launchers";
 import { NotificationsBell } from "./NotificationsBell";
-import { commandMenuKeys, navShortcutKeys, QUICK_ADD_KEYS } from "@/lib/nav-shortcuts";
+import { commandMenuKeys, navShortcutKeys, NEW_SESSION_ARIA_SHORTCUT, newSessionKeys } from "@/lib/nav-shortcuts";
 import { Kbd } from "./Kbd";
 import { openCommandMenu } from "./SidebarRail";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu.production";
 
 export function Sidebar() {
-  const { openQuickAdd } = useDialogActions();
+  const openNewSession = useNewSession();
   // Every labeled section is collapsible (session-scoped, default open) —
   // one policy across static nav groups and the data-driven sections.
   const [workOpen, setWorkOpen] = useState(true);
@@ -133,16 +133,17 @@ export function Sidebar() {
 
       <nav className="flex-1 min-h-0 overflow-y-auto scrollbar-auto-hide flex flex-col gap-4 pointer-coarse:gap-3 px-3 py-2">
         <div className="flex flex-col gap-0.5">
-          {/* New Task button aligned with nav items */}
+          {/* New session button aligned with nav items */}
           <button
-            onClick={() => openQuickAdd()}
-            aria-keyshortcuts="Q"
+            type="button"
+            onClick={openNewSession}
+            aria-keyshortcuts={NEW_SESSION_ARIA_SHORTCUT}
             data-slot="icon-button"
             className="flex items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:py-1 text-(length:--text-compact) font-medium text-foreground/80 hover:bg-accent/50 hover:text-foreground transition-colors"
           >
             <SquarePen className="h-4 w-4 shrink-0" />
-            <span className="truncate">New task</span>
-            <Kbd reveal keys={QUICK_ADD_KEYS} />
+            <span className="truncate">New session</span>
+            <Kbd reveal keys={newSessionKeys()} />
           </button>
           <button type="button" onClick={openCommandMenu} className="flex items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:py-1 text-(length:--text-compact) font-medium text-foreground/80 hover:bg-accent/50 hover:text-foreground transition-colors">
             <Search className="h-4 w-4 shrink-0" />

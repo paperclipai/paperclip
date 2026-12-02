@@ -10,6 +10,7 @@ import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { useRecentTasks } from "@/hooks/useRecentTasks";
 import { useRecentTaskOpenWarmup } from "@/hooks/useRecentTaskOpenWarmup";
 import { projectPinKey, usePinnedNavigation } from "@/hooks/usePinnedNavigation";
+import { useNewSession } from "@/hooks/useNewSession";
 import { useDialogActions } from "@/context/DialogContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { queryKeys } from "@/lib/queryKeys";
@@ -19,7 +20,7 @@ import { agentRouteRef, projectRouteRef } from "@/lib/utils";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { Kbd } from "./Kbd";
 import { HotkeyTooltip } from "./HotkeyTooltip";
-import { commandMenuKeys, navShortcutKeys, type NavShortcutId } from "@/lib/nav-shortcuts";
+import { commandMenuKeys, navShortcutKeys, NEW_SESSION_ARIA_SHORTCUT, newSessionKeys, type NavShortcutId } from "@/lib/nav-shortcuts";
 import { SidebarCollapseToggle, openCommandMenu } from "./SidebarRail";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { useRetroPendingCount } from "./RetrosNavItem";
@@ -171,6 +172,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const location = useLocation();
   useRecentTaskOpenWarmup({ companyId, userId, tasks: session.isSuccess ? recentTasks : NO_RECENT_TASKS, navigationKey: location.pathname });
   const { openNewIssue } = useDialogActions();
+  const openNewSession = useNewSession();
   const attentionCount = useCoordinatorAttentionCount(companyId);
   const { data: projects } = useQuery({ ...companyProjectsQuery(companyId!), enabled: !!companyId });
   const orderedPins = useMemo(() => buildPinnedNavigationItems(pinnedNavigation.pins, agents.data ?? [], destinations,
@@ -196,9 +198,10 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       ? [{ kind: "project" as const, id: project.id, time: projectVisits.entries[project.id]!, project }] : []);
     return [...taskRows, ...chatRows, ...projectRows].sort((a, b) => b.time - a.time);
   }, [agents.data, chats.data, recentTasks, projects, projectVisits, scope]);
-  const newTaskButton = <Button type="button" variant="ghost" className="design-sidebar-new-task rounded-lg" aria-label="New task" onClick={() => openNewIssue()}>
+  const newSessionButton = <Button type="button" variant="ghost" className="design-sidebar-new-task rounded-lg" aria-keyshortcuts={NEW_SESSION_ARIA_SHORTCUT} onClick={openNewSession}>
     <SquarePen aria-hidden />
-    <span className="truncate">New task</span>
+    <span className="truncate">New session</span>
+    <Kbd reveal keys={newSessionKeys()} />
   </Button>;
   return <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><aside className="coordinator-sidebar design-sidebar w-full">
     <div className="design-sidebar-brand">
@@ -208,7 +211,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     </div>
     <nav className="design-sidebar-navigation" aria-label="Workspace navigation">
       <div className="design-sidebar-primary">
-        {newTaskButton}
+        {newSessionButton}
         <div className="design-sidebar-primary my-2">
           {/* Your day first, then conversations, then the dashboards. */}
           <SidebarNavItem className="design-sidebar-item" to="/home" label="Home" shortcut={navShortcutKeys("home")} icon={House} />

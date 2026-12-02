@@ -45,6 +45,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
 import { useSidebar } from "../context/SidebarContext";
+import { useNewSession } from "@/hooks/useNewSession";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { OPEN_SHORTCUTS_EVENT, resolveNavShortcutPath } from "../lib/nav-shortcuts";
 import { useCompanyPageMemory } from "../hooks/useCompanyPageMemory";
@@ -333,7 +334,9 @@ export function Layout() {
 
   useCompanyPageMemory();
 
+  const openNewSession = useNewSession();
   useKeyboardShortcuts({
+    onNewSession: openNewSession,
     onNewIssue: () => openQuickAdd(),
     onQuickAdd: toggleQuickAdd,
     onSearch: openSearch,

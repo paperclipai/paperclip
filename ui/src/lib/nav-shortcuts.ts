@@ -85,6 +85,14 @@ export const NEW_TASK_KEYS = ["N"] as const;
 
 /** The quick add, from the Titan prototype: Q types a task, ⇧Q rambles one. */
 export const QUICK_ADD_KEYS = ["Q"] as const;
+
+export const NEW_SESSION_KEY = "j";
+export const NEW_SESSION_ARIA_SHORTCUT = "Meta+J Control+J";
+
+export function newSessionKeys(): string[] {
+  return [modKeyLabel(), NEW_SESSION_KEY.toUpperCase()];
+}
+
 export const QUICK_RAMBLE_KEYS = ["⇧", "Q"] as const;
 /** The same composer from anywhere in Paperclip, even while typing in a field. */
 export const QUICK_ADD_ANYWHERE_KEYS = ["⌥", "Space"] as const;

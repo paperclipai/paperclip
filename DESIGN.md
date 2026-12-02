@@ -74,6 +74,9 @@ the keycaps. With reduced motion, show them immediately. Icon-only controls use
 a tooltip. Instructional examples and the shortcut reference keep their keycaps
 visible.
 
+New session opens the current company’s Home page and focuses its composer.
+Use Command+J on macOS or Control+J elsewhere. Q opens Quick Add.
+
 ## Mobile navigation and text fields
 
 The fixed bottom navigation uses an opaque surface so scrolling content cannot

@@ -45,6 +45,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
 import { useSidebar } from "../context/SidebarContext";
+import { useNewSession } from "@/hooks/useNewSession";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { SidebarRailProvider, useSidebarRailState, type SidebarRailValue } from "../hooks/useSidebarRail";
 import { resolveNavShortcutPath, type NavShortcutId, OPEN_SHORTCUTS_EVENT } from "../lib/nav-shortcuts";
@@ -447,7 +448,9 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     navigate(resolveNavShortcutPath(destination));
   }, [navigate]);
 
+  const openNewSession = useNewSession();
   useKeyboardShortcuts({
+    onNewSession: openNewSession,
     onNewIssue: () => openQuickAdd(),
     onQuickAdd: toggleQuickAdd,
     onSearch: openSearch,

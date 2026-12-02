@@ -3,7 +3,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useKeyboardShortcuts } from "./useKeyboardShortcuts";
+import { useKeyboardShortcuts, type QuickAddShortcut } from "./useKeyboardShortcuts";
 import type { NavShortcutId } from "../lib/nav-shortcuts";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -11,6 +11,8 @@ import type { NavShortcutId } from "../lib/nav-shortcuts";
 
 function TestHarness({
   onNewIssue,
+  onNewSession,
+  onQuickAdd,
   onSearch,
   onGoToInbox,
   onGoTo,
@@ -19,6 +21,8 @@ function TestHarness({
   onNavigateHistory,
 }: {
   onNewIssue: () => void;
+  onNewSession?: () => void;
+  onQuickAdd?: (shortcut: QuickAddShortcut) => void;
   onSearch?: () => void;
   onGoToInbox?: () => void;
   onGoTo?: (destination: NavShortcutId) => void;
@@ -28,6 +32,8 @@ function TestHarness({
 }) {
   useKeyboardShortcuts({
     onNewIssue,
+    onNewSession,
+    onQuickAdd,
     onSearch,
     onGoToInbox,
     onGoTo,
@@ -49,6 +55,37 @@ describe("useKeyboardShortcuts", () => {
 
   afterEach(() => {
     container.remove();
+  });
+
+  it("opens New session with Command or Control plus J and keeps Q on Quick Add", () => {
+    const root = createRoot(container);
+    const onNewSession = vi.fn();
+    const onQuickAdd = vi.fn();
+    act(() => root.render(<TestHarness onNewIssue={vi.fn()} onNewSession={onNewSession} onQuickAdd={onQuickAdd} />));
+
+    const press = (key: string, modifiers: KeyboardEventInit = {}, target: EventTarget = document) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...modifiers });
+      target.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    const input = document.createElement("input");
+    container.appendChild(input);
+    expect(press("j")).toBe(false);
+    expect(press("J", { metaKey: true, shiftKey: true })).toBe(false);
+    expect(press("j", { metaKey: true }, input)).toBe(true);
+    expect(press("j", { ctrlKey: true })).toBe(true);
+    expect(press("j", { ctrlKey: true, repeat: true })).toBe(true);
+    expect(press("q", {}, input)).toBe(false);
+    expect(press("q")).toBe(true);
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    container.appendChild(dialog);
+    expect(press("j", { metaKey: true })).toBe(false);
+
+    expect(onNewSession).toHaveBeenCalledTimes(2);
+    expect(onQuickAdd).toHaveBeenCalledExactlyOnceWith({ mode: "type", anywhere: false });
+    act(() => root.unmount());
   });
 
   it("steps history with modified brackets and keeps bare brackets for the sidebar and panel", () => {
