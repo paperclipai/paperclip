@@ -1,10 +1,10 @@
 import { beginIdleTrackedWork, idleWorkSnapshot } from "../services/task-admission.js";
-import { randomUUID } from "node:crypto";
+import { createCipheriv, randomBytes, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agentInstructionWorkingCopies, agents, agentApiKeys, agentWakeupRequests, budgetPolicies, companies, companySecretProposals, createDb,
-  adapterAuthSessions, environments, environmentLeases, executionWorkspaces,
+  adapterAuthSessions, environments, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots,
   feedbackExports, feedbackVotes, companySkills, companySkillVersions, companySkillRepositorySnapshots,
   heartbeatRuns, issues, issueWatchdogs, issueThreadInteractions, issueQuestionResponseDeliveries,
   projects, projectWorkspaces, routines, routineTriggers, toolApplications, toolConnections, workspaceOperations, executionWorkspaceRuntimeLeases, type Db,
@@ -174,7 +174,7 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
     if (!externalDatabaseUrl) database = await startEmbeddedPostgresTestDatabase("idle-sleep-safety-");
     db = createDb(externalDatabaseUrl ?? database.connectionString, { maxConnections: 4 });
   }, 60_000);
-  afterEach(async () => { await db.execute(sql`TRUNCATE companies, plugins, environments CASCADE`); });
+  afterEach(async () => { await db.execute(sql`TRUNCATE companies, plugins, environments, execution_workspace_snapshots CASCADE`); });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await database?.cleanup(); }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   const read = () => readIdleSleepSafety(db, owned, () => now, ownerId, emptyLocal);
@@ -898,6 +898,265 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
     }).returning();
     return workspace!;
   }
+
+  async function seedSavedRemoteWorkspace() {
+    const snapshotId = randomUUID();
+    const workspace = await seedRetainedWorkspace({ providerType: "cloud_sandbox", metadata: {
+      remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 2, snapshotId,
+        source: { kind: "empty" }, dirty: false, writerRunId: null, location: null },
+    } });
+    const [operation] = await db.insert(workspaceOperations).values({
+      companyId: workspace.companyId, executionWorkspaceId: workspace.id,
+      phase: "remote_workspace_snapshot", status: "succeeded", finishedAt: new Date(now),
+    }).returning();
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", randomBytes(32), iv);
+    const ciphertext = Buffer.concat([cipher.update("fixture snapshot key"), cipher.final()]);
+    const key = { scheme: "local_encrypted_v1", iv: iv.toString("base64"),
+      tag: cipher.getAuthTag().toString("base64"), ciphertext: ciphertext.toString("base64") };
+    const [snapshot] = await db.insert(executionWorkspaceSnapshots).values({
+      id: snapshotId, companyId: workspace.companyId, executionWorkspaceId: workspace.id,
+      sourceOperationId: operation!.id, epoch: 1, generation: 1, status: "committed",
+      objectKey: `${workspace.companyId}/workspace-snapshots/${workspace.id}/${snapshotId}/fixture`,
+      sha256: "a".repeat(64), manifestDigest: "b".repeat(64), byteSize: 4096,
+      key,
+    }).returning();
+    return { workspace, snapshot: snapshot!, operation: operation! };
+  }
+
+  it("permits a saved remote workspace without deleting files or inventing cleanup receipts", async () => {
+    const { workspace, snapshot, operation } = await seedSavedRemoteWorkspace();
+    expect(await read()).toEqual(none);
+    expect(await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).toEqual([workspace]);
+    expect(await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, snapshot.id))).toEqual([snapshot]);
+    expect(await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, operation.id))).toEqual([operation]);
+  });
+
+  async function seedReleasedRemoteLocation() {
+    const saved = await seedSavedRemoteWorkspace();
+    const { workspace } = saved;
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, workspace.companyId));
+    await db.update(heartbeatRuns).set({ finishedAt: new Date(now) }).where(eq(heartbeatRuns.id, run!.id));
+    const [environment] = await db.insert(environments).values({ name: "Remote fixture", driver: "sandbox" }).returning();
+    const leaseId = randomUUID(), providerLeaseId = "fixture-remote-allocation", remoteCwd = "/remote/fixture";
+    const receipt = { schema: "paperclip.remote-termination.v1", companyId: workspace.companyId,
+      runId: run!.id, leaseId, provider: "fixture-remote", providerLeaseId, state: "stopped", confirmedAt: new Date(now).toISOString() };
+    const [lease] = await db.insert(environmentLeases).values({
+      id: leaseId, companyId: workspace.companyId, environmentId: environment!.id,
+      executionWorkspaceId: workspace.id, heartbeatRunId: run!.id,
+      provider: "fixture-remote", providerLeaseId, status: "released", cleanupStatus: "success", releasedAt: new Date(now),
+      metadata: { remoteCwd, remoteExecutionTermination: receipt },
+    }).returning();
+    const authority = workspace.metadata!.remoteWorkspace as Record<string, unknown>;
+    const metadata = { ...workspace.metadata, remoteWorkspace: { ...authority,
+      location: { environmentId: environment!.id, leaseId, providerLeaseId, remoteCwd } } };
+    await db.update(executionWorkspaces).set({ metadata }).where(eq(executionWorkspaces.id, workspace.id));
+    return { ...saved, workspace: { ...workspace, metadata }, lease: lease!, run: run!, receipt };
+  }
+
+  it.each(["stopped", "destroyed"])("permits a saved remote location with its exact released %s receipt", async state => {
+    const f = await seedReleasedRemoteLocation();
+    await db.update(environmentLeases).set({ metadata: { ...f.lease.metadata,
+      remoteExecutionTermination: { ...f.receipt, state } } }).where(eq(environmentLeases.id, f.lease.id));
+    expect(await read()).toEqual(none);
+    expect((await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspace.id)))[0]?.metadata).toEqual(f.workspace.metadata);
+  });
+
+  it.each([
+    { dirty: true }, { dirty: "false" }, { writerRunId: randomUUID() }, { snapshotId: null },
+    { schema: "future.workspace.v1" }, { epoch: 0 }, { epoch: "2" }, { epoch: 1.5 },
+    { epoch: 9007199254740992 }, { location: [] }, { futureWorker: true }, { source: { kind: "future" } },
+  ])("keeps a remote workspace with unproved authority awake: %j", async change => {
+    const { workspace } = await seedSavedRemoteWorkspace();
+    await db.update(executionWorkspaces).set({ metadata: { ...workspace.metadata,
+      remoteWorkspace: { ...(workspace.metadata!.remoteWorkspace as Record<string, unknown>), ...change } } })
+      .where(eq(executionWorkspaces.id, workspace.id));
+    expect(await read()).toEqual(present);
+  });
+
+  it.each([
+    { status: "pending" }, { status: "uploaded" }, { status: "deleted" },
+    { companyId: randomUUID() }, { executionWorkspaceId: randomUUID() }, { sourceOperationId: randomUUID() },
+    { format: "future.archive.v1" }, { epoch: 3 }, { generation: 0 }, { objectKey: "foreign/object" },
+    { sha256: null }, { manifestDigest: null }, { byteSize: 1 }, { key: null },
+    { deleteAfter: new Date(now) }, { lastError: "save_unconfirmed" },
+  ] satisfies Array<Partial<typeof executionWorkspaceSnapshots.$inferInsert>>)(
+    "keeps a remote workspace with an unproved snapshot awake: %j", async change => {
+      const { snapshot } = await seedSavedRemoteWorkspace();
+      await db.update(executionWorkspaceSnapshots).set(change).where(eq(executionWorkspaceSnapshots.id, snapshot.id));
+      expect(await read()).toEqual(present);
+    },
+  );
+
+  it.each([
+    { status: "running" }, { status: "failed" }, { finishedAt: null }, { phase: "future_save" },
+    { heartbeatRunId: randomUUID() },
+  ])("keeps a remote workspace with an unproved save operation awake: %j", async change => {
+    const { operation } = await seedSavedRemoteWorkspace();
+    const patch: Partial<typeof workspaceOperations.$inferInsert> = { ...change };
+    if (change.heartbeatRunId) {
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, operation.companyId));
+      patch.heartbeatRunId = run!.id;
+    }
+    await db.update(workspaceOperations).set(patch).where(eq(workspaceOperations.id, operation.id));
+    expect(await read()).toEqual(present);
+  });
+
+  it.each(["active", "unreleased", "cleanup_failed", "missing_receipt", "wrong_receipt", "wrong_directory", "unfinished_run", "pending_export"])(
+    "keeps a saved remote location awake with %s evidence", async kind => {
+      const f = await seedReleasedRemoteLocation();
+      if (kind === "active") await db.update(environmentLeases).set({ status: "active" }).where(eq(environmentLeases.id, f.lease.id));
+      if (kind === "unreleased") await db.update(environmentLeases).set({ releasedAt: null }).where(eq(environmentLeases.id, f.lease.id));
+      if (kind === "cleanup_failed") await db.update(environmentLeases).set({ cleanupStatus: "failed" }).where(eq(environmentLeases.id, f.lease.id));
+      if (kind === "unfinished_run") await db.update(heartbeatRuns).set({ finishedAt: null }).where(eq(heartbeatRuns.id, f.run.id));
+      if (kind === "missing_receipt") await db.update(environmentLeases).set({ metadata: { remoteCwd: "/remote/fixture" } }).where(eq(environmentLeases.id, f.lease.id));
+      if (kind === "wrong_receipt") await db.update(environmentLeases).set({ metadata: { ...f.lease.metadata,
+        remoteExecutionTermination: { ...f.receipt, leaseId: randomUUID() } } }).where(eq(environmentLeases.id, f.lease.id));
+      if (kind === "wrong_directory") await db.update(environmentLeases).set({ metadata: { ...f.lease.metadata, remoteCwd: "/remote/other" } }).where(eq(environmentLeases.id, f.lease.id));
+      if (kind === "pending_export") await db.update(environmentLeases).set({ metadata: { ...f.lease.metadata, nativeWorkspaceExportResume: {} } }).where(eq(environmentLeases.id, f.lease.id));
+      expect(await read()).toEqual(present);
+    },
+  );
+
+  it("requires the snapshot source run to finish even when its terminal label is already set", async () => {
+    const { workspace, snapshot, operation } = await seedSavedRemoteWorkspace();
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, workspace.companyId));
+    await db.update(executionWorkspaceSnapshots).set({ sourceRunId: run!.id }).where(eq(executionWorkspaceSnapshots.id, snapshot.id));
+    await db.update(workspaceOperations).set({ heartbeatRunId: run!.id }).where(eq(workspaceOperations.id, operation.id));
+    expect(await read()).toEqual(present);
+    await db.update(heartbeatRuns).set({ finishedAt: new Date(now) }).where(eq(heartbeatRuns.id, run!.id));
+    expect(await read()).toEqual(none);
+  });
+
+  it("requires the exact source operation company and workspace", async () => {
+    const saved = await seedSavedRemoteWorkspace();
+    const other = await seedSavedRemoteWorkspace();
+    await db.update(workspaceOperations).set({ companyId: other.workspace.companyId })
+      .where(eq(workspaceOperations.id, saved.operation.id));
+    expect(await read()).toEqual(present);
+    await db.update(workspaceOperations).set({ companyId: saved.workspace.companyId, executionWorkspaceId: other.workspace.id })
+      .where(eq(workspaceOperations.id, saved.operation.id));
+    expect(await read()).toEqual(present);
+  });
+
+  it("accepts exact host cleanup proof for a released allocation without a run", async () => {
+    const f = await seedReleasedRemoteLocation();
+    const [stamp] = await db.execute<{ value: string }>(sql`SELECT to_char(updated_at AT TIME ZONE 'UTC',
+      'YYYY-MM-DD"T"HH24:MI:SS.US') AS value FROM environment_leases WHERE id = ${f.lease.id}`);
+    const proof = { schema: "paperclip.cleanup-verification.v1", kind: "lease", resourceId: f.lease.id,
+      companyId: f.workspace.companyId, environmentId: f.lease.environmentId,
+      provider: f.lease.provider, providerLeaseId: f.lease.providerLeaseId, heartbeatRunId: null,
+      state: "destroyed", rowUpdatedAt: stamp!.value };
+    await db.update(environmentLeases).set({ heartbeatRunId: null, metadata: {
+      remoteCwd: "/remote/fixture", paperclipCleanupVerification: proof } }).where(eq(environmentLeases.id, f.lease.id));
+    expect(await read()).toEqual(none);
+    await db.update(environmentLeases).set({ metadata: { remoteCwd: "/remote/fixture",
+      paperclipCleanupVerification: { ...proof, rowUpdatedAt: "not-current" } } }).where(eq(environmentLeases.id, f.lease.id));
+    expect(await read()).toEqual(present);
+  });
+
+  async function seedUnusedRemoteReservation(pristine = false) {
+    const saved = await seedSavedRemoteWorkspace();
+    const { workspace } = saved;
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, workspace.companyId));
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(now), runtimeMode: "legacy",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, run!.id));
+    const authority = workspace.metadata!.remoteWorkspace as Record<string, unknown>;
+    const metadata = { ...workspace.metadata, remoteWorkspace: { ...authority,
+      writerRunId: run!.id, ...(pristine ? { snapshotId: null } : {}) } };
+    await db.update(executionWorkspaces).set({ metadata }).where(eq(executionWorkspaces.id, workspace.id));
+    if (pristine) {
+      await db.delete(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, saved.snapshot.id));
+      await db.delete(workspaceOperations).where(eq(workspaceOperations.id, saved.operation.id));
+    }
+    return { ...saved, workspace: { ...workspace, metadata }, run: run! };
+  }
+
+  it.each([false, true])("permits a proved unused reservation after bootstrap ended, pristine=%s", async pristine => {
+    const f = await seedUnusedRemoteReservation(pristine);
+    expect(await read()).toEqual(none);
+    expect((await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspace.id)))[0]?.metadata).toEqual(f.workspace.metadata);
+  });
+
+  it.each(["started", "unknown_start", "unfinished", "retry", "controller", "wrong_kind", "succeeded"])(
+    "keeps an unused-looking reservation awake with %s evidence", async kind => {
+      const f = await seedUnusedRemoteReservation(true);
+      if (kind === "started" || kind === "unknown_start" || kind === "wrong_kind") {
+        await db.update(heartbeatRuns).set({ resultJson: { executionRecovery: {
+          kind: kind === "wrong_kind" ? "unknown" : "bootstrap",
+          providerWorkStarted: kind === "started" ? true : kind === "unknown_start" ? "false" : false,
+        } } }).where(eq(heartbeatRuns.id, f.run.id));
+      }
+      if (kind === "succeeded") await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
+      if (kind === "unfinished") await db.update(heartbeatRuns).set({ finishedAt: null }).where(eq(heartbeatRuns.id, f.run.id));
+      if (kind === "retry") await db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(Date.UTC(2099, 0, 1)) }).where(eq(heartbeatRuns.id, f.run.id));
+      if (kind === "controller") await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.UTC(2099, 0, 1)) }).where(eq(heartbeatRuns.id, f.run.id));
+      expect(await read()).toEqual(present);
+    },
+  );
+
+  it("keeps a pristine-looking reservation with retained recovery files awake", async () => {
+    const f = await seedUnusedRemoteReservation(true);
+    await db.update(executionWorkspaces).set({ metadata: { ...f.workspace.metadata,
+      remoteWorkspaceRecoveredFiles: [] } }).where(eq(executionWorkspaces.id, f.workspace.id));
+    expect(await read()).toEqual(present);
+  });
+
+  it("requires release proof for every allocation of an unused writer", async () => {
+    const f = await seedReleasedRemoteLocation();
+    await db.update(heartbeatRuns).set({ status: "failed", runtimeMode: "legacy",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, f.run.id));
+    await db.update(executionWorkspaces).set({ metadata: { ...f.workspace.metadata, remoteWorkspace: {
+      ...(f.workspace.metadata.remoteWorkspace as Record<string, unknown>), writerRunId: f.run.id,
+    } } }).where(eq(executionWorkspaces.id, f.workspace.id));
+    expect(await read()).toEqual(none);
+    const [otherLease] = await db.insert(environmentLeases).values({ companyId: f.workspace.companyId,
+      environmentId: f.lease.environmentId, heartbeatRunId: f.run.id, provider: "fixture-remote",
+      providerLeaseId: "fixture-other-allocation", status: "released", cleanupStatus: "success", releasedAt: new Date(now),
+    }).returning();
+    expect(await read()).toEqual(present);
+    await db.delete(environmentLeases).where(eq(environmentLeases.id, otherLease!.id));
+    expect(await read()).toEqual(none);
+  });
+
+  it.each(["saved", "pristine"])("accepts a known git source recipe with %s remote state", async kind => {
+    const f = await seedUnusedRemoteReservation(kind === "pristine");
+    const authority = f.workspace.metadata.remoteWorkspace as Record<string, unknown>;
+    await db.update(executionWorkspaces).set({ metadata: { ...f.workspace.metadata,
+      remoteWorkspace: { ...authority, source: { kind: "git", repoUrl: "fixture-repository", ref: null } } } })
+      .where(eq(executionWorkspaces.id, f.workspace.id));
+    expect(await read()).toEqual(none);
+    await db.update(executionWorkspaces).set({ metadata: { ...f.workspace.metadata,
+      remoteWorkspace: { ...authority, source: { kind: "git" } } } }).where(eq(executionWorkspaces.id, f.workspace.id));
+    expect(await read()).toEqual(present);
+  });
+
+  it("does not ignore a foreign allocation bound to an unused writer", async () => {
+    const f = await seedUnusedRemoteReservation(true);
+    const other = await seed();
+    const [environment] = await db.insert(environments).values({ name: "Foreign fixture", driver: "sandbox" }).returning();
+    await db.insert(environmentLeases).values({ companyId: other.companyId, environmentId: environment!.id,
+      heartbeatRunId: f.run.id, provider: "fixture-remote", providerLeaseId: "foreign-allocation",
+      status: "released", cleanupStatus: "success", releasedAt: new Date(now) });
+    expect(await read()).toEqual(present);
+  });
+
+  it("keeps a saved archive with an empty key object awake", async () => {
+    const { snapshot } = await seedSavedRemoteWorkspace();
+    await db.update(executionWorkspaceSnapshots).set({ key: {} }).where(eq(executionWorkspaceSnapshots.id, snapshot.id));
+    expect(await read()).toEqual(present);
+  });
+
+  it.each([
+    { scheme: "future_encryption" }, { iv: null }, { iv: "" }, { iv: "not-base64" },
+    { tag: null }, { tag: "" }, { tag: "too-short" },
+    { ciphertext: null }, { ciphertext: "" }, { ciphertext: "not-base64" },
+  ])("keeps a saved archive with malformed encryption material awake: %j", async change => {
+    const { snapshot } = await seedSavedRemoteWorkspace();
+    await db.update(executionWorkspaceSnapshots).set({ key: { ...snapshot.key, ...change } })
+      .where(eq(executionWorkspaceSnapshots.id, snapshot.id));
+    expect(await read()).toEqual(present);
+  });
 
   it.each(["local_fs", "git_worktree"].flatMap(providerType =>
     ["active", "idle", "in_review", "archived"].map(status => ({ providerType, status }))))(

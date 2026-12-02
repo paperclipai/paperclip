@@ -1,12 +1,10 @@
-import { and, eq, isNull, ne, sql } from "drizzle-orm";
-import { agentWakeupRequests, companies, companyOnboardingSeeds, goals, heartbeatRuns, issueComments, withDedicatedDbConnection, type Db } from "@paperclipai/db";
-import { ONBOARDING_CHAT_ORIGIN_KIND } from "@paperclipai/shared";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { agentWakeupRequests, companies, companyOnboardingSeeds, goals, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { ONBOARDING_CHAT_ORIGIN_KIND, ONBOARDING_WELCOME_CHOICE_KEY_PREFIX, onboardingWelcomeQuestionPayload } from "@paperclipai/shared";
 import { issueService } from "./issues.js";
-import { logActivity } from "./activity-log.js";
-import type { heartbeatService } from "./heartbeat.js";
-import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 
-/** Called by Finish, before navigation. Opening a conversation never starts work. */
 export async function ensureOnboardingChat(db: Db, input: {
   companyId: string; agentId: string; agentName: string; userId: string;
 }) {
@@ -43,30 +41,58 @@ export async function onboardingGreetingNeeded(db: Db, issue: {
   return !comment;
 }
 
-export async function startOnboardingGreeting(db: Db, issue: Parameters<typeof onboardingGreetingNeeded>[1] & {
-  conversationAgentId: string | null;
-}, userId: string, wakeup: ReturnType<typeof heartbeatService>["wakeup"]) {
-  return withDedicatedDbConnection(db, lockDb => lockDb.transaction(async lock => {
-    await lock.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`onboarding-greeting:${issue.id}`}, 0))`);
-    if (!issue.conversationAgentId || !(await onboardingGreetingNeeded(db, issue))) return false;
-    const key = `onboarding-chat-greeting:${issue.id}`;
-    const [receipt] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+export async function prepareOnboardingGreeting(db: Db, issueId: string, agentName: string) {
+  const publications: ActivityPublication[] = [];
+  const receipt = await db.transaction(async tx => {
+    const store = tx as unknown as Db;
+    const [issue] = await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
+    if (!issue?.conversationAgentId || !(await onboardingGreetingNeeded(store, issue))) return { started: false, runId: null };
+
+    const [legacy] = await tx.select({ runId: heartbeatRuns.id }).from(agentWakeupRequests)
       .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, agentWakeupRequests.runId))
       .where(and(eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, issue.conversationAgentId),
-        eq(agentWakeupRequests.idempotencyKey, key), ne(agentWakeupRequests.status, "skipped"), ne(agentWakeupRequests.status, "failed"),
-        ne(agentWakeupRequests.status, "timed_out"),
-        sql`(${heartbeatRuns.status} is null or ${heartbeatRuns.status} not in ('failed', 'cancelled', 'timed_out'))`)).limit(1);
-    if (receipt) return true;
-    const run = await wakeup(issue.conversationAgentId, {
-      source: "on_demand", triggerDetail: "manual", reason: ONBOARDING_CHAT_GREETING_REASON,
-      idempotencyKey: key, requestedByActorType: "user", requestedByActorId: userId, manualUserWake: true,
-      allowRunCoalescing: false, payload: { issueId: issue.id },
-      contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: ONBOARDING_CHAT_GREETING_REASON },
-    });
-    if (!run) throw new Error("The welcome could not start. Please try again.");
-    await logActivity(db, { companyId: issue.companyId, actorType: "user", actorId: userId,
-      action: "issue.onboarding_welcome_started", entityType: "issue", entityId: issue.id,
-      details: { agentId: issue.conversationAgentId, runId: run.id } });
-    return true;
-  }));
+        eq(agentWakeupRequests.idempotencyKey, `onboarding-chat-greeting:${issue.id}`),
+        sql`${agentWakeupRequests.status} in ('pending', 'queued', 'claimed', 'running', 'deferred_issue_execution')`,
+        sql`(${heartbeatRuns.id} is null or ${heartbeatRuns.status} in ('queued', 'running'))`)).limit(1);
+    if (legacy) return { started: false, runId: legacy.runId };
+
+    const comment = await issueService(db).addComment(issue.id,
+      `Welcome to Paperclip! I’m ${agentName}, your first agent teammate.`, {},
+      { metadata: { version: 1, sections: [], onboardingWelcomeAgentId: issue.conversationAgentId } }, tx);
+    await logActivity(store, {
+      companyId: issue.companyId, actorType: "system", actorId: "onboarding",
+      action: "issue.comment_added", entityType: "issue", entityId: issue.id,
+      details: { commentId: comment.id },
+    }, publications);
+    await saveWelcomeChoice(store, issue, comment.id, publications);
+    return { started: true, runId: null };
+  });
+  for (const publication of publications) publishActivity(publication);
+  return receipt;
+}
+
+export async function ensureOnboardingWelcomeChoice(db: Db, issue: { id: string; companyId: string }, welcomeCommentId: string) {
+  const publications: ActivityPublication[] = [];
+  await saveWelcomeChoice(db, issue, welcomeCommentId, publications);
+  for (const publication of publications) publishActivity(publication);
+}
+
+async function saveWelcomeChoice(db: Db, issue: { id: string; companyId: string }, welcomeCommentId: string, publications: ActivityPublication[]) {
+  await issueThreadInteractionService(db).create(issue, {
+    kind: "ask_user_questions",
+    idempotencyKey: `${ONBOARDING_WELCOME_CHOICE_KEY_PREFIX}${issue.id}`,
+    sourceCommentId: welcomeCommentId,
+    resolverPolicy: "human_only",
+    continuationPolicy: "wake_assignee",
+    title: "Choose a starting point",
+    payload: onboardingWelcomeQuestionPayload(),
+  }, { systemId: "onboarding" }, {
+    async afterInsertInTransaction(tx, row) {
+      await logActivity(tx, {
+        companyId: row.companyId, actorType: "system", actorId: "onboarding",
+        action: "issue.thread_interaction_created", entityType: "issue", entityId: row.issueId,
+        details: { interactionId: row.id, interactionKind: row.kind, interactionStatus: row.status },
+      }, publications);
+    },
+  });
 }

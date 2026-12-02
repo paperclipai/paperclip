@@ -16,6 +16,7 @@ import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ConnectionChoiceList } from "@/features/connections/ConnectionChoiceList";
 import { ConnectionAccessDefaults, connectionDefaultSummarySentence } from "@/features/connections/ConnectionSetupFlow";
+import { PluginTile } from "@/pages/apps/PluginMarketplace";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -78,6 +79,7 @@ export function AiProviderSetup({
   initialProtocol,
   providerLabel,
   advancedOnly = false,
+  providerGrid = false,
   hideCancel = false,
   hideProviderHeading = false,
   submitLabel,
@@ -92,6 +94,7 @@ export function AiProviderSetup({
   initialProtocol?: AiProviderRouting["protocol"];
   providerLabel?: string;
   advancedOnly?: boolean;
+  providerGrid?: boolean;
   hideCancel?: boolean;
   hideProviderHeading?: boolean;
   submitLabel?: string;
@@ -220,34 +223,33 @@ export function AiProviderSetup({
       setApiKey("");
     },
   });
-  const choices = (advancedOnly: boolean) => (
-    <ConnectionChoiceList
-      choices={providers
-        .filter((p) => Boolean("advanced" in p && p.advanced) === advancedOnly)
-        .map((p) => ({
-          ...p,
-          icon:
-            p.id === "gateway" || p.id === "local" ? (
-              <span className="flex size-9 items-center justify-center rounded-lg bg-muted">
-                {p.id === "gateway" ? (
-                  <Network className="size-5" />
-                ) : (
-                  <Monitor className="size-5" />
-                )}
-              </span>
-            ) : (
-              <AppLogo name={p.name} brandKey={aiConnectionCatalogSlug(p.id)} />
-            ),
-        }))}
-      onSelect={(id) => {
-        setProvider(id as ProviderChoice);
-        setStep("connect");
-        setApiKey("");
-        setAuth("bearer");
-        save.reset();
-      }}
-    />
-  );
+  function selectProvider(id: string) {
+    setProvider(id as ProviderChoice);
+    setStep("connect");
+    setApiKey("");
+    setAuth("bearer");
+    save.reset();
+  }
+  function choices(advancedFilter?: boolean) {
+    const options = providers
+      .filter(p => advancedFilter === undefined || ("advanced" in p) === advancedFilter)
+      .map(p => ({
+        ...p,
+        icon: p.id === "gateway" || p.id === "local" ? (
+          <span className="flex size-9 items-center justify-center rounded-lg bg-muted">
+            {p.id === "gateway" ? <Network className="size-5" /> : <Monitor className="size-5" />}
+          </span>
+        ) : <AppLogo name={p.name} brandKey={aiConnectionCatalogSlug(p.id)} />,
+      }));
+    if (providerGrid) return (
+      <div role="list" aria-label="Model providers" className="grid gap-2 sm:grid-cols-2">
+        {options.map(p => <PluginTile key={p.id} slug={p.id} name={p.name}
+          description={p.description} brandKey={p.id} icon={p.icon}
+          state="available" statusLabel="" action={null} onOpen={() => selectProvider(p.id)} />)}
+      </div>
+    );
+    return <ConnectionChoiceList choices={options} onSelect={selectProvider} />;
+  }
   const modelSettings = (
     <label className="block space-y-2 text-xs text-muted-foreground">
       Model IDs (comma separated)
@@ -299,7 +301,7 @@ export function AiProviderSetup({
       {agentsView.kind === "error" && <QueryErrorState size="inline" error={agents.error} action="load agents" onRetry={agentsView.retry} retrying={agentsView.isFetching} />}
       {step === "provider" ? (
         <>
-          {advancedOnly ? choices(true) : <>
+          {providerGrid ? choices(advancedOnly || undefined) : advancedOnly ? choices(true) : <>
           {choices(false)}
           <details>
             <summary className="cursor-pointer text-sm text-muted-foreground">

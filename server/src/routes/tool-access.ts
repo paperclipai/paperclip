@@ -1083,7 +1083,15 @@ function connectorEnrollmentPrincipal(req: Request): string {
           // the wizard can ask for it rather than losing the draft.
           const code = error instanceof HttpError ? String((error.details as { code?: unknown })?.code ?? "") : "";
           if (code !== "oauth_manual_client_required" && code !== "oauth_manual_client_rebinding_required"
-            && code !== "oauth_instance_client_endpoint_mismatch") throw error;
+            && code !== "oauth_instance_client_endpoint_mismatch") {
+            if (error instanceof HttpError && result.connection.status === "draft") {
+              const details = error.details && typeof error.details === "object" && !Array.isArray(error.details)
+                ? (error.details as Record<string, unknown>)
+                : {};
+              error.details = { ...details, connectionId: result.connectionId };
+            }
+            throw error;
+          }
           const reason = (error as HttpError).details as { reason?: unknown } | undefined;
           result.auth.startUrl = null;
           result.auth.manualClientRequired = true;
@@ -1967,7 +1975,16 @@ function connectorEnrollmentPrincipal(req: Request): string {
       }, { mutation: false, readContext: connectionRequestContext(req) })));
       visible = visible.filter((_, index) => allowed[index].allowed);
     }
-    res.json({ connections: visible });
+    if (req.actor.type !== "board") {
+      res.json({ connections: visible });
+      return;
+    }
+    // How many of the company's connections this response leaves out: another
+    // person's draft, or a connector whose plugin is unavailable. A board
+    // reader that must know every source (the session replay privacy check)
+    // treats any hidden row as unknown.
+    const total = await svc.countConnections(companyId);
+    res.json({ connections: visible, hiddenCount: Math.max(0, total - visible.length) });
   });
 
   router.post("/companies/:companyId/tools/connections", managementGuard("connections:configure", "POST /companies/:companyId/tools/connections", { personal: true }), validate(createToolConnectionSchema), async (req, res) => {
