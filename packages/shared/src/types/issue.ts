@@ -1497,6 +1497,8 @@ export interface AskUserQuestionsAnswer {
 
 export interface AskUserQuestionsResult {
   version: 1;
+  /** Private interview evidence, separate from the person's answers and saved profile. */
+  workLookup?: { kind: "sources" | "signup_identity" | "unavailable"; text: string };
   outcome?: "skipped" | "withdrawn" | "issue_closed" | "addressee_deleted";
   reason?: string | null;
   answers: AskUserQuestionsAnswer[];

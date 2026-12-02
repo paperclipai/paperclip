@@ -1,3 +1,4 @@
+import { applyWorkInterviewAnswer, interviewQuestionPayload, isWorkInterviewChat, WORK_PROFILE_CHAT, workInterviewCard } from "./work-interview.js";
 import { randomUUID } from "node:crypto";
 import { completionReviewStageEntry } from "./issue-execution-policy.js";
 import { agentConfigurationChangeTargetId } from "./change-consent-gate.js";
@@ -5164,6 +5165,10 @@ export function issueThreadInteractionService(
       const data = normalizeCreateInteractionInput(
         createIssueThreadInteractionSchema.parse(input),
       );
+      const interview = workInterviewCard(data.idempotencyKey);
+      if (interview && (data.kind !== "ask_user_questions" || data.addresseeAgentId || !actor.agentId)) {
+        throw unprocessable("Work interviews must be questions for the owner of a personal chat");
+      }
       const qualityItems = data.kind === "request_confirmation" && data.payload.qualityReview
         ? [data.payload] : data.kind === "request_item_verdicts"
           ? data.payload.items.filter(item => item.qualityReview) : [];
@@ -5184,6 +5189,14 @@ export function issueThreadInteractionService(
           .select({ agentId: issues.conversationAgentId, userId: issues.conversationUserId })
           .from(issues)
           .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
+        if (interview) {
+          const form = interviewQuestionPayload(interview, data.payload.questions[0]?.helpText);
+          data.payload = form;
+          data.title = form.title;
+          data.summary = null;
+          data.resolverPolicy = "human_only";
+          data.continuationPolicy = "wake_assignee";
+        }
         if (conversation?.agentId && conversation.userId) {
           defaultAddresseeUserId = conversation.userId;
           if (data.addresseeUserId && data.addresseeUserId !== defaultAddresseeUserId) {
@@ -5402,7 +5415,9 @@ export function issueThreadInteractionService(
               assigneeUserId: normalizedData.addresseeUserId, lock: true });
           }
           const [issueRow] = await tx
-            .select({ executionPolicy: issues.executionPolicy, status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId, identifier: issues.identifier })
+            .select({ executionPolicy: issues.executionPolicy, status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId, identifier: issues.identifier,
+              createdByUserId: issues.createdByUserId, originKind: issues.originKind, originId: issues.originId, visibility: issues.visibility,
+              channelId: issues.channelId, projectId: issues.projectId })
             .from(issues)
             .where(
               and(
@@ -5528,6 +5543,19 @@ export function issueThreadInteractionService(
             if (pendingQuality.length >= 10) throw conflict("This task already has ten pending quality reviews; resolve or cancel an existing review first", {
               code: "quality_review_pending_limit",
             });
+          }
+          if (interview) {
+            const owner = issueRow.conversationUserId;
+            if (!owner || issueRow.conversationAgentId !== actor.agentId || issueRow.createdByUserId !== owner
+                || issueRow.channelId || issueRow.projectId || (!isWorkInterviewChat(issueRow.originKind) && issueRow.originKind !== "manual")) {
+              throw unprocessable("Open your personal agent chat to review your work profile");
+            }
+            if (issueRow.visibility !== "private" || issueRow.originId !== owner || !isWorkInterviewChat(issueRow.originKind)) {
+              await issueService(tx as unknown as Db).update(issue.id, {
+                companyGuard: issue.companyId, visibility: "private", originId: owner,
+                originKind: isWorkInterviewChat(issueRow.originKind) ? issueRow.originKind : WORK_PROFILE_CHAT,
+              });
+            }
           }
           // An unverified phone caller has no authenticated human identity.
           // Their clarifications use the ordinary task-comment/follow-up queue;
@@ -7065,6 +7093,13 @@ export function issueThreadInteractionService(
         }
       }
 
+      const interview = workInterviewCard(interaction.idempotencyKey);
+      if (interview) {
+        const canonical = interviewQuestionPayload(interview, payload.questionSet?.questions[0]?.initialText);
+        if (!isDeepStrictEqual(canonical.questionSet, payload.questionSet) || !isDeepStrictEqual(canonical.questions, payload.questions)) {
+          throw unprocessable("Open a fresh work interview card");
+        }
+      }
       const postCommitActivityPublications: ActivityPublication[] = [];
       const postCommitBoardEvents: BoardEventView[] = [];
       let shouldTouchIssueAfterCommit = false;
@@ -7075,6 +7110,9 @@ export function issueThreadInteractionService(
           status: issues.status,
           identifier: issues.identifier,
           channelId: issues.channelId,
+          ownerUserId: issues.conversationUserId, visibility: issues.visibility, originId: issues.originId,
+          agentId: issues.conversationAgentId,
+          originKind: issues.originKind,
         }).from(issues)
           .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
         if (!issueRow) throw interactionNotFoundError();
@@ -7092,6 +7130,17 @@ export function issueThreadInteractionService(
         await notifyChatRunMilestones(tx, current);
         await releaseDecisionHeldExecution(tx, current);
         await mutationOptions.beforeResolveInTransaction?.(tx);
+        if (interview) {
+          if (issueRow.visibility !== "private" || issueRow.originId !== issueRow.ownerUserId || !isWorkInterviewChat(issueRow.originKind)
+              || !actor.userId || actor.agentId || actor.runId || actor.systemId || historicalAnswer) {
+            throw unprocessable("Answer the interview in your active personal chat");
+          }
+          await applyWorkInterviewAnswer(tx as unknown as Db, {
+            kind: interview, companyId: issue.companyId, userId: actor.userId, ownerUserId: issueRow.ownerUserId,
+            agentId: issueRow.agentId, createdByAgentId: current.createdByAgentId,
+            answers: normalizedAnswers,
+          });
+        }
         const resolvedAt = new Date();
         const [row] = await tx
           .update(issueThreadInteractions)
@@ -7101,7 +7150,7 @@ export function issueThreadInteractionService(
             result: {
               version: 1,
               answers: normalizedAnswers,
-              summaryMarkdown: input.summaryMarkdown ?? null,
+              summaryMarkdown: interview ? null : input.summaryMarkdown ?? null,
             },
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,

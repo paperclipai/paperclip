@@ -2,7 +2,7 @@ import { sql } from "drizzle-orm";
 import { activityLog, issues } from "@paperclipai/db";
 import type { AuthorizationActor } from "./authorization.js";
 
-const conversationKinds = ["responsibility_dashboard", "responsibility_bar", "responsibility_status_update", "automation_conversation"];
+const conversationKinds = ["responsibility_dashboard", "responsibility_bar", "responsibility_status_update", "automation_conversation", "onboarding_chat", "work_profile_chat"];
 export function isPersonalDashboardConversation(kind: string | null) {
   return kind !== null && conversationKinds.includes(kind);
 }
@@ -16,7 +16,9 @@ export type DashboardConversationFields = {
 
 export function dashboardConversationReadable(actor: AuthorizationActor, issue: DashboardConversationFields) {
   if (!isPersonalDashboardConversation(issue.originKind ?? null)) return true;
-  const ownerId = issue.originKind === "responsibility_dashboard" ? issue.originId : issue.responsibleUserId;
+  const ownerId = issue.originKind === "responsibility_dashboard" ? issue.originId
+    : issue.originKind === "onboarding_chat" || issue.originKind === "work_profile_chat" ? issue.originId ?? issue.responsibleUserId
+    : issue.responsibleUserId;
   if (!ownerId) return false;
   if (actor.type === "board") return actor.userId === ownerId;
   return actor.type === "agent" && !!issue.assigneeAgentId && actor.agentId === issue.assigneeAgentId
@@ -27,7 +29,8 @@ export function dashboardConversationReadable(actor: AuthorizationActor, issue: 
 const personalConversationKinds = sql.join(conversationKinds.map(kind => sql`${kind}`), sql`, `);
 
 export function dashboardConversationCondition(actor: AuthorizationActor) {
-  const owner = sql`case when ${issues.originKind} = 'responsibility_dashboard' then ${issues.originId} else ${issues.responsibleUserId} end`;
+  const owner = sql`case when ${issues.originKind} = 'responsibility_dashboard' then ${issues.originId}
+    when ${issues.originKind} in ('onboarding_chat', 'work_profile_chat') then coalesce(${issues.originId}, ${issues.responsibleUserId}) else ${issues.responsibleUserId} end`;
   const allowed = actor.type === "board" ? sql`${owner} = ${actor.userId ?? null}`
     : actor.type === "agent" ? sql`${issues.assigneeAgentId} = ${actor.agentId ?? null}
       and ${actor.onBehalfOfUserId ? sql`${owner} = ${actor.onBehalfOfUserId}` : sql`true`}
@@ -56,7 +59,7 @@ export function dashboardAuditConversationCondition(userId?: string | null) {
   const entity = activityLog.entityId;
   const privateIssue = sql`select 1 from issues i where i.company_id = ${activityLog.companyId}
     and i.origin_kind in (${personalConversationKinds})
-    and (${userId ?? null}::text is null or (case when i.origin_kind = 'responsibility_dashboard' then i.origin_id else i.responsible_user_id end)
+    and (${userId ?? null}::text is null or (case when i.origin_kind = 'responsibility_dashboard' then i.origin_id when i.origin_kind in ('onboarding_chat','work_profile_chat') then coalesce(i.origin_id, i.responsible_user_id) else i.responsible_user_id end)
       is distinct from ${userId ?? null})`;
   return sql<boolean>`case ${activityLog.entityType}
     when 'issue' then not exists (${privateIssue} and i.id::text = ${entity})

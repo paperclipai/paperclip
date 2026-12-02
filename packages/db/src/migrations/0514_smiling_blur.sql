@@ -1,0 +1,1 @@
+ALTER TABLE "user_company_preferences" ADD COLUMN "work_profile" text;

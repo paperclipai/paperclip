@@ -1,3 +1,4 @@
+import { completeInterviewLookup, workInterviewCard } from "./work-interview.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -1041,6 +1042,10 @@ export function questionResponseDeliveryService(
         adapter,
         errorCode: "question_response_payload_digest_mismatch",
       });
+    }
+
+    if (!externalChatBoundary && workInterviewCard(interaction.idempotencyKey) === "lookup") {
+      await withClaimLease(claimed, () => completeInterviewLookup(db, issue, hydratedInteraction));
     }
 
     // A provider input request can keep its source process alive while it waits

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { companies, issueThreadInteractions } from "@paperclipai/db";
 import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
 import { AUTOMATION_CONVERSATION_ORIGIN_KIND, FAST_RESPONSE_AGENT_GUIDANCE, ONBOARDING_CHAT_ORIGIN_KIND, ONBOARDING_WELCOME_CHOICE_KEY_PREFIX, ONBOARDING_FIRST_TASK_ORIGIN_KIND, RESPONSIBILITY_BAR_ORIGIN_KIND, RESPONSIBILITY_DASHBOARD_ORIGIN_KIND, RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
@@ -25,6 +25,7 @@ import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js
 import { buildPaperclipWakePayload, ConfigurationIncompleteFailure, readHeartbeatWakeComments, PAPERCLIP_WAKE_PAYLOAD_KEY, type createHeartbeatRunPreparation } from "./run-preparation.js";
 import { buildPaperclipTaskMarkdown } from "./task-markdown.js";
 import { deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
+import { isWorkInterviewChat, readWorkProfile, workInterviewCard } from "../work-interview.js";
 import { workspacePreferenceService } from "../workspace-preferences.js";
 
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
@@ -264,19 +265,23 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     : [];
   const onboardingChat = issueContext?.originKind === ONBOARDING_CHAT_ORIGIN_KIND;
   const interactionId = readNonEmptyString(context.interactionId);
-  const [welcome] = onboardingChat && issueRef && interactionId
+  const [chatAnswer] = issueContext?.conversationUserId && issueContext.conversationAgentId === agent.id
+    && isWorkInterviewChat(issueContext.originKind) && issueRef && interactionId
     && context.interactionKind === "ask_user_questions" && context.interactionStatus === "answered"
-    ? await db.select({ result: issueThreadInteractions.result }).from(issueThreadInteractions).where(and(
+    ? await db.select({ result: issueThreadInteractions.result, key: issueThreadInteractions.idempotencyKey,
+        agentId: issueThreadInteractions.createdByAgentId, userId: issueThreadInteractions.createdByUserId }).from(issueThreadInteractions).where(and(
         eq(issueThreadInteractions.id, interactionId),
         eq(issueThreadInteractions.companyId, agent.companyId),
         eq(issueThreadInteractions.issueId, issueRef.id),
-        eq(issueThreadInteractions.idempotencyKey, `${ONBOARDING_WELCOME_CHOICE_KEY_PREFIX}${issueRef.id}`),
+        eq(issueThreadInteractions.resolvedByUserId, issueContext.conversationUserId),
         eq(issueThreadInteractions.kind, "ask_user_questions"),
         eq(issueThreadInteractions.status, "answered"),
-        isNull(issueThreadInteractions.createdByAgentId),
-        isNull(issueThreadInteractions.createdByUserId),
       ))
     : [];
+  const welcome = chatAnswer && !chatAnswer.agentId && !chatAnswer.userId
+    && chatAnswer.key === `${ONBOARDING_WELCOME_CHOICE_KEY_PREFIX}${issueRef?.id}` ? chatAnswer : null;
+  const lookup = chatAnswer?.agentId === agent.id && workInterviewCard(chatAnswer.key) === "lookup"
+    && chatAnswer.result && "answers" in chatAnswer.result ? chatAnswer.result.workLookup : null;
   const startingPoint = welcome?.result && "answers" in welcome.result
     ? welcome.result.answers.find(answer => answer.questionId === "what_next")?.optionIds[0]
     : undefined;
@@ -372,6 +377,17 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       ? await getConversationConfirmationContext({ db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id })
       : null,
     onboardingChat,
+    workLookup: lookup,
+    workInterviewChat: isWorkInterviewChat(issueContext?.originKind ?? ""),
+    canStartWorkInterview: Boolean(
+      issueContext?.originKind === "manual" && issueContext.conversationUserId
+      && issueContext.createdByUserId === issueContext.conversationUserId && !issueContext.chatProvider
+      && issueContext.conversationAgentId === agent.id && !issueContext.projectId),
+    workProfile: issueContext?.conversationUserId && issueContext.conversationAgentId === agent.id
+      && isWorkInterviewChat(issueContext.originKind) && issueContext.originId === issueContext.conversationUserId
+      && !issueContext.chatProvider
+      ? await readWorkProfile(db, agent.companyId, issueContext.conversationUserId)
+      : null,
     onboardingStartingPoint: startingPoint,
     onboardingGreeting: context.wakeReason === "onboarding_chat_greeting",
     issue: issueRef
