@@ -49,6 +49,7 @@ vi.mock("./components/CloudAccessGate", async () => {
 });
 
 vi.mock("./pages/Home", () => ({ Home: () => <div>HOME_PAGE</div> }));
+vi.mock("./pages/CombinedDashboard", () => ({ default: () => <h1>Combined Overview</h1> }));
 vi.mock("./pages/apps/Browse", () => ({ Browse: () => <div>CONNECTORS_PAGE</div> }));
 vi.mock("./pages/apps/AppsConnect", () => ({ AppsConnect: () => <div>CONNECT_APP_PAGE</div> }));
 vi.mock("./pages/AgentChats", () => ({ AgentChats: () => <div>CHATS_PAGE</div> }));
@@ -73,7 +74,7 @@ vi.mock("./context/CompanyContext", () => ({
 
 function LocationProbe() {
   const location = useLocation();
-  return <output data-testid="location">{`${location.pathname}${location.search}`}</output>;
+  return <output data-testid="location">{`${location.pathname}${location.search}${location.hash}`}</output>;
 }
 
 async function renderAppAt(container: HTMLElement, path: string) {
@@ -117,6 +118,18 @@ describe("App deep-link routing for links written outside the app", () => {
     await vi.waitFor(() => expect(container.textContent).toContain(sentinel));
     expect(currentLocation(container)).toBe(to);
     expect(container.textContent).not.toContain("No organization matches prefix");
+    flushSync(() => root.unmount());
+  });
+
+  it.each([
+    ["/overview", "/PAP/overview"],
+    ["/PAP/overview", "/PAP/overview"],
+    ["/dashboard-preview?range=7d#finished", "/PAP/overview?range=7d#finished"],
+    ["/PAP/dashboard-preview?range=7d#finished", "/PAP/overview?range=7d#finished"],
+  ])("opens the combined Overview from %s", async (from, to) => {
+    const root = await renderAppAt(container, from);
+    await vi.waitFor(() => expect(container.querySelector("h1")?.textContent).toBe("Combined Overview"));
+    expect(currentLocation(container)).toBe(to);
     flushSync(() => root.unmount());
   });
 
