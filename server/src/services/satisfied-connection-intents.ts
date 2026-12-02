@@ -3,9 +3,9 @@ import { notifyChatConfirmationResolution } from "./chat-confirmation-notificati
 import { enqueueTerminalIssueInteractionChatPublications } from "./chat-interaction-publications.js";
 import { connectionManagementService } from "./connection-management.js";
 import { chatCredentialEntryGenerations } from "./chat-channels/credentials.js";
-import { and, asc, eq, gt, inArray, isNull, notInArray, or } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import { agents, approvals, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, toolConnections, companyMemberships, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
-import { aiConnectionBindingSchema, connectionIntentPayloadSchema } from "@paperclipai/shared";
+import { aiConnectionBindingSchema, aiConnectionCatalogSlug, connectionIntentPayloadSchema, getAppStoreDefinition } from "@paperclipai/shared";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { chatCredentialRotationId, connectionIntentService } from "./connection-intents.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -111,7 +111,7 @@ async function findRepairedAiConnection(db: Db, task: Task, intent: Intent,
   }
   const [agent] = await db.select({ runtimeConfig: agents.runtimeConfig, updatedAt: agents.updatedAt }).from(agents)
     .where(and(eq(agents.id, payload.requestingAgentId), eq(agents.companyId, task.companyId)));
-  if (!agent || !aiConnectionBindingSchema.safeParse((agent.runtimeConfig as { aiConnection?: unknown } | null)?.aiConnection).success) return null;
+  if (!agent) return null;
   const connection = await connectionIntentService(db).usableConnectionForAgent({ companyId: task.companyId,
     agentId: payload.requestingAgentId, responsibleUserId: intent.addresseeUserId, serviceSlug: payload.serviceSlug,
     purpose: "ai", sourceRunId: intent.sourceRunId ?? null });
@@ -153,17 +153,23 @@ export async function connectionContinuationPendingResponse(db: Db, task: Task, 
 
 export function satisfiedConnectionIntentService(db: Db) {
   let afterId: string | null = null;
+
   return {
-    async sweepPending() {
+    async sweepPending(scope?: { companyId: string; userId: string; interactionId?: string }) {
       const candidates = await db.select({ id: issueThreadInteractions.id, issueId: issues.id, companyId: issues.companyId })
         .from(issueThreadInteractions).innerJoin(issues, and(
           eq(issues.id, issueThreadInteractions.issueId), eq(issues.companyId, issueThreadInteractions.companyId),
         )).where(and(eq(issueThreadInteractions.kind, "connection_intent"), eq(issueThreadInteractions.status, "pending"),
           notInArray(issues.status, ["done", "cancelled"]), isNull(issues.assigneeUserId),
-          ...(afterId ? [gt(issueThreadInteractions.id, afterId)] : [])))
+          ...(scope ? [
+            eq(issueThreadInteractions.companyId, scope.companyId),
+            eq(issueThreadInteractions.addresseeUserId, scope.userId),
+            sql`${issueThreadInteractions.payload}->>'purpose' = 'ai'`,
+            ...(scope.interactionId ? [eq(issueThreadInteractions.id, scope.interactionId)] : []),
+          ] : afterId ? [gt(issueThreadInteractions.id, afterId)] : [])))
         .orderBy(asc(issueThreadInteractions.id)).limit(50);
       // Rotate past unavailable cards so they cannot starve a later ready one.
-      afterId = candidates.length === 50 ? candidates[49]!.id : null;
+      if (!scope) afterId = candidates.length === 50 ? candidates[49]!.id : null;
       let satisfied = 0;
       let failed = 0;
       for (const candidate of candidates) {
@@ -178,16 +184,41 @@ export function satisfiedConnectionIntentService(db: Db) {
               eq(issueThreadInteractions.id, candidate.id), eq(issueThreadInteractions.companyId, candidate.companyId),
               eq(issueThreadInteractions.issueId, candidate.issueId),
             )).for("update");
-            if (!task || !intent) return false;
+            if (!task || !intent || intent.status !== "pending" || ["done", "cancelled"].includes(task.status)) return false;
+            if (scope && intent.addresseeUserId !== scope.userId) return false;
+            const payload = connectionIntentPayloadSchema.safeParse(intent.payload).data;
             if (intent.addresseeUserId && intent.addresseeUserId !== "local-board") {
-              await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+              const [membership] = await tx.select({ status: companyMemberships.status, role: companyMemberships.membershipRole }).from(companyMemberships).where(and(
                 eq(companyMemberships.companyId, candidate.companyId), eq(companyMemberships.principalType, "user"),
                 eq(companyMemberships.principalId, intent.addresseeUserId),
               )).for("share");
+              if (payload?.purpose === "ai" && (membership?.status !== "active" || !membership.role || membership.role === "viewer")) return false;
+            }
+            if (payload?.purpose === "ai" && !payload.agentSetup && !payload.accessRequest &&
+                !task.assigneeUserId && payload.requestingAgentId === task.assigneeAgentId) {
+              const [current] = await tx.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(and(
+                eq(agents.id, payload.requestingAgentId), eq(agents.companyId, task.companyId),
+              ));
+              const binding = aiConnectionBindingSchema.safeParse(current?.runtimeConfig.aiConnection).data;
+              const slug = binding && aiConnectionCatalogSlug(binding.provider);
+              const app = slug && getAppStoreDefinition(slug);
+              if (app && binding && payload.serviceSlug !== binding.provider && payload.serviceSlug !== slug) {
+                // Keep the pending request attached to its original task and responsible user.
+                const target = { ...payload, serviceSlug: app.slug, serviceName: app.name,
+                  serviceLogoUrl: app.branding.logoUrl ?? null, serviceDarkLogoUrl: app.branding.darkLogoUrl ?? null,
+                  phase: "requested" as const };
+                await tx.update(issueThreadInteractions).set({ payload: target, title: `Connect ${app.name}`, updatedAt: new Date() })
+                  .where(eq(issueThreadInteractions.id, intent.id));
+                intent.payload = target;
+                await notifyIssueReviewState(tx, candidate);
+                await logActivity(txDb, { companyId: task.companyId, actorType: "system", actorId: "connection-reconciliation",
+                  action: "issue.connection_intent_retargeted", entityType: "issue", entityId: task.id,
+                  details: { interactionId: intent.id, previousService: payload.serviceSlug, service: app.slug },
+                }, publications);
+              }
             }
             const continues = ["in_progress", "in_review"].includes(task.status);
-            const connection = continues ? await findSatisfiedToolConnection(txDb, task, intent)
-              : ["done", "cancelled"].includes(task.status) ? null : await findAvailableToolConnection(txDb, task, intent);
+            const connection = await findAvailableToolConnection(txDb, task, intent);
             if (!connection) return false;
             await notifyIssueReviewState(tx, candidate);
             const now = new Date();

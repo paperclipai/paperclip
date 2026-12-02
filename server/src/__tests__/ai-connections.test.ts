@@ -1,3 +1,4 @@
+import { connectionIntentBoardRoutes } from "../routes/connection-intents.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
@@ -3170,7 +3171,7 @@ describe("AI connection recovery delivery", () => {
 });
 
 describe("AI connection repaired outside the card (ORG-1406)", () => {
-  it.each(["connected elsewhere", "still unavailable"])("a blocked AI card resumes only when the agent's connection works: %s", async (scenario) => {
+  it.each(["connected elsewhere", "still unavailable", "provider changed", "provider changed and unavailable"])("a blocked AI card resumes only when the agent's connection works: %s", async (scenario) => {
     const userId = `outside-${randomUUID()}`;
     const agentId = randomUUID();
     const issueId = randomUUID();
@@ -3185,17 +3186,40 @@ describe("AI connection repaired outside the card (ORG-1406)", () => {
     await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
     await issueRecoveryActionService(db).upsertSourceScoped({ companyId, sourceIssueId: issueId, kind: "configuration_validation", cause: "configuration_incomplete", fingerprint: `ai:${issueId}`, nextAction: "Reconnect", ownerType: "board", evidence: { latestRunId: failedRunId } });
     // The account is saved from Settings → AI accounts, never through this card.
-    if (scenario === "connected elsewhere") await create(userId, `Outside ${issueId}`);
+    const valid = scenario === "connected elsewhere" || scenario === "provider changed";
+    if (valid) await create(userId, `Outside ${issueId}`);
+    if (scenario.startsWith("provider changed")) {
+      const [original] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, pending.interactionId!));
+      await db.update(issueThreadInteractions).set({
+        title: "Connect OpenAI",
+        payload: { ...original!.payload, serviceSlug: "openai", serviceName: "OpenAI" },
+      }).where(eq(issueThreadInteractions.id, pending.interactionId!));
+    }
     const wakeup = vi.fn(async (_agentId, opts) => {
       await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", status: "queued", idempotencyKey: opts.idempotencyKey });
       return null;
     });
-    await satisfiedConnectionIntentService(db).sweepPending();
+    const app = express();
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId, companyIds: [companyId] };
+      next();
+    });
+    app.use(connectionIntentBoardRoutes(db, { wakeup } as never));
+    const setup = await request(app).get(`/connection-intents/${pending.interactionId}/setup-options`);
+    expect(setup.status).toBe(200);
+    expect(setup.body.interaction.status).toBe(valid ? "expired" : "pending");
+    const recheck = satisfiedConnectionIntentService(db);
+    await recheck.sweepPending({ companyId, userId });
     const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+    await delivery.deliver(pending.interactionId!);
     await delivery.deliver(pending.interactionId!);
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, pending.interactionId!));
-    if (scenario === "connected elsewhere") {
+    if (scenario.startsWith("provider changed")) {
+      expect(card.title).toBe("Connect Anthropic");
+      expect(card.payload).toMatchObject({ serviceSlug: "anthropic" });
+    }
+    if (valid) {
       expect(card.status).toBe("expired");
       expect(issue.status).toBe("in_progress");
       expect(wakeup).toHaveBeenCalledTimes(1);

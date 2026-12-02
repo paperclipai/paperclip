@@ -143,23 +143,27 @@ export function ConnectionIntentInteractionBody({
 
   const setupQuery = useQuery({
     queryKey: ["connection-intent", interaction.id, "setup-options"],
-    queryFn: () => connectionIntentsApi.setupOptions(interaction.id),
+    queryFn: ({ signal }) => connectionIntentsApi.setupOptions(interaction.id, signal),
+    retry: false,
+    networkMode: "always",
     enabled: isAddressee && isPending,
-    refetchInterval: isPending && (open || interaction.payload.phase === "authorizing") ? 2_000 : false,
+    refetchInterval: (query) =>
+      query.state.status !== "error" && (open || interaction.payload.phase === "authorizing") ? 2_000 : false,
   });
   const setupView = useQueryView(setupQuery);
+  const setupFailed = setupQuery.isError && !setupQuery.data;
   // Loaded options stay usable through a transient refetch failure (`stale`);
   // only a real failure, or nothing loaded yet, shows the setup placeholder.
-  const setupUnavailable = setupQuery.isLoading || setupView.kind === "reconnecting" || setupView.kind === "error";
+  const setupUnavailable = setupQuery.isLoading || setupFailed || setupView.kind === "error";
 
   useEffect(() => {
     const current = setupQuery.data?.interaction;
-    if (current && current.status !== "pending" && isPending) {
+    if (current && isPending && (current.status !== "pending" || current.payload.serviceSlug !== interaction.payload.serviceSlug)) {
       void invalidateTask(current);
       setOpen(false);
       returnFocusToCard();
     }
-  }, [setupQuery.data?.interaction, isPending]);
+  }, [setupQuery.data?.interaction, isPending, interaction.payload.serviceSlug]);
 
   const completeMutation = useMutation({
     mutationFn: (connectionId: string) =>
@@ -391,7 +395,7 @@ export function ConnectionIntentInteractionBody({
             Access applies to {interaction.payload.requestingAgentName} only{askFirst > 0 ? ` · ${askFirst} still ${askFirst === 1 ? "asks" : "ask"} you first` : ""}.
           </NeedsYouPanelNote>
         </NeedsYouPanel>
-        {setupView.kind === "error" ? <QueryErrorState error={setupView.error} onRetry={setupView.retry} /> : null}
+        {setupFailed || setupView.kind === "error" ? <QueryErrorState error={setupView.error} onRetry={setupView.retry} /> : null}
         {completeMutation.error || declineMutation.error ? <p role="alert" className="text-sm text-destructive">{describeError(completeMutation.error ?? declineMutation.error).body}</p> : null}
         {setupQuery.data?.canGrantAccess === false ? <p role="status" className="text-sm text-muted-foreground">Connection manager required.</p> : null}
         <DecisionCardFooter leading={footerSlot}>
@@ -421,7 +425,7 @@ export function ConnectionIntentInteractionBody({
             <span className="shrink-0 text-muted-foreground">{tool.permission === "allowed" ? "Allowed" : "Ask first"}</span>
           </li>)}
         </ul>
-        {setupView.kind === "error" ? <QueryErrorState size="inline" error={setupQuery.error} action="load this access request" onRetry={setupView.retry} retrying={setupView.isFetching} /> : null}
+        {setupFailed || setupView.kind === "error" ? <QueryErrorState size="inline" error={setupQuery.error} action="load this access request" onRetry={setupView.retry} retrying={setupView.isFetching} /> : null}
         {completeMutation.error || declineMutation.error ? <p role="alert" className="text-sm text-destructive">{describeError(completeMutation.error ?? declineMutation.error).body}</p> : null}
         {setupQuery.data?.canGrantAccess === false ? <p role="status" className="text-sm text-muted-foreground">Connection manager required.</p> : null}
         <DecisionCardFooter leading={footerSlot}>
@@ -441,12 +445,12 @@ export function ConnectionIntentInteractionBody({
   const readyForAdoption = setupQuery.data?.aiConnectionRequiresAdoption
     ? adoptionConnectionId ?? (selectedReady ? repair.connection.id : null)
     : null;
-  const setupContent = setupQuery.isLoading || setupView.kind === "reconnecting" ? (
+  const setupContent = setupQuery.isLoading ? (
                 <div className="flex min-h-48 items-center justify-center gap-2 text-sm text-muted-foreground">
                   <Loader2 className="h-4 w-4 animate-spin" /> Loading
                   connection options…
                 </div>
-              ) : setupView.kind === "error" ? (
+              ) : setupFailed || setupView.kind === "error" ? (
                 <div className="py-6">
                   <QueryErrorState
                     error={setupQuery.error}
