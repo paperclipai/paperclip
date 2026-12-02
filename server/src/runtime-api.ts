@@ -1,6 +1,7 @@
 import os from "node:os";
 import type { Server } from "node:http";
 import { isIP } from "node:net";
+import { resolveConfiguredBasePath } from "./base-path.js";
 
 const runtimeApiListeners = new Set<Server>();
 const registeredRuntimeApiListeners = new WeakSet<Server>();
@@ -59,6 +60,11 @@ function isLinkLocalHost(host: string): boolean {
   return false;
 }
 
+function withRuntimeBasePath(url: string, basePath = resolveConfiguredBasePath()): string {
+  if (basePath === "" || url === "") return url;
+  return url.endsWith("/") ? `${url.slice(0, -1)}${basePath}` : `${url}${basePath}`;
+}
+
 function formatOrigin(protocol: string, host: string, port: number): string {
   const normalizedHost = host.includes(":") && !host.startsWith("[") && !host.endsWith("]")
     ? `[${host}]`
@@ -111,7 +117,7 @@ export function chooseLocalRuntimeApiUrl(input: {
   const connectHost = bindHost === "::" ? "::1"
     : bindHost === "0.0.0.0" ? "127.0.0.1"
     : bindHost;
-  return formatOrigin("http:", connectHost, input.port);
+  return withRuntimeBasePath(formatOrigin("http:", connectHost, input.port));
 }
 
 export function resolveLocalRuntimeApiUrl(): string {
@@ -143,25 +149,25 @@ export function choosePrimaryRuntimeApiUrl(input: {
   port: number;
 }): string {
   const explicitOrigin = parsePublicOrigin(input.authPublicBaseUrl);
-  if (explicitOrigin) return explicitOrigin;
+  if (explicitOrigin) return withRuntimeBasePath(explicitOrigin);
 
   const bindHost = normalizeHost(input.bindHost);
   if (bindHost && !isWildcardHost(bindHost) && isLoopbackHost(bindHost)) {
-    return formatOrigin("http:", bindHost, input.port);
+    return withRuntimeBasePath(formatOrigin("http:", bindHost, input.port));
   }
 
   const allowedHostname = input.allowedHostnames
     .map((value) => value.trim())
     .find(Boolean);
   if (allowedHostname) {
-    return formatOrigin("http:", allowedHostname, input.port);
+    return withRuntimeBasePath(formatOrigin("http:", allowedHostname, input.port));
   }
 
   if (bindHost && !isWildcardHost(bindHost)) {
-    return formatOrigin("http:", bindHost, input.port);
+    return withRuntimeBasePath(formatOrigin("http:", bindHost, input.port));
   }
 
-  return formatOrigin("http:", "localhost", input.port);
+  return withRuntimeBasePath(formatOrigin("http:", "localhost", input.port));
 }
 
 export function collectReachableInterfaceHosts(input: {
@@ -243,5 +249,5 @@ export function buildRuntimeApiCandidateUrls(input: {
     );
   }
 
-  return candidates;
+  return candidates.map((candidate) => withRuntimeBasePath(candidate));
 }

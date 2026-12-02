@@ -78,6 +78,17 @@ describe("resolveBasePath", () => {
     expect(() => resolveBasePath("/pap%2e%2e")).toThrow(InvalidBasePathError);
   });
 
+  it("rejects a base path that collides with a route the server serves at the root", () => {
+    for (const reserved of ["/api", "/assets", "/fonts", "/mcp", "/dot-mcp", "/.well-known", "/_plugins"]) {
+      expect(() => resolveBasePath(reserved)).toThrow(InvalidBasePathError);
+    }
+    expect(() => resolveBasePath("/API/v2")).toThrow(InvalidBasePathError);
+  });
+
+  it("allows a reserved word below the first segment", () => {
+    expect(resolveBasePath("/tools/api")).toBe("/tools/api");
+  });
+
   it("names the offending value in the error", () => {
     expect(() => resolveBasePath("/pa perclip")).toThrow(/pa perclip/);
   });

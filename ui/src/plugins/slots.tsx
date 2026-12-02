@@ -18,6 +18,9 @@
  * @see PLUGIN_SPEC.md §19 — UI Extension Model
  * @see PLUGIN_SPEC.md §19.0.3 — Bundle Serving
  */
+
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import {
   Component,
   createElement,
@@ -259,7 +262,7 @@ function buildPluginModuleKey(contribution: PluginUiContribution): string {
 
 function buildPluginUiUrl(contribution: PluginUiContribution): string {
   const cacheHint = encodeURIComponent(contribution.updatedAt ?? contribution.version ?? "0");
-  return `/_plugins/${encodeURIComponent(contribution.pluginId)}/ui/${contribution.uiEntryFile}?v=${cacheHint}`;
+  return withBasePath(`/_plugins/${encodeURIComponent(contribution.pluginId)}/ui/${contribution.uiEntryFile}?v=${cacheHint}`, appBasePath);
 }
 
 /**

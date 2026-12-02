@@ -223,7 +223,8 @@ import { remoteAgentProfileRoutes } from "./routes/remote-agent-profiles.js";
 import { pluginUiStaticRoutes } from "./routes/plugin-ui-static.js";
 import { readBrandedStaticIndexHtml } from "./static-index-html.js";
 import { resolveConfiguredBasePath } from "./base-path.js";
-import { applyBasePathToHtml } from "./ui-base-path.js";
+import { basePathRewrite } from "./middleware/base-path.js";
+import { applyBasePathToHtml, applyBasePathToManifest } from "./ui-base-path.js";
 import { staticUiCacheControl } from "./static-ui-cache.js";
 import { staticUiCompression } from "./middleware/static-ui-compression.js";
 import { applyUiBranding } from "./ui-branding.js";
@@ -538,12 +539,11 @@ export async function createApp(
 ) {
   const app = express();
   const basePath = resolveConfiguredBasePath();
-  const apiMount = (suffix = "") => `${basePath}/api${suffix}`;
-  const uiMount = basePath === "" ? "/" : basePath;
+  app.use(basePathRewrite(basePath));
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
-  if (serverMetrics) app.use(apiMount(), serverMetricsArrival());
+  if (serverMetrics) app.use("/api", serverMetricsArrival());
   // First, so the reported server time includes admission and database waits.
-  app.use(apiMount(), apiServerTiming());
+  app.use("/api", apiServerTiming());
   app.use(databaseOperationMiddleware);
   app.use(idleAdmissionMiddleware);
   const staticUi = express.Router();
@@ -595,7 +595,7 @@ export async function createApp(
   const jsonBodyParser = express.json({ limit: DEFAULT_JSON_BODY_LIMIT, verify: captureRawBody });
   // File tickets authenticate before parsing bytes; JSON attachments must remain bytes too.
   app.use((req, res, next) => (dotPrincipalHttp.matchesPost(req) || ["/mcp/files/upload", "/mcp/runner/files/upload"].includes(req.path)) ? next() : jsonBodyParser(req, res, next));
-  app.use(apiMount(), apiCompression());
+  app.use("/api", apiCompression());
   app.use(httpLogger);
   // Paperclip Cloud only: link server analytics events to the browser session
   // that caused them. Self-hosted servers never mount this, so posthog-js
@@ -627,13 +627,13 @@ export async function createApp(
   app.use(cloudRuntimeIdentityMiddleware(db));
   // Routine probes stop before session/actor resolution, even after claim.
   // Keep hostname validation and the signed-bootstrap endpoint guard above.
-  app.use(apiMount("/liveness"), livenessRoutes());
-  app.use(apiMount("/ready"), readinessRoutes());
+  app.use("/api/liveness", livenessRoutes());
+  app.use("/api/ready", readinessRoutes());
   // A signed claim above commits identity before any normal request can seed
   // company data. Unclaimed probes bypass session resolution as well as SQL.
   app.use(cloudWarmStandbyMiddleware(isWarmStandby, health, staticUi));
   const workerManager = opts.pluginWorkerManager ?? createPluginWorkerManager();
-  app.use(apiMount("/customer-success/v1"), customerSuccessRoutes(db, opts.storageService, {
+  app.use("/api/customer-success/v1", customerSuccessRoutes(db, opts.storageService, {
     pluginWorkerManager: workerManager,
   }));
   app.use(museTransportRoutes(db, opts.authPublicBaseUrl));
@@ -690,9 +690,9 @@ export async function createApp(
   app.use(runnerCallOutcomeMiddleware(db));
   app.use(connectionEventWakeRoutes(db));
   app.use(skillAccessRequestContext);
-  app.use(apiMount("/auth"), authRoutes(db));
+  app.use("/api/auth", authRoutes(db));
   if (opts.betterAuthHandler) {
-    app.all(apiMount("/auth/{*authPath}"), opts.betterAuthHandler);
+    app.all("/api/auth/{*authPath}", opts.betterAuthHandler);
   }
   app.use(llmRoutes(db));
 
@@ -723,17 +723,17 @@ export async function createApp(
   app.use(chatWebhookRoutes(chatChannels));
   // The instance validates single-use registration state and its trusted
   // current origin. These exact callback routes are the public setup returns.
-  app.get(apiMount("/chat-github/manifest/callback"), async (req, res) => {
+  app.get("/api/chat-github/manifest/callback", async (req, res) => {
     res.set("Cache-Control", "no-store");
     res.set("Referrer-Policy", "no-referrer");
     const redirect = await chatChannels.githubWizard.directCallback(String(req.query.state ?? ""), String(req.query.code ?? ""), req.actor);
     res.redirect(303, redirect);
   });
-  app.get(apiMount("/chat-github/cloud/callback"), async (req, res) => {
+  app.get("/api/chat-github/cloud/callback", async (req, res) => {
     res.set("Cache-Control", "no-store"); res.set("Referrer-Policy", "no-referrer");
     res.redirect(303, await chatChannels.githubWizard.cloudCallback(String(req.query.state ?? ""), String(req.query.registration ?? ""), typeof req.query.claim === "string" ? req.query.claim : undefined, req.actor));
   });
-  app.get(apiMount("/chat-github/identity/callback"), async (req, res) => {
+  app.get("/api/chat-github/identity/callback", async (req, res) => {
     res.set("Cache-Control", "no-store"); res.set("Referrer-Policy", "no-referrer");
     res.redirect(303, await chatChannels.githubWizard.identityCallback(String(req.query.state ?? ""), String(req.query.code ?? ""), req.actor));
   });
@@ -778,7 +778,7 @@ export async function createApp(
   void instanceSettingsService(db)
     .getExperimental()
     .catch(() => {});
-  app.use(apiMount("/internal/cloud-inference"), cloudInferenceInternalProxyRoutes(cloudTrialInferenceController));
+  app.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(cloudTrialInferenceController));
 
   // Mount API routes
   const api = Router();
@@ -1189,13 +1189,12 @@ export async function createApp(
 
   api.use(museBoardRoutes(db, opts.authPublicBaseUrl));
   api.use(museQualificationRoutes(db));
-  if (serverMetrics) app.use(apiMount(), serverMetricsAgentPreHandler(serverMetrics));
-  app.use(apiMount(), api);
-  app.use(apiMount(), (_req, res) => {
+  if (serverMetrics) app.use("/api", serverMetricsAgentPreHandler(serverMetrics));
+  app.use("/api", api);
+  app.use("/api", (_req, res) => {
     res.status(404).json({ error: "API route not found" });
   });
   app.use(
-    uiMount,
     pluginUiStaticRoutes(db, {
       localPluginDir: opts.localPluginDir ?? DEFAULT_LOCAL_PLUGIN_DIR,
       resolvePackageRoot: bundledPackageResolver?.resolve,
@@ -1236,6 +1235,15 @@ export async function createApp(
       // Serve root/index through the same runtime HTML transform as SPA routes.
       staticUi.get(["/", "/index.html"], (_req, res) => {
         res.type("html").set("Cache-Control", "no-cache").send(readBrandedStaticIndexHtml(uiDist, basePath));
+      });
+      staticUi.get("/site.webmanifest", (_req, res, next) => {
+        try {
+          const manifest = fs.readFileSync(path.join(uiDist, "site.webmanifest"), "utf-8");
+          res.type("application/manifest+json").set("Cache-Control", "no-cache")
+            .send(applyBasePathToManifest(manifest, basePath));
+        } catch (err) {
+          next(err);
+        }
       });
       // Non-hashed static files (favicon.ico, manifest, robots.txt, etc.):
       // short cache so operators who swap them out see the new version
@@ -1349,6 +1357,15 @@ export async function createApp(
     });
     const renderViteHtml = viteHtmlRenderer;
 
+    staticUi.get("/site.webmanifest", (_req, res, next) => {
+      try {
+        const manifest = fs.readFileSync(path.join(publicUiRoot, "site.webmanifest"), "utf-8");
+        res.type("application/manifest+json").set("Cache-Control", "no-cache")
+          .send(applyBasePathToManifest(manifest, basePath));
+      } catch (err) {
+        next(err);
+      }
+    });
     if (fs.existsSync(publicUiRoot)) {
       staticUi.use(staticUiFiles(publicUiRoot, { index: false }));
     }
@@ -1367,7 +1384,7 @@ export async function createApp(
     staticUi.use(vite.middlewares);
   }
 
-  app.use(uiMount, staticUi);
+  app.use(staticUi);
   app.use(errorHandler);
 
   // A build whose asset names collide with different published bytes refuses

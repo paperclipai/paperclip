@@ -18,11 +18,16 @@ function alreadyPrefixed(url: string, basePath: string): boolean {
   return rest === "" || rest.startsWith("/");
 }
 
+function withBasePath(url: string, basePath: string): string {
+  if (!url.startsWith("/") || url.startsWith("//")) return url;
+  if (alreadyPrefixed(url, basePath)) return url;
+  return `${basePath}${url}`;
+}
+
 function prefixRootAbsoluteUrls(html: string, basePath: string): string {
   return html.replace(ROOT_ABSOLUTE_ATTRIBUTE, (match, attribute: string, url: string) => {
-    if (url.startsWith("//")) return match;
-    if (alreadyPrefixed(url, basePath)) return match;
-    return `${attribute}${basePath}${url}"`;
+    const routed = withBasePath(url, basePath);
+    return routed === url ? match : `${attribute}${routed}"`;
   });
 }
 
@@ -49,4 +54,30 @@ function publishBasePath(html: string, basePath: string): string {
 export function applyBasePathToHtml(html: string, basePath: string): string {
   if (basePath === "") return html;
   return prefixRootAbsoluteUrls(publishBasePath(html, basePath), basePath);
+}
+
+export function applyBasePathToManifest(manifest: string, basePath: string): string {
+  if (basePath === "") return manifest;
+
+  const parsed = JSON.parse(manifest) as Record<string, unknown>;
+  for (const key of ["id", "start_url", "scope"]) {
+    if (typeof parsed[key] === "string") {
+      parsed[key] = withBasePath(parsed[key] as string, basePath);
+    }
+  }
+  for (const key of ["icons", "shortcuts", "screenshots"]) {
+    const entries = parsed[key];
+    if (!Array.isArray(entries)) continue;
+    parsed[key] = entries.map((entry) => {
+      if (!entry || typeof entry !== "object") return entry;
+      const copy = { ...(entry as Record<string, unknown>) };
+      for (const urlKey of ["src", "url"]) {
+        if (typeof copy[urlKey] === "string") {
+          copy[urlKey] = withBasePath(copy[urlKey] as string, basePath);
+        }
+      }
+      return copy;
+    });
+  }
+  return JSON.stringify(parsed, null, 2);
 }

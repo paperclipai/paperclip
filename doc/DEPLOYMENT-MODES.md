@@ -79,11 +79,20 @@ Paperclip now treats **bind** as a separate concern from auth:
 ## Base Path
 
 Set `PAPERCLIP_BASE_PATH` to serve Paperclip under a subpath of a shared host, for
-example `https://example.com/_paperclip/`. The server mounts the API and the UI under
-that path. The server also rewrites the asset URLs in `index.html` and publishes the
-base path to the browser in a `paperclip-base-path` meta tag. The client reads that
-tag once, and uses it for the router, for `fetch`, for WebSocket connections and for
-asset links.
+example `https://example.com/_paperclip/`.
+
+The server removes the base path from every request before any route, policy or path
+check sees it. The application therefore runs as if it were at the site root, and
+every `/api/...` rule keeps working. WebSocket upgrades do not pass through that
+chain, so the server strips them separately, before any upgrade handler reads the
+URL.
+
+The server also rewrites the asset URLs in `index.html`, rewrites `start_url`,
+`scope` and the icon paths in `site.webmanifest`, and publishes the base path to the
+browser in a `paperclip-base-path` meta tag. The client reads that tag once, and uses
+it for the router, for `fetch`, for WebSocket connections, for the service worker, for
+plugin frames and for asset links. Agents receive a runtime API URL that already
+carries the base path.
 
 ```
 PAPERCLIP_BASE_PATH=/_paperclip
@@ -95,6 +104,8 @@ Rules:
   default and nothing changes.
 - A leading slash is optional. A trailing slash is removed.
 - A segment may contain only letters, digits, dot, dash, underscore and tilde.
+- The first segment may not be a path the server already serves at the site root:
+  `api`, `assets`, `fonts`, `mcp`, `dot-mcp`, `.well-known` or `_plugins`.
 - The server refuses to start if the value is not a valid path. A relative segment, a
   query string, a fragment, a backslash, whitespace, or a full URL is rejected.
 

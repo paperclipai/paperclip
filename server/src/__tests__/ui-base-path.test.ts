@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { applyBasePathToHtml } from "../ui-base-path.js";
+import { applyBasePathToHtml, applyBasePathToManifest } from "../ui-base-path.js";
 
 const HEAD = [
   "<!DOCTYPE html>",
@@ -80,5 +80,48 @@ describe("applyBasePathToHtml", () => {
     expect(applyBasePathToHtml('<a href="/">Home</a>', "/_paperclip")).toBe(
       '<a href="/_paperclip/">Home</a>',
     );
+  });
+});
+
+describe("applyBasePathToManifest", () => {
+  const MANIFEST = JSON.stringify({
+    id: "/",
+    name: "Paperclip",
+    start_url: "/",
+    scope: "/",
+    icons: [
+      { src: "/android-chrome-192x192.png", sizes: "192x192" },
+      { src: "https://cdn.example.com/icon.png", sizes: "512x512" },
+    ],
+  });
+
+  it("returns the manifest unchanged at the site root", () => {
+    expect(applyBasePathToManifest(MANIFEST, "")).toBe(MANIFEST);
+  });
+
+  it("moves the identity, launch URL and scope under the base path", () => {
+    const parsed = JSON.parse(applyBasePathToManifest(MANIFEST, "/_paperclip"));
+
+    expect(parsed.id).toBe("/_paperclip/");
+    expect(parsed.start_url).toBe("/_paperclip/");
+    expect(parsed.scope).toBe("/_paperclip/");
+  });
+
+  it("moves the icon sources under the base path", () => {
+    const parsed = JSON.parse(applyBasePathToManifest(MANIFEST, "/_paperclip"));
+
+    expect(parsed.icons[0].src).toBe("/_paperclip/android-chrome-192x192.png");
+  });
+
+  it("leaves an absolute icon source alone", () => {
+    const parsed = JSON.parse(applyBasePathToManifest(MANIFEST, "/_paperclip"));
+
+    expect(parsed.icons[1].src).toBe("https://cdn.example.com/icon.png");
+  });
+
+  it("is idempotent", () => {
+    const once = applyBasePathToManifest(MANIFEST, "/_paperclip");
+
+    expect(applyBasePathToManifest(once, "/_paperclip")).toBe(once);
   });
 });

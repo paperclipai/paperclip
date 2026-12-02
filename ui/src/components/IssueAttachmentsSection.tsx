@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { FILE_DROP_TARGET_ATTRIBUTE } from "@/lib/file-drop-target";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { isTextAttachment } from "@/lib/issue-attachments";
@@ -172,7 +174,7 @@ function VideoAttachmentCard({
   const filename = attachmentFilename(attachment);
   return (
     <Card id={`attachment-${attachment.id}`} className="block scroll-mt-20 overflow-hidden py-0">
-      <OutputVideoPlayer src={attachment.contentPath} title={filename} />
+      <OutputVideoPlayer src={withBasePath(attachment.contentPath, appBasePath)} title={filename} />
       <div className="flex flex-col gap-2 p-3 md:flex-row md:items-center md:justify-between">
         <div className="min-w-0">
           <p className="break-words text-sm font-semibold text-foreground">{filename}</p>
@@ -302,7 +304,7 @@ export function IssueAttachmentsSection({
               onClick={() => onImageClick(attachment)}
             >
               <img
-                src={attachment.contentPath}
+                src={withBasePath(attachment.contentPath, appBasePath)}
                 alt={attachment.originalFilename ?? "attachment"}
                 className="h-full w-full object-cover"
                 loading="lazy"
