@@ -420,6 +420,15 @@ Cloud evidence is private; the public history publisher rejects these bundles.
 The private provider uses conditional S3 identity/stack leases and intent/receipt
 ownership manifests. An expired lease permits cleanup recovery, not reuse.
 
+If the question/resume journey finds a failed agent run before a stable question
+checkpoint, it saves `private-stories/question-answer-resume/clarification-run-failure.json`.
+This private receipt contains only the bound task/run IDs, run status and a
+bounded machine error code. It excludes raw errors and provider state. All run
+bindings are checked before capture. The failed verdict and missing checkpoints
+stay unchanged. A receipt write error keeps the original run failure and adds
+`clarification_failure_evidence_write_failed` as its cause. This receipt does not
+establish the cause of the agent failure or qualify a live run.
+
 Managed self-hosted instances are removed after every attempt. Existing Cloud
 stacks retain the QA account and declared baseline while removing verified
 run-owned fixtures. Successful disposable stacks are deleted. Failed disposable
@@ -487,6 +496,29 @@ saved daily TestOps plan only after an inspected real QA Cloud pass including
 usage, artifact/decision evidence and cleanup. The daily driver runs that saved
 plan against the registered QA tenant; it does not substitute a local instance.
 
+The scheduled-routine browser actions use the current routine form's Title,
+Default agent, Project and Instructions controls. Each picker opens explicitly;
+agent selection does not imply project focus. The schedule's normal popover
+owns Resume and Pause, and both actions wait for the exact trigger PATCH.
+The task-history read returns to the routine page's History field; the separate
+/history route contains configuration revisions. The existing scheduled-run,
+output attribution, duplicate-run and pause-window checks remain independent.
+
+A credential-free control renders the production form, entity pickers and
+routine page in Chromium. It resolves React from the UI workspace, as required
+by an isolated pnpm install. It checks exact owner/project selection, refusal of a
+missing agent or project, and one Resume/Pause mutation for the owned trigger. Its unrelated
+editor/display boundaries are stubbed: AgentAvatar, Identity initials, style
+joining, router Link, MarkdownBody, RunButton, TaskSummaryList, MarkdownEditor,
+RoutineVariablesEditor, EnvironmentVariablesEditor, and ScheduleEditor (including
+its schedule-description formatter). The stub map is next to the browser fixture.
+The real Markdown serialization, task-history content and schedule-expression
+editor are outside this control's scope. It is not full-stack or QA qualification:
+
+```sh
+node --import ./cli/node_modules/tsx/dist/loader.mjs tests/runner-e2e/product-journeys/routine-schedule-ui.browser.mjs
+```
+
 The scheduled-routine pause oracle uses a full 65 seconds of monotonic elapsed
 time after both pause acknowledgement and work completion. Its enable receipt
 uses the server's timestamp; client and server wall clocks are never compared.
@@ -534,3 +566,43 @@ retains the five allowlisted task observations. The adjacent
 Valid, wrong and missing evidence
 controls calibrate the independent oracle. Registration and local checks do not
 claim a Cloud staging pass or admission to a daily plan.
+
+
+Agent task journeys keep observing an exact native-session retry when the API
+reports a retryable failure, agent-owned recovery, remaining attempts and a retry
+time inside the original campaign deadline. Older projections can omit the
+optional successor field when there is no successor. The same run must later
+succeed; the temporary failed state never counts as completion. Terminal,
+unbound, exhausted and out-of-deadline failures still fail immediately. The
+original run limit, budgets, deadline and artifact checks stay in effect.
+
+The recovery wait gates the shared task snapshot before it reaches any journey
+consumer. Plan revision, Plan approval and protected-action decisions cannot use
+a pending card while its producing run is still recovering. A recovery that
+outlives the original campaign deadline fails without making a decision.
+
+The hire-delegate-reuse observer applies the same exact-session retry wait to
+lead and hired-agent runs. Its idle check still requires every run to succeed.
+For each delegated task, the journey saves its creation intent after the exact
+mention chips are ready and before it clicks Send. Navigation or editor failures
+before that boundary do not leave an intent for an unsubmitted request. A failed
+intent save stops the send. Once submission can occur, the intent remains subject
+to the existing creation-receipt and uncertain-outcome cleanup checks.
+A journey failure from a hosted API call keeps its fixed code, such as
+`api_status_500` or `api_request_failed`; other errors stay
+`journey_operation_failed`.
+
+`ConnectionApi` repeats a JSON read up to three times after a dropped connection
+or a 408, 429, 502, 503 or 504 response, inside the caller's original timeout. It
+honors a `Retry-After` of up to five seconds. It never repeats a write or a binary
+download (`bytes`). The observed reader opts out, so its own retry loop records
+every transient failure in `observation-read-failures.json`.
+
+
+The shared Skill Studio edit story reports a closed `skill_studio_<step>_failed`
+code when a browser or saved-file read step fails. The code identifies opening
+the card, reading its preview, opening Studio, loading or editing the file,
+saving, saved-content verification, reload, returning to the task, or reopening
+the card. Raw browser errors, URLs and skill contents are excluded. Both classic
+and Cloud callers use this helper. These codes locate a failed step; they do
+not establish a product cause or change the failed grade.

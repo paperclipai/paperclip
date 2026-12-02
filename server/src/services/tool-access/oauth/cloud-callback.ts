@@ -12,10 +12,12 @@ import { googleWorkspaceEffectiveScopes, googleWorkspaceSubmittedScopesIn, isGoo
 import { emitConnectionUpdated } from "../../connector-telemetry.js";
 import { and, eq, gte, ne } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { reauthorizeAgentGrant } from "../connections/agent-grant.js";
 import { connectionGrants, companyMemberships, principalPermissionGrants, issueThreadInteractions, toolApplications, toolConnections, toolOauthStates } from "@paperclipai/db";
 import type { ConnectionGrantKind, ConnectToolAppResult } from "@paperclipai/shared";
 import { getConnectableAppDefinition, recommendedDefaultsForApp } from "@paperclipai/shared";
 import { badRequest, forbidden, HttpError, unprocessable } from "../../../errors.js";
+import { lockConnectionForSignIn } from "../connections/first-sign-in.js";
 import { secretService } from "../../secrets.js";
 import { isPaperclipCloudConnectorStrategy, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 
@@ -260,9 +262,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
       await tx.select({ id: toolApplications.id }).from(toolApplications)
         .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
         .for("update");
-      await tx.select({ id: toolConnections.id }).from(toolConnections)
-        .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)))
-        .for("update");
+      await lockConnectionForSignIn(tx, connection);
       const existingRefs =
         existingCredentialGrant?.credentialSecretRefs ??
         (personalCredential || agentCredential
@@ -340,9 +340,10 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         updatedAt: now(),
       };
       if (existingCredentialGrant) {
+        const authorizer = await reauthorizeAgentGrant(tx, existingCredentialGrant, { authorizingUserId, externalId: credentials.subject });
         await tx
           .update(connectionGrants)
-          .set(grantValues)
+          .set({ ...grantValues, ...authorizer })
           .where(eq(connectionGrants.id, existingCredentialGrant.id));
       } else {
         await tx.insert(connectionGrants).values({

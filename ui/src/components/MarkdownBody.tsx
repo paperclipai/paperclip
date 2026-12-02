@@ -1,4 +1,10 @@
 import { PatchLines } from "./PatchLines";
+import {
+  parseJsonSchemaBlock,
+  parseSchemaFenceMeta,
+  SchemaBlockCard,
+  type ParsedFencedSchemaBlock,
+} from "./SchemaBlockCard";
 import { MarkdownWordStreaming, rehypeStreamingWords } from "./MarkdownWordStreaming";
 import { isValidElement, memo, useContext, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -10,7 +16,7 @@ import { buildDocumentAnnotationHash, parseDocumentAnnotationHash } from "@/lib/
 import Markdown, { defaultUrlTransform, type Components, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { cn } from "../lib/utils";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { MarkdownUrlLink } from "./MarkdownUrlLink";
 import { recognizeLinkPreview, type LinkPreviewState } from "@paperclipai/shared";
 import { Link, useCaseHref } from "@/lib/router";
@@ -51,6 +57,7 @@ import {
   externalObjectProviderLabel,
 } from "../lib/external-objects";
 import { normalizeExternalObjectHref } from "../lib/external-object-href";
+import { safeNavigableUrl } from "../lib/safe-url";
 import { copyTextToClipboard } from "../lib/clipboard";
 import type {
   Agent,
@@ -144,6 +151,13 @@ interface MarkdownBodyProps {
    * openable, so the markdown re-parses with the new answers.
    */
   resolveWorkspaceFileRef?: WorkspaceFileRefResolver;
+  /**
+   * How session replay treats this text. `customer` (default) always masks.
+   * `work` is for task descriptions, document bodies and artifact contents:
+   * it shows only when the company holds no Google or Slack data
+   * (`ANALYTICS_WORK_CONTENT_CLASS`).
+   */
+  replayContent?: "customer" | "work";
 }
 
 let mermaidLoaderPromise: Promise<typeof import("mermaid").default> | null = null;
@@ -422,6 +436,9 @@ function flattenText(value: ReactNode): string {
   if (value == null) return "";
   if (typeof value === "string" || typeof value === "number") return String(value);
   if (Array.isArray(value)) return value.map((item) => flattenText(item)).join("");
+  if (isValidElement<{ children?: ReactNode }>(value)) {
+    return flattenText(value.props.children);
+  }
   return "";
 }
 
@@ -433,14 +450,65 @@ function extractMermaidSource(children: ReactNode): string | null {
   return flattenText(childProps.children).replace(/\n$/, "");
 }
 
+function extractSchemaBlockSource(children: ReactNode): ParsedFencedSchemaBlock | null {
+  const code = Array.isArray(children) ? children.find(isValidElement) : children;
+  if (!isValidElement(code)) return null;
+  const childProps = code.props as {
+    className?: unknown;
+    children?: ReactNode;
+    "data-paperclip-schema-ref"?: unknown;
+  };
+  if (typeof childProps.className !== "string") return null;
+  if (!/\blanguage-json\b/i.test(childProps.className)) return null;
+  const explicitRef =
+    typeof childProps["data-paperclip-schema-ref"] === "string"
+      ? childProps["data-paperclip-schema-ref"]
+      : null;
+  const rawCode = flattenText(childProps.children).replace(/\n$/, "");
+  return parseJsonSchemaBlock(rawCode, explicitRef);
+}
+
+function remarkSchemaCodeBlocks() {
+  return (tree: MarkdownAstNode) => {
+    const visit = (node: MarkdownAstNode) => {
+      if (
+        node.type === "code" &&
+        typeof node.lang === "string" &&
+        node.lang.toLowerCase() === "json"
+      ) {
+        const parsedMeta = parseSchemaFenceMeta(node.meta);
+        if (parsedMeta) {
+          node.data = {
+            ...node.data,
+            hProperties: {
+              ...node.data?.hProperties,
+              "data-paperclip-schema-ref": parsedMeta.ref,
+            },
+          };
+        }
+      }
+      if (!node.children) return;
+      for (const child of node.children) {
+        visit(child);
+      }
+    };
+    visit(tree);
+  };
+}
+
 function safeMarkdownUrlTransform(url: string): string {
   if (url.startsWith(WORKSPACE_FILE_HREF_PREFIX)) return url;
-  return parseMentionChipHref(url) ? url : defaultUrlTransform(url);
+  const mention = parseMentionChipHref(url);
+  if (!mention) return defaultUrlTransform(url);
+  if (mention.kind === "issue") return safeNavigableUrl(url) ?? "";
+  return url;
 }
 
 type MarkdownAstNode = {
   type?: string;
   value?: string;
+  lang?: string | null;
+  meta?: string | null;
   children?: MarkdownAstNode[];
   url?: string;
   title?: string | null;
@@ -780,6 +848,7 @@ function MarkdownBodyImpl({
   onImageClick,
   mediaMode = "render",
   resolveWorkspaceFileRef,
+  replayContent = "customer",
 }: MarkdownBodyProps) {
   const { theme } = useTheme();
   const coordinator = useCoordinatorPresentation();
@@ -820,7 +889,11 @@ function MarkdownBodyImpl({
   // parent re-renders frequently (see PAP-10767). Memoize both so re-renders
   // that don't change the inputs are cheap and non-destructive.
   const remarkPlugins = useMemo<NonNullable<Options["remarkPlugins"]>>(() => {
-    const plugins: NonNullable<Options["remarkPlugins"]> = [remarkGfm, remarkDropHtmlComments];
+    const plugins: NonNullable<Options["remarkPlugins"]> = [
+      remarkGfm,
+      remarkDropHtmlComments,
+      remarkSchemaCodeBlocks,
+    ];
     if (enableWikiLinks) {
       plugins.push(createRemarkWikiLinks({ wikiLinkRoot, resolveWikiLinkHref }));
     }
@@ -856,7 +929,12 @@ function MarkdownBodyImpl({
       </blockquote>
     ),
     table: ({ node: _node, style: tableStyle, children: tableChildren, ...tableProps }) => (
-      <div className="paperclip-markdown-table-scroll" role="region" aria-label="Scrollable table" tabIndex={0}>
+      <div
+        className="paperclip-markdown-table-scroll max-w-full overflow-x-auto"
+        role="region"
+        aria-label="Scrollable table"
+        tabIndex={0}
+      >
         <table {...tableProps} style={tableStyle as React.CSSProperties | undefined}>
           {tableChildren}
         </table>
@@ -876,6 +954,10 @@ function MarkdownBodyImpl({
       const mermaidSource = extractMermaidSource(preChildren);
       if (mermaidSource && mediaMode === "render") {
         return <MermaidDiagramBlock source={mermaidSource} darkMode={theme === "dark"} />;
+      }
+      const schemaBlock = mediaMode === "render" ? extractSchemaBlockSource(preChildren) : null;
+      if (schemaBlock) {
+        return <SchemaBlockCard block={schemaBlock.block} rawJson={schemaBlock.rawJson} />;
       }
       return <CodeBlock preProps={preProps}>{preChildren}</CodeBlock>;
     },
@@ -1004,26 +1086,27 @@ function MarkdownBodyImpl({
       map.img = ({ node: _node, src, alt, ...imgProps }) => {
         const resolved = resolveImageSrc && src ? resolveImageSrc(src) : null;
         const finalSrc = resolved ?? src;
+        const clickSrc = onImageClick ? safeNavigableUrl(finalSrc) : null;
         return (
           <img
             {...imgProps}
             src={finalSrc}
             alt={alt ?? ""}
-            role={onImageClick && finalSrc ? "button" : undefined}
-            tabIndex={onImageClick && finalSrc ? 0 : undefined}
-            aria-label={onImageClick && finalSrc ? `Open image: ${alt || "Untitled image"}` : undefined}
-            onClick={onImageClick && finalSrc ? (e) => {
+            role={clickSrc ? "button" : undefined}
+            tabIndex={clickSrc ? 0 : undefined}
+            aria-label={clickSrc ? `Open image: ${alt || "Untitled image"}` : undefined}
+            onClick={onImageClick && clickSrc ? (e) => {
               e.preventDefault();
               e.stopPropagation();
-              onImageClick(finalSrc, e.currentTarget);
+              onImageClick(clickSrc, e.currentTarget);
             } : undefined}
-            onKeyDown={onImageClick && finalSrc ? (e) => {
+            onKeyDown={onImageClick && clickSrc ? (e) => {
               if (e.key !== "Enter" && e.key !== " ") return;
               e.preventDefault();
               e.stopPropagation();
-              onImageClick(finalSrc, e.currentTarget);
+              onImageClick(clickSrc, e.currentTarget);
             } : undefined}
-            className={cn(imgProps.className, onImageClick && "cursor-pointer")}
+            className={cn(imgProps.className, clickSrc && "cursor-pointer")}
           />
         );
       };
@@ -1036,8 +1119,9 @@ function MarkdownBodyImpl({
       className={cn(
         "paperclip-markdown prose prose-sm min-w-0 max-w-full break-words overflow-hidden",
         theme === "dark" && "prose-invert",
-        // Customer content: masked in session replay, skipped by autocapture.
-        ANALYTICS_MASK_CLASS,
+        // Customer content always masks in session replay; work content masks
+        // unless the company holds no Google or Slack data. Autocapture skips both.
+        replayContent === "work" ? ANALYTICS_WORK_CONTENT_CLASS : ANALYTICS_MASK_CLASS,
         className,
       )}
       style={mergeWrapStyle(style)}

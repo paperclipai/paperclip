@@ -10,7 +10,7 @@ import {
 } from "./setup-token-transport-binding.js";
 import {
   SetupTokenSessionService,
-  isTerminalSessionState,
+  SETUP_TOKEN_ACTIVE_STATES,
   type SetupTokenCleanupIdentity,
   type SetupTokenCleanupRecord,
   type SetupTokenCleanupStore,
@@ -133,7 +133,7 @@ function createRecordingStore() {
           row.companyId === key.companyId &&
           row.ownerUserId === key.ownerUserId &&
           row.adapterType === key.adapterType &&
-          !isTerminalSessionState(row.state) &&
+          SETUP_TOKEN_ACTIVE_STATES.includes(row.state) &&
           row.deadline > now
         ) {
           return { ...row };
@@ -899,9 +899,6 @@ describe("setup-token production transport binding diagnostics", () => {
     expectSafeDiagnostics(captured);
   });
 });
-
-// A compile-time guard: a terminal state helper stays importable for the tests.
-void isTerminalSessionState;
 
 // A synthetic token. No real token is present. The tests assert the token never
 // reaches a log or an error message.

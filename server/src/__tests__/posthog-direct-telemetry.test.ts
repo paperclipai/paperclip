@@ -25,6 +25,8 @@ import {
   isPostHogDirectTelemetryActive,
   resetTelemetryForTests,
   shutdownTelemetry,
+  trackCloudPostHogEvent,
+  trackCloudTrialExposure,
 } from "../telemetry.js";
 import type { PostHogNodeClient } from "../services/posthog-direct/index.js";
 import {
@@ -236,6 +238,7 @@ describe("server telemetry sender selection", () => {
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(posthog.captured.map((message) => message.event).sort()).toEqual([
+      "$groupidentify",
       "agent.task_run",
       "cloud.workspace_started",
       "company.imported",
@@ -282,16 +285,33 @@ describe("server telemetry sender selection", () => {
       $process_person_profile: false,
     });
     for (const message of posthog.captured) {
-      expect(message.properties?.environment, message.event).toBe("staging");
-      if (message.event !== "$groupidentify") expect(message.properties?.attributed_via, message.event).toBe("none");
+      if (message.event !== "$groupidentify") {
+        expect(message.properties?.environment, message.event).toBe("staging");
+        expect(message.properties?.attributed_via, message.event).toBe("none");
+      }
       if (message.event !== "cloud.workspace_started") expect(message.properties).not.toHaveProperty("install_hash");
     }
-    expect(posthog.groups).toEqual([
+    const groupIdentifies = posthog.captured.filter((message) => message.event === "$groupidentify");
+    expect(groupIdentifies).toEqual([
       {
-        groupType: "workspace",
-        groupKey: "stack-123",
+        distinctId: "$groups_workspace_stack-123",
+        event: "$groupidentify",
         disableGeoip: true,
-        properties: { stack_slug: "acme", primary_host: "acme.paperclip.app", environment: "staging" },
+        sendFeatureFlags: false,
+        properties: {
+          $group_type: "workspace",
+          $group_key: "stack-123",
+          $group_set: {
+            stack_slug: "acme",
+            primary_host: "acme.paperclip.app",
+            environment: "staging",
+            cloud_trial_inference_enabled: false,
+            cloud_trial_inference_cohort: "control",
+            onboarding_variant: "baseline",
+            "$feature/onboarding-flow": "baseline",
+          },
+          $process_person_profile: false,
+        },
       },
     ]);
     expect(posthog.client.shutdownCalls).toBe(1);
@@ -598,5 +618,98 @@ describe("server telemetry sender selection", () => {
     expect(byState.cancelled!.properties).toMatchObject({ attributed_via: "request" });
     expect(byState.succeeded!.distinctId).toBe("paperclip-id:creator");
     expect(byState.succeeded!.properties).toMatchObject({ attributed_via: "task_creator", company_id: "company-1" });
+  });
+
+  it("Cloud: stamps cloud-trial-inference experiment cohort on events and emits deduplicated exposure and funnel events", async () => {
+    const posthog = fakePostHog();
+    const treatmentEnv = {
+      ...CLOUD_ENV,
+      PAPERCLIP_MANAGED_CONFIG: JSON.stringify({
+        v: 1,
+        mode: "cloud",
+        catalogVersion: "v1",
+        features: { enableCloudTrialInference: true },
+        plugins: { autoInstall: [] },
+      }),
+    };
+    const client = initTelemetry({ enabled: true }, { env: treatmentEnv, postHogFactory: posthog.factory })!;
+    trackRoutineCreated(client);
+    trackCloudTrialExposure({ surface: "onboarding_wizard", userId: "user-42", companyId: "co-1" });
+    // Second call for the same user/company deduplicates.
+    trackCloudTrialExposure({ surface: "onboarding_wizard", userId: "user-42", companyId: "co-1" });
+    trackCloudPostHogEvent(
+      "cloud_trial.migrated",
+      { provider: "anthropic", auth_method: "subscription", migrated_agent_count: 1 },
+      { userId: "user-42", companyId: "co-1" },
+    );
+    await shutdownTelemetry();
+
+    const groupIdentifies = posthog.captured.filter((message) => message.event === "$groupidentify");
+    // Once onboarding variant resolves (via Cloud config or exposure), $group_set_once is stamped.
+    const resolvedGroupIdentify = groupIdentifies.find((message) => message.properties?.$group_set_once);
+    expect(resolvedGroupIdentify?.properties).toMatchObject({
+      $group_type: "workspace",
+      $group_key: "stack-123",
+      $group_set: {
+        cloud_trial_inference_enabled: true,
+        cloud_trial_inference_cohort: "treatment",
+        onboarding_variant: "free_inference_1",
+        "$feature/onboarding-flow": "free_inference_1",
+      },
+      $group_set_once: {
+        initial_onboarding_variant: "free_inference_1",
+        onboarding_variant: "free_inference_1",
+      },
+    });
+
+    const routine = posthog.captured.find((message) => message.event === "routine.created")!;
+    expect(routine.properties).toMatchObject({
+      cloud_trial_inference_enabled: true,
+      "$feature/cloud-trial-inference": "treatment",
+      onboarding_variant: "free_inference_1",
+      "$feature/onboarding-flow": "free_inference_1",
+    });
+
+    const exposures = posthog.captured.filter((message) => message.event === "$feature_flag_called");
+    expect(exposures).toHaveLength(1);
+    expect(exposures[0]!.distinctId).toBe("user-42");
+    expect(exposures[0]!.properties).toMatchObject({
+      $feature_flag: "onboarding-flow",
+      $feature_flag_response: "free_inference_1",
+      surface: "onboarding_wizard",
+      company_id: "co-1",
+      cloud_trial_inference_enabled: true,
+      "$feature/cloud-trial-inference": "treatment",
+      onboarding_variant: "free_inference_1",
+      "$feature/onboarding-flow": "free_inference_1",
+      $set_once: {
+        initial_onboarding_variant: "free_inference_1",
+        cloud_trial_inference_cohort: "treatment",
+      },
+    });
+
+    const migrated = posthog.captured.find((message) => message.event === "cloud_trial.migrated")!;
+    expect(migrated.distinctId).toBe("user-42");
+    expect(migrated.properties).toMatchObject({
+      provider: "anthropic",
+      auth_method: "subscription",
+      migrated_agent_count: 1,
+      cloud_trial_inference_enabled: true,
+      "$feature/cloud-trial-inference": "treatment",
+      onboarding_variant: "free_inference_1",
+      "$feature/onboarding-flow": "free_inference_1",
+      $set_once: {
+        initial_onboarding_variant: "free_inference_1",
+        cloud_trial_inference_cohort: "treatment",
+      },
+    });
+  });
+
+  it("self-hosted: cloud trial PostHog helpers are no-ops and never load posthog-node", async () => {
+    initTelemetry({ enabled: true }, { env: {} });
+    trackCloudTrialExposure({ surface: "onboarding_wizard", userId: "user-1", companyId: "co-1" });
+    trackCloudPostHogEvent("cloud_trial.started", { source: "onboarding_wizard" }, { userId: "user-1" });
+    await shutdownTelemetry();
+    expect(hoisted.posthogNodeLoads).toBe(0);
   });
 });

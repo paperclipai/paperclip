@@ -111,6 +111,15 @@ precedence over the stored choice. Enrolled workspaces retain remote authority
 when enrollment is disabled; losing a storage prerequisite fails their admission
 instead of falling back to a controller checkout.
 
+A fresh sandbox clone of a network Git remote (`https`, `http`, `ssh`, `git`, or
+`user@host:path`) is a blobless partial clone (`--filter=blob:none`). It holds all
+commits and trees but only the file contents that its checkout needs, so a large
+history does not use the sandbox's per-command Git storage budget. Git fetches
+other file contents from the origin when a command needs them. Agent commands
+get the run's GitHub credential for these fetches through the managed launcher
+(see `doc/execution-github-identity.md`). Snapshots keep the promisor remote. A local path or `file://`
+origin is cloned in full, because a snapshot cannot keep a machine-local promisor.
+
 After enrollment, roll back only to binaries that understand the same remote
 workspace authority and saved-version format. Older local-only binaries are
 unsupported rollback targets.
