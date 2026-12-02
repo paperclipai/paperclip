@@ -10,6 +10,7 @@ import { isValidOpenCodeModelId } from "../index.js";
 
 const MODELS_CACHE_TTL_MS = 60_000;
 const MODELS_DISCOVERY_TIMEOUT_MS = 20_000;
+const MAX_MODELS_DISCOVERY_TIMEOUT_MS = 2_147_483_647;
 // `opencode models` is a lightweight metadata call, but on a shared ollama
 // daemon it can queue behind an in-flight `opencode run` generation on the
 // same host and either time out or fail with an opaque error. Retry a few
@@ -171,7 +172,9 @@ export async function discoverOpenCodeModels(
     runtimeEnv.PAPERCLIP_OPENCODE_MODELS_DISCOVERY_TIMEOUT_MS,
   );
   const timeoutMs =
-    Number.isFinite(configuredTimeoutMs) && configuredTimeoutMs > 0
+    Number.isFinite(configuredTimeoutMs) &&
+    configuredTimeoutMs > 0 &&
+    configuredTimeoutMs <= MAX_MODELS_DISCOVERY_TIMEOUT_MS
       ? configuredTimeoutMs
       : MODELS_DISCOVERY_TIMEOUT_MS;
 
@@ -233,7 +236,10 @@ export async function discoverOpenCodeModelsCached(
   if (cached && cached.expiresAt > now) return cached.models;
 
   const models = await discoverOpenCodeModels({ command, cwd, env });
-  discoveryCache.set(key, { expiresAt: now + MODELS_CACHE_TTL_MS, models });
+  discoveryCache.set(key, {
+    expiresAt: Date.now() + MODELS_CACHE_TTL_MS,
+    models,
+  });
   return models;
 }
 

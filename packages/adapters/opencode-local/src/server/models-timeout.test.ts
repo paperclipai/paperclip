@@ -57,7 +57,7 @@ describe("OpenCode model discovery timeout", () => {
     expect(spy.mock.calls.map((call) => call[3].timeoutSec)).toEqual([60, 60, 60]);
   });
 
-  it.each([undefined, "", " ", "0", "-1", "invalid", "Infinity", "NaN"])(
+  it.each([undefined, "", " ", "0", "-1", "invalid", "Infinity", "NaN", "2147483648", "1e10"])(
     "retains the default timeout for %s",
     async (value) => {
       vi.stubEnv("PAPERCLIP_OPENCODE_MODELS_DISCOVERY_TIMEOUT_MS", value);
@@ -69,6 +69,35 @@ describe("OpenCode model discovery timeout", () => {
       expect(spy.mock.calls[0]?.[3].timeoutSec).toBe(20);
     },
   );
+
+  it("accepts the largest timeout Node can schedule", async () => {
+    vi.stubEnv("PAPERCLIP_OPENCODE_MODELS_DISCOVERY_TIMEOUT_MS", "2147483647");
+    const spy = vi.spyOn(serverUtils, "runChildProcess").mockResolvedValue({
+      exitCode: 0, signal: null, timedOut: false, stdout: "xai/grok-4.3\n",
+      stderr: "", pid: 1, startedAt: new Date().toISOString(),
+    });
+    await discoverOpenCodeModels();
+    expect(spy.mock.calls[0]?.[3].timeoutSec).toBe(2147483.647);
+  });
+
+  it("keeps slow discovery results cached from when discovery completes", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("PAPERCLIP_OPENCODE_MODELS_DISCOVERY_TIMEOUT_MS", "120000");
+    const spy = vi.spyOn(serverUtils, "runChildProcess").mockImplementation(async () => {
+      vi.advanceTimersByTime(90_000);
+      return {
+        exitCode: 0, signal: null, timedOut: false, stdout: "xai/grok-4.3\n",
+        stderr: "", pid: 1, startedAt: new Date().toISOString(),
+      };
+    });
+
+    await listOpenCodeModels();
+    vi.advanceTimersByTime(30_000);
+    await expect(listOpenCodeModels()).resolves.toEqual([
+      { id: "xai/grok-4.3", label: "xai/grok-4.3" },
+    ]);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
 
   it("reports the resolved timeout after all attempts time out", async () => {
     vi.useFakeTimers();
