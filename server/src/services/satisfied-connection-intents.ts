@@ -3,8 +3,8 @@ import { notifyChatConfirmationResolution } from "./chat-confirmation-notificati
 import { enqueueTerminalIssueInteractionChatPublications } from "./chat-interaction-publications.js";
 import { connectionManagementService } from "./connection-management.js";
 import { chatCredentialEntryGenerations } from "./chat-channels/credentials.js";
-import { and, asc, eq, gt, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
-import { agents, approvals, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, toolConnections, companyMemberships, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
+import { agents, approvals, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, toolConnections, companyMemberships, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, heartbeatRuns, type Db } from "@paperclipai/db";
 import { aiConnectionBindingSchema, aiConnectionCatalogSlug, connectionIntentPayloadSchema, getAppStoreDefinition } from "@paperclipai/shared";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { chatCredentialRotationId, connectionIntentService } from "./connection-intents.js";
@@ -114,6 +114,20 @@ async function findRepairedAiConnection(db: Db, task: Task, intent: Intent,
     purpose: "ai", sourceRunId: intent.sourceRunId ?? null, aiChangedAfter: intent.createdAt });
 }
 
+async function findCompletedSetupConnection(db: Db, task: Task, intent: Intent) {
+  if (!intent.sourceRunId || !intent.addresseeUserId || !task.assigneeAgentId || task.assigneeUserId) return null;
+  const [completed] = await db.select({ runtimeConfig: agents.runtimeConfig }).from(heartbeatRuns).innerJoin(agents, and(
+    eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId),
+  )).where(and(eq(heartbeatRuns.id, intent.sourceRunId), eq(heartbeatRuns.companyId, task.companyId),
+    eq(heartbeatRuns.agentId, task.assigneeAgentId), eq(heartbeatRuns.status, "succeeded"), isNotNull(heartbeatRuns.startedAt)));
+  const binding = aiConnectionBindingSchema.safeParse(completed?.runtimeConfig.aiConnection).data;
+  if (!binding) return null;
+  return connectionIntentService(db).usableConnectionForAgent({
+    companyId: task.companyId, agentId: task.assigneeAgentId, responsibleUserId: intent.addresseeUserId,
+    serviceSlug: binding.provider, purpose: "ai",
+  });
+}
+
 export async function findSatisfiedToolConnection(db: Db, task: Task, intent: Intent, policyRunId?: string | null) {
   if (!["in_progress", "in_review"].includes(task.status)) return null;
   return findAvailableToolConnection(db, task, intent, policyRunId);
@@ -212,15 +226,21 @@ export function satisfiedConnectionIntentService(db: Db) {
               }
             }
             const continues = ["in_progress", "in_review"].includes(task.status);
-            const connection = await findAvailableToolConnection(txDb, task, intent);
+            const completedSetup = payload?.purpose === "ai" && payload.agentSetup && !payload.accessRequest
+              && payload.requestingAgentId === task.assigneeAgentId
+              ? await findCompletedSetupConnection(txDb, task, intent) : null;
+            const connection = completedSetup ?? await findAvailableToolConnection(txDb, task, intent);
             if (!connection) return false;
             await notifyIssueReviewState(tx, candidate);
             const now = new Date();
             // Retire the obsolete request without inventing a human approval.
             await notifyChatConfirmationResolution(tx, intent);
             const [retired] = await tx.update(issueThreadInteractions).set({ status: "expired", resolvedAt: now, updatedAt: now,
-              result: { version: 1, outcome: "expired", connectionId: connection.id,
-                reason: "An already authorized connection is available to the requesting agent." },
+              result: { version: 1, outcome: "expired",
+                ...(completedSetup
+                  ? { reason: "Agent setup is complete and the original task execution already succeeded." }
+                  : { connectionId: connection.id, reason: "An already authorized connection is available to the requesting agent." }),
+              },
             }).where(and(eq(issueThreadInteractions.id, intent.id), eq(issueThreadInteractions.status, "pending"))).returning();
             if (!retired) return false;
             const { issueThreadInteractionService } = await import("./issue-thread-interactions.js");
@@ -229,14 +249,14 @@ export function satisfiedConnectionIntentService(db: Db) {
             await tx.update(issues).set({ updatedAt: now }).where(and(eq(issues.id, task.id), eq(issues.companyId, task.companyId)));
             // A repaired AI card also reopens its blocked task through delivery.
             const repairsBlockedAi = task.status === "blocked" && (intent.payload as { purpose?: string } | null)?.purpose === "ai";
-            if (continues || repairsBlockedAi) {
+            if (!completedSetup && (continues || repairsBlockedAi)) {
               await tx.insert(connectionIntentDeliveries).values({ interactionId: intent.id, companyId: task.companyId }).onConflictDoNothing();
               await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection);
             }
             await logActivity(txDb, { companyId: task.companyId, actorType: "system", actorId: "connection-reconciliation",
               action: "issue.thread_interaction_resolved", entityType: "issue", entityId: task.id,
               details: { interactionId: intent.id, interactionKind: "connection_intent", status: "expired",
-                connectionId: connection.id, resolutionSource: "existing_connection" },
+                connectionId: connection.id, resolutionSource: completedSetup ? "completed_agent_setup" : "existing_connection" },
             }, publications);
             return true;
           });
