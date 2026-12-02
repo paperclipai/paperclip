@@ -355,19 +355,44 @@ async function resolveConfigSecretRefsForRuntime(input: {
   return nextConfig;
 }
 
+type ProbeAccessContext = {
+  actorType: "agent" | "user";
+  actorId: string;
+  actorSource?: "local_implicit" | "session" | "board_key" | "agent_key" | "agent_jwt" | "mcp_oauth" | "cloud_tenant";
+  heartbeatRunId?: string | null;
+};
+
+async function resolveProbeSecretValue(input: {
+  db: Db;
+  companyId: string;
+  secretId: string;
+  version: number | "latest";
+  configPath: string;
+  accessContext?: ProbeAccessContext;
+}): Promise<string> {
+  return secretService(input.db).resolveSecretValueForEphemeralAccess(
+    input.companyId,
+    input.secretId,
+    input.version,
+    {
+      consumerType: "system",
+      consumerId: "environment-probe-config",
+      configPath: input.configPath,
+      actorType: input.accessContext?.actorType ?? "system",
+      actorId: input.accessContext?.actorId ?? null,
+      actorSource: input.accessContext?.actorSource,
+      heartbeatRunId: input.accessContext?.heartbeatRunId ?? null,
+    },
+  );
+}
+
 async function resolveConfigSecretRefsForProbe(input: {
   db: Db;
   companyId: string;
   config: Record<string, unknown>;
   schema: Record<string, unknown> | null;
-  accessContext?: {
-    actorType: "agent" | "user";
-    actorId: string;
-    actorSource?: "local_implicit" | "session" | "board_key" | "agent_key" | "agent_jwt" | "mcp_oauth" | "cloud_tenant";
-    heartbeatRunId?: string | null;
-  };
+  accessContext?: ProbeAccessContext;
 }): Promise<Record<string, unknown>> {
-  const secrets = secretService(input.db);
   let nextConfig = { ...input.config };
   for (const path of collectSecretRefPaths(input.schema)) {
     const current = canonicalizeSecretRefValue(readConfigValueAtPath(nextConfig, path), path);
@@ -380,14 +405,13 @@ async function resolveConfigSecretRefsForProbe(input: {
     nextConfig = writeConfigValueAtPath(
       nextConfig,
       path,
-      await secrets.resolveSecretValueForEphemeralAccess(input.companyId, trimmed, "latest", {
-        consumerType: "system",
-        consumerId: "environment-probe-config",
+      await resolveProbeSecretValue({
+        db: input.db,
+        companyId: input.companyId,
+        secretId: trimmed,
+        version: "latest",
         configPath: path,
-        actorType: input.accessContext?.actorType ?? "system",
-        actorId: input.accessContext?.actorId ?? null,
-        actorSource: input.accessContext?.actorSource,
-        heartbeatRunId: input.accessContext?.heartbeatRunId ?? null,
+        accessContext: input.accessContext,
       }),
     );
   }
@@ -503,12 +527,7 @@ export function normalizeEnvironmentConfigForProbe(input: {
   companyId: string;
   driver: EnvironmentDriver;
   config: Record<string, unknown> | null | undefined;
-  accessContext?: {
-    actorType: "agent" | "user";
-    actorId: string;
-    actorSource?: "local_implicit" | "session" | "board_key" | "agent_key" | "agent_jwt" | "mcp_oauth" | "cloud_tenant";
-    heartbeatRunId?: string | null;
-  };
+  accessContext?: ProbeAccessContext;
   pluginWorkerManager?: PluginWorkerManager;
 }): Promise<Record<string, unknown>> | Record<string, unknown> {
   if (input.driver === "ssh") {
@@ -517,6 +536,20 @@ export function normalizeEnvironmentConfigForProbe(input: {
     if (!parsed.success) {
       throw unprocessable(toErrorMessage(parsed.error), {
         issues: parsed.error.issues,
+      });
+    }
+    if (!parsed.data.privateKey && parsed.data.privateKeySecretRef) {
+      const binding = parsed.data.privateKeySecretRef;
+      return resolveProbeSecretValue({
+        db: input.db,
+        companyId: input.companyId,
+        secretId: binding.secretId,
+        version: binding.version ?? "latest",
+        configPath: "privateKeySecretRef",
+        accessContext: input.accessContext,
+      }).then((privateKey): Record<string, unknown> => {
+        const resolved: SshEnvironmentConfig = { ...parsed.data, privateKey };
+        return { ...resolved };
       });
     }
     return parsed.data satisfies SshEnvironmentConfig;
