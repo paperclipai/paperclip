@@ -1,5 +1,8 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { projectTaskInterruption } from "./task-interruption-presentation.js";
+import { taskAttemptCondition } from "./task-retry-eligibility.js";
 
 const issue = { id: "task", companyId: "11111111-1111-4111-8111-111111111111", status: "blocked", assigneeAgentId: "agent", projectId: "22222222-2222-4222-8222-222222222222" };
 const run = { id: "run", agentId: "agent", status: "failed", scheduledRetryAt: null,
@@ -97,6 +100,88 @@ describe("queued dependency wait presentation", () => {
     expect(projectTaskInterruption(issue, { run: waitingRun, agent, paused: false, approval: false,
       retryWait: { id: "retry", sourceRunId: waitingRun.id, requestedAt: new Date(), preparationStatus: "failed" } }))
       .toMatchObject({ state: "failed", canRetry: true });
+  });
+});
+
+describe("suppressed disposition-repair cancellation presentation", () => {
+  const suppressedLegacyRun = {
+    ...run,
+    status: "cancelled",
+    runtimeMode: "legacy" as const,
+    startedAt: new Date("2026-12-01T10:00:00Z"),
+    finishedAt: new Date("2026-12-01T10:00:01Z"),
+    errorCode: "legacy_disposition_repair_suppressed",
+    error: "Disposition repair suppressed: recorded_disposition",
+    resultJson: null,
+  };
+  const supersededRetryRun = {
+    ...run,
+    status: "cancelled",
+    runtimeMode: "legacy" as const,
+    startedAt: null,
+    finishedAt: new Date("2026-12-01T10:00:01Z"),
+    errorCode: "issue_disposition_repair_superseded",
+    error: "Scheduled disposition repair suppressed because the source state changed or gained a durable path",
+    resultJson: null,
+  };
+
+  it("keeps suppressed legacy and unstarted superseded disposition-repair cancellations neutral", () => {
+    for (const cancelledRun of [suppressedLegacyRun, supersededRetryRun]) {
+      for (const wait of [undefined, { id: "saved-input", requestedAt: new Date(0) }]) {
+        expect(projectTaskInterruption(issue, { run: cancelledRun, agent, wait, paused: false, approval: false }))
+          .toMatchObject({ state: "resolved", canRetry: false });
+      }
+    }
+  });
+
+  it("preserves failure presentation if superseded repair somehow started or has active recovery/retry failures", () => {
+    expect(projectTaskInterruption(issue, {
+      run: { ...supersededRetryRun, startedAt: new Date() },
+      agent,
+      paused: false,
+      approval: false,
+    })).toMatchObject({ state: "failed", canRetry: true });
+    expect(projectTaskInterruption(issue, {
+      run: suppressedLegacyRun,
+      agent,
+      paused: false,
+      approval: false,
+      action: { evidence: {}, status: "active" } as never,
+    })).toMatchObject({ state: "failed", canRetry: true });
+    expect(projectTaskInterruption(issue, {
+      run: suppressedLegacyRun,
+      agent,
+      paused: false,
+      approval: false,
+      retryWait: { id: "retry", sourceRunId: suppressedLegacyRun.id, requestedAt: new Date(), preparationStatus: "failed" },
+    })).toMatchObject({ state: "failed", canRetry: true });
+  });
+
+  it("excludes suppressed and unstarted superseded disposition-repair runs in taskAttemptCondition", () => {
+    const query = new PgDialect().sqlToQuery(taskAttemptCondition());
+    const boundParams: Array<string | number | bigint | null> = [];
+    const sqliteSql = query.sql.replace(/\$(\d+)/g, (_m, idx) => {
+      const value = query.params[Number(idx) - 1];
+      boundParams.push(value == null ? null : String(value));
+      return "?";
+    });
+    const mem = new DatabaseSync(":memory:");
+    try {
+      mem.exec('CREATE TABLE "heartbeat_runs" ("id" TEXT, "status" TEXT, "started_at" TEXT, "error_code" TEXT)');
+      const insert = mem.prepare('INSERT INTO "heartbeat_runs" ("id", "status", "started_at", "error_code") VALUES (?, ?, ?, ?)');
+      insert.run("r1", "succeeded", "2026-12-01T10:00:00Z", null);
+      insert.run("r2", "cancelled", null, "issue_disposition_repair_superseded");
+      insert.run("r3", "cancelled", "2026-12-01T10:01:00Z", "legacy_disposition_repair_suppressed");
+      insert.run("r4", "cancelled", null, "recovery_no_longer_needed");
+      insert.run("r5", "cancelled", "2026-12-01T10:02:00Z", "recovery_no_longer_needed");
+      insert.run("r6", "cancelled", "2026-12-01T10:03:00Z", "issue_disposition_repair_superseded");
+      const rows = mem
+        .prepare(`SELECT "id" FROM "heartbeat_runs" WHERE ${sqliteSql} ORDER BY "id" ASC`)
+        .all(...boundParams) as Array<{ id: string }>;
+      expect(rows.map((row) => row.id)).toEqual(["r1", "r5", "r6"]);
+    } finally {
+      mem.close();
+    }
   });
 });
 

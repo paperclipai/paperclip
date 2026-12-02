@@ -1,12 +1,31 @@
 import { and, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 
-const UNSTARTED_SUPERSEDED_RUN_CODES = ["recovery_no_longer_needed", "issue_closed_before_start", "issue_execution_lock_changed"];
+const UNSTARTED_SUPERSEDED_RUN_CODES = [
+  "recovery_no_longer_needed",
+  "issue_closed_before_start",
+  "issue_execution_lock_changed",
+  "issue_disposition_repair_superseded",
+];
+const PRE_DISPATCH_SUPPRESSED_REPAIR_CODE = "legacy_disposition_repair_suppressed";
+
+export function isSuppressedDispositionRepairRun(run: {
+  status: string;
+  errorCode: string | null | undefined;
+  startedAt?: Date | null;
+}): boolean {
+  return (
+    run.status === "cancelled" &&
+    (run.errorCode === PRE_DISPATCH_SUPPRESSED_REPAIR_CODE ||
+      (run.errorCode === "issue_disposition_repair_superseded" && run.startedAt == null))
+  );
+}
 
 export function taskAttemptCondition(run: { status: SQL | typeof heartbeatRuns.status; startedAt: SQL | typeof heartbeatRuns.startedAt;
   errorCode: SQL | typeof heartbeatRuns.errorCode } = heartbeatRuns) {
-  return sql`not (${run.status} = 'cancelled' and ${run.startedAt} is null
-    and coalesce(${run.errorCode}, '') in (${sql.join(UNSTARTED_SUPERSEDED_RUN_CODES.map(code => sql`${code}`), sql`, `)}))`;
+  return sql`not (${run.status} = 'cancelled' and ((${run.startedAt} is null
+    and coalesce(${run.errorCode}, '') in (${sql.join(UNSTARTED_SUPERSEDED_RUN_CODES.map(code => sql`${code}`), sql`, `)}))
+    or coalesce(${run.errorCode}, '') = ${PRE_DISPATCH_SUPPRESSED_REPAIR_CODE}))`;
 }
 
 export function liveExecutionOwnerCondition(companyId: string, issueId: SQL | string) {
