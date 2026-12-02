@@ -42,6 +42,8 @@ export interface Company {
    * Placement only, like {@link defaultDecisionOwnerUserId}.
    */
   budgetOwnerUserId: string | null;
+  triggersPaused?: boolean;
+  defaultReasoningEffort?: string | null;
   requireBoardApprovalForNewAgents: boolean;
   interactionResolverGovernance: InteractionResolverGovernance;
   feedbackDataSharingEnabled: boolean;

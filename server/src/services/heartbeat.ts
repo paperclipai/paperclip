@@ -388,6 +388,7 @@ import {
   agents,
   agentWakeupRequests,
   chatActions,
+  companies,
   heartbeatRuns,
   environmentLeases,
   issueComments,
@@ -397,6 +398,7 @@ import {
   projectWorkspaces,
 } from "@paperclipai/db";
 import { conflict, HttpError, notFound } from "../errors.js";
+import { withCompanyReasoningEffort } from "./heartbeat/company-reasoning-effort.js";
 
 import { logger } from "../middleware/logger.js";
 import { publishLiveEvent } from "./live-events.js";
@@ -2991,8 +2993,13 @@ export function heartbeatService(
         policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
         services: { issuesSvc, getPinnedSkillTestContext },
       }));
+      const companyEffort = routerHasPersistedInput ? undefined : await db
+        .select({ effort: companies.defaultReasoningEffort })
+        .from(companies)
+        .where(eq(companies.id, agent.companyId))
+        .then((rows) => rows[0]?.effort);
       const selectWorkspace = async () => {
-        const sourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
+        const workspaceConfig = buildExecutionWorkspaceAdapterConfig({
           agentConfig: config,
           projectPolicy: projectExecutionWorkspacePolicy,
           issueSettings: issueExecutionWorkspaceSettings,
@@ -3004,6 +3011,7 @@ export function heartbeatService(
             ...(requestedAiBinding?.mode === "router" ? parseObject(parseObject(context.aiRouterSelection).runtimeConfig) : {}),
           },
         });
+        const sourceWorkspaceConfig = withCompanyReasoningEffort(agent.adapterType, workspaceConfig, companyEffort);
         const selection = await timePreparation("environment_selection", () => selectHeartbeatEnvironment(db, {
           run, agent,
           task: { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, boundSourceWorkspace,

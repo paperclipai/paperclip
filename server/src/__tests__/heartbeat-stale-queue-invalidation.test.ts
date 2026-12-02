@@ -380,6 +380,33 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     });
   }
 
+  it("pauses linked-user connector wakeups and leaves direct manual starts available", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    await db.update(companies).set({ triggersPaused: true }).where(eq(companies.id, companyId));
+
+    const automatic = await heartbeat.wakeup(agentId, {
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "chat_message_received",
+      requestedByActorType: "user",
+      requestedByActorId: "responsible-user",
+      contextSnapshot: { source: "chat:slack" },
+    });
+    expect(automatic).toBeNull();
+    const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    expect(receipt).toMatchObject({ status: "skipped", reason: "company.triggers_paused" });
+
+    const manual = await heartbeat.wakeup(agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "manual",
+      requestedByActorType: "user",
+      requestedByActorId: "responsible-user",
+      manualUserWake: true,
+    });
+    expect(manual?.id).toBeTruthy();
+  });
+
   it("joins a claimed execution whose initial run read has not reached live registration", async () => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     const [issue] = await db.insert(issues).values({ companyId, title: "Held preparation", status: "todo", assigneeAgentId: agentId }).returning();

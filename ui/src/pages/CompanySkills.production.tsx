@@ -1,3 +1,4 @@
+import { CompactSkillGrid, SkillPreviewPanel } from "@/components/skill-studio/CompactSkillGrid";
 import { SkillBinaryFile } from "../components/SkillBinaryFile";
 import { SkillSourceProvenance } from "../components/SkillSourceProvenance";
 import { AgentIdentity } from "@/components/AgentIdentity";
@@ -1462,6 +1463,9 @@ export function DiscoveryGrid({
               ) : null}
             </div>
           ) : (
+            tab === "installed" && !selectMode ? (
+              <CompactSkillGrid cards={sourceFilteredCards} onOpen={onOpenCard} />
+            ) : (
             <>
               <p className="mb-3 text-xs text-muted-foreground">
                 {sourceFilteredCards.length} {sourceFilteredCards.length === 1 ? "skill" : "skills"}
@@ -1485,6 +1489,7 @@ export function DiscoveryGrid({
                 ))}
               </div>
             </>
+            )
           )}
         </div>
       </div>
@@ -5152,12 +5157,16 @@ export function CompanySkills() {
     importSkill.mutate(trimmedSource);
   }
 
-  // Opening a card stays inside the new store and always lands on a regular full
-  // page: installed skills go to their detail route; catalog/bundled/optional
-  // skills open the standalone catalog page (no modal, no legacy split view).
+  const previewSkillId = searchParams.get("skill");
+  const previewSkill = isDiscovery && previewSkillId ? installedSkills.find((skill) => skill.id === previewSkillId) : undefined;
+
   function openDiscoveryCard(card: DiscoveryCard) {
     if (card.skillId) {
-      navigate(routeForSkillId(card.skillId));
+      setSearchParams((current) => {
+        const next = new URLSearchParams(current);
+        next.set("skill", card.skillId!);
+        return next;
+      });
       return;
     }
     if (card.catalogRef) {
@@ -5188,6 +5197,19 @@ export function CompanySkills() {
         <div className="px-4 pt-4">
           <SkillPolicyDenialNotice denial={policyDenial.denial} onDismiss={policyDenial.reset} />
         </div>
+      ) : null}
+      {previewSkill && !deleteOpen ? (
+        <SkillPreviewPanel
+          key={previewSkill.id}
+          companyId={selectedCompanyId}
+          skill={previewSkill}
+          routeSkills={installedSkills}
+          onRemove={(detail) => {
+            setDeleteTargetSkillId(detail.id);
+            setDeleteTargetDetail(detail);
+            setDeleteOpen(true);
+          }}
+        />
       ) : null}
       <Dialog open={deleteOpen} onOpenChange={closeDeleteDialog}>
         <DialogContent className="sm:max-w-md">

@@ -134,7 +134,7 @@ import {
   managedSecretLabel,
   type SecretOrigin,
 } from "./secrets/secret-origin";
-import { HowSecretsWork, ManagedSecretGroup, SecretProvidedBy, SecretUsedBy } from "./secrets/secret-list-parts";
+import { HowSecretsWork, ManagedSecretGroup, SecretUsedBy } from "./secrets/secret-list-parts";
 import { ImportFromVaultDialog } from "./secrets/ImportFromVaultDialog";
 import { MyUserSecretsTab } from "./secrets/MyUserSecretsTab";
 import { ProposalsTab } from "./secrets/ProposalsTab";
@@ -466,28 +466,6 @@ function SecretProviderIndicator({
         </span>
       </TooltipTrigger>
       <TooltipContent className="max-w-80 whitespace-pre-wrap break-words">{label}</TooltipContent>
-    </Tooltip>
-  );
-}
-
-function UpdatedWithTooltip({
-  updatedAt,
-  tooltip,
-}: {
-  updatedAt: Date | string | null | undefined;
-  tooltip: string;
-}) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span
-          aria-label={tooltip}
-          className="inline-flex cursor-help border-b border-dotted border-muted-foreground/60 text-xs text-muted-foreground"
-        >
-          {formatRelative(updatedAt)}
-        </span>
-      </TooltipTrigger>
-      <TooltipContent className="max-w-72 whitespace-pre-wrap">{tooltip}</TooltipContent>
     </Tooltip>
   );
 }
@@ -1910,9 +1888,9 @@ export function Secrets() {
 
   /** Secret-name treatment: raw in flat view, muted-path/bold-leaf otherwise. */
   function renderSecretName(name: string) {
-    if (searching) return <SecretPathName name={name} className="text-sm" />;
-    if (showFolderView) return <SecretPathName name={name} basePath={folderPath} className="text-sm" />;
-    return <span className="truncate font-medium text-foreground">{name}</span>;
+    if (searching) return <SecretPathName name={name} className="font-mono text-xs" />;
+    if (showFolderView) return <SecretPathName name={name} basePath={folderPath} className="font-mono text-xs" />;
+    return <span className="truncate font-mono text-xs font-medium text-foreground">{name}</span>;
   }
 
   function renderFolderTableRow(folder: SecretPathFolder) {
@@ -2100,7 +2078,7 @@ export function Secrets() {
           {label ? (
             <span className="truncate font-medium text-foreground">{label}</span>
           ) : (
-            renderSecretName(row.kind === "company" ? row.secret.name : row.definition.name)
+            renderSecretName(row.kind === "company" ? row.secret.key : row.definition.key)
           )}
           {status !== "active" ? <StatusBadge status={status} /> : null}
         </div>
@@ -2119,18 +2097,31 @@ export function Secrets() {
       </>
     );
   }
-  function renderRowProvidedBy(row: UnifiedSecretRow) {
-    return (
-      <SecretProvidedBy
-        perUser={row.kind === "user"}
-        coverage={
-          row.kind === "user" ? (
-            <CoverageInline companyId={selectedCompanyId!} definitionId={row.definition.id} compact />
-          ) : undefined
-        }
-      />
-    );
+  function renderRowValue(row: UnifiedSecretRow) {
+    return row.kind === "company"
+      ? <span className="text-xs text-muted-foreground">{row.secret.latestVersion > 0 ? "Set" : "Not set"}</span>
+      : <CoverageInline companyId={selectedCompanyId!} definitionId={row.definition.id} compact />;
   }
+
+  function renderRowAccess(row: UnifiedSecretRow) {
+    const reference: AgentAccessReference = row.kind === "company"
+      ? { kind: "company", secret: row.secret }
+      : { kind: "user", definition: row.definition };
+    const origin = classifySecretOrigin(row.kind === "company" ? row.secret : row.definition);
+    const agents = rowAgents(row);
+    const labels = [
+      ...(origin === "connections" || origin === "chat" ? ["Connector"] : []),
+      ...(origin === "models" ? ["Model sign-in"] : []),
+      ...(origin === "routines" ? ["Webhook"] : []),
+      ...(origin === "observability" ? ["Observability"] : []),
+      ...(agents.some((agent) => envKeysReferencingSecret(agent.adapterConfig?.env, reference).length > 0) ? ["Environment variable"] : []),
+      ...(agents.some((agent) => apiAliasesReferencingSecret(agent.adapterConfig, reference).length > 0) ? ["API access"] : []),
+    ];
+    return labels.length > 0
+      ? <div className="flex flex-wrap gap-1">{labels.map((label) => <MetaChip key={label}>{label}</MetaChip>)}</div>
+      : <span className="text-xs text-muted-foreground">—</span>;
+  }
+
   function renderRowUsedBy(row: UnifiedSecretRow) {
     const agents = rowAgents(row);
     return (
@@ -2141,15 +2132,6 @@ export function Secrets() {
     );
   }
   function renderSecretTableRow(row: UnifiedSecretRow, label?: string) {
-    const updatedAt = row.kind === "company" ? row.secret.updatedAt : row.definition.updatedAt;
-    const updatedTooltip =
-      row.kind === "company"
-        ? [
-            `Updated: ${formatRelative(row.secret.updatedAt)}`,
-            `Value replaced: ${formatRelative(row.secret.lastRotatedAt)}`,
-            `Last used: ${formatRelative(row.secret.lastResolvedAt)}`,
-          ].join("\n")
-        : `Updated: ${formatRelative(row.definition.updatedAt)}`;
     return (
       <div
         key={row.id}
@@ -2161,11 +2143,9 @@ export function Secrets() {
         onClick={() => openRow(row)}
       >
         <div role="cell" className="min-w-0">{renderRowTitle(row, label)}</div>
-        <div role="cell" className="min-w-0">{renderRowProvidedBy(row)}</div>
+        <div role="cell" className="min-w-0">{renderRowValue(row)}</div>
+        <div role="cell" className="min-w-0">{renderRowAccess(row)}</div>
         <div role="cell" className="min-w-0">{renderRowUsedBy(row)}</div>
-        <div role="cell">
-          <UpdatedWithTooltip updatedAt={updatedAt} tooltip={updatedTooltip} />
-        </div>
         <div role="cell" className="text-right" onClick={(event) => event.stopPropagation()}>
           {renderRowActions(row)}
         </div>
@@ -2184,7 +2164,8 @@ export function Secrets() {
       >
         <div className="flex min-w-0 flex-col gap-1">
           <div className="min-w-0">{renderRowTitle(row, label)}</div>
-          {renderRowProvidedBy(row)}
+          {renderRowValue(row)}
+          {renderRowAccess(row)}
           {renderRowUsedBy(row)}
         </div>
         <div onClick={(event) => event.stopPropagation()}>{renderRowActions(row)}</div>
@@ -2223,6 +2204,19 @@ export function Secrets() {
             <h1 className="text-lg font-semibold">Secrets</h1>
           </div>
           <div className="flex items-center gap-2">
+            {activeTab === "secrets" ? (
+              <div className="relative hidden min-w-40 sm:block lg:w-64">
+                <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  placeholder="Search all secrets"
+                  className="pl-7 text-xs sm:text-sm"
+                  aria-label="Search secrets"
+                  data-page-search-target="true"
+                />
+              </div>
+            ) : null}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button variant="ghost" size="icon-sm" aria-label="More secret actions">
@@ -2294,7 +2288,7 @@ export function Secrets() {
 
         <TabsContent value="secrets" className="flex flex-col gap-3">
           <div data-canonical-toolbar="secrets" role="toolbar" aria-label="Secrets controls" className="flex flex-wrap items-center gap-2">
-            <div className="relative w-full sm:w-64 md:w-80">
+            <div className="relative w-full sm:hidden">
               <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
                 value={search}
@@ -2428,17 +2422,17 @@ export function Secrets() {
                     <div
                       role="table"
                       aria-label="Secrets"
-                      className="hidden min-w-0 @min-[40rem]:block"
+                      className="hidden min-w-0 overflow-hidden rounded-md border border-border @min-[40rem]:block"
                       data-testid="secrets-table-view"
                     >
                       <div
                         role="row"
                         className="grid grid-cols-(--gtc-54) items-center gap-3 border-b border-border px-3 py-2 text-xs font-medium text-muted-foreground"
                       >
-                        <div role="columnheader">Name</div>
-                        <div role="columnheader">Provided by</div>
-                        <div role="columnheader">Used by</div>
-                        <div role="columnheader">Updated</div>
+                        <div role="columnheader">Identifier</div>
+                        <div role="columnheader">Value</div>
+                        <div role="columnheader">Access</div>
+                        <div role="columnheader">Who can use it</div>
                         <div role="columnheader" className="sr-only">Actions</div>
                       </div>
                       <div role="rowgroup">
