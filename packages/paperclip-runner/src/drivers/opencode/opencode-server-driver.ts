@@ -2637,6 +2637,8 @@ async function startOpenCodeProviderProxy(baseUrl: string, key: string, model: s
       }
       let served: UpstreamServed | null = null;
       const metered = traffic.startRequest(body.length);
+      // A response OpenCode stops reading (for example, because it was killed) stays visible as interrupted.
+      let responseCompleted = false;
       try {
         const upstream = await new Promise<IncomingMessage>((resolve, reject) => {
           const outgoing = (upstreamUrl.protocol === "https:" ? requestHttps : requestHttp)(upstreamUrl, {
@@ -2664,8 +2666,9 @@ async function startOpenCodeProviderProxy(baseUrl: string, key: string, model: s
           await pipeline(upstream, metered.counter(), createUpstreamServedTap({ contentType: headers["content-type"], contentEncoding: headers["content-encoding"],
             onServed: value => { served = value; } }), response);
         } else await pipeline(upstream, metered.counter(), response);
+        responseCompleted = true;
       } finally {
-        metered.end();
+        metered.end(responseCompleted);
         try { onServed?.(served); } catch { /* Recording never affects the response. */ }
       }
     })().catch(() => {

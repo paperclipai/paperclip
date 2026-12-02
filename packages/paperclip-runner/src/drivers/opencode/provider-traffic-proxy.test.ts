@@ -43,16 +43,35 @@ describe("OpenCode provider proxy traffic", () => {
       await heldWritten;
       let received = 0;
       while (received < frame.length * 3) received += (await reader.read()).value?.length ?? 0;
+      const requestBytes = Buffer.byteLength(finished.body) + Buffer.byteLength(held.body);
+      const responseBytes = frame.length + "data: [DONE]\n\n".length + frame.length * 3;
       expect(proxy.traffic.evidence()).toEqual({
         providerRequests: 2,
         providerResponsesCompleted: 1,
-        providerRequestBytes: Buffer.byteLength(finished.body) + Buffer.byteLength(held.body),
-        providerResponseBytes: frame.length + "data: [DONE]\n\n".length + frame.length * 3,
+        providerResponsesInterrupted: 0,
+        providerRequestBytes: requestBytes,
+        providerResponseBytes: responseBytes,
         providerInflightResponses: 1,
         providerInflightResponseBytes: frame.length * 3,
         providerInflightMs: expect.any(Number),
       });
+      // OpenCode dies while it reads: its connection closes, the proxy ends the
+      // response, and the counts must still show that response.
       await reader.cancel();
+      for (let attempt = 0; proxy.traffic.evidence().providerResponsesInterrupted === 0; attempt++) {
+        if (attempt > 200) throw new Error("The proxy did not end the interrupted response");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      expect(proxy.traffic.evidence()).toEqual({
+        providerRequests: 2,
+        providerResponsesCompleted: 1,
+        providerResponsesInterrupted: 1,
+        providerRequestBytes: requestBytes,
+        providerResponseBytes: responseBytes,
+        providerInflightResponses: 0,
+        providerInterruptedResponseBytes: frame.length * 3,
+        providerInterruptedMs: expect.any(Number),
+      });
     } finally {
       await proxy.close();
       await new Promise<void>(resolve => { upstream.close(() => resolve()); upstream.closeAllConnections(); });

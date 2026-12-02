@@ -161,11 +161,14 @@ export interface NativeOpenCodeTurnFailureDiagnostic {
   /** Model traffic through Runner's provider proxy since `opencode serve` started, for a signal death. */
   providerRequests?: number;
   providerResponsesCompleted?: number;
+  providerResponsesInterrupted?: number;
   providerRequestBytes?: number;
   providerResponseBytes?: number;
   providerInflightResponses?: number;
   providerInflightResponseBytes?: number;
   providerInflightMs?: number;
+  providerInterruptedResponseBytes?: number;
+  providerInterruptedMs?: number;
   /** The stream failure's HTTP status, or else the provider error's status. */
   httpStatus?: number;
   /** The provider error's category and retryability, when the turn carried one. */
@@ -189,7 +192,8 @@ type OpenCodeMemoryCountKey =
   | "memoryLimitBytes" | "memoryPeakBytes" | "opencodeRssBytes" | "opencodePeakRssBytes"
   | "cgroupAnonBytes" | "cgroupShmemBytes" | "cgroupFileBytes" | "largestProcessRssBytes" | "memorySampleAgeMs"
   | "providerRequests" | "providerResponsesCompleted" | "providerRequestBytes" | "providerResponseBytes"
-  | "providerInflightResponses" | "providerInflightResponseBytes" | "providerInflightMs";
+  | "providerInflightResponses" | "providerInflightResponseBytes" | "providerInflightMs"
+  | "providerResponsesInterrupted" | "providerInterruptedResponseBytes" | "providerInterruptedMs";
 
 /** A kernel count: a safe integer, positive for a limit, otherwise zero or more. */
 function memoryCountField<K extends OpenCodeMemoryCountKey>(key: K, value: unknown, minimum = 0): { [P in K]?: number } {
@@ -225,6 +229,9 @@ function openCodeMemoryFields(
     ...memoryCountField("providerInflightResponses", entry.providerInflightResponses),
     ...memoryCountField("providerInflightResponseBytes", entry.providerInflightResponseBytes),
     ...memoryCountField("providerInflightMs", entry.providerInflightMs),
+    ...memoryCountField("providerResponsesInterrupted", entry.providerResponsesInterrupted),
+    ...memoryCountField("providerInterruptedResponseBytes", entry.providerInterruptedResponseBytes),
+    ...memoryCountField("providerInterruptedMs", entry.providerInterruptedMs),
   };
 }
 
