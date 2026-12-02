@@ -26,6 +26,7 @@ import {
   issueLabels,
   issues,
   labels,
+  primeDatabaseWorkTransactionId,
   projects,
 } from "@paperclipai/db";
 import {
@@ -58,6 +59,7 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import {
+  createActivityDetailsRedactor,
   logActivity,
   publishActivity,
   type ActivityPublication,
@@ -67,6 +69,7 @@ import {
   appendBoardEvent,
   assertChannelAccess,
   assertProjectReadAccess,
+  buildNextIssueCounterSql,
   buildSqlIssueLabelFilterCondition,
   canAccessChannel,
   channelDescendantsCondition,
@@ -79,6 +82,7 @@ import {
   resolveIssueByIdOrIdentifier,
   resolveProjectReference,
   serializeCommentView,
+  serializeCreatedHeadlessIssueView,
   type DbOrTx,
   type HeadlessActorContext,
 } from "./headless-common.js";
@@ -223,16 +227,15 @@ export async function resolveAssigneeAgent(
   return null;
 }
 
-export async function attachTagLabels(
+export async function ensureCompanyTagLabels(
   tx: DbOrTx,
   companyId: string,
-  issueId: string,
   tagNames: string[],
-): Promise<void> {
+): Promise<Array<{ id: string; name: string }>> {
   const uniqueNames = Array.from(
     new Set(tagNames.map((t) => t.trim()).filter((t) => t.length > 0)),
-  );
-  if (uniqueNames.length === 0) return;
+  ).sort();
+  if (uniqueNames.length === 0) return [];
 
   await tx
     .insert(labels)
@@ -247,12 +250,20 @@ export async function attachTagLabels(
       target: [labels.companyId, labels.name],
     });
 
-  const labelRows = await tx
-    .select({ id: labels.id })
+  return tx
+    .select({ id: labels.id, name: labels.name })
     .from(labels)
     .where(and(eq(labels.companyId, companyId), inArray(labels.name, uniqueNames)));
+}
 
-  if (labelRows.length === 0) return;
+export async function attachTagLabels(
+  tx: DbOrTx,
+  companyId: string,
+  issueId: string,
+  tagNames: string[],
+): Promise<string[]> {
+  const labelRows = await ensureCompanyTagLabels(tx, companyId, tagNames);
+  if (labelRows.length === 0) return [];
 
   await tx
     .insert(issueLabels)
@@ -266,6 +277,8 @@ export async function attachTagLabels(
     .onConflictDoNothing({
       target: [issueLabels.issueId, issueLabels.labelId],
     });
+
+  return labelRows.map((l) => l.name);
 }
 
 async function addChannelCreatorMembership(
@@ -380,7 +393,7 @@ export async function ensureChannel(
   input: EnsureChannelInput | CreateChannelInput,
   opts: { allowUpdateExisting?: boolean; publications?: ActivityPublication[] } = {},
 ): Promise<typeof channels.$inferSelect> {
-  const { normalizedPath, hasPrivateAncestor } =
+  const { normalizedPath, existingChannel, hasPrivateAncestor } =
     await assertChannelPathWritePreconditions(dbOrTx, companyId, actor, input.path);
   const normalized = { path: normalizedPath };
 
@@ -427,14 +440,12 @@ export async function ensureChannel(
     visibility = "private";
   }
 
-  const [preExisting] = await dbOrTx
-    .select({ id: channels.id })
-    .from(channels)
-    .where(and(eq(channels.companyId, companyId), eq(channels.path, normalized.path)))
-    .limit(1);
+  if (existingChannel && !opts.allowUpdateExisting) {
+    return existingChannel;
+  }
 
-  let inserted: typeof channels.$inferSelect | undefined;
-  if (!preExisting) {
+  let existing = existingChannel;
+  if (!existing) {
     if (validatedQueueConfig?.managedPool) {
       await assertCanConfigureManagedPool(
         dbOrTx,
@@ -450,7 +461,7 @@ export async function ensureChannel(
     }
 
     const now = new Date();
-    const [createdRow] = await dbOrTx
+    const [inserted] = await dbOrTx
       .insert(channels)
       .values({
         companyId,
@@ -470,55 +481,55 @@ export async function ensureChannel(
         target: [channels.companyId, channels.path],
       })
       .returning();
-    inserted = createdRow;
-  }
 
-  if (inserted) {
-    if (inserted.visibility === "private") {
-      await addChannelCreatorMembership(dbOrTx, companyId, inserted.id, actor);
-    }
-    if (opts.publications) {
-      await logActivity(
-        dbOrTx as unknown as Db,
-        {
-          companyId,
-          actorType: actor.principalType === "agent" ? "agent" : "user",
-          actorId:
-            actor.principalType === "agent"
-              ? actor.agentId!
-              : (actor.userId ?? "local-board"),
-          agentId: actor.agentId,
-          responsibleUserIdOverride: actor.responsibleUserId,
-          action: "channel.created",
-          entityType: "channel",
-          entityId: inserted.id,
-          details: {
-            path: inserted.path,
-            visibility: inserted.visibility,
+    if (inserted) {
+      if (inserted.visibility === "private") {
+        await addChannelCreatorMembership(dbOrTx, companyId, inserted.id, actor);
+      }
+      if (opts.publications) {
+        await logActivity(
+          dbOrTx as unknown as Db,
+          {
+            companyId,
+            actorType: actor.principalType === "agent" ? "agent" : "user",
+            actorId:
+              actor.principalType === "agent"
+                ? actor.agentId!
+                : (actor.userId ?? "local-board"),
+            agentId: actor.agentId,
+            responsibleUserIdOverride: actor.responsibleUserId,
+            action: "channel.created",
+            entityType: "channel",
+            entityId: inserted.id,
+            details: {
+              path: inserted.path,
+              visibility: inserted.visibility,
+            },
           },
-        },
-        opts.publications,
-      );
+          opts.publications,
+        );
+      }
+      return inserted;
     }
-    return inserted;
-  }
 
-  const [existing] = await dbOrTx
-    .select()
-    .from(channels)
-    .where(and(eq(channels.companyId, companyId), eq(channels.path, normalized.path)))
-    .limit(1);
+    const [raced] = await dbOrTx
+      .select()
+      .from(channels)
+      .where(and(eq(channels.companyId, companyId), eq(channels.path, normalized.path)))
+      .limit(1);
 
-  if (!existing) {
-    throw notFound(`Channel '${normalized.path}' not found`);
-  }
+    if (!raced || raced.archivedAt !== null) {
+      throw notFound(`Channel '${normalized.path}' not found`);
+    }
 
-  if (existing.visibility === "private") {
-    await assertChannelAccess(dbOrTx, existing, actor);
-  }
+    if (raced.visibility === "private") {
+      await assertChannelAccess(dbOrTx, raced, actor);
+    }
 
-  if (!opts.allowUpdateExisting) {
-    return existing;
+    if (!opts.allowUpdateExisting) {
+      return raced;
+    }
+    existing = raced;
   }
 
   const updates: Partial<typeof channels.$inferInsert> = {};
@@ -912,7 +923,10 @@ export async function createChannelPost(
       data: input.schema.data,
     });
   }
-  const validatedBlocks = await validateSchemaBlocks(db, companyId, combinedBlocks);
+  const validatedBlocks =
+    combinedBlocks.length > 0
+      ? await validateSchemaBlocks(db, companyId, combinedBlocks)
+      : [];
 
   const resolvedResultSchemaRef = input.resultSchema
     ? await assertSchemaExists(db, companyId, input.resultSchema)
@@ -1011,6 +1025,7 @@ export async function createChannelPost(
     }
   }
 
+  const activityRedactor = await createActivityDetailsRedactor(db);
   const publications: ActivityPublication[] = [];
   const committedEvents: BoardEventView[] = [];
 
@@ -1020,7 +1035,11 @@ export async function createChannelPost(
         sql`select pg_advisory_xact_lock(hashtext(${companyId}), hashtext(${"post:" + originId}))`,
       );
       const [existingInTx] = await tx
-        .select()
+        .select({
+          id: issues.id,
+          channelId: issues.channelId,
+          originFingerprint: issues.originFingerprint,
+        })
         .from(issues)
         .where(
           and(
@@ -1056,9 +1075,15 @@ export async function createChannelPost(
       }
     }
 
-    const channel = await ensureChannel(tx, companyId, actor, {
-      path: normalizedChannel.path,
-    });
+    const channel = await ensureChannel(
+      tx,
+      companyId,
+      actor,
+      {
+        path: normalizedChannel.path,
+      },
+      { publications },
+    );
     const now = new Date();
 
     let projectId: string | null = channel.defaultProjectId ?? null;
@@ -1076,28 +1101,6 @@ export async function createChannelPost(
       for: input.for,
     });
 
-    const [maxRow] = await tx
-      .select({
-        maxNum: sql<number>`coalesce(max(${issues.issueNumber}), 0)`,
-      })
-      .from(issues)
-      .where(eq(issues.companyId, companyId));
-    const currentMax = Number(maxRow?.maxNum ?? 0);
-
-    const [companyRow] = await tx
-      .update(companies)
-      .set({
-        issueCounter: sql`greatest(${companies.issueCounter}, ${currentMax}) + 1`,
-        updatedAt: now,
-      })
-      .where(eq(companies.id, companyId))
-      .returning({
-        issueCounter: companies.issueCounter,
-        issuePrefix: companies.issuePrefix,
-      });
-
-    const issueNumber = companyRow!.issueCounter;
-    const identifier = `${companyRow!.issuePrefix}-${issueNumber}`;
     const scope: IssueScope = input.board ? "board" : "channel";
     const priority: IssuePriority = input.priority ?? "medium";
     let issueVisibility: "open" | "private" =
@@ -1112,49 +1115,69 @@ export async function createChannelPost(
         issueVisibility = "private";
       }
     }
+
+    const nextCounterExpr = buildNextIssueCounterSql(companyId, 1);
+
+    const [companyRow] = await tx
+      .update(companies)
+      .set({
+        issueCounter: nextCounterExpr,
+        updatedAt: now,
+      })
+      .where(eq(companies.id, companyId))
+      .returning({
+        issueCounter: companies.issueCounter,
+        issuePrefix: companies.issuePrefix,
+        xid: sql<string>`pg_current_xact_id()::text`,
+      });
+
+    if (companyRow?.xid) {
+      primeDatabaseWorkTransactionId(tx, companyRow.xid);
+    }
+
+    const issueNumber = companyRow!.issueCounter;
+    const identifier = `${companyRow!.issuePrefix}-${issueNumber}`;
     const newIssueId = randomUUID();
     const privacyRootIssueId = issueVisibility === "private" ? newIssueId : null;
 
-    const [inserted] = await tx
-      .insert(issues)
-      .values({
-        id: newIssueId,
-        companyId,
-        projectId,
-        channelId: channel.id,
-        visibility: issueVisibility,
-        privacyRootIssueId,
-        title: resolvedTitle,
-        description: resolvedDescription,
-        status: requestedStatus,
-        scope,
-        priority,
-        assigneeAgentId,
-        createdByAgentId: actor.agentId,
-        createdByUserId: actor.agentId ? null : actor.userId,
-        createdByProfile: actor.actorProfile,
-        responsibleUserId: actor.responsibleUserId,
-        kvLabels: mergedKvLabels,
-        schemaBlocks: validatedBlocks,
-        resultSchemaRef: resolvedResultSchemaRef,
-        issueNumber,
-        identifier,
-        originKind: "manual",
-        originId,
-        originFingerprint: requestHash ?? "default",
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning();
+    await tx.insert(issues).values({
+      id: newIssueId,
+      companyId,
+      projectId,
+      channelId: channel.id,
+      visibility: issueVisibility,
+      privacyRootIssueId,
+      title: resolvedTitle,
+      description: resolvedDescription,
+      status: requestedStatus,
+      scope,
+      priority,
+      assigneeAgentId,
+      createdByAgentId: actor.agentId,
+      createdByUserId: actor.agentId ? null : actor.userId,
+      createdByProfile: actor.actorProfile,
+      responsibleUserId: actor.responsibleUserId,
+      kvLabels: mergedKvLabels,
+      schemaBlocks: validatedBlocks,
+      resultSchemaRef: resolvedResultSchemaRef,
+      issueNumber,
+      identifier,
+      originKind: "manual",
+      originId,
+      originFingerprint: requestHash ?? "default",
+      createdAt: now,
+      updatedAt: now,
+    });
 
     await tx
       .update(channels)
       .set({ lastActivityAt: now, updatedAt: now })
       .where(eq(channels.id, channel.id));
 
-    if (input.tagLabels && input.tagLabels.length > 0) {
-      await attachTagLabels(tx, companyId, inserted!.id, input.tagLabels);
-    }
+    const attachedTagNames =
+      input.tagLabels && input.tagLabels.length > 0
+        ? await attachTagLabels(tx, companyId, newIssueId, input.tagLabels)
+        : [];
 
     await logActivity(
       tx as unknown as Db,
@@ -1166,12 +1189,12 @@ export async function createChannelPost(
             ? actor.agentId!
             : (actor.userId ?? "local-board"),
         agentId: actor.agentId,
-        issueId: inserted!.id,
+        issueId: newIssueId,
         responsibleUserIdOverride: actor.responsibleUserId,
         action:
           requestedStatus === "todo" ? "issue.created" : "channel.post_created",
         entityType: "issue",
-        entityId: inserted!.id,
+        entityId: newIssueId,
         details: {
           identifier,
           channel: channel.path,
@@ -1180,6 +1203,7 @@ export async function createChannelPost(
         },
       },
       publications,
+      { redactor: activityRedactor },
     );
 
     const isReadyTask = requestedStatus === "todo" && assigneeAgentId === null;
@@ -1188,7 +1212,7 @@ export async function createChannelPost(
       type: requestedStatus === "todo" ? "task.created" : "thread.posted",
       channelId: channel.id,
       channelPath: channel.path,
-      issueId: inserted!.id,
+      issueId: newIssueId,
       identifier,
       actor,
       payload: {
@@ -1196,6 +1220,8 @@ export async function createChannelPost(
         ...(resolvedDescription ? { description: resolvedDescription.slice(0, 4000) } : {}),
         blocks: validatedBlocks,
         labels: mergedKvLabels,
+        kvLabels: mergedKvLabels,
+        tagLabels: attachedTagNames,
         ...(isReadyTask ? { ready: true } : {}),
       },
     });
@@ -1208,16 +1234,42 @@ export async function createChannelPost(
         type: "task.ready",
         channelId: channel.id,
         channelPath: channel.path,
-        issueId: inserted!.id,
+        issueId: newIssueId,
         identifier,
         actor,
-        payload: {},
+        payload: {
+          kvLabels: mergedKvLabels,
+          tagLabels: attachedTagNames,
+        },
       });
       committedEvents.push(readyEvent);
       lastCursor = readyEvent.cursor;
     }
 
-    const view = await loadHeadlessIssueView(tx, inserted!.id, lastCursor);
+    const view = serializeCreatedHeadlessIssueView({
+      id: newIssueId,
+      companyId,
+      identifier,
+      title: resolvedTitle,
+      description: resolvedDescription,
+      status: requestedStatus,
+      scope,
+      priority,
+      channelId: channel.id,
+      channel: channel.path,
+      projectId,
+      assigneeAgentId,
+      assigneeUserId: null,
+      actorProfile: actor.actorProfile,
+      kvLabels: mergedKvLabels,
+      tagLabels: attachedTagNames,
+      blocks: validatedBlocks,
+      resultSchemaRef: resolvedResultSchemaRef,
+      blockedByIssueIds: [],
+      cursor: lastCursor,
+      createdAt: now,
+      updatedAt: now,
+    });
     return { issue: view, created: true };
   });
 
