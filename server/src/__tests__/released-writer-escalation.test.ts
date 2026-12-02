@@ -185,6 +185,51 @@ describePostgres("a task stranded behind its own workspace's ended writer", () =
     expect(wakesFor(f.task.id)).toHaveLength(1);
   }, 60_000);
 
+  it("the assigned-work sweep leaves the escalation to this pass while the hold refuses a start", async () => {
+    const f = await seedStrandedTask({ laterDecision: null });
+    const sweep = recoveryService(db, { enqueueWakeup: enqueueWakeup as never }).assignedWork;
+
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: f.task.id }))
+      .toMatchObject({ outcome: "left_to_hold_owner", verdict: { reason: "recovery_block" } });
+    expect(await issue(f.task.id)).toMatchObject({ status: "blocked" });
+    expect(await action(f.actionId)).toMatchObject({ status: "active", ownerType: "board" });
+    expect(wakesFor(f.task.id)).toEqual([]);
+
+    await f.releaseWriter();
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: f.task.id }))
+      .toMatchObject({ outcome: "repaired", verdict: { reason: "recovery_block" } });
+    expect(wakesFor(f.task.id)).toHaveLength(1);
+  }, 60_000);
+
+  it("a task reopened behind the refused hold gets no retry or sweep continuation and returns to this pass", async () => {
+    const f = await seedStrandedTask({ laterDecision: null });
+    await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    const [latest] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, f.task.id),
+      eq(heartbeatRuns.errorCode, "setup_failed"))).orderBy(sql`${heartbeatRuns.finishedAt} desc`).limit(1);
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.task.id, source: "issue.assigned_work_invariant",
+      wakeReason: "issue_continuation_needed", previousRunId: randomUUID() } }).where(eq(heartbeatRuns.id, latest!.id));
+    await db.update(issues).set({ status: "in_progress", blockedTransitionAt: null, updatedAt: new Date(Date.now() - 3_600_000) })
+      .where(eq(issues.id, f.task.id));
+    const successors = async () => (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.issueId, f.task.id), sql`${heartbeatRuns.status} in ('queued', 'scheduled_retry', 'running')`))).length;
+
+    expect(await recoveryService(db, { enqueueWakeup: enqueueWakeup as never }).assignedWork
+      .checkIssue({ companyId: f.companyId, issueId: f.task.id })).toMatchObject({ outcome: "left_to_hold_owner" });
+    expect(wakesFor(f.task.id)).toEqual([]);
+
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.task.id, skipRelatedRecovery: true });
+    expect(await successors()).toBe(0);
+    expect(await issue(f.task.id)).toMatchObject({ status: "blocked" });
+    const [escalation] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.task.id),
+      eq(issueRecoveryActions.status, "active")));
+    expect(escalation).toMatchObject({ kind: "stranded_assigned_issue", ownerType: "board" });
+
+    await f.releaseWriter();
+    expect(await scheduledRecoveryPass(f.companyId)).toBe(true);
+    expect(await issue(f.task.id)).toMatchObject({ status: "todo" });
+    expect(wakesFor(f.task.id)).toHaveLength(1);
+  }, 60_000);
+
   it("delivers a wake that a crash left pending, and keeps backing off a refused one", async () => {
     const f = await seedStrandedTask({ laterDecision: null });
     await f.releaseWriter();

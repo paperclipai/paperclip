@@ -1,9 +1,12 @@
+import { execFileSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { loadShardDurations, partitionGeneralServerSuites } from "./general-server-shard.mjs";
+import { selectionEligibility } from "./ci/selection-eligibility.mjs";
+import { productInputs } from "../.github/scripts/ci-inputs.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "..");
@@ -51,6 +54,13 @@ export function resolveEffectiveParallelSpeedup(cpus = os.availableParallelism()
   return 1;
 }
 
+export const SERIAL_SLOWDOWN_2W = 1.45;
+
+export function resolveSerialSlowdown(cpus = os.availableParallelism()) {
+  const workers = Math.max(1, Math.min(4, Math.floor(cpus / 2)));
+  return workers === 2 ? SERIAL_SLOWDOWN_2W : 1;
+}
+
 export function isSerialE2eSpec(file) {
   return SERIAL_SPECS.includes(path.posix.basename(file.split(path.sep).join("/")));
 }
@@ -72,7 +82,7 @@ export function partitionE2eShards(
   files,
   shardCount,
   durations = {},
-  { parallelWorkers = EFFECTIVE_PARALLEL_SPEEDUP } = {},
+  { parallelWorkers = EFFECTIVE_PARALLEL_SPEEDUP, serialSlowdown = 1 } = {},
 ) {
   const serialFiles = files.filter(isSerialE2eSpec);
   const parallelFiles = files.filter((file) => !isSerialE2eSpec(file));
@@ -97,7 +107,7 @@ export function partitionE2eShards(
     const serialShards = partitionGeneralServerSuites(serialFiles, serialShardCount, durations).map((shard) => ({
       ...shard,
       mode: "serial",
-      estimatedWallMs: shard.totalWeight,
+      estimatedWallMs: shard.totalWeight * serialSlowdown,
     }));
     const parallelShards = partitionGeneralServerSuites(parallelFiles, parallelShardCount, durations).map((shard) => ({
       ...shard,
@@ -123,18 +133,35 @@ export function selectE2eShard(files, shardIndex, shardCount, durations = {}, op
   return partitionE2eShards(files, shardCount, durations, options)[shardIndex].files;
 }
 
+const unrelatedOnboardingInputs = new Set([
+  "ui/src/pages/Costs.tsx",
+  "ui/src/pages/Approvals.tsx",
+]);
+
+export function selectE2eSpecsForPlan(files, serializedPlan, head) {
+  try {
+    const plan = JSON.parse(serializedPlan);
+    if (!/^[a-f0-9]{40}$/.test(head ?? "") || plan?.diff?.head !== head
+      || selectionEligibility(plan, REPO_ROOT)) return files;
+    const unrelated = productInputs(plan.changed).every(file =>
+      unrelatedOnboardingInputs.has(file) || /\.test\.[cm]?[jt]sx?$/.test(file));
+    return unrelated ? files.filter(file => file !== "tests/e2e/release-onboarding.spec.ts") : files;
+  } catch { return files; }
+}
+
 function parseArgs(argv) {
-  const args = { shardIndex: 0, shardCount: 1, parallelSpeedup: null };
+  const args = { shardIndex: 0, shardCount: 1, parallelSpeedup: null, serialSlowdown: null };
   for (let index = 0; index < argv.length; index += 1) {
     if (argv[index] === "--shard-index") args.shardIndex = Number(argv[index + 1]);
     if (argv[index] === "--shard-count") args.shardCount = Number(argv[index + 1]);
     if (argv[index] === "--parallel-speedup") args.parallelSpeedup = Number(argv[index + 1]);
+    if (argv[index] === "--serial-slowdown") args.serialSlowdown = Number(argv[index + 1]);
   }
   return args;
 }
 
 function main(argv) {
-  const { shardIndex, shardCount, parallelSpeedup } = parseArgs(argv);
+  const { shardIndex, shardCount, parallelSpeedup, serialSlowdown } = parseArgs(argv);
   if (!Number.isInteger(shardCount) || shardCount < 1) {
     throw new Error(`--shard-count must be a positive integer, got ${shardCount}`);
   }
@@ -148,11 +175,27 @@ function main(argv) {
       : Number.isFinite(envSpeedup) && envSpeedup > 0
         ? envSpeedup
         : resolveEffectiveParallelSpeedup();
+  const envSlowdown = Number.parseFloat(process.env.PAPERCLIP_E2E_SERIAL_SLOWDOWN ?? "");
+  const effectiveSlowdown =
+    Number.isFinite(serialSlowdown) && serialSlowdown > 0
+      ? serialSlowdown
+      : Number.isFinite(envSlowdown) && envSlowdown > 0
+        ? envSlowdown
+        : resolveSerialSlowdown();
 
-  const specs = listE2eSpecs();
+  let head;
+  try {
+    if (process.env.CI_PLAN) head = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {}
+  const specs = selectE2eSpecsForPlan(listE2eSpecs(), process.env.CI_PLAN, head);
   const durations = loadShardDurations(DURATIONS_MANIFEST);
   process.stdout.write(
-    `${selectE2eShard(specs, shardIndex, shardCount, durations, { parallelWorkers: effectiveSpeedup }).join(" ")}\n`,
+    `${selectE2eShard(specs, shardIndex, shardCount, durations, {
+      parallelWorkers: effectiveSpeedup,
+      serialSlowdown: effectiveSlowdown,
+    }).join(" ")}\n`,
   );
 }
 
