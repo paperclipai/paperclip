@@ -397,30 +397,69 @@ describe("plugin SDK UI registry parity and host components", () => {
     expect(missing).toEqual([]);
   });
 
-  it("renders TimeseriesChart and LogView through the host bridge registry", () => {
+  it("renders TimeseriesChart with zero-baseline bars, timestamp-scaled lines, and LogView", () => {
     initPluginBridge(React, ReactDOM);
 
-    const lineHtml = renderToStaticMarkup(
+    const timeScaledHtml = renderToStaticMarkup(
       React.createElement(SdkTimeseriesChart, {
         title: "Daily runs",
         yLabel: "Count",
         data: [
           { timestamp: "2026-12-01T00:00:00Z", value: 3, label: "Day 1" },
-          { timestamp: "2026-12-02T00:00:00Z", value: 7, label: "Day 2" },
+          { timestamp: "2026-12-01T00:01:00Z", value: 5, label: "Day 1 +1m" },
+          { timestamp: "2026-12-01T12:00:00Z", value: 7, label: "Day 1 +12h" },
         ],
       }),
     );
-    expect(lineHtml).toContain("Daily runs");
-    expect(lineHtml).toContain("Count");
-    expect(lineHtml).toContain("<svg");
+    expect(timeScaledHtml).toContain("Daily runs");
+    expect(timeScaledHtml).toContain("Count");
+    expect(timeScaledHtml).toContain("<svg");
+    const circleXs = Array.from(timeScaledHtml.matchAll(/cx="([0-9.]+)"/g)).map((match) => Number(match[1]));
+    expect(circleXs).toHaveLength(3);
+    expect(circleXs[1]).toBeLessThan(10);
+    expect(circleXs[2]).toBeCloseTo(96, 1);
 
-    const barHtml = renderToStaticMarkup(
-      React.createElement(SdkTimeseriesChart, {
-        type: "bar",
-        data: [{ timestamp: "2026-12-01T00:00:00Z", value: 4 }],
-      }),
-    );
-    expect(barHtml).toContain("<rect");
+    const barContainer = document.createElement("div");
+    const barRoot = createRoot(barContainer);
+    try {
+      act(() => {
+        barRoot.render(
+          React.createElement(SdkTimeseriesChart, {
+            type: "bar",
+            data: [
+              { timestamp: "2026-12-01T00:00:00Z", value: 100 },
+              { timestamp: "2026-12-02T00:00:00Z", value: 101 },
+            ],
+          }),
+        );
+      });
+      const positiveRects = Array.from(barContainer.querySelectorAll("rect"));
+      expect(positiveRects).toHaveLength(2);
+      const positiveHeights = positiveRects.map((rect) => Number(rect.getAttribute("height")));
+      expect(positiveHeights[0]).toBeGreaterThan(75);
+      expect(positiveHeights[1]).toBeCloseTo(80, 1);
+
+      act(() => {
+        barRoot.render(
+          React.createElement(SdkTimeseriesChart, {
+            type: "bar",
+            data: [
+              { timestamp: "2026-12-01T00:00:00Z", value: -10 },
+              { timestamp: "2026-12-02T00:00:00Z", value: 20 },
+            ],
+          }),
+        );
+      });
+      const signedRects = Array.from(barContainer.querySelectorAll("rect"));
+      const negY = Number(signedRects[0]?.getAttribute("y"));
+      const posY = Number(signedRects[1]?.getAttribute("y"));
+      const posH = Number(signedRects[1]?.getAttribute("height"));
+      expect(negY).toBeCloseTo(posY + posH, 1);
+    } finally {
+      act(() => {
+        barRoot.unmount();
+      });
+    }
 
     const logHtml = renderToStaticMarkup(
       React.createElement(SdkLogView, {
@@ -440,9 +479,54 @@ describe("plugin SDK UI registry parity and host components", () => {
     expect(logHtml).toContain("&quot;attempt&quot;:2");
   });
 
-  it("wires ActionBar clicks and confirmation flow through the plugin action bridge", async () => {
+  it("auto-scrolls LogView when bounded entries update at the same length", () => {
     initPluginBridge(React, ReactDOM);
-    const performSpy = vi.spyOn(pluginsApi, "bridgePerformAction").mockResolvedValue({ data: { ok: true } } as never);
+    const container = document.createElement("div");
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          React.createElement(SdkLogView, {
+            entries: [
+              { timestamp: "2026-12-02T10:00:00Z", level: "info", message: "first" },
+              { timestamp: "2026-12-02T10:00:01Z", level: "info", message: "second" },
+            ],
+          }),
+        );
+      });
+
+      const logEl = container.querySelector('[role="log"]') as HTMLDivElement;
+      expect(logEl).toBeTruthy();
+      Object.defineProperty(logEl, "scrollHeight", { configurable: true, value: 320 });
+      logEl.scrollTop = 0;
+
+      act(() => {
+        root.render(
+          React.createElement(SdkLogView, {
+            entries: [
+              { timestamp: "2026-12-02T10:00:01Z", level: "info", message: "second" },
+              { timestamp: "2026-12-02T10:00:02Z", level: "info", message: "third" },
+            ],
+          }),
+        );
+      });
+
+      expect(logEl.scrollTop).toBe(320);
+    } finally {
+      act(() => {
+        root.unmount();
+      });
+    }
+  });
+
+  it("wires ActionBar clicks, confirmation flow, and inline fallback errors through the plugin action bridge", async () => {
+    initPluginBridge(React, ReactDOM);
+    const performSpy = vi.spyOn(pluginsApi, "bridgePerformAction")
+      .mockResolvedValueOnce({ data: { ok: true } } as never)
+      .mockResolvedValueOnce({ data: { reset: true } } as never)
+      .mockRejectedValueOnce(new Error("Sync timed out"))
+      .mockRejectedValueOnce(new Error("Handled error"));
     const onSuccess = vi.fn();
     const container = document.createElement("div");
     const root = createRoot(container);
@@ -481,8 +565,8 @@ describe("plugin SDK UI registry parity and host components", () => {
       act(() => {
         syncButton!.click();
       });
-      await Promise.resolve();
-      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      act(() => {});
 
       expect(performSpy).toHaveBeenCalledWith("test-plugin", "sync", { full: true }, "company-1", null);
       expect(onSuccess).toHaveBeenCalledWith("sync", { ok: true });
@@ -500,10 +584,43 @@ describe("plugin SDK UI registry parity and host components", () => {
       act(() => {
         confirmButton!.click();
       });
-      await Promise.resolve();
-      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      act(() => {});
 
       expect(performSpy).toHaveBeenCalledWith("test-plugin", "reset", undefined, "company-1", null);
+
+      const retrySyncButton = Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.includes("Sync now"));
+      expect(retrySyncButton?.hasAttribute("disabled")).toBe(false);
+      act(() => {
+        retrySyncButton!.click();
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      act(() => {});
+
+      const alert = container.querySelector('[role="alert"]');
+      expect(alert?.textContent).toBe("Sync timed out");
+
+      const onError = vi.fn();
+      act(() => {
+        root.render(
+          React.createElement(
+            PluginBridgeContext.Provider,
+            { value: bridgeValue },
+            React.createElement(SdkActionBar, {
+              actions: [{ label: "Check health", actionKey: "health" }],
+              onError,
+            }),
+          ),
+        );
+      });
+      const checkButton = Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.includes("Check health"));
+      act(() => {
+        checkButton!.click();
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      act(() => {});
+      expect(onError).toHaveBeenCalledWith("health", expect.objectContaining({ message: "Handled error" }));
+      expect(container.querySelector('[role="alert"]')).toBeNull();
     } finally {
       performSpy.mockRestore();
       act(() => {
