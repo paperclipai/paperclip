@@ -170,4 +170,49 @@ describe("provider routing", () => {
     expect(aiProviderRoutingSchema.safeParse({ ...routing, auth: "aws_credentials" }).success).toBe(false);
     for (const key of ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"]) expect(projected.env).not.toHaveProperty(key);
   });
+
+  it("injects x-opencode-session for OpenCode Go custom connections across harnesses", () => {
+    const openaiCompatibleRouting = aiProviderRoutingSchema.parse({
+      kind: "gateway",
+      baseUrl: "https://opencode.ai/zen/go/v1",
+      protocol: "chat",
+    });
+    const opencode = managedProviderRouting(openaiCompatibleRouting, "opencode_local", "go-key", "paperclip/glm-5");
+    const parsedOpencode = JSON.parse(opencode.env.OPENCODE_CONFIG_CONTENT!) as {
+      provider: { paperclip: { options: { headers?: Record<string, string> } } };
+    };
+    expect(parsedOpencode.provider.paperclip.options.headers?.["x-opencode-session"]).toMatch(/\S+/);
+
+    const hermes = managedProviderRouting(openaiCompatibleRouting, "hermes_local", "go-key", "glm-5");
+    expect(hermes.hermesConfig).toContain("default_headers:");
+    expect(hermes.hermesConfig).toContain("x-opencode-session");
+
+    const codex = managedProviderRouting(openaiCompatibleRouting, "codex_local", "go-key", "glm-5");
+    expect(codex.codexConfig).toContain('http_headers = { "x-opencode-session" =');
+
+    const anthropicRouting = aiProviderRoutingSchema.parse({
+      kind: "gateway",
+      baseUrl: "https://opencode.ai/zen/go",
+      protocol: "messages",
+    });
+    const claude = managedProviderRouting(anthropicRouting, "claude_local", "go-key", "kimi-k2.5");
+    expect(claude.env.ANTHROPIC_CUSTOM_HEADERS).toMatch(/^x-opencode-session: \S+$/);
+
+    const genericRouting = aiProviderRoutingSchema.parse({
+      kind: "gateway",
+      baseUrl: "https://gateway.example/v1",
+      protocol: "chat",
+    });
+    const genericOpencode = managedProviderRouting(genericRouting, "opencode_local", "k", "paperclip/m");
+    const parsedGeneric = JSON.parse(genericOpencode.env.OPENCODE_CONFIG_CONTENT!) as {
+      provider: { paperclip: { options: { headers?: Record<string, string> } } };
+    };
+    expect(parsedGeneric.provider.paperclip.options.headers).toBeUndefined();
+
+    // Repeated preparations of identical OpenCode Go connections remain deterministic so heartbeats do not reset sessions.
+    expect(managedProviderRouting(anthropicRouting, "claude_local", "go-key", "kimi-k2.5").env)
+      .toEqual(claude.env);
+    expect(managedProviderRouting(openaiCompatibleRouting, "opencode_local", "go-key", "paperclip/glm-5").env)
+      .toEqual(opencode.env);
+  });
 });

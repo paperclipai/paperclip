@@ -1,4 +1,4 @@
-import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
+import { isOpenCodeGatewayUrl, isOpenRouterUrl, providerClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
@@ -313,8 +313,9 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     env[key] = value;
   }
 
-  if (isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL)) {
-    env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? process.env.ANTHROPIC_CUSTOM_HEADERS);
+  const anthropicBaseUrl = env.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL;
+  if (isOpenRouterUrl(anthropicBaseUrl) || isOpenCodeGatewayUrl(anthropicBaseUrl)) {
+    env.ANTHROPIC_CUSTOM_HEADERS = providerClaudeHeaders(anthropicBaseUrl, env.ANTHROPIC_CUSTOM_HEADERS ?? process.env.ANTHROPIC_CUSTOM_HEADERS);
   }
   if (authToken) {
     env.PAPERCLIP_API_KEY = authToken;

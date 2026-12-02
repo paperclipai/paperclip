@@ -1109,6 +1109,102 @@ describe("OpenCodeServerDriver", () => {
     }
   });
 
+  it("projects x-opencode-session for OpenCode Go custom connections and forwards or injects session headers through the proxy", async () => {
+    await chmod(fixture, 0o755);
+    const goReceivedHeaders: Array<Record<string, string | string[] | undefined>> = [];
+    const goUpstream = createHttpServer((request, response) => {
+      void (async () => {
+        for await (const _chunk of request) { /* drain */ }
+        goReceivedHeaders.push(request.headers);
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.end("data: [DONE]\n\n");
+      })().catch(() => response.destroy());
+    });
+    await new Promise<void>(resolve => goUpstream.listen(0, "127.0.0.1", resolve));
+    const goAddress = goUpstream.address();
+    if (!goAddress || typeof goAddress === "string") throw new Error("Missing fixture address");
+    upstreamTransport.endpoint = `http://127.0.0.1:${goAddress.port}/zen/go/v1/chat/completions`;
+    const goRoot = await mkdtemp(join(tmpdir(), "paperclip-opencode-go-routing-"));
+    roots.push(goRoot);
+    let goSession: Awaited<ReturnType<OpenCodeServerDriver["openSession"]>> | undefined;
+    try {
+      const goDriver = new OpenCodeServerDriver({
+        model: "paperclip/glm-5",
+        runtimeDirectory: goRoot,
+        command: fixture,
+        environment: { PATH: process.env.PATH, PAPERCLIP_AI_PROVIDER_URL: "https://opencode.ai/zen/go/v1", PAPERCLIP_AI_PROVIDER_KEY: "selected-go-key" },
+      });
+      goSession = await goDriver.openSession({ runId: "go-routing", normalizedSessionId: "go-routing", workingDirectory: goRoot });
+      const configPath = join(goRoot, "go-routing", "config", "opencode", "opencode.json");
+      const config = JSON.parse(await readFile(configPath, "utf8")) as {
+        provider: { paperclip: { options: { baseURL: string; apiKey: string; headers?: Record<string, string> } } };
+      };
+      expect(config.provider.paperclip.options.headers?.["x-opencode-session"]).toMatch(/\S+/);
+      // Even when a caller omits x-opencode-session toward the local proxy, the proxy supplies one to opencode.ai.
+      const res = await fetch(`${config.provider.paperclip.options.baseURL}/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${config.provider.paperclip.options.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ model: "glm-5", messages: [{ role: "user", content: "hi" }] }),
+      });
+      expect(res.status).toBe(200);
+      await res.text();
+      expect(goReceivedHeaders).toHaveLength(1);
+      expect(typeof goReceivedHeaders[0]?.["x-opencode-session"]).toBe("string");
+      expect(String(goReceivedHeaders[0]?.["x-opencode-session"]).trim().length).toBeGreaterThan(0);
+    } finally {
+      upstreamTransport.endpoint = "";
+      upstreamTransport.urls.length = 0;
+      await goSession?.close({ reason: "test" });
+      await new Promise<void>(resolve => { goUpstream.close(() => resolve()); goUpstream.closeAllConnections(); });
+    }
+
+    const receivedHeaders: Array<Record<string, string | string[] | undefined>> = [];
+    const upstream = createHttpServer((request, response) => {
+      void (async () => {
+        for await (const _chunk of request) { /* drain */ }
+        receivedHeaders.push(request.headers);
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.end("data: [DONE]\n\n");
+      })().catch(() => response.destroy());
+    });
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
+    const address = upstream.address();
+    if (!address || typeof address === "string") throw new Error("Missing fixture address");
+    const proxyRoot = await mkdtemp(join(tmpdir(), "paperclip-opencode-session-fwd-"));
+    roots.push(proxyRoot);
+    let proxySession: Awaited<ReturnType<OpenCodeServerDriver["openSession"]>> | undefined;
+    try {
+      const driver = new OpenCodeServerDriver({
+        model: "paperclip/glm-5",
+        runtimeDirectory: proxyRoot,
+        command: fixture,
+        environment: { PATH: process.env.PATH, PAPERCLIP_AI_PROVIDER_URL: `http://127.0.0.1:${address.port}/v1`, PAPERCLIP_AI_PROVIDER_KEY: "gateway-key" },
+      });
+      proxySession = await driver.openSession({ runId: "session-fwd", normalizedSessionId: "session-fwd", workingDirectory: proxyRoot });
+      const config = JSON.parse(await readFile(join(proxyRoot, "session-fwd", "config", "opencode", "opencode.json"), "utf8"));
+      const { baseURL, apiKey } = config.provider.paperclip.options;
+      const result = await fetch(`${baseURL}/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+          "x-opencode-session": "caller-session-123",
+        },
+        body: JSON.stringify({ model: "glm-5", messages: [{ role: "user", content: "hi" }] }),
+      });
+      expect(result.status).toBe(200);
+      await result.text();
+      expect(receivedHeaders).toHaveLength(1);
+      expect(receivedHeaders[0]?.["x-opencode-session"]).toBe("caller-session-123");
+    } finally {
+      await proxySession?.close({ reason: "test" });
+      await new Promise<void>(resolve => { upstream.close(() => resolve()); upstream.closeAllConnections(); });
+    }
+  });
+
   it("forwards an unreadable tool-result image as a tool outcome, not as a user message", async () => {
     // Shape OpenCode 1.18.34 sends through @ai-sdk/openai-compatible after a
     // text-only model reads a screenshot (chat-eval run 42704461144).

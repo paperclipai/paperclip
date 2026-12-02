@@ -1,4 +1,11 @@
-import { isOpenRouterUrl, openRouterAttributionHeaders } from "@paperclipai/adapter-utils/openrouter-attribution";
+import {
+  DEFAULT_OPENCODE_SESSION_ID,
+  isOpenCodeGatewayUrl,
+  isOpenCodeProviderName,
+  isOpenRouterUrl,
+  providerRequestHeadersForProvider,
+  resolveOpenCodeSessionId,
+} from "@paperclipai/adapter-utils/openrouter-attribution";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -229,8 +236,10 @@ export async function prepareOpenCodeRuntimeConfig(input: {
     env: {
       ...input.env,
       XDG_CONFIG_HOME: runtimeConfigHome,
-      ...(inlineContent ? { OPENCODE_CONFIG_CONTENT: inlineConfig
-        ? JSON.stringify({ ...inlineConfig, provider: nextProvider }) : inlineContent } : {}),
+      ...(inlineContent ? {
+        OPENCODE_CONFIG_CONTENT: inlineConfig
+          ? JSON.stringify({ ...inlineConfig, provider: nextProvider }) : inlineContent
+      } : {}),
     },
     notes,
     cleanup: async () => {
@@ -259,18 +268,37 @@ export function prepareManagedOpenCodeRemoteHomes(input: {
   });
 }
 
-/** Native provider defaults and per-model headers can both carry harness attribution. */
+/** Native provider defaults and per-model headers can both carry harness or gateway session headers. */
 function attributeOpenCodeProviders(providers: Record<string, unknown>): Record<string, unknown> {
   const result: Record<string, unknown> = { openrouter: {}, ...providers };
   for (const [name, value] of Object.entries(result)) {
     if (!isPlainObject(value)) continue;
     const options = isPlainObject(value.options) ? value.options : {};
-    if (!isOpenRouterUrl(options.baseURL) && !(name === "openrouter" && options.baseURL === undefined)) continue;
+    const isOpenRouter = isOpenRouterUrl(options.baseURL) || (name === "openrouter" && options.baseURL === undefined);
+    const isOpenCode = isOpenCodeGatewayUrl(options.baseURL) || (isOpenCodeProviderName(name) && options.baseURL === undefined);
+    if (!isOpenRouter && !isOpenCode) continue;
     const headers = isPlainObject(options.headers) ? options.headers as Record<string, string> : {};
+    const providerHeaders = providerRequestHeadersForProvider(name, options.baseURL, headers);
+    const modelSessionId = resolveOpenCodeSessionId(providerHeaders, DEFAULT_OPENCODE_SESSION_ID);
     const models = isPlainObject(value.models) ? Object.fromEntries(Object.entries(value.models).map(([id, model]) => [id,
-      isPlainObject(model) ? { ...model, headers: openRouterAttributionHeaders(isPlainObject(model.headers) ? model.headers as Record<string, string> : {}) } : model,
+      isPlainObject(model) ? {
+        ...model,
+        headers: providerRequestHeadersForProvider(
+          name,
+          options.baseURL,
+          isPlainObject(model.headers) ? model.headers as Record<string, string> : {},
+          { openCodeSessionId: modelSessionId },
+        ),
+      } : model,
     ])) : undefined;
-    result[name] = { ...value, options: { ...options, headers: openRouterAttributionHeaders(headers) }, ...(models ? { models } : {}) };
+    result[name] = {
+      ...value,
+      options: {
+        ...options,
+        headers: providerHeaders,
+      },
+      ...(models ? { models } : {}),
+    };
   }
   return result;
 }

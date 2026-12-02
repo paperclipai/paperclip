@@ -1,4 +1,11 @@
-import { isOpenRouterUrl, openRouterAttributionHeaders } from "../openrouter-attribution.js";
+import {
+  DEFAULT_OPENCODE_SESSION_ID,
+  isOpenCodeGatewayUrl,
+  isOpenCodeProviderName,
+  isOpenRouterUrl,
+  providerRequestHeadersForProvider,
+  resolveOpenCodeSessionId,
+} from "../openrouter-attribution.js";
 import { createHash } from "node:crypto";
 
 // Credential discovery follows the pinned Pi SDK. This is not a model catalog:
@@ -105,8 +112,15 @@ export function piProviderConfiguration(environment?: NodeJS.ProcessEnv): {
   const configured = providers as Record<string, Record<string, unknown>>;
   configured.openrouter ??= {};
   for (const [name, provider] of Object.entries(configured)) {
-    if (isOpenRouterUrl(provider.baseUrl) || (name === "openrouter" && provider.baseUrl === undefined)) {
-      provider.headers = openRouterAttributionHeaders(provider.headers as Record<string, string> | undefined);
+    if (
+      isOpenRouterUrl(provider.baseUrl)
+      || (name === "openrouter" && provider.baseUrl === undefined)
+      || isOpenCodeGatewayUrl(provider.baseUrl)
+      || (isOpenCodeProviderName(name) && provider.baseUrl === undefined)
+    ) {
+      const providerHeaders = providerRequestHeadersForProvider(name, provider.baseUrl, provider.headers as Record<string, string> | undefined);
+      const modelSessionId = resolveOpenCodeSessionId(providerHeaders, DEFAULT_OPENCODE_SESSION_ID);
+      provider.headers = providerHeaders;
       // Per-model headers take precedence over provider defaults in Pi.
       const modelOverrides = provider.modelOverrides;
       const models = [
@@ -115,7 +129,7 @@ export function piProviderConfiguration(environment?: NodeJS.ProcessEnv): {
       ];
       for (const model of models) {
         if (model && typeof model === "object" && !Array.isArray(model)) {
-          model.headers = openRouterAttributionHeaders(model.headers);
+          model.headers = providerRequestHeadersForProvider(name, provider.baseUrl, model.headers as Record<string, string> | undefined, { openCodeSessionId: modelSessionId });
         }
       }
     }
