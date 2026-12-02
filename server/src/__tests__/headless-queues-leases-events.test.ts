@@ -1851,7 +1851,13 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
         expect(
           claimOnlyReceived.map((e) => `${e.issueId}:${e.type}`),
         ).toContain(`${untaggedTask.id}:task.claimed`);
+        expect(
+          existsReceived.map((e) => `${e.issueId}:${e.type}`),
+        ).toContain(`${untaggedTask.id}:task.claimed`);
       });
+      expect(
+        claimOnlyReceived.find((e) => e.issueId === untaggedTask.id)?.payload.tagLabels,
+      ).toEqual(["urgent"]);
 
       await issueService(db).update(untaggedTask.id, { labelIds: [] });
 
@@ -1914,6 +1920,22 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
       );
       expect(taggedCommentRes.status).toBe(201);
 
+      await vi.waitFor(() => {
+        expect(
+          existsReceived.map((e) => `${e.issueId}:${e.type}`),
+        ).toContain(`${taggedTask.id}:comment.posted`);
+      });
+      expect(
+        existsReceived.find(
+          (e) => e.issueId === taggedTask.id && e.type === "task.claimed",
+        )?.payload.tagLabels,
+      ).toEqual(["urgent"]);
+      expect(
+        existsReceived.find(
+          (e) => e.issueId === taggedTask.id && e.type === "comment.posted",
+        )?.payload.tagLabels,
+      ).toEqual(["urgent"]);
+
       await issueService(db).update(taggedTask.id, { labelIds: [] });
 
       const taggedReleaseRes = await fetch(
@@ -1965,6 +1987,22 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
       const kvClaim = (await kvClaimRes.json()) as TaskClaimView;
       expect(kvClaim.issue.id).toBe(kvTask.id);
 
+      const [legacyPreDeployRow] = await db
+        .insert(boardEvents)
+        .values({
+          companyId: company.id,
+          eventType: "task.lease_renewed",
+          channelId: openCh.id,
+          channelPath: "burst/open/real-3",
+          issueId: kvTask.id,
+          identifier: kvTask.identifier,
+          actorType: "agent",
+          actorId: agent.id,
+          actorName: agent.name,
+          payload: { leaseExpiresAt: "2099-01-01T00:00:00.000Z" },
+        })
+        .returning();
+
       const kvUnsetRes = await fetch(
         `${baseUrl}/api/issues/${kvTask.id}/kv-labels`,
         {
@@ -1991,7 +2029,7 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
       );
       expect(kvReleaseRes.status).toBe(200);
 
-      const expectedPairs = [
+      const expectedLivePairs = [
         `${untaggedTask.id}:task.claimed`,
         `${taggedTask.id}:task.created`,
         `${taggedTask.id}:task.ready`,
@@ -2004,9 +2042,15 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
 
       await vi.waitFor(() => {
         expect(existsReceived.map((e) => `${e.issueId}:${e.type}`)).toEqual(
-          expectedPairs,
+          expectedLivePairs,
         );
       });
+
+      const expectedReplayPairs = [
+        ...expectedLivePairs,
+        `${kvTask.id}:task.lease_renewed`,
+      ];
+      expect(legacyPreDeployRow).toBeDefined();
 
       const replayAc = new AbortController();
       const replayRes = await fetch(
@@ -2030,7 +2074,7 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
       try {
         await vi.waitFor(() => {
           expect(replayReceived.map((e) => `${e.issueId}:${e.type}`)).toEqual(
-            expectedPairs,
+            expectedReplayPairs,
           );
         });
       } finally {

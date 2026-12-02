@@ -358,6 +358,37 @@ async function canActorAccessEventChannel(
   return allowed;
 }
 
+function findHistoricalKvLabelsBeforeLaterChange(
+  events: BoardEventView[],
+  fromIndex: number,
+  issueId: string,
+  lookaheadEvents?: BoardEventView[],
+): Record<string, string> | undefined {
+  for (let j = fromIndex + 1; j < events.length; j += 1) {
+    const later = events[j]!;
+    if (
+      later.type === "labels.changed" &&
+      later.issueId === issueId &&
+      isStringRecord(later.payload.previous)
+    ) {
+      return later.payload.previous;
+    }
+  }
+  if (lookaheadEvents) {
+    for (let j = 0; j < lookaheadEvents.length; j += 1) {
+      const later = lookaheadEvents[j]!;
+      if (
+        later.type === "labels.changed" &&
+        later.issueId === issueId &&
+        isStringRecord(later.payload.previous)
+      ) {
+        return later.payload.previous;
+      }
+    }
+  }
+  return undefined;
+}
+
 async function loadCurrentIssueLabelSnapshot(
   db: Db,
   issueId: string,
@@ -383,13 +414,15 @@ async function eventMatchesLabelFilters(
   ev: BoardEventView,
   labelExprs: LabelFilterExpr[],
   batchFallbackCache?: IssueLabelCache,
+  historicalKvLabelsOverride?: Record<string, string>,
 ): Promise<boolean> {
   if (ev.type === "labels.changed" && ev.issueId) {
     batchFallbackCache?.delete(ev.issueId);
   }
   if (labelExprs.length === 0) return true;
 
-  let kvLabels = extractIssuePayloadKvLabels(ev);
+  let kvLabels =
+    extractIssuePayloadKvLabels(ev) ?? historicalKvLabelsOverride ?? null;
   let tagLabels = extractPayloadTagLabels(ev.payload);
 
   const unresolvedExistsExpr = labelExprs.some(
@@ -404,7 +437,9 @@ async function eventMatchesLabelFilters(
     let fallback = batchFallbackCache?.get(ev.issueId);
     if (!fallback) {
       fallback = await loadCurrentIssueLabelSnapshot(db, ev.issueId);
-      batchFallbackCache?.set(ev.issueId, fallback);
+      if (historicalKvLabelsOverride === undefined) {
+        batchFallbackCache?.set(ev.issueId, fallback);
+      }
     }
     if (kvLabels === null) {
       kvLabels = fallback.kvLabels;
@@ -430,6 +465,7 @@ export async function eventMatchesFiltersAndAccess(
   batchFallbackCache?: IssueLabelCache,
   readableIssueIds?: Set<string>,
   authActor?: AuthorizationActor,
+  historicalKvLabelsOverride?: Record<string, string>,
 ): Promise<boolean> {
   if (!matchesNonDbEventFilters(ev, parsed)) {
     if (ev.type === "labels.changed" && ev.issueId) {
@@ -478,6 +514,7 @@ export async function eventMatchesFiltersAndAccess(
     ev,
     parsed.labelExprs,
     batchFallbackCache,
+    historicalKvLabelsOverride,
   );
 }
 
@@ -586,6 +623,7 @@ export async function filterBoardEventsBatchForSubscriber(
   parsed: ParsedBoardEventFilters,
   authActor?: AuthorizationActor,
   channelCache?: Map<string, boolean>,
+  lookaheadEvents?: BoardEventView[],
 ): Promise<BoardEventView[]> {
   if (events.length === 0) return [];
   const effectiveAuthActor = authActor ?? buildAuthActorFromHeadless(actor);
@@ -603,6 +641,17 @@ export async function filterBoardEventsBatchForSubscriber(
   const matched: BoardEventView[] = [];
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i]!;
+    const historicalKv =
+      parsed.labelExprs.length > 0 &&
+      ev.issueId &&
+      extractIssuePayloadKvLabels(ev) === null
+        ? findHistoricalKvLabelsBeforeLaterChange(
+            events,
+            i,
+            ev.issueId,
+            lookaheadEvents,
+          )
+        : undefined;
     const ok = await eventMatchesFiltersAndAccess(
       db,
       companyId,
@@ -613,6 +662,7 @@ export async function filterBoardEventsBatchForSubscriber(
       batchFallbackCache,
       readableIssueIds,
       effectiveAuthActor,
+      historicalKv,
     );
     if (ok) {
       matched.push(ev);
@@ -647,7 +697,11 @@ export async function queryBoardEventsAfter(
       gt(boardEvents.seq, cursorSeq),
     ];
     if (parsed.eventTypes && parsed.eventTypes.size > 0) {
-      conditions.push(inArray(boardEvents.eventType, Array.from(parsed.eventTypes)));
+      const sqlEventTypes: BoardEventType[] =
+        parsed.labelExprs.length > 0 && !parsed.eventTypes.has("labels.changed")
+          ? [...parsed.eventTypes, "labels.changed"]
+          : Array.from(parsed.eventTypes);
+      conditions.push(inArray(boardEvents.eventType, sqlEventTypes));
     }
     if (parsed.issueUuid) {
       conditions.push(eq(boardEvents.issueId, parsed.issueUuid));

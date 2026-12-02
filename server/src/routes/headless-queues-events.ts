@@ -680,6 +680,8 @@ export function headlessQueuesEventsRoutes(
             unseenBatch,
             parsedFilters,
             req.actor,
+            undefined,
+            pendingLiveEvents,
           );
           if (closed) break;
 
