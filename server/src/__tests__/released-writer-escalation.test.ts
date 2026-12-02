@@ -13,8 +13,8 @@ import { createStorageService } from "../storage/service.js";
 import { createReusableLeaseHandoff } from "../services/environment-lease-handoff.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
-import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, remoteWorkspaceHoldRefusesStart }
-  from "../services/remote-workspace-writer-hold.js";
+import { agentTaskWorkspaceHoldRefusesStart, readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
+  remoteWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
 import { REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA } from "../services/remote-workspace-epoch-abandonment.js";
 import { reserveRemoteWorkspace } from "../services/remote-workspaces.js";
 import { continueTasksAfterWorkspaceWriterReleased, RELEASED_WORKSPACE_WRITER_OUTCOME }
@@ -228,6 +228,21 @@ describePostgres("a task stranded behind its own workspace's ended writer", () =
     expect(await scheduledRecoveryPass(f.companyId)).toBe(true);
     expect(await issue(f.task.id)).toMatchObject({ status: "todo" });
     expect(wakesFor(f.task.id)).toHaveLength(1);
+  }, 60_000);
+
+  it("holds an agent comment wake only while the agent's latest run failed on the hold that still refuses a start", async () => {
+    const f = await seedStrandedTask({ laterDecision: null });
+    const refuses = (agentId = f.agentId) => agentTaskWorkspaceHoldRefusesStart(db, { companyId: f.companyId, issueId: f.task.id, agentId });
+    expect(await refuses()).toBe(true);
+    expect(await refuses(randomUUID())).toBe(false);
+
+    await f.releaseWriter();
+    expect(await refuses()).toBe(false);
+
+    const g = await seedStrandedTask({ laterDecision: null });
+    await db.insert(heartbeatRuns).values({ companyId: g.companyId, agentId: g.agentId, issueId: g.task.id, status: "succeeded",
+      finishedAt: new Date(), contextSnapshot: { issueId: g.task.id } });
+    expect(await agentTaskWorkspaceHoldRefusesStart(db, { companyId: g.companyId, issueId: g.task.id, agentId: g.agentId })).toBe(false);
   }, 60_000);
 
   it("delivers a wake that a crash left pending, and keeps backing off a refused one", async () => {
