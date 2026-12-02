@@ -225,6 +225,7 @@ import type {
 import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import { createGatewaySessionAttribution, type VerifiedGatewaySessionRows } from "./tool-gateway-session-attribution.js";
 import { readCachedToolApplicationById, readCachedToolProfileEntriesByProfileIds } from "./tool-access-read-cache.js";
+import { markGrantNeedsReauthorization } from "./connection-grant-reauthorization.js";
 import { secretService } from "./secrets.js";
 import { connectionGrantCredentialRef, resolveConnectionGrantSecret } from "./connection-credentials.js";
 import { railwayCommandBudgetMs, createRailwayClient, isRailwayConnection, isRailwayEndpoint, isRailwayToolBlocked, normalizeRailwayToolName, RAILWAY_API_URL, RAILWAY_TOOL_PREFIX, RailwayError } from "./railway.js";
@@ -5930,13 +5931,15 @@ export function createToolGatewayService(
       // exchanged through Paperclip Cloud. Let an unexpired access token finish
       // its useful life, then require an explicit managed-connector enrollment
       // and provider reconnect instead of sending it to the wrong client.
-      await db
-        .update(connectionGrants)
-        .set({
-          status: "needs_reauthorization",
-          updatedAt: new Date(currentTime),
-        })
-        .where(eq(connectionGrants.id, grant.id));
+      await markGrantNeedsReauthorization(db, {
+        companyId: connection.companyId,
+        grantId: grant.id,
+        reason: "legacy_paperclip_id_connector",
+        updatedAt: new Date(currentTime),
+        agentId: session.agentId,
+        runId: session.runId,
+        issueId: session.issueId,
+      });
       throw new ToolGatewayHttpError(
         409,
         "Legacy authorization must be reconnected through Paperclip Cloud",
@@ -5957,13 +5960,15 @@ export function createToolGatewayService(
       const pinnedBrokerId = pinnedBrokerForGrant(grant);
       const cloudConnector = await currentCloudConnector(connection.companyId, pinnedBrokerId);
       if (!cloudConnector || !connectorSubject) {
-        await db
-          .update(connectionGrants)
-          .set({
-            status: "needs_reauthorization",
-            updatedAt: new Date(currentTime),
-          })
-          .where(eq(connectionGrants.id, grant.id));
+        await markGrantNeedsReauthorization(db, {
+          companyId: connection.companyId,
+          grantId: grant.id,
+          reason: "managed_connector_unavailable",
+          updatedAt: new Date(currentTime),
+          agentId: session.agentId,
+          runId: session.runId,
+          issueId: session.issueId,
+        });
         throw new ToolGatewayHttpError(
           409,
           "Managed authorization must be reconnected",
@@ -5993,13 +5998,15 @@ export function createToolGatewayService(
         (ref) => ref.configPath === "oauth.refresh_token",
       );
       if (!accessRef || !refreshRef) {
-        await db
-          .update(connectionGrants)
-          .set({
-            status: "needs_reauthorization",
-            updatedAt: new Date(currentTime),
-          })
-          .where(eq(connectionGrants.id, grant.id));
+        await markGrantNeedsReauthorization(db, {
+          companyId: connection.companyId,
+          grantId: grant.id,
+          reason: "missing_oauth_credentials",
+          updatedAt: new Date(currentTime),
+          agentId: session.agentId,
+          runId: session.runId,
+          issueId: session.issueId,
+        });
         throw new ToolGatewayHttpError(
           409,
           "Managed authorization must be reconnected",
@@ -6180,13 +6187,18 @@ export function createToolGatewayService(
               .limit(1)
               .for("update");
             if (!currentGrant || pinnedBrokerForGrant(currentGrant) !== pinnedBrokerId) return;
-            await tx
-              .update(connectionGrants)
-              .set({
-                status: "needs_reauthorization",
-                updatedAt: new Date(options.now?.() ?? Date.now()),
-              })
-              .where(eq(connectionGrants.id, grant.id));
+            await markGrantNeedsReauthorization(tx, {
+              companyId: connection.companyId,
+              grantId: grant.id,
+              reason: error.brokerReason
+                ? error.brokerReason.toLowerCase()
+                : "provider_reauthorization_required",
+              updatedAt: new Date(options.now?.() ?? Date.now()),
+              agentId: session.agentId,
+              runId: session.runId,
+              issueId: session.issueId,
+              inTransaction: true,
+            });
           });
           throw new ToolGatewayHttpError(
             409,
@@ -6352,18 +6364,15 @@ export function createToolGatewayService(
           error instanceof VercelConnectClientError &&
           error.code === "vercel_connect_authorization_required"
         ) {
-          await db
-            .update(connectionGrants)
-            .set({
-              status: "needs_reauthorization",
-              updatedAt: new Date(options.now?.() ?? Date.now()),
-            })
-            .where(
-              and(
-                eq(connectionGrants.id, grant.id),
-                eq(connectionGrants.companyId, connection.companyId),
-              ),
-            );
+          await markGrantNeedsReauthorization(db, {
+            companyId: connection.companyId,
+            grantId: grant.id,
+            reason: "vercel_connect_authorization_required",
+            updatedAt: new Date(options.now?.() ?? Date.now()),
+            agentId: session.agentId,
+            runId: session.runId,
+            issueId: session.issueId,
+          });
           const responsibleUserId =
             grant.kind === "user"
               ? grant.subjectUserId

@@ -1,5 +1,6 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyLoginSessionChanged } from "./login-cleanup-notifications.js";
+import { markGrantNeedsReauthorization } from "./connection-grant-reauthorization.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
@@ -1266,8 +1267,15 @@ export function aiConnectionService(db: Db) {
         // database commit. Save its working replacement instead of revoking it.
         recovered = await recoverQuotaCredentialInTransaction(tx as unknown as Db, { connection, grant }, value) !== null;
         if (recovered) return;
-        await tx.update(connectionGrants).set({ status: "needs_reauthorization", updatedAt: new Date() })
-          .where(eq(connectionGrants.id, grant.id));
+        await markGrantNeedsReauthorization(tx, {
+          companyId: input.companyId,
+          grantId: grant.id,
+          reason: "ai_connection_authentication_failed",
+          actorId: input.runId ? "heartbeat" : "adapter_test",
+          agentId: input.agentId,
+          runId: input.runId,
+          inTransaction: true,
+        });
         await tx.update(toolConnections).set({ healthStatus: "error", healthMessage: "Sign in again to restore this AI connection.", updatedAt: new Date() })
           .where(eq(toolConnections.id, connection.id));
         await logActivity(tx as unknown as Db, {
