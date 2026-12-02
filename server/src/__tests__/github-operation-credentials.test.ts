@@ -598,6 +598,11 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId, responsibleUserId: "A" }))
           .toMatchObject({ configured: true, identitySource: "personal", grant: { id: personal.id } });
       }
+      await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, robot.id));
+      const revoked = await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: shared, responsibleUserId: "A" });
+      expect(revoked).toMatchObject({ configured: true, identitySource: "dedicated" });
+      expect(revoked.grant).toBeUndefined();
+      await db.update(connectionGrants).set({ status: "active" }).where(eq(connectionGrants.id, robot.id));
       const own = await grant({ ...input, agentId: shared }, "shared-robot", true);
       expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: shared, responsibleUserId: "A" }))
         .toMatchObject({ identitySource: "dedicated", grant: { id: own.id } });

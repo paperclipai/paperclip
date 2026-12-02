@@ -21,6 +21,7 @@ import {
   createAgentGrantStore,
   dedicatedIdentityAgentIds,
 } from "../services/tool-access/connections/agent-grant.js";
+import { toolAccessService } from "../services/tool-access.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -104,6 +105,15 @@ const support = await getEmbeddedPostgresTestSupport();
     ];
     expect(dedicatedIdentityAgentIds({ credentialPolicy: "per_agent" }, grants)).toEqual(["owner", "shared"]);
     expect(dedicatedIdentityAgentIds({ credentialPolicy: "per_user" }, grants)).toEqual([]);
+  });
+
+  it("keeps the share list when the dedicated account is revoked, so shared agents ask to reconnect", async () => {
+    const input = await seed();
+    await toolAccessService(db).revokeConnectionGrant(input.connectionId, input.active.id, { actorType: "user", actorId: "user-owner" });
+    const shares = await db.select().from(connectionGrantDelegations).where(eq(connectionGrantDelegations.grantId, input.active.id));
+    expect(shares.map((row) => row.agentId)).toEqual([input.shared]);
+    expect(await grantFor(input, input.shared)).toBeNull();
+    expect(await grantFor(input, input.shared, false)).toBe(input.active.id);
   });
 
   it("replaces the share list with active agents of the company and records an audit event", async () => {

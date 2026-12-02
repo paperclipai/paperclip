@@ -91,4 +91,29 @@ describe("dedicated GitHub identity shared by picked agents", () => {
     expect(container.textContent).not.toContain("Shared with");
     expect(container.textContent).not.toContain("Share this account");
   });
+
+  it("keeps the sharing picker linear in a company with hundreds of agents and does no new sorting on rerenders", async () => {
+    const AGENT_COUNT = 800;
+    const SORT_READS_PER_AGENT = 64;
+    const RERENDER_READS_PER_AGENT = 8;
+    let reads = 0;
+    let limit = AGENT_COUNT * SORT_READS_PER_AGENT;
+    const counted = Array.from({ length: AGENT_COUNT }, (_, index) => new Proxy(
+      { id: index === 0 ? oldBot.id : `agent-${index}`, name: `Agent ${String(index).padStart(4, "0")}`, urlKey: `agent-${index}`, title: null },
+      {
+        get(target, property, receiver) {
+          if (++reads > limit) throw new Error("Sharing picker exceeded its collection work limit");
+          return Reflect.get(target, property, receiver);
+        },
+      },
+    ));
+    const shared = [oldBot, ...Array.from({ length: 300 }, (_, index) => ({ id: `agent-${index + 1}`, name: `Agent ${index + 1}`, urlKey: `agent-${index + 1}` }))];
+    const sharing = { canShare: true, shareAgents: { agents: counted, pending: false, onSave: vi.fn() } };
+    await render(identities(shared, sharing));
+    expect(container.textContent).toContain("Shared with 300 agents");
+    const firstRender = reads;
+    limit = firstRender + 20 * AGENT_COUNT * RERENDER_READS_PER_AGENT;
+    for (let index = 0; index < 20; index += 1) await act(() => root.render(<MemoryRouter>{identities(shared, sharing)}</MemoryRouter>));
+    expect(reads - firstRender).toBeLessThanOrEqual(20 * AGENT_COUNT * RERENDER_READS_PER_AGENT);
+  });
 });

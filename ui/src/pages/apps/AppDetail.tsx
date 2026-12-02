@@ -331,6 +331,10 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const managesRemoteMcpAccess = isRemoteMcpConnectorMethod(connection?.config?.sourceTemplateKey, connection?.config?.connectionMethodKey);
   const agents = agentsQuery.data ?? [];
   const identityAgents = useDedicatedIdentityAgents(agentsQuery.data, grantsQuery.data?.dedicatedAgentIds);
+  const shareableAgents = useMemo(
+    () => (agentsQuery.data ?? []).filter((agent) => agent.status !== "terminated"),
+    [agentsQuery.data],
+  );
   const disconnectRemote = useMutation({
     mutationFn: () => toolsApi.archiveConnection(connectionId),
     onSuccess: (removed) => {
@@ -701,7 +705,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                   : null}
                 sharedWithAgents={identityAgents}
                 shareAgents={managedIdentityGrant?.kind === "agent" ? {
-                  agents: agents.filter((agent) => agent.status !== "terminated"),
+                  agents: shareableAgents,
                   pending: shareDedicatedAccount.isPending,
                   onSave: (agentIds) => shareDedicatedAccount.mutate({ grantId: managedIdentityGrant.id, agentIds }),
                 } : undefined}

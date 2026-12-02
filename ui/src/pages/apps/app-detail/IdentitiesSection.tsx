@@ -49,6 +49,7 @@ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 /** Section labels on the connection page match the plugin page: a quiet line over one grouped surface. */
 const GROUP_LABEL = "px-4 text-sm text-muted-foreground";
+const NO_AGENTS: Array<{ id: string; name: string; urlKey?: string | null }> = [];
 
 const STATUS_CHIP: Record<GrantStatusTone, string> = {
   connected: brandChipBadge.green,
@@ -85,7 +86,7 @@ export function IdentitiesSection({
   ownerUserId,
   connectedUser,
   dedicatedAgent,
-  sharedWithAgents = [],
+  sharedWithAgents = NO_AGENTS,
   shareAgents,
   grantsQuery,
   loading,
@@ -154,6 +155,14 @@ export function IdentitiesSection({
       ?? grants.find((grant) => grant.kind === "agent")
       ?? null,
     [dedicatedAgent?.id, grants],
+  );
+  const shareOptions = useMemo(
+    () => shareAgents?.agents.filter((agent) => agent.id !== dedicatedAgent?.id) ?? [],
+    [dedicatedAgent?.id, shareAgents?.agents],
+  );
+  const sharedAgentIds = useMemo(
+    () => new Set(sharedWithAgents.filter((agent) => agent.id !== dedicatedAgent?.id).map((agent) => agent.id)),
+    [dedicatedAgent?.id, sharedWithAgents],
   );
   const personalSubjectLabel = memberLabel(
     members,
@@ -227,8 +236,8 @@ export function IdentitiesSection({
         {shareAgents && dedicatedAgent && agentGrant?.status === "active" && grantsQuery?.canShareDedicatedIdentity ? (
           <div className="px-4">
             <AgentMultiSelect
-              agents={shareAgents.agents.filter((agent) => agent.id !== dedicatedAgent.id)}
-              selectedAgentIds={new Set(identityAgents.filter((agent) => agent.id !== dedicatedAgent.id).map((agent) => agent.id))}
+              agents={shareOptions}
+              selectedAgentIds={sharedAgentIds}
               pending={shareAgents.pending}
               triggerLabel={identityAgents.length > 1
                 ? `Shared with ${identityAgents.length - 1} ${identityAgents.length === 2 ? "agent" : "agents"}`
