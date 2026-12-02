@@ -41,6 +41,7 @@ export type CreateChannelThread = z.input<typeof createChannelThreadSchema>;
 
 export const postChannelThreadMessageSchema = z.object({
   body: z.string().trim().min(1).max(20_000),
+  alsoSendToChannel: z.boolean().optional(),
   clientRequestId: z.string().trim().min(1).max(200).optional(),
 });
 export type PostChannelThreadMessage = z.infer<typeof postChannelThreadMessageSchema>;
@@ -55,6 +56,7 @@ export const updateChannelThreadStateSchema = z.object({
   saved: z.boolean().optional(),
   muted: z.boolean().optional(),
   read: z.boolean().optional(),
+  throughMessageId: z.string().uuid().optional(),
 });
 export type UpdateChannelThreadState = z.infer<typeof updateChannelThreadStateSchema>;
 
@@ -108,9 +110,26 @@ export interface ChannelThreadMessage {
   createdAt: string;
 }
 
+export const channelThreadsInboxQuerySchema = z.object({
+  before: z.string().datetime().optional(),
+  beforeId: z.string().uuid().optional(),
+}).refine(({ before, beforeId }) => !!before === !!beforeId, "Pass both cursor fields");
+
+export type ChannelThreadsInboxCursor = { before: string; beforeId: string };
+
+export interface ChannelThreadsInboxPage {
+  threads: ChannelThread[];
+  nextCursor: ChannelThreadsInboxCursor | null;
+}
+
+export type ChannelTimelineEntry =
+  | { kind: "thread"; thread: ChannelThread; createdAt: string; unread: boolean }
+  | { kind: "sharedReply"; threadId: string; threadTitle: string; message: ChannelThreadMessage; createdAt: string; unread: boolean };
+
 export interface ChannelThreadDetail extends ChannelThread {
   messages: ChannelThreadMessage[];
   lastReadAt: string | null;
+  firstUnreadMessageId: string | null;
 }
 
 export interface ChannelThreadList {

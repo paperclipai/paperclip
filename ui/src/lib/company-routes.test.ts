@@ -7,6 +7,11 @@ import {
 } from "./company-routes";
 
 describe("company routes", () => {
+  it("prefixes Channels inbox and thread links with the active company", () => {
+    expect(applyCompanyPrefix("/channels/threads", "PAP")).toBe("/PAP/channels/threads");
+    expect(applyCompanyPrefix("/channels/t/thread?c=reply", "PAP")).toBe("/PAP/channels/t/thread?c=reply");
+    expect(toCompanyRelativePath("/PAP/channels/threads")).toBe("/channels/threads");
+  });
   it("keeps public Dot consent outside company-prefixed routes", () => {
     const path = `/dot-connect/pcmcp_request_${"a".repeat(43)}`;
     expect(extractCompanyPrefixFromPath(path)).toBeNull();
