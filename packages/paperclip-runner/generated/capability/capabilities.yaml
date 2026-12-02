@@ -1325,6 +1325,15 @@
       "expectedMockState": "runtime_decision_record"
     },
     {
+      "id": "skill:skills/paperclip/references/issue-documents.md:60",
+      "kind": "skill_heading",
+      "sourceAnchor": "skills/paperclip/references/issue-documents.md#L60:reply-to-or-resolve-a-document-annotation-thread",
+      "heading": "Reply to or resolve a document annotation thread",
+      "primaryDisposition": "always_agent_tool",
+      "semanticOperation": "write_document",
+      "expectedMockState": "operation_result"
+    },
+    {
       "id": "skill:skills/paperclip/references/issue-workspaces.md:1",
       "kind": "skill_heading",
       "sourceAnchor": "skills/paperclip/references/issue-workspaces.md#L1:issue-workspace-runtime-controls",
