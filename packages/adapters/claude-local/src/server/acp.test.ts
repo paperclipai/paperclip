@@ -1947,7 +1947,8 @@ describe("resolveClaudeAcpBillingIdentity", () => {
     ).toEqual({
       provider: "anthropic",
       biller: "anthropic",
-      billingType: "api",
+      billingType: "metered_api",
+      preferRequestedModel: true,
     });
   });
 });
