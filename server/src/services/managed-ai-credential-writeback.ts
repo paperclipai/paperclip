@@ -175,7 +175,6 @@ export async function syncManagedAntigravityCredential(
     const previous = JSON.parse(current.stored);
     const token = JSON.parse(incoming).refresh_token;
     if (token === previous.refresh_token) return "unchanged" as const;
-    // The task may replace only the refresh token in its selected credential.
     const rotated = sanitizeAntigravityCredential(JSON.stringify({ ...previous, refresh_token: token }));
     return mutate(async database => {
       const selected = await account(database);

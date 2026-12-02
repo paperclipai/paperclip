@@ -648,7 +648,6 @@ fn antigravity_reports_only_refresh_rotation_for_both_native_formats() {
             .restore_with_host_file(|| Ok(Some(host.clone())))
             .unwrap();
         resumed.acknowledge(1).unwrap();
-        // Simulate a crash after replacing the host file but before saving its event.
         let mut interrupted = resumed.state.clone().unwrap();
         interrupted.write_intent = Some(antigravity_snapshot("intermediate").fingerprint);
         resumed.save(&interrupted).unwrap();

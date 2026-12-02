@@ -137,7 +137,6 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     const f = await fixture(undefined, true);
     const file = (token: string) => ({ type: "auth-file" as const, provider: "antigravity" as const, content: signIn(token) });
     const live = syncPluginTaskCredentialHandoff(db, f, async () => {
-      // The live export started before stop, but its reply arrives after the stop is durable.
       await db.update(environmentLeases).set({
         metadata: sql`${environmentLeases.metadata} || '{"runnerTaskExecutionStopped":true}'::jsonb`,
       }).where(eq(environmentLeases.id, f.leaseId));

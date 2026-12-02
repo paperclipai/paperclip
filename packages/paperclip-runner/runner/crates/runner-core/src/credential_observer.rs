@@ -406,8 +406,6 @@ impl CredentialObserver {
         Ok(())
     }
 
-    // The CLI stores a nested token and the ACP server stores a canonical Google credential.
-    // Only the refresh token crosses back into the originally seeded document.
     fn poll_antigravity(&mut self) -> Result<(), DurableRunnerError> {
         let state = self.state.clone().expect("configured observer");
         if state.pending.is_some() {
@@ -465,13 +463,11 @@ impl CredentialObserver {
                     .ok_or_else(|| observer_error("missing bound Google token"))?;
                 if current != token {
                     if antigravity_snapshot(current) != *previous {
-                        // The file owner replaced the seed. This session no longer owns it.
                         return Ok(());
                     }
                     doc["refresh_token"] = Value::String(token.to_owned());
                     let mut output = serde_json::to_vec(&doc)
                         .map_err(|_| observer_error("invalid Google credential"))?;
-                    // The host file and observer state have separate atomic renames.
                     let mut intent = state.clone();
                     intent.write_intent = Some(snapshot.fingerprint.clone());
                     self.save(&intent)?;

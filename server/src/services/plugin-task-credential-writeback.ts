@@ -97,7 +97,6 @@ async function writeBackCredentials(
         }).where(and(
           eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, scope.leaseId),
           sql`${environmentLeases.metadata}->${key} = ${JSON.stringify(handoff)}::jsonb`,
-          // Once stop is recorded, only the final export can advance the saved token.
           sql`coalesce(${environmentLeases.metadata}->>'runnerTaskExecutionStopped', 'false') = ${metadata.runnerTaskExecutionStopped === true ? "true" : "false"}`,
           sql`${environmentLeases.metadata}->>'runnerTaskGoogleCredentialHash' is not distinct from ${previous ?? null}`,
         )).returning({ id: environmentLeases.id });
