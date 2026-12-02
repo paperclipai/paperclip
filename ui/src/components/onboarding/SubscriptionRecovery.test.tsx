@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AiConnectionList, AiManagedConnectionSummary } from "@paperclipai/shared";
 import { SubscriptionRecovery } from "./SubscriptionRecovery";
 import { aiConnectionsApi } from "@/api/ai-connections";
+import { ApiError } from "@/api/api-error";
 import { toolsApi } from "@/api/tools";
 
 vi.mock("@/api/ai-connections", () => ({ aiConnectionsApi: { list: vi.fn() } }));
@@ -82,13 +83,30 @@ it("keeps provider switching and fresh sign-in available when account discovery 
   const choose = vi.fn(), provider = vi.fn();
   await act(() => root.render(<QueryClientProvider client={client}><SubscriptionRecovery companyId="company"
     provider="anthropic" disabled={false} onChoose={choose} onChangeProvider={provider} /></QueryClientProvider>));
-  await vi.waitFor(() => expect(host.textContent).toContain("Saved subscriptions could not be loaded"));
+  await vi.waitFor(() => expect(host.textContent).toContain("Couldn't load saved subscriptions"));
+  expect(button("Retry")).toBeTruthy();
   await act(() => button("Use another subscription").click());
   await act(() => button("Sign in to another account").click());
   await act(() => button("Change provider").click());
   expect(choose).toHaveBeenCalledWith(null);
   expect(provider).toHaveBeenCalledOnce();
   expect(host.textContent).not.toContain("Remove this connection");
+});
+
+it("keeps cached subscriptions available without an error alert when a refresh fails transiently", async () => {
+  const other = { ...account, id: "other", grantId: "other-grant", name: "Claude backup", isDefault: false };
+  const { choose } = await render([account, other]);
+  vi.mocked(aiConnectionsApi.list).mockRejectedValue(new ApiError("Unavailable", 503, {}));
+  await act(async () => {
+    await client.refetchQueries({ queryKey: ["ai-connections", "company"] });
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  expect(client.getQueryState(["ai-connections", "company"])?.status).toBe("error");
+  expect(host.textContent).toContain("Connected subscription: Claude personal");
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  await act(() => button("Use another subscription").click());
+  await act(() => button("Use Claude backup").click());
+  expect(choose).toHaveBeenCalledExactlyOnceWith(other);
 });
 
 

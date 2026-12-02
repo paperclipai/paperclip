@@ -6,6 +6,7 @@ import { toolsApi } from "@/api/tools";
 import { describeError } from "@/api/errors";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { Button } from "@/components/ui/button";
+import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 
@@ -22,6 +23,7 @@ export function SubscriptionRecovery(props: {
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const accounts = useQuery({ queryKey: ["ai-connections", props.companyId],
     queryFn: () => aiConnectionsApi.list(props.companyId) });
+  const accountsView = useQueryView(accounts);
   const own = accounts.data?.connections.filter(account => account.companyId === props.companyId
     && account.provider === props.provider && account.method === "subscription" && account.ownership === "personal"
     && account.ownerUserId === accounts.data.currentUserId && account.status !== "revoked") ?? [];
@@ -51,8 +53,8 @@ export function SubscriptionRecovery(props: {
   }
   return <div className="space-y-3">
     {current && <p className={`text-sm text-muted-foreground ${ANALYTICS_MASK_CLASS}`}>Connected subscription: {current.accountLabel ?? current.name}</p>}
-    {accounts.isError && <p role="alert" className="text-sm text-destructive">Saved subscriptions could not be loaded.
-      <Button variant="link" size="sm" disabled={accounts.isFetching} onClick={() => void accounts.refetch()}>Retry loading subscriptions</Button></p>}
+    {accountsView.kind === "error" && <QueryErrorState error={accountsView.error} action="load saved subscriptions"
+      onRetry={accountsView.retry} retrying={accountsView.isFetching} />}
     <div className="flex flex-wrap gap-2">
       <Button variant="outline" size="sm" disabled={busy} onClick={() => setChoosing(true)}>Use another subscription</Button>
       <Button variant="ghost" size="sm" disabled={busy} onClick={props.onChangeProvider}>Change provider</Button>

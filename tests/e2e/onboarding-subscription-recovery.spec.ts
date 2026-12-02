@@ -66,10 +66,10 @@ async function setup(page: Page) {
       checks: [{ code: fail ? `runner_hello_probe_${outcome === "quota" ? "quota_exhausted" : "model_unavailable"}` : "runner_hello_probe_passed",
         level: fail ? "error" : "info", message: fail ? "This subscription cannot complete the model check." : "Verified" }] } });
   });
-  await page.goto("/onboarding");
-  await page.locator("#onboarding-agent-name").fill("Recovery lead");
   const created = page.waitForResponse(response => response.request().method() === "POST"
     && response.url().endsWith(`/companies/${company.id}/agents`));
+  await page.goto("/onboarding");
+  await page.locator("#onboarding-agent-name").fill("Recovery lead");
   await page.getByRole("button", { name: "Next", exact: true }).click();
   agent = await (await created).json();
   await page.getByRole("radio", { name: /Claude/ }).click();
