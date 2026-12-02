@@ -3216,7 +3216,7 @@ describe("AI connection repaired outside the card (ORG-1406)", () => {
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, pending.interactionId!));
     if (scenario.startsWith("provider changed")) {
-      expect(card.title).toBe("Connect Anthropic");
+      expect(card.title).toBe("Connect Anthropic (Claude)");
       expect(card.payload).toMatchObject({ serviceSlug: "anthropic" });
     }
     if (valid) {
