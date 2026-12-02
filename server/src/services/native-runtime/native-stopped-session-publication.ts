@@ -1,6 +1,3 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { agentTaskSessions, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { hasAcknowledgedNativeRunStopReceipt } from "../acknowledged-native-stop.js";
@@ -46,16 +43,19 @@ async function journalSettled(db: Db, run: Run): Promise<boolean> {
   const checkpoint = await loadNativeRunnerCheckpoint(db, { companyId: run.companyId, issueId: run.nativeIssueId!, runId: run.id })
     .catch(() => null);
   if (!checkpoint) return false;
-  const root = mkdtempSync(join(tmpdir(), "paperclip-stopped-session-"));
-  try {
-    checkpoint.restoreSessionDirectory(root);
-    const control = record(JSON.parse(readFileSync(resolve(root, "control-plane", "control-plane-state.json"), "utf8")));
-    const identity = record(control.identity);
-    return identity.runId === run.id && identity.normalizedSessionId === run.nativeSessionId
-      && identity.runnerInstanceId === run.runnerInstanceId && isSettledRemoteWarmControlState(control, identity);
-  } catch {
-    return false;
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  // The loader validated every record and returns them in sequence order.
+  // Terminal evidence is at the end, so read events back only to the terminal.
+  const { records } = checkpoint, read = (key: string) => record(JSON.parse(records.get(key)!));
+  const keys = [...records.keys()], committedEvents: Record<string, unknown>[] = [];
+  for (const key of keys.filter(key => key.startsWith("event:")).reverse()) {
+    const event = read(key);
+    committedEvents.unshift(event);
+    if (event.eventType === "run.terminal") break;
+  }
+  const identity = record(record(read("header").state).identity);
+  const control = { identity, commands: keys.filter(key => key.startsWith("command:")).map(read), committedEvents };
+  return identity.runId === run.id && identity.normalizedSessionId === run.nativeSessionId
+    && identity.runnerInstanceId === run.runnerInstanceId && isSettledRemoteWarmControlState(control, identity);
 }
 
 /**

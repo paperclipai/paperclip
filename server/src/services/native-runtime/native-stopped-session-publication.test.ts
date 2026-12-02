@@ -1,5 +1,3 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
@@ -58,10 +56,12 @@ const support = await getEmbeddedPostgresTestSupport();
     const control: Record<string, unknown> = { identity: { runId, normalizedSessionId: sessionId, runnerInstanceId: runner },
       commands: [{ type: "turn.start", status: "completed", controllerSeq: 1 }, { type: "runner.suspend", status: "completed", controllerSeq: 2 }],
       committedEvents: [{ eventType: "turn.cancelled", envelope }, { eventType: "run.terminal", envelope }] };
-    journal.load.mockImplementation(async () => ({ restoreSessionDirectory(root: string) {
-      mkdirSync(join(root, "control-plane"));
-      writeFileSync(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(control));
-    } }));
+    journal.load.mockImplementation(async () => ({ records: new Map([
+      ["header", JSON.stringify({ state: { identity: control.identity } })],
+      ["cursor", "{}"],
+      ...(control.commands as unknown[]).map((command, index) => [`command:${index + 1}`, JSON.stringify(command)] as const),
+      ...(control.committedEvents as unknown[]).map((event, index) => [`event:${index + 1}`, JSON.stringify(event)] as const),
+    ]) }));
     const context = { taskKey: issueId, adapterType: "paperclip_runner",
       sessionParamsJson: { cwd: "/workspace", paperclipSessionConfigFingerprint: "prepared" } };
     const read = async () => (await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, issueId)))[0];
