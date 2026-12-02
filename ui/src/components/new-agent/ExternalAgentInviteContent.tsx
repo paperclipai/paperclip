@@ -90,7 +90,7 @@ export type MuseConnectionState = {
   ready: boolean;
   finishing?: boolean;
   testing?: boolean;
-  problem?: "no_recent_response" | "prompt_unavailable" | "offline" | "agent_unavailable" | "disconnected" | "disabled" | "connection_expired";
+  problem?: "no_recent_response" | "prompt_unavailable" | "offline" | "agent_unavailable" | "receiver_inactive" | "disconnected" | "disabled" | "connection_expired";
 };
 
 /** Receiver contact is separate from an authenticated, independent worker reply. */
@@ -106,6 +106,7 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
     : state.problem === "connection_expired" ? "This Muse connection expired. Reconnect Muse with a fresh setup prompt. Previous checks do not restore access."
     : state.problem === "disabled" ? "Muse is disabled. These are the last observed connection checks; new work cannot start."
     : state.problem === "prompt_unavailable" ? "This setup prompt was replaced or expired. Create a fresh prompt to continue."
+    : state.problem === "receiver_inactive" ? "The Muse receiver has not checked in recently. Check the paired Muse conversation and retry after the receiver checks in."
     : state.problem === "agent_unavailable" ? "Connection checks passed. Resolve this agent’s setup or approval blocker before assigning tasks."
     : state.problem === "no_recent_response" ? "No recent response. Open Muse to check the current conversation and hostname permission, then test again. Silence does not identify a permission problem."
     : state.testing ? "Waiting for Muse to reply to the current background test."

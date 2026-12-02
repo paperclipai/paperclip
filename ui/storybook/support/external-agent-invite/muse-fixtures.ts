@@ -7,7 +7,7 @@ export const museBinding: MuseBinding = {
   pairingExpiresAt: null, challengeExpiresAt: null,
   lastReceiverContactAt: "2026-10-13T14:00:00Z", lastWorkerActivityAt: "2026-10-13T13:59:40Z", lastVerifiedReplyAt: null,
   credentialState: "active", refreshExpiresAt: "2026-11-12T14:00:00Z",
-  receiverContactTrust: "public_untrusted", contactPersistenceLagMs: 30000, clientVersion: MUSE_CLIENT_VERSION, qualification: null,
+  receiverContactTrust: "public_untrusted", receiverContactStale: false, contactPersistenceLagMs: 30000, clientVersion: MUSE_CLIENT_VERSION, qualification: null,
   liveAssignments: 0, uncertainOperations: 0, pendingInputs: 0,
   cleanup: { authenticatedAfterRevocation: false, pending: false, detectorRemovalRequested: false, detectorRemoved: false, workerQuiescenceReported: false, expiresAt: null },
   stop: { status: "none", nativeEffectsUnknown: false, boundary: null, bindingRevision: null },
