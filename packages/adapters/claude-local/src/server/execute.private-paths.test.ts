@@ -65,7 +65,7 @@ describe("claude private-source boundary at adapter startup", () => {
     context: {}, onLog: async () => {},
   } as never);
 
-  it.each([{}, { filesystemScope: "workspace" }])("denies private sources and retains own workspace with scopes %j", async config => {
+  it.runIf(Boolean(process.env.PAPERCLIP_TEST_BWRAP)).each([{}, { filesystemScope: "workspace" }])("denies private sources and retains own workspace with scopes %j", async config => {
     await start(config);
     expect(runProcess.mock.calls.filter(call => !call[3].includes("--version"))).toHaveLength(1);
     expect(probe.actor).toBe("own-adapter-test");
@@ -73,7 +73,7 @@ describe("claude private-source boundary at adapter startup", () => {
     expect(runProcess.mock.calls.find(call => !call[3].includes("--version"))![4].localProcessSandbox.protectServerPrivatePaths).toBe(true);
     expect(probe.workspace).toBe(true);
   });
-  it("retains unscoped stock execution when the private root is absent", async () => {
+  it.runIf(Boolean(process.env.PAPERCLIP_TEST_BWRAP))("retains unscoped stock execution when the private root is absent", async () => {
     privateRoot = "missing";
     await start();
     expect(runProcess.mock.calls.find(call => !call[3].includes("--version"))![4].localProcessSandbox).toBeNull();

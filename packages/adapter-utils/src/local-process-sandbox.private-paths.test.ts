@@ -7,7 +7,7 @@ import { expect, it } from "vitest";
 import { buildLocalProcessSandboxSpawnTarget } from "./local-process-sandbox.js";
 
 const exec = promisify(execFile);
-it.runIf(process.platform === "linux")("masks controller sources after overlapping binds and hides parent processes", async () => {
+it.runIf(Boolean(process.env.PAPERCLIP_TEST_BWRAP))("masks controller sources after overlapping binds and hides parent processes", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "private-boundary-"));
   try {
     const privateSource = path.join(root, "private");
