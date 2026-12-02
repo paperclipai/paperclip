@@ -147,6 +147,9 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   }, [experimental?.enableCases, responsibilitiesHome]);
   const morePages = useMemo(() => destinations.filter(item => !pinnedNavigation.keys.has(item.to)), [destinations, pinnedNavigation.keys]);
   const [moreOpen, setMoreOpen] = useState(false);
+  // Pins can change in another tab while More is open. Close it when it has
+  // nothing left, so it doesn't reopen by itself once a page is unpinned.
+  useEffect(() => { if (morePages.length === 0) setMoreOpen(false); }, [morePages.length]);
   const navigationRef = useRef<HTMLElement>(null);
   const focusAfterPin = useRef<string | null>(null);
   const morePins = { ...pinnedNavigation, toggle: (key: string) => {

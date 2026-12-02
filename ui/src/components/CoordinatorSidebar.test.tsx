@@ -100,6 +100,23 @@ describe("Coordinator pinned pages", () => {
     expect(document.activeElement).toBe(pinnedPage("/settings"));
   });
 
+  it("keeps More closed after another tab pins its last page and a page is unpinned later", async () => {
+    localStorage.setItem(pinStorageKey, JSON.stringify(allPages.filter(page => page !== "/settings")));
+    await renderSidebar();
+    await click("More workspace pages");
+    expect(morePopover()).not.toBeNull();
+    // Another tab pins the last page while More is open here.
+    await act(async () => {
+      localStorage.setItem(pinStorageKey, JSON.stringify(allPages));
+      window.dispatchEvent(new StorageEvent("storage", { key: pinStorageKey }));
+    });
+    await flush();
+    expect(moreButton()).toBeNull();
+    await click("Unpin Projects");
+    expect(moreButton()).not.toBeNull();
+    expect(morePopover()).toBeNull();
+  });
+
   it("starts each group of pages in More after a divider, whichever pages are pinned", async () => {
     await renderSidebar();
     await click("More workspace pages");
