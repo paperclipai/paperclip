@@ -156,7 +156,7 @@ describe("plugin Runner setup", () => {
           return { kind: "project_auth", taskId: "task", provider: op.provider, configurationId: op.configurationId,
             allowed: !/base_url|model_provider|api_key|env_key/.test(projectConfig) };
         }
-        case "credentials": return { kind: "credentials", taskId: "task", credential: { type: "codex-auth-json", authJson: accountJson } };
+        case "credentials": return { kind: "credentials", taskId: "task", credential: { type: "auth-file", provider: "codex", content: accountJson } };
         case "read_state": return { kind: "state", taskId: "task", state: JSON.parse(await readFile(join(resources.runner_state!, "runner-state.json"), "utf8")) };
         case "archive_state": {
           const path = join(resources.runner_state!, "runner-state.json");
@@ -229,7 +229,7 @@ describe("plugin Runner setup", () => {
         await mkdir(resources.provider_state!, { recursive: true });
         await writeFile(join(resources.provider_state!, "AGENTS.md"), "Installed persistent instructions");
         const retained = vi.fn(async () => {});
-        const owner = createPluginRunnerTaskOwner({ task, projectAuthCheckVersion: 1, projectIds: [], harness: "codex", onSessionRetained: retained, pollMs: 1 });
+        const owner = createPluginRunnerTaskOwner({ taskId: "task", task, projectAuthCheckVersion: 1, projectIds: [], harness: "codex", onSessionRetained: retained, pollMs: 1 });
         const first = createRunnerdCodexTransport({ ...owner.driver, stateDirectory, runnerArtifact: artifact,
           runtimeContext: context("first"), prpIdentity: identity, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } });
         let thread: Record<string, unknown>;
@@ -245,7 +245,7 @@ describe("plugin Runner setup", () => {
         for (const run of ["same", "next"]) {
           if (run !== "same") await writeFile(join(resources.provider_state!, "AGENTS.md"), `Installed persistent instructions ${run}`);
           const priorRun = "run-first";
-          const nextOwner = createPluginRunnerTaskOwner({ task, projectAuthCheckVersion: 1, projectIds: [], harness: "codex", resumeFrom: "task", pollMs: 1,
+          const nextOwner = createPluginRunnerTaskOwner({ taskId: "task", task, projectAuthCheckVersion: 1, projectIds: [], harness: "codex", resumeFrom: "task", pollMs: 1,
             priorIdentity: { ...identity, runId: priorRun, turnId: identity.turnId, itemId: identity.itemId } });
           const second = createRunnerdCodexTransport({ ...nextOwner.driver, stateDirectory, runnerArtifact: artifact,
             runtimeContext: context(run === "same" ? "first" : run),
@@ -300,7 +300,7 @@ describe("plugin Runner setup", () => {
       expect(JSON.stringify(operations)).not.toContain("core-secret-not-transferred");
       expect(result.status).toBe(mode === "managed-account" ? "pass" : "fail");
       if (mode === "managed-account") expect(submission).toMatchObject({ credentialIdentity: "selected-revision", accountIdentity: "selected-account",
-        credential: { type: "codex-auth-json", authJson: accountJson } });
+        credential: { type: "auth-file", provider: "codex", content: accountJson } });
       expect(operations.some(op => op.kind === "submit")).toBe(true);
       expect(operations.some(op => op.kind === "stop")).toBe(true);
       expect(stopped).toBe(true);
