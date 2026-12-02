@@ -167,7 +167,8 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
   const groups = new Map<string, Issue[]>();
   for (const root of roots) {
     const label = groupBy === "status" ? issueFilterLabel(root.status) : groupBy === "project" ? root.project?.name ?? "No project" : "";
-    groups.set(label, [...(groups.get(label) ?? []), root]);
+    const group = groups.get(label);
+    if (group) group.push(root); else groups.set(label, [root]);
   }
   // The top rendered rows, in display order. The walk is lazy: it stops after
   // the preload limit, whatever the size of the list.
