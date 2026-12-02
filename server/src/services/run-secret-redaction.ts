@@ -55,7 +55,15 @@ function registryEntries(contextSnapshot: unknown, key = REGISTRY_KEY): Registry
 }
 
 function redactText(input: string, values: string[]) {
-  return values.reduce(
+  // Historical transcripts may predate identity-material registration. Scrub
+  // whole PEM blocks, including JSON-escaped text, and bare Ed25519 PKCS#8 DER.
+  input = input
+    .replace(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----/g, REDACTED_EVENT_VALUE)
+    .replace(/MC4CAQAwBQYDK2VwBCIEI[A-Za-z0-9+/]{43}/g, REDACTED_EVENT_VALUE);
+  const expanded = values.flatMap((value) => /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/.test(value)
+    ? [value, value.trim(), JSON.stringify(value).slice(1, -1), ...value.split(/\r?\n/).filter((line) => line && !line.startsWith("-----"))]
+    : [value]).sort((left, right) => right.length - left.length);
+  return expanded.reduce(
     (result, value) => value.length > 0 ? result.split(value).join(REDACTED_EVENT_VALUE) : result,
     input,
   );
