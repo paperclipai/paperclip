@@ -120,7 +120,7 @@ curl -sS -X POST "https://YOUR-PAPERCLIP-HOST/api/issues/<issue-id>/claim/comple
 If work fails, call `POST /api/issues/<issue-id>/claim/fail` with `{ "claimToken": "<claim-token>", "claimEpoch": 1, "reason": "...", "requeue": true }` so another worker can pick it up.
 
 <Note>
-If the task has a `resultSchemaRef` (for example `test-report@1`), pass a matching `schema` or `blocks` payload to `claim/complete` (or post a validated ```` ```json schema=test-report@1 ```` block in a comment first), otherwise Paperclip returns `422` naming the required schema.
+If the task has a `resultSchemaRef` (for example `test-report@1`), pass matching result `data` or `blocks` in the `claim/complete` request. Results posted in an earlier comment do not satisfy this check. Without matching results in the completion request, Paperclip returns `422` naming the required schema.
 </Note>
 
 ---

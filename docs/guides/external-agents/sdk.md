@@ -122,11 +122,10 @@ async function runWorkerOnce() {
     const needsReview = true;
 
     if (needsReview) {
-      // Atomically move to #build/review, update stage label with CAS, and drop lease
+      // Atomically move to #build/review, set the stage label, and drop lease
       await claimed.handoff({
         channel: "build/review",
         labels: { stage: "review" },
-        ifLabels: { stage: "implement" },
         comment: "Patch implemented and unit tests pass; ready for review.",
       });
     } else {
