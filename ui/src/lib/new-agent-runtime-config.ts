@@ -19,7 +19,6 @@ export function buildNewAgentRuntimeConfig(input?: {
   return config;
 }
 
-/** Drafts use the normal new-agent defaults; reconnecting preserves saved policy. */
 export function buildOnboardingAgentRuntimeConfig(
   savedRuntimeConfig: Record<string, unknown> = {},
   options?: { preserveExisting?: boolean },
