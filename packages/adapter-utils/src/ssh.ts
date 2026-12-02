@@ -1,3 +1,4 @@
+import { SSH_RUN_SUPERVISOR } from "./ssh-run-stop.js";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { constants as fsConstants, createReadStream, createWriteStream, promises as fs } from "node:fs";
@@ -80,12 +81,13 @@ export function createSshCommandManagedRuntimeRunner(input: {
           throw new Error(`Invalid SSH environment variable key: ${key}`);
         }
       }
-      const commandScript = `exec ${[shellQuote(command), ...args.map((arg) => shellQuote(arg))].join(" ")}`;
+      const launch = supervisedSshCommand(command, args, Object.fromEntries(envEntries));
+      const commandScript = `exec ${launch.command}`;
       const remoteCommand = `cd ${shellQuote(cwd)} && ${commandScript}`;
 
       try {
         const result = await runSshCommand(input.spec, remoteCommand, {
-          env: Object.fromEntries(envEntries),
+          env: launch.env,
           stdin: commandInput.stdin,
           timeoutMs: commandInput.timeoutMs,
           maxBuffer: maxBufferBytes,
@@ -349,10 +351,15 @@ async function spawnText(
       append("stderr", chunk);
     });
 
-    child.on("error", (error) => {
+    const failStream = (error: Error) => {
       clearTimers();
+      child.kill("SIGTERM");
       finishReject(Object.assign(error, { code: null }));
-    });
+    };
+    child.stdin?.on("error", failStream);
+    child.stdout?.on("error", failStream);
+    child.stderr?.on("error", failStream);
+    child.on("error", failStream);
 
     child.on("close", (code, signal) => {
       clearTimers();
@@ -372,10 +379,6 @@ async function spawnText(
     });
 
     if (options.stdin != null && child.stdin) {
-      child.stdin.on("error", (error) => {
-        child.kill("SIGTERM");
-        finishReject(Object.assign(error, { code: null }));
-      });
       child.stdin.end(options.stdin);
     }
   });
@@ -752,6 +755,7 @@ async function streamLocalFileToSsh(input: {
     });
     source.on("error", fail);
     ssh.on("error", fail);
+    ssh.stdin?.on("error", fail);
     if (input.progress) {
       input.progress.counter.on("error", fail);
       source.pipe(input.progress.counter).pipe(ssh.stdin ?? null);
@@ -1361,6 +1365,17 @@ export function buildKnownHostsEntry(input: {
   return `[${input.host}]:${input.port} ${input.publicKey.trim()}`;
 }
 
+/** Run identity comes from the server, never a provider command argument. */
+function supervisedSshCommand(command: string, args: string[], env: Record<string, string>) {
+  const runId = env.PAPERCLIP_RUN_ID;
+  const supervised = !!(runId && env.PAPERCLIP_COMPANY_ID && env.PAPERCLIP_AGENT_ID);
+  const argv = supervised ? ["python3", "-c", SSH_RUN_SUPERVISOR, command, ...args] : [command, ...args];
+  return {
+    command: argv.map(shellQuote).join(" "),
+    env: supervised ? { ...env, PAPERCLIP_SSH_RUN_SUPERVISOR: runId } : env,
+  };
+}
+
 export async function runSshCommand(
   config: SshConnectionConfig,
   remoteCommand: string,
@@ -1441,10 +1456,11 @@ export async function buildSshSpawnTarget(input: {
   }
   const auth = await createSshAuthArgs(input.spec);
   const sshArgs = [...auth.args];
-  const envArgs = Object.entries(input.env)
+  const launch = supervisedSshCommand(input.command, input.args, input.env);
+  const envArgs = Object.entries(launch.env)
     .filter((entry): entry is [string, string] => typeof entry[1] === "string")
     .map(([key, value]) => `${key}=${shellQuote(value)}`);
-  const remoteCommandParts = [shellQuote(input.command), ...input.args.map((arg) => shellQuote(arg))].join(" ");
+  const remoteCommandParts = launch.command;
   // Source the login profiles first, then run `env KEY=VAL cmd` so
   // user-supplied identity overrides win over anything a profile re-exports.
   // The SSH target is an operator-configured host, not a Paperclip sandbox
