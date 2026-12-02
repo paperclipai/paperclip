@@ -13,7 +13,7 @@ import { AgentMailIntentSetup } from "./AgentMailIntentSetup";
 import { connectionIntentsApi } from "@/api/connection-intents";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { agentsApi } from "@/api/agents";
-import { describeError } from "@/api/errors";
+import { describeError, isTransientError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnectionCredentialStep";
 import { AiProviderSetup } from "@/components/ai-connections/AiProviderSetup";
@@ -147,8 +147,12 @@ export function ConnectionIntentInteractionBody({
     retry: false,
     networkMode: "always",
     enabled: isAddressee && isPending,
-    refetchInterval: (query) =>
-      query.state.status !== "error" && (open || interaction.payload.phase === "authorizing") ? 2_000 : false,
+    refetchInterval: (query) => {
+      if (!open && interaction.payload.phase !== "authorizing") return false;
+      if (query.state.status !== "error") return 2_000;
+      // Keep usable cached options while a transient failure clears.
+      return query.state.data && isTransientError(query.state.error) ? 2_000 : false;
+    },
   });
   const setupView = useQueryView(setupQuery);
   const setupFailed = setupQuery.isError && !setupQuery.data;
