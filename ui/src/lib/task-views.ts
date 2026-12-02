@@ -99,6 +99,15 @@ export function taskViewPath(key: TaskViewKey): string {
   return `/issues?${TASK_VIEW_PARAM}=${key}`;
 }
 
+export function writeTaskStatusParams(params: URLSearchParams, statuses: readonly string[]): void {
+  params.delete("status");
+  for (const status of statuses) params.append("status", status);
+  const preset = normalizeTaskViewKey(params.get(TASK_VIEW_PARAM));
+  if (preset && preset !== "archived" && taskView(preset).surface === "issues") {
+    params.set(TASK_VIEW_PARAM, "all");
+  }
+}
+
 /** Inbox tab → view key, for redirecting the retired `/inbox/*` URLs. */
 const VIEW_BY_INBOX_TAB: Record<InboxTab, TaskViewKey> = {
   mine: "mine",
@@ -137,6 +146,7 @@ export function saveLastTaskView(key: TaskViewKey): void {
  * to `All tasks` instead of the user's last-used view.
  */
 export const ORGANIZATION_SCOPED_PARAMS = [
+  "status",
   "assignee",
   "workspace",
   "participantAgentId",

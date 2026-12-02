@@ -9,9 +9,24 @@ import {
   taskView,
   taskViewForInboxTab,
   taskViewPath,
+  writeTaskStatusParams,
 } from "./task-views";
 
 describe("task views registry (PAP-670)", () => {
+  it("replaces or clears shareable statuses without dropping other filters", () => {
+    const params = new URLSearchParams("view=active&status=in_progress&q=deploy");
+    writeTaskStatusParams(params, ["blocked", "todo"]);
+    expect(params.toString()).toBe("view=all&q=deploy&status=blocked&status=todo");
+    writeTaskStatusParams(params, []);
+    expect(params.toString()).toBe("view=all&q=deploy");
+  });
+
+  it("keeps the archived collection when its statuses change", () => {
+    const params = new URLSearchParams("view=archived");
+    writeTaskStatusParams(params, ["done"]);
+    expect(params.toString()).toBe("view=archived&status=done");
+  });
+
   it("covers every legacy Inbox tab and task status preset exactly once", () => {
     const keys = TASK_VIEW_GROUPS.flatMap((group) => group.views.map((view) => view.key));
     expect(keys).toEqual([...TASK_VIEW_KEYS]);
