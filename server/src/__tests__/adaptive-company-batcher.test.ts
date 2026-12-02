@@ -3,52 +3,53 @@ import type { Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import {
   createAdaptiveCompanyBatcher,
-  mintTimeOrderedUuid,
   type PendingEntry,
 } from "../services/adaptive-company-batcher.js";
+import { mintTimeOrderedUuid } from "../services/headless-board-events-write.js";
 
 describe("adaptive-company-batcher", () => {
-  it("falls back to solo execution when a multi-item batch throws and isolates the failing item", async () => {
+  it("dispatches idle arrivals immediately with allowFallback=false and coalesces concurrent arrivals with allowFallback=true", async () => {
     const fakeDb = {} as Db;
-    const batchSizes: Array<{ size: number; allowFallback: boolean }> = [];
-
-    const batcher = createAdaptiveCompanyBatcher<
-      { id: string; shouldFailTx?: boolean },
-      string
-    >(async (_db, _companyId, entries: Array<PendingEntry<{ id: string; shouldFailTx?: boolean }, string>>, allowFallback) => {
-      batchSizes.push({ size: entries.length, allowFallback });
-      await new Promise((r) => setTimeout(r, 5));
-      if (entries.some((e) => e.item.shouldFailTx)) {
-        if (allowFallback && entries.length > 1) {
-          for (const single of entries) {
-            batchSizes.push({ size: 1, allowFallback: false });
-            if (single.item.shouldFailTx) {
-              single.reject(new Error(`tx-fail:${single.item.id}`));
-            } else {
-              single.resolve(`ok:${single.item.id}`);
-            }
-          }
-          return;
-        }
-      }
-      for (const entry of entries) {
-        entry.resolve(`ok:${entry.item.id}`);
-      }
+    const observedBatches: Array<{ ids: string[]; allowFallback: boolean }> = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
     });
 
-    const first = batcher(fakeDb, "co-1", { id: "warmup" });
-    const [rWarmup, rA, rBad, rB] = await Promise.allSettled([
-      first,
-      batcher(fakeDb, "co-1", { id: "a" }),
-      batcher(fakeDb, "co-1", { id: "bad", shouldFailTx: true }),
-      batcher(fakeDb, "co-1", { id: "b" }),
-    ]);
+    const batcher = createAdaptiveCompanyBatcher<{ id: string }, string>(
+      async (
+        _db,
+        _companyId,
+        entries: Array<PendingEntry<{ id: string }, string>>,
+        allowFallback,
+      ) => {
+        observedBatches.push({
+          ids: entries.map((e) => e.item.id),
+          allowFallback,
+        });
+        if (entries[0]?.item.id === "idle-first") {
+          await firstGate;
+        }
+        for (const entry of entries) {
+          entry.resolve(`done:${entry.item.id}`);
+        }
+      },
+    );
 
-    expect(rWarmup).toEqual({ status: "fulfilled", value: "ok:warmup" });
-    expect(rA).toEqual({ status: "fulfilled", value: "ok:a" });
-    expect(rBad.status).toBe("rejected");
-    expect(rB).toEqual({ status: "fulfilled", value: "ok:b" });
-    expect(batchSizes.some((b) => b.size === 3 && b.allowFallback === true)).toBe(true);
+    const pFirst = batcher(fakeDb, "co-1", { id: "idle-first" });
+    const pSecond = batcher(fakeDb, "co-1", { id: "queued-a" });
+    const pThird = batcher(fakeDb, "co-1", { id: "queued-b" });
+    releaseFirst();
+
+    await expect(Promise.all([pFirst, pSecond, pThird])).resolves.toEqual([
+      "done:idle-first",
+      "done:queued-a",
+      "done:queued-b",
+    ]);
+    expect(observedBatches).toEqual([
+      { ids: ["idle-first"], allowFallback: false },
+      { ids: ["queued-a", "queued-b"], allowFallback: true },
+    ]);
   });
 
   it("enforces maxPending queue capacity with 429 backpressure and recovers after drain", async () => {

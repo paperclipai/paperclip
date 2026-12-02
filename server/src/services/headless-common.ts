@@ -43,6 +43,7 @@ import {
   appendBoardEvent,
   appendBoardEvents,
   getLatestCompanyEventCursor,
+  mintTimeOrderedUuid,
   publishCommittedBoardEvent,
   subscribeCompanyBoardEvents,
   touchChannelsLastActivity,
@@ -56,6 +57,7 @@ export {
   appendBoardEvent,
   appendBoardEvents,
   getLatestCompanyEventCursor,
+  mintTimeOrderedUuid,
   publishCommittedBoardEvent,
   subscribeCompanyBoardEvents,
   touchChannelsLastActivity,
@@ -739,55 +741,6 @@ export async function assertChannelAccess(
   if (!allowed) {
     throw notFound(`Channel '${channel.path}' not found`);
   }
-}
-
-export function collectChannelAndAncestorPaths(paths: string[]): string[] {
-  const all = new Set<string>();
-  for (const path of paths) {
-    all.add(path);
-    const parts = path.split("/");
-    for (let i = 1; i < parts.length; i += 1) {
-      all.add(parts.slice(0, i).join("/"));
-    }
-  }
-  return Array.from(all);
-}
-
-export async function validateChannelPathWriteFromMap(
-  dbOrTx: DbOrTx,
-  actor: HeadlessActorContext,
-  normalizedPath: string,
-  channelByPath: ReadonlyMap<string, typeof channels.$inferSelect>,
-): Promise<{
-  existingChannel: typeof channels.$inferSelect | null;
-  hasPrivateAncestor: boolean;
-}> {
-  enforceHeadlessScopes(actor, { channelPath: normalizedPath });
-
-  let hasPrivateAncestor = false;
-  const parts = normalizedPath.split("/");
-  for (let i = 1; i < parts.length; i += 1) {
-    const anc = channelByPath.get(parts.slice(0, i).join("/"));
-    if (anc && anc.archivedAt === null && anc.visibility === "private") {
-      await assertChannelAccess(dbOrTx, anc, actor);
-      hasPrivateAncestor = true;
-    }
-  }
-
-  const existing = channelByPath.get(normalizedPath) ?? null;
-  if (existing) {
-    if (existing.archivedAt !== null) {
-      throw notFound(`Channel '${normalizedPath}' not found`);
-    }
-    if (existing.visibility === "private") {
-      await assertChannelAccess(dbOrTx, existing, actor);
-    }
-  }
-
-  return {
-    existingChannel: existing,
-    hasPrivateAncestor,
-  };
 }
 
 export function allowsUnchanneledScope(

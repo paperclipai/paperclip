@@ -23,10 +23,13 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { issueRoutes } from "../routes/issues.js";
 import {
+  mintTimeOrderedUuid,
   resolveHeadlessActor,
   subscribeCompanyBoardEvents,
   touchChannelsLastActivity,
 } from "../services/headless-common.js";
+import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
+import { executeCoalescedChannelPost } from "../services/headless-post-group-commit.js";
 import { issueService } from "../services/issues.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -1936,5 +1939,240 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
       expect(payload.tagLabels).toEqual(["burst-tag-a", "burst-tag-b"]);
     }
     expect(vaultRes.body.visibility).toBe("private");
+  });
+
+  it("12. replays solo items on real database insert failure and orders coalesced batches waiting behind serialized replies", async () => {
+    const app = express();
+    app.use(express.json());
+    app.use(
+      actorMiddleware(db, {
+        deploymentMode: "authenticated",
+        resolveSession: async (req) => {
+          const uid = req.header("x-test-user-id");
+          if (!uid) return null;
+          return {
+            session: { id: `sess-${uid}`, userId: uid },
+            user: { id: uid, name: uid, email: `${uid}@example.test` },
+          };
+        },
+      }),
+    );
+    app.use(
+      "/api",
+      headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }),
+    );
+    app.use(errorHandler);
+
+    const generalRes = await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "general" })
+      .expect(201);
+    const generalChannelId = generalRes.body.id as string;
+
+    const actor = await resolveHeadlessActor(
+      db,
+      {
+        actor: {
+          type: "board",
+          userId: ownerUserId,
+          source: "session",
+          companyIds: [companyId],
+          isInstanceAdmin: false,
+        },
+        header: () => undefined,
+      } as any,
+      companyId,
+      { deploymentMode: "authenticated", requiredAction: "post" },
+    );
+
+    const makePostInput = (title: string) => ({
+      actor,
+      channelPath: "general",
+      requestedStatus: "backlog" as const,
+      resolvedTitle: title,
+      resolvedDescription: null,
+      projectIdInput: undefined,
+      board: false,
+      priority: "medium" as const,
+      forInput: undefined,
+      assigneeAgentIdInput: undefined,
+      mergedKvLabels: {},
+      tagLabelsInput: [],
+      validatedBlocks: [],
+      resolvedResultSchemaRef: null,
+    });
+
+    const postWarmup = executeCoalescedChannelPost(
+      db,
+      companyId,
+      makePostInput("Warmup post"),
+    );
+    const postValidA = executeCoalescedChannelPost(
+      db,
+      companyId,
+      makePostInput("Fallback post A"),
+    );
+    const postNulByte = executeCoalescedChannelPost(
+      db,
+      companyId,
+      makePostInput("Invalid\u0000post"),
+    );
+    const postValidB = executeCoalescedChannelPost(
+      db,
+      companyId,
+      makePostInput("Fallback post B"),
+    );
+
+    const [pWarmup, pA, pBad, pB] = await Promise.allSettled([
+      postWarmup,
+      postValidA,
+      postNulByte,
+      postValidB,
+    ]);
+    expect(pWarmup.status).toBe("fulfilled");
+    expect(pA.status).toBe("fulfilled");
+    expect(pBad.status).toBe("rejected");
+    expect(pB.status).toBe("fulfilled");
+
+    if (
+      pWarmup.status !== "fulfilled" ||
+      pA.status !== "fulfilled" ||
+      pB.status !== "fulfilled"
+    ) {
+      throw new Error("Expected valid sibling posts to succeed via solo fallback");
+    }
+
+    const postNumbers = [pWarmup.value, pA.value, pB.value]
+      .map((r) => Number(String(r.issue.identifier).split("-").pop()))
+      .sort((a, b) => a - b);
+    expect(postNumbers).toEqual([1, 2, 3]);
+
+    const targetIssue = {
+      id: pWarmup.value.issue.id,
+      identifier: pWarmup.value.issue.identifier,
+      companyId,
+      channelId: generalChannelId,
+      kvLabels: {},
+    };
+    const makeCommentInput = (bodyText: string) => ({
+      actor,
+      targetIssue,
+      channelPath: "general",
+      authorUserId: ownerUserId,
+      bodyText,
+      mergedKvLabels: {},
+      validatedBlocks: [],
+      internal: false,
+    });
+
+    const replyWarmup = executeCoalescedHeadlessComment(
+      db,
+      companyId,
+      makeCommentInput("Warmup reply"),
+    );
+    const replyValidA = executeCoalescedHeadlessComment(
+      db,
+      companyId,
+      makeCommentInput("Fallback reply A"),
+    );
+    const replyNulByte = executeCoalescedHeadlessComment(
+      db,
+      companyId,
+      makeCommentInput("Invalid\u0000reply"),
+    );
+    const replyValidB = executeCoalescedHeadlessComment(
+      db,
+      companyId,
+      makeCommentInput("Fallback reply B"),
+    );
+
+    const [cWarmup, cA, cBad, cB] = await Promise.allSettled([
+      replyWarmup,
+      replyValidA,
+      replyNulByte,
+      replyValidB,
+    ]);
+    expect(cWarmup.status).toBe("fulfilled");
+    expect(cA.status).toBe("fulfilled");
+    expect(cBad.status).toBe("rejected");
+    expect(cB.status).toBe("fulfilled");
+
+    let notifyLocked!: () => void;
+    const lockedReady = new Promise<void>((resolve) => {
+      notifyLocked = resolve;
+    });
+    let releaseSerializedLock!: () => void;
+    const releaseGate = new Promise<void>((resolve) => {
+      releaseSerializedLock = resolve;
+    });
+
+    const serializedTxPromise = db.transaction(async (tx) => {
+      await tx
+        .select({ id: issues.id })
+        .from(issues)
+        .where(eq(issues.id, targetIssue.id))
+        .for("update");
+      notifyLocked();
+      await releaseGate;
+      const now = new Date();
+      const [inserted] = await tx
+        .insert(issueComments)
+        .values({
+          id: mintTimeOrderedUuid(now.getTime()),
+          companyId,
+          issueId: targetIssue.id,
+          authorUserId: ownerUserId,
+          authorType: "user",
+          body: "Serialized reply holding FOR UPDATE first",
+          kvLabels: {},
+          schemaBlocks: [],
+          noSync: false,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning({
+          id: issueComments.id,
+          createdAt: issueComments.createdAt,
+        });
+      await tx
+        .update(issues)
+        .set({ updatedAt: now })
+        .where(eq(issues.id, targetIssue.id));
+      return inserted!;
+    });
+
+    await lockedReady;
+    const waitingBatchPromises = [
+      executeCoalescedHeadlessComment(db, companyId, makeCommentInput("Waiting batch 1")),
+      executeCoalescedHeadlessComment(db, companyId, makeCommentInput("Waiting batch 2")),
+    ];
+    await new Promise((r) => setTimeout(r, 25));
+    releaseSerializedLock();
+
+    const serializedInserted = await serializedTxPromise;
+    const waitingResults = await Promise.all(waitingBatchPromises);
+
+    for (const wr of waitingResults) {
+      const waitMs = Date.parse(wr.comment.createdAt);
+      const serMs = serializedInserted.createdAt.getTime();
+      expect(waitMs).toBeGreaterThanOrEqual(serMs);
+      if (waitMs === serMs) {
+        expect(wr.comment.id > serializedInserted.id).toBe(true);
+      }
+    }
+
+    const staleCheckAfterWait = await request(app)
+      .post(`/api/issues/${targetIssue.identifier}/comments`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        text: "Should detect waiting batch that committed after serialized reply",
+        after: serializedInserted.id,
+      })
+      .expect(409);
+    expect(staleCheckAfterWait.body.code).toBe("stale_reply_cursor");
+    expect(staleCheckAfterWait.body.details.latestCommentId).toBe(
+      waitingResults[waitingResults.length - 1]!.comment.id,
+    );
   });
 });

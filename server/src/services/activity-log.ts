@@ -257,13 +257,33 @@ function buildActivityPublication(
   };
 }
 
+function buildActivityLogRow(
+  prepared: Awaited<ReturnType<typeof prepareActivityRow>>,
+  receipt?: { id: string },
+) {
+  const { input, redactedDetails, responsibleUserId } = prepared;
+  return {
+    ...(receipt ? { id: receipt.id } : {}),
+    companyId: input.companyId,
+    actorType: input.actorType,
+    actorId: input.actorId,
+    action: input.action,
+    entityType: input.entityType,
+    entityId: input.entityId,
+    agentId: input.agentId ?? null,
+    runId: input.runId ?? null,
+    responsibleUserId,
+    details: redactedDetails,
+  };
+}
+
 export async function persistActivity(
   db: Db,
   input: LogActivityInput,
   receipt?: { id: string },
   options?: PersistActivityOptions,
 ) {
-  const { redactedDetails, responsibleUserId } = await prepareActivityRow(
+  const prepared = await prepareActivityRow(
     db,
     input,
     options?.redactor,
@@ -271,19 +291,7 @@ export async function persistActivity(
   const insert = (runner: Db) =>
     runner
       .insert(activityLog)
-      .values({
-        ...(receipt ? { id: receipt.id } : {}),
-        companyId: input.companyId,
-        actorType: input.actorType,
-        actorId: input.actorId,
-        action: input.action,
-        entityType: input.entityType,
-        entityId: input.entityId,
-        agentId: input.agentId ?? null,
-        runId: input.runId ?? null,
-        responsibleUserId,
-        details: redactedDetails,
-      })
+      .values(buildActivityLogRow(prepared, receipt))
       .returning({ id: activityLog.id });
   const insertIssueActivity = async (runner: Db) => {
     await notifyIssueActivitySideEffects(runner, input);
@@ -298,7 +306,11 @@ export async function persistActivity(
 
   return {
     activity,
-    publication: buildActivityPublication(input, redactedDetails, responsibleUserId),
+    publication: buildActivityPublication(
+      input,
+      prepared.redactedDetails,
+      prepared.responsibleUserId,
+    ),
   };
 }
 
@@ -340,20 +352,7 @@ export async function logActivitiesBatch(
     }
     return runner
       .insert(activityLog)
-      .values(
-        preparedRows.map(({ input, redactedDetails, responsibleUserId }) => ({
-          companyId: input.companyId,
-          actorType: input.actorType,
-          actorId: input.actorId,
-          action: input.action,
-          entityType: input.entityType,
-          entityId: input.entityId,
-          agentId: input.agentId ?? null,
-          runId: input.runId ?? null,
-          responsibleUserId,
-          details: redactedDetails,
-        })),
-      )
+      .values(preparedRows.map((prepared) => buildActivityLogRow(prepared)))
       .returning({ id: activityLog.id });
   };
 

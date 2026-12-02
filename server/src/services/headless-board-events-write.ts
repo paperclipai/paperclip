@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { and, asc, desc, eq, inArray, lt, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -17,6 +18,34 @@ import { logger } from "../middleware/logger.js";
 import { publishLiveEvent } from "./live-events.js";
 
 export type DbOrTx = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+const MAX_SUB_MS_SEQ = 0x3ffffff;
+let lastUuidWallMs = -1;
+let subMsSeq = 0;
+
+export function mintTimeOrderedUuid(wallMs = Date.now()): string {
+  const ms = Math.max(0, Math.floor(wallMs));
+  if (ms === lastUuidWallMs && subMsSeq < MAX_SUB_MS_SEQ) {
+    subMsSeq += 1;
+  } else {
+    lastUuidWallMs = ms;
+    subMsSeq = 0;
+  }
+
+  const timeHighHex = Math.floor(ms / 0x10000)
+    .toString(16)
+    .padStart(8, "0");
+  const timeLowHex = (ms & 0xffff).toString(16).padStart(4, "0");
+  const versionAndSeqHighHex = (0x4000 | ((subMsSeq >>> 14) & 0x0fff))
+    .toString(16)
+    .padStart(4, "0");
+  const variantAndSeqLowHex = (0x8000 | (subMsSeq & 0x3fff))
+    .toString(16)
+    .padStart(4, "0");
+  const randomTailHex = randomBytes(6).toString("hex");
+
+  return `${timeHighHex}-${timeLowHex}-${versionAndSeqHighHex}-${variantAndSeqLowHex}-${randomTailHex}`;
+}
 
 const boardEventEmitter = new EventEmitter();
 boardEventEmitter.setMaxListeners(0);

@@ -90,6 +90,7 @@ import {
   getLatestCompanyEventCursor,
   loadHeadlessIssueView,
   loadHeadlessIssueViews,
+  mintTimeOrderedUuid,
   publishCommittedBoardEvent,
   resolveHeadlessActor,
   resolveHeadlessIssueReadCondition,
@@ -99,7 +100,6 @@ import {
   serializeCommentView,
   touchChannelsLastActivity,
 } from "../services/headless-common.js";
-import { mintTimeOrderedUuid } from "../services/adaptive-company-batcher.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
 import {
   createBatchIssuesPlan,

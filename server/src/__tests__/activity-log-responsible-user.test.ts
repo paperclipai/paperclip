@@ -439,6 +439,11 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
         .from(activityLog)
         .where(eq(activityLog.companyId, companyId));
       expect(stored).toHaveLength(2);
+      const responsibleByEntity = new Map(
+        stored.map((row) => [row.entityId, row.responsibleUserId]),
+      );
+      expect(responsibleByEntity.get(issueA)).toBe("owner-a");
+      expect(responsibleByEntity.get(issueB)).toBe("owner-b");
       for (const row of stored) {
         const serialized = JSON.stringify(row.details ?? {});
         expect(serialized).not.toContain(currentUsername);

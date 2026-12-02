@@ -28,45 +28,30 @@ import {
 import {
   createAdaptiveCompanyBatcher,
   forEachPostCommitSafely,
-  mintTimeOrderedUuid,
   type PendingEntry,
 } from "./adaptive-company-batcher.js";
+import {
+  collectChannelAndAncestorPaths,
+  ensureChannel,
+  ensureCompanyTagLabels,
+  resolveAssigneeAgent,
+  validateChannelPathWriteFromMap,
+} from "./headless-channel-write-helpers.js";
 import {
   appendBoardEvents,
   assertChannelAccess,
   assertProjectReadAccess,
   buildNextIssueCounterSql,
-  collectChannelAndAncestorPaths,
   loadHeadlessIssueView,
+  mintTimeOrderedUuid,
   publishCommittedBoardEvent,
   resolveProjectReference,
   serializeCreatedHeadlessIssueView,
   touchChannelsLastActivity,
-  validateChannelPathWriteFromMap,
   type AppendBoardEventInput,
   type DbOrTx,
   type HeadlessActorContext,
 } from "./headless-common.js";
-
-export interface ChannelPostBatchDeps {
-  ensureChannel: (
-    dbOrTx: DbOrTx,
-    companyId: string,
-    actor: HeadlessActorContext,
-    input: { path: string },
-    opts?: { publications?: ActivityPublication[] },
-  ) => Promise<typeof channels.$inferSelect>;
-  ensureCompanyTagLabels: (
-    tx: DbOrTx,
-    companyId: string,
-    tagNames: string[],
-  ) => Promise<Array<{ id: string; name: string }>>;
-  resolveAssigneeAgent: (
-    dbOrTx: DbOrTx,
-    companyId: string,
-    opts: { assigneeAgentId?: string | null; for?: string },
-  ) => Promise<string | null>;
-}
 
 export interface CoalescedChannelPostInput {
   actor: HeadlessActorContext;
@@ -85,7 +70,6 @@ export interface CoalescedChannelPostInput {
   resolvedResultSchemaRef: string | null;
   originId?: string | null;
   requestHash?: string | null;
-  deps: ChannelPostBatchDeps;
 }
 
 export interface CoalescedChannelPostResult {
@@ -134,7 +118,7 @@ async function prevalidateChannelPostItem(
     );
   }
 
-  const assigneeAgentId = await item.deps.resolveAssigneeAgent(tx, companyId, {
+  const assigneeAgentId = await resolveAssigneeAgent(tx, companyId, {
     assigneeAgentId: item.assigneeAgentIdInput,
     for: item.forInput,
   });
@@ -278,7 +262,7 @@ async function runCoalescedChannelPostsBatch(
         for (const candidate of candidates) {
           if (channelByPath.has(missingPath)) break;
           try {
-            const createdCh = await candidate.entry.item.deps.ensureChannel(
+            const createdCh = await ensureChannel(
               tx,
               companyId,
               candidate.entry.item.actor,
@@ -357,14 +341,12 @@ async function runCoalescedChannelPostsBatch(
         }
       }
 
-      const now = new Date();
-      const nowMs = now.getTime();
       const nextCounterExpr = buildNextIssueCounterSql(companyId, activeItems.length);
       const [companyRow] = await tx
         .update(companies)
         .set({
           issueCounter: nextCounterExpr,
-          updatedAt: now,
+          updatedAt: sql`now()`,
         })
         .where(eq(companies.id, companyId))
         .returning({
@@ -372,6 +354,9 @@ async function runCoalescedChannelPostsBatch(
           issuePrefix: companies.issuePrefix,
           xid: sql<string>`pg_current_xact_id()::text`,
         });
+
+      const now = new Date();
+      const nowMs = now.getTime();
 
       if (companyRow?.xid) {
         primeDatabaseWorkTransactionId(tx, companyRow.xid);
@@ -452,12 +437,7 @@ async function runCoalescedChannelPostsBatch(
       ).sort();
       const tagIdByName = new Map<string, string>();
       if (allTagNames.length > 0) {
-        const labelRows =
-          await preparedIssues[0]!.entry.item.deps.ensureCompanyTagLabels(
-            tx,
-            companyId,
-            allTagNames,
-          );
+        const labelRows = await ensureCompanyTagLabels(tx, companyId, allTagNames);
         for (const row of labelRows) {
           tagIdByName.set(row.name, row.id);
         }

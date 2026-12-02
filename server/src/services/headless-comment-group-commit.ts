@@ -24,11 +24,11 @@ import {
 import {
   createAdaptiveCompanyBatcher,
   forEachPostCommitSafely,
-  mintTimeOrderedUuid,
   type PendingEntry,
 } from "./adaptive-company-batcher.js";
 import {
   appendBoardEvents,
+  mintTimeOrderedUuid,
   publishCommittedBoardEvent,
   serializeCommentView,
   touchChannelsLastActivity,
@@ -83,58 +83,37 @@ async function runCoalescedCommentsBatch(
       const distinctIssueIds = Array.from(
         new Set(entries.map((e) => e.item.targetIssue.id)),
       ).sort();
-      const prelimNow = new Date();
+
+      const lockedIssues =
+        distinctIssueIds.length === 1
+          ? await tx
+              .select({ id: issues.id, kvLabels: issues.kvLabels })
+              .from(issues)
+              .where(
+                and(
+                  eq(issues.companyId, companyId),
+                  eq(issues.id, distinctIssueIds[0]!),
+                ),
+              )
+              .for("no key update")
+          : await tx
+              .select({ id: issues.id, kvLabels: issues.kvLabels })
+              .from(issues)
+              .where(
+                and(
+                  eq(issues.companyId, companyId),
+                  inArray(issues.id, distinctIssueIds),
+                ),
+              )
+              .orderBy(asc(issues.id))
+              .for("no key update");
 
       const currentKvByIssueId = new Map<string, Record<string, string>>();
-      if (distinctIssueIds.length === 1) {
-        const updatedIssues = await tx
-          .update(issues)
-          .set({ updatedAt: prelimNow })
-          .where(
-            and(
-              eq(issues.companyId, companyId),
-              eq(issues.id, distinctIssueIds[0]!),
-            ),
-          )
-          .returning({ id: issues.id, kvLabels: issues.kvLabels });
-        for (const row of updatedIssues) {
-          currentKvByIssueId.set(
-            row.id,
-            (row.kvLabels ?? {}) as Record<string, string>,
-          );
-        }
-      } else {
-        const lockedIssues = await tx
-          .select({ id: issues.id, kvLabels: issues.kvLabels })
-          .from(issues)
-          .where(
-            and(
-              eq(issues.companyId, companyId),
-              inArray(issues.id, distinctIssueIds),
-            ),
-          )
-          .orderBy(asc(issues.id))
-          .for("no key update");
-        for (const row of lockedIssues) {
-          currentKvByIssueId.set(
-            row.id,
-            (row.kvLabels ?? {}) as Record<string, string>,
-          );
-        }
-        if (lockedIssues.length > 0) {
-          await tx
-            .update(issues)
-            .set({ updatedAt: prelimNow })
-            .where(
-              and(
-                eq(issues.companyId, companyId),
-                inArray(
-                  issues.id,
-                  lockedIssues.map((r) => r.id),
-                ),
-              ),
-            );
-        }
+      for (const row of lockedIssues) {
+        currentKvByIssueId.set(
+          row.id,
+          (row.kvLabels ?? {}) as Record<string, string>,
+        );
       }
 
       const activeEntries: Array<
@@ -152,9 +131,34 @@ async function runCoalescedCommentsBatch(
         return [];
       }
 
+      const now = new Date();
+      const nowMs = now.getTime();
       const activeIssueIds = Array.from(
         new Set(activeEntries.map((e) => e.item.targetIssue.id)),
       );
+
+      if (activeIssueIds.length === 1) {
+        await tx
+          .update(issues)
+          .set({ updatedAt: now })
+          .where(
+            and(
+              eq(issues.companyId, companyId),
+              eq(issues.id, activeIssueIds[0]!),
+            ),
+          );
+      } else {
+        await tx
+          .update(issues)
+          .set({ updatedAt: now })
+          .where(
+            and(
+              eq(issues.companyId, companyId),
+              inArray(issues.id, activeIssueIds),
+            ),
+          );
+      }
+
       const tagsByIssueId = new Map<string, string[]>();
       const tagRows = await tx
         .select({ issueId: issueLabels.issueId, name: labels.name })
@@ -176,11 +180,10 @@ async function runCoalescedCommentsBatch(
         arr.push(r.name);
       }
 
-      const nowMs = prelimNow.getTime();
       const plannedComments = activeEntries.map((entry) => ({
         entry,
         commentId: mintTimeOrderedUuid(nowMs),
-        createdAt: prelimNow,
+        createdAt: now,
       }));
 
       const insertedRows = await tx
@@ -227,7 +230,7 @@ async function runCoalescedCommentsBatch(
       await touchChannelsLastActivity(
         tx,
         plannedComments.map((p) => p.entry.item.targetIssue.channelId),
-        prelimNow,
+        now,
       );
 
       const activityInputs: LogActivityInput[] = plannedComments.map(
