@@ -83,7 +83,7 @@ function renderConnection(adapterType: "antigravity_runtime" | "claude_local" | 
           testConnection={async () => true}
           managedAccount={{
             defaultAccountDialog: presentation === true,
-            inlineOpenAiSubscription: presentation === "other-models",
+            providerDialog: presentation === "other-models",
             intent: {
               provider,
               method: "subscription",
