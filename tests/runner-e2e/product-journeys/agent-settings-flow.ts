@@ -24,6 +24,7 @@ export async function runAgentSettings(context: JourneyContext, session: TargetS
     agentId: agent.id, agentName: agent.name, provider: agent.provider, model: agent.model,
     environmentId: context.environmentId, reference: randomBytes(16).toString("hex") };
   const observations: AgentSettingsEvidence = {};
+  let taskObservation: { issueId: string; runIds: string[]; runs: Array<{ id: string; status: string; nativePhase: string | null }> } | null = null;
   const read = createObservedReader(context.api, options.deadlineAt), agentRoute = `/api/agents/${agent.id}`;
   const agentRunsRoute = `/api/companies/${scope.companyId}/heartbeat-runs?agentId=${agent.id}&limit=100`;
   const activityRoute = `/api/companies/${scope.companyId}/activity?entityType=agent&entityId=${agent.id}&limit=200`;
@@ -113,6 +114,7 @@ export async function runAgentSettings(context: JourneyContext, session: TargetS
     const task = await createTaskThroughUi({ page: context.page, origin: context.api.origin, issuePrefix: context.company.issuePrefix,
       agentName: agent.name, title, prompt: settingsTaskPrompt, workMode: "standard", requireExplicitTitle: true,
       beforeDispatch: () => session.own({ kind: "issue", name: title, journeyId: id }) });
+    taskObservation = { issueId: task.issueId, runIds: [], runs: [] };
     await session.own({ kind: "issue", name: title, id: task.issueId, journeyId: id });
     const route = `/api/issues/${task.issueId}`, documentRoute = `${route}/documents/${settingsDocumentKey}`;
     const state = await waitFor(options.deadlineAt, async () => {
@@ -120,7 +122,14 @@ export async function runAgentSettings(context: JourneyContext, session: TargetS
         read.get<Row>(route), read.get<Row[]>(`${route}/runs`), read.get<Row[]>(`${route}/interactions`),
       ]);
       if (!Array.isArray(summaries) || summaries.length > 1 || !Array.isArray(interactions)) throw new JourneyError("failed", "agent_settings_run_coverage_mismatch");
-      const runs = await Promise.all(summaries.map(row => read.get<Row>(`/api/heartbeat-runs/${row.runId}`)));
+      const point = taskObservation!;
+      point.runIds = summaries.map(row => row.runId);
+      point.runs = [];
+      const runs = await Promise.all(summaries.map(async row => {
+        const run = await read.get<Row>(`/api/heartbeat-runs/${row.runId}`);
+        point.runs.push({ id: row.runId, status: run.status, nativePhase: run.nativePhase ?? null });
+        return run;
+      }));
       if (runs.some(run => ["failed", "cancelled", "timed_out"].includes(run.status))) throw new JourneyError("failed", "agent_settings_native_run_failed");
       return { issue, runs, interactions };
     }, point => point.issue.status === "done" && point.runs.length === 1 && point.runs[0]!.status === "succeeded"
@@ -163,7 +172,7 @@ export async function runAgentSettings(context: JourneyContext, session: TargetS
             independentlyComputedHash: typeof point.file.content === "string" ? instructionDigest(point.file.content) : null,
             revisionId: point.file.revision?.id ?? null, runIds: point.runs.map(row => row.id ?? row.runId) } : null];
         })),
-        issueId: observations.task?.issue.id ?? null, runIds: observations.task?.runs.map(row => row.id) ?? [],
+        issueId: taskObservation?.issueId ?? null, runIds: taskObservation?.runIds ?? [], taskObservation,
         documentId: observations.task?.document.id ?? null, documentRevisionId: observations.task?.revision.id ?? null,
         saveAudits: { saved: matchedBoardSaveAudit(observations.saved, observations.original, scope),
           restored: matchedBoardSaveAudit(observations.restored, observations.afterWork, scope) },

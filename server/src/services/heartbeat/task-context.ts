@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { eq } from "drizzle-orm";
-import { companies } from "@paperclipai/db";
+import { and, eq, isNull } from "drizzle-orm";
+import { companies, issueThreadInteractions } from "@paperclipai/db";
 import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
-import { AUTOMATION_CONVERSATION_ORIGIN_KIND, FAST_RESPONSE_AGENT_GUIDANCE, ONBOARDING_FIRST_TASK_ORIGIN_KIND, RESPONSIBILITY_BAR_ORIGIN_KIND, RESPONSIBILITY_DASHBOARD_ORIGIN_KIND, RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
+import { AUTOMATION_CONVERSATION_ORIGIN_KIND, FAST_RESPONSE_AGENT_GUIDANCE, ONBOARDING_CHAT_ORIGIN_KIND, ONBOARDING_WELCOME_CHOICE_KEY_PREFIX, ONBOARDING_FIRST_TASK_ORIGIN_KIND, RESPONSIBILITY_BAR_ORIGIN_KIND, RESPONSIBILITY_DASHBOARD_ORIGIN_KIND, RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { parseObject } from "../../adapters/utils.js";
 import { isConversation } from "../agent-conversations.js";
@@ -262,6 +262,24 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const [chatCompany] = issueRef?.conversationAgentId && !issueRef.identifier
     ? await db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, agent.companyId))
     : [];
+  const onboardingChat = issueContext?.originKind === ONBOARDING_CHAT_ORIGIN_KIND;
+  const interactionId = readNonEmptyString(context.interactionId);
+  const [welcome] = onboardingChat && issueRef && interactionId
+    && context.interactionKind === "ask_user_questions" && context.interactionStatus === "answered"
+    ? await db.select({ result: issueThreadInteractions.result }).from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.id, interactionId),
+        eq(issueThreadInteractions.companyId, agent.companyId),
+        eq(issueThreadInteractions.issueId, issueRef.id),
+        eq(issueThreadInteractions.idempotencyKey, `${ONBOARDING_WELCOME_CHOICE_KEY_PREFIX}${issueRef.id}`),
+        eq(issueThreadInteractions.kind, "ask_user_questions"),
+        eq(issueThreadInteractions.status, "answered"),
+        isNull(issueThreadInteractions.createdByAgentId),
+        isNull(issueThreadInteractions.createdByUserId),
+      ))
+    : [];
+  const startingPoint = welcome?.result && "answers" in welcome.result
+    ? welcome.result.answers.find(answer => answer.questionId === "what_next")?.optionIds[0]
+    : undefined;
   const taskMarkdownInput = {
     companyPrefix: chatCompany?.issuePrefix,
     coordinatorWorkspace: Boolean(coordinatorWorkspace),
@@ -353,7 +371,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     conversationConfirmations: issueRef && isConversation(issueContext)
       ? await getConversationConfirmationContext({ db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id })
       : null,
-    onboardingChat: issueContext?.originKind === "onboarding_chat",
+    onboardingChat,
+    onboardingStartingPoint: startingPoint,
     onboardingGreeting: context.wakeReason === "onboarding_chat_greeting",
     issue: issueRef
       ? {

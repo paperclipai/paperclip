@@ -4,18 +4,19 @@ import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, writ
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { inflateRawSync } from "node:zlib";
-import { ANTIGRAVITY_PATCH_VERSION, patchAntigravityRuntime } from "./patch-antigravity-runtime.mjs";
+import { gunzipSync } from "node:zlib";
 
 const MANIFEST_PATH = fileURLToPath(new URL("../antigravity-distributions.json", import.meta.url));
-const ADMISSION_SOURCE_PATH = fileURLToPath(new URL("./patch-antigravity-runtime.admission.py", import.meta.url));
-// The Linux x64 archive is about 274 MB; its unpacked closure is about 853 MB.
-const MAX_ARCHIVE_BYTES = 384 * 1024 * 1024;
-const MAX_TREE_BYTES = 1024 * 1024 * 1024;
+// The Linux x64 CLI archive is about 104 MB; its unpacked Go binary is about 281 MB.
+const MAX_ARCHIVE_BYTES = 192 * 1024 * 1024;
+const MAX_TREE_BYTES = 512 * 1024 * 1024;
 export const ANTIGRAVITY_TREE_MANIFEST = ".paperclip-antigravity-closure.json";
-const RUNTIME_FILES = ["agy_acp_server.par", "localharness_external"];
+const EXECUTABLE = "agy";
+const ARCHIVE_MEMBER = "antigravity";
+const RUNTIME_FILES = [EXECUTABLE];
 const SHA256 = /^[a-f0-9]{64}$/;
-const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+const SHA512 = /^[a-f0-9]{128}$/;
+const digest = (bytes, algorithm = "sha256") => createHash(algorithm).update(bytes).digest("hex");
 
 function assertTrustedOwner(stat) {
   const uid = process.getuid?.();
@@ -95,45 +96,63 @@ export async function ownedDestination(destination) {
     try { await lstat(ancestor); break; }
     catch (error) {
       if (error.code !== "ENOENT") throw error;
-      missing.push(basename(ancestor));
-      ancestor = dirname(ancestor);
+      const parent = dirname(ancestor);
+      if (parent === ancestor) throw error;
+      missing.unshift(basename(ancestor));
+      ancestor = parent;
     }
   }
-  let { directory } = await ownedDirectory(ancestor, { parentAlias: true });
-  for (const name of missing.reverse()) {
-    directory = join(directory, name);
-    try { await mkdir(directory, { mode: 0o700 }); }
-    catch (error) { if (error.code !== "EEXIST") throw error; }
-    directory = (await ownedDirectory(directory)).directory;
+  let current = (await ownedDirectory(ancestor, { parentAlias: true })).directory;
+  for (const segment of missing) {
+    current = join(current, segment);
+    await mkdir(current, { mode: 0o700 });
+    current = (await ownedDirectory(current)).directory;
   }
-  return join(directory, basename(destination));
+  return join(current, basename(destination));
+}
+
+function octal(field) {
+  const text = field.toString("latin1").replace(/[\0 ]+$/, "").replace(/^ +/, "");
+  if (!/^[0-7]{1,12}$/.test(text)) return -1;
+  return Number.parseInt(text, 8);
 }
 
 /** Only the checked-in declaration selects downloads and runtime contents. */
 export async function antigravityDistribution(platform = process.platform, architecture = process.arch) {
   const manifest = JSON.parse((await readOwnedFile(MANIFEST_PATH, 64 * 1024)).toString("utf8"));
   const item = manifest.platforms?.[`${platform}-${architecture}`];
-  if (manifest.schema !== "paperclip.antigravity_distribution.v1" || !/^\d+\.\d+\.\d+$/.test(manifest.version)) throw new Error("Invalid Antigravity distribution declaration");
+  if (manifest.schema !== "paperclip.antigravity_distribution.v1" || !/^\d+\.\d+\.\d+$/.test(manifest.version)
+    || typeof manifest.build !== "string" || !manifest.build.startsWith(`${manifest.version}-`) || !/^\d+\.\d+\.\d+-\d+$/.test(manifest.build)) {
+    throw new Error("Invalid Antigravity distribution declaration");
+  }
   if (!item) throw new Error(`Antigravity has no pinned distribution for ${platform}/${architecture}`);
   if (item.provisioning !== "verified-closure") throw new Error(`Antigravity ${platform}/${architecture} is inventory-only; its complete runtime closure is not verified`);
   const url = new URL(item.url);
-  if (url.protocol !== "https:" || url.hostname !== "dl.google.com" || url.username || url.password || url.search || url.hash || !url.pathname.startsWith("/agy-extensions/releases/")) throw new Error("Antigravity requires an official pinned distribution URL");
-  if (!SHA256.test(item.archiveSha256) || !SHA256.test(item.closureSha256) || item.executable !== RUNTIME_FILES[0] || !Array.isArray(item.args) || item.args.some(arg => typeof arg !== "string")) throw new Error("Invalid Antigravity distribution pins");
-  for (const [entries, sha256] of [[item.entries, item.closureSha256], [item.vendorEntries, item.vendorClosureSha256]]) {
-    if (!Array.isArray(entries) || entries.length !== RUNTIME_FILES.length || entries.some((entry, index) => entry.path !== RUNTIME_FILES[index] || !SHA256.test(entry.sha256) || !Number.isSafeInteger(entry.size) || entry.size < 1 || entry.executable !== true) || digest(JSON.stringify(entries)) !== sha256) throw new Error("Invalid Antigravity complete execution closure pins");
+  if (url.protocol !== "https:" || url.hostname !== "storage.googleapis.com" || url.port || url.username || url.password || url.search || url.hash
+    || !url.pathname.startsWith(`/antigravity-public/antigravity-cli/${manifest.build}/`) || url.pathname.includes("..")) {
+    throw new Error("Antigravity requires an official pinned distribution URL");
   }
-  if (item.patchVersion !== ANTIGRAVITY_PATCH_VERSION || !SHA256.test(item.admissionSourceSha256)) throw new Error("Antigravity distribution must pin its owned native admission patch");
-  if (digest(await readOwnedFile(ADMISSION_SOURCE_PATH, 64 * 1024)) !== item.admissionSourceSha256) throw new Error("Antigravity native admission patch source digest mismatch");
-  return { ...item, version: manifest.version, platform, architecture };
+  if (item.archiveFormat !== "tar.gz" || !Number.isSafeInteger(item.archiveSize) || item.archiveSize < 1 || item.archiveSize > MAX_ARCHIVE_BYTES
+    || !SHA256.test(item.archiveSha256) || !SHA512.test(item.archiveSha512) || !SHA512.test(item.executableSha512)
+    || !SHA256.test(item.closureSha256) || item.archiveMember !== ARCHIVE_MEMBER || item.executable !== EXECUTABLE
+    || !Array.isArray(item.args) || item.args.some(arg => typeof arg !== "string")) {
+    throw new Error("Invalid Antigravity distribution pins");
+  }
+  if (!Array.isArray(item.entries) || item.entries.length !== RUNTIME_FILES.length
+    || item.entries.some((entry, index) => entry.path !== RUNTIME_FILES[index] || !SHA256.test(entry.sha256) || !Number.isSafeInteger(entry.size) || entry.size < 1 || entry.size > MAX_TREE_BYTES || entry.executable !== true)
+    || digest(JSON.stringify(item.entries)) !== item.closureSha256) {
+    throw new Error("Invalid Antigravity complete execution closure pins");
+  }
+  return { ...item, version: manifest.version, build: manifest.build, environment: { ...(manifest.environment ?? {}) }, platform, architecture };
 }
 
-/** Hash both native binaries; a cached local manifest never establishes trust. */
+/** Hash the native binary; a cached local manifest never establishes trust. */
 export async function antigravityDistributionClosure(directory) {
   const root = await ownedDirectory(directory, { privateRoot: true });
   directory = root.directory;
   const names = (await readdir(directory)).sort();
   const files = names.filter(name => name !== ANTIGRAVITY_TREE_MANIFEST);
-  if (JSON.stringify(files) !== JSON.stringify(RUNTIME_FILES)) throw new Error("Antigravity closure must contain exactly both native binaries");
+  if (JSON.stringify(files) !== JSON.stringify(RUNTIME_FILES)) throw new Error("Antigravity closure must contain exactly its pinned native executable");
   let bytes = 0;
   const entries = [];
   for (const name of names) {
@@ -171,54 +190,38 @@ export async function verifyAntigravityDistribution(directory, distribution) {
 }
 
 function closureRecord(distribution, closure) {
-  return { schema: "paperclip.antigravity_closure.v1", version: distribution.version, patchVersion: distribution.patchVersion, admissionSourceSha256: distribution.admissionSourceSha256,
-    archiveSha256: distribution.archiveSha256, vendorClosureSha256: distribution.vendorClosureSha256, closureSha256: distribution.closureSha256, entries: closure.entries };
+  return {
+    schema: "paperclip.antigravity_closure.v1",
+    version: distribution.version,
+    build: distribution.build,
+    archiveSha256: distribution.archiveSha256,
+    archiveSha512: distribution.archiveSha512,
+    closureSha256: distribution.closureSha256,
+    entries: closure.entries,
+  };
 }
 
-/** Strictly inspect the known two-file ZIP before writing any vendor content. */
-export function antigravityArchiveEntries(archive) {
-  const invalid = () => { throw new Error("Antigravity archive contains unsafe or unsupported ZIP entries"); };
-  if (!Buffer.isBuffer(archive) || archive.length < 22 || archive.length > MAX_ARCHIVE_BYTES) invalid();
-  // The pinned vendor archive has no comment, ZIP64, spanning, or data descriptors.
-  const end = archive.length - 22;
-  if (archive.readUInt32LE(end) !== 0x06054b50 || archive.readUInt16LE(end + 4) || archive.readUInt16LE(end + 6) || archive.readUInt16LE(end + 20)) invalid();
-  const count = archive.readUInt16LE(end + 10);
-  const centralSize = archive.readUInt32LE(end + 12);
-  const centralOffset = archive.readUInt32LE(end + 16);
-  if (count !== 2 || archive.readUInt16LE(end + 8) !== count || centralOffset + centralSize !== end) invalid();
-  let cursor = centralOffset;
-  const entries = [];
-  const spans = [];
-  let bytes = 0;
-  for (let index = 0; index < count; index++) {
-    if (cursor + 46 > end || archive.readUInt32LE(cursor) !== 0x02014b50) invalid();
-    const flags = archive.readUInt16LE(cursor + 8);
-    const method = archive.readUInt16LE(cursor + 10);
-    const compressedSize = archive.readUInt32LE(cursor + 20);
-    const size = archive.readUInt32LE(cursor + 24);
-    const nameLength = archive.readUInt16LE(cursor + 28);
-    const extraLength = archive.readUInt16LE(cursor + 30);
-    const commentLength = archive.readUInt16LE(cursor + 32);
-    const mode = archive.readUInt32LE(cursor + 38) >>> 16;
-    const local = archive.readUInt32LE(cursor + 42);
-    const next = cursor + 46 + nameLength + extraLength + commentLength;
-    if (next > end || (flags & ~0x800) || ![0, 8].includes(method) || archive.readUInt16LE(cursor + 34) || (mode & 0o170000) !== 0o100000 || !(mode & 0o111)) invalid();
-    const nameBytes = archive.subarray(cursor + 46, cursor + 46 + nameLength);
-    const path = nameBytes.toString("utf8");
-    if (!RUNTIME_FILES.includes(path) || !Buffer.from(path).equals(nameBytes) || entries.some(entry => entry.path === path)) invalid();
-    if (local + 30 > centralOffset || archive.readUInt32LE(local) !== 0x04034b50 || archive.readUInt16LE(local + 6) !== flags || archive.readUInt16LE(local + 8) !== method || archive.readUInt32LE(local + 14) !== archive.readUInt32LE(cursor + 16) || archive.readUInt32LE(local + 18) !== compressedSize || archive.readUInt32LE(local + 22) !== size) invalid();
-    const localNameLength = archive.readUInt16LE(local + 26);
-    const start = local + 30 + localNameLength + archive.readUInt16LE(local + 28);
-    const finish = start + compressedSize;
-    if (finish > centralOffset || !archive.subarray(local + 30, local + 30 + localNameLength).equals(nameBytes) || spans.some(([a, b]) => local < b && finish > a)) invalid();
-    bytes += size;
-    if (!size || bytes > MAX_TREE_BYTES || (method === 0 && size !== compressedSize)) invalid();
-    entries.push({ path, method, size, start, finish });
-    spans.push([local, finish]);
-    cursor = next;
-  }
-  if (cursor !== end || RUNTIME_FILES.some(path => !entries.some(entry => entry.path === path))) invalid();
-  return entries;
+/**
+ * Strictly inspect Google's single-member tar: one regular executable named
+ * `antigravity`, no links, no other members, and only zero blocks after it.
+ */
+export function antigravityArchiveExecutable(archive, member = ARCHIVE_MEMBER) {
+  const invalid = () => { throw new Error("Antigravity archive contains unsafe or unsupported tar entries"); };
+  if (!Buffer.isBuffer(archive) || archive.length < 512 + 1024 || archive.length % 512) invalid();
+  const header = archive.subarray(0, 512);
+  const nameEnd = header.indexOf(0);
+  if (nameEnd < 1 || nameEnd > 100 || header.subarray(0, nameEnd).toString("utf8") !== member || header.subarray(nameEnd, 100).some(byte => byte !== 0)) invalid();
+  let sum = 0;
+  for (let index = 0; index < 512; index++) sum += index >= 148 && index < 156 ? 0x20 : header[index];
+  const mode = octal(header.subarray(100, 108));
+  const magic = header.subarray(257, 265).toString("latin1");
+  if (octal(header.subarray(148, 156)) !== sum || ![0x30, 0].includes(header[156]) || header.subarray(157, 257).some(byte => byte !== 0)
+    || (magic !== "ustar  \0" && magic !== "ustar\x0000") || mode < 0 || (mode & 0o7000) || (mode & 0o111) !== 0o111) invalid();
+  const size = octal(header.subarray(124, 136));
+  if (size < 1 || size > MAX_TREE_BYTES) invalid();
+  const end = 512 + Math.ceil(size / 512) * 512;
+  if (archive.length < end + 1024 || archive.subarray(512 + size).some(byte => byte !== 0)) invalid();
+  return archive.subarray(512, 512 + size);
 }
 
 /** Explicit setup only: no vendor installer, ambient binary, or npm lifecycle. */
@@ -235,40 +238,40 @@ export async function materializePinnedAntigravityDistribution(options = {}) {
     if (options.archivePath) {
       archive = await readOwnedFile(options.archivePath, MAX_ARCHIVE_BYTES);
     } else {
-      const response = await fetch(distribution.url, { redirect: "error", signal: AbortSignal.timeout(180_000) });
+      const response = await (options.fetch ?? fetch)(distribution.url, { redirect: "error", signal: AbortSignal.timeout(300_000) });
       if (!response.ok || !response.body) throw new Error(`Antigravity archive download failed: ${response.status}`);
       const chunks = [];
       let length = 0;
       for await (const chunk of response.body) {
         length += chunk.length;
-        if (length > MAX_ARCHIVE_BYTES) throw new Error("Antigravity archive download exceeds size limit");
+        if (length > distribution.archiveSize) throw new Error("Antigravity archive download exceeds size limit");
         chunks.push(chunk);
       }
       archive = Buffer.concat(chunks);
     }
-    if (digest(archive) !== distribution.archiveSha256) throw new Error("Antigravity archive digest mismatch");
-    const entries = antigravityArchiveEntries(archive);
-    const unpacked = join(temporary, "vendor");
-    await mkdir(unpacked, { mode: 0o700 });
-    for (const entry of entries) {
-      const compressed = archive.subarray(entry.start, entry.finish);
-      const content = entry.method === 0 ? compressed : inflateRawSync(compressed, { maxOutputLength: entry.size });
-      if (content.length !== entry.size) throw new Error("Antigravity archive entry size mismatch");
-      await writeFile(join(unpacked, entry.path), content, { mode: 0o500, flag: "wx" });
+    if (archive.length !== distribution.archiveSize || digest(archive, "sha256") !== distribution.archiveSha256 || digest(archive, "sha512") !== distribution.archiveSha512) {
+      throw new Error("Antigravity archive digest mismatch");
     }
-    archive = undefined; // Release the download before the large server is patched.
-    const vendorClosure = await antigravityDistributionClosure(unpacked);
-    if (vendorClosure.sha256 !== distribution.vendorClosureSha256) throw new Error("Antigravity vendor execution closure digest mismatch");
-    const patched = join(temporary, "runtime");
-    const patch = await patchAntigravityRuntime({ source: unpacked, destination: patched, target: `${distribution.platform}-${distribution.architecture}`, vendorEntries: distribution.vendorEntries });
-    if (patch.version !== distribution.patchVersion || patch.admissionSourceSha256 !== distribution.admissionSourceSha256) throw new Error("Antigravity native admission patch identity mismatch");
-    const closure = await antigravityDistributionClosure(patched);
+    let tar;
+    try { tar = gunzipSync(archive, { maxOutputLength: distribution.entries[0].size + 64 * 1024 }); }
+    catch { throw new Error("Antigravity archive contains unsafe or unsupported tar entries"); }
+    archive = undefined;
+    const content = antigravityArchiveExecutable(tar, distribution.archiveMember);
+    if (content.length !== distribution.entries[0].size
+      || digest(content, "sha256") !== distribution.entries[0].sha256
+      || digest(content, "sha512") !== distribution.executableSha512) {
+      throw new Error("Antigravity full execution closure digest mismatch");
+    }
+    const staged = join(temporary, "runtime");
+    await mkdir(staged, { mode: 0o700 });
+    await writeFile(join(staged, EXECUTABLE), content, { mode: 0o500, flag: "wx" });
+    await chmod(join(staged, EXECUTABLE), 0o500);
+    const closure = await antigravityDistributionClosure(staged);
     if (closure.sha256 !== distribution.closureSha256) throw new Error("Antigravity full execution closure digest mismatch");
-    await writeFile(join(patched, ANTIGRAVITY_TREE_MANIFEST), `${JSON.stringify(closureRecord(distribution, closure))}\n`, { mode: 0o400, flag: "wx" });
-    for (const entry of closure.entries) await chmod(join(patched, entry.path), 0o500);
+    await writeFile(join(staged, ANTIGRAVITY_TREE_MANIFEST), `${JSON.stringify(closureRecord(distribution, closure))}\n`, { mode: 0o400, flag: "wx" });
     const currentParent = await ownedDirectory(dirname(destination));
     if (currentParent.stat.dev !== parent.stat.dev || currentParent.stat.ino !== parent.stat.ino) throw new Error("Antigravity cache parent changed before publication");
-    await rename(patched, destination);
+    await rename(staged, destination);
     return { ...distribution, destination, executable: join(destination, distribution.executable) };
   } finally { await rm(temporary, { recursive: true, force: true }); }
 }

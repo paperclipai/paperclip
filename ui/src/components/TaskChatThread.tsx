@@ -4,7 +4,8 @@ import {
   presentationDecisionCommentId,
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
-import { preparationReceiptIds } from "./task-chat/image-resources";
+import { preparationReceiptIds, runFileCardAttachments } from "./task-chat/image-resources";
+import { RunFileCardsContext } from "./task-chat/RunFileCardsContext";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
 import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
@@ -117,6 +118,7 @@ import {
   interactionReplacesComposerSkip,
   shouldHideInteractionCard,
 } from "@/lib/issue-thread-interactions";
+import { isOnboardingWelcomeChoice, isOverviewVerificationPlaceholder } from "@/lib/onboarding-chat";
 import { TaskChatBubbleActions } from "@/components/task-chat/TaskChatBubbleActions";
 import type {
   FeedbackVoteValue,
@@ -883,6 +885,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     [issueStatus, linkedRuns, liveRuns, activeRun, props.recoveryAction],
   );
 
+  const overviewRunId = useMemo(() => {
+    const card = interactions?.find(interaction =>
+      isOnboardingWelcomeChoice(interaction) && interaction.status === "answered"
+      && interaction.kind === "ask_user_questions" && interaction.result?.answers.some(answer =>
+        answer.questionId === "what_next" && answer.optionIds.includes("show_capabilities")));
+    return card ? comments.find(comment => comment.id === `interaction-response:${card.id}`)?.consumedByRunId : null;
+  }, [comments, interactions]);
+
   const verificationCaveatsByRunId = useMemo(() => {
     const map = new Map<
       string,
@@ -890,10 +900,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     >();
     for (const run of linkedRuns ?? []) {
       const caveats = acceptedSemanticResultVerificationCaveats(run.resultJson);
-      if (caveats.length > 0) map.set(run.runId, caveats);
+      const visible = run.runId === overviewRunId ? caveats.filter(check => !isOverviewVerificationPlaceholder(check)) : caveats;
+      if (visible.length > 0) map.set(run.runId, visible);
     }
     return map;
-  }, [linkedRuns]);
+  }, [linkedRuns, overviewRunId]);
 
   // Historical placeholder comments remain untouched in storage. Projection
   // prefers the accepted semantic result so runs such as DOT-20 recover their
@@ -902,6 +913,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     () => preparationReceiptIds(comments, attachments, workProducts),
     [comments, attachments, workProducts],
   );
+  const runFileCards = useMemo(() => runFileCardAttachments(workProducts), [workProducts]);
   const projectedComments = useMemo(
     () =>
       comments.flatMap((comment) => {
@@ -1090,8 +1102,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (!nativeRuns.some((run) => run.id === id))
         fallbackByRunRef.current.delete(id);
     }
+    const overview = overviewRunId ? next.get(overviewRunId) : undefined;
+    if (overviewRunId && overview) {
+      next.set(overviewRunId, overview.filter(entry => !(entry.kind === "provider_activity"
+        && entry.family === "verification" && entry.payload.status === "not_run"
+        && isOverviewVerificationPlaceholder(entry.payload))));
+    }
     return next;
   }, [
+    overviewRunId,
     logTranscriptByRun,
     nativeRuns,
     nativeTranscriptByRun,
@@ -1367,7 +1386,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ) {
         continue;
       }
-      const createdAtMs = toMs(interaction.createdAt);
+      const welcome = isOnboardingWelcomeChoice(interaction)
+        ? visibleComments.find(comment => comment.id === interaction.sourceCommentId)
+        : undefined;
+      const createdAtMs = welcome
+        ? Math.max(toMs(interaction.createdAt), toMs(welcome.conversationAnchorAt ?? welcome.createdAt))
+        : toMs(interaction.createdAt);
       // A routine offer follows the same run's completion message even when
       // the agent made it before that message was saved.
       const handoffAtMs =
@@ -3375,15 +3399,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           <div
             className={cn(
               "relative flex min-h-0 flex-1 flex-col",
-              // Customer content: masked in session replay, skipped by autocapture.
-              ANALYTICS_MASK_CLASS,
+              // No replay mask here: every child below carries its own, so the
+              // task description (work content) can show when allowed.
               isMobile && !historyRevealed && "task-chat-history-pending",
             )}
             data-testid="task-chat-thread"
             ref={historyShellRef}
           >
             {!historyRevealed ? (
-              <div className="absolute inset-0 z-10 overflow-hidden bg-background" data-testid="task-chat-history-loading">
+              <div className={cn("absolute inset-0 z-10 overflow-hidden bg-background", ANALYTICS_MASK_CLASS)} data-testid="task-chat-history-loading">
                 <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled} coordinator={coordinatorEnabled} />
               </div>
             ) : null}
@@ -3396,7 +3420,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               {historyError || (historyPending && historyWaitExpired) ? (
                 <div
                   role="status"
-                  className="absolute inset-x-0 top-0 z-20 mx-auto flex w-full max-w-(--tc-shell-max-w) items-center gap-2 border border-border bg-background px-4 py-2 text-sm text-muted-foreground"
+                  className={cn("absolute inset-x-0 top-0 z-20 mx-auto flex w-full max-w-(--tc-shell-max-w) items-center gap-2 border border-border bg-background px-4 py-2 text-sm text-muted-foreground", ANALYTICS_MASK_CLASS)}
                 >
                   {historyError ? "Some task history could not be loaded." : "Some task history is still loading."}
                   {historyError ? (
@@ -3418,7 +3442,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                   <>
                     {items.length === 0 && !tailRunId && !optimisticRunnerStartup && !scrollingHistory?.hasMore ? (
                       <div
-                        className="min-h-0 flex-1 overflow-y-auto"
+                        className={cn("min-h-0 flex-1 overflow-y-auto", ANALYTICS_MASK_CLASS)}
                       >
                         {threadHeaderWithBlockers || pendingQuestions.isError || decisionReceipts.isError || decisionReceipts.hasNextPage || taskHandoffs.isError || taskHandoffs.hasNextPage ? (
                           <div
@@ -3449,13 +3473,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         ) : null}
                       </div>
                     ) : (
+                      <RunFileCardsContext.Provider value={runFileCards}>
                       <TaskChatThreadView
                         items={threadItems}
+                        historyVisible={historyRevealed}
+                        onboardingWelcomeAnimation={props.onboardingWelcomeAnimation}
                         scrollingHistory={scrollingHistory}
                         attachments={attachments}
                         header={<>{threadHeaderWithBlockers}{!issueBrief ? historyControl : null}<CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} /><CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} /></>}
                         renderInteraction={renderInteraction}
                         renderBrief={renderBrief}
+                        replayMask
                         renderMessageActions={renderMessageActions}
                         renderQueuedAction={renderQueuedAction}
                         onTryAgainNoLiveExecutionPath={
@@ -3515,6 +3543,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       agent={tailAgent ?? (tailAgentId ? { id: tailAgentId } : undefined)}
                                       items={tailItems}
                                       preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
+                                      startupStage={liveRun?.id === tailRunId ? liveRun.startupStage : null}
+                                      startupSessionResumed={liveRun?.id === tailRunId && liveRun.startupSessionResumed === true}
                                       allowSummaryFallback={!paperclipRunnerTail ||
                                         terminalHydratedRunIds.has(tailRunId ?? "") ||
                                         tailEntries.some((entry) => entry.kind === "run_terminal")}
@@ -3577,13 +3607,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         contentKey={`${autoFollowContentKey}:${historyRevealed}`}
                         className={isMobile ? undefined : "pt-3"}
                       />
+                      </RunFileCardsContext.Provider>
                     )}
                   </>
                 ) : null}
               </div>
             </div>
             {assignedAgentForNotice?.status === "paused" && !isTerminalIssueStatus(issueStatus) ? (
-              <div className="mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2">
+              <div className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2", ANALYTICS_MASK_CLASS)}>
                 <IssueAssigneePausedNotice
                   agent={assignedAgentForNotice}
                   issueStatus={issueStatus}
@@ -3692,6 +3723,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onCancelQueuedEdit={() => setQueuedEdit(null)}
                           pause={composerPause}
                           takeover={composerTakeover}
+                          onWelcomeChoicesRevealed={historyRevealed && selectedPendingInput?.kind === "durable"
+                            && isOnboardingWelcomeChoice(selectedPendingInput.interaction)
+                            && props.onboardingWelcomeAnimation?.phase === "choices"
+                            ? props.onboardingWelcomeAnimation.onComplete : undefined}
                           runnerGoalCapability={runnerGoal.data?.capability ?? null}
                           onRunnerGoalCommand={runnerGoal.executeComposerCommand}
                           onRunnerGoalReassign={reassignForRunnerGoal}
