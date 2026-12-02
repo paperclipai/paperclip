@@ -86,6 +86,17 @@ describePostgres("instance server metrics route", () => {
     }
   }
 
+  it("unregisters an application's exit hooks when its services stop", async () => {
+    const hooks = () => [process.rawListeners("exit"), process.rawListeners("beforeExit")];
+    const baseline = hooks();
+    for (let cycle = 0; cycle < 2; cycle++) {
+      await serve(false, async () => {
+        expect(hooks().map(list => list.length)).toEqual(baseline.map(list => list.length + 1));
+      });
+      expect(hooks()).toEqual(baseline);
+    }
+  });
+
   it("serves numbers to an instance admin only, and they move with load", async () => {
     await serve(true, async (call) => {
       expect(activeServerMetrics()).not.toBeNull();

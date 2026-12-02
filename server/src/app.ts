@@ -666,7 +666,7 @@ export async function createApp(
   });
   if (opts.budgetResumeDelivery) opts.budgetResumeDelivery.prepareChatRetry = chatChannels.prepareFailedChatRunRetry;
   // A restart's automatic Retry of a connected conversation needs the same callback.
-  registerInterruptedTurnChatRetry(chatChannels.prepareFailedChatRunRetry);
+  const unregisterInterruptedTurnChatRetry = registerInterruptedTurnChatRetry(chatChannels.prepareFailedChatRunRetry);
   // Voice capabilities are verified by the signed callback route, not by
   // board/agent bearer authentication. Mount before actorMiddleware so its
   // per-session Bearer cannot be mistaken for an agent API key.
@@ -1030,7 +1030,7 @@ export async function createApp(
   }));
   api.use(slackToolRoutes(db, opts.authPublicBaseUrl));
   app.locals.toolGateway = toolGateway;
-  registerAssignedMcpGateway(db, toolGateway);
+  const unregisterAssignedMcpGateway = registerAssignedMcpGateway(db, toolGateway);
   app.locals.toolActionDeliveries = toolActionDeliveries;
   app.use(mcpGatewayProtocolRoutes(toolGateway));
   api.use(decisionModelRoutes(db));
@@ -1120,7 +1120,7 @@ export async function createApp(
     },
   );
   runtimePluginLoader = loader;
-  workerManager.setActivationTimeoutRecovery?.(plugin => loader.requestActivationTimeoutRecovery(plugin));
+  const unregisterActivationTimeoutRecovery = workerManager.setActivationTimeoutRecovery?.(plugin => loader.requestActivationTimeoutRecovery(plugin));
   const browserUse = browserUseService(db, undefined,
     { cancelWorkForScope: heartbeatService(db, { pluginWorkerManager: workerManager }).cancelBudgetScopeWork },
     (session, run) => toolGateway.browserUseSessionAuthorized({ ...session, runId: run.heartbeatRunId, invocationId: run.invocationId }));
@@ -1533,6 +1533,8 @@ export async function createApp(
   // second caller (for example the `exit` handler) awaits the same completion
   // instead of starting a second teardown.
   let appServicesShutdown: Promise<void> | null = null;
+  const onExit = () => { void shutdownAppServices(); };
+  const onBeforeExit = () => { void flushPluginLogBuffer(); };
   const shutdownAppServices = (): Promise<void> => {
     if (appServicesShutdown) return appServicesShutdown;
     appServicesShutdown = finishServiceShutdown(() => scheduler.stop(), async () => {
@@ -1564,6 +1566,13 @@ export async function createApp(
         await setupTokenLoginService?.shutdown();
         if (serverMetrics) stopServerMetrics(serverMetrics);
       });
+    }).finally(async () => {
+      unregisterAssignedMcpGateway();
+      unregisterActivationTimeoutRecovery?.();
+      unregisterInterruptedTurnChatRetry();
+      process.off("exit", onExit);
+      process.off("beforeExit", onBeforeExit);
+      await flushPluginLogBuffer();
     });
     return appServicesShutdown;
   };
@@ -1572,12 +1581,8 @@ export async function createApp(
   // The `exit` event is synchronous. It cannot await the teardown, so it runs
   // the best-effort cleanup and drops the returned promise. The orderly signal
   // path awaits `shutdownAppServices` in full before the process exits.
-  process.once("exit", () => {
-    void shutdownAppServices();
-  });
-  process.once("beforeExit", () => {
-    void flushPluginLogBuffer();
-  });
+  process.once("exit", onExit);
+  process.once("beforeExit", onBeforeExit);
 
   trackIdleRequestHandlers(app);
   return app;
