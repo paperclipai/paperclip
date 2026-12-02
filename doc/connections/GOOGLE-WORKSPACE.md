@@ -483,16 +483,28 @@ profiles.
 
 ## Self-hosted instances: use your own Google client
 
-1. In the Google Cloud console, create or choose a project and enable the APIs
-   for the services you want (Gmail, Drive, Docs, Sheets, Slides, Calendar).
-2. Configure the OAuth consent screen. Add the scopes for the services you
+1. In the Google Cloud console, create or choose the project that owns the
+   OAuth client.
+2. Enable billing on that project. Without a billing account, every Google
+   service fails and the connection's health reads "Google services
+   unavailable: gmail, drive, docs, sheets, slides, calendar".
+3. In the same project, enable the APIs for the services you want (Gmail,
+   Drive, Docs, Sheets, Slides, Calendar).
+4. Register the project number and your Workspace account with Google's
+   Developer Preview program. See
+   [Developer Preview enrollment](#developer-preview-enrollment).
+5. Configure the OAuth consent screen. Add the scopes for the services you
    will select. Paperclip asks only for the services you choose.
-3. Create an OAuth client of type "Web application". Add Paperclip's callback
+6. Create an OAuth client of type "Web application". Add Paperclip's callback
    URL as an authorized redirect URI. The setup screen shows the exact URL to
    copy.
-4. In Paperclip, open **Apps**, choose **Google Workspace**, and enter the
+7. In Paperclip, open **Apps**, choose **Google Workspace**, and enter the
    client ID and client secret. Paperclip stores them in the instance vault.
-5. Choose the services and sign in with Google.
+8. Choose the services and sign in with Google.
+9. Confirm the connection's health. If it lists unavailable services, correct
+   the project (billing, enabled APIs, or preview enrollment), then refresh the
+   connection's actions. Paperclip rediscovers the catalog and revalidates the
+   services.
 
 Google's guide:
 [Create an OAuth client ID](https://developers.google.com/workspace/guides/create-credentials#oauth-client-id).
