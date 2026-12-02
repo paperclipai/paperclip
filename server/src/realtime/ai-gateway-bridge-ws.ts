@@ -51,13 +51,10 @@ function rejectUpgrade(socket: Duplex, status: string, message: string): void {
   }
 }
 
-function upgradeToken(req: IncomingMessage, url: URL): string | null {
+function upgradeToken(req: IncomingMessage): string | null {
   const raw = req.headers.authorization;
   const value = Array.isArray(raw) ? raw[0] : raw;
-  const bearer = value ? /^Bearer\s+(.+)$/i.exec(value.trim())?.[1]?.trim() : null;
-  if (bearer) return bearer;
-  const query = url.searchParams.get("token")?.trim();
-  return query && query.length <= 512 ? query : null;
+  return value ? /^Bearer\s+(.+)$/i.exec(value.trim())?.[1]?.trim() ?? null : null;
 }
 
 async function authorizeBridge(
@@ -222,7 +219,7 @@ export function setupAiGatewayBridgeWebSocketServer(
       rejectUpgrade(socket, "400 Bad Request", "invalid connection id");
       return;
     }
-    const token = upgradeToken(req, url);
+    const token = upgradeToken(req);
     if (!token) {
       rejectUpgrade(socket, "401 Unauthorized", "missing gateway credential");
       return;

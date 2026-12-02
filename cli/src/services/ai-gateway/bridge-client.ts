@@ -33,7 +33,6 @@ function bridgeUrl(input: BridgeClientOptions): string {
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   const basePath = url.pathname.replace(/\/+$/, "");
   url.pathname = `${basePath}${AI_GATEWAY_BRIDGE_CONNECT_PATH}/${input.connectionId}`;
-  url.search = new URLSearchParams({ token: input.token }).toString();
   return url.toString();
 }
 
@@ -59,7 +58,10 @@ export class AiGatewayBridgeClient {
     return new Promise((resolve, reject) => {
       this.connectResolve = resolve;
       this.connectReject = reject;
-      const socket = new WebSocket(bridgeUrl(this.options));
+      // Keep the bridge credential out of the URL so proxies and access logs cannot capture it.
+      const socket = new WebSocket(bridgeUrl(this.options), {
+        headers: { authorization: `Bearer ${this.options.token}` },
+      });
       this.socket = socket;
 
       socket.on("open", () => {
@@ -109,9 +111,7 @@ export class AiGatewayBridgeClient {
         const message = fatal
           ? reason || "The server closed the gateway bridge."
           : "The local gateway bridge disconnected.";
-        if (!this.ready && !this.intentionalClose) {
-          this.failConnect(new Error(message), fatal);
-        }
+        if (!this.ready) this.failConnect(new Error(message), fatal);
         this.finish({ code, reason, fatal, message });
       });
     });
@@ -171,6 +171,7 @@ export class AiGatewayBridgeClient {
       reject(Object.assign(err, { fatal }));
     }
   }
+
 
   private finish(disconnect: BridgeDisconnect): void {
     if (this.lastClose) return;
