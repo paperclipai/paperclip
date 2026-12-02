@@ -12,6 +12,7 @@ import {
   companies,
   companyMemberships,
   createDb,
+  issueComments,
   issueRelations,
   issues,
   projects,
@@ -21,7 +22,11 @@ import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { issueRoutes } from "../routes/issues.js";
-import { resolveHeadlessActor } from "../services/headless-common.js";
+import {
+  resolveHeadlessActor,
+  subscribeCompanyBoardEvents,
+  touchChannelsLastActivity,
+} from "../services/headless-common.js";
 import { issueService } from "../services/issues.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -1624,31 +1629,74 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
     ];
 
     const burstResponses = await Promise.all(postBurst);
-    const createdPosts = burstResponses.filter((r) => r.status === 201);
-    const rejectedPosts = burstResponses.filter((r) => r.status !== 201);
+    const generalBurstRes = burstResponses.slice(0, 5);
+    const autoSubBurstRes = burstResponses.slice(5, 8);
+    const validVaultRes = burstResponses[8]!;
+    const validIdemRes = burstResponses[9]!;
+    const ownerChildRes = burstResponses[10]!;
+    const peerChildRes = burstResponses[11]!;
+    const unauthVaultRes = burstResponses[12]!;
+    const archivedPostRes = burstResponses[13]!;
+    const inaccessibleProjRes = burstResponses[14]!;
+    const unknownAssigneeRes = burstResponses[15]!;
 
-    expect(createdPosts.length).toBeGreaterThanOrEqual(11);
-    expect(createdPosts.length + rejectedPosts.length).toBe(16);
-    for (const rej of rejectedPosts) {
-      expect(rej.status).toBe(404);
+    for (const res of generalBurstRes) {
+      expect(res.status).toBe(201);
     }
+    for (const res of autoSubBurstRes) {
+      expect(res.status).toBe(201);
+    }
+    expect(validVaultRes.status).toBe(201);
+    expect(validIdemRes.status).toBe(201);
+    expect([ownerChildRes.status, peerChildRes.status].sort()).toEqual([201, 404]);
+    expect(unauthVaultRes.status).toBe(404);
+    expect(archivedPostRes.status).toBe(404);
+    expect(inaccessibleProjRes.status).toBe(404);
+    expect(unknownAssigneeRes.status).toBe(404);
+
+    const createdPosts = burstResponses.filter((r) => r.status === 201);
+    expect(createdPosts).toHaveLength(11);
 
     const [companyRow] = await db
       .select({ issuePrefix: companies.issuePrefix, issueCounter: companies.issueCounter })
       .from(companies)
       .where(eq(companies.id, companyId));
-    const mintedNumbers = createdPosts
-      .map((r) => Number(String(r.body.identifier).split("-").pop()))
-      .sort((a, b) => a - b);
-
-    expect(mintedNumbers).toEqual(
-      Array.from({ length: createdPosts.length }, (_, idx) => idx + 1),
+    const orderedCreatedPosts = [...createdPosts].sort(
+      (a, b) =>
+        Number(String(a.body.identifier).split("-").pop()) -
+        Number(String(b.body.identifier).split("-").pop()),
     );
-    expect(companyRow!.issueCounter).toBe(createdPosts.length);
+    const mintedNumbers = orderedCreatedPosts.map((r) =>
+      Number(String(r.body.identifier).split("-").pop()),
+    );
 
-    const anchorThread = createdPosts.find(
-      (r) => r.body.channel === "burst/auto-sub" && r.body.status === "todo",
-    )!;
+    expect(mintedNumbers).toEqual(Array.from({ length: 11 }, (_, idx) => idx + 1));
+    expect(companyRow!.issueCounter).toBe(11);
+
+    const nonIdemOrdered = orderedCreatedPosts.filter(
+      (r) => r.body.id !== validIdemRes.body.id,
+    );
+    for (let i = 1; i < nonIdemOrdered.length; i += 1) {
+      expect(Date.parse(nonIdemOrdered[i]!.body.createdAt as string)).toBeGreaterThan(
+        Date.parse(nonIdemOrdered[i - 1]!.body.createdAt as string),
+      );
+    }
+
+    const generalThreadsRes = await request(app)
+      .get(`/api/companies/${companyId}/channels/threads`)
+      .set("x-test-user-id", ownerUserId)
+      .query({ channel: "general" })
+      .expect(200);
+    const generalCreatedTimestamps = (
+      generalThreadsRes.body.items as Array<{ createdAt: string }>
+    ).map((t) => Date.parse(t.createdAt));
+    for (let i = 1; i < generalCreatedTimestamps.length; i += 1) {
+      expect(generalCreatedTimestamps[i]!).toBeLessThan(
+        generalCreatedTimestamps[i - 1]!,
+      );
+    }
+
+    const anchorThread = autoSubBurstRes[0]!;
     expect(anchorThread.body.tagLabels).toEqual(["burst-tag-a", "burst-tag-b"]);
     expect(anchorThread.body.kvLabels).toEqual({ lane: "fast" });
 
@@ -1656,7 +1704,39 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
       .select()
       .from(channels)
       .where(and(eq(channels.companyId, companyId), eq(channels.path, "burst/auto-sub")));
-    const staleTimestamp = new Date(Date.now() - 2_000);
+    const controlledBase = new Date("2099-01-01T00:00:00.000Z");
+    await db
+      .update(channels)
+      .set({ lastActivityAt: controlledBase })
+      .where(eq(channels.id, autoSubChannel!.id));
+
+    await touchChannelsLastActivity(
+      db,
+      [autoSubChannel!.id],
+      new Date("2099-01-01T00:00:00.100Z"),
+    );
+    const [withinDebounceRow] = await db
+      .select({ lastActivityAt: channels.lastActivityAt })
+      .from(channels)
+      .where(eq(channels.id, autoSubChannel!.id));
+    expect(withinDebounceRow!.lastActivityAt.toISOString()).toBe(
+      "2099-01-01T00:00:00.000Z",
+    );
+
+    await touchChannelsLastActivity(
+      db,
+      [autoSubChannel!.id],
+      new Date("2099-01-01T00:00:00.300Z"),
+    );
+    const [afterDebounceRow] = await db
+      .select({ lastActivityAt: channels.lastActivityAt })
+      .from(channels)
+      .where(eq(channels.id, autoSubChannel!.id));
+    expect(afterDebounceRow!.lastActivityAt.toISOString()).toBe(
+      "2099-01-01T00:00:00.300Z",
+    );
+
+    const staleTimestamp = new Date("2000-01-01T00:00:00.000Z");
     await db
       .update(channels)
       .set({ lastActivityAt: staleTimestamp })
@@ -1681,6 +1761,17 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
     expect(replyIds.size).toBe(12);
     expect(replyCursors.size).toBe(12);
 
+    const repliesSortedBySeq = [...replyBurst].sort(
+      (a, b) =>
+        Number(String(a.body.cursor).replace("evt_", "")) -
+        Number(String(b.body.cursor).replace("evt_", "")),
+    );
+    for (let i = 1; i < repliesSortedBySeq.length; i += 1) {
+      expect(Date.parse(repliesSortedBySeq[i]!.body.createdAt as string)).toBeGreaterThan(
+        Date.parse(repliesSortedBySeq[i - 1]!.body.createdAt as string),
+      );
+    }
+
     const [afterFirstReplyBurst] = await db
       .select({ lastActivityAt: channels.lastActivityAt })
       .from(channels)
@@ -1689,6 +1780,12 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
       staleTimestamp.getTime(),
     );
 
+    const futurePinnedActivity = new Date("2099-06-01T00:00:00.000Z");
+    await db
+      .update(channels)
+      .set({ lastActivityAt: futurePinnedActivity })
+      .where(eq(channels.id, autoSubChannel!.id));
+
     const immediateFollowup = await request(app)
       .post(`/api/issues/${anchorThread.body.identifier}/comments`)
       .set("x-test-user-id", ownerUserId)
@@ -1696,24 +1793,71 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
       .expect(201);
     expect(immediateFollowup.body.identifier).toBe(anchorThread.body.identifier);
 
-    const postWindowTimestamp = new Date(Date.now() - 500);
-    await db
-      .update(channels)
-      .set({ lastActivityAt: postWindowTimestamp })
-      .where(eq(channels.id, autoSubChannel!.id));
-    await request(app)
-      .post(`/api/issues/${anchorThread.body.identifier}/comments`)
-      .set("x-test-user-id", ownerUserId)
-      .send({ text: "Post-debounce-window followup" })
-      .expect(201);
-
-    const [afterWindowReply] = await db
+    const [afterSkippedTouch] = await db
       .select({ lastActivityAt: channels.lastActivityAt })
       .from(channels)
       .where(eq(channels.id, autoSubChannel!.id));
-    expect(afterWindowReply!.lastActivityAt.getTime()).toBeGreaterThan(
-      postWindowTimestamp.getTime(),
+    expect(afterSkippedTouch!.lastActivityAt.toISOString()).toBe(
+      futurePinnedActivity.toISOString(),
     );
+
+    const observedByHealthySubscriber: string[] = [];
+    const unsubThrowing = subscribeCompanyBoardEvents(companyId, () => {
+      throw new Error("simulated post-commit subscriber crash");
+    });
+    const unsubHealthy = subscribeCompanyBoardEvents(companyId, (evt) => {
+      observedByHealthySubscriber.push(evt.type);
+    });
+
+    try {
+      const [postWithThrowingSub1, postWithThrowingSub2] = await Promise.all([
+        request(app)
+          .post(`/api/companies/${companyId}/channels/posts`)
+          .set("x-test-user-id", ownerUserId)
+          .send({ channel: "general", text: "No-dup post 1" }),
+        request(app)
+          .post(`/api/companies/${companyId}/channels/posts`)
+          .set("x-test-user-id", ownerUserId)
+          .send({ channel: "general", text: "No-dup post 2" }),
+      ]);
+      expect(postWithThrowingSub1.status).toBe(201);
+      expect(postWithThrowingSub2.status).toBe(201);
+
+      const [replyWithThrowingSub1, replyWithThrowingSub2] = await Promise.all([
+        request(app)
+          .post(`/api/issues/${anchorThread.body.identifier}/comments`)
+          .set("x-test-user-id", ownerUserId)
+          .send({ text: "No-dup reply 1" }),
+        request(app)
+          .post(`/api/issues/${anchorThread.body.identifier}/comments`)
+          .set("x-test-user-id", ownerUserId)
+          .send({ text: "No-dup reply 2" }),
+      ]);
+      expect(replyWithThrowingSub1.status).toBe(201);
+      expect(replyWithThrowingSub2.status).toBe(201);
+    } finally {
+      unsubThrowing();
+      unsubHealthy();
+    }
+
+    expect(observedByHealthySubscriber).toEqual([
+      "thread.posted",
+      "thread.posted",
+      "comment.posted",
+      "comment.posted",
+    ]);
+
+    const totalIssuesInCompany = await db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(eq(issues.companyId, companyId));
+    expect(totalIssuesInCompany).toHaveLength(13);
+
+    const totalCommentsOnAnchor = await db
+      .select({ id: issueComments.id })
+      .from(issueComments)
+      .where(eq(issueComments.issueId, anchorThread.body.id as string));
+    expect(totalCommentsOnAnchor).toHaveLength(15);
 
     const storedEvents = await db
       .select({
@@ -1733,7 +1877,7 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
     const commentEventsForAnchor = storedEvents.filter(
       (e) => e.eventType === "comment.posted" && e.issueId === anchorThread.body.id,
     );
-    expect(commentEventsForAnchor).toHaveLength(14);
+    expect(commentEventsForAnchor).toHaveLength(15);
     for (const evt of commentEventsForAnchor) {
       const payload = evt.payload as Record<string, unknown>;
       expect(payload.kvLabels).toEqual({ lane: "fast" });

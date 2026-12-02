@@ -1,19 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   channels,
   companies,
-  issueComments,
   issueLabels,
   issues,
-  labels,
   primeDatabaseWorkTransactionId,
   projects,
 } from "@paperclipai/db";
 import type {
   BoardEventView,
-  CommentView,
   HeadlessIssueView,
   IssuePriority,
   IssueScope,
@@ -21,6 +18,7 @@ import type {
   SchemaBlock,
 } from "@paperclipai/shared";
 import { conflict, notFound } from "../errors.js";
+import { logger } from "../middleware/logger.js";
 import {
   createActivityDetailsRedactor,
   logActivitiesBatch,
@@ -29,90 +27,27 @@ import {
   type LogActivityInput,
 } from "./activity-log.js";
 import {
+  allocateMonotonicTimestamps,
+  createAdaptiveCompanyBatcher,
+  forEachPostCommitSafely,
+  type PendingEntry,
+} from "./adaptive-company-batcher.js";
+import {
   appendBoardEvents,
   assertChannelAccess,
   assertProjectReadAccess,
   buildNextIssueCounterSql,
-  enforceHeadlessScopes,
+  collectChannelAndAncestorPaths,
   loadHeadlessIssueView,
   publishCommittedBoardEvent,
   resolveProjectReference,
-  serializeCommentView,
   serializeCreatedHeadlessIssueView,
   touchChannelsLastActivity,
+  validateChannelPathWriteFromMap,
   type AppendBoardEventInput,
   type DbOrTx,
   type HeadlessActorContext,
 } from "./headless-common.js";
-
-const MAX_COALESCED_BATCH_SIZE = 64;
-
-interface PendingEntry<TItem, TResult> {
-  item: TItem;
-  resolve: (value: TResult) => void;
-  reject: (reason: unknown) => void;
-}
-
-interface CompanyBatchQueue<TItem, TResult> {
-  inFlight: boolean;
-  pending: Array<PendingEntry<TItem, TResult>>;
-}
-
-function createAdaptiveCompanyBatcher<TItem, TResult>(
-  runBatch: (
-    db: Db,
-    companyId: string,
-    entries: Array<PendingEntry<TItem, TResult>>,
-    allowFallback: boolean,
-  ) => Promise<void>,
-) {
-  const queuesByDb = new WeakMap<
-    object,
-    Map<string, CompanyBatchQueue<TItem, TResult>>
-  >();
-
-  const drain = async (
-    db: Db,
-    companyId: string,
-    companyQueues: Map<string, CompanyBatchQueue<TItem, TResult>>,
-    queue: CompanyBatchQueue<TItem, TResult>,
-  ): Promise<void> => {
-    if (queue.inFlight) return;
-    queue.inFlight = true;
-    try {
-      while (queue.pending.length > 0) {
-        const batch = queue.pending.splice(0, MAX_COALESCED_BATCH_SIZE);
-        await runBatch(db, companyId, batch, batch.length > 1);
-      }
-    } finally {
-      queue.inFlight = false;
-      if (queue.pending.length === 0) {
-        companyQueues.delete(companyId);
-      } else {
-        void drain(db, companyId, companyQueues, queue);
-      }
-    }
-  };
-
-  return (db: Db, companyId: string, item: TItem): Promise<TResult> => {
-    let companyQueues = queuesByDb.get(db);
-    if (!companyQueues) {
-      companyQueues = new Map();
-      queuesByDb.set(db, companyQueues);
-    }
-    let queue = companyQueues.get(companyId);
-    if (!queue) {
-      queue = { inFlight: false, pending: [] };
-      companyQueues.set(companyId, queue);
-    }
-    return new Promise<TResult>((resolve, reject) => {
-      queue.pending.push({ item, resolve, reject });
-      if (!queue.inFlight) {
-        void drain(db, companyId, companyQueues, queue);
-      }
-    });
-  };
-}
 
 export interface ChannelPostBatchDeps {
   ensureChannel: (
@@ -159,16 +94,58 @@ export interface CoalescedChannelPostResult {
   created: boolean;
 }
 
-function collectChannelAndAncestorPaths(paths: string[]): string[] {
-  const all = new Set<string>();
-  for (const path of paths) {
-    all.add(path);
-    const parts = path.split("/");
-    for (let i = 1; i < parts.length; i += 1) {
-      all.add(parts.slice(0, i).join("/"));
-    }
+interface PrevalidatedPostItem {
+  entry: PendingEntry<CoalescedChannelPostInput, CoalescedChannelPostResult>;
+  existingChannel: typeof channels.$inferSelect | null;
+  explicitProjectId: string | null | undefined;
+  assigneeAgentId: string | null;
+}
+
+async function prevalidateChannelPostItem(
+  tx: DbOrTx,
+  companyId: string,
+  entry: PendingEntry<CoalescedChannelPostInput, CoalescedChannelPostResult>,
+  channelByPath: ReadonlyMap<string, typeof channels.$inferSelect>,
+): Promise<PrevalidatedPostItem> {
+  const { item } = entry;
+  const { existingChannel } = await validateChannelPathWriteFromMap(
+    tx,
+    item.actor,
+    item.channelPath,
+    channelByPath,
+  );
+
+  let explicitProjectId: string | null | undefined = undefined;
+  if (item.projectIdInput !== undefined) {
+    explicitProjectId =
+      item.projectIdInput === null
+        ? null
+        : await resolveProjectReference(
+            tx,
+            companyId,
+            item.projectIdInput,
+            item.actor,
+          );
+  } else if (existingChannel?.defaultProjectId) {
+    await assertProjectReadAccess(
+      tx,
+      companyId,
+      existingChannel.defaultProjectId,
+      item.actor,
+    );
   }
-  return Array.from(all);
+
+  const assigneeAgentId = await item.deps.resolveAssigneeAgent(tx, companyId, {
+    assigneeAgentId: item.assigneeAgentIdInput,
+    for: item.forInput,
+  });
+
+  return {
+    entry,
+    existingChannel,
+    explicitProjectId,
+    assigneeAgentId,
+  };
 }
 
 async function runCoalescedChannelPostsBatch(
@@ -184,10 +161,15 @@ async function runCoalescedChannelPostsBatch(
     error: unknown;
   }> = [];
 
+  let resolvedOutcomes: Array<{
+    entry: PendingEntry<CoalescedChannelPostInput, CoalescedChannelPostResult>;
+    result: CoalescedChannelPostResult;
+  }>;
+
   try {
     const activityRedactor = await createActivityDetailsRedactor(db);
 
-    const resolvedOutcomes = await db.transaction(async (tx) => {
+    resolvedOutcomes = await db.transaction(async (tx) => {
       if (entries.length === 1 && entries[0]!.item.originId) {
         const singleItem = entries[0]!.item;
         const originId = singleItem.originId!;
@@ -267,70 +249,12 @@ async function runCoalescedChannelPostsBatch(
         channelByPath.set(row.path, row);
       }
 
-      const prevalidated: Array<{
-        entry: PendingEntry<CoalescedChannelPostInput, CoalescedChannelPostResult>;
-        existingChannel: typeof channels.$inferSelect | null;
-        explicitProjectId: string | null | undefined;
-        assigneeAgentId: string | null;
-      }> = [];
-
+      const prevalidated: PrevalidatedPostItem[] = [];
       for (const entry of entries) {
-        const { item } = entry;
         try {
-          enforceHeadlessScopes(item.actor, { channelPath: item.channelPath });
-          const parts = item.channelPath.split("/");
-          for (let i = 1; i < parts.length; i += 1) {
-            const anc = channelByPath.get(parts.slice(0, i).join("/"));
-            if (anc && anc.archivedAt === null && anc.visibility === "private") {
-              await assertChannelAccess(tx, anc, item.actor);
-            }
-          }
-
-          const existing = channelByPath.get(item.channelPath) ?? null;
-          if (existing) {
-            if (existing.archivedAt !== null) {
-              throw notFound(`Channel '${item.channelPath}' not found`);
-            }
-            if (existing.visibility === "private") {
-              await assertChannelAccess(tx, existing, item.actor);
-            }
-          }
-
-          let explicitProjectId: string | null | undefined = undefined;
-          if (item.projectIdInput !== undefined) {
-            explicitProjectId =
-              item.projectIdInput === null
-                ? null
-                : await resolveProjectReference(
-                    tx,
-                    companyId,
-                    item.projectIdInput,
-                    item.actor,
-                  );
-          } else if (existing?.defaultProjectId) {
-            await assertProjectReadAccess(
-              tx,
-              companyId,
-              existing.defaultProjectId,
-              item.actor,
-            );
-          }
-
-          const assigneeAgentId = await item.deps.resolveAssigneeAgent(
-            tx,
-            companyId,
-            {
-              assigneeAgentId: item.assigneeAgentIdInput,
-              for: item.forInput,
-            },
+          prevalidated.push(
+            await prevalidateChannelPostItem(tx, companyId, entry, channelByPath),
           );
-
-          prevalidated.push({
-            entry,
-            existingChannel: existing,
-            explicitProjectId,
-            assigneeAgentId,
-          });
         } catch (err) {
           rejectedEntries.push({ entry, error: err });
         }
@@ -434,13 +358,14 @@ async function runCoalescedChannelPostsBatch(
         }
       }
 
-      const now = new Date();
+      const itemTimestamps = allocateMonotonicTimestamps(db, companyId, activeItems.length);
+      const batchTouchTime = itemTimestamps[itemTimestamps.length - 1]!;
       const nextCounterExpr = buildNextIssueCounterSql(companyId, activeItems.length);
       const [companyRow] = await tx
         .update(companies)
         .set({
           issueCounter: nextCounterExpr,
-          updatedAt: now,
+          updatedAt: batchTouchTime,
         })
         .where(eq(companies.id, companyId))
         .returning({
@@ -459,6 +384,7 @@ async function runCoalescedChannelPostsBatch(
         const issueNumber = firstIssueNumber + idx;
         const identifier = `${companyRow!.issuePrefix}-${issueNumber}`;
         const newIssueId = randomUUID();
+        const createdAt = itemTimestamps[idx]!;
         const scope: IssueScope = item.board ? "board" : "channel";
         const issueVisibility: "open" | "private" =
           active.channel.visibility === "private" ||
@@ -475,6 +401,7 @@ async function runCoalescedChannelPostsBatch(
           newIssueId,
           issueNumber,
           identifier,
+          createdAt,
           scope,
           issueVisibility,
           privacyRootIssueId,
@@ -510,8 +437,8 @@ async function runCoalescedChannelPostsBatch(
             originKind: "manual" as const,
             originId: item.originId ?? null,
             originFingerprint: item.requestHash ?? "default",
-            createdAt: now,
-            updatedAt: now,
+            createdAt: pi.createdAt,
+            updatedAt: pi.createdAt,
           };
         }),
       );
@@ -519,7 +446,7 @@ async function runCoalescedChannelPostsBatch(
       await touchChannelsLastActivity(
         tx,
         preparedIssues.map((pi) => pi.channel.id),
-        now,
+        batchTouchTime,
       );
 
       const allTagNames = Array.from(
@@ -675,25 +602,12 @@ async function runCoalescedChannelPostsBatch(
           resultSchemaRef: item.resolvedResultSchemaRef,
           blockedByIssueIds: [],
           cursor: lastCursor,
-          createdAt: now,
-          updatedAt: now,
+          createdAt: pi.createdAt,
+          updatedAt: pi.createdAt,
         });
         return { entry: pi.entry, result: { issue: view, created: true } };
       });
     });
-
-    for (const rej of rejectedEntries) {
-      rej.entry.reject(rej.error);
-    }
-    for (const pub of publications) {
-      publishActivity(pub);
-    }
-    for (const evt of committedEvents) {
-      publishCommittedBoardEvent(evt);
-    }
-    for (const outcome of resolvedOutcomes) {
-      outcome.entry.resolve(outcome.result);
-    }
   } catch (err) {
     if (allowFallback && entries.length > 1) {
       for (const single of entries) {
@@ -704,10 +618,26 @@ async function runCoalescedChannelPostsBatch(
     for (const rej of rejectedEntries) {
       rej.entry.reject(rej.error);
     }
-    const unsettled = new Set(entries.filter((e) => !rejectedEntries.some((r) => r.entry === e)));
+    const unsettled = new Set(
+      entries.filter((e) => !rejectedEntries.some((r) => r.entry === e)),
+    );
     for (const entry of unsettled) {
       entry.reject(err);
     }
+    return;
+  }
+
+  for (const rej of rejectedEntries) {
+    rej.entry.reject(rej.error);
+  }
+  forEachPostCommitSafely(publications, publishActivity, (pub, err) => {
+    logger.warn({ err, companyId: pub.companyId }, "post-commit activity listener failed");
+  });
+  forEachPostCommitSafely(committedEvents, publishCommittedBoardEvent, (evt, err) => {
+    logger.warn({ err, companyId: evt.companyId, seq: evt.seq }, "post-commit board event listener failed");
+  });
+  for (const outcome of resolvedOutcomes) {
+    outcome.entry.resolve(outcome.result);
   }
 }
 
@@ -730,291 +660,3 @@ export function executeImmediateChannelPost(
     );
   });
 }
-
-export interface CoalescedCommentInput {
-  actor: HeadlessActorContext;
-  targetIssue: {
-    id: string;
-    identifier: string | null;
-    companyId: string;
-    channelId: string | null;
-    kvLabels: Record<string, string> | null;
-  };
-  channelPath: string | null;
-  authorUserId: string | null;
-  bodyText: string;
-  mergedKvLabels: Record<string, string>;
-  validatedBlocks: SchemaBlock[];
-  internal: boolean;
-}
-
-export interface CoalescedCommentResult {
-  comment: CommentView;
-  created: boolean;
-}
-
-async function runCoalescedCommentsBatch(
-  db: Db,
-  companyId: string,
-  entries: Array<PendingEntry<CoalescedCommentInput, CoalescedCommentResult>>,
-  allowFallback: boolean,
-): Promise<void> {
-  const publications: ActivityPublication[] = [];
-  const committedEvents: BoardEventView[] = [];
-  const rejectedEntries: Array<{
-    entry: PendingEntry<CoalescedCommentInput, CoalescedCommentResult>;
-    error: unknown;
-  }> = [];
-
-  try {
-    const activityRedactor = await createActivityDetailsRedactor(db);
-
-    const outcomes = await db.transaction(async (tx) => {
-      const now = new Date();
-      const distinctIssueIds = Array.from(
-        new Set(entries.map((e) => e.item.targetIssue.id)),
-      ).sort();
-
-      const currentKvByIssueId = new Map<string, Record<string, string>>();
-      if (distinctIssueIds.length === 1) {
-        const updatedIssues = await tx
-          .update(issues)
-          .set({ updatedAt: now })
-          .where(
-            and(
-              eq(issues.companyId, companyId),
-              eq(issues.id, distinctIssueIds[0]!),
-            ),
-          )
-          .returning({ id: issues.id, kvLabels: issues.kvLabels });
-        for (const row of updatedIssues) {
-          currentKvByIssueId.set(
-            row.id,
-            (row.kvLabels ?? {}) as Record<string, string>,
-          );
-        }
-      } else {
-        const lockedIssues = await tx
-          .select({ id: issues.id, kvLabels: issues.kvLabels })
-          .from(issues)
-          .where(
-            and(
-              eq(issues.companyId, companyId),
-              inArray(issues.id, distinctIssueIds),
-            ),
-          )
-          .orderBy(asc(issues.id))
-          .for("no key update");
-        for (const row of lockedIssues) {
-          currentKvByIssueId.set(
-            row.id,
-            (row.kvLabels ?? {}) as Record<string, string>,
-          );
-        }
-        if (lockedIssues.length > 0) {
-          await tx
-            .update(issues)
-            .set({ updatedAt: now })
-            .where(
-              and(
-                eq(issues.companyId, companyId),
-                inArray(
-                  issues.id,
-                  lockedIssues.map((r) => r.id),
-                ),
-              ),
-            );
-        }
-      }
-
-      const activeEntries: Array<
-        PendingEntry<CoalescedCommentInput, CoalescedCommentResult>
-      > = [];
-      for (const entry of entries) {
-        if (!currentKvByIssueId.has(entry.item.targetIssue.id)) {
-          rejectedEntries.push({ entry, error: notFound("Issue not found") });
-        } else {
-          activeEntries.push(entry);
-        }
-      }
-
-      if (activeEntries.length === 0) {
-        return [];
-      }
-
-      const activeIssueIds = Array.from(
-        new Set(activeEntries.map((e) => e.item.targetIssue.id)),
-      );
-      const tagsByIssueId = new Map<string, string[]>();
-      const tagRows = await tx
-        .select({ issueId: issueLabels.issueId, name: labels.name })
-        .from(issueLabels)
-        .innerJoin(labels, eq(issueLabels.labelId, labels.id))
-        .where(
-          and(
-            eq(issueLabels.companyId, companyId),
-            inArray(issueLabels.issueId, activeIssueIds),
-          ),
-        )
-        .orderBy(asc(labels.name));
-      for (const r of tagRows) {
-        let arr = tagsByIssueId.get(r.issueId);
-        if (!arr) {
-          arr = [];
-          tagsByIssueId.set(r.issueId, arr);
-        }
-        arr.push(r.name);
-      }
-
-      const insertedRows = await tx
-        .insert(issueComments)
-        .values(
-          activeEntries.map(({ item }) => ({
-            companyId,
-            issueId: item.targetIssue.id,
-            authorAgentId: item.actor.agentId,
-            authorUserId: item.authorUserId,
-            authorType: item.actor.agentId ? ("agent" as const) : ("user" as const),
-            actorProfile: item.actor.actorProfile,
-            body: item.bodyText,
-            kvLabels: item.mergedKvLabels,
-            schemaBlocks: item.validatedBlocks,
-            noSync: item.internal,
-            clientRequestId: null,
-            createdAt: now,
-            updatedAt: now,
-          })),
-        )
-        .returning({
-          id: issueComments.id,
-          issueId: issueComments.issueId,
-          body: issueComments.body,
-          authorType: issueComments.authorType,
-          authorUserId: issueComments.authorUserId,
-          authorAgentId: issueComments.authorAgentId,
-          actorProfile: issueComments.actorProfile,
-          kvLabels: issueComments.kvLabels,
-          schemaBlocks: issueComments.schemaBlocks,
-          noSync: issueComments.noSync,
-          createdAt: issueComments.createdAt,
-          xid: sql<string>`pg_current_xact_id()::text`,
-        });
-
-      const firstXid = insertedRows[0]?.xid;
-      if (firstXid) {
-        primeDatabaseWorkTransactionId(tx, firstXid);
-      }
-
-      await touchChannelsLastActivity(
-        tx,
-        activeEntries.map((e) => e.item.targetIssue.channelId),
-        now,
-      );
-
-      const activityInputs: LogActivityInput[] = activeEntries.map(({ item }, idx) => {
-        const inserted = insertedRows[idx]!;
-        const identifier = item.targetIssue.identifier ?? item.targetIssue.id;
-        return {
-          companyId,
-          actorType: item.actor.principalType === "agent" ? "agent" : "user",
-          actorId:
-            item.actor.principalType === "agent"
-              ? item.actor.agentId!
-              : (item.actor.userId ?? "local-board"),
-          agentId: item.actor.agentId,
-          issueId: item.targetIssue.id,
-          responsibleUserIdOverride: item.actor.responsibleUserId,
-          action: "issue.comment_added",
-          entityType: "issue",
-          entityId: item.targetIssue.id,
-          details: {
-            commentId: inserted.id,
-            identifier,
-            internal: item.internal,
-          },
-        };
-      });
-
-      await logActivitiesBatch(tx as unknown as Db, activityInputs, publications, {
-        redactor: activityRedactor,
-      });
-
-      const eventInputs: AppendBoardEventInput[] = activeEntries.map(({ item }, idx) => {
-        const inserted = insertedRows[idx]!;
-        const identifier = item.targetIssue.identifier ?? item.targetIssue.id;
-        return {
-          companyId,
-          type: "comment.posted",
-          channelId: item.targetIssue.channelId,
-          channelPath: item.channelPath,
-          issueId: item.targetIssue.id,
-          identifier,
-          actor: item.actor,
-          payload: {
-            commentId: inserted.id,
-            body: item.bodyText.slice(0, 4000),
-            blocks: item.validatedBlocks,
-            labels: item.mergedKvLabels,
-            kvLabels:
-              currentKvByIssueId.get(item.targetIssue.id) ??
-              item.targetIssue.kvLabels ??
-              {},
-            tagLabels: tagsByIssueId.get(item.targetIssue.id) ?? [],
-            internal: item.internal,
-          },
-        };
-      });
-
-      const appendedEvents = await appendBoardEvents(tx, eventInputs);
-      committedEvents.push(...appendedEvents);
-
-      return activeEntries.map((entry, idx) => {
-        const inserted = insertedRows[idx]!;
-        const evt = appendedEvents[idx]!;
-        const identifier =
-          entry.item.targetIssue.identifier ?? entry.item.targetIssue.id;
-        return {
-          entry,
-          result: {
-            comment: serializeCommentView(inserted, identifier, evt.cursor),
-            created: true,
-          },
-        };
-      });
-    });
-
-    for (const rej of rejectedEntries) {
-      rej.entry.reject(rej.error);
-    }
-    for (const pub of publications) {
-      publishActivity(pub);
-    }
-    for (const evt of committedEvents) {
-      publishCommittedBoardEvent(evt);
-    }
-    for (const outcome of outcomes) {
-      outcome.entry.resolve(outcome.result);
-    }
-  } catch (err) {
-    if (allowFallback && entries.length > 1) {
-      for (const single of entries) {
-        await runCoalescedCommentsBatch(db, companyId, [single], false);
-      }
-      return;
-    }
-    for (const rej of rejectedEntries) {
-      rej.entry.reject(rej.error);
-    }
-    const unsettled = new Set(
-      entries.filter((e) => !rejectedEntries.some((r) => r.entry === e)),
-    );
-    for (const entry of unsettled) {
-      entry.reject(err);
-    }
-  }
-}
-
-export const executeCoalescedHeadlessComment = createAdaptiveCompanyBatcher<
-  CoalescedCommentInput,
-  CoalescedCommentResult
->(runCoalescedCommentsBatch);

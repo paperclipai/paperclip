@@ -99,7 +99,7 @@ import {
   serializeCommentView,
   touchChannelsLastActivity,
 } from "../services/headless-common.js";
-import { executeCoalescedHeadlessComment } from "../services/headless-group-commit.js";
+import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
 import {
   createBatchIssuesPlan,
   mutateIssueKvLabels,

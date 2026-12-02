@@ -63,6 +63,7 @@ import {
   canAccessChannel,
   channelDescendantsCondition,
   channelSubtreeCondition,
+  collectChannelAndAncestorPaths,
   enforceHeadlessScopes,
   getLatestCompanyEventCursor,
   loadHeadlessIssueView,
@@ -70,13 +71,14 @@ import {
   resolveIssueByIdOrIdentifier,
   resolveProjectReference,
   serializeCommentView,
+  validateChannelPathWriteFromMap,
   type DbOrTx,
   type HeadlessActorContext,
 } from "./headless-common.js";
 import {
   executeCoalescedChannelPost,
   executeImmediateChannelPost,
-} from "./headless-group-commit.js";
+} from "./headless-post-group-commit.js";
 import {
   assertSchemaExists,
   formatBlocksAsFencedJson,
@@ -324,55 +326,39 @@ export async function assertChannelPathWritePreconditions(
   const normalized = normalizeChannelPathOrThrow(rawPath, {
     allowSubtreePrefix: false,
   });
-  enforceHeadlessScopes(actor, { channelPath: normalized.path });
-
-  let hasPrivateAncestor = false;
-  const parts = normalized.path.split("/");
-  if (parts.length > 1) {
-    const ancestorPaths: string[] = [];
-    for (let i = 1; i < parts.length; i += 1) {
-      ancestorPaths.push(parts.slice(0, i).join("/"));
-    }
-    const ancestors = await dbOrTx
-      .select()
-      .from(channels)
-      .where(
-        and(
-          eq(channels.companyId, companyId),
-          inArray(channels.path, ancestorPaths),
-          isNull(channels.archivedAt),
-        ),
-      );
-    for (const anc of ancestors) {
-      if (anc.visibility === "private") {
-        await assertChannelAccess(dbOrTx, anc, actor);
-        hasPrivateAncestor = true;
-      }
-    }
-  }
-
-  const [existing] = await dbOrTx
-    .select()
-    .from(channels)
-    .where(and(eq(channels.companyId, companyId), eq(channels.path, normalized.path)))
-    .limit(1);
-  if (existing) {
-    if (existing.archivedAt !== null) {
-      throw notFound(`Channel '${normalized.path}' not found`);
-    }
-    if (existing.visibility === "private") {
-      await assertChannelAccess(dbOrTx, existing, actor);
-    }
-    return {
-      normalizedPath: normalized.path,
-      existingChannel: existing,
-      hasPrivateAncestor,
-    };
-  }
-
+  const lookupPaths = collectChannelAndAncestorPaths([normalized.path]);
+  const rows =
+    lookupPaths.length === 1
+      ? await dbOrTx
+          .select()
+          .from(channels)
+          .where(
+            and(
+              eq(channels.companyId, companyId),
+              eq(channels.path, lookupPaths[0]!),
+            ),
+          )
+          .limit(1)
+      : await dbOrTx
+          .select()
+          .from(channels)
+          .where(
+            and(
+              eq(channels.companyId, companyId),
+              inArray(channels.path, lookupPaths),
+            ),
+          );
+  const channelByPath = new Map(rows.map((row) => [row.path, row]));
+  const { existingChannel, hasPrivateAncestor } =
+    await validateChannelPathWriteFromMap(
+      dbOrTx,
+      actor,
+      normalized.path,
+      channelByPath,
+    );
   return {
     normalizedPath: normalized.path,
-    existingChannel: null,
+    existingChannel,
     hasPrivateAncestor,
   };
 }
