@@ -1,5 +1,8 @@
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
+import { writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
+import { recordExecutionWait } from "../../../services/execution-wait.js";
+import type { ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
 import { notifyExternalConversationSettlement } from "../../../services/external-conversation-settlement-notifications.js";
@@ -17,6 +20,7 @@ import { currentConversationCommentCondition, isConversation, isConversationRese
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
+import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
 import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
@@ -1325,6 +1329,13 @@ export type IssueAdmissionRow = Pick<IssueRow, keyof typeof issueAdmissionFields
 export type IssueWakeContinuationInput = Omit<Parameters<typeof admitExplicitNativeContinuation>[0], "db" | "companyId" | "issueId" | "dryRun" | "onBlocked">;
 export type IssueWakeContinuationResult = NonNullable<Awaited<ReturnType<typeof admitExplicitNativeContinuation>>>;
 
+export class FreshIssueAdmissionRollbackError extends Error {
+  constructor() {
+    super("wake-queue: fresh issue admission aborted after continuation write");
+    this.name = "FreshIssueAdmissionRollbackError";
+  }
+}
+
 export function createPostgresIssueWakeAdmission(db: Db) {
   return async function withIssueAdmission(
     { companyId, issueId, durableChatRequest }: IssueAdmissionTarget,
@@ -1332,6 +1343,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
       lockedIssue: IssueAdmissionRow | null;
       lockIssue: () => Promise<IssueAdmissionRow | null>;
       recovery: WakeRecoveryAdmissionStore<IssueWakeContinuationInput, IssueWakeContinuationResult>;
+      deferBlockedWake: ReturnType<typeof createWakeRecoveryDeferral<ActivityPublication>>;
       reader: WakeAdmissionReader;
       writer: WakeAdmissionWriter;
       fresh: FreshIssueRunStore<HeartbeatRunRow>;
@@ -1348,6 +1360,23 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           return lockedIssue;
         };
         await lockIssue();
+        const deferBlockedWake = createWakeRecoveryDeferral<ActivityPublication>(issueId, Boolean(durableChatRequest), {
+          updateWait({ requestId, agentId, condition, publications }) {
+            return writeDeferredExecutionWait(tx as unknown as Db, {
+              companyId, issueId, agentId, requestId,
+            }, condition, { replace: true, publications });
+          },
+          async insertDeferred(request) {
+            await notifyDeferredExecutionWork(tx, { companyId });
+            await tx.insert(agentWakeupRequests).values({ ...request, companyId, status: DEFERRED_WAKE_STATUS });
+          },
+          async recordWait({ request, condition, nextAction, coalesce }) {
+            await recordExecutionWait(tx as unknown as Db, {
+              issueId, condition, coalesce,
+              request: { ...request, companyId, reason: "execution_reconciliation_required", error: nextAction },
+            });
+          },
+        });
         return evaluate(tx, {
           lockedIssue,
           lockIssue,
@@ -1383,13 +1412,17 @@ export function createPostgresIssueWakeAdmission(db: Db) {
               return admitExplicitNativeContinuation({ ...input, db: tx as unknown as Db, companyId, issueId, dryRun, onBlocked });
             },
           },
+          deferBlockedWake: async input => {
+            if (!lockedIssue) throw new Error("wake-queue: recovery deferral requires a locked issue");
+            return deferBlockedWake(input);
+          },
           reader: createWakeAdmissionReader(tx, companyId),
           writer: createWakeAdmissionWriter(tx, companyId),
           fresh: createFreshIssueRunStore(tx, companyId),
         });
       }));
     } catch (error) {
-      if (isExternalChatWaitAuthorizationContention(error)) return null;
+      if (isExternalChatWaitAuthorizationContention(error) || error instanceof FreshIssueAdmissionRollbackError) return null;
       throw error;
     }
   };
@@ -1681,7 +1714,7 @@ export function createFreshIssueRunStore(
       )).returning();
       return receipt;
     },
-    async readCommentCandidates({ issueId, agentId, handoffRunId, receiptScope, checkExecutionBlocker }) {
+    async readCommentCandidates({ issueId, agentId, handoffRunId, receiptScope, checkExecutionBlocker, conversationResetCommentId }) {
       const [handoff] = handoffRunId ? await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, handoffRunId), eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_reassigned"),
@@ -1703,7 +1736,11 @@ export function createFreshIssueRunStore(
             receiptScope.kind === "exact" ? eq(agentWakeupRequests.id, receiptScope.wakeId) : undefined,
           )).orderBy(asc(agentWakeupRequests.requestedAt))
         : [];
-      const blocked = candidates.length > 0 && checkExecutionBlocker && await getExecutionBlocker(tx, companyId, issueId);
+      const blocked = candidates.length > 0 && checkExecutionBlocker && await (
+        conversationResetCommentId
+          ? getExecutionBlocker(tx, companyId, issueId, { conversationResetCommentId })
+          : getExecutionBlocker(tx, companyId, issueId)
+      );
       return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : candidates };
     },
     readUndeliveredLegacyCommentIds(issueId, agentId, commentIds) {

@@ -35,6 +35,7 @@ import {
 } from "./postgres.js";
 import type { WakeQueuePostgresAdapterDeps } from "./postgres.js";
 import { createReleaseIssueExecution } from "../application/use-cases.js";
+import { createFreshIssueRunAdmission } from "../application/fresh-issue-run.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../services/issue-queued-comment-queue.js";
 
 // Proves the atomicity and company-scope properties the security review
@@ -242,6 +243,43 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
           .resolves.toMatchObject({ handoffAgentId: formerAgentId, candidates: [{ id: wakeId }] });
         expect(blocker).toHaveBeenCalledTimes(1);
 
+        // When a required interrupt receipt owned by the admitting agent cannot
+        // be adopted because an execution blocker is active, fresh admission
+        // must consult the blocker and abort before inserting a wake request or
+        // queued run that would fail claim-time interrupt authority.
+        const interruptWakeId = await seedDeferredWake({ companyId, agentId, issueId });
+        const admitFresh = createFreshIssueRunAdmission(fresh);
+        const commentId = randomUUID();
+        const blockedInterruptRun = await admitFresh({
+          receipt: {
+            agentId, source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+            payload: { issueId, commentId }, requestedByActorType: "user", requestedByActorId: "operator-1",
+            idempotencyKey: `queued-comment-interrupt:${interruptWakeId}`,
+          },
+          issue: { id: issueId, assigneeAgentId: agentId, isConversation: true },
+          executionWaitRequestId: interruptWakeId,
+          queuedCommentInterruptId: interruptWakeId,
+          ownsReconstructionContinuation: false,
+          contextSnapshot: { issueId, wakeCommentId: commentId, wakeCommentIds: [commentId] },
+          resolveSessionIdBefore: async () => null,
+          continuationAttempt: 0,
+          explicitContinuationRunId: null,
+          retryOfRunId: null,
+          reconciledSourceRunId: null,
+          reconciledRestoreRetryCount: null,
+          resolveResponsibleUserId: async () => "operator-1",
+          recordContinuationDelivery: async () => {},
+        });
+        expect(blockedInterruptRun).toBeUndefined();
+        expect(blocker).toHaveBeenCalledTimes(2);
+        expect(blocker).toHaveBeenLastCalledWith(tx, companyId, issueId);
+        const insertedInterruptWakes = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+          .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.idempotencyKey, `queued-comment-interrupt:${interruptWakeId}`)));
+        expect(insertedInterruptWakes).toEqual([]);
+        const insertedQueuedRuns = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued")));
+        expect(insertedQueuedRuns).toEqual([]);
+
         const select = vi.spyOn(tx, "select");
         try {
           expect(await executionBlocker.getExecutionBlocker(tx as unknown as Db, companyId, issueId, {
@@ -311,6 +349,62 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
       });
       return { kind: "skipped" };
     });
+  });
+
+  it("saves the blocked comment receipt inside admission and rolls it back when admission fails", async () => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent({ companyId });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: agentId });
+    const authorUserId = randomUUID();
+    const [comment] = await db.insert(issueComments).values({
+      companyId, issueId, authorType: "user", authorUserId, body: "Please continue.",
+    }).returning();
+    const condition = { recoveryActionId: randomUUID(), reason: "execution_recovery", message: "Waiting for recovery." };
+    const failure = new Error("Admission failed before commit");
+
+    await expect(createPostgresIssueWakeAdmission(db)({ companyId, issueId }, async (tx, { deferBlockedWake }) => {
+      await expect(deferBlockedWake({
+        commentId: comment.id, contextSnapshot: { issueId }, condition,
+        coalesce: false, publications: [], nextAction: "Inspect the stopped run.",
+        request: { agentId, source: "automation", triggerDetail: "system", reason: "issue_commented",
+          payload: { issueId, commentId: comment.id }, requestedByActorType: "user",
+          requestedByActorId: authorUserId, idempotencyKey: null },
+      })).resolves.toEqual({ kind: "deferred", admitted: true });
+      const [receipt] = await tx.select().from(agentWakeupRequests);
+      expect(receipt).toMatchObject({ companyId, agentId, status: "deferred_issue_execution", runId: null,
+        payload: { issueId, commentId: comment.id, executionWait: condition,
+          _paperclipWakeContext: { wakeCommentIds: [comment.id] } } });
+      throw failure;
+    })).rejects.toBe(failure);
+    expect(await db.select().from(agentWakeupRequests)).toEqual([]);
+  });
+
+  it.each(["issue", "agent", "missing"])("ignores a recovery retry with a %s receipt mismatch", async mismatch => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent({ companyId });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: agentId });
+    const receipt = {
+      companyId,
+      issueId: mismatch === "issue" ? await seedIssue({ companyId }) : issueId,
+      agentId: mismatch === "agent" ? await seedAgent({ companyId, name: "Other agent" }) : agentId,
+    };
+    const requestId = await seedDeferredWake(receipt);
+    const [before] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, requestId));
+
+    await createPostgresIssueWakeAdmission(db)({ companyId, issueId }, async (_tx, { deferBlockedWake }) => {
+      const publications: Parameters<typeof deferBlockedWake>[0]["publications"] = [];
+      const outcome = await deferBlockedWake({
+        existingRequestId: mismatch === "missing" ? randomUUID() : requestId, contextSnapshot: {}, coalesce: false, publications,
+        condition: { recoveryActionId: null, reason: "execution_recovery", message: "Waiting." }, nextAction: "Wait.",
+        request: { agentId, source: "automation", triggerDetail: "system", reason: "issue_commented",
+          payload: null, requestedByActorType: "user", requestedByActorId: null, idempotencyKey: null },
+      });
+      expect(outcome).toEqual({ kind: "deferred" });
+      expect(publications).toEqual([]);
+      return outcome;
+    });
+    expect(await db.select().from(agentWakeupRequests)).toEqual([before]);
+    expect(await db.select().from(activityLog)).toEqual([]);
   });
 
   it("checks conversation reset eligibility using the row refreshed under the admission lock", async () => {

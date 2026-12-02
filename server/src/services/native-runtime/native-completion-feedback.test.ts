@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, approvals, companies, createDb, documentRevisions, executionWorkspaces, executionWorkspaceRepositories, heartbeatRuns, issueExecutionDecisions, issues, issueApprovals, issueThreadInteractions, issueTreeHolds, issueDocuments, issueWorkProducts } from "@paperclipai/db";
+import { activityLog, agents, approvals, companies, companySchemas, createDb, documentRevisions, executionWorkspaces, executionWorkspaceRepositories, heartbeatRunEvents, heartbeatRuns, issueComments, issueExecutionDecisions, issues, issueApprovals, issueThreadInteractions, issueTreeHolds, issueDocuments, issueWorkProducts } from "@paperclipai/db";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import type { PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
 import { documentService } from "../documents.js";
@@ -12,7 +12,9 @@ import { nativePullRequestCompletionReferences, verifyNativePullRequestCompletio
 import { workProductService } from "../work-products.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
 import { executionStageApprovedByRun } from "./native-run-finalizer.js";
+import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { buildLowTrustSourceTrust, buildPromotedSourceTrust } from "../source-trust.js";
 
 const done: PrpStructuredRunResult = {
   schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Document saved.",
@@ -640,5 +642,273 @@ describe("native final-response feedback", () => {
     });
     expect(feedback).toBe("Blocker report accepted. Explain why work cannot continue, name the blocker owner and give the unblock action in your final response; do not describe the task as completed.");
     expect(feedback).not.toContain("Describe the completed work");
+  });
+
+  it("gates completion on resultSchemaRef across summary, report_progress, description, agentMessage, and persisted final comments", async () => {
+    const value = await fixture();
+    await db.insert(companySchemas).values({
+      companyId: value.companyId,
+      name: "deploy-summary",
+      version: 1,
+      description: "Deployment outcome",
+      jsonSchema: {
+        type: "object",
+        required: ["environment", "healthy"],
+        additionalProperties: false,
+        properties: {
+          environment: { type: "string", minLength: 1 },
+          healthy: { type: "boolean" },
+        },
+      },
+    });
+    await db
+      .update(issues)
+      .set({ resultSchemaRef: "deploy-summary@1" })
+      .where(eq(issues.id, value.issueId));
+
+    // 1. Missing matching block fails with actionable instructions naming deploy-summary@1
+    await expect(nativeCompletionFeedback(db, value.runId, done)).rejects.toThrow(
+      /deploy-summary@1[\s\S]*report_progress/,
+    );
+
+    // 2. Quarantined low-trust comment, prior-run comment, or requester example in description
+    //    cannot satisfy resultSchemaRef even after updatedAt advances on checkout
+    await db
+      .update(issues)
+      .set({
+        description:
+          'Format example:\n```json schema=deploy-summary@1\n{"environment":"staging","healthy":true}\n```',
+        updatedAt: new Date(Date.now() + 60_000),
+      })
+      .where(eq(issues.id, value.issueId));
+    await expect(nativeCompletionFeedback(db, value.runId, done)).rejects.toThrow(
+      /deploy-summary@1[\s\S]*report_progress/,
+    );
+    // A no-op PATCH that logs top-level details.description without details.changes.description is still rejected
+    await db.insert(activityLog).values({
+      companyId: value.companyId,
+      actorType: "agent",
+      actorId: value.agentId,
+      agentId: value.agentId,
+      runId: value.runId,
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: value.issueId,
+      details: { description: "unchanged prompt", changes: {} },
+    });
+    await expect(nativeCompletionFeedback(db, value.runId, done)).rejects.toThrow(
+      /deploy-summary@1[\s\S]*report_progress/,
+    );
+    // When this run records a real details.changes.description edit (even alongside >20 other updates), it counts
+    await db.insert(activityLog).values([
+      {
+        companyId: value.companyId,
+        actorType: "agent",
+        actorId: value.agentId,
+        agentId: value.agentId,
+        runId: value.runId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: value.issueId,
+        details: {
+          description: "updated by run",
+          changes: { description: { from: null, to: "updated by run", updated: true } },
+        },
+      },
+      ...Array.from({ length: 25 }, (_, idx) => ({
+        companyId: value.companyId,
+        actorType: "agent" as const,
+        actorId: value.agentId,
+        agentId: value.agentId,
+        runId: value.runId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: value.issueId,
+        details: { priority: idx % 2 === 0 ? "high" : "medium", changes: { priority: { from: "low", to: "high" } } },
+      })),
+    ]);
+    await expect(nativeCompletionFeedback(db, value.runId, done)).resolves.toContain(
+      "Completion report accepted",
+    );
+    await db.delete(activityLog).where(eq(activityLog.entityId, value.issueId));
+    await db.update(issues).set({ description: null }).where(eq(issues.id, value.issueId));
+
+    const priorRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: priorRunId,
+      companyId: value.companyId,
+      agentId: value.agentId,
+      nativeIssueId: value.issueId,
+      status: "succeeded",
+      runtimeMode: "native",
+    });
+    const [priorRunComment] = await db
+      .insert(issueComments)
+      .values({
+        companyId: value.companyId,
+        issueId: value.issueId,
+        authorAgentId: value.agentId,
+        createdByRunId: priorRunId,
+        body: '```json schema=deploy-summary@1\n{"environment":"staging","healthy":true}\n```',
+      })
+      .returning();
+    await expect(nativeCompletionFeedback(db, value.runId, done)).rejects.toThrow(
+      /produced by this run/,
+    );
+    await db.delete(issueComments).where(eq(issueComments.id, priorRunComment.id));
+
+    const [quarantinedComment] = await db
+      .insert(issueComments)
+      .values({
+        companyId: value.companyId,
+        issueId: value.issueId,
+        body: '```json schema=deploy-summary@1\n{"environment":"staging","healthy":true}\n```',
+        schemaBlocks: [
+          {
+            schema: "deploy-summary",
+            version: 1,
+            data: { environment: "staging", healthy: true },
+          },
+        ],
+        sourceTrust: buildLowTrustSourceTrust({ issueId: value.issueId }),
+      })
+      .returning();
+    await expect(nativeCompletionFeedback(db, value.runId, done)).rejects.toThrow(
+      /produced by this run/,
+    );
+    await db
+      .update(issueComments)
+      .set({
+        sourceTrust: buildPromotedSourceTrust({
+          sourceIssueId: value.issueId,
+          sourceArtifactKind: "comment",
+          sourceArtifactId: quarantinedComment.id,
+          promotedByActorType: "user",
+          promotedByActorId: "operator",
+        }),
+      })
+      .where(eq(issueComments.id, quarantinedComment.id));
+    await expect(nativeCompletionFeedback(db, value.runId, done)).resolves.toContain(
+      "Completion report accepted",
+    );
+    await db.delete(issueComments).where(eq(issueComments.id, quarantinedComment.id));
+
+    // 2b. Candidate block with schema validation error names the validation failure
+    await expect(
+      nativeCompletionFeedback(db, value.runId, {
+        ...done,
+        summary: '```json schema=deploy-summary@1\n{"environment":"staging","healthy":"yes"}\n```',
+      }),
+    ).rejects.toThrow(/deploy-summary@1[\s\S]*healthy/);
+
+    // 3. Valid fenced block in result.summary passes pre-comment completion check
+    await expect(
+      nativeCompletionFeedback(db, value.runId, {
+        ...done,
+        summary: 'Deployed cleanly.\n```json schema=deploy-summary@1\n{"environment":"staging","healthy":true}\n```',
+      }),
+    ).resolves.toContain("Completion report accepted");
+
+    // 4. Persisting final reply comment extracts valid fenced schema block onto issueComments.schemaBlocks
+    //    so authoritativeDone: true under lockSources: true sees it on issue_comments even with plain result.summary
+    const [replyComment] = await db
+      .insert(issueComments)
+      .values({
+        companyId: value.companyId,
+        issueId: value.issueId,
+        authorAgentId: value.agentId,
+        createdByRunId: value.runId,
+        body: [
+          "Deployment finished.",
+          "```json",
+          "{not-valid-json-ignored-without-failing}",
+          "```",
+          "```json schema=deploy-summary@1",
+          '{"environment":"production","healthy":true}',
+          "```",
+        ].join("\n"),
+      })
+      .returning();
+    const schemaCache = new Map<string, Record<string, unknown> | null>();
+    const persisted = await persistValidFencedSchemaBlocksOnComment(
+      db,
+      value.companyId,
+      replyComment.id,
+      replyComment.body,
+      { schemaCache },
+    );
+    expect(persisted).toEqual([
+      {
+        schema: "deploy-summary",
+        version: 1,
+        data: { environment: "production", healthy: true },
+      },
+    ]);
+    expect(schemaCache.has("deploy-summary@1")).toBe(true);
+    // Second pass with unchanged existingSchemaBlocks reuses cache and performs zero DB writes
+    const noWriteDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "update" || prop === "select") {
+          throw new Error(`unexpected ${String(prop)} query when schemaBlocks are unchanged`);
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    await expect(
+      persistValidFencedSchemaBlocksOnComment(
+        noWriteDb,
+        value.companyId,
+        replyComment.id,
+        replyComment.body,
+        { existingSchemaBlocks: persisted, schemaCache },
+      ),
+    ).resolves.toEqual(persisted);
+    await expect(
+      db.transaction((tx) =>
+        validateNativeDeliverableEvidence(
+          tx as unknown as typeof db,
+          {
+            companyId: value.companyId,
+            issueId: value.issueId,
+            runId: value.runId,
+            objective: "Deploy service",
+            semanticToolReceipts: {},
+            lockSources: true,
+            authoritativeDone: true,
+          },
+          done,
+        ),
+      ),
+    ).resolves.toBeUndefined();
+
+    // 5. Built-in test-report@1 satisfied via completed agentMessage run event before comment insertion
+    const eventValue = await fixture(value.companyId);
+    await db
+      .update(issues)
+      .set({ resultSchemaRef: "test-report@1" })
+      .where(eq(issues.id, eventValue.issueId));
+    await expect(nativeCompletionFeedback(db, eventValue.runId, done)).rejects.toThrow(
+      /test-report@1/,
+    );
+    await db.insert(heartbeatRunEvents).values({
+      companyId: eventValue.companyId,
+      runId: eventValue.runId,
+      agentId: eventValue.agentId,
+      seq: 1,
+      eventType: "item.completed",
+      stream: "stdout",
+      level: "info",
+      payload: {
+        prpEvent: {
+          payload: {
+            kind: "agentMessage",
+            text: 'Tests passed:\n```json schema=test-report@1\n{"passed":true,"total":8,"failed":0}\n```',
+          },
+        },
+      },
+    });
+    await expect(nativeCompletionFeedback(db, eventValue.runId, done)).resolves.toContain(
+      "Completion report accepted",
+    );
   });
 });

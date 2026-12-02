@@ -27,6 +27,7 @@ import {
   ANALYTICS_MASK_TEXT_SELECTOR,
   ANALYTICS_NO_CAPTURE_CLASS,
   maskReplayAttribute,
+  maskReplayText,
   redactAnalyticsUrl,
 } from "./privacy";
 
@@ -34,7 +35,11 @@ import {
 export interface ProductAnalyticsClient {
   init(token: string, config: PostHogInitOptions): unknown;
   register(properties: Record<string, unknown>): void;
-  identify(distinctId: string, personProperties?: Record<string, unknown>): void;
+  identify(
+    distinctId: string,
+    personProperties?: Record<string, unknown>,
+    personPropertiesSetOnce?: Record<string, unknown>,
+  ): void;
   group(groupType: string, groupKey: string): void;
   reset(): void;
   capture?(event: string, properties?: Record<string, unknown>, options?: { timestamp?: Date }): unknown;
@@ -69,6 +74,7 @@ export type PostHogInitOptions = {
   session_recording: {
     maskAllInputs: boolean;
     maskTextSelector: string;
+    maskTextFn: (text: string, element?: HTMLElement | null) => string;
     maskAttributeFn: (name: string, value: string, element?: Element | null) => string;
     blockClass: string;
   };
@@ -178,6 +184,8 @@ export function buildPostHogInitOptions(
       // Text shows; only marked customer content and secrets mask (privacy.ts).
       maskAllInputs: true,
       maskTextSelector: ANALYTICS_MASK_TEXT_SELECTOR,
+      // Shows work content only when the company holds no Google or Slack data.
+      maskTextFn: maskReplayText,
       // Attributes too (title, aria-label, alt, src, ...): deny by default.
       maskAttributeFn: maskReplayAttribute,
       blockClass: ANALYTICS_NO_CAPTURE_CLASS,
@@ -197,10 +205,32 @@ export function buildPostHogInitOptions(
   };
 }
 
-function superProperties(config: BrowserAnalyticsConfig) {
+type BrowserAnalyticsConfigCompat = BrowserAnalyticsConfig & {
+  onboardingVariant?: string;
+};
+
+function resolvedOnboardingVariant(config: BrowserAnalyticsConfigCompat): string | undefined {
+  const raw = config.onboardingVariant?.trim();
+  return raw || undefined;
+}
+
+function superProperties(config: BrowserAnalyticsConfigCompat) {
+  const onboardingVariant = resolvedOnboardingVariant(config);
   return {
     deployment_source: "cloud",
     environment: config.environment,
+    ...(typeof config.cloudTrialInferenceEnabled === "boolean"
+      ? {
+          cloud_trial_inference_enabled: config.cloudTrialInferenceEnabled,
+          "$feature/cloud-trial-inference": config.cloudTrialInferenceEnabled ? "treatment" : "control",
+        }
+      : {}),
+    ...(onboardingVariant
+      ? {
+          onboarding_variant: onboardingVariant,
+          "$feature/onboarding-flow": onboardingVariant,
+        }
+      : {}),
   };
 }
 
@@ -208,9 +238,7 @@ type State = {
   config: BrowserAnalyticsConfig;
   client: ProductAnalyticsClient | null;
   cancelSchedule: (() => void) | null;
-  pendingClient: ProductAnalyticsClient | null;
   loading: boolean;
-  optedOut: boolean;
   queued: QueuedProductEvent[];
 };
 
@@ -225,15 +253,38 @@ const MAX_QUEUED_PRODUCT_EVENTS = 50;
 let state: State | null = null;
 let wantedUser: ProductAnalyticsUser | null = null;
 let identifiedUserId: string | null = null;
+let preStartQueued: QueuedProductEvent[] = [];
 
-function applyIdentity(client: ProductAnalyticsClient, config: BrowserAnalyticsConfig) {
+function createAnalyticsState(config: BrowserAnalyticsConfig): State {
+  return {
+    config,
+    client: null,
+    cancelSchedule: null,
+    loading: false,
+    queued: [],
+  };
+}
+
+function applyIdentity(client: ProductAnalyticsClient, config: BrowserAnalyticsConfigCompat) {
   const user = wantedUser;
   if (user) {
     if (identifiedUserId === user.id) return;
     const personProperties: Record<string, string> = {};
     if (user.email) personProperties.email = user.email;
     if (user.name) personProperties.name = user.name;
-    client.identify(user.id, personProperties);
+    const personPropertiesSetOnce: Record<string, string> = {};
+    if (typeof config.cloudTrialInferenceEnabled === "boolean") {
+      personPropertiesSetOnce.cloud_trial_inference_cohort = config.cloudTrialInferenceEnabled ? "treatment" : "control";
+    }
+    const onboardingVariant = resolvedOnboardingVariant(config);
+    if (onboardingVariant) {
+      personPropertiesSetOnce.initial_onboarding_variant = onboardingVariant;
+    }
+    if (Object.keys(personPropertiesSetOnce).length > 0) {
+      client.identify(user.id, personProperties, personPropertiesSetOnce);
+    } else {
+      client.identify(user.id, personProperties);
+    }
     client.group(WORKSPACE_GROUP_TYPE, config.stackId);
     identifiedUserId = user.id;
     return;
@@ -251,9 +302,12 @@ function sendProductEvent(client: ProductAnalyticsClient, queued: QueuedProductE
 }
 
 export function captureProductAnalyticsEvent(event: string, properties: Record<string, string> = {}): void {
-  const current = state;
-  if (!current || current.optedOut) return;
   const queued = { event, properties: { ...properties }, timestamp: new Date() };
+  const current = state;
+  if (!current) {
+    if (preStartQueued.length < MAX_QUEUED_PRODUCT_EVENTS) preStartQueued.push(queued);
+    return;
+  }
   if (current.client) {
     sendProductEvent(current.client, queued);
     return;
@@ -261,14 +315,15 @@ export function captureProductAnalyticsEvent(event: string, properties: Record<s
   if (current.queued.length < MAX_QUEUED_PRODUCT_EVENTS) current.queued.push(queued);
 }
 
-function optOut(client: ProductAnalyticsClient) {
-  client.opt_out_capturing?.();
-  client.stopSessionRecording?.();
-}
-
 function optIn(client: ProductAnalyticsClient, config: BrowserAnalyticsConfig) {
   client.opt_in_capturing?.();
   if (config.replayEnabled) client.startSessionRecording?.();
+}
+
+function flushQueuedProductEvents(current: State, client: ProductAnalyticsClient) {
+  const queued = current.queued;
+  current.queued = [];
+  for (const event of queued) sendProductEvent(client, event);
 }
 
 function initialize(current: State, client: ProductAnalyticsClient) {
@@ -278,9 +333,7 @@ function initialize(current: State, client: ProductAnalyticsClient) {
   client.register(superProperties(config));
   current.client = client;
   applyIdentity(client, config);
-  const queued = current.queued;
-  current.queued = [];
-  for (const event of queued) sendProductEvent(client, event);
+  flushQueuedProductEvents(current, client);
 }
 
 /**
@@ -292,27 +345,12 @@ export function startProductAnalytics(
   config: BrowserAnalyticsConfig,
   options: ProductAnalyticsOptions,
 ): void {
-  if (state) {
-    if (!state.optedOut) return;
-    state.optedOut = false;
-    if (state.client) {
-      optIn(state.client, state.config);
-    } else if (state.pendingClient) {
-      const client = state.pendingClient;
-      state.pendingClient = null;
-      initialize(state, client);
-    }
-    return;
+  if (state) return;
+  const current = createAnalyticsState(config);
+  if (preStartQueued.length > 0) {
+    current.queued.push(...preStartQueued.slice(0, MAX_QUEUED_PRODUCT_EVENTS));
+    preStartQueued = [];
   }
-  const current: State = {
-    config,
-    client: null,
-    pendingClient: null,
-    cancelSchedule: null,
-    loading: false,
-    optedOut: false,
-    queued: [],
-  };
   state = current;
   const load = options.load ?? loadPostHog;
   current.cancelSchedule = options.schedule(() => {
@@ -322,11 +360,10 @@ export function startProductAnalytics(
     cancel?.();
     if (state !== current || current.loading) return;
     current.loading = true;
-    load(config)
+    load(current.config)
       .then((client) => {
         if (state !== current) return;
-        if (current.optedOut) current.pendingClient = client;
-        else initialize(current, client);
+        initialize(current, client);
       })
       .catch(() => {
         // Analytics must never break the board. A failed script load leaves it
@@ -336,9 +373,25 @@ export function startProductAnalytics(
   });
 }
 
+/**
+ * Record the page again from a fresh snapshot. rrweb decides masking when it
+ * records a node, so text recorded masked stays masked until it re-renders.
+ * `ReplayWorkContentVisibility` calls this when work content becomes visible.
+ * It does nothing when replay is off or not loaded yet.
+ */
+export function refreshSessionReplay(): void {
+  const current = state;
+  if (!current?.client || !current.config.replayEnabled) return;
+  current.client.stopSessionRecording?.();
+  current.client.startSessionRecording?.();
+}
+
 /** Set (or clear, on sign-out) the signed-in user. Safe to call before posthog-js loads. */
 export function setProductAnalyticsUser(user: ProductAnalyticsUser | null): void {
-  if (wantedUser && wantedUser.id !== user?.id && state) state.queued = [];
+  if (wantedUser && wantedUser.id !== user?.id) {
+    preStartQueued = [];
+    if (state) state.queued = [];
+  }
   wantedUser = user;
   if (state?.client) applyIdentity(state.client, state.config);
 }
@@ -358,40 +411,9 @@ export function resetProductAnalyticsIdentity(): void {
  * through `setProductAnalyticsUser(null)`.
  */
 export function cancelPendingProductAnalytics(): void {
-  if (!state || state.client || state.pendingClient || state.loading) return;
+  if (!state || state.client || state.loading) return;
   state.cancelSchedule?.();
   state = null;
-}
-
-function stopProductAnalytics(): void {
-  if (!state) return;
-  if (!state.client && !state.pendingClient && !state.loading) {
-    state.cancelSchedule?.();
-    state = null;
-    return;
-  }
-  state.optedOut = true;
-  state.queued = [];
-  if (state.client) optOut(state.client);
-}
-
-export function syncProductAnalytics(
-  config: BrowserAnalyticsConfig,
-  consent: "granted" | "denied" | "ask",
-  options: ProductAnalyticsOptions & { immediate?: boolean },
-): () => void {
-  if (consent !== "granted") {
-    stopProductAnalytics();
-    return () => undefined;
-  }
-  const schedule: ProductAnalyticsOptions["schedule"] = options.immediate
-    ? (start) => {
-        start();
-        return () => undefined;
-      }
-    : options.schedule;
-  startProductAnalytics(config, { ...options, schedule });
-  return cancelPendingProductAnalytics;
 }
 
 export function resetProductAnalyticsForTest(): void {
@@ -399,4 +421,5 @@ export function resetProductAnalyticsForTest(): void {
   state = null;
   wantedUser = null;
   identifiedUserId = null;
+  preStartQueued = [];
 }

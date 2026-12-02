@@ -48,6 +48,8 @@ security boundary: any command that receives the token can call the GitHub API.
 
 A `git` command that never uses the network does not ask the broker. The launcher reads past the global options, such as `-C` and `-c`, and checks the subcommand against a short list (for example `status`, `diff`, `diff-files`, `write-tree`, `log`, `rev-parse`, `add`, `config`, `branch`, `checkout`). This includes the index comparison and tree writing used by workspace snapshots. An unknown subcommand or option still asks. `commit` and `var` still ask, because the managed author comes from the broker answer. The launcher keeps no broker answer between invocations and never writes a credential to a file.
 
+A local command can still need GitHub. In a partial (blobless) clone, `git show`, `git blame`, `git log -p` and a checkout of another revision fetch the file contents they need from the origin. For a local `git` command, the launcher sets itself as `GIT_ASKPASS`. Git calls askpass only after every credential helper declines. The launcher answers only for `https://github.com` and `https://www.github.com`. It asks the broker on the first password prompt and keeps that answer in memory for the rest of the command, so one command asks the broker at most once. A command that fetches nothing does not ask the broker. Askpass prompts reach the command's launcher through a Unix socket in a private temporary directory. If that socket cannot be created, each prompt asks the broker itself. Anonymous launchers and launchers without a broker capability do not set askpass.
+
 GitHub credential capture reads the current task, project, and retained trust
 policy bindings without transferring saved prompts, runner profiles, results,
 or log excerpts. It keeps the existing task/run lock order and accepted-identity
@@ -78,6 +80,19 @@ accountable for the task, but does not authorize using the sponsor's account.
 Read-only access must use separately authorized tools that enforce that boundary.
 
 Server-side Git operations and GitHub gateway calls follow the same selection rules. Approved gateway operations retain their signed originating identity. Connection audience and tool policies continue to apply to the selected person's connection. Native catalogs remain stable across identity changes, but each invocation resolves the selected grant again. Personal OAuth secret declarations survive connection pauses and metadata edits.
+
+Native task completion verifies PR merges with the run's current accepted GitHub
+identity, using the same live grant and trust checks as managed commands. A
+revoked or unavailable managed connection cannot fall back to another identity.
+Runs without a managed identity retain the legacy company-token lookup and the
+public-repository restriction on instance-wide tokens. A saved work-product
+status is never proof of a merge; GitHub must confirm it before completion.
+Server-side reassessment may recheck a succeeded run using its persisted accepted
+identity and current grants. That check does not permit command credential
+acquisition after the run ends.
+Completion identity capture uses the same task/run locks and steering
+acknowledgement reconciliation as command credential capture. An unresolved
+steering reservation blocks credential lookup, including after a run succeeds.
 
 Managed commands disable ambient Git credential helpers, Git global/system configuration, host GitHub CLI configuration, and host SSH identity access. Per-operation GitHub CLI configuration is isolated in a writable configuration directory beneath the managed launcher directory. Missing credentials clear previous author and token values; no teammate, standing delegation, host token, or company-default user's account is substituted. Anonymous/local operations remain available where supported.
 
