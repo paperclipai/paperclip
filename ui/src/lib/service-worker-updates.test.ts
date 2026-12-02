@@ -96,6 +96,13 @@ describe("startServiceWorkerUpdates", () => {
     expect(container.register).toHaveBeenCalledWith("/sw.js");
   });
 
+  it("registers the worker under a configured base path", async () => {
+    const { container } = fakeContainer({ controlled: false });
+    const { doc } = fakeDocument();
+    startServiceWorkerUpdates({ container, documentRef: doc, reload: vi.fn(), basePath: "/_paperclip" });
+    expect(container.register).toHaveBeenCalledWith("/_paperclip/sw.js");
+  });
+
   it("reloads once when a new worker takes over a hidden, already-controlled page", async () => {
     const { container, emit } = fakeContainer({ controlled: true });
     const { doc } = fakeDocument("hidden");
