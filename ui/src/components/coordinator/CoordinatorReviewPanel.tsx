@@ -15,6 +15,8 @@ import { Button } from "@/components/ui/button";
 import { useQueryView } from "@/components/QueryView";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { isImageFilename } from "@/components/task-chat/task-chat-attachments";
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 
 /** The document a card asks you to review, when it has one (a plan approval today). */
 export function attentionReviewDocumentKey(item: AttentionItem): string | null {
@@ -192,7 +194,7 @@ function ApprovalArtifact({ approvalId, title }: { approvalId: string; title: st
   </>;
 }
 
-const attachmentUrl = (assetId: string) => `/api/attachments/${encodeURIComponent(assetId)}/content`;
+const attachmentUrl = (assetId: string) => withBasePath(`/api/attachments/${encodeURIComponent(assetId)}/content`, appBasePath);
 
 function AttachmentArtifact({ assetId, name }: { assetId: string; name: string }) {
   const [previewFailed, setPreviewFailed] = useState(false);

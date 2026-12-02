@@ -1,3 +1,6 @@
+import { appBasePath } from "./base-path-boot";
+import { withBasePath } from "./base-path";
+
 type BrowserLocationLike = Pick<Location, "host" | "hostname" | "port" | "protocol">;
 
 function isWildcardHost(hostname: string): boolean {
@@ -13,8 +16,10 @@ export function browserReachableHost(location: BrowserLocationLike = window.loca
 export function buildSameOriginWebSocketUrl(
   path: string,
   location: BrowserLocationLike = window.location,
+  basePath: string = appBasePath,
 ): string {
   const protocol = location.protocol === "https:" ? "wss" : "ws";
   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-  return `${protocol}://${browserReachableHost(location)}${normalizedPath}`;
+  const routedPath = withBasePath(normalizedPath, basePath);
+  return `${protocol}://${browserReachableHost(location)}${routedPath}`;
 }

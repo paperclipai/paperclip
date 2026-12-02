@@ -1,5 +1,7 @@
 import type { CaseHandoff, DocumentRevision, HandoffCaseInput, HandoffCaseResult, IssueBlockerAttention, IssueDocument, IssueLabel } from "@paperclipai/shared";
 import { api } from "./client";
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 
 // -----------------------------------------------------------------------------
 // Cases API (experimental — PAP-12947). Mirrors server/src/routes/cases.ts.
@@ -130,7 +132,7 @@ export interface CaseParentRef {
 
 /** Content URL for an attachment's asset (served by the assets route). */
 export function caseAttachmentUrl(attachment: CaseAttachmentRef): string {
-  return `/api/assets/${attachment.asset.id}/content`;
+  return withBasePath(`/api/assets/${attachment.asset.id}/content`, appBasePath);
 }
 
 export function isImageAttachment(attachment: CaseAttachmentRef): boolean {

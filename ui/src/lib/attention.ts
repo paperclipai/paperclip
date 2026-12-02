@@ -10,6 +10,8 @@ import type {
   AttentionWorkspaceRef,
 } from "@paperclipai/shared";
 import { formatCents } from "./utils";
+import { appBasePath } from "./base-path-boot";
+import { withBasePath } from "./base-path";
 
 export type AttentionListOptions = AttentionFeedQuery;
 
@@ -267,7 +269,7 @@ export function attentionDetailImages(item: AttentionItem): AttentionDetailImage
  */
 export function attentionImageUrl(assetId: string): string {
   if (assetId.startsWith("data:") || assetId.startsWith("http")) return assetId;
-  return `/api/assets/${assetId}/content`;
+  return withBasePath(`/api/assets/${assetId}/content`, appBasePath);
 }
 
 /**

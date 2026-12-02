@@ -49,3 +49,27 @@ describe("buildSameOriginWebSocketUrl", () => {
     })).toBe("ws://localhost:46259/api/events/ws");
   });
 });
+
+describe("buildSameOriginWebSocketUrl under a base path", () => {
+  const location = { host: "proxy.test", hostname: "proxy.test", port: "", protocol: "https:" };
+
+  it("adds the base path in front of the socket path", () => {
+    expect(buildSameOriginWebSocketUrl("/api/live", location, "/_paperclip"))
+      .toBe("wss://proxy.test/_paperclip/api/live");
+  });
+
+  it("adds the base path to a path that has no leading slash", () => {
+    expect(buildSameOriginWebSocketUrl("api/live", location, "/_paperclip"))
+      .toBe("wss://proxy.test/_paperclip/api/live");
+  });
+
+  it("does not double the base path", () => {
+    expect(buildSameOriginWebSocketUrl("/_paperclip/api/live", location, "/_paperclip"))
+      .toBe("wss://proxy.test/_paperclip/api/live");
+  });
+
+  it("changes nothing at the site root", () => {
+    expect(buildSameOriginWebSocketUrl("/api/live", location, ""))
+      .toBe("wss://proxy.test/api/live");
+  });
+});

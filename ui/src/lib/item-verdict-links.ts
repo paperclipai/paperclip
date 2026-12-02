@@ -1,6 +1,8 @@
 import type { RequestItemVerdictsItem } from "@paperclipai/shared";
 import { buildDocumentAnnotationHash } from "./document-annotation-hash";
 import { normalizeRequestConfirmationTargetHref } from "./issue-thread-interactions";
+import { appBasePath } from "./base-path-boot";
+import { withBasePath } from "./base-path";
 
 /** The bound output takes precedence over an optional display URL. */
 export function itemVerdictHref(item: RequestItemVerdictsItem, interaction: { issueId: string; id: string }): string | null {
@@ -13,7 +15,7 @@ export function itemVerdictHref(item: RequestItemVerdictsItem, interaction: { is
   if (target?.type === "issue_attachment") {
     // Use the authenticated immutable-content route in both interface modes.
     // This does not depend on the experimental task attachment panel.
-    return `/api/attachments/${encodeURIComponent(target.attachmentId)}/content`;
+    return withBasePath(`/api/attachments/${encodeURIComponent(target.attachmentId)}/content`, appBasePath);
   }
   return item.href ? normalizeRequestConfirmationTargetHref(item.href) : null;
 }
