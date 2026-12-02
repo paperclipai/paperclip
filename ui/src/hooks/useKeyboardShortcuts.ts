@@ -5,7 +5,7 @@ import {
   isKeyboardShortcutTextInputTarget,
   isModifierOnlyKey,
 } from "../lib/keyboardShortcuts";
-import { findNavShortcutByKey, HISTORY_SHORTCUTS, type NavShortcutId } from "../lib/nav-shortcuts";
+import { findNavShortcutByKey, HISTORY_SHORTCUTS, NEW_SESSION_KEY, type NavShortcutId } from "../lib/nav-shortcuts";
 
 export interface QuickAddShortcut {
   mode: "type" | "ramble";
@@ -15,6 +15,7 @@ export interface QuickAddShortcut {
 
 interface ShortcutHandlers {
   onNewIssue?: () => void;
+  onNewSession?: () => void;
   /** Q, ⇧Q, ⌥Space and ⌥⇧R. N and C go to onNewIssue. */
   onQuickAdd?: (shortcut: QuickAddShortcut) => void;
   onSearch?: () => void;
@@ -45,6 +46,7 @@ function hasBlockingDialogOtherThanQuickAdd(): boolean {
 
 export function useKeyboardShortcuts({
   onNewIssue,
+  onNewSession,
   onQuickAdd,
   onSearch,
   onToggleSidebar,
@@ -143,6 +145,17 @@ export function useKeyboardShortcuts({
         return;
       }
 
+      if (
+        onNewSession && e.key.toLowerCase() === NEW_SESSION_KEY &&
+        e.metaKey !== e.ctrlKey && !e.altKey && !e.shiftKey && !e.isComposing &&
+        !hasBlockingShortcutDialog()
+      ) {
+        e.preventDefault();
+        disarmGoChord();
+        if (!e.repeat) onNewSession();
+        return;
+      }
+
       // Don't fire shortcuts when typing in inputs
       if (isKeyboardShortcutTextInputTarget(e.target)) {
         return;
@@ -224,5 +237,5 @@ export function useKeyboardShortcuts({
       document.removeEventListener("focusin", handleFocusIn, true);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [onNewIssue, onQuickAdd, onSearch, onToggleSidebar, onTogglePanel, onShowShortcuts, onNavigateHistory, onGoToInbox, onGoTo]);
+  }, [onNewIssue, onNewSession, onQuickAdd, onSearch, onToggleSidebar, onTogglePanel, onShowShortcuts, onNavigateHistory, onGoToInbox, onGoTo]);
 }

@@ -42,3 +42,10 @@ remain unchanged until their design is reviewed.
 
 Geist is the board UI's sans-serif and Geist Mono its monospace face, matching the
 Symphony dashboard. Inter and Paper Mono stay bundled as fallbacks.
+
+## Kortix CompanyOS wallpapers
+
+The wallpaper presets, WebGL renderer, and Dither effect are adapted from
+[Kortix CompanyOS](https://github.com/kortix-ai/CompanyOS). The Dither JPEGs
+come from CompanyOS, and the gradient thumbnails are rendered from the
+adapted shader. These files are covered by [Elastic License 2.0](../wallpapers/Kortix-Elastic-License-2.0.txt).

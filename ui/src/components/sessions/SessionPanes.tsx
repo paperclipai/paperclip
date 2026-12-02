@@ -4,9 +4,8 @@ import { ArrowUp, CircleAlert, Inbox, PenLine, Plus, X } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { Kbd } from "@/components/Kbd";
 import { Button } from "@/components/ui/button";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { HotkeyTooltip } from "@/components/HotkeyTooltip";
 import { sessionPath, sessionsLocationState, type useSessions } from "@/hooks/useSessions";
 import { modKeyLabel } from "@/lib/nav-shortcuts";
 import { queryKeys } from "@/lib/queryKeys";
@@ -145,10 +144,12 @@ function PaneFrame({ pane, focused, multi, onFocus, onClose, children }: {
         multi && "overflow-y-auto border-r border-border last:border-r-0",
         multi && focused && "outline outline-1 -outline-offset-1 outline-primary/60")}>
       {multi && (
-        <button type="button" onClick={onClose} aria-label="Close pane"
-          className="absolute right-2 top-2 z-20 flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover/pane:opacity-100">
-          <X className="size-4" aria-hidden />
-        </button>
+        <HotkeyTooltip label="Close pane" keys={focused ? CLOSE_SESSION_PANE_KEYS() : undefined} side="bottom">
+          <button type="button" onClick={onClose} aria-label="Close pane"
+            className="absolute right-2 top-2 z-20 flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover/pane:opacity-100">
+            <X className="size-4" aria-hidden />
+          </button>
+        </HotkeyTooltip>
       )}
       {children}
     </section>
@@ -232,15 +233,12 @@ export function NewPaneButton({ className }: { className?: string }) {
   const panes = useSessionPanes();
   const navigate = useNavigate();
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
+    <HotkeyTooltip label="New session pane" keys={NEW_SESSION_PANE_KEYS()} side="bottom">
         <Button variant="ghost" size="icon-sm" aria-label="New session pane" className={cn("size-8", className)}
           disabled={panes.panes.length >= MAX_SESSION_PANES}
           onClick={() => { sessionPanesStore.update(openFreshPane); navigate("/sessions"); }}>
           <Plus aria-hidden />
         </Button>
-      </TooltipTrigger>
-      <TooltipContent className="flex items-center gap-2">New session pane <Kbd keys={NEW_SESSION_PANE_KEYS()} /></TooltipContent>
-    </Tooltip>
+    </HotkeyTooltip>
   );
 }

@@ -34,14 +34,14 @@ export function TaskChatLoadingShell({ mobile, streamlined, coordinator }: {
       <Skeleton className="h-16 w-3/4 shrink-0" />
     </div>
     <TaskChatComposerDock mobile={mobile} streamlined={streamlined} placeholder>
-      <div aria-hidden="true" className={taskChatComposerSurfaceClasses(mobile, streamlined)}>
-        <div className="flex min-h-(--sz-48px) items-start px-1 py-1">
+      <div aria-hidden="true" className={taskChatComposerSurfaceClasses(streamlined)}>
+        <div className="flex min-h-(--control-size-10) items-start px-(--control-inset-1) py-(--control-inset-1)">
           <Skeleton className="h-4 w-1/2" />
         </div>
-        <div className="mt-2 flex h-8 items-center gap-2">
-          <Skeleton className="h-8 w-8 rounded-md" />
+        <div className="mt-(--control-inset-2) flex h-(--control-size-8) items-center gap-(--control-inset-2)">
+          <Skeleton className="size-(--control-size-8) rounded-md" />
           <Skeleton className="h-4 w-24" />
-          <Skeleton className="ml-auto h-8 w-8 rounded-md" />
+          <Skeleton className="ml-auto size-(--control-size-8) rounded-md" />
         </div>
       </div>
     </TaskChatComposerDock>

@@ -1,3 +1,4 @@
+import { Kbd } from "@/components/Kbd";
 import { createContext, useContext, useId, type CSSProperties, type ReactNode } from "react";
 import { DndContext, PointerSensor, closestCenter, pointerWithin, useSensor, useSensors } from "@dnd-kit/core";
 import { SortableContext, horizontalListSortingStrategy, useSortable } from "@dnd-kit/sortable";
@@ -108,6 +109,7 @@ function SortableColumnHeader({ id, label, start, sort, onSortChange, onColumnOr
           }}
         >
           <span>{label}</span>
+          {onColumnOrderChange && <Kbd reveal keys={["Alt", "←/→"]} className="ml-0" />}
           {active ? sort.direction === "ascending"
             ? <ArrowUp className="size-3" data-slot="task-list-sort-direction" aria-hidden />
             : <ArrowDown className="size-3" data-slot="task-list-sort-direction" aria-hidden /> : null}

@@ -199,7 +199,7 @@ export function SidebarNavItem({
         </Badge>
       )}
       {shortcut && shortcut.length > 0 ? (
-        <Kbd keys={shortcut} className="ml-0 pointer-coarse:hidden" />
+        <Kbd reveal keys={shortcut} className="ml-0" />
       ) : null}
     </NavLink>
   );

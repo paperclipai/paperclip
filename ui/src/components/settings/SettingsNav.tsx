@@ -241,7 +241,6 @@ export function SettingsNav() {
         <Link
           to="/dashboard"
           aria-label="Back to app"
-          title="Back to app (Esc)"
           onClick={() => {
             if (isMobile) setSidebarOpen(false);
           }}
@@ -249,7 +248,7 @@ export function SettingsNav() {
         >
           <ArrowLeft className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span className="flex-1">Settings</span>
-          <Kbd keys="esc" />
+          <Kbd reveal keys="esc" />
         </Link>
         <label className="flex h-9 items-center gap-2 rounded-lg border border-border bg-background px-3 focus-within:border-ring">
           <Search className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -262,7 +261,7 @@ export function SettingsNav() {
             aria-label="Search settings"
             className="h-full min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground [&::-webkit-search-cancel-button]:hidden"
           />
-          <Kbd keys="/" />
+          <Kbd reveal keys="/" />
         </label>
       </div>
       <nav

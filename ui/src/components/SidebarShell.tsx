@@ -51,6 +51,7 @@ type SidebarShellProps = {
   open: boolean;
   /** Folded to the icon rail: fixed rail width, not resizable. */
   collapsed?: boolean;
+  rail?: ReactNode;
   resizable?: boolean;
   storageKey?: string;
   className?: string;
@@ -60,6 +61,7 @@ export function SidebarShell({
   children,
   open,
   collapsed = false,
+  rail,
   resizable = false,
   storageKey = "paperclip.sidebar.width",
   className,
@@ -78,9 +80,10 @@ export function SidebarShell({
     setWidth(storedWidth);
   }, [storageKey, cancelReset]);
 
-  useEffect(() => { cancelReset(); }, [open, cancelReset]);
+  useEffect(() => { cancelReset(); }, [open, collapsed, cancelReset]);
 
   const canResize = resizable && open && !collapsed;
+  const expanded = open && !collapsed;
   const sidebarStyle = useMemo(
     () => ({ width: !open ? "0px" : collapsed ? `${SIDEBAR_RAIL_WIDTH}px` : `${width}px` }),
     [open, collapsed, width],
@@ -162,10 +165,17 @@ export function SidebarShell({
       data-width-resetting={resetting && canResize && !isResizing || undefined} onTransitionEnd={onResetTransitionEnd}>
       <div
         className="sidebar-shell-panel absolute inset-y-0 left-0 flex flex-col overflow-hidden z-0"
-        style={sidebarStyle}
+        style={{ width }}
+        inert={!expanded}
+        data-sidebar-slid-out={!expanded || undefined}
       >
         {children}
       </div>
+      {open && collapsed && rail ? (
+        <div className="absolute inset-y-0 left-0 z-40 flex w-full flex-col">
+          {rail}
+        </div>
+      ) : null}
       {canResize ? (
         <div
           role="separator"

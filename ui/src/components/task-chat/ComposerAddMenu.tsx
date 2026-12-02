@@ -56,7 +56,7 @@ export function ComposerAddMenu({
   ];
   const trigger = <button type="button" aria-label="Add to composer" aria-keyshortcuts={onModeChange ? "Meta+Period Control+Period Shift+Tab" : undefined}
     disabled={disabled} data-testid={triggerTestId}
-    className="flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50">
+    className="flex size-(--control-size-8) shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50">
     <Plus className="size-4" aria-hidden />
   </button>;
   const content = (action: typeof actions[number]) => <>
@@ -75,7 +75,7 @@ export function ComposerAddMenu({
       </div>
       <div className="min-h-0 overflow-y-auto overscroll-contain p-2 pt-0">{actions.map((action) => <button key={action.id} type="button" disabled={action.disabled} data-testid={action.id}
         onClick={() => { goalFocusRef.current = action.id === "composer-add-goal"; action.select(); setOpen(false); }}
-        className="flex min-h-11 w-full items-center gap-3 rounded-md px-2 text-left text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50">
+        className="flex min-h-(--control-size-10) w-full items-center gap-(--control-inset-2) rounded-sm px-(--control-inset-2) text-left text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50">
         {content(action)}
       </button>)}</div>
     </DialogContent>
@@ -83,7 +83,7 @@ export function ComposerAddMenu({
   return <DropdownMenu>
     <DropdownMenuTrigger asChild>{trigger}</DropdownMenuTrigger>
     <DropdownMenuContent side="top" align="start" sideOffset={8} data-testid={menuTestId}
-      className="w-(--sz-300px) rounded-xl p-1.5 shadow-sm">
+      className="w-(--sz-300px) shadow-sm">
       <div className="px-2 py-1 text-xs text-muted-foreground">Add</div>
       {actions.map((action) => <DropdownMenuItem key={action.id} onSelect={action.select} disabled={action.disabled} data-testid={action.id}>
         {content(action)}
@@ -106,7 +106,7 @@ export function ComposerModeChip({ mode, onRemove, disabled, testId, mobile = fa
   const Icon = meta.icon;
   return <button type="button" onClick={onRemove} disabled={disabled || !onRemove}
     aria-label={`Remove ${meta.label}`} data-pending-work-mode={mode} data-testid={testId}
-    className={cn("inline-flex h-8 shrink-0 items-center rounded-full border text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50", mobile ? "gap-1 px-2" : "gap-1 px-2 sm:gap-1.5 sm:px-2.5", meta.classes.chip)}>
+    className={cn("inline-flex h-(--control-size-8) shrink-0 items-center rounded-full border text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50", mobile ? "gap-1 px-2" : "gap-1 px-2 sm:gap-1.5 sm:px-2.5", meta.classes.chip)}>
     <Icon className="size-3.5" aria-hidden />
     <span className={mobile ? "sr-only" : "max-sm:sr-only"}>{meta.label}</span>
     <X className="size-3.5" aria-hidden />
@@ -127,7 +127,7 @@ export function ComposerPrivacyChip({ inherited, onRemove, disabled }: { inherit
         <button type="button" onClick={onRemove} aria-label={inherited ? "Private task" : "Remove private task"}
           title={explanation}
           disabled={disabled || Boolean(inherited)} data-testid="composer-private-chip"
-          className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border border-border bg-muted px-2 text-xs font-medium text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50">
+          className="inline-flex h-(--control-size-8) shrink-0 items-center gap-1 rounded-full border border-border bg-muted px-2 text-xs font-medium text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50">
           <Lock className="size-3.5" aria-hidden />
           <span className="max-sm:sr-only">Private</span>
           {!inherited ? <X className="size-3.5" aria-hidden /> : null}

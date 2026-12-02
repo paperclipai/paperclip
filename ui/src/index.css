@@ -4,6 +4,25 @@
 @import "./rational.css";
 @plugin "@tailwindcss/typography";
 
+@layer components {
+  /* Keep the shortcut in the layout. The immediate control owns its reveal. */
+  .kbd-on-hover {
+    opacity: 0;
+    pointer-events: none;
+    transition-property: none;
+  }
+
+  :is(:hover, :focus-visible, label:focus-within, [data-highlighted], [cmdk-item][aria-selected="true"]) > .kbd-on-hover {
+    opacity: 1;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .kbd-on-hover {
+      transition: opacity var(--motion-shortcut-hint) var(--motion-ease-standard);
+    }
+  }
+}
+
 /* offline-recovery:start */
 .paperclip-offline {
   --offline-background: #171716;
@@ -240,8 +259,8 @@
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
   /* Multiplicative radius ladder (modern shadcn/Tailwind v4 mapping):
-     sm/md/lg/xl/2xl/3xl/4xl = 0.6/0.8/1.0/1.4/1.8/2.2/2.6 x the single
-     --radius knob (base anchor 0.5rem = 8px; rounded-lg IS the anchor).
+     sm/md/lg/xl/2xl/3xl/4xl = 0.6/0.8/1.0/1.4/1.6/2.2/2.6 x the single
+     --radius knob (base anchor 0.625rem = 10px; rounded-lg IS the anchor).
      Replaces the additive +/-px ladder (DECISION-SHEET B4 → Run 3 review):
      retune the whole app's corner language by editing --radius alone. */
   --radius-sm: calc(var(--radius) * 0.6);
@@ -249,7 +268,7 @@
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) * 1.4);
   --font-heading: var(--font-sans);
-  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-2xl: calc(var(--radius) * 1.6);
   --radius-3xl: calc(var(--radius) * 2.2);
   --radius-4xl: calc(var(--radius) * 2.6);
 }
@@ -275,7 +294,20 @@
   --composer-effort-hover-scale: 1.08;
   --composer-effort-press-scale: 1.16;
   --composer-effort-halo: 0 0 0 calc(var(--spacing) * 1.5) color-mix(in oklab, var(--tc-mode-ask) 14%, transparent);
-  --radius: 0.5rem;
+  --radius: 0.625rem;
+  /* Kortix's spacing unit for shared controls. Page layout keeps its own grid. */
+  --control-spacing: 0.23rem;
+  --control-size-6: calc(var(--control-spacing) * 6);
+  --control-size-7: calc(var(--control-spacing) * 7);
+  --control-size-8: calc(var(--control-spacing) * 8);
+  --control-size-9: calc(var(--control-spacing) * 9);
+  --control-size-10: calc(var(--control-spacing) * 10);
+  --control-inset-1: var(--control-spacing);
+  --control-inset-2: calc(var(--control-spacing) * 2);
+  --control-inset-3: calc(var(--control-spacing) * 3);
+  --control-inset-4: calc(var(--control-spacing) * 4);
+  --menu-row-inset-block: 0.275rem;
+  --popover-width: calc(var(--control-spacing) * 72);
   --background: oklch(1 0 0);
   --background-alt: var(--muted);
   --foreground: oklch(0.145 0 0);
@@ -531,6 +563,9 @@
   --plan-pane-attention-duration: 520ms;
   --motion-pane-reveal: var(--motion-duration-slow);
   --motion-ease-pane-reveal: var(--motion-ease-out-expo);
+  --wallpaper-dither-fallback-opacity: 0.55;
+  --motion-sidebar-exit: 200ms;
+  --motion-ease-sidebar-exit: cubic-bezier(0.32, 0.72, 0, 1);
   --motion-pane-width-reset: 200ms;
   --motion-ease-pane-width-reset: ease-in-out;
   --motion-side-panel-tab: var(--motion-duration-fast);
@@ -561,7 +596,7 @@
   --side-panel-tab-hover-bg: color-mix(in oklab, var(--accent) 58%, transparent);
   --side-panel-streamlined-tab-hover-bg: oklch(0.9675 0 0);
   --side-panel-streamlined-tab-active-bg: oklch(0.9581 0 0);
-  --radius-task-composer: 16px;
+  --radius-task-composer: var(--radius-xl);
   /* Artifacts V1 (doc/plans/2026-10-22-artifacts-mvp-v1.md): the artifact
      directions lab's measurements, from the PCLP-Core mocks. Light values
      here; .dark overrides the fills and shadows. */
@@ -1580,6 +1615,46 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   transition: width var(--motion-pane-reveal) var(--motion-ease-pane-reveal),
     opacity var(--motion-pane-reveal) var(--motion-ease-pane-reveal);
 }
+.app-content-column:has(> [data-workspace-wallpaper]) {
+  position: relative;
+  isolation: isolate;
+}
+
+[data-workspace-wallpaper] [data-rendering="live"] + .workspace-wallpaper-fallback {
+  display: none;
+}
+
+[data-workspace-wallpaper="dither"] .workspace-wallpaper-fallback {
+  mix-blend-mode: multiply;
+  opacity: var(--wallpaper-dither-fallback-opacity);
+}
+
+.dark [data-workspace-wallpaper="dither"] .workspace-wallpaper-fallback {
+  mix-blend-mode: screen;
+}
+
+/* The sidebar spacer changes width immediately. Only the panel gets an
+   exit transition, so opening and the content reflow land in one frame. */
+/* Also disables the global reduced-motion fallback transition. */
+.sidebar-shell-panel,
+[data-mobile-drawer] {
+  transition-property: none;
+}
+
+[data-sidebar-slid-out] {
+  transform: translateX(-100%);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-sidebar-slid-out] {
+    transition: transform var(--motion-sidebar-exit) var(--motion-ease-sidebar-exit);
+  }
+}
+
+.sidebar-shell-panel[data-sidebar-slid-out] {
+  z-index: 30;
+}
+
 .sidebar-shell[data-width-resetting="true"],
 .sidebar-shell[data-width-resetting="true"] > .sidebar-shell-panel { transition: width var(--motion-pane-width-reset) var(--motion-ease-pane-width-reset); }
 .design-page-aside[data-width-resetting="true"] { transition: flex-basis var(--motion-pane-width-reset) var(--motion-ease-pane-width-reset); }
@@ -3119,6 +3194,8 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
      NOTE: sites moved to text-xs/text-sm also pick up the Tailwind scale
      line-height (text-(length:--x) set font-size only) — intentional,
      reviewed on the post-preset contact sheet. */
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: calc(1 / 0.8125);
   --text-nano: 10px;
   --text-micro: 11px;
   --text-compact: 13px;

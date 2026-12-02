@@ -1,10 +1,10 @@
 import { cn } from "@/lib/utils";
 
-export function taskChatComposerSurfaceClasses(mobile: boolean, streamlined: boolean) {
+export function taskChatComposerSurfaceClasses(streamlined: boolean) {
   return cn(
+    "paperclip-task-chat-composer bg-card p-(--control-inset-3)",
     streamlined
-      ? "paperclip-task-chat-composer rounded-(--radius-task-composer) border border-border bg-card p-(--sz-18px) shadow-(--shadow-task-composer) dark:border-0 dark:bg-muted dark:shadow-none"
-      : "paperclip-task-chat-composer rounded-xl bg-card p-(--sz-18px)",
-    mobile && "p-3",
+      ? "rounded-(--radius-task-composer) border border-border shadow-(--shadow-task-composer) dark:border-0 dark:bg-muted dark:shadow-none"
+      : "rounded-xl",
   );
 }
