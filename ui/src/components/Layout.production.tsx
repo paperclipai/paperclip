@@ -1,3 +1,4 @@
+import { WorkStatusProvider } from "@/context/WorkStatusContext";
 import { ChatHistory } from "./ChatHistory";
 import { WorkspaceWallpaper } from "./wallpaper/WorkspaceWallpaper";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
@@ -467,6 +468,7 @@ export function Layout() {
 
   return (
     <ChatSetupSidebarProvider>
+    <WorkStatusProvider>
       <div
         ref={mobileViewportRef}
         data-mobile={isMobile ? "true" : undefined}
@@ -625,6 +627,7 @@ export function Layout() {
         <ToastViewport />
         <PluginAppShellOverlays localTrusted={health?.deploymentMode === "local_trusted"} />
       </div>
+    </WorkStatusProvider>
     </ChatSetupSidebarProvider>
   );
 }

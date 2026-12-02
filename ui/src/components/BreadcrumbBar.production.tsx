@@ -1,3 +1,4 @@
+import { AppNavigationHistory } from "./AppNavigationHistory";
 import { Link } from "@/lib/router";
 import { Menu } from "lucide-react";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -64,7 +65,9 @@ export function BreadcrumbBar() {
 
   if (breadcrumbs.length === 0) {
     return (
-      <div className="border-b border-border px-4 md:px-6 h-12 shrink-0 flex items-center justify-end">
+      <div className="border-b border-border px-4 md:px-6 h-12 shrink-0 flex items-center">
+        {!isMobile && <AppNavigationHistory />}
+        <div className="flex-1" />
         {globalToolbarSlots}
       </div>
     );
@@ -87,6 +90,7 @@ export function BreadcrumbBar() {
     return (
       <div className="border-b border-border px-4 md:px-6 h-12 shrink-0 flex items-center">
         {menuButton}
+      {!isMobile && <AppNavigationHistory />}
         <div className="min-w-0 overflow-hidden flex-1">
           {breadcrumbs[0].leading || breadcrumbs[0].identifier ? (
   <h1 className="flex items-center gap-1.5 text-sm font-semibold">
@@ -111,6 +115,7 @@ export function BreadcrumbBar() {
   return (
     <div className="border-b border-border px-4 md:px-6 h-12 shrink-0 flex items-center">
       {menuButton}
+      {!isMobile && <AppNavigationHistory />}
       <div className="min-w-0 overflow-hidden flex-1">
         <Breadcrumb className="min-w-0 overflow-hidden">
           <BreadcrumbList className="flex-nowrap">

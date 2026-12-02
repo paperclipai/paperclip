@@ -1,3 +1,5 @@
+import { rollUpWorkStatus, useWorkStatus } from "@/context/WorkStatusContext";
+import { WorkStatusIndicator } from "./WorkStatusIndicator";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Inbox, BookOpen, Boxes, ChartNoAxesColumn, CircleCheck, Compass, Folder, History, House, MessageCircle, MessagesSquare, MoreHorizontal, Network, Plus, Repeat, RotateCcw, Search, Settings, ShieldCheck, SquarePen, Unplug, UsersRound, type LucideIcon } from "lucide-react";
@@ -107,8 +109,9 @@ function RecentPinRow({ pinKey, label, pins, children }: { pinKey: string; label
 }
 
 function RecentTaskPinRow({ task, pins }: { task: RecentTaskLink; pins: PinControls }) {
+  const { forIssue } = useWorkStatus();
   return <RecentPinRow pinKey={taskPinKey(task.companyId, task.id)} label={task.title} pins={pins}>
-    <RecentTaskNavItem className="design-sidebar-item" task={task} label={task.title} iconNode={<StatusIcon {...taskStatusIconProps(task)} />} />
+    <RecentTaskNavItem className="design-sidebar-item" task={task} label={task.title} status={forIssue(task)} iconNode={<StatusIcon {...taskStatusIconProps(task)} />} />
   </RecentPinRow>;
 }
 
@@ -139,8 +142,8 @@ function RecentNavigationList({ children }: { children: ReactNode }) {
  * or task just because someone visits or switches agents. */
 export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
+  const work = useWorkStatus();
   const pendingApprovals = useApprovalQueue(companyId).entries.length;
-  const unreadChatCount = chats.data?.filter(chat => chat.isUnreadForMe).length ?? 0;
   const pinnedNavigation = usePinnedNavigation(userId);
   const pinnedTaskIds = useMemo(() => {
     if (!companyId || !session.isSuccess) return [];
@@ -200,13 +203,19 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       ? [{ kind: "project" as const, id: project.id, time: projectVisits.entries[project.id]!, project }] : []);
     return [...taskRows, ...chatRows, ...projectRows].sort((a, b) => b.time - a.time);
   }, [agents.data, chats.data, recentTasks, projects, projectVisits, scope]);
+  const recentStatus = useMemo(() => rollUpWorkStatus(recents.map(item => {
+    if (item.kind === "task") return work.forIssue(item.task);
+    // Count the chat itself here. Its agent row also summarizes other sessions.
+    if (item.kind === "chat") return work.forIssue({ id: item.id });
+    return work.forProject(item.id);
+  })), [recents, work]);
   const navItems: SidebarDestination[] = [
     { to: "/home", label: "Home", shortcut: "home", icon: House, group: "main" },
     { to: "/inbox/mine", label: "Inbox", shortcut: "inbox", icon: Inbox, group: "main", badge: attentionCount, badgeLabel: "decisions" },
     { to: "/approvals", label: "Approvals", shortcut: "approvals", icon: ShieldCheck, group: "main", badge: pendingApprovals, badgeLabel: "pending approvals" },
     { to: "/issues", label: "Tasks", shortcut: "tasks", icon: CircleCheck, group: "main" },
-    { to: "/chats", label: "Agents", shortcut: "chats", icon: MessageCircle, group: "main", badge: unreadChatCount, badgeLabel: "unread chats" },
-    { to: "/sessions", label: "Sessions", shortcut: "sessions", icon: MessagesSquare, group: "main" },
+    { to: "/chats", label: "Agents", shortcut: "chats", icon: MessageCircle, group: "main", badge: work.agentTotal.needsAttention, badgeLabel: "need attention" },
+    { to: "/sessions", label: "Sessions", shortcut: "sessions", icon: MessagesSquare, group: "main", badge: work.sessionTotal.needsAttention, badgeLabel: "need attention" },
     ...(showResponsibilities ? [{ to: "/responsibilities", label: "Responsibilities", icon: Compass, group: "main" as const }] : []),
     { to: "/wiki", label: "Wiki", icon: BookOpen, group: "main" },
     { to: "/overview", label: "Overview", shortcut: "overview", icon: ChartNoAxesColumn, group: "main" },
@@ -214,6 +223,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   ];
   const { badgeStyle, visibility } = customization.preferences;
   const placement = (item: SidebarDestination) => sidebarPlacement(item.group === "main" ? "always" : "more", visibility[item.to], item.badge);
+  const navStatus = (to: string) => to === "/chats" ? work.agentTotal : to === "/sessions" ? work.sessionTotal : undefined;
   const visibleItems = navItems.filter(item => placement(item) === "sidebar");
   const overflowItems = navItems.filter(item => placement(item) === "more");
   const newSessionButton = <Button type="button" variant="ghost" className="design-sidebar-new-task rounded-lg" aria-keyshortcuts={NEW_SESSION_ARIA_SHORTCUT} onClick={openNewSession}>
@@ -231,10 +241,12 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
         {newSessionButton}
         <div className="design-sidebar-primary my-2">
           {visibleItems.map(({ to, label, icon, shortcut, badge, badgeLabel }) => {
+            const status = navStatus(to);
             const row = <SidebarNavItem key={to} to={to} label={label} icon={icon}
               className={to === "/issues" ? "design-sidebar-item pr-9" : "design-sidebar-item"}
               active={to === "/inbox/mine" ? /\/inbox(\/|$)/.test(location.pathname) : undefined}
-              shortcut={shortcut ? navShortcutKeys(shortcut) : undefined} badge={badge} badgeLabel={badgeLabel} badgeStyle={badgeStyle} />;
+              shortcut={shortcut ? navShortcutKeys(shortcut) : undefined} badge={status ? undefined : badge} badgeLabel={badgeLabel} badgeStyle={badgeStyle}
+              statusIndicator={status && <WorkStatusIndicator status={status} dot={badgeStyle === "dot"} />} />;
             if (to !== "/issues") return row;
             return <div key={to} className="group/coordinator-new relative">
               {row}
@@ -253,7 +265,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
                   <Link to={to} onClick={() => { setMoreOpen(false); if (isMobile) setSidebarOpen(false); }} className="flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1.5 pr-10 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring">
                     <Icon className="size-4 shrink-0 text-muted-foreground" />{label}
                     {shortcut && <Kbd reveal keys={navShortcutKeys(shortcut)} />}
-                    {!!badge && <span className="ml-auto whitespace-nowrap text-xs text-muted-foreground" aria-label={`${badge} ${badgeLabel}`}>
+                    {navStatus(to) ? <WorkStatusIndicator status={navStatus(to)!} dot={badgeStyle === "dot"} /> : !!badge && <span className="ml-auto whitespace-nowrap text-xs text-muted-foreground" aria-label={`${badge} ${badgeLabel}`}>
                       {badgeStyle === "dot" ? <span className="block size-1.5 rounded-full bg-current" aria-hidden />
                         : to === "/retros" ? `${badge} to review` : badge}
                     </span>}
@@ -271,13 +283,14 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       </div>
       <SidebarCustomization open={customizationOpen} onOpenChange={setCustomizationOpen} destinations={navItems} {...customization} />
       {pinnedNavigation.error && <p role="alert" className="px-4 py-2 text-xs text-destructive">{pinnedNavigation.error}</p>}
-      {session.isSuccess && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
+      {session.isSuccess && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" status={<WorkStatusIndicator status={recentStatus} dot={badgeStyle === "dot"} />} collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
         <RecentNavigationList>
         {recents.map(item => item.kind === "task"
           ? <RecentTaskPinRow key={`${scope}:${item.id}`} task={item.task} pins={pinnedNavigation} />
           : item.kind === "chat"
             ? <RecentPinRow key={item.id} pinKey={agentChatPinKey(item.agent.companyId, item.agent.id)} label={item.agent.name} pins={pinnedNavigation}>
-                <SidebarNavItem className="design-sidebar-item" to={`/chats/${encodeURIComponent(agentRouteRef(item.agent))}`} label={item.agent.name} iconNode={<AgentAvatar agent={item.agent} size={16} />} />
+                <SidebarNavItem className="design-sidebar-item" to={`/chats/${encodeURIComponent(agentRouteRef(item.agent))}`} label={item.agent.name} iconNode={<AgentAvatar agent={item.agent} size={16} />}
+                  statusIndicator={<WorkStatusIndicator status={work.forAgent(item.agent)} dot={badgeStyle === "dot"} />} />
               </RecentPinRow>
             : <SidebarProjectTasks key={`${scope}:${item.id}`} project={item.project} userId={userId}
                 renderTask={task => <RecentTaskPinRow task={task} pins={pinnedNavigation} />}

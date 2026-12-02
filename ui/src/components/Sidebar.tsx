@@ -1,3 +1,5 @@
+import { useWorkStatus } from "@/context/WorkStatusContext";
+import { WorkStatusIndicator } from "./WorkStatusIndicator";
 import { CoordinatorSidebar } from "./CoordinatorSidebar";
 import { isWaitingToStart } from "../lib/agent-queue-wait";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
@@ -42,7 +44,6 @@ import { SidebarAgents } from "./SidebarAgents";
 import { SidebarProjects } from "./SidebarProjects";
 import { SidebarStarredProjects } from "./SidebarStarredProjects";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
-import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { SidebarRecentTasks } from "./SidebarRecentTasks";
 import { useNewSession } from "@/hooks/useNewSession";
@@ -79,8 +80,7 @@ export function Sidebar({ children, expanded = false }: { children?: ReactNode; 
 function ClassicSidebar({ children }: { children?: ReactNode }) {
   const openNewSession = useNewSession();
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
-  const chatNavigation = useAgentChatNavigation();
-  const unreadChatCount = chatNavigation.chats.data?.filter(chat => chat.isUnreadForMe).length ?? 0;
+  const { agentTotal } = useWorkStatus();
   // Every labeled section is collapsible (session-scoped, default open) —
   // one policy across static nav groups and the data-driven sections.
   const [workOpen, setWorkOpen] = useState(true);
@@ -144,7 +144,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   const [conversationsOpen, setConversationsOpen] = useState(true);
   const [trackOpen, setTrackOpen] = useState(true);
 
-  const chatItem = <SidebarNavItem to="/chats" label="Agents" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" shortcut={navShortcutKeys("chats")} />;
+  const chatItem = <SidebarNavItem to="/chats" label="Agents" icon={MessageCircle} statusIndicator={<WorkStatusIndicator status={agentTotal} />} shortcut={navShortcutKeys("chats")} />;
   // Sessions: work threads with agents (tasks with an agent), Craft-style.
   const sessionsItem = <SidebarNavItem to="/sessions" label="Sessions" icon={MessagesSquare} shortcut={navShortcutKeys("sessions")} />;
   // Combined Inbox + Task List: Inbox is a view inside Tasks, so the

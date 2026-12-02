@@ -1,3 +1,4 @@
+import { WorkStatusProvider } from "@/context/WorkStatusContext";
 import { ChatHistory } from "./ChatHistory";
 import { WorkspaceWallpaper } from "./wallpaper/WorkspaceWallpaper";
 import { CoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
@@ -579,6 +580,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     <CoordinatorPresentation.Provider value={coordinatorWorkspaceEnabled}>
     <CoordinatorChatReferencesProvider enabled={coordinatorWorkspaceEnabled}>
     <ChatSetupSidebarProvider>
+    <WorkStatusProvider>
     <SidebarRailProvider value={sidebarRail}>
       <div
       ref={mobileViewportRef}
@@ -815,6 +817,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       <PluginAppShellOverlays localTrusted={health?.deploymentMode === "local_trusted"} />
       </div>
     </SidebarRailProvider>
+    </WorkStatusProvider>
     </ChatSetupSidebarProvider>
     </CoordinatorChatReferencesProvider>
     </CoordinatorPresentation.Provider>

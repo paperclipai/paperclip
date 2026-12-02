@@ -1,3 +1,4 @@
+import { useWorkStatus } from "@/context/WorkStatusContext";
 import { useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Archive, MoreHorizontal, Pencil, RefreshCw } from "lucide-react";
@@ -101,6 +102,7 @@ function RecentTasksList({
   userId: string | null;
   liveIssueIds: ReadonlySet<string>;
 }) {
+  const { forIssue } = useWorkStatus();
   const { entries, storageKey } = useRecentTasks({ companyId, userId });
   const { pathname } = useLocation();
   const queryClient = useQueryClient();
@@ -251,10 +253,8 @@ function RecentTasksList({
       task={entry}
       label={entry.title}
       iconNode={entry.displayStatus === "monitoring" && !liveIssueIds.has(entry.id) ? <StatusIcon {...taskStatusIconProps(entry)} /> : undefined}
-      trailing={entry.status === "in_review" && entry.externalConversationState === "waiting"
-        ? <span className="text-xs text-muted-foreground">Idle</span> : undefined}
       className="sidebar-action-link pointer-coarse:pr-8"
-      liveCount={liveIssueIds.has(entry.id) ? 1 : undefined}
+      status={forIssue(entry)}
     />
     <DropdownMenu>
       <DropdownMenuTrigger asChild>

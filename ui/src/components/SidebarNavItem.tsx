@@ -40,6 +40,8 @@ interface SidebarNavItemProps {
   trailing?: ReactNode;
   /** Rendered inside the right-aligned status cluster, before the live dot. */
   liveAccessory?: ReactNode;
+  /** Rendered at the right edge on work and conversation rows. */
+  statusIndicator?: ReactNode;
   /** Extra link handlers, such as a task's open-intent prefetch. */
   linkHandlers?: Partial<IssueNavigationPrefetchHandlers>;
   /** Keyboard shortcut shown on the row, e.g. ["G", "I"]. */
@@ -70,6 +72,7 @@ export function SidebarNavItem({
   active,
   trailing,
   liveAccessory,
+  statusIndicator,
   linkHandlers,
   shortcut,
   compact = false,
@@ -115,7 +118,7 @@ export function SidebarNavItem({
           <span data-slot="sidebar-nav-icon" className="flex size-4 items-center justify-center" aria-hidden="true">
             {iconElement}
           </span>
-          {dotClass ? (
+          {statusIndicator ? <span className="absolute right-1.5 top-1.5">{statusIndicator}</span> : dotClass ? (
             <span
               data-slot="sidebar-rail-dot"
               className={cn("absolute right-2 top-2 size-1.5 rounded-full", dotClass)}
@@ -205,6 +208,7 @@ export function SidebarNavItem({
       {shortcut && shortcut.length > 0 ? (
         <Kbd reveal keys={shortcut} className="ml-0" />
       ) : null}
+      {statusIndicator}
     </NavLink>
   );
 }
