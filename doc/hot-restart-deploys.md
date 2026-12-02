@@ -100,11 +100,11 @@ prop that is already outage-aware), end the line with `// query-error-ok:
 <reason>`. Reads that must fail fast use `retry: retryTransientOnly(0)`
 instead of `retry: false`.
 
-Primary-instance rebuilds that restart `paperclip.service` can request one-shot live-run adoption instead of using the normal graceful shutdown drain. Before restarting the service, write the marker from the newly staged app with the current service PID:
+Primary-instance rebuilds that restart `paperclip.service` can request one-shot live-run adoption instead of using the normal graceful shutdown drain. These commands are for the controller that owns the restart. On the PPC Mac, [enqueue the merged commit](deploy-queue.md). Before restarting the systemd service, write the marker from the newly staged app with the current service PID:
 
 ```sh
 old_main_pid="$(systemctl show paperclip.service -p MainPID --value)"
-pnpm --filter @paperclipai/server exec tsx ../scripts/request-hot-restart.ts --server-pid "$old_main_pid"
+PPC_DEPLOYER=1 pnpm --filter @paperclipai/server exec tsx ../scripts/request-hot-restart.ts --server-pid "$old_main_pid"
 systemctl restart paperclip.service
 ```
 
@@ -146,7 +146,7 @@ drain-and-retry path:
 
 ```sh
 old_main_pid="$(systemctl show paperclip.service -p MainPID --value)"
-pnpm --filter @paperclipai/server exec tsx ../scripts/request-hot-restart.ts \
+PPC_DEPLOYER=1 pnpm --filter @paperclipai/server exec tsx ../scripts/request-hot-restart.ts \
   --server-pid "$old_main_pid" --drain-required
 systemctl restart paperclip.service
 ```

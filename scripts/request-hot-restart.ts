@@ -1,4 +1,6 @@
 #!/usr/bin/env -S node --import tsx
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createDb } from "../packages/db/src/index.js";
 import { loadConfig } from "../server/src/config.js";
 import {
@@ -10,7 +12,7 @@ function usage(): never {
   console.error([
     "Usage: tsx scripts/request-hot-restart.ts --server-pid <pid> [--drain-required]",
     "",
-    "Writes an instance-scoped hot-restart intent plus a legacy home-root handoff marker.",
+    "Queues the merged fork master for deployment. The deployer writes the restart intent.",
   ].join("\n"));
   process.exit(2);
 }
@@ -97,7 +99,25 @@ async function readPreflightActiveRunIds() {
 }
 
 const { serverPid, drainRequired } = readArgs(process.argv.slice(2));
-const preflightActiveRunIds = drainRequired ? [] : await readPreflightActiveRunIds();
+if (process.env.PPC_DEPLOYER !== "1") {
+  const checkout = process.env.PPC_DEPLOY_CHECKOUT || fileURLToPath(new URL("..", import.meta.url));
+  const sha = process.env.PPC_DEPLOY_SHA || execFileSync(
+    "git", ["-C", checkout, "rev-parse", "refs/remotes/origin/master"],
+    { encoding: "utf8" },
+  ).trim();
+  execFileSync("/bin/bash", [
+    fileURLToPath(new URL("deploy/enqueue.sh", import.meta.url)),
+    sha,
+    process.env.PPC_DEPLOY_JOB || process.env.PAPERCLIP_RUN_ID || "legacy-hot-restart",
+  ], { stdio: "inherit" });
+  process.exit(0);
+}
+
+const preflightActiveRunIds = await readPreflightActiveRunIds();
+if (drainRequired && preflightActiveRunIds.length > 0) {
+  console.error(`Restart deferred: ${preflightActiveRunIds.length} heartbeat run(s) still active`);
+  process.exit(75);
+}
 const previousServerInfo = await readPreviousServerInfo();
 const intent = await writeHotRestartIntent({
   previousServerPid: serverPid,
