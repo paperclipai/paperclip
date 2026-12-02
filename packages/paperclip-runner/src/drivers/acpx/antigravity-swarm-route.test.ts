@@ -111,7 +111,9 @@ describe("Antigravity swarm route selection", () => {
     } as unknown as AcpxRuntimePortOpenOptions, {
       createRuntime: () => { throw new Error("ordinary Antigravity turns must not enter ACPX"); },
     });
-    expect(await runtime.identity()).toMatchObject({ mode: "persistent" });
+    const identity = await runtime.identity();
+    expect(identity.mode).toBeUndefined();
+    expect(identity.acpxRecordId).toBe("antigravity-cli:key");
     await runtime.close({ reason: "done" });
   });
 });
