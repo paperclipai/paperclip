@@ -377,6 +377,9 @@ function Setup({
     { ownEnvironmentId: ownLoginComputerReady ? environmentId : null });
   const loginHost = envs.data?.find(env => env.id === loginHostId);
   const loginOnComputer = environmentLoginRequiresAgent(loginHost, caps.data);
+  const loginPluginKey = (loginHost?.pluginDriver ?? loginHost?.config)?.pluginKey;
+  const availableLoginComputer = loginOnComputer && typeof loginPluginKey === "string" &&
+    caps.data?.pluginLoginTargets?.[loginPluginKey]?.some(target => target.environmentId === loginHostId && target.automaticComputerAvailable);
   const canLogin = environmentSupportsLoginPty(loginHost, caps.data, connectionAdapter ?? adapterType);
   const loginComputer = useAgentComputerLogin({
     required: loginOnComputer && loginHostId === environmentId,
@@ -459,13 +462,14 @@ function Setup({
   const environmentSelectionSaved = nativeCursorCloud
     || (!environmentOverride && created?.defaultEnvironmentId == null)
       || (created?.defaultEnvironmentId ?? null) === (environmentOverride || (forced.forced || managedOnly ? environmentId : null));
-  const ready = (pendingAntigravity || Boolean(created) && environmentSelectionSaved) && !environmentSaving && !preparingComputer && connectionSettingsReady && (!needsCurrentSetup || (
+  const connectionReady = (pendingAntigravity || Boolean(created) && environmentSelectionSaved) && !environmentSaving && connectionSettingsReady && (!needsCurrentSetup || (
     envs.isSuccess && !envs.isFetching
     && settings.isSuccess && !settings.isFetching
     && experimental.isSuccess && !experimental.isFetching
     && general.isSuccess && !general.isFetching
     && (runner !== "auto" || (adapters.isSuccess && !adapters.isFetching))
   ));
+  const ready = connectionReady && !preparingComputer;
   const busy = testState === "running" || saving || environmentSaving;
 
   function buildConfig(
@@ -1076,7 +1080,7 @@ function Setup({
                         center
                       />
                     </div>
-                    {connectionSettingsReady ? <fieldset disabled={!ready} className="contents"><AgentProviderConnection
+                    {connectionSettingsReady ? <fieldset disabled={!connectionReady} className="contents"><AgentProviderConnection
                       key={JSON.stringify([companyId, connectionAdapter, environmentId])}
                       companyId={companyId}
                       adapterType={connectionAdapter}
@@ -1084,7 +1088,8 @@ function Setup({
                       canLogin={canLogin}
                       requiresAgent={loginOnComputer}
                       agentId={loginOnComputer && loginComputer.ownComputer ? created?.id : undefined}
-                      loginHostPending={!loginComputer.ready}
+                      loginHostPending={!loginComputer.ready && !availableLoginComputer}
+                      testConnectionPending={preparingComputer}
                       localEnvironment={environment?.driver === "local"}
                       advancedConnection={{
                         value: aiBinding,
@@ -1556,7 +1561,7 @@ function Setup({
                       </div>
                       {connectionAdapter && !connection ? <Button
                         type="button"
-                        disabled={!ready || busy}
+                        disabled={!connectionReady || busy}
                         onClick={() => setScreen("connect")}
                       >
                         Connect model
