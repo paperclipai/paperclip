@@ -2224,6 +2224,52 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await request(f.agent).patch(`/api/issues/${f.sourceIssueId}`).send({ status: "todo" }).expect(200);
   });
 
+  it.each(["active", "resolved"])("reconciles a %s hold without resetting a pending review", async (recoveryStatus) => {
+    const { companyId, managerId, coderId, sourceIssueId } = await seedCompany();
+    const runId = randomUUID();
+    const qaStageId = randomUUID();
+    const ctoStageId = randomUUID();
+    const participant = { type: "agent", agentId: managerId, userId: null };
+    const executionPolicy = { mode: "normal", commentRequired: true, stages: [
+      { id: qaStageId, type: "review", participants: [{ id: randomUUID(), ...participant }], approvalsNeeded: 1 },
+      { id: ctoStageId, type: "review", participants: [{ id: randomUUID(), ...participant }], approvalsNeeded: 1 },
+    ] };
+    const executionState = { status: "pending", currentStageId: ctoStageId, currentStageIndex: 1,
+      currentStageType: "review", currentParticipant: participant, completedStageIds: [qaStageId],
+      returnAssignee: { type: "agent", agentId: coderId, userId: null },
+      lastDecisionId: randomUUID(), lastDecisionOutcome: "approved", changesRequestedCount: 0,
+      monitor: null, reviewRequest: null };
+    await seedHeartbeatRun({ companyId, agentId: managerId, runId, issueId: sourceIssueId, status: "cancelled" });
+    await db.update(issues).set({ status: "blocked", assigneeAgentId: managerId,
+      executionPolicy, executionState }).where(eq(issues.id, sourceIssueId));
+    const [action] = await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId, kind: "active_run_watchdog", status: recoveryStatus,
+      outcome: recoveryStatus === "resolved" ? "blocked" : null,
+      ownerType: "board", returnOwnerAgentId: managerId,
+      cause: "legacy_execution_requires_reconciliation", fingerprint: runId,
+      nextAction: "Reconcile the stopped reviewer without repeating completed work.",
+      evidence: { runId, ...(recoveryStatus === "resolved" ? {
+        automaticRecovery: { replay: "blocked", actionOutcome: "unknown" },
+      } : {}) },
+    }).returning();
+    const body = { actionId: action!.id, outcome: "restored", sourceIssueStatus: "in_review",
+      executionReconciliation: { runId, providerStopped: true, actionOutcome: "not_performed",
+        outcomeEvidence: "The queued reviewer was cancelled before provider startup; no external action was performed." } };
+    const app = createApp();
+    await request(app).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    const [task] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
+    expect(task!.status).toBe("in_review");
+    expect(task!.assigneeAgentId).toBe(managerId);
+    expect(task!.executionState).toEqual(executionState);
+    const [recorded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action!.id));
+    expect(recorded!.status).toBe("resolved");
+    expect(recorded!.evidence).not.toHaveProperty("automaticRecovery");
+    expect(recorded!.evidence).toMatchObject({ executionReconciliation: { runId }, continuationDelivery: "pending" });
+    await request(app).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action!.id)))[0]).toEqual(recorded);
+    expect((await db.select().from(issues).where(eq(issues.id, sourceIssueId)))[0]!.executionState).toEqual(executionState);
+  });
+
   async function seedReconciledDelivery() {
     const fixture = await seedCompany();
     const { companyId, coderId, sourceIssueId } = fixture;

@@ -10667,7 +10667,7 @@ export function issueRoutes(
               assertBoard(req);
               if (
                 activeRecoveryAction ||
-                sourceIssueStatus !== "todo" ||
+                (sourceIssueStatus !== "todo" && sourceIssueStatus !== "in_review") ||
                 outcome !== "restored"
               ) {
                 throw conflict(
@@ -10853,7 +10853,7 @@ export function issueRoutes(
             sourceRunId: activeRecoveryAction.evidence.runId, decision: executionReconciliation,
             controllerContainment: { actionId, actorId: actor.actorId } });
         } else if (
-          sourceIssueStatus === "todo" &&
+          (sourceIssueStatus === "todo" || sourceIssueStatus === "in_review") &&
           requiresExecutionReconciliation(activeRecoveryAction.cause)
         ) {
           assertBoard(req);
