@@ -75,6 +75,10 @@ export const createConnectionGrantDelegationSchema = z.object({
   agentId: z.string().guid(),
 });
 export type CreateConnectionGrantDelegation = z.infer<typeof createConnectionGrantDelegationSchema>;
+export const replaceDedicatedAccountAgentsSchema = z.object({
+  agentIds: z.array(z.string().guid()).max(200),
+}).strict();
+export type ReplaceDedicatedAccountAgents = z.infer<typeof replaceDedicatedAccountAgentsSchema>;
 export const toolConnectionCredentialPolicySchema = z.enum(["shared", "per_user", "per_user_with_fallback", "per_agent"]);
 export const toolConnectionStatusSchema = z.enum(["draft", "active", "disabled", "archived"]);
 export const toolConnectionInstallTargetTypeSchema = z.enum(["company", "agent"]);

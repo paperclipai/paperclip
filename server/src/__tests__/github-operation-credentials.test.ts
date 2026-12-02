@@ -15,6 +15,7 @@ import {
   companies,
   companyMemberships,
   companySecrets,
+  connectionGrantDelegations,
   connectionGrants,
   createDb,
   heartbeatRuns,
@@ -562,15 +563,15 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         env: {},
       });
     });
-    it("lends a dedicated account to every agent picked for its connection", async () => {
+    it("lends a dedicated account only to the agents it is shared with, never to an agent picked by install or access", async () => {
       const input = await seed();
       const personal = await grant(input, "A");
       const robot = await grant(input, "robot", true);
-      const [installed, bound, unpicked, former] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
-      await db.insert(agents).values([installed, bound, unpicked, former].map((id) => ({
+      const [shared, installed, bound, former] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+      await db.insert(agents).values([shared, installed, bound, former].map((id) => ({
         id, companyId: input.companyId, name: id, role: "engineer", adapterType: "codex_local",
       })));
-      await db.insert(toolConnectionInstalls).values([installed, bound, unpicked].map((targetId) => ({
+      await db.insert(toolConnectionInstalls).values([shared, installed, bound].map((targetId) => ({
         companyId: input.companyId, connectionId: personal.connectionId, targetType: "agent" as const, targetId,
       })));
       await db.insert(toolConnectionInstalls).values({
@@ -583,23 +584,23 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         companyId: input.companyId, profileId: profile!.id, targetType: "agent", targetId: bound,
       });
       const [robotGrant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, robot.id));
-      await db.insert(connectionGrants).values({
+      const [formerGrant] = await db.insert(connectionGrants).values({
         companyId: input.companyId, connectionId: robot.connectionId, kind: "agent", subjectAgentId: former,
         status: "revoked", credentialSecretRefs: robotGrant!.credentialSecretRefs,
         providerTenant: { ...robotGrant!.providerTenant, github: { ...robotGrant!.providerTenant!.github!, userId: "former-robot", login: "former-robot" } },
-      });
+      }).returning();
+      await db.insert(connectionGrantDelegations).values([robot.id, formerGrant!.id].map((grantId) => ({
+        companyId: input.companyId, grantId, agentId: shared, createdByUserId: "A",
+      })));
+      expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: shared, responsibleUserId: "A" }))
+        .toMatchObject({ configured: true, identitySource: "dedicated", grant: { id: robot.id } });
       for (const agentId of [installed, bound]) {
         expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId, responsibleUserId: "A" }))
-          .toMatchObject({ configured: true, identitySource: "dedicated", grant: { id: robot.id } });
+          .toMatchObject({ configured: true, identitySource: "personal", grant: { id: personal.id } });
       }
-      expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: unpicked, responsibleUserId: "A" }))
-        .toMatchObject({ configured: true, identitySource: "personal", grant: { id: personal.id } });
-      const own = await grant({ ...input, agentId: installed }, "installed-robot", true);
-      expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: installed, responsibleUserId: "A" }))
+      const own = await grant({ ...input, agentId: shared }, "shared-robot", true);
+      expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: shared, responsibleUserId: "A" }))
         .toMatchObject({ identitySource: "dedicated", grant: { id: own.id } });
-      await db.update(toolProfiles).set({ status: "archived" }).where(eq(toolProfiles.id, profile!.id));
-      expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: bound, responsibleUserId: "A" }))
-        .toMatchObject({ identitySource: "personal", grant: { id: personal.id } });
     });
     it("does not resolve the company default person's GitHub", async () => {
       const input = await seed();

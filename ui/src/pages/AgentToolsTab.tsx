@@ -422,7 +422,6 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
         queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(companyId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.tools.effectiveProfilesForAgent(companyId, agent.id) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.tools.testAgentAccessesForConnection(variables.connection.id) }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.tools.connectionGrants(variables.connection.id) }),
       ]);
     },
     onError: (_error, variables) => {

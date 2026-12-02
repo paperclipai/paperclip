@@ -394,6 +394,12 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     queryClient.invalidateQueries({ queryKey: queryKeys.tools.connectionGrants(connectionId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.tools.connection(connectionId) });
   };
+  const shareDedicatedAccount = useMutation({
+    mutationFn: ({ grantId, agentIds }: { grantId: string; agentIds: string[] }) =>
+      toolsApi.replaceDedicatedAccountAgents(connectionId, grantId, agentIds),
+    onSuccess: invalidateGrants,
+    onError: (error) => pushToast({ title: "Couldn't share this account", body: describeError(error).body, tone: "error" }),
+  });
 
   /**
    * "Connect as me" and "Reconnect" for the signed-in user's own identity. The
@@ -694,6 +700,11 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                   ? agents.find((agent) => agent.id === managedIdentityGrant.subjectAgentId) ?? null
                   : null}
                 sharedWithAgents={identityAgents}
+                shareAgents={managedIdentityGrant?.kind === "agent" ? {
+                  agents: agents.filter((agent) => agent.status !== "terminated"),
+                  pending: shareDedicatedAccount.isPending,
+                  onSave: (agentIds) => shareDedicatedAccount.mutate({ grantId: managedIdentityGrant.id, agentIds }),
+                } : undefined}
                 grantsQuery={grantsQuery.data}
                 loading={grantsPending}
                 error={grantsView.kind === "error"}
@@ -729,7 +740,6 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                 appName={appName}
                 agents={agents}
                 access={access}
-                dedicatedIdentity={connection.credentialPolicy === "per_agent"}
                 install={connection.connectionPurpose === "ai" || connection.connectionPurpose === "tool" ? installStateFrom([]) : install}
                 readOnly={readOnly}
                 canChange={canChange}

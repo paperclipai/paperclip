@@ -5593,7 +5593,7 @@ export function createToolGatewayService(
             eq(connectionGrants.companyId, connection.companyId),
             eq(connectionGrants.connectionId, connection.id),
             eq(connectionGrants.kind, "agent"),
-            await agentGrantScope(db, connection, session.agentId),
+            agentGrantScope(db, session.agentId),
             eq(connectionGrants.status, "active"),
           ),
         )

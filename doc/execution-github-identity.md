@@ -192,9 +192,9 @@ a reconnect requirement.
 
 An explicit dedicated-agent grant overrides personal selection. Revoked, disabled, unavailable, or ambiguous dedicated grants do not fall back to a person's account. Removing the dedicated configuration restores personal selection.
 
-A dedicated account signs in one agent, and it also serves every agent picked for its connection: an agent with an install of the connection, or an agent that the connection's app profile binds. An agent that has its own dedicated account uses its own account first. An agent that is not picked does not get the account. A dedicated connection is available only to the agents that you pick, not to every agent in the company.
+A dedicated account signs in one agent. The person who connected the account, a company owner or admin, or an instance admin can share it with other agents of the company on the connection's permissions page. Each share is an audited delegation on the dedicated grant. An agent uses a shared account for managed git and for the connection's tools only through that share list: an install of the connection or an app profile binding never gives an agent the account. An agent that has its own dedicated account uses its own account first.
 
-Connection setup and permissions display: “This agent uses this GitHub account for everyone's work, instead of the person giving instructions.” When more than one agent is picked, the permissions page lists each agent that uses the account.
+Connection setup and permissions display: “This agent uses this GitHub account for everyone's work, instead of the person giving instructions.” The permissions page lists each agent that uses the account. A person who can share it sees “Share this account with other agents”.
 
 The GitHub permissions page shows repositories across all connected accounts in one scrollable list. It has no account filter or repository search. Repository icons, private-repository indicators, refresh, and GitHub configuration links remain available. The “Add More Repos on GitHub” button opens GitHub’s app installation and repository-access setup.
 

@@ -61,7 +61,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
         eq(connectionGrants.connectionId, connection.id),
         eq(connectionGrants.kind, "agent"),
         eq(connectionGrants.status, "active"),
-        ...(agentId ? [await agentGrantScope(db, connection, agentId)] : []),
+        ...(agentId ? [agentGrantScope(db, agentId)] : []),
       )).limit(2);
       if (grants.length !== 1) {
         throw unprocessable(grants.length > 1

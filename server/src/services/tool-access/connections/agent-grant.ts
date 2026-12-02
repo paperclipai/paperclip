@@ -1,92 +1,57 @@
-import { and, desc, eq, inArray, type SQL } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, ne, or, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import {
-  connectionGrants,
-  toolAccessAuditEvents,
-  toolConnectionInstalls,
-  toolConnections,
-  toolProfileBindings,
-  toolProfiles,
-} from "@paperclipai/db";
+import { agents, connectionGrantDelegations, connectionGrants, toolAccessAuditEvents, toolConnections } from "@paperclipai/db";
 import type { CreateToolConnection } from "@paperclipai/shared";
-import { conflict } from "../../../errors.js";
+import { conflict, notFound, unprocessable } from "../../../errors.js";
 import { connectionActorUserId } from "../actor.js";
 import type { ActorInfo } from "../types.js";
 
 type ConnectionGrant = typeof connectionGrants.$inferSelect;
 
-const APP_PROFILE_PREFIX = "app:";
-
-export async function agentPickedConnectionIds(
-  db: Pick<Db, "select">,
-  companyId: string,
-  agentId: string,
-  connectionIds: string[],
-): Promise<Set<string>> {
-  if (connectionIds.length === 0) return new Set();
-  const [installs, bindings] = await Promise.all([
-    db.select({ connectionId: toolConnectionInstalls.connectionId }).from(toolConnectionInstalls).where(and(
-      eq(toolConnectionInstalls.companyId, companyId),
-      inArray(toolConnectionInstalls.connectionId, connectionIds),
-      eq(toolConnectionInstalls.targetType, "agent"),
-      eq(toolConnectionInstalls.targetId, agentId),
-    )),
-    db.select({ profileKey: toolProfiles.profileKey }).from(toolProfileBindings)
-      .innerJoin(toolProfiles, eq(toolProfiles.id, toolProfileBindings.profileId))
-      .where(and(
-        eq(toolProfileBindings.companyId, companyId),
-        eq(toolProfiles.companyId, companyId),
-        eq(toolProfiles.status, "active"),
-        inArray(toolProfiles.profileKey, connectionIds.map((id) => `${APP_PROFILE_PREFIX}${id}`)),
-        eq(toolProfileBindings.targetType, "agent"),
-        eq(toolProfileBindings.targetId, agentId),
-      )),
-  ]);
-  return new Set([
-    ...installs.map((row) => row.connectionId),
-    ...bindings.map((row) => row.profileKey.slice(APP_PROFILE_PREFIX.length)),
-  ]);
-}
-
-export async function dedicatedIdentityAgentIds(
-  db: Pick<Db, "select">,
-  connection: { id: string; companyId: string; credentialPolicy: string },
-  grants: Array<Pick<ConnectionGrant, "kind" | "status" | "subjectAgentId">>,
-): Promise<string[]> {
-  if (connection.credentialPolicy !== "per_agent") return [];
-  const signedIn = grants.filter((grant) => grant.kind === "agent" && grant.status === "active" && grant.subjectAgentId)
-    .map((grant) => grant.subjectAgentId!);
-  if (signedIn.length === 0) return [];
-  const [installs, bindings] = await Promise.all([
-    db.select({ agentId: toolConnectionInstalls.targetId }).from(toolConnectionInstalls).where(and(
-      eq(toolConnectionInstalls.companyId, connection.companyId),
-      eq(toolConnectionInstalls.connectionId, connection.id),
-      eq(toolConnectionInstalls.targetType, "agent"),
-    )),
-    db.select({ agentId: toolProfileBindings.targetId }).from(toolProfileBindings)
-      .innerJoin(toolProfiles, eq(toolProfiles.id, toolProfileBindings.profileId))
-      .where(and(
-        eq(toolProfileBindings.companyId, connection.companyId),
-        eq(toolProfiles.companyId, connection.companyId),
-        eq(toolProfiles.status, "active"),
-        eq(toolProfiles.profileKey, `${APP_PROFILE_PREFIX}${connection.id}`),
-        eq(toolProfileBindings.targetType, "agent"),
-      )),
-  ]);
-  return [...new Set([...signedIn, ...installs.map((row) => row.agentId), ...bindings.map((row) => row.agentId)])];
-}
-
-export async function agentGrantScope(
-  db: Pick<Db, "select">,
-  connection: { id: string; companyId: string },
-  agentId: string,
-): Promise<SQL | undefined> {
-  const picked = await agentPickedConnectionIds(db, connection.companyId, agentId, [connection.id]);
-  return picked.has(connection.id) ? undefined : eq(connectionGrants.subjectAgentId, agentId);
+export function agentGrantScope(db: Pick<Db, "select">, agentId: string): SQL {
+  return or(
+    eq(connectionGrants.subjectAgentId, agentId),
+    exists(db.select({ id: connectionGrantDelegations.id }).from(connectionGrantDelegations).where(and(
+      eq(connectionGrantDelegations.companyId, connectionGrants.companyId),
+      eq(connectionGrantDelegations.grantId, connectionGrants.id),
+      eq(connectionGrantDelegations.agentId, agentId),
+    ))),
+  )!;
 }
 
 export function agentGrantPreference(agentId: string): SQL[] {
   return [desc(eq(connectionGrants.status, "active")), desc(eq(connectionGrants.subjectAgentId, agentId))];
+}
+
+export async function sharedAgentGrantIds(
+  db: Pick<Db, "select">,
+  companyId: string,
+  agentId: string,
+  connectionIds: string[],
+): Promise<Map<string, string>> {
+  if (connectionIds.length === 0) return new Map();
+  const rows = await db.select({ grantId: connectionGrantDelegations.grantId, connectionId: connectionGrants.connectionId })
+    .from(connectionGrantDelegations)
+    .innerJoin(connectionGrants, and(
+      eq(connectionGrants.companyId, connectionGrantDelegations.companyId),
+      eq(connectionGrants.id, connectionGrantDelegations.grantId),
+    ))
+    .where(and(
+      eq(connectionGrantDelegations.companyId, companyId),
+      eq(connectionGrantDelegations.agentId, agentId),
+      eq(connectionGrants.kind, "agent"),
+      inArray(connectionGrants.connectionId, connectionIds),
+    ));
+  return new Map(rows.map((row) => [row.grantId, row.connectionId]));
+}
+
+export function dedicatedIdentityAgentIds(
+  connection: { credentialPolicy: string },
+  grants: Array<Pick<ConnectionGrant, "kind" | "status" | "subjectAgentId"> & { delegations?: Array<{ agentId: string }> }>,
+): string[] {
+  if (connection.credentialPolicy !== "per_agent") return [];
+  const active = grants.filter((grant) => grant.kind === "agent" && grant.status === "active" && grant.subjectAgentId);
+  return [...new Set(active.flatMap((grant) => [grant.subjectAgentId!, ...(grant.delegations ?? []).map((row) => row.agentId)]))];
 }
 
 /**
@@ -189,5 +154,77 @@ export function createAgentGrantStore(db: Db) {
     return grants.length === 1 ? grants[0]! : null;
   }
 
-  return { upsertConnectAgentGrant, activeAgentGrant };
+  async function replaceSharedAgents(input: {
+    companyId: string;
+    connectionId: string;
+    grantId: string;
+    agentIds: string[];
+    actorUserId: string;
+    actor?: ActorInfo;
+  }): Promise<Array<typeof connectionGrantDelegations.$inferSelect>> {
+    return db.transaction(async (tx) => {
+      const [grant] = await tx.select().from(connectionGrants).where(and(
+        eq(connectionGrants.companyId, input.companyId),
+        eq(connectionGrants.connectionId, input.connectionId),
+        eq(connectionGrants.id, input.grantId),
+        eq(connectionGrants.kind, "agent"),
+      )).for("update");
+      if (!grant?.subjectAgentId) throw notFound("Dedicated account not found");
+      if (grant.status !== "active") {
+        throw conflict("Reconnect this dedicated account before you share it", { code: "dedicated_account_inactive" });
+      }
+      const requested = [...new Set(input.agentIds)].filter((agentId) => agentId !== grant.subjectAgentId);
+      const found = requested.length === 0 ? [] : await tx.select({ id: agents.id }).from(agents).where(and(
+        eq(agents.companyId, input.companyId),
+        inArray(agents.id, requested),
+        ne(agents.status, "terminated"),
+      )).for("no key update");
+      if (found.length !== requested.length) {
+        throw unprocessable("Share a dedicated account only with active agents in this company", { code: "dedicated_account_agent_invalid" });
+      }
+      const existing = await tx.select().from(connectionGrantDelegations).where(and(
+        eq(connectionGrantDelegations.companyId, input.companyId),
+        eq(connectionGrantDelegations.grantId, grant.id),
+      ));
+      const removed = existing.filter((row) => !requested.includes(row.agentId)).map((row) => row.id);
+      const added = requested.filter((agentId) => !existing.some((row) => row.agentId === agentId));
+      if (removed.length > 0) {
+        await tx.delete(connectionGrantDelegations).where(and(
+          eq(connectionGrantDelegations.companyId, input.companyId),
+          inArray(connectionGrantDelegations.id, removed),
+        ));
+      }
+      if (added.length > 0) {
+        await tx.insert(connectionGrantDelegations).values(added.map((agentId) => ({
+          companyId: input.companyId,
+          grantId: grant.id,
+          agentId,
+          createdByUserId: input.actorUserId,
+        })));
+      }
+      if (added.length > 0 || removed.length > 0) {
+        await tx.insert(toolAccessAuditEvents).values({
+          companyId: input.companyId,
+          connectionId: input.connectionId,
+          actorType: input.actor?.actorType ?? "user",
+          actorId: input.actor?.actorId ?? input.actorUserId,
+          action: "connection_grant.shared_agents_replaced",
+          outcome: "success",
+          reasonCode: "dedicated_account_shared",
+          details: {
+            grantId: grant.id,
+            subjectAgentId: grant.subjectAgentId,
+            addedAgentIds: added,
+            removedAgentIds: existing.filter((row) => removed.includes(row.id)).map((row) => row.agentId),
+          },
+        });
+      }
+      return tx.select().from(connectionGrantDelegations).where(and(
+        eq(connectionGrantDelegations.companyId, input.companyId),
+        eq(connectionGrantDelegations.grantId, grant.id),
+      ));
+    });
+  }
+
+  return { upsertConnectAgentGrant, activeAgentGrant, replaceSharedAgents };
 }

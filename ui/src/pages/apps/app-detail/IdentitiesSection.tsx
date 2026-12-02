@@ -12,6 +12,7 @@ import { GithubIcon } from "@/components/icons/github-icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { InlineBanner } from "@/components/InlineBanner";
 import { MemberMultiSelect } from "@/components/MemberMultiSelect";
+import { AgentMultiSelect, type AgentMultiSelectOption } from "@/components/AgentMultiSelect";
 import { RadioCardGroup } from "@/components/ui/radio-card";
 import {
   Dialog,
@@ -85,6 +86,7 @@ export function IdentitiesSection({
   connectedUser,
   dedicatedAgent,
   sharedWithAgents = [],
+  shareAgents,
   grantsQuery,
   loading,
   error,
@@ -107,6 +109,11 @@ export function IdentitiesSection({
   connectedUser: { label: string; image: string | null } | null;
   dedicatedAgent: { id: string; name: string; urlKey?: string | null } | null;
   sharedWithAgents?: Array<{ id: string; name: string; urlKey?: string | null }>;
+  shareAgents?: {
+    agents: AgentMultiSelectOption[];
+    pending: boolean;
+    onSave: (agentIds: string[]) => void;
+  };
   grantsQuery: ConnectionGrantsResponse | undefined;
   loading: boolean;
   error: boolean;
@@ -217,6 +224,20 @@ export function IdentitiesSection({
             </Button>
           ) : null}
         />
+        {shareAgents && dedicatedAgent && agentGrant?.status === "active" && grantsQuery?.canShareDedicatedIdentity ? (
+          <div className="px-4">
+            <AgentMultiSelect
+              agents={shareAgents.agents.filter((agent) => agent.id !== dedicatedAgent.id)}
+              selectedAgentIds={new Set(identityAgents.filter((agent) => agent.id !== dedicatedAgent.id).map((agent) => agent.id))}
+              pending={shareAgents.pending}
+              triggerLabel={identityAgents.length > 1
+                ? `Shared with ${identityAgents.length - 1} ${identityAgents.length === 2 ? "agent" : "agents"}`
+                : "Share this account with other agents"}
+              emptyMessage="No other agents yet."
+              onSave={(agentIds) => shareAgents.onSave([...agentIds])}
+            />
+          </div>
+        ) : null}
         {github ? <GitHubConnectionSummary grant={agentGrant} onRefreshAccess={onRefreshAccess} refreshPending={refreshAccessPending} /> : null}
       </section>
     );

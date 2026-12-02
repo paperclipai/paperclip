@@ -14,7 +14,7 @@ import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { secretService } from "./secrets.js";
 import { toolAccessService } from "./tool-access.js";
-import { agentPickedConnectionIds } from "./tool-access/connections/agent-grant.js";
+import { sharedAgentGrantIds } from "./tool-access/connections/agent-grant.js";
 
 /**
  * Server-side git credentials for managed project checkouts and execution-workspace base
@@ -393,11 +393,12 @@ export async function resolveManagedGitHubIdentitySelection(
     eq(toolConnectionInstalls.companyId, companyId),
     inArray(toolConnectionInstalls.connectionId, connectionIds),
   ));
-  const pickedConnectionIds = context.agentId
-    ? await agentPickedConnectionIds(db, companyId, context.agentId, githubConnections
+  const sharedGrants = context.agentId
+    ? await sharedAgentGrantIds(db, companyId, context.agentId, githubConnections
       .filter((connection) => connection.credentialPolicy === "per_agent").map((connection) => connection.id))
-    : new Set<string>();
-  const eligibleConnectionIds = new Set(githubConnections.filter((connection) => pickedConnectionIds.has(connection.id)
+    : new Map<string, string>();
+  const sharedConnectionIds = new Set(sharedGrants.values());
+  const eligibleConnectionIds = new Set(githubConnections.filter((connection) => sharedConnectionIds.has(connection.id)
     || installs.some((install) =>
       install.connectionId === connection.id && (
         (install.targetType === "company" && install.targetId === companyId)
@@ -420,7 +421,7 @@ export async function resolveManagedGitHubIdentitySelection(
     : [];
   const sharedDedicated = ownDedicated.length > 0 || !context.agentId
     ? []
-    : grants.filter((grant) => grant.kind === "agent" && pickedConnectionIds.has(grant.connectionId));
+    : grants.filter((grant) => grant.kind === "agent" && sharedGrants.has(grant.id));
   const liveSharedDedicated = sharedDedicated.filter((grant) => grant.status === "active");
   const dedicated = ownDedicated.length > 0
     ? ownDedicated

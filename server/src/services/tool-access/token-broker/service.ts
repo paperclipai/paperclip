@@ -229,7 +229,7 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
               eq(connectionGrants.companyId, connection.companyId),
               eq(connectionGrants.connectionId, connection.id),
               eq(connectionGrants.kind, "agent"),
-              await agentGrantScope(db, connection, input.agentId),
+              agentGrantScope(db, input.agentId),
             ),
           )
           .orderBy(...agentGrantPreference(input.agentId))
