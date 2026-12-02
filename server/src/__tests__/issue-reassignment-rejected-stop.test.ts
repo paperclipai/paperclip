@@ -5,12 +5,16 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
+  chatConversations,
+  chatEndpoints,
   companies,
   companyMemberships,
   createDb,
   heartbeatRuns,
   issueRelations,
   issues,
+  toolApplications,
+  toolConnections,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -28,9 +32,6 @@ if (!embeddedPostgresSupport.supported) {
   );
 }
 
-// The reassignment route stopped the outgoing assignee's run before
-// the update checked its own rules. A refused update then left the run
-// cancelled as `issue_reassigned` while the task kept the same assignee.
 describeEmbeddedPostgres("a refused reassignment does not stop the assignee's run", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
@@ -146,6 +147,31 @@ describeEmbeddedPostgres("a refused reassignment does not stop the assignee's ru
       .send({ assigneeAgentId: f.targetId });
     expect(res.status).toBe(422);
     expect(res.body.error).toMatch(/Conversation identity is fixed/);
+    await expectUntouched(f);
+  });
+
+  it("keeps the run when the task is bound to an external channel", async () => {
+    const f = await seed();
+    const endpointId = randomUUID();
+    const applicationId = randomUUID();
+    const connectionId = randomUUID();
+    await db.insert(toolApplications).values({ id: applicationId, companyId: f.companyId, name: "Slack", type: "chat" });
+    await db.insert(toolConnections).values({
+      id: connectionId, companyId: f.companyId, applicationId, name: "Slack",
+      uid: connectionId, transport: "chat_sdk", connectionPurpose: "channel",
+    });
+    await db.insert(chatEndpoints).values({
+      id: endpointId, companyId: f.companyId, connectionId, provider: "slack",
+      publicId: randomUUID(), assignedAgentId: f.ownerId,
+    });
+    await db.insert(chatConversations).values({
+      companyId: f.companyId, endpointId, issueId: f.issueId,
+      externalConversationId: randomUUID(), externalLabel: "Support thread",
+    });
+    const res = await request(app(f.companyId)).patch(`/api/issues/${f.issueId}`)
+      .send({ assigneeAgentId: f.targetId });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("chat_binding_agent_locked");
     await expectUntouched(f);
   });
 

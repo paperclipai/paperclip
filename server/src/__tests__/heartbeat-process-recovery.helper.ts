@@ -2083,9 +2083,6 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       eq(agentWakeupRequests.reason, "missing_issue_comment")))).toHaveLength(0);
   });
 
-  // An owned adapter (claude_local) finalizes its own Stop. Its
-  // release ran recovery for the outgoing assignee, which still owned the task,
-  // and the queued recovery run took the lock the reassignment then needed.
   it("does not queue recovery for the outgoing assignee when an owned adapter settles a reassignment Stop", async () => {
     const { companyId, agentId, runId, issueId } = await seedQueuedIssueRunFixture();
     await db.update(agents).set({ adapterConfig: { env: { OPENAI_API_KEY: "sk-test" } } }).where(eq(agents.id, agentId));
@@ -2118,8 +2115,6 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(others).toEqual([]);
   });
 
-  // The PATCH stops the owned run first and saves second. The stop
-  // must never stand without the reassignment it was made for.
   it.each(["board", "other_agent", "self"] as const)("saves a reassignment made while an owned adapter runs the task (%s)", async actorKind => {
     const { companyId, agentId, runId, issueId } = await seedQueuedIssueRunFixture();
     await db.update(agents).set({ adapterConfig: { env: { OPENAI_API_KEY: "sk-test" } } }).where(eq(agents.id, agentId));
@@ -2155,7 +2150,6 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       let answered = false;
       patch = request(app).patch(`/api/issues/${issueId}`).send({ assigneeAgentId: target!.id })
         .then(res => { answered = true; return res; });
-      // A self-handoff may keep its run; then the turn ends normally.
       await waitForValue(async () => answered || adapterExecutionControls.get(runId)?.controller.signal.aborted);
       if (!adapterExecutionControls.get(runId)?.controller.signal.aborted) {
         return { exitCode: 0, signal: null, timedOut: false, errorMessage: null,
@@ -2174,7 +2168,6 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(task!.assigneeAgentId).toBe(target!.id);
     const stopped = await heartbeat.getRun(runId);
     if (actorKind !== "self") expect(stopped).toMatchObject({ status: "cancelled", errorCode: "issue_reassigned" });
-    // A run is cancelled as reassigned only when the reassignment committed.
     if (stopped?.errorCode === "issue_reassigned") expect(task!.assigneeAgentId).not.toBe(agentId);
   });
 

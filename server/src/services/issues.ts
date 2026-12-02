@@ -2949,46 +2949,70 @@ type IssueAssignmentPatch = {
   scope?: string | null;
 };
 
-/** A conversation task keeps its agent and stays open until its reply is finished. */
 export function assertConversationIdentityPatchAllowed(
   existing: Pick<typeof issues.$inferSelect, "conversationAgentId">,
-  data: IssueAssignmentPatch,
+  patch: IssueAssignmentPatch,
 ) {
   if (!existing.conversationAgentId) {
-    if (data.scope === "chat") throw unprocessable("Non-conversation issues cannot have scope 'chat'");
+    if (patch.scope === "chat") throw unprocessable("Non-conversation issues cannot have scope 'chat'");
     return;
   }
-  if (data.scope !== undefined && data.scope !== "chat") {
+  if (patch.scope !== undefined && patch.scope !== "chat") {
     throw unprocessable("Conversation issues must keep scope 'chat'");
   }
-  if ((data.assigneeAgentId !== undefined && data.assigneeAgentId !== existing.conversationAgentId)
-    || data.assigneeUserId || data.conversationAgentId !== undefined || data.conversationUserId !== undefined
-    || data.conversationState !== undefined || data.conversationSessionGeneration !== undefined
-    || data.conversationBoundaryCommentId !== undefined || data.status === "done" || data.status === "cancelled") {
+  if ((patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== existing.conversationAgentId)
+    || patch.assigneeUserId || patch.conversationAgentId !== undefined || patch.conversationUserId !== undefined
+    || patch.conversationState !== undefined || patch.conversationSessionGeneration !== undefined
+    || patch.conversationBoundaryCommentId !== undefined || patch.status === "done" || patch.status === "cancelled") {
     throw unprocessable("Conversation identity is fixed; finish the reply instead of completing or reassigning the conversation");
   }
 }
 
-/** Assignment rules the update enforces once it has built its patch. */
 export async function assertIssueAssignmentPatchAllowed(
   dbOrTx: Pick<Db, "select">,
   existing: Pick<typeof issues.$inferSelect, "id" | "companyId" | "assigneeAgentId" | "assigneeUserId">,
-  data: IssueAssignmentPatch,
+  patch: IssueAssignmentPatch,
 ) {
-  const nextAssigneeAgentId = data.assigneeAgentId !== undefined ? data.assigneeAgentId : existing.assigneeAgentId;
-  const nextAssigneeUserId = data.assigneeUserId !== undefined ? data.assigneeUserId : existing.assigneeUserId;
+  const nextAssigneeAgentId = patch.assigneeAgentId !== undefined ? patch.assigneeAgentId : existing.assigneeAgentId;
+  const nextAssigneeUserId = patch.assigneeUserId !== undefined ? patch.assigneeUserId : existing.assigneeUserId;
   if (nextAssigneeAgentId && nextAssigneeUserId) {
     throw unprocessable("Issue can only have one assignee");
   }
-  if (data.status !== "in_progress") return;
-  if (!nextAssigneeAgentId && !nextAssigneeUserId) {
+  if (
+    patch.status === "in_progress" &&
+    !nextAssigneeAgentId &&
+    !nextAssigneeUserId
+  ) {
     throw unprocessable("in_progress issues require an assignee");
   }
-  const dependencyReadiness = data.blockedByIssueIds === undefined
+  if (patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== existing.assigneeAgentId) {
+    const externalBinding = await dbOrTx
+      .select({ id: chatConversations.id })
+      .from(chatConversations)
+      .where(
+        and(
+          eq(chatConversations.companyId, existing.companyId),
+          eq(chatConversations.issueId, existing.id),
+        ),
+      )
+      .limit(1)
+      .then((rows: Array<{ id: string }>) => rows[0] ?? null);
+    if (externalBinding) {
+      throw conflict(
+        "Agent assignment cannot change while this task is bound to an external channel",
+        {
+          code: "chat_binding_agent_locked",
+          conversationId: externalBinding.id,
+        },
+      );
+    }
+  }
+  if (patch.status !== "in_progress") return;
+  const dependencyReadiness = patch.blockedByIssueIds === undefined
     ? (await listIssueDependencyReadinessMap(dbOrTx, existing.companyId, [existing.id])).get(existing.id)
     : null;
-  const unresolvedBlockerIssueIds = data.blockedByIssueIds !== undefined
-    ? await listUnresolvedBlockerIssueIds(dbOrTx, existing.companyId, data.blockedByIssueIds)
+  const unresolvedBlockerIssueIds = patch.blockedByIssueIds !== undefined
+    ? await listUnresolvedBlockerIssueIds(dbOrTx, existing.companyId, patch.blockedByIssueIds)
     : (dependencyReadiness?.unresolvedBlockerIssueIds ?? []);
   if (unresolvedBlockerIssueIds.length > 0) {
     const unresolvedBlockers = await listUnresolvedBlockerDetails(
@@ -3004,21 +3028,15 @@ export async function assertIssueAssignmentPatchAllowed(
   }
 }
 
-/**
- * The checks an assignment change can fail before it is written. A route that
- * stops the outgoing assignee's run must run these first: a refused update
- * after the stop leaves the run cancelled as reassigned while the task keeps
- * its assignee. The update repeats them under its own lock.
- */
 export async function assertIssueReassignmentAllowed(
   dbOrTx: Pick<Db, "select">,
   existing: Pick<typeof issues.$inferSelect,
     "id" | "companyId" | "status" | "assigneeAgentId" | "assigneeUserId" | "conversationAgentId">,
-  data: IssueAssignmentPatch,
+  patch: IssueAssignmentPatch,
 ) {
-  assertConversationIdentityPatchAllowed(existing, data);
-  if (data.status) assertTransition(existing.status, data.status);
-  await assertIssueAssignmentPatchAllowed(dbOrTx, existing, data);
+  assertConversationIdentityPatchAllowed(existing, patch);
+  if (patch.status) assertTransition(existing.status, patch.status);
+  await assertIssueAssignmentPatchAllowed(dbOrTx, existing, patch);
 }
 async function getProjectDefaultGoalId(
   db: ProjectGoalReader,
@@ -12018,31 +12036,6 @@ export function issueService(db: Db) {
       }
       // An explicit edit claims the title, even if it keeps the same text.
       if (issueData.title !== undefined) issueData.titleNeedsGeneration = false;
-      if (
-        issueData.assigneeAgentId !== undefined &&
-        issueData.assigneeAgentId !== existing.assigneeAgentId
-      ) {
-        const externalBinding = await dbOrTx
-          .select({ id: chatConversations.id })
-          .from(chatConversations)
-          .where(
-            and(
-              eq(chatConversations.companyId, existing.companyId),
-              eq(chatConversations.issueId, existing.id),
-            ),
-          )
-          .limit(1)
-          .then((rows: Array<{ id: string }>) => rows[0] ?? null);
-        if (externalBinding) {
-          throw conflict(
-            "Agent assignment cannot change while this task is bound to an external channel",
-            {
-              code: "chat_binding_agent_locked",
-              conversationId: externalBinding.id,
-            },
-          );
-        }
-      }
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental()
       ).enableIsolatedWorkspaces;
