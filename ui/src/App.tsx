@@ -8,6 +8,7 @@ import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, u
 import { Button } from "@/components/ui/button";
 import { useTranslation } from "@/i18n";
 import { Layout } from "./components/Layout";
+import { CompanyChatRailLayout } from "./components/chat-rail/CompanyChatRail";
 import { ConferenceRoomChatGate } from "./components/ConferenceRoomChatGate";
 import { ResponsibilitiesGate } from "./components/ResponsibilitiesGate";
 import { CompanyHomeRedirect } from "./components/CompanyHomeRedirect";
@@ -941,7 +942,9 @@ export function App() {
           <Route path="execution-workspaces/:workspaceId/issues" element={<UnprefixedExecutionWorkspaceRedirect />} />
           <Route path="execution-workspaces/:workspaceId/routines" element={<UnprefixedExecutionWorkspaceRedirect />} />
           <Route path="company/settings/finance" element={<UnprefixedBoardRedirect />} />
-          <Route path=":companyPrefix" element={streamlinedUiEnabled ? <Layout /> : <ProductionLayout />}>
+          <Route path=":companyPrefix" element={<CompanyChatRailLayout>
+            {streamlinedUiEnabled ? <Layout /> : <ProductionLayout />}
+          </CompanyChatRailLayout>}>
             {boardRoutes(streamlinedUiEnabled, combinedInboxTasksEnabled)}
           </Route>
           <Route path="*" element={<NotFoundPage scope="global" />} />

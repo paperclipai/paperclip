@@ -31,7 +31,8 @@ import { recordCompletedHandoffRead, recordCompletedHandoffReads } from "../serv
 import { recordDeclinedInteractionRead } from "../services/chat-interaction-outcome-report.js";
 import { runRetainsIssueIdentity } from "../services/task-repository-acquisition.js";
 import { withConversationReadState } from "../services/agent-chat-read-state.js";
-import { markIssueReadSchema } from "@paperclipai/shared";
+import { chatRailPinSchema, markIssueReadSchema, startChatThreadSchema } from "@paperclipai/shared";
+import { workspacePreferenceService } from "../services/workspace-preferences.js";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
@@ -19697,29 +19698,60 @@ export function issueRoutes(
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("Board user access required");
-    const conversations = await svc.listConversations(companyId, req.actor.userId);
+    const conversations = await svc.listConversations(companyId, req.actor.userId, req.query.includeThreads === "true");
     res.json(await withConversationReadState(db, companyId, req.actor.userId, await filterIssuesForActor(req, conversations)));
   });
 
+  const railPreferences = workspacePreferenceService(db);
+  const railPath = "/companies/:companyId/chat-rail";
+  router.get(railPath, async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("Board user access required");
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json(await railPreferences.getChatRail(companyId, req.actor.userId));
+  });
+  router.put(railPath, validate(chatRailPinSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("Board user access required");
+    const { issueId, pinned } = chatRailPinSchema.parse(req.body);
+    if (pinned) {
+      const [chat] = await db.select().from(issueRows).where(and(
+        eq(issueRows.id, issueId), eq(issueRows.companyId, companyId), eq(issueRows.conversationUserId, req.actor.userId),
+      ));
+      if (!chat?.conversationAgentId) throw notFound("Conversation not found");
+      if (!(await assertIssueReadAllowed(req, res, chat))) return;
+    }
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json(await railPreferences.setChatRailPin(companyId, req.actor.userId, issueId, pinned));
+  });
+
   // GET stays read-only. POST resolves the single chat on explicit add or first send/upload.
-  for (const method of ["get", "post"] as const) {
-    router[method]("/companies/:companyId/chats/:agentRef", async (req, res) => {
+  for (const { method, suffix, thread } of [
+    { method: "get", suffix: "", thread: false },
+    { method: "post", suffix: "", thread: false },
+    { method: "post", suffix: "/threads", thread: true },
+  ] as const) {
+    router[method](`/companies/:companyId/chats/:agentRef${suffix}`, async (req, res) => {
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
       if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("Board user access required");
+      const input = thread ? startChatThreadSchema.parse(req.body) : null;
       const resolved = await agentsSvc.resolveByReference(companyId, req.params.agentRef as string);
       if (resolved.ambiguous) throw conflict("Agent reference is ambiguous");
       if (!resolved.agent) throw notFound("Agent not found");
       const agent = resolved.agent;
-      const existing = await svc.getConversation(companyId, agent.id, req.actor.userId);
+      const existing = await svc.getConversation(companyId, agent.id, req.actor.userId, input?.requestId);
       if (existing && !(await assertIssueReadAllowed(req, res, existing))) return;
       if (existing || method === "get") {
         res.json(existing ? (await withConversationReadState(db, companyId, req.actor.userId, [existing]))[0] : null);
         return;
       }
       const issue = await svc.create(companyId, {
-        title: `Chat with ${agent.name}`, generateConversationTitle: true, assigneeAgentId: agent.id,
+        title: input?.title ?? `Chat with ${agent.name}`, generateConversationTitle: !input, assigneeAgentId: agent.id,
         conversationAgentId: agent.id, conversationUserId: req.actor.userId,
+        conversationThreadId: input?.requestId,
         conversationState: "waiting", status: "in_review", createdByUserId: req.actor.userId,
       });
       await logActivity(db, { companyId, actorType: "user", actorId: req.actor.userId,

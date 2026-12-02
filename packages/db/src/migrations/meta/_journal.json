@@ -3669,6 +3669,13 @@
       "when": 1796174460385,
       "tag": "0525_company_trigger_settings",
       "breakpoints": true
+    },
+    {
+      "idx": 526,
+      "version": "7",
+      "when": 1796175890485,
+      "tag": "0526_chat_rail",
+      "breakpoints": true
     }
   ]
 }

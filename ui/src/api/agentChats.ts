@@ -7,7 +7,10 @@ export const agentChatsApi = {
   greet: (companyId: string, agentRef: string) => api.post<{ started: boolean; runId: string | null }>(
     `/companies/${companyId}/chats/${encodeURIComponent(agentRef)}/onboarding/greeting`, {},
   ),
-  list: (companyId: string) => api.get<Issue[]>(`/companies/${companyId}/chats`),
+  list: (companyId: string, includeThreads = false) =>
+    api.get<Issue[]>(`/companies/${companyId}/chats${includeThreads ? "?includeThreads=true" : ""}`),
+  startThread: (companyId: string, agentId: string, requestId: string, title: string) =>
+    api.post<Issue>(`/companies/${companyId}/chats/${encodeURIComponent(agentId)}/threads`, { requestId, title }),
   get: (companyId: string, agentRef: string) =>
     api.get<Issue | null>(
       `/companies/${companyId}/chats/${encodeURIComponent(agentRef)}`,

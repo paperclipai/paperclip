@@ -486,6 +486,13 @@ takes the reader to the owning task's detail page with its task breadcrumb.
 The breadcrumb uses the short UUID for conversation-backed tasks without a
 task number.
 
+The desktop chat rail opens conversations above the current company page.
+Each person's three most recent pins per company follow them across devices.
+Opening a chat on the rail updates its read state. The Agent composer starts a
+separate conversation with the default chat agent, adds the current page's
+reference to the first message, and pins the conversation after sending.
+Recent chats include both these conversations and the persistent agent chats.
+
 ### Channels and the Threads inbox
 
 The Channels sidebar opens existing agent chats. Its presence dots use the agent roster and configuration. The Threads tab lists threads you start, reply to, save, or mute in channels you can access, with the latest activity first. Opening a thread marks the displayed messages as read. A New divider shows where unread messages begin in the thread and in the channel timeline.
