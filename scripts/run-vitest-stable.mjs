@@ -349,7 +349,7 @@ function parseCliOptions(argv) {
   const shardAllowed =
     mode === serializedModeName ||
     (mode === generalModeName &&
-      ([...generalServerGroups, generalChatGroupName, generalWorkspacesAGroupName].includes(group)
+      ([...generalServerGroups, generalChatGroupName, generalServerNativeRunnerGroupName, generalWorkspacesAGroupName].includes(group)
         || Boolean(process.env.PAPERCLIP_CI_TEST_SELECTION)
           && [generalWorkspacesBGroupName, generalWorkspacesCGroupName].includes(group)));
   if (!shardAllowed && shardIndex !== null) {
@@ -548,13 +548,21 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
     return;
   }
   if (groupName === generalServerNativeRunnerGroupName) {
+    // Release verification on master runs this group in sharded Runner jobs.
+    const suites = shardCount !== null && shardCount > 1
+      ? selectGeneralServerShard(nativeRunnerSuites, shardIndex, shardCount, generalServerShardDurations)
+      : nativeRunnerSuites;
+    if (suites.length === 0) {
+      console.log(`\n[test:run] native runner vertical-slice suite shard ${shardIndex + 1}/${shardCount}: 0 suites; skipping`);
+      return;
+    }
     await runVitest(
       ["--project", "@paperclipai/server",
         // Each file owns its database, home, and processes. Keep cases serial,
         // but overlap long real lease windows in four isolated fork workers.
         ...(hasSharedTestDatabase ? serializedServerVitestArgs
           : ["--pool=forks", "--isolate", "--fileParallelism", "--maxWorkers=4"]),
-        ...nativeRunnerSuites],
+        ...suites],
       "native runner vertical-slice suite",
     );
     return;
