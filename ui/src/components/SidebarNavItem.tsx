@@ -24,6 +24,7 @@ interface SidebarNavItemProps {
   className?: string;
   labelClassName?: string;
   badge?: number;
+  badgeStyle?: "count" | "dot";
   badgeTone?: "default" | "danger" | "warning";
   badgeLabel?: string;
   textBadge?: string;
@@ -39,6 +40,8 @@ interface SidebarNavItemProps {
   trailing?: ReactNode;
   /** Rendered inside the right-aligned status cluster, before the live dot. */
   liveAccessory?: ReactNode;
+  /** Rendered at the right edge on work and conversation rows. */
+  statusIndicator?: ReactNode;
   /** Extra link handlers, such as a task's open-intent prefetch. */
   linkHandlers?: Partial<IssueNavigationPrefetchHandlers>;
   /** Keyboard shortcut shown on the row, e.g. ["G", "I"]. */
@@ -59,6 +62,7 @@ export function SidebarNavItem({
   className,
   labelClassName,
   badge,
+  badgeStyle = "count",
   badgeTone = "default",
   badgeLabel,
   textBadge,
@@ -68,6 +72,7 @@ export function SidebarNavItem({
   active,
   trailing,
   liveAccessory,
+  statusIndicator,
   linkHandlers,
   shortcut,
   compact = false,
@@ -113,7 +118,7 @@ export function SidebarNavItem({
           <span data-slot="sidebar-nav-icon" className="flex size-4 items-center justify-center" aria-hidden="true">
             {iconElement}
           </span>
-          {dotClass ? (
+          {statusIndicator ? <span className="absolute right-1.5 top-1.5">{statusIndicator}</span> : dotClass ? (
             <span
               data-slot="sidebar-rail-dot"
               className={cn("absolute right-2 top-2 size-1.5 rounded-full", dotClass)}
@@ -183,7 +188,9 @@ export function SidebarNavItem({
           )}
         </span>
       )}
-      {hasBadge && (
+      {hasBadge && badgeStyle === "dot" && <span className="ml-auto size-1.5 shrink-0 rounded-full bg-current"
+        role="img" aria-label={badgeLabel ? `${badge} ${badgeLabel}` : String(badge)} />}
+      {hasBadge && badgeStyle === "count" && (
         <Badge variant="ghost"
           aria-label={badgeLabel ? `${badge} ${badgeLabel}` : undefined}
           className={cn(
@@ -201,6 +208,7 @@ export function SidebarNavItem({
       {shortcut && shortcut.length > 0 ? (
         <Kbd reveal keys={shortcut} className="ml-0" />
       ) : null}
+      {statusIndicator}
     </NavLink>
   );
 }

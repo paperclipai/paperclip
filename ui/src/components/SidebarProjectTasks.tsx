@@ -1,3 +1,5 @@
+import { useWorkStatus } from "@/context/WorkStatusContext";
+import { WorkStatusIndicator } from "./WorkStatusIndicator";
 import { useId, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Folder, FolderOpen } from "lucide-react";
@@ -17,6 +19,7 @@ export function SidebarProjectTasks({ project, userId, renderRow, className, ren
   className?: string;
   renderTask?: (task: Issue) => ReactNode;
 }) {
+  const { forProject, forIssue } = useWorkStatus();
   const [expanded, setExpanded] = useState(false);
   const contentId = useId();
   const { data: tasks, isPending, error } = useQuery({
@@ -38,13 +41,14 @@ export function SidebarProjectTasks({ project, userId, renderRow, className, ren
       >
         <FolderIcon aria-hidden className="size-4 shrink-0" />
         <TruncatedText className="min-w-0 flex-1 truncate">{project.name}</TruncatedText>
+        <WorkStatusIndicator status={forProject(project.id, tasks)} />
       </button>
     )}
     {expanded && <div id={contentId} className="design-sidebar-primary ms-2">
       {isPending ? <p className="px-3 py-2 text-xs text-muted-foreground" role="status">Loading tasks…</p>
         : error ? <p className="px-3 py-2 text-xs text-muted-foreground" role="alert">Couldn’t load tasks.</p>
           : tasks?.length ? tasks.map(task => <div key={task.id}>{renderTask ? renderTask(task)
-            : <RecentTaskNavItem className="design-sidebar-item" task={task} label={task.title} iconNode={<StatusIcon {...taskStatusIconProps(task)} />} />}</div>)
+            : <RecentTaskNavItem className="design-sidebar-item" task={task} label={task.title} status={forIssue(task)} iconNode={<StatusIcon {...taskStatusIconProps(task)} />} />}</div>)
             : <p className="px-3 py-2 text-xs text-muted-foreground">No tasks yet.</p>}
     </div>}
   </div>;

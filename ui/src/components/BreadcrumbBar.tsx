@@ -1,3 +1,6 @@
+import { AppNavigationHistory } from "./AppNavigationHistory";
+import { SidebarCollapseToggle } from "./SidebarRail";
+import { useSidebarRail } from "@/hooks/useSidebarRail";
 import { Link } from "@/lib/router";
 import { Menu, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -67,6 +70,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
   toolbarAction?: ReactNode;
 }) {
   const coordinatorEnabled = useCoordinatorPresentation();
+  const { collapsed } = useSidebarRail();
   const {
     breadcrumbs,
     breadcrumbToolbar,
@@ -74,6 +78,10 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
     mobileToolbar,
   } = useBreadcrumbs();
   const { toggleSidebar, isMobile } = useSidebar();
+  const historyControls = !isMobile && <>
+    {coordinatorEnabled && !collapsed && <SidebarCollapseToggle />}
+    <AppNavigationHistory />
+  </>;
   const { panelVisible, togglePanelVisible } = usePanel();
   const { selectedCompanyId, selectedCompany } = useCompany();
   const taskPanelOpen = breadcrumbPanelControl?.open ?? panelVisible;
@@ -117,7 +125,9 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
 
   if (breadcrumbs.length === 0) {
     return (
-      <div className="h-(--sz-60px) shrink-0 flex items-center justify-end border-b border-border px-4 md:px-6">
+      <div className="h-(--sz-60px) shrink-0 flex items-center border-b border-border px-4 md:px-6">
+        {historyControls}
+        <div className="flex-1" />
         {globalToolbarSlots}
       </div>
     );
@@ -145,6 +155,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
     return (
       <div className="h-(--sz-60px) shrink-0 flex items-center border-b border-border px-4">
         {menuButton}
+        {historyControls}
         <h1 className="flex min-w-0 flex-1 items-baseline gap-1.5 text-sm">
           {currentCrumb.leading ? (
             <span className="flex shrink-0 items-center self-center">{currentCrumb.leading}</span>
@@ -240,6 +251,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
     return (
       <div className="h-(--sz-60px) shrink-0 flex items-center border-b border-border px-4 md:px-6">
         {menuButton}
+        {historyControls}
         <div className="min-w-0 overflow-hidden flex-1">
           {breadcrumbs[0].control ? (
             <h1 className="min-w-0 text-sm font-semibold">{breadcrumbs[0].control}</h1>
@@ -275,6 +287,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
       )}
     >
       {menuButton}
+        {historyControls}
       {breadcrumbTrail}
       {globalToolbarSlots}
       {propertiesToggle}

@@ -3,6 +3,7 @@ import { useAccountIdentity } from "./api/companies-query";
 import * as React from "react";
 import { StrictMode, useEffect } from "react";
 import * as ReactDOM from "react-dom";
+import { AppNavigationHistoryProvider } from "@/components/AppNavigationHistory";
 import { BrowserRouter } from "@/lib/router";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { App } from "./App";
@@ -136,6 +137,7 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
         <ProductAnalyticsGate />
         <ThemeProvider>
           <BrowserRouter>
+            <AppNavigationHistoryProvider>
             <CompanyProvider>
               <EditorAutocompleteProvider>
                 <ToastProvider>
@@ -163,6 +165,7 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
                 </ToastProvider>
               </EditorAutocompleteProvider>
             </CompanyProvider>
+            </AppNavigationHistoryProvider>
           </BrowserRouter>
         </ThemeProvider>
       </QueryClientProvider>
