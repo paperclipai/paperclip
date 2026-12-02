@@ -83,6 +83,7 @@ export type ActivityDetailsRedactor = (
 
 export interface PersistActivityOptions {
   redactor?: ActivityDetailsRedactor;
+  requestApiKeyId?: string | null;
 }
 
 export async function createActivityDetailsRedactor(db: Db): Promise<ActivityDetailsRedactor> {
@@ -302,6 +303,7 @@ export async function persistActivity(
     db,
     input,
     options?.redactor,
+    options && "requestApiKeyId" in options ? options.requestApiKeyId ?? null : currentRequestApiKeyId(),
   );
   const insert = (runner: Db) =>
     runner
@@ -353,7 +355,7 @@ export async function logActivitiesBatch(
 ) {
   if (inputs.length === 0) return [];
   if (inputs.length === 1) {
-    const single = await logActivity(db, inputs[0]!, postCommitPublications, options);
+    const single = await logActivity(db, inputs[0]!, postCommitPublications, { ...options, requestApiKeyId: null });
     return single ? [single] : [];
   }
 
