@@ -3463,6 +3463,41 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: "remote_execution_never_claimed" });
   });
 
+  // A hard restart reached a continued-session follow-up on a new Daytona
+  // sandbox before any executor claimed it. Admission had
+  // already rebound the previous turn's checkpoint and recorded that provider
+  // session as sessionIdBefore. Reattaching found no runner state in the new
+  // sandbox (remote_reattach_root_missing), and the failed run then became the
+  // next follow-up's metadata_format source.
+  it.each([
+    { label: "restarts", mode: "rebound" },
+    { label: "keeps a provider session no settled earlier run saved held in", mode: "no_predecessor" },
+    { label: "keeps a carried active turn held in", mode: "active_turn" },
+    { label: "keeps a projected provider event held in", mode: "provider_event" },
+    { label: "keeps a sessionIdBefore that differs from its checkpoint held in", mode: "other_session" },
+  ] as const)("$label an unclaimed continued-session follow-up", async ({ mode }) => {
+    const fixture = await seedUnlaunchedRemoteClaim(`UNCLAIMED-CONTINUED-${mode}`);
+    await reboundFollowUpCheckpoint(fixture, mode === "active_turn" ? { activeTurnId: "turn-in-flight" } : {},
+      mode !== "no_predecessor");
+    if (mode === "other_session") await fixture.db.update(heartbeatRuns).set({ sessionIdBefore: "other-thread" })
+      .where(eq(heartbeatRuns.id, fixture.runId));
+    await fixture.db.update(nativeRunFinalizations).set({ attempt: 0, controllerGeneration: 0, controllerBootId: null,
+      controllerPid: null, controllerProcessStartedAt: null, leaseOwner: null, leaseExpiresAt: null })
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    if (mode === "provider_event") await fixture.db.insert(heartbeatRunEvents).values({ companyId, runId: fixture.runId,
+      agentId, seq: 901, stream: "system", level: "info", eventType: "session.started" });
+    const [claim] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+      restartKind: "hard", runIds: [fixture.runId] });
+    if (mode !== "rebound") {
+      expect(claim).not.toMatchObject({ kind: "bootstrap_incomplete" });
+      return;
+    }
+    expect(claim).toMatchObject({ kind: "bootstrap_incomplete", runId: fixture.runId, providerAttempt: 0, controllerGeneration: 1 });
+    const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: "remote_execution_never_claimed" });
+  });
+
   it.each([
     { label: "bootstraps a follow-up carrying its predecessor's Runner identity", mode: "inherited", restarts: true },
     { label: "bootstraps a follow-up that requested its warm Runner on its predecessor's identity", mode: "inherited_requested", restarts: true },
