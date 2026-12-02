@@ -1,3 +1,5 @@
+import { rollUpWorkStatus, useWorkStatus } from "@/context/WorkStatusContext";
+import { WorkStatusIndicator } from "../WorkStatusIndicator";
 import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Archive, ChevronDown, ChevronRight, Flag, Inbox, LayoutGrid, List, ListFilter, SquarePen, Tag } from "lucide-react";
@@ -197,6 +199,7 @@ export function SessionsListHeader({ state, className }: { state: SessionsState;
 }
 
 function SessionRow({ issue, agent, state, now, selected }: { issue: Issue; agent: Agent | undefined; state: SessionsState; now: Date; selected: boolean }) {
+  const { forIssue } = useWorkStatus();
   const flagKey = sessionFlagKey(issue);
   const flagged = state.pins.keys.has(flagKey);
   return (
@@ -212,10 +215,11 @@ function SessionRow({ issue, agent, state, now, selected }: { issue: Issue; agen
         <time dateTime={sessionActivityAt(issue).toISOString()} className="w-7 shrink-0 text-right font-mono text-(length:--text-micro) tabular-nums text-muted-foreground group-hover/session:opacity-0 group-focus-within/session:opacity-0">
           {formatSessionAge(sessionActivityAt(issue), now)}
         </time>
+        <WorkStatusIndicator status={forIssue(issue)} />
       </Link>
       {state.pins.canPin && (
         <button type="button" onClick={() => state.pins.toggle(flagKey)} aria-label={flagged ? `Unflag ${issue.title}` : `Flag ${issue.title}`}
-          className="absolute right-1.5 top-1/2 flex size-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground focus-visible:opacity-100 group-hover/session:opacity-100 pointer-coarse:hidden">
+          className="absolute right-11 top-1/2 flex size-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground focus-visible:opacity-100 group-hover/session:opacity-100 pointer-coarse:hidden">
           <Flag className={cn("size-3.5", flagged && "fill-current text-(--rf-held)")} aria-hidden />
         </button>
       )}
@@ -241,6 +245,7 @@ export function SessionsEmpty({ state, className }: { state: SessionsState; clas
 /** Middle column: sessions grouped by day, newest first. */
 export function SessionsList({ state, className }: { state: SessionsState; className?: string }) {
   const now = useNow();
+  const { forIssue } = useWorkStatus();
   const selectedRef = useSelectedSessionRef();
   const agentsById = useMemo(() => new Map(state.agents.map((agent) => [agent.id, agent])), [state.agents]);
   const groups = useMemo(() => groupSessionsByDay(state.visible, now), [state.visible, now]);
@@ -256,9 +261,10 @@ export function SessionsList({ state, className }: { state: SessionsState; class
           <section key={group.label} aria-label={group.label}>
             <button type="button" aria-expanded={open}
               onClick={() => setCollapsed((current) => { const next = new Set(current); if (open) next.add(group.label); else next.delete(group.label); return next; })}
-              className="flex items-center gap-1 rounded-md px-2.5 py-1 text-(length:--text-micro) font-medium text-muted-foreground hover:text-foreground">
+              className="flex w-full items-center gap-1 rounded-md px-2.5 py-1 text-(length:--text-micro) font-medium text-muted-foreground hover:text-foreground">
               {group.label}
               <ChevronDown className={cn("size-3 transition-transform", !open && "-rotate-90")} aria-hidden />
+              <span className="ml-auto"><WorkStatusIndicator status={rollUpWorkStatus(group.sessions.map(forIssue))} /></span>
             </button>
             {open && <ul className="flex flex-col">
               {group.sessions.map((issue) => {

@@ -1,3 +1,5 @@
+import { useWorkStatus } from "@/context/WorkStatusContext";
+import { WorkStatusIndicator } from "./WorkStatusIndicator";
 import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { isWaitingToStart } from "../lib/agent-queue-wait";
 import { AgentAvatar } from "@/components/AgentAvatar";
@@ -115,7 +117,6 @@ function SidebarAgentItem({
   leaving,
   onLeaveAgent,
   onPauseResume,
-  runCount,
   setSidebarOpen,
   builtInStatus,
   starred = false,
@@ -130,13 +131,13 @@ function SidebarAgentItem({
   leaving: boolean;
   onLeaveAgent: (agent: Agent) => void;
   onPauseResume: (agent: Agent, action: "pause" | "resume") => void;
-  runCount: number;
   setSidebarOpen: (open: boolean) => void;
   builtInStatus?: BuiltInAgentStatus;
   starred?: boolean;
   onToggleStar?: (agent: Agent, starred: boolean) => void;
   starPending?: boolean;
 }) {
+  const { forAgent } = useWorkStatus();
   const routeRef = agentRouteRef(agent);
   const href = activeTab ? `${agentUrl(agent)}/${activeTab}` : agentUrl(agent);
   const editHref = `${agentUrl(agent)}/configuration`;
@@ -160,7 +161,7 @@ function SidebarAgentItem({
       label={agent.name}
       iconNode={<AgentAvatar agent={agent} size={16} className="shrink-0 h-4 w-4"/>}
       active={isActive}
-      liveCount={runCount}
+      statusIndicator={<WorkStatusIndicator status={forAgent(agent)} />}
       labelClassName={showBuiltInLifecycle ? "min-w-(--sz-4_5rem) flex-initial" : undefined}
       className={cn(
         "min-w-0 flex-1",
@@ -608,7 +609,6 @@ export function SidebarAgents({ streamlined = false }: { streamlined?: boolean }
       leaving={agentLeaving(agent)}
       onLeaveAgent={leaveAgent}
       onPauseResume={(targetAgent, action) => pauseResumeAgent.mutate({ agent: targetAgent, action })}
-      runCount={liveCountByAgent.get(agent.id) ?? 0}
       setSidebarOpen={setSidebarOpen}
       builtInStatus={builtInStatusByAgentId.get(agent.id)}
       starred={isStarredRow || isStarred(membershipsQuery.data, "agent", agent.id)}

@@ -1,3 +1,4 @@
+import { useWorkStatus } from "@/context/WorkStatusContext";
 import { useMemo } from "react";
 import type { Agent } from "@paperclipai/shared";
 import { AgentConversationSidebar } from "./AgentConversationSidebar";
@@ -18,6 +19,7 @@ const EMPTY_AGENTS: Agent[] = [];
 /** Account- and company-scoped data for the secondary chat navigation. */
 export function AgentConversationsSidebar({ compact = false, mobileSwitcher = false }: { compact?: boolean; mobileSwitcher?: boolean } = {}) {
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
+  const { forAgent } = useWorkStatus();
   const agentChatPins = useAgentChatPins();
   const unreadMessageCounts = useMemo(() => new Map((chats.data ?? [])
     .flatMap(chat => chat.conversationAgentId && chat.unreadMessageCount
@@ -84,6 +86,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     previews={previews}
     unreadAgentIds={unreadAgentIds}
     unreadMessageCounts={unreadMessageCounts}
+    workStatus={forAgent}
     pinnedAgentIds={pinnedAgentIds}
     onReorderPins={ids => agentChatPins.reorder(ids.map(id => agentChatPinKey(companyId!, id)))}
     onCreateAgent={openNewAgent} renderAgentAction={agent => <AgentChatPin agent={agent} pins={agentChatPins}

@@ -1,3 +1,4 @@
+import { useRecordRecentlyViewed } from "@/hooks/useRecentlyViewed";
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject, type UIEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -461,6 +462,7 @@ export function FileViewer({ file, onClose }: { file: CompanyArtifact; onClose: 
   const location = useLocation();
   const { pushToast } = useToastActions();
   const { userId: viewerId } = useResolvedViewerId({ enabled: true });
+  useRecordRecentlyViewed({ kind: "File", id: file.id, title: file.title, to: `/artifacts?file=${encodeURIComponent(file.id)}` });
   const [content, setContent] = useState<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const backRef = useRef<HTMLButtonElement | null>(null);

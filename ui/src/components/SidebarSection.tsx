@@ -60,6 +60,7 @@ interface SidebarSectionProps {
   };
   menu?: SidebarSectionMenu;
   headerAction?: SidebarSectionHeaderAction;
+  status?: ReactNode;
 }
 
 function SidebarSectionHeader({
@@ -67,7 +68,8 @@ function SidebarSectionHeader({
   headerAction,
   label,
   menu,
-}: Pick<SidebarSectionProps, "collapsible" | "headerAction" | "label" | "menu">) {
+  status,
+}: Pick<SidebarSectionProps, "collapsible" | "headerAction" | "label" | "menu" | "status">) {
   const { isMobile } = useSidebar();
   const [menuOpen, setMenuOpen] = useState(false);
   const hasMenu = Boolean(
@@ -177,6 +179,7 @@ function SidebarSectionHeader({
             <HeaderActionIcon className="h-3.5 w-3.5" />
           </Button>
         ) : null}
+        {status && <span className="ml-auto">{status}</span>}
       </div>
     </div>
   );
@@ -188,6 +191,7 @@ export function SidebarSection({
   collapsible,
   menu,
   headerAction,
+  status,
 }: SidebarSectionProps) {
   const content = <div className="flex flex-col gap-0.5 mt-0.5">{children}</div>;
 
@@ -199,6 +203,7 @@ export function SidebarSection({
           collapsible={collapsible}
           menu={menu}
           headerAction={headerAction}
+          status={status}
         />
         <CollapsibleContent>{content}</CollapsibleContent>
       </Collapsible>
@@ -207,7 +212,7 @@ export function SidebarSection({
 
   return (
     <div>
-      <SidebarSectionHeader label={label} menu={menu} headerAction={headerAction} />
+      <SidebarSectionHeader label={label} menu={menu} headerAction={headerAction} status={status} />
       {content}
     </div>
   );

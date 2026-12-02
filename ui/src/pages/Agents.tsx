@@ -1,3 +1,5 @@
+import { useWorkStatus } from "@/context/WorkStatusContext";
+import { WorkStatusIndicator } from "@/components/WorkStatusIndicator";
 import { PrimaryAgentIndicator } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AgentBulkRoster } from "@/components/agents/AgentBulkRoster";
 import { AgentRosterFilters, useAgentRosterFilters } from "@/components/agents/AgentRosterFilters";
@@ -431,18 +433,15 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
     );
   };
 
-  const renderAgentStatus = (agent: Agent) => (
-    <div className="flex items-center gap-3">
-      {liveRunByAgent.has(agent.id) && (
-        <LiveRunIndicator
-          agentRef={agentRouteRef(agent)}
-          runId={liveRunByAgent.get(agent.id)!.runId}
-          liveCount={liveRunByAgent.get(agent.id)!.liveCount}
-        />
-      )}
-      <AgentStatusBadge status={agent.status} />
-    </div>
-  );
+  const { forAgent } = useWorkStatus();
+  const renderAgentStatus = (agent: Agent) => {
+    const status = forAgent(agent);
+    const run = liveRunByAgent.get(agent.id);
+    const indicator = <WorkStatusIndicator status={status} />;
+    return status.working && !status.needsAttention && run
+      ? <Link to={`/agents/${agentRouteRef(agent)}/runs/${run.runId}`} aria-label="Open active run">{indicator}</Link>
+      : indicator;
+  };
 
   return (
     <div className={cn(

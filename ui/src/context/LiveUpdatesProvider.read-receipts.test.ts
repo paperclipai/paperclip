@@ -3,6 +3,7 @@ import { QueryClient, QueryObserver, type QueryKey } from "@tanstack/react-query
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("./CompanyContext", () => ({ useCompany: vi.fn() }));
 vi.mock("../api/auth", () => ({ authApi: { getSession: vi.fn() } }));
+import { sessionsQueryKey } from "../hooks/useSessions";
 import { queryKeys } from "../lib/queryKeys";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 
@@ -43,7 +44,9 @@ describe("live read receipts", () => {
     const badges = queryKeys.sidebarBadges("company-1");
     const chats = queryKeys.agentChats.list("company-1", "viewer");
     const navigation = queryKeys.issues.summaryBatch("company-1", "viewer", ["task-1"]);
-    const ownReads = [mine, touched, unread, badges, chats, navigation].map(key => watch(key));
+    const activeSessions = sessionsQueryKey("company-1", false, "viewer");
+    const archivedSessions = sessionsQueryKey("company-1", true, "viewer");
+    const ownReads = [mine, touched, unread, badges, chats, navigation, activeSessions, archivedSessions].map(key => watch(key));
     const unrelatedReads = [
       queryKeys.issues.list("company-1"),
       [...queryKeys.issues.list("company-1"), "row-context"],

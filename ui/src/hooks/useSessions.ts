@@ -1,6 +1,7 @@
 import { useCallback, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
+import { useAccountIdentity } from "@/api/companies-query";
 import { agentsApi } from "@/api/agents";
 import { authApi } from "@/api/auth";
 import { issuesApi } from "@/api/issues";
@@ -22,13 +23,14 @@ export const SESSIONS_LIMIT = 200;
 
 export type SessionsViewMode = "list" | "board";
 
-export function sessionsQueryKey(companyId: string, archived: boolean) {
-  return [...queryKeys.issues.list(companyId), "sessions", archived ? "archived" : "active", SESSIONS_LIMIT] as const;
+export function sessionsQueryKey(companyId: string, archived: boolean, userId: string | null) {
+  return [...queryKeys.issues.listTouchedByMe(companyId), "sessions", archived ? "archived" : "active", SESSIONS_LIMIT, userId] as const;
 }
 
 function fetchSessions(companyId: string, archived: boolean) {
   return issuesApi.list(companyId, {
     touchedByUserId: "me",
+    includeReadState: true,
     ...(archived ? { inboxArchive: "archived" as const } : { inboxArchivedByUserId: "me" }),
     sortField: "updated",
     sortDir: "desc",
@@ -85,22 +87,27 @@ export function useSelectedSessionRef() {
   return match ? decodeURIComponent(match[1]!) : null;
 }
 
-export function useSessions() {
+export function useSessionRows({ includeArchived = true }: { includeArchived?: boolean } = {}) {
   const { selectedCompanyId: companyId } = useCompany();
   const session = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
-  const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
-  const url = useSessionsUrlState();
-  const pins = usePinnedNavigation(userId);
+  const { current, userId } = useAccountIdentity();
   const active = useQuery({
-    queryKey: sessionsQueryKey(companyId ?? "", false),
+    queryKey: sessionsQueryKey(companyId ?? "", false, userId),
     queryFn: () => fetchSessions(companyId!, false),
-    enabled: !!companyId && session.isSuccess,
+    enabled: !!companyId && current,
   });
   const archived = useQuery({
-    queryKey: sessionsQueryKey(companyId ?? "", true),
+    queryKey: sessionsQueryKey(companyId ?? "", true, userId),
     queryFn: () => fetchSessions(companyId!, true),
-    enabled: !!companyId && session.isSuccess,
+    enabled: !!companyId && current && includeArchived,
   });
+  return { companyId, userId, session, active, archived };
+}
+
+export function useSessions() {
+  const { companyId, userId, session, active, archived } = useSessionRows();
+  const url = useSessionsUrlState();
+  const pins = usePinnedNavigation(userId);
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId!),
     queryFn: () => agentsApi.list(companyId!),

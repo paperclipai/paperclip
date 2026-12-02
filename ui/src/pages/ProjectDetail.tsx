@@ -1,3 +1,4 @@
+import { useRecordRecentlyViewed } from "@/hooks/useRecentlyViewed";
 import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { configurationWarningMessages } from "../lib/configuration-warnings";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
@@ -379,6 +380,8 @@ export function ProjectDetail() {
       : undefined,
   });
   const { data: project, isLoading, error } = projectQuery;
+  useRecordRecentlyViewed(project ? { kind: "Project", id: project.id, title: project.name,
+    to: `/projects/${encodeURIComponent(projectRouteRef(project))}` } : null, project?.companyId);
   const projectView = useQueryView(projectQuery);
   const canonicalProjectRef = project ? projectRouteRef(project) : routeProjectRef;
   const projectLookupRef = project?.id ?? routeProjectRef;
