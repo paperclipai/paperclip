@@ -12,11 +12,19 @@ import { resolvePaperclipInstanceRoot } from "./home-paths.js";
 import { serverVersion } from "./version.js";
 import { getCloudStackContext } from "./services/cloud-instance.js";
 import {
+  DEFAULT_ONBOARDING_VARIANT,
+  FREE_INFERENCE_ONBOARDING_VARIANT,
+  ONBOARDING_FLOW_FLAG_KEY,
+  isFreeInferenceOnboardingVariant,
+  normalizeOnboardingVariant,
+  type OnboardingVariant,
+} from "@paperclipai/shared";
+import {
   resetResolvedCloudTrialInferenceEnabledForTests,
   setResolvedCloudTrialInferenceEnabled,
+  setResolvedOnboardingVariant,
 } from "./services/cloud-posthog-cohort.js";
 import {
-  CLOUD_TRIAL_INFERENCE_FLAG_KEY,
   cloudTrialInferenceCohort,
   isPostHogDirectDeliveryEnabled,
   resolveCloudPostHogConfig,
@@ -161,27 +169,35 @@ export function trackCloudTrialExposure(input: {
   userId?: string | null;
   companyId?: string | null;
   enabledOverride?: boolean;
+  onboardingVariantOverride?: OnboardingVariant;
 }): void {
   const transport = directTransport;
   if (!transport) return;
   const dedupeKey = `${input.userId ?? "workspace"}:${input.companyId ?? ""}`;
   if (exposedTrialActors.has(dedupeKey)) return;
   exposedTrialActors.add(dedupeKey);
+  const onboardingVariant = input.onboardingVariantOverride
+    ? normalizeOnboardingVariant(input.onboardingVariantOverride)
+    : typeof input.enabledOverride === "boolean"
+      ? (input.enabledOverride ? FREE_INFERENCE_ONBOARDING_VARIANT : DEFAULT_ONBOARDING_VARIANT)
+      : transport.onboardingVariant;
   const enabled =
     typeof input.enabledOverride === "boolean"
       ? input.enabledOverride
-      : transport.cloudTrialInferenceEnabled;
-  if (typeof input.enabledOverride === "boolean") {
-    setResolvedCloudTrialInferenceEnabled(input.enabledOverride);
-    transport.setCloudTrialInferenceEnabled(input.enabledOverride);
-  }
+      : input.onboardingVariantOverride
+        ? isFreeInferenceOnboardingVariant(onboardingVariant)
+        : transport.cloudTrialInferenceEnabled;
+  setResolvedCloudTrialInferenceEnabled(enabled);
+  setResolvedOnboardingVariant(onboardingVariant);
+  transport.setCloudTrialInferenceEnabled(enabled);
+  transport.setOnboardingVariant(onboardingVariant);
   const cohort = cloudTrialInferenceCohort(enabled);
   void transport
     .captureCloudEvent({
       event: "$feature_flag_called",
       properties: {
-        $feature_flag: CLOUD_TRIAL_INFERENCE_FLAG_KEY,
-        $feature_flag_response: cohort,
+        $feature_flag: ONBOARDING_FLOW_FLAG_KEY,
+        $feature_flag_response: onboardingVariant,
         surface: input.surface,
       },
       contextOverride: {
@@ -189,6 +205,7 @@ export function trackCloudTrialExposure(input: {
         ...(input.companyId ? { companyId: input.companyId } : {}),
       },
       setOncePersonProperties: {
+        initial_onboarding_variant: onboardingVariant,
         cloud_trial_inference_cohort: cohort,
       },
     })
