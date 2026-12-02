@@ -61,14 +61,17 @@
     "@paperclipai/server": "workspace:*",
     "@paperclipai/shared": "workspace:*",
     "@paperclipai/hermes-paperclip-adapter": "workspace:*",
+    "acpx": "0.22.0",
     "drizzle-orm": "0.45.2",
     "dotenv": "^17.4.2",
     "commander": "^15.0.0",
     "embedded-postgres": "^18.1.0-beta.16",
-    "picocolors": "^1.1.1"
+    "picocolors": "^1.1.1",
+    "ws": "^8.22.0"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   },

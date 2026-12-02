@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Network, Monitor } from "lucide-react";
 import {
@@ -133,6 +133,17 @@ export function AiProviderSetup({
     reconnect?.routing?.models.map((m) => m.id).join(", ") ?? "",
   );
   const [apiKey, setApiKey] = useState("");
+  const [gatewayMode, setGatewayMode] = useState<"url" | "command">("url");
+  const [gatewayAgent, setGatewayAgent] = useState<
+    "claude" | "codex" | "gemini" | "kimi" | "custom"
+  >("claude");
+  const [gatewayAgentCommand, setGatewayAgentCommand] = useState("");
+  const [gatewayModel, setGatewayModel] = useState("");
+  const [gatewayCopied, setGatewayCopied] = useState(false);
+  const [gatewayName] = useState(
+    () => `Local gateway ${crypto.randomUUID().slice(0, 8)}`,
+  );
+  const gatewayCompleted = useRef(false);
   const client = useQueryClient();
   const accounts = useQuery({
     queryKey: ["ai-connections", companyId, agentId],
@@ -140,7 +151,13 @@ export function AiProviderSetup({
   });
   const accountsView = useQueryView(accounts);
   const canManageConnections = accounts.data?.canManageConnections ?? false;
-  const ownership = reconnect?.ownership ?? ownershipChoice ?? (!agentId && canManageConnections ? "shared" : "personal");
+  const localCommand =
+    provider === "gateway" && !reconnect && gatewayMode === "command";
+  const ownership =
+    reconnect?.ownership ??
+    (localCommand
+      ? "personal"
+      : ownershipChoice ?? (!agentId && canManageConnections ? "shared" : "personal"));
   const allAgents = allAgentsChoice ?? (!agentId && canManageConnections);
   const agents = useQuery({
     queryKey: ["agents", companyId, "provider-access"],
@@ -223,6 +240,83 @@ export function AiProviderSetup({
       setApiKey("");
     },
   });
+  const shellQuote = (value: string) =>
+    /^[A-Za-z0-9._:/@+-]+$/.test(value)
+      ? value
+      : `'${value.replaceAll("'", `'\\''`)}'`;
+  const gatewayCommand = (() => {
+    if (!localCommand || typeof window === "undefined") return "";
+    const parts = [
+      "paperclipai",
+      "gateway",
+      "serve",
+      "--name",
+      shellQuote(gatewayName),
+      "--agent",
+      gatewayAgent,
+      "--protocol",
+      protocol,
+      "--api-base",
+      window.location.origin,
+      "--company-id",
+      companyId,
+    ];
+    if (gatewayAgent === "custom" && gatewayAgentCommand.trim()) {
+      parts.push("--agent-command", shellQuote(gatewayAgentCommand.trim()));
+    }
+    const commandModel = gatewayModel.split(",")[0]?.trim();
+    if (commandModel) parts.push("--model", shellQuote(commandModel));
+    if (allAgents) parts.push("--all-agents");
+    else parts.push("--agent-id", ...[...agentIds].map(shellQuote));
+    return parts.join(" ");
+  })();
+  const copyGatewayCommand = async () => {
+    try {
+      await navigator.clipboard.writeText(gatewayCommand);
+      setGatewayCopied(true);
+      window.setTimeout(() => setGatewayCopied(false), 2_000);
+    } catch {
+      setGatewayCopied(false);
+    }
+  };
+  const gatewayBridge = useQuery({
+    queryKey: [
+      "ai-connections",
+      companyId,
+      "gateway-bridge",
+      gatewayName,
+      agentId ?? "",
+    ],
+    queryFn: async () => {
+      try {
+        const list = await aiConnectionsApi.list(companyId, agentId);
+        const match = (list?.connections ?? []).find(
+          (connection) =>
+            connection.name === gatewayName &&
+            connection.routing?.kind === "gateway",
+        );
+        if (!match) return null;
+        const status = await aiConnectionsApi.bridgeStatus(
+          companyId,
+          match.id,
+        );
+        return status?.online
+          ? { connectionId: match.id, grantId: match.grantId }
+          : null;
+      } catch {
+        return null;
+      }
+    },
+    enabled: localCommand,
+    refetchInterval: localCommand ? 2_000 : false,
+  });
+  useEffect(() => {
+    if (!localCommand || gatewayCompleted.current) return;
+    const ready = gatewayBridge.data;
+    if (!ready) return;
+    gatewayCompleted.current = true;
+    complete({ ...ready, method: "api_key" });
+  }, [localCommand, gatewayBridge.data, complete]);
   function selectProvider(id: string) {
     setProvider(id as ProviderChoice);
     setStep("connect");
@@ -268,13 +362,13 @@ export function AiProviderSetup({
   const accessDefaults = !reconnect ? (
     <ConnectionAccessDefaults
       companyId={companyId}
-      extra={advanced ? modelSettings : undefined}
+      extra={advanced && !localCommand ? modelSettings : undefined}
       agents={agents.data ?? []}
       sentence={connectionDefaultSummarySentence({ grantKind: ownership === "shared" ? "organization" : "user", authKind: auth === "none" ? "none" : "api_key", installChoice: allAgents ? "all" : "specific", installCount: agentIds.size })}
       capabilities={{ canCreateOrganizationGrant: canManageConnections, canSetCompanyInstall: canManageConnections }}
       authKind={auth === "none" ? "none" : "api_key"}
       grantKind={ownership === "shared" ? "organization" : "user"}
-      grantKinds={["user", "organization"]}
+      grantKinds={localCommand ? ["user"] : ["user", "organization"]}
       setGrantKind={kind => setOwnership(kind === "organization" ? "shared" : "personal")}
       installChoice={allAgents ? "all" : "specific"}
       setInstallChoice={choice => setAllAgents(choice === "all")}
@@ -340,25 +434,55 @@ export function AiProviderSetup({
           className="space-y-5"
           onSubmit={(e) => {
             e.preventDefault();
+            if (localCommand) {
+              void copyGatewayCommand();
+              return;
+            }
             save.mutate();
           }}
         >
+          {provider === "gateway" && !reconnect && (
+            <div
+              className="flex flex-wrap gap-2"
+              role="group"
+              aria-label="Custom gateway setup"
+            >
+              <Button
+                type="button"
+                size="sm"
+                variant={gatewayMode === "url" ? "secondary" : "outline"}
+                onClick={() => setGatewayMode("url")}
+              >
+                Provider URL
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={gatewayMode === "command" ? "secondary" : "outline"}
+                onClick={() => setGatewayMode("command")}
+              >
+                Run a local command
+              </Button>
+            </div>
+          )}
           {(provider === "gateway" || provider === "local") && (
             <>
-              <label className="block space-y-2 text-xs text-muted-foreground">
-                Provider URL
-                <Input
-                  aria-label="Provider URL"
-                  placeholder={
-                    provider === "local"
-                      ? "http://localhost:11434/v1"
-                      : "https://gateway.example.com/v1"
-                  }
-                  value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
-                  disabled={Boolean(reconnect)}
-                />
-              </label>
+              {!localCommand && (
+                <label className="block space-y-2 text-xs text-muted-foreground">
+                  Provider URL
+                  <Input
+                    aria-label="Provider URL"
+                    placeholder={
+                      provider === "local"
+                        ? "http://localhost:11434/v1"
+                        : "https://gateway.example.com/v1"
+                    }
+                    value={baseUrl}
+                    onChange={(e) => setBaseUrl(e.target.value)}
+                    disabled={Boolean(reconnect)}
+                  />
+                </label>
+              )}
               <label className="block space-y-2 text-xs text-muted-foreground">
                 API format
                 <Select
@@ -386,6 +510,77 @@ export function AiProviderSetup({
                   </SelectContent>
                 </Select>
               </label>
+              {localCommand && (
+                <>
+                  <label className="block space-y-2 text-xs text-muted-foreground">
+                    Local agent
+                    <Select
+                      value={gatewayAgent}
+                      onValueChange={(v) =>
+                        setGatewayAgent(v as typeof gatewayAgent)
+                      }
+                    >
+                      <SelectTrigger aria-label="Local agent" className={cn("w-full", ANALYTICS_MASK_CLASS)}>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent className={ANALYTICS_MASK_CLASS}>
+                        <SelectItem value="claude">Claude</SelectItem>
+                        <SelectItem value="codex">Codex</SelectItem>
+                        <SelectItem value="gemini">Gemini</SelectItem>
+                        <SelectItem value="kimi">Kimi</SelectItem>
+                        <SelectItem value="custom">Custom ACP agent</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </label>
+                  {gatewayAgent === "custom" && (
+                    <label className="block space-y-2 text-xs text-muted-foreground">
+                      Agent command
+                      <Input
+                        aria-label="Agent command"
+                        placeholder="my-agent --acp"
+                        value={gatewayAgentCommand}
+                        onChange={(e) =>
+                          setGatewayAgentCommand(e.target.value)
+                        }
+                      />
+                    </label>
+                  )}
+                  <label className="block space-y-2 text-xs text-muted-foreground">
+                    Model ID (optional)
+                    <Input
+                      aria-label="Model ID"
+                      placeholder="Optional model id"
+                      value={gatewayModel}
+                      onChange={(e) => setGatewayModel(e.target.value)}
+                    />
+                  </label>
+                  <div className="space-y-3 rounded-md border bg-muted/40 p-3">
+                    <p className="text-xs text-muted-foreground">
+                      Run this command on the machine with your agent. It
+                      registers this connection and keeps an outbound bridge
+                      open, so Paperclip can proxy model requests without
+                      inbound ports.
+                    </p>
+                    <pre className="whitespace-pre-wrap break-all text-xs">
+                      {gatewayCommand || "Add an agent command first."}
+                    </pre>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void copyGatewayCommand()}
+                      disabled={!gatewayCommand}
+                    >
+                      {gatewayCopied ? "Copied" : "Copy command"}
+                    </Button>
+                  </div>
+                  <p role="status" className="text-xs text-muted-foreground">
+                    {gatewayBridge.data
+                      ? "Gateway connected. Finishing setup…"
+                      : "Waiting for the command to register and connect. Keep it running."}
+                  </p>
+                </>
+              )}
             </>
           )}
           {provider === "bedrock" && (
@@ -399,7 +594,7 @@ export function AiProviderSetup({
               />
             </label>
           )}
-          {provider !== "openrouter" && (
+          {!localCommand && provider !== "openrouter" && (
             <label className="block space-y-2 text-xs text-muted-foreground">
               Authentication
               <Select
@@ -431,7 +626,7 @@ export function AiProviderSetup({
             </label>
           )}
           {
-            auth !== "none" && (
+            !localCommand && auth !== "none" && (
               <label className="block space-y-2 text-xs text-muted-foreground">
                 API key
                 <Input
@@ -471,14 +666,22 @@ export function AiProviderSetup({
               disabled={
                 save.isPending || accounts.isPending || accountsView.kind === "reconnecting" || accountsView.kind === "error" ||
                 (!reconnect && ownership === "shared" && !allAgents && agentIds.size === 0) ||
-                (auth !== "none" && !apiKey.trim())
+                (!localCommand && auth !== "none" && !apiKey.trim()) ||
+                (localCommand &&
+                  (!gatewayCommand ||
+                    (gatewayAgent === "custom" && !gatewayAgentCommand.trim()) ||
+                    (!allAgents && agentIds.size === 0)))
               }
             >
-              {save.isPending
-                ? submitLabel ? "Saving…" : "Connecting…"
-                : reconnect
-                  ? "Reconnect"
-                  : submitLabel ?? "Connect"}
+              {localCommand
+                ? gatewayCopied
+                  ? "Copied"
+                  : "Copy command"
+                : save.isPending
+                  ? submitLabel ? "Saving…" : "Connecting…"
+                  : reconnect
+                    ? "Reconnect"
+                    : submitLabel ?? "Connect"}
             </Button>
           </div>
         </form>

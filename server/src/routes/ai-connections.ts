@@ -16,8 +16,11 @@ import {
   agents,
 } from "@paperclipai/db";
 import {
+  AI_GATEWAY_BRIDGE_PATH,
+  aiConnectionMetadataSchema,
   createAiConnectionSchema,
   aiConnectionLoginIntentSchema,
+  parseAiGatewayBridgeBaseUrl,
   localAiConnectionSchema,
   localAiLoginStartSchema,
   localAiLoginCodeSchema,
@@ -27,6 +30,8 @@ import {
   type AiProvider,
   type AiConnectionBinding,
   type AiConnectionList,
+  type CreateAiConnection,
+  type AiGatewayBridgeMetadata,
   aiConnectionPoolConfigSchema,
 } from "@paperclipai/shared";
 import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getActorInfo } from "./authz.js";
@@ -37,9 +42,34 @@ import { logger } from "../middleware/logger.js";
 import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import {
+  hashAiGatewayBridgeKey,
+  isAiGatewayBridgeOnline,
+} from "../services/ai-gateway-bridge.js";
 import { validate } from "../middleware/validate.js";
 import { probeCopilotConnection } from "../services/copilot-connection-probe.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+
+function gatewayBridgeMetadataFor(
+  input: CreateAiConnection,
+): AiGatewayBridgeMetadata | undefined {
+  if (input.routing?.kind !== "gateway") return undefined;
+  const parsed = parseAiGatewayBridgeBaseUrl(input.routing.baseUrl);
+  if (!parsed) {
+    if (input.routing.baseUrl?.includes(AI_GATEWAY_BRIDGE_PATH)) {
+      throw unprocessable("The local gateway bridge URL is invalid.");
+    }
+    return undefined;
+  }
+  if (input.routing.auth === "none" || !input.apiKey) {
+    throw unprocessable("A local gateway bridge requires an API key.");
+  }
+  return {
+    id: parsed.bridgeId,
+    keyHash: hashAiGatewayBridgeKey(input.apiKey),
+    version: 1,
+  };
+}
 
 /** Agent API calls inherit authenticated run identity, never the agent's own ID. */
 export function responsibleUserForAiRequest(req: Request): string | null {
@@ -361,8 +391,36 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         undefined,
         attemptStartedAt,
         connectionRequestContext(req),
+        undefined,
+        gatewayBridgeMetadataFor(input),
       );
       res.status(201).json(result);
+    },
+  );
+  router.get(
+    "/companies/:companyId/ai-connections/:connectionId/bridge-status",
+    managementGuard("connections:read", "GET /companies/:companyId/ai-connections/:connectionId/bridge-status", { personal: true }),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      const connectionId = z.string().uuid().safeParse(req.params.connectionId);
+      if (!connectionId.success) throw notFound("AI connection not found");
+      const [row] = await db
+        .select({ config: toolConnections.config })
+        .from(toolConnections)
+        .where(
+          and(
+            eq(toolConnections.id, connectionId.data),
+            eq(toolConnections.companyId, companyId),
+            eq(toolConnections.connectionPurpose, "ai"),
+          ),
+        )
+        .limit(1);
+      const metadata = aiConnectionMetadataSchema.safeParse(row?.config?.ai);
+      if (!metadata.success || !metadata.data.gatewayBridge) {
+        throw notFound("AI connection not found");
+      }
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ online: isAiGatewayBridgeOnline(metadata.data.gatewayBridge.id) });
     },
   );
   router.post(

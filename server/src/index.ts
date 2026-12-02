@@ -161,6 +161,7 @@ import {
 import { getOperatorSettingDefaults } from "./services/setting-defaults.js";
 import { setupEnvironmentCustomImageTerminalWebSocketServer } from "./realtime/environment-custom-image-terminal-ws.js";
 import { setupLiveEventsWebSocketServer } from "./realtime/live-events-ws.js";
+import { setupAiGatewayBridgeWebSocketServer } from "./realtime/ai-gateway-bridge-ws.js";
 import { cloudActorHeaderSourceFromHeaders, resolveCloudTenantActor } from "./middleware/auth.js";
 import {
   feedbackService,
@@ -1092,6 +1093,9 @@ async function startServerWithDatabaseTeardown(
 
   let startupListenerBound = false;
   try {
+  // Register before live-events: that listener destroys upgrade sockets whose
+  // path it does not own, so bridge upgrades must claim the request first.
+  setupAiGatewayBridgeWebSocketServer(server, db as any);
   setupEnvironmentCustomImageTerminalWebSocketServer(server, db as any, {
     pluginWorkerManager,
   });

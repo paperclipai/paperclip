@@ -55,6 +55,10 @@ import { agentAvatarRoutes } from "./routes/agent-avatars.js";
 import { decisionModelRoutes } from "./routes/decision-models.js";
 import { agentObservabilityRoutes } from "./routes/agent-observability.js";
 import { aiConnectionRoutes } from "./routes/ai-connections.js";
+import {
+  aiGatewayBridgeBodyErrorHandler,
+  aiGatewayBridgeProxyRoutes,
+} from "./routes/ai-gateway-bridge.js";
 import { taskWorkspaceRoutes } from "./routes/task-workspaces.js";
 import { projectToolRoutes } from "./routes/project-tools.js";
 import { emailChannelService } from "./services/email-channels.js";
@@ -71,6 +75,8 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { Db } from "@paperclipai/db";
 import {
+  AI_GATEWAY_BRIDGE_MAX_BODY_BYTES,
+  AI_GATEWAY_BRIDGE_PATH,
   derivePaperclipViteHmrPort,
   type DeploymentExposure,
   type DeploymentMode,
@@ -568,6 +574,16 @@ export async function createApp(
   // parser so PostHog payloads stream through unread; see routes/posthog-proxy.ts.
   const posthogProxy = resolvePostHogProxyMount(process.env);
   if (posthogProxy) app.use(posthogProxy.path, posthogProxy.router);
+
+  // Model traffic for local gateway bridges streams raw in both directions.
+  // Mount before the JSON parser and compression so request bodies and SSE
+  // chunks pass through unchanged.
+  app.use(
+    AI_GATEWAY_BRIDGE_PATH,
+    express.raw({ type: () => true, limit: AI_GATEWAY_BRIDGE_MAX_BODY_BYTES }),
+    aiGatewayBridgeProxyRoutes(),
+  );
+  app.use(AI_GATEWAY_BRIDGE_PATH, aiGatewayBridgeBodyErrorHandler);
 
   app.use(
     COMPANY_IMPORT_API_PATH,

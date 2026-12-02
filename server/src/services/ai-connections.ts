@@ -39,6 +39,7 @@ import {
   type AiConnectionUsage,
   type CreateAiConnection,
   type AiConnectionLoginIntent,
+  type AiGatewayBridgeMetadata,
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { aiConnectionConfigurationFailure, aiConnectionCredentialNotSharedFailure } from "./ai-connection-configuration-failure.js";
@@ -636,6 +637,7 @@ export function aiConnectionService(db: Db) {
     attemptStartedAt = new Date(),
     managementContext?: ConnectionManagementContext,
     verifiedAccountLabel?: string,
+    gatewayBridge?: AiGatewayBridgeMetadata,
   ) {
     await managementContext?.reauthorize();
     const routing = "routing" in input ? input.routing : undefined;
@@ -831,7 +833,11 @@ export function aiConnectionService(db: Db) {
           ),
         );
       if (!app) throw unprocessable("Could not find the provider application");
-      if (reconnect)
+      if (reconnect) {
+        const existingAi = reconnect.connection.config.ai &&
+          typeof reconnect.connection.config.ai === "object"
+          ? reconnect.connection.config.ai as Record<string, unknown>
+          : {};
         await tx
           .update(toolConnections)
           .set({
@@ -839,10 +845,18 @@ export function aiConnectionService(db: Db) {
             status: "active",
             healthStatus: "ok",
             healthMessage: null,
-            config: { ...reconnect.connection.config, aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic" },
+            config: {
+              ...reconnect.connection.config,
+              ai: {
+                ...existingAi,
+                ...(gatewayBridge ? { gatewayBridge } : {}),
+              },
+              aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic",
+            },
             updatedAt: new Date(),
           })
           .where(eq(toolConnections.id, id));
+      }
       else
         await tx
           .insert(toolConnections)
@@ -862,7 +876,12 @@ export function aiConnectionService(db: Db) {
             healthStatus: "ok",
             config: {
               sourceTemplateKey: source,
-              ai: { provider: input.provider, method: input.method, ...(routing ? { routing } : {}) },
+              ai: {
+                provider: input.provider,
+                method: input.method,
+                ...(routing ? { routing } : {}),
+                ...(gatewayBridge ? { gatewayBridge } : {}),
+              },
               aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic",
             },
             createdByUserId: userId,

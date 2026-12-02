@@ -975,6 +975,48 @@ requires a complete `response_wake` object.
 Task-card account repair uses the provider reconnect form for routed accounts,
 retaining the saved endpoint, protocol, model aliases, and connection identity.
 
+### Local gateway bridge (one-command registration)
+
+The Custom gateway row also accepts a gateway that runs on the user's own
+machine. Instead of exposing an inbound URL, the user keeps one command running:
+
+```sh
+paperclipai gateway serve \
+  --agent claude \
+  --protocol messages \
+  --agent-id <agent-id> \
+  --api-base https://paperclip.example.com \
+  --company-id <company-id>
+```
+
+On startup the command starts the local agent through ACP, registers a personal
+gateway connection with `baseUrl` on the Paperclip origin
+(`/api/ai-gateway-bridge/<bridge-id>/v1`), and opens an outbound WebSocket to the
+server. Model requests the harness would normally send to a provider go to that
+URL; the server authenticates the harness credential, proxies the request over
+the bridge, and streams the local gateway's response back. No inbound ports or
+public machine URL are required, so it works behind NAT.
+
+- `--agent` accepts `claude`, `codex`, `gemini`, `kimi`, or `custom`; a custom
+  agent requires `--agent-command` and must speak ACP.
+- `--protocol messages` maps to the Anthropic provider and `responses`/`chat`
+  map to OpenAI, matching the API-format rule for every custom gateway.
+- `--agent-id` may be repeated or given several IDs; `--all-agents` installs
+  the connection for the whole company and requires a connection manager.
+- `--model` is optional. It is exposed as the connection's model id and sets
+  the agent's model environment when the agent supports one.
+- `--api-base` must point at the Paperclip server (the same origin the UI uses);
+  the command also works from the UI's Custom gateway form, which copies it.
+- `--cwd` and `--state-dir` control the local agent's working directory and its
+  ACP session state (default `~/.paperclip/gateway`).
+
+While the bridge is offline, proxied model calls return `503` with
+`gateway_offline`; an invalid bridge credential returns `401`. The connection
+shows as online only through `GET .../ai-connections/:id/bridge-status`. The
+bridge key is stored as the connection credential and is not shown again. Each
+`gateway serve` run registers a new connection; stopping the command takes that
+connection offline but keeps it saved.
+
 ## Subscription cost reporting
 
 The Costs page shows metered API spend beside the **current monthly subscription
