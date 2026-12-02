@@ -1,6 +1,8 @@
 import { ModelSourceMark } from "./onboarding/ModelSourceMark";
 import { OnboardingSignInMark, OnboardingSignInRetry } from "./AdapterLoginChrome";
-import type { AiConnectionLoginIntent } from "@paperclipai/shared";
+import { SubscriptionRecovery } from "./onboarding/SubscriptionRecovery";
+import { selectOnboardingModel } from "../lib/onboarding-model-selection";
+import type { AiManagedConnectionSummary, AiConnectionLoginIntent } from "@paperclipai/shared";
 import { cancelAdapterLoginSession, cancelPendingAdapterLogin, matchesAdapterLoginTarget } from "./useAdapterLoginCancellation";
 import { useQueryView } from "@/components/QueryView";
 import type { AgentRunner, AgentRunnerChoice } from "@paperclipai/shared";
@@ -663,17 +665,26 @@ function OnboardingWizardInner({
     apiKeyEnvKeyFor(adapterType),
     effectiveOnboardingOpen && step === 4,
   );
-  // The chooser is absent in onboarding. Prefer the user's explicit default;
-  // otherwise only reuse an unambiguous account, regardless of list ordering.
-  const savedSubscription = savedKeys.subscriptions.find((option) => option.aiConnection?.mode === "responsible_user")
-    ?? (savedKeys.subscriptions.length === 1 ? savedKeys.subscriptions[0] : undefined);
+  const [subscriptionChoice, setSubscriptionChoice] = useState<{
+    companyId: string; adapterType: string; account: AiManagedConnectionSummary | null;
+  } | null>(null);
+  const activeSubscriptionChoice = subscriptionChoice?.companyId === createdCompanyId
+    && subscriptionChoice.adapterType === adapterType ? subscriptionChoice : null;
+  const forceNewSubscription = Boolean(activeSubscriptionChoice && !activeSubscriptionChoice.account);
+  const storedSubscriptionLogin = forceNewSubscription ? null : savedKeys.storedLogin.data;
+  const savedSubscription = activeSubscriptionChoice
+    ? activeSubscriptionChoice.account ? { id: `ai:${activeSubscriptionChoice.account.grantId}`,
+      label: activeSubscriptionChoice.account.name, aiConnection: { provider: activeSubscriptionChoice.account.provider,
+        method: "subscription" as const, mode: "responsible_user" as const } } : undefined
+    : savedKeys.subscriptions.find((option) => option.aiConnection?.mode === "responsible_user")
+      ?? (savedKeys.subscriptions.length === 1 ? savedKeys.subscriptions[0] : undefined);
   const [selectedSavedKey, setSelectedSavedKey] = useState<{ companyId: string; envKey: string; id: string } | null>(null);
   const selectedApiKeyId = selectedSavedKey?.companyId === createdCompanyId && selectedSavedKey?.envKey === apiKeyEnvKeyFor(adapterType)
     ? selectedSavedKey.id
     : savedKeys.options[0]?.id;
   const selectedApiKey = savedKeys.options.find((option) => option.id === selectedApiKeyId);
   const credentialMode = credentialModeChoice ?? (
-    (savedKeys.subscriptions.length > 0 || (adapterType === "claude_local" && savedKeys.storedLogin.data))
+    (savedKeys.subscriptions.length > 0 || (adapterType === "claude_local" && storedSubscriptionLogin))
       ? "subscription" : savedKeys.options.length || adapterType === "opencode_local" ? "api" : "subscription"
   );
   const [connectAnalyticsOverride, setConnectAnalyticsOverride] = useState<{
@@ -755,7 +766,7 @@ function OnboardingWizardInner({
     const restoredBinding = restoredSetup?.companyId === createdCompanyId
       && agentHarnessType(restoredSetup.adapterType, restoredSetup.adapterConfig) === agentHarnessType(adapterType, {})
       ? restoredSetup.runtimeConfig?.aiConnection as AiConnectionBinding | undefined : undefined;
-    if (!selectedSavedKey && !apiKey.trim()) {
+    if (!activeSubscriptionChoice && !selectedSavedKey && !apiKey.trim()) {
       if (restoredBinding?.method === (credentialMode === "api" ? "api_key" : "subscription")) return restoredBinding;
       const savedEnv = restoredSetup?.companyId === createdCompanyId
         && agentHarnessType(restoredSetup.adapterType, restoredSetup.adapterConfig) === agentHarnessType(adapterType, {})
@@ -773,7 +784,7 @@ function OnboardingWizardInner({
   );
   const connectionModels = connectionModelState.connectionModels;
   const hasGatewaySelection = credentialMode === "api" && gatewayConnection?.companyId === createdCompanyId && gatewayConnection.adapterType === adapterType;
-  const connectionSelection = JSON.stringify([createdCompanyId, adapterType, runner, model, command, args, url, credentialMode, apiKey, selectedSavedKey, gatewayConnection]);
+  const connectionSelection = JSON.stringify([createdCompanyId, adapterType, runner, model, command, args, url, credentialMode, apiKey, selectedSavedKey, gatewayConnection, activeSubscriptionChoice?.account?.grantId]);
   const connectedSelectionRef = useRef<{ agentId: string; selection: string; defaultRevision: number } | null>(null);
   function rememberConnectedSelection(agentId: string) {
     connectedSelectionRef.current = { agentId, selection: connectionSelection,
@@ -1299,7 +1310,7 @@ function OnboardingWizardInner({
     name: `My ${CONNECT_SOURCE_NAMES[adapterType] ?? managedProvider} subscription`,
     ownership: "personal", agentIds: [], allAgents: true,
   }, sourcePicked && (setupPrepared || Boolean(createdAgentId)) && effectiveOnboardingOpen && step === 4 && canUseLocalLogin && credentialMode !== "api" &&
-    Boolean(managedProvider) && !savedSubscription && !savedKeys.storedLogin.data && !managedBindingForStep(),
+    Boolean(managedProvider) && !savedSubscription && !storedSubscriptionLogin && !managedBindingForStep(),
     adapterType === "claude_local" ? openedClaudeSessionId : null,
   );
   useEffect(() => {
@@ -1381,7 +1392,7 @@ function OnboardingWizardInner({
   });
   const authSignalStatus = authSignalQuery.data?.status ?? null;
   const showAdapterLoginPanel =
-    canShowAdapterLogin && (authSignalStatus === "absent" || authSignalStatus === "unknown");
+    canShowAdapterLogin && !managedBindingForStep() && (forceNewSubscription || authSignalStatus === "absent" || authSignalStatus === "unknown");
   /**
    * Restores the connect sequence after a reload.
    *
@@ -1422,7 +1433,7 @@ function OnboardingWizardInner({
       Boolean(createdCompanyId) && effectiveOnboardingOpen && step === 4 && canShowAdapterLogin && !dismissedLoginResumes.current.has(loginResumeKey),
   });
   useEffect(() => {
-    if (dismissedLoginResumes.current.has(loginResumeKey) || !activeLoginSessionQuery.data || credentialMode === "api" || savedSubscription || savedKeys.storedLogin.data) return;
+    if (dismissedLoginResumes.current.has(loginResumeKey) || !activeLoginSessionQuery.data || credentialMode === "api" || savedSubscription || storedSubscriptionLogin) return;
     // Re-derive the row's answer along with the sequence: a resumed session
     // implies a source was already picked, and the row stays a question
     // otherwise (see `sourcePicked` above).
@@ -1433,7 +1444,7 @@ function OnboardingWizardInner({
     // prompt through `onPromptReady`, below, which is what moves this beat
     // from `loading` to `ready`, exactly as a fresh press would.
     setConnectPhase((phase) => (phase === "idle" ? "loading" : phase));
-  }, [activeLoginSessionQuery.data, credentialMode, savedSubscription, savedKeys.storedLogin.data]);
+  }, [activeLoginSessionQuery.data, credentialMode, savedSubscription, storedSubscriptionLogin]);
   /**
    * The signal is being fetched and has not answered yet.
    *
@@ -1485,7 +1496,7 @@ function OnboardingWizardInner({
   const sourceSelected =
     sourcePicked && recommendedAdapters.some((opt) => opt.type === adapterType);
 
-  const hasSavedSubscription = Boolean(savedSubscription || savedKeys.storedLogin.data ||
+  const hasSavedSubscription = Boolean(savedSubscription || storedSubscriptionLogin ||
     (credentialMode !== "api" && managedBindingForStep()));
   /** Without browser login, show instructions for the selected execution environment. */
   const connectStepHasNoSandbox =
@@ -1678,7 +1689,7 @@ function OnboardingWizardInner({
       (connectAuthUrl || (
         showAdapterLoginPanel &&
         !savedSubscription &&
-        !(adapterType === "claude_local" && savedKeys.storedLogin.data)
+        !(adapterType === "claude_local" && storedSubscriptionLogin)
       )) &&
       !savedKeys.loading &&
       createdCompanyId &&
@@ -1707,7 +1718,7 @@ function OnboardingWizardInner({
   const connectCollapsed =
     connectPhase !== "idle" && connectPhase !== "unwindRow" && sourceSelected;
   const loginComputerPreparing = connectStepNeedsLogin && !loginComputerReady && !loginComputerError;
-  const connectProgress = sourceSelected && !setupPrepared && !createdAgentId && !setupError ? "Creating your agent…" : loginComputerPreparing ? "Preparing your agent's computer…" : adapterEnvLoading ? "Testing connection…" : loading ? "Connecting…" : null;
+  const connectProgress = sourceSelected && !setupPrepared && !createdAgentId && !setupError ? "Creating your agent…" : loginComputerPreparing ? "Preparing your agent's computer…" : adapterEnvLoading ? credentialMode === "subscription" ? "Checking your subscription…" : "Testing connection…" : loading ? "Connecting…" : null;
   const connectHasCard = credentialMode === "api" || connectStepNeedsLogin || connectStepHasNoSandbox || Boolean(connectProgress);
   const connectCardLive =
     connectHasCard &&
@@ -1928,6 +1939,36 @@ function OnboardingWizardInner({
     // during the collapse has no card to close and no room to give back.
     // With no card open, the row is the whole of the unwind.
     setConnectPhase(connectCardLive ? "unwindCard" : "unwindRow");
+  }
+
+  function changeOnboardingProvider() {
+    unwindConnectStep();
+    activeClaudeQualification.current = null;
+    connectedSelectionRef.current = null;
+    setAdapterEnvResult(null);
+    setAdapterEnvError(null);
+    setError(null);
+    setModel("");
+  }
+
+  function chooseOnboardingSubscription(account: AiManagedConnectionSummary | null) {
+    if (!createdCompanyId) return;
+    unwindConnectStep();
+    activeClaudeQualification.current = null;
+    connectedSelectionRef.current = null;
+    managedSubscriptionRef.current = null;
+    setSubscriptionChoice({ companyId: createdCompanyId, adapterType, account });
+    setCredentialMode("subscription");
+    setAdapterEnvResult(null);
+    setAdapterEnvError(null);
+    setClaudeOAuthStatus(null);
+    setError(null);
+    setModel("");
+    autoConnectStartedRef.current = false;
+    dismissedLoginResumes.current.delete(loginResumeKey);
+    if (!account) localLogin.retry();
+    setSourcePicked(true);
+    setConnectPhase("collapsing");
   }
 
   /**
@@ -2454,9 +2495,10 @@ function OnboardingWizardInner({
     if (binding?.mode !== "responsible_user") return;
     const cached = managedSubscriptionRef.current?.companyId === companyId
       && managedSubscriptionRef.current.binding.provider === binding.provider ? managedSubscriptionRef.current : null;
-    let grantId = cached?.grantId;
+    let grantId = activeSubscriptionChoice?.account?.grantId ?? cached?.grantId;
     if (!grantId && cached?.sessionId) grantId = (await aiConnectionsApi.loginResult(companyId, cached.sessionId)).grantId;
-    const visibleDefault = savedSubscription?.aiConnection?.mode === "responsible_user" && savedSubscription.id.startsWith("ai:")
+    const visibleDefault = !activeSubscriptionChoice
+      && savedSubscription?.aiConnection?.mode === "responsible_user" && savedSubscription.id.startsWith("ai:")
       ? savedSubscription.id.slice(3) : undefined;
     grantId ??= visibleDefault;
     if (!grantId) {
@@ -2517,8 +2559,9 @@ function OnboardingWizardInner({
         delete savedEnv.ANTHROPIC_AUTH_TOKEN;
       }
     }
-    const config = { ...savedConfig, ...builtConfig,
+    const config: Record<string, unknown> = { ...savedConfig, ...builtConfig,
       ...((savedConfig.env || builtConfig.env) ? { env: { ...savedEnv, ...((builtConfig.env as object) ?? {}) } } : {}) };
+    if (activeSubscriptionChoice && credentialMode === "subscription" && !model.trim()) delete config.model;
     if (adapterType === "claude_local" && forceUnsetAnthropicApiKey) {
       const env =
         typeof config.env === "object" &&
@@ -2609,6 +2652,7 @@ function OnboardingWizardInner({
     isCurrent = () => true,
     onQualifiedConfig?: (config: Record<string, unknown>, adapters: AdapterInfo[], environmentId: string | null) => void,
     existingAgent?: Agent,
+    onTestedConfig?: (config: Record<string, unknown>) => void,
   ): Promise<AdapterEnvironmentTestResult | null> {
     if (!runnerDiscoveryReady) return null;
     if (!createdCompanyId) {
@@ -2734,18 +2778,28 @@ function OnboardingWizardInner({
           };
           onQualifiedConfig?.(testedConfig, qualified.adapters, environmentId);
         }
-        const result = await agentsApi.testEnvironment(
-          createdCompanyId,
-          adapterType,
-          {
-            adapterConfig: testedConfig,
-            ...(savedAgent?.companyId === createdCompanyId ? { agentId: savedAgent.id } : {}),
-            ...(["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType) && testRunner !== "auto" ? { runner: testRunner } : {}),
-            ...(managedBindingForStep() ? { aiConnection: managedBindingForStep() } : {}),
-            environmentId,
+        const automaticSubscription = credentialMode === "subscription"
+          && ["claude_local", "codex_local"].includes(adapterType);
+        const tested = await selectOnboardingModel({
+          explicitModel: automaticSubscription && !createdAgentId ? undefined
+            : typeof testedConfig.model === "string" ? testedConfig.model : undefined,
+          candidates: automaticSubscription ? localLoginHealth.data?.onboardingModels?.[adapterType] : undefined,
+          signal, isCurrent: testIsCurrent,
+          probe: async selectedModel => {
+            const config = selectedModel ? { ...testedConfig, model: selectedModel } : testedConfig;
+            const result = await agentsApi.testEnvironment(createdCompanyId, adapterType, {
+              adapterConfig: config,
+              ...(savedAgent?.companyId === createdCompanyId ? { agentId: savedAgent.id } : {}),
+              ...(["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType) && testRunner !== "auto" ? { runner: testRunner } : {}),
+              ...(managedBindingForStep() ? { aiConnection: managedBindingForStep() } : {}), environmentId,
+            }, { signal });
+            return result;
           },
-          { signal },
-        );
+        });
+        if (!tested || !testIsCurrent()) return null;
+        const result = tested.result;
+        if (tested.model) testedConfig = { ...testedConfig, model: tested.model };
+        if (!blocksAgentCreate(result)) onTestedConfig?.(testedConfig);
         if (!testIsCurrent()) return null;
         if (blocksAgentCreate(result)) {
           captureOnboardingStepFailed({
@@ -2913,7 +2967,7 @@ function OnboardingWizardInner({
         if (!grantId) throw new Error("Choose a connected API account before continuing.");
         if (!await selectManagedDefault(createdCompanyId, selectedApiKey.aiConnection.provider, grantId, isCurrent, grantId)) return;
       }
-      if (credentialMode !== "api" && canUseLocalLogin && managedProvider && !managedBindingForStep() && !savedSubscription && !savedKeys.storedLogin.data) {
+      if (credentialMode !== "api" && canUseLocalLogin && managedProvider && !managedBindingForStep() && !savedSubscription && !storedSubscriptionLogin) {
         const account = await localLogin.connect();
         if (!isCurrent()) return;
         managedSubscriptionRef.current = { companyId: createdCompanyId, binding: { provider: managedProvider, method: "subscription", mode: "responsible_user" }, grantId: account.grantId };
@@ -2931,7 +2985,7 @@ function OnboardingWizardInner({
       const baseAdapterConfig = buildAdapterConfig(apiKeyStored, existingRunner, existingAgent);
       let storedClaudeLogin: ClaudeOAuthTokenStatusResponse | null = null;
       if (
-        !managedBinding && adapterType === "claude_local" &&
+        !forceNewSubscription && !managedBinding && adapterType === "claude_local" &&
         !adapterConfigHasAnthropicApiKey(baseAdapterConfig)
       ) {
         try {
@@ -2965,7 +3019,7 @@ function OnboardingWizardInner({
         // stored login, would lock out a customer who has since fixed the
         // problem or signed in.
         const cachedUsable =
-          !needsClaudeSetupQualification({ adapterType, runner, savedAgentId: createdAgentId, environment: resolvedLoginEnvironment }) && adapterEnvResult &&
+          credentialMode !== "subscription" && !needsClaudeSetupQualification({ adapterType, runner, savedAgentId: createdAgentId, environment: resolvedLoginEnvironment }) && adapterEnvResult &&
           adapterEnvResultAppliedStoredLoginRef.current === shouldApplyStoredClaudeLogin &&
           !blocksAgentCreate(adapterEnvResult)
             ? adapterEnvResult
@@ -2973,16 +3027,16 @@ function OnboardingWizardInner({
         const result =
           cachedUsable ??
           (await runAdapterEnvironmentTest(hireAdapterConfig, shouldApplyStoredClaudeLogin, isCurrent,
-            (config, adapters, environmentId) => { hireAdapterConfig = config; qualifiedDiscovery = { adapters, environmentId }; }, existingAgent));
+            (config, adapters, environmentId) => { hireAdapterConfig = config; qualifiedDiscovery = { adapters, environmentId }; }, existingAgent, config => { hireAdapterConfig = config; }));
         if (!result || !isCurrent()) return;
         // Block the hire on a failed environment test. Also block it on a
         // pass or a warn result that reports missing authentication — the
         // agent cannot run without one of those.
         if (blocksAgentCreate(result)) {
-          const nativeCodexError = adapterType === "codex_local" && result.adapterType === "paperclip_runner"
+          const nativeConnectionError = ["codex_local", "claude_local"].includes(adapterType) && result.adapterType === "paperclip_runner"
             ? result.checks.find(check => check.level === "error")?.message : undefined;
           setError(
-            nativeCodexError || (result.status === "fail"
+            nativeConnectionError || (result.status === "fail"
               ? cloudInstance
                 ? "Paperclip couldn't finish connecting this agent. Try connecting again."
                 : "The environment test failed. Fix the reported checks before you hire this agent."
@@ -3819,7 +3873,7 @@ function OnboardingWizardInner({
                          No "Use saved login" control: the hire step already
                          applies a stored login on its own. */
                       <AdapterLoginPanel
-                        key={`${adapterType}:${loginHostId}:${host.agentId ?? ""}`}
+                        key={`${adapterType}:${loginHostId}:${host.agentId ?? ""}:${activeSubscriptionChoice ? activeSubscriptionChoice.account?.grantId ?? "new" : "saved"}`}
                         companyId={createdCompanyId}
                         adapterType={adapterType}
                         environmentId={loginHostId}
@@ -3999,6 +4053,18 @@ function OnboardingWizardInner({
                       </details>
                     )}
                   </motion.div>
+
+                  {sourceSelected && createdCompanyId && managedSubscriptionProvider && credentialMode === "subscription"
+                    && !loading && (error || visibleAdapterEnvError || adapterEnvResult?.status === "fail" || retryLogin || localLogin.error || loginComputerError) && (
+                    <SubscriptionRecovery key={`${createdCompanyId}:${adapterType}`}
+                      companyId={createdCompanyId} provider={managedSubscriptionProvider}
+                      grantId={managedSubscriptionRef.current?.companyId === createdCompanyId
+                        && managedSubscriptionRef.current.binding.provider === managedSubscriptionProvider
+                        ? managedSubscriptionRef.current.grantId ?? null
+                        : activeSubscriptionChoice ? activeSubscriptionChoice.account?.grantId ?? null : undefined}
+                      disabled={adapterEnvLoading}
+                      onChoose={chooseOnboardingSubscription} onChangeProvider={changeOnboardingProvider} />
+                  )}
 
                   {/* Conditional adapter fields */}
 

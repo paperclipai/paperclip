@@ -9822,7 +9822,10 @@ export async function probeNativeRunnerEnvironment(options: {
       }
       if (event.eventType === "turn.failed" || event.eventType === "turn.interrupted" || event.eventType === "turn.cancelled") {
         const detail = record(event.payload.error).message;
-        throw new Error(typeof detail === "string" ? detail : "The native provider hello probe failed.");
+        const providerFailure = readProviderFailure(record(event.payload.error).providerFailure)
+          ?? readProviderFailure(event.payload.providerFailure);
+        throw Object.assign(new Error(typeof detail === "string" ? detail : "The native provider hello probe failed."),
+          providerFailure ? { providerFailure } : {});
       }
     }
     throw new Error("The native provider hello probe ended without a successful turn.");
