@@ -37,6 +37,9 @@ vi.mock("./components/ProductionLayout", async () => {
   const { Outlet } = await import("react-router-dom");
   return { ProductionLayout: () => <Outlet /> };
 });
+vi.mock("./components/chat-rail/CompanyChatRail", () => ({
+  CompanyChatRailLayout: ({ children }: { children: ReactNode }) => <>{children}</>,
+}));
 
 vi.mock("./components/PageLoadTracker", () => ({ PageLoadTracker: () => null }));
 vi.mock("./components/OnboardingWizardVariant", () => ({
