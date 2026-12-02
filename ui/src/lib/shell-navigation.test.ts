@@ -21,13 +21,15 @@ describe("shell navigation", () => {
   it("classifies the built-in contextual surfaces", () => {
     expect(classifyShellRoute("/PAP/company/settings/secrets", "PAP").builtInContextualSurface).toBe("settings");
     expect(classifyShellRoute("/PAP/company/export", "PAP").builtInContextualSurface).toBe("settings");
+    expect(classifyShellRoute("/PAP/apps", "PAP").builtInContextualSurface).toBe("settings");
+    expect(classifyShellRoute("/PAP/apps/plugin/gallery:github", "PAP").builtInContextualSurface).toBe("settings");
     expect(classifyShellRoute("/PAP/apps/connections", "PAP").builtInContextualSurface).toBe("apps");
     expect(classifyShellRoute("/PAP/tools/runtime", "PAP").builtInContextualSurface).toBe("apps");
     expect(classifyShellRoute("/PAP/agents/agent-1/instructions", "PAP").builtInContextualSurface).toBe("agent");
     expect(classifyShellRoute("/PAP/agents/agent-1/runs/run-1", "PAP").builtInContextualSurface).toBe("agent");
     // A routine is one page in the global shell; it has no section sidebar.
     expect(classifyShellRoute("/PAP/routines/routine-1", "PAP").builtInContextualSurface).toBeNull();
-    expect(classifyShellRoute("/PAP/skills", "PAP").builtInContextualSurface).toBe("skills");
+    expect(classifyShellRoute("/PAP/skills", "PAP").builtInContextualSurface).toBe("settings");
     expect(classifyShellRoute("/PAP/skills/studio/skill-1", "PAP").builtInContextualSurface).toBe("skills");
   });
 

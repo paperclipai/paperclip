@@ -138,12 +138,9 @@ export function Layout() {
   const navigate = useNavigate();
   const location = useLocation();
   const navigationType = useNavigationType();
-  const isTaskDetailRoute = classifyShellRoute(location.pathname, companyPrefix).isTaskDetail;
-  const isCompanySettingsRoute = [
-    "/company/settings",
-    "/company/export",
-    "/company/import",
-  ].some((settingsPath) => location.pathname.includes(settingsPath));
+  const shellRoute = classifyShellRoute(location.pathname, companyPrefix);
+  const isTaskDetailRoute = shellRoute.isTaskDetail;
+  const isCompanySettingsRoute = shellRoute.builtInContextualSurface === "settings";
   const companyPathSegments = getCompanyPathSegments(
     location.pathname,
     companyPrefix,

@@ -1004,9 +1004,9 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const openRow = pluginKey ? rows.find((row) => row.key === pluginKey || row.slug === pluginKey) ?? null : null;
   const openRowName = openRow?.name ?? null;
   useEffect(() => {
-    setBreadcrumbs(pluginKey ? [{ label: "Plugins", href: "/apps" }, { label: openRowName ?? "Plugin" }]
-      : categoryId ? [{ label: "Plugins", href: "/apps" }, { label: PLUGIN_CATEGORIES[categoryId].label }]
-      : [{ label: "Plugins" }]);
+    setBreadcrumbs(pluginKey ? [{ label: "Connectors", href: "/apps" }, { label: openRowName ?? "Plugin" }]
+      : categoryId ? [{ label: "Connectors", href: "/apps" }, { label: PLUGIN_CATEGORIES[categoryId].label }]
+      : [{ label: "Connectors" }]);
     return () => setBreadcrumbs([]);
   }, [setBreadcrumbs, pluginKey, openRowName, categoryId]);
   useEffect(() => { setQuery(""); setPage(1); }, [categoryId]);
@@ -1125,7 +1125,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       title: action.title,
       disabled: !action.href && !row.aggregatorApp,
       onSelect: () => {
-        if (action.href && !isInstalled(row) && isOneClickOAuthApp(row.entry) && reserveOneClickPopup()) {
+        if (action.href?.startsWith("/apps/connect?source=") && !isInstalled(row) && isOneClickOAuthApp(row.entry) && reserveOneClickPopup()) {
           navigate(`${action.href}&${ONE_CLICK_PARAM}=1`);
           return;
         }
@@ -1754,11 +1754,12 @@ function ConnectionAccountRow({
           <DropdownMenuContent className={ANALYTICS_MASK_CLASS} align="end">
             {account?.canSetDefault && aiDefaults && !aiDefaults.accounts.error && <AiDefaultMenuItem account={account}
               pending={aiDefaults.pending(account.provider)} onSelect={() => aiDefaults.choose(account)} />}
-            <DropdownMenuItem
-              onSelect={() => onNavigate(`/apps/${connection.id}/permissions`)}
-            >
-              Permissions
+            <DropdownMenuItem onSelect={() => onNavigate(`/apps/${connection.id}/permissions?rename=1`)}>
+              Rename
             </DropdownMenuItem>
+            {setupEnabled && (state.kind === "draft" || state.kind === "attention") ? (
+              <DropdownMenuItem onSelect={() => onNavigate(actionHref)}>Set credential</DropdownMenuItem>
+            ) : null}
             {onRefreshComposio ? <DropdownMenuItem disabled={refreshingComposio} onSelect={onRefreshComposio}>
               {refreshingComposio ? <Loader2 className="animate-spin" /> : null}
               Refresh {isAppAggregator(row.slug) ? AGGREGATOR_NAMES[row.slug] : "Composio"}
@@ -1768,7 +1769,7 @@ function ConnectionAccountRow({
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" onSelect={onRemove}>
               <Trash2 />
-              Remove connection
+              Disconnect
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>

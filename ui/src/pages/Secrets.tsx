@@ -2204,6 +2204,19 @@ export function Secrets() {
             <h1 className="text-lg font-semibold">Secrets</h1>
           </div>
           <div className="flex items-center gap-2">
+            {activeTab === "secrets" ? (
+              <div className="relative hidden min-w-40 sm:block lg:w-64">
+                <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  placeholder="Search all secrets"
+                  className="pl-7 text-xs sm:text-sm"
+                  aria-label="Search secrets"
+                  data-page-search-target="true"
+                />
+              </div>
+            ) : null}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button variant="ghost" size="icon-sm" aria-label="More secret actions">
@@ -2275,7 +2288,7 @@ export function Secrets() {
 
         <TabsContent value="secrets" className="flex flex-col gap-3">
           <div data-canonical-toolbar="secrets" role="toolbar" aria-label="Secrets controls" className="flex flex-wrap items-center gap-2">
-            <div className="relative w-full sm:w-64 md:w-80">
+            <div className="relative w-full sm:hidden">
               <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
                 value={search}

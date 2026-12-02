@@ -86,6 +86,7 @@ export function buildSettingsNavGroups({
       label: "Company",
       items: items(
         { key: "general", label: "General", to: "/company/settings", end: true, keywords: "company organization name hiring decisions" },
+        { key: "skills", label: "Skills", to: "/skills", end: true, keywords: "library installed workflows" },
         { key: "triggers", label: "Triggers", to: "/company/settings/triggers", end: true, keywords: "routines loops schedules webhooks events pause" },
         showPage("company.members") && { key: "members", label: "Members", to: "/company/settings/members", end: true, badge: joinRequests, keywords: "team people invites join" },
         ...pluginSlots
@@ -105,6 +106,7 @@ export function buildSettingsNavGroups({
     {
       label: "Connections",
       items: items(
+        { key: "connectors", label: "Connectors", to: "/apps", keywords: "apps plugins tools mcp channels" },
         { key: "connections", label: "Connections", to: "/company/settings/connections", end: true, keywords: "gmail slack github linear" },
         { key: "finance", label: "Finance", to: "/company/settings/finance", end: true, keywords: "bank banks accounts money simplefin mercury creditwise connected sources balances" },
         showPage("company.secrets") && { key: "secrets", label: "Secrets", to: "/company/settings/secrets", end: true, keywords: "keys tokens" },
@@ -143,7 +145,7 @@ const settingsIcons: Record<string, LucideIcon> = {
   "agent-defaults": Bot, "ai-accounts": KeyRound, instructions: BookOpen, adapters: Monitor,
   general: Settings, triggers: Repeat, members: UsersRound, connections: Plug, finance: Landmark, secrets: KeyRound,
   environments: Globe, access: ShieldCheck, "feature-flags": FlaskConical, plugins: Plug,
-  usage: ChartNoAxesColumn, export: Download, import: Upload,
+  skills: BookOpen, connectors: Plug, usage: ChartNoAxesColumn, export: Download, import: Upload,
 };
 
 const itemClassName = ({ isActive }: { isActive: boolean }) =>

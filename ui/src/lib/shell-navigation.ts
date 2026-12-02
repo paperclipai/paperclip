@@ -36,11 +36,13 @@ export function classifyShellRoute(
     && agentSegment !== "new"
     && !["all", "active", "paused", "error", "builtin"].includes(agentSegment ?? "");
   const isSkillsSurface = root === "skills";
+  const isSettingsCatalog = (root === "apps" && (companySegments.length === 1 || ["plugin", "category"].includes(companySegments[1]?.toLowerCase() ?? "")))
+    || (isSkillsSurface && companySegments.length === 1);
 
   return {
     companySegments,
     isTaskDetail: (root === "issues" || root === "chats" || root === "sessions") && companySegments.length >= 2,
-    builtInContextualSurface: isCompanySettings
+    builtInContextualSurface: isCompanySettings || isSettingsCatalog
       ? "settings"
       : root === "apps" || root === "tools"
         ? "apps"

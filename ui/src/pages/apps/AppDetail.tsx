@@ -347,6 +347,14 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   });
   const [renaming, setRenaming] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
+  useEffect(() => {
+    if (!connection || searchParams.get("rename") !== "1") return;
+    setNameDraft(appName);
+    setRenaming(true);
+    const next = new URLSearchParams(searchParams);
+    next.delete("rename");
+    navigate(`${appTabHref(connection.id, activeTab ?? "permissions")}${next.size ? `?${next}` : ""}`, { replace: true });
+  }, [activeTab, appName, connection, navigate, searchParams]);
   const rename = useMutation({
     mutationFn: (name: string) => toolsApi.updateConnection(connectionId, { name }),
     onSuccess: () => {

@@ -292,7 +292,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const defaultMobileDrawerPane: "workspace" | "contextual" =
     hasSecondarySidebar && mobileContextualNav == null ? "contextual" : "workspace";
   const [mobileDrawerPane, setMobileDrawerPane] = useState<"workspace" | "contextual">(defaultMobileDrawerPane);
-  const keepsPrimarySidebar = streamlinedUiEnabled && hasSecondarySidebar && (
+  const keepsPrimarySidebar = streamlinedUiEnabled && !isCompanySettingsRoute && hasSecondarySidebar && (
     showsChatList
     || shellRoute.builtInContextualSurface === "agent"
     || isAppsRoute
