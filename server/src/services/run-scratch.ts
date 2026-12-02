@@ -31,8 +31,6 @@ export type HeartbeatRunScratchCleanupResult =
   | { removed: false; dir: string; reason: "missing" | "unmarked" | "owner_mismatch" | "process_group_alive" };
 
 const TEMP_ENV_KEYS = ["TMPDIR", "TEMP", "TMP"] as const;
-// Tools bind Unix sockets beneath $TMPDIR (Chromium adds a 45-byte suffix),
-// and sun_path allows only 104-108 bytes, so the scratch dir name stays short.
 const RUN_SCRATCH_DIR_PREFIX = "pc-";
 const LEGACY_RUN_SCRATCH_DIR_PREFIX = "paperclip-run-";
 const RUN_SEGMENT_CHARS = 8;
@@ -217,8 +215,7 @@ export async function sweepOrphanedRunScratch(input: {
 
   // A per-run sweep pre-filters by the run segment of the directory name, so it
   // is not limited by unrelated entries. A global sweep rotates its start so
-  // entries that are always kept cannot starve later ones. The needle has no
-  // trailing separator so it also matches legacy names with a longer run segment.
+  // entries that are always kept cannot starve later ones.
   const runNeedle = input.runId !== undefined ? `-${runPathSegment(input.runId)}` : null;
   const named = entries
     .filter((entry) =>

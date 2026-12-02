@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -141,7 +142,7 @@ describe("heartbeat run scratch cleanup", () => {
   });
 
   it("lets a per-run sweep find the run's scratch dir", async () => {
-    const runId = "a1b2c3d4-0000-4000-8000-000000000000";
+    const runId = randomUUID();
     const scratch = await trackScratch(await prepareHeartbeatRunScratch({ companyId: "c", agentId: "a", runId }));
 
     const result = await sweepOrphanedRunScratch({
