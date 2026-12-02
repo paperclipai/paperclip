@@ -18,3 +18,14 @@ export function buildNewAgentRuntimeConfig(input?: {
 
   return config;
 }
+
+export function buildOnboardingAgentRuntimeConfig(
+  savedRuntimeConfig: Record<string, unknown> = {},
+  options?: { preserveExisting?: boolean },
+): Record<string, unknown> {
+  const { aiConnection: _savedBinding, ...runtimeConfig } = savedRuntimeConfig;
+  return {
+    ...runtimeConfig,
+    ...(!options?.preserveExisting ? buildNewAgentRuntimeConfig() : {}),
+  };
+}
