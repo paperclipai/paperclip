@@ -12,6 +12,7 @@ import {
   isCloudTrialLlmBlocked,
   isFreeInferenceOnboardingVariant,
   requestCloudTrialConnectModal,
+  shouldSkipEarlyOnboardingSetupDraft,
   subscribeCloudTrialConnectModal,
   type CloudTrialInferenceStatusCompat,
 } from "@/lib/cloud-trial-gate";
@@ -98,6 +99,27 @@ describe("cloud-trial-gate helpers", () => {
     expect(isFreeInferenceOnboardingVariant(baseStatus)).toBe(true);
     expect(isFreeInferenceOnboardingVariant({ ...baseStatus, onboardingVariant: "baseline" })).toBe(false);
     expect(isFreeInferenceOnboardingVariant(null)).toBe(false);
+  });
+
+  it("skips Step 3 early setup draft when free_inference_1 is active or variant is still pending", () => {
+    expect(
+      shouldSkipEarlyOnboardingSetupDraft({
+        isFreeInferenceOnboarding: true,
+        onboardingVariantPending: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldSkipEarlyOnboardingSetupDraft({
+        isFreeInferenceOnboarding: false,
+        onboardingVariantPending: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldSkipEarlyOnboardingSetupDraft({
+        isFreeInferenceOnboarding: false,
+        onboardingVariantPending: false,
+      }),
+    ).toBe(false);
   });
 
   it("derives gateReason and llmBlocked for both work_requires_model and exhausted", () => {
