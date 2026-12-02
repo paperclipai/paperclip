@@ -1,5 +1,5 @@
-import { environmentSupportsLoginPty } from "@paperclipai/shared";
-import { useState, type ReactNode } from "react";
+import { AI_CONNECTION_CAPABILITIES, adapterLoginCommandKey, pluginLoginChoices, environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
+import { useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type AiProvider, type AiAuthMethod, type AiConnectionLoginIntent } from "@paperclipai/shared";
 import { AgentProviderConnection } from "@/components/new-agent/AgentProviderConnection";
@@ -10,6 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { describeError } from "@/api/errors";
 import { environmentsApi } from "@/api/environments";
+import { healthApi } from "@/api/health";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { queryKeys } from "@/lib/queryKeys";
@@ -25,6 +26,10 @@ type Props = {
   connectionId?: string;
   name: string;
   hideName?: boolean;
+  defaultAccountDialog?: boolean;
+  inlineOpenAiSubscription?: boolean;
+  onOtherModels?: () => void;
+  advancedProviders?: ReactNode;
   nameForMethod?: (method: AiAuthMethod) => string;
   ownership: "personal" | "shared";
   agentIds: string[];
@@ -43,8 +48,10 @@ export function AiConnectionCredentialStep(props: Props) {
   return <SubscriptionConnectionStep {...props} />;
 }
 
-function SubscriptionConnectionStep({ companyId, provider, initialMethod, fixedMethod, connectionId, name: initialName, hideName, nameForMethod, ownership, agentIds, allAgents, environmentId: suppliedEnvironmentId, loginAgentId, onComplete, onCancel, defaults, disabled }: Props) {
+function SubscriptionConnectionStep({ defaultAccountDialog, inlineOpenAiSubscription, onOtherModels, advancedProviders, companyId, provider, initialMethod, fixedMethod, connectionId, name: initialName, hideName, nameForMethod, ownership, agentIds, allAgents, environmentId: suppliedEnvironmentId, loginAgentId, onComplete, onCancel, defaults, disabled }: Props) {
   const [name, setName] = useState(initialName);
+  const [draftMethod, setDraftMethod] = useState<"subscription" | "api">(initialMethod === "api_key" ? "api" : "subscription");
+  const [draftKey, setDraftKey] = useState("");
   const [chosenEnvironment, setChosenEnvironment] = useState<string>();
   const client = useQueryClient();
   const envs = useQuery({ queryKey: queryKeys.environments.list(companyId), queryFn: () => environmentsApi.list(companyId) });
@@ -52,12 +59,14 @@ function SubscriptionConnectionStep({ companyId, provider, initialMethod, fixedM
   const settings = useQuery({ queryKey: queryKeys.instance.settings, queryFn: instanceSettingsApi.get });
   const experimental = useQuery({ queryKey: queryKeys.instance.experimentalSettings, queryFn: instanceSettingsApi.getExperimental });
   const general = useQuery({ queryKey: queryKeys.instance.generalSettings, queryFn: instanceSettingsApi.getGeneral });
+  const health = useQuery({ queryKey: queryKeys.health, queryFn: healthApi.get, enabled: provider === "google" });
   const envsView = useQueryView(envs);
   const capsView = useQueryView(caps);
   const settingsView = useQueryView(settings);
   const experimentalView = useQueryView(experimental);
   const generalView = useQueryView(general);
   const views = [envsView, capsView, settingsView, experimentalView, generalView];
+  const hostedGoogleSignIn = provider === "google" && Boolean(health.data?.hostedGoogleAiLoginSupported);
   const forced = resolveForcedKubernetesEnvironment(general.data?.executionMode, envs.data ?? []);
   let environmentId: string | null = null;
   let environmentError: string | undefined;
@@ -70,48 +79,68 @@ function SubscriptionConnectionStep({ companyId, provider, initialMethod, fixedM
       managedSandboxEnvironmentId: resolveManagedSandboxEnvironmentId(envs.data),
       visibleEnvironmentIds: envs.data?.map((env) => env.id),
     });
-  } catch (error) { environmentError = describeError(error).body; }
-  const loginEnvironments = (envs.data ?? []).filter((env) =>
-    env.status === "active" && (env.driver === "local" || (provider !== "google" && environmentSupportsLoginPty(env, caps.data, provider === "openai" ? "codex_local" : provider === "anthropic" ? "claude_local" : "unsupported"))),
-  );
-  // Signing in may use a different environment from later agent execution.
-  // Prefer a supported login environment without changing any agent routing.
-  if (!forced.forced && !suppliedEnvironmentId && !chosenEnvironment &&
-      !loginEnvironments.some((env) => env.id === environmentId)) {
-    environmentId = loginEnvironments[0]?.id ?? null;
+  } catch (error) {
+    if (!hostedGoogleSignIn) environmentError = describeError(error).body;
   }
-  const environment = envs.data?.find((env) => env.id === environmentId);
-  const canLogin = environmentSupportsLoginPty(environment, caps.data, provider === "openai" ? "codex_local" : provider === "anthropic" ? "claude_local" : "unsupported");
-  const loading = [envs, caps, settings, experimental, general].some((query) => query.isPending) || views.some((view) => view.kind === "reconnecting");
+  const subscriptionAdapter = AI_CONNECTION_CAPABILITIES[provider].methods.subscription?.adapters[0];
+  const loginAdapter = subscriptionAdapter && adapterLoginCommandKey(subscriptionAdapter) ? subscriptionAdapter : undefined;
+  const { catalog, choices, loginEnvironments } = useMemo(() => {
+    const rows = envs.data ?? [];
+    const catalog = new Map(rows.map(env => [env.id, env]));
+    const choices = new Map(Object.entries(caps.data?.pluginLoginTargets ?? {}).map(([plugin, targets]) =>
+      [plugin, pluginLoginChoices(targets, loginAdapter ?? "",
+        { ownEnvironmentId: loginAgentId ? suppliedEnvironmentId ?? settings.data?.defaultEnvironmentId : null })]));
+    const loginEnvironments = rows.filter(env => {
+      if (env.status !== "active") return false;
+      if (env.driver === "local") return true;
+      const key = env.driver === "plugin" && (env.pluginDriver ?? env.config).pluginKey;
+      const preferred = typeof key === "string" ? choices.get(key) : undefined;
+      return Boolean(loginAdapter && (!preferred || preferred.has(env.id)) && environmentSupportsLoginPty(env, caps.data, loginAdapter));
+    });
+    return { catalog, choices, loginEnvironments };
+  }, [envs.data, caps.data, loginAdapter, loginAgentId, suppliedEnvironmentId, settings.data?.defaultEnvironmentId]);
+  const requestedEnvironment = catalog.get(environmentId ?? "");
+  const key = requestedEnvironment?.driver === "plugin" && (requestedEnvironment.pluginDriver ?? requestedEnvironment.config).pluginKey;
+  const preferred = loginAdapter && typeof key === "string" ? choices.get(key) : undefined;
+  let environment = preferred && !preferred.has(environmentId ?? "")
+    ? catalog.get(preferred.values().next().value ?? "") : requestedEnvironment;
+  if (!forced.forced && !suppliedEnvironmentId && !chosenEnvironment && environment?.id === requestedEnvironment?.id &&
+      !loginEnvironments.some(env => env.id === environmentId)) {
+    environment = loginEnvironments[0];
+  }
+  environmentId = environment?.id ?? null;
+  const canLogin = loginAdapter !== undefined && environmentSupportsLoginPty(environment, caps.data, loginAdapter);
+  const loading = [envs, caps, settings, experimental, general].some((query) => query.isPending) || (provider === "google" && health.isPending) || views.some((view) => view.kind === "reconnecting");
   const loadError = views.find((view) => view.kind === "error");
   const intent: AiConnectionLoginIntent = { provider: provider as AiConnectionLoginIntent["provider"], method: "subscription", name, ownership, agentIds, allAgents, connectionId };
-  return <div className="mx-auto w-full min-w-0 max-w-xl space-y-6">
-    {!hideName && <label className="block space-y-2 text-sm">Connection name<Input value={name} onChange={(event) => setName(event.target.value)} disabled={Boolean(connectionId)} /></label>}
+  const dialogFields = defaultAccountDialog && (provider === "anthropic" || provider === "openai");
+  const accountFields = <>{!hideName && <label className="grid gap-2 text-sm">Connection name<Input value={name} onChange={(event) => setName(event.target.value)} disabled={Boolean(connectionId)} /></label>}{defaults}</>;
+  return <div className={dialogFields ? "w-full min-w-0 space-y-6" : "mx-auto w-full min-w-0 max-w-xl space-y-6"}>
+    {!dialogFields && accountFields}
     {!suppliedEnvironmentId && !forced.forced && loginEnvironments.length > 1 && <Select value={environmentId ?? ""} onValueChange={setChosenEnvironment}>
       <SelectTrigger className={ANALYTICS_MASK_CLASS} aria-label="Sign-in environment"><SelectValue placeholder="Sign-in environment" /></SelectTrigger>
       <SelectContent className={ANALYTICS_MASK_CLASS}>{loginEnvironments.map((env) => <SelectItem key={env.id} value={env.id}>{env.name}</SelectItem>)}</SelectContent>
     </Select>}
     {loadError ? <QueryErrorState size="inline" error={loadError.error} action="prepare sign-in" onRetry={loadError.retry} retrying={loadError.isFetching} />
-      : environmentError ? <p role="alert" className="text-sm text-destructive">{environmentError}</p> : null}
-    {defaults}
-    {loading ? <p role="status" className="text-sm text-muted-foreground">Preparing sign-in…</p> : <AgentProviderConnection
-      key={environmentId ?? "local"}
+      : environmentError && !loading ? <p role="alert" className="text-sm text-destructive">{environmentError}</p> : null}
+    {loading && !dialogFields ? <p role="status" className="text-sm text-muted-foreground">Preparing sign-in…</p> : <AgentProviderConnection
+      key={JSON.stringify([companyId, provider, connectionId, requestedEnvironment?.id])}
       companyId={companyId}
       adapterType={provider === "google" ? "antigravity_runtime" : provider === "anthropic" ? "claude_local" : provider === "xai" ? "grok_local" : "codex_local"}
       environmentId={environmentId}
-      canLogin={canLogin}
-      requiresAgent={environment?.driver === "plugin"}
-      agentId={environmentId === (suppliedEnvironmentId ?? settings.data?.defaultEnvironmentId) ? loginAgentId : undefined}
-      localEnvironment={environment?.driver === "local"}
+      canLogin={!loading && canLogin}
+      requiresAgent={environmentLoginRequiresAgent(environment, caps.data)}
+      agentId={environmentLoginRequiresAgent(environment, caps.data) && environmentId === (suppliedEnvironmentId ?? settings.data?.defaultEnvironmentId) ? loginAgentId : undefined}
+      localEnvironment={!loading && environment?.driver === "local"}
       onBack={onCancel}
       onConnected={() => {}}
       testConnection={async () => false}
-      managedAccount={{ intent, nameForMethod, initialMethod, fixedMethod: fixedMethod ?? Boolean(connectionId), disabled: disabled || loading || Boolean(environmentError) || Boolean(loadError) || !name.trim(), onComplete: (result) => { void client.invalidateQueries({ queryKey: ["ai-connections", companyId] }); void client.invalidateQueries({ queryKey: ["tools"] }); onComplete(result); } }}
+      managedAccount={{ draft: dialogFields ? { method: draftMethod, setMethod: setDraftMethod, apiKey: draftKey, setApiKey: setDraftKey } : undefined, preparingEnvironment: loading, inlineOpenAiSubscription, defaultAccountDialog, onOtherModels, accountFields: dialogFields ? accountFields : undefined, advancedProviders, intent, nameForMethod, initialMethod, fixedMethod: fixedMethod ?? Boolean(connectionId), disabled: disabled || loading || Boolean(environmentError) || Boolean(loadError) || !name.trim(), onComplete: (result) => { void client.invalidateQueries({ queryKey: ["ai-connections", companyId] }); void client.invalidateQueries({ queryKey: ["tools"] }); onComplete(result); } }}
     />}
   </div>;
 }
 
-function ApiKeyConnectionStep({ companyId, provider, connectionId, name: initialName, hideName, nameForMethod, ownership, agentIds, allAgents, environmentId: suppliedEnvironmentId, defaults, disabled, onComplete, onCancel }: Props) {
+function ApiKeyConnectionStep({ advancedProviders, companyId, provider, connectionId, name: initialName, hideName, nameForMethod, ownership, agentIds, allAgents, environmentId: suppliedEnvironmentId, defaults, disabled, onComplete, onCancel }: Props) {
   const [name, setName] = useState(initialName);
   const [apiKey, setApiKey] = useState("");
   const client = useQueryClient();
@@ -137,7 +166,8 @@ function ApiKeyConnectionStep({ companyId, provider, connectionId, name: initial
     </Select>}
     {environmentError && <p role="alert" className="text-sm text-destructive">{environmentError}</p>}
     {defaults}
-    <ProviderApiKeyCard providerName={copilot ? "GitHub Copilot" : provider === "google" ? "Google" : "OpenRouter"} value={apiKey} onChange={setApiKey} onSubmit={() => { if (!preparing && !environmentError && name.trim() && apiKey.trim()) save.mutate(); }} disabled={disabled || save.isPending || preparing || Boolean(environmentError)} placeholder={copilot ? "github_pat_..." : "Enter API key here"} autoFocus />
+    <ProviderApiKeyCard providerName={copilot ? "GitHub Copilot" : provider === "google" ? "Antigravity" : "OpenRouter"} value={apiKey} onChange={setApiKey} onSubmit={() => { if (!preparing && !environmentError && name.trim() && apiKey.trim()) save.mutate(); }} disabled={disabled || save.isPending || preparing || Boolean(environmentError)} placeholder={copilot ? "github_pat_..." : "Enter API key here"} autoFocus />
+    {advancedProviders}
     <div className="flex justify-between gap-2"><Button variant="ghost" onClick={onCancel}>Cancel</Button><Button disabled={disabled || !name.trim() || !apiKey.trim() || save.isPending || preparing || Boolean(environmentError)} onClick={() => save.mutate()}>{save.isPending ? "Connecting…" : "Connect"}</Button></div>
   </div>;
 }

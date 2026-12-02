@@ -20,10 +20,12 @@ import {
 import { recordResponsibleUserDenialOnActiveRun } from "../services/responsible-user-denial-run-outcomes.js";
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { isExpectedMcpConnectionFailure } from "../services/mcp-connection-failure.js";
+import { isExpectedOAuthProviderFailure } from "../services/tool-access/oauth/provider-failure-diagnostics.js";
 import { isOpenRouterCatalogUnavailable } from "../services/openrouter-models.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, readTransientSandboxCreationRefusal } from "../services/environment-provider-unavailable-error.js";
 import { isEndedDbPoolError } from "../database-retry.js";
 import { ToolGatewayHttpError } from "../services/tool-gateway.js";
+import { isStorageCredentialRejection, isStorageUnavailableError, recordedStorageFailureDiagnostics, STORAGE_TEMPORARILY_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 
 export interface ErrorContext {
   error: {
@@ -218,7 +220,13 @@ export function errorHandler(
       );
       // An unreachable public provider catalog still answers 503 with its
       // retry guidance, but it is the provider's outage, not a server fault.
-      reportCrash(reportableError, req, !isExpectedMcpConnectionFailure(err) && !isOpenRouterCatalogUnavailable(err));
+      reportCrash(
+        reportableError,
+        req,
+        !isExpectedMcpConnectionFailure(err)
+          && !isOpenRouterCatalogUnavailable(err)
+          && !isExpectedOAuthProviderFailure(err),
+      );
     }
     const secretSensitiveServerError =
       err.status >= 500 &&
@@ -299,7 +307,8 @@ export function errorHandler(
   // answer, so skip the error sinks and just close out the response.
   if (
     rootError.message === "aborted" &&
-    (rootError as NodeJS.ErrnoException).code === "ECONNRESET"
+    (rootError as NodeJS.ErrnoException).code === "ECONNRESET" &&
+    !isStorageUnavailableError(rootError)
   ) {
     if (!res.headersSent) res.status(499);
     res.end();
@@ -349,6 +358,18 @@ export function errorHandler(
     if (!res.headersSent) {
       res.set("Retry-After", "30");
       res.status(503).json({ error: providerRefusal.message, code: ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE });
+    } else {
+      res.end();
+    }
+    return;
+  }
+
+  if (isStorageUnavailableError(rootError) && !isStorageCredentialRejection(rootError)) {
+    logger.warn({ method: req.method, route: req.route?.path, storageFailure: recordedStorageFailureDiagnostics(rootError) },
+      "File storage was unavailable for a request");
+    if (!res.headersSent) {
+      res.set("Retry-After", "30");
+      res.status(503).json({ error: STORAGE_TEMPORARILY_UNAVAILABLE_MESSAGE, code: STORAGE_UNAVAILABLE_CODE });
     } else {
       res.end();
     }
