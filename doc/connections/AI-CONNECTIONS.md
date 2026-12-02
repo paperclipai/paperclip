@@ -316,6 +316,16 @@ Credential resolution checks its version after any database wait and reloads a
 rotated value before giving it to a new run. Unknown utilization has no progress
 bar, but any provider-reported reset time remains visible.
 
+Before a new run receives a managed Codex subscription credential, the server
+reads the access token expiry. If the token expires within 24 hours (or within
+half of its lifetime, for a shorter token), the server renews it first with the
+same locked refresh. This renewal does not defer for active runs. Concurrent
+runs wait on the company lock and receive the one renewed credential, so Codex
+does not refresh a shared single-use token at run start. A refused or failed
+renewal gives the run the saved credential. Lock contention defers the run with
+`ai_connection_busy`. A run that continues past its own token expiry still
+refreshes inside Codex.
+
 Verification:
 
 ```sh

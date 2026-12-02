@@ -1339,6 +1339,80 @@ describe("managed AI connections", () => {
     } finally { request.mockRestore(); }
   });
 
+  describe("Codex subscription renewal before a run", () => {
+    const hour = 60 * 60 * 1000;
+    const accessToken = (marker: string, expiresIn: number, lifetime = 240 * hour) => ["e30",
+      Buffer.from(JSON.stringify({ iat: Math.floor((Date.now() + expiresIn - lifetime) / 1000), exp: Math.floor((Date.now() + expiresIn) / 1000), marker })).toString("base64url"),
+      "signature"].join(".");
+    const auth = (owner: string, access: string, refresh: string) => JSON.stringify({ tokens: { account_id: owner, id_token: "identity", access_token: access, refresh_token: refresh }, last_refresh: new Date(Date.now() - 9 * 24 * hour).toISOString() });
+    const connect = async (owner: string, value: string) => {
+      await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+      const account = await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, value);
+      const [row] = await service.quotaAccounts(companyId, owner);
+      return { account, row };
+    };
+    const runInput = (owner: string) => ({ companyId, agentId, responsibleUserId: owner, adapterType: "codex_local",
+      binding: { provider: "openai", method: "subscription", mode: "responsible_user" } as const, config: {} });
+
+    it("renews a credential near expiry once for concurrent runs, while another run is active", async () => {
+      const owner = "codex-renewal-concurrent";
+      const original = auth(owner, accessToken("old", 2 * hour), "single-use");
+      const { account, row } = await connect(owner, original);
+      const renewedAccess = accessToken("new", 240 * hour);
+      const request = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ access_token: renewedAccess, refresh_token: "rotated-once" }));
+      const activeId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: activeId, companyId, agentId, invocationSource: "on_demand", status: "running", contextSnapshot: { aiConnection: { grantId: account.grantId } } });
+      const runtimes: Awaited<ReturnType<typeof prepareManagedAiRuntime>>[] = [];
+      try {
+        runtimes.push(...await Promise.all([1, 2, 3].map(() => prepareManagedAiRuntime(db, runInput(owner)))));
+        expect(request).toHaveBeenCalledTimes(1);
+        expect(JSON.parse(String((request.mock.calls[0][1] as RequestInit).body))).toMatchObject({ grant_type: "refresh_token", refresh_token: "single-use" });
+        for (const runtime of runtimes) {
+          expect(JSON.parse(await readFile(path.join(String(runtime.config.env.CODEX_HOME), "auth.json"), "utf8"))).toMatchObject({ tokens: { access_token: renewedAccess, refresh_token: "rotated-once" } });
+        }
+        const saved = JSON.parse(await service.credential(row));
+        expect(saved).toMatchObject({ tokens: { account_id: owner, access_token: renewedAccess, refresh_token: "rotated-once" } });
+        expect(Date.now() - Date.parse(saved.last_refresh)).toBeLessThan(hour);
+        expect(await db.select().from(activityLog).where(and(eq(activityLog.entityId, account.connectionId), eq(activityLog.action, "ai_connection.credential_refreshed"))))
+          .toEqual([expect.objectContaining({ actorId: "execution_renewal" })]);
+      } finally {
+        for (const runtime of runtimes) await runtime.cleanup();
+        await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, activeId));
+        request.mockRestore();
+      }
+    });
+
+    it("hands out a credential that is not near expiry without renewing it", async () => {
+      const owner = "codex-renewal-fresh";
+      const original = auth(owner, accessToken("current", 5 * 24 * hour), "unused");
+      const { row } = await connect(owner, original);
+      const request = vi.spyOn(globalThis, "fetch");
+      try {
+        expect(await service.runtimeCredential(row)).toBe(original);
+        expect(await service.runtimeCredential({ ...row })).toBe(original);
+        expect(request).not.toHaveBeenCalled();
+      } finally { request.mockRestore(); }
+    });
+
+    it("keeps the saved credential when the provider refuses the renewal, and defers the run on lock contention", async () => {
+      const owner = "codex-renewal-refused";
+      const original = auth(owner, accessToken("old", 2 * hour), "refused");
+      const { account, row } = await connect(owner, original);
+      const request = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("{}", { status: 401 }));
+      try {
+        expect(await service.runtimeCredential(row)).toBe(original);
+        expect(request).toHaveBeenCalledTimes(1);
+        expect(await service.credential(row)).toBe(original);
+        expect((await db.select().from(connectionGrants).where(eq(connectionGrants.id, account.grantId)))[0].status).toBe("active");
+        await db.transaction(async tx => {
+          await tx.select().from(connectionGrants).where(eq(connectionGrants.id, account.grantId)).for("update");
+          await expect(service.runtimeCredential(row)).rejects.toMatchObject({ details: { code: "ai_connection_busy" } });
+        });
+        expect(request).toHaveBeenCalledTimes(1);
+      } finally { request.mockRestore(); }
+    });
+  });
+
   it.each([
     ["openai", "codex_local", "responses"],
     ["anthropic", "claude_local", "messages"],
