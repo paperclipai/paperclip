@@ -1,7 +1,9 @@
 import { afterTransactionCommit } from "@paperclipai/db";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import {
+  ONBOARDING_CHAT_ORIGIN_KIND,
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
+  type AgentChatSurface,
   type IssueUnblockDescriptor,
 } from "@paperclipai/shared";
 import {
@@ -15,7 +17,7 @@ import {
   type TelemetryClient,
 } from "@paperclipai/shared/telemetry";
 import { logger } from "../middleware/logger.js";
-import { getTelemetryClient } from "../telemetry.js";
+import { getTelemetryClient, trackCloudPostHogEvent } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
 
 export type TelemetryActorKind = "user" | "agent" | "system";
@@ -45,16 +47,62 @@ function emitAfterCommit(
   });
 }
 
+/**
+ * Cloud-only event for a new chat with an agent. `task.created` skips chats on
+ * purpose, so without this event a person who only chats never shows a
+ * "chat launched" step in server-side funnels.
+ */
+export const CHAT_STARTED_EVENT = "chat.started";
+
+/**
+ * Emits `chat.started` once for each committed chat (one per agent and person,
+ * enforced by the conversation identity index). It goes through the Cloud
+ * direct PostHog path only: on self-hosted installs and with
+ * `PAPERCLIP_POSTHOG_DIRECT=0` it does nothing. The properties hold no free
+ * text: only the chat surface and the agent id that `agent.task_run` also
+ * carries.
+ */
+export function emitChatStartedAfterCommit(issue: {
+  companyId: string;
+  originKind: string | null;
+  conversationAgentId: string | null;
+  conversationUserId: string | null;
+  createdByUserId: string | null;
+}): void {
+  if (!issue.conversationAgentId) return;
+  const agentId = issue.conversationAgentId;
+  const surface: AgentChatSurface = issue.originKind === ONBOARDING_CHAT_ORIGIN_KIND ? "onboarding_chat" : "agent_chat";
+  const person = resolveTelemetryPerson({
+    taskCreatedByUserId: issue.conversationUserId,
+    taskAssignedByUserId: issue.createdByUserId,
+  });
+  afterTransactionCommit(() => {
+    try {
+      trackCloudPostHogEvent(
+        CHAT_STARTED_EVENT,
+        { surface, agent_id: agentId },
+        { userId: person?.userId ?? null, companyId: issue.companyId },
+      );
+    } catch (err) {
+      logger.warn({ err, event: CHAT_STARTED_EVENT }, "failed to emit product telemetry");
+    }
+  });
+}
+
 export function emitTaskCreatedAfterCommit(issue: {
   companyId: string;
   originKind: string | null;
   parentId: string | null;
   conversationAgentId: string | null;
+  conversationUserId: string | null;
   createdByAgentId: string | null;
   createdByUserId: string | null;
   responsibleUserId: string | null;
 }): void {
-  if (issue.conversationAgentId) return;
+  if (issue.conversationAgentId) {
+    emitChatStartedAfterCommit(issue);
+    return;
+  }
   const createdByKind = issue.originKind === "routine_execution"
     ? "routine"
     : issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND

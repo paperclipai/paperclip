@@ -14,9 +14,13 @@ import { scopedTelemetryCompanyId, scopedTelemetryPerson } from "../telemetry-co
 const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
 const calls = vi.hoisted(() => [] as Array<{ event: string; dims: Record<string, unknown>; companyId: string | undefined }>);
 const people = vi.hoisted(() => [] as Array<{ event: string; person: unknown }>);
+const cloudEvents = vi.hoisted(() => [] as Array<{ event: string; properties: unknown; context: unknown }>);
 
 vi.mock("../telemetry.js", () => ({
   getTelemetryClient: () => mockTelemetryClient,
+  trackCloudPostHogEvent: (event: string, properties?: unknown, context?: unknown) => {
+    cloudEvents.push({ event, properties, context });
+  },
 }));
 
 vi.mock("@paperclipai/shared/telemetry", async () => {
@@ -91,6 +95,7 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
   beforeEach(async () => {
     calls.length = 0;
     people.length = 0;
+    cloudEvents.length = 0;
     companyId = randomUUID();
     agentId = randomUUID();
     await db.insert(companies).values({
@@ -153,6 +158,45 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
       throw new Error("rollback");
     })).rejects.toThrow("rollback");
     expect(sent("task.created")).toEqual([]);
+  });
+
+  it("emits Cloud chat.started instead of task.created for each committed chat", async () => {
+    await issueService(db).create(companyId, {
+      title: "Chat with Coder", originKind: "onboarding_chat", status: "in_review", conversationState: "waiting",
+      conversationAgentId: agentId, conversationUserId: "user-1", assigneeAgentId: agentId, createdByUserId: "user-1",
+    });
+    await issueService(db).create(companyId, {
+      title: "Chat with Coder", status: "in_review", conversationState: "waiting",
+      conversationAgentId: agentId, conversationUserId: "user-2", assigneeAgentId: agentId, createdByUserId: "user-2",
+    });
+
+    expect(sent("task.created")).toEqual([]);
+    expect(cloudEvents).toEqual([
+      { event: "chat.started", properties: { surface: "onboarding_chat", agent_id: agentId }, context: { userId: "user-1", companyId } },
+      { event: "chat.started", properties: { surface: "agent_chat", agent_id: agentId }, context: { userId: "user-2", companyId } },
+    ]);
+  });
+
+  it("emits no chat.started for a chat whose transaction rolls back or that already exists", async () => {
+    const chat = {
+      title: "Chat with Coder", status: "in_review" as const, conversationState: "waiting" as const,
+      conversationAgentId: agentId, conversationUserId: "user-1", assigneeAgentId: agentId, createdByUserId: "user-1",
+    };
+    await expect(db.transaction(async (tx) => {
+      await issueService(tx as unknown as typeof db).create(companyId, chat, tx);
+      throw new Error("rollback");
+    })).rejects.toThrow("rollback");
+    expect(cloudEvents).toEqual([]);
+
+    await issueService(db).create(companyId, chat);
+    await expect(issueService(db).create(companyId, chat)).rejects.toThrow();
+    expect(cloudEvents.map((entry) => entry.event)).toEqual(["chat.started"]);
+  });
+
+  it("emits no chat.started for an ordinary task", async () => {
+    await issueService(db).create(companyId, { title: "Task", createdByUserId: "user-1" });
+    expect(cloudEvents).toEqual([]);
+    expect(sent("task.created")).toHaveLength(1);
   });
 
   it("emits task.completed once per transition to done", async () => {

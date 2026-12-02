@@ -62,3 +62,13 @@ Example:
 | `400` | Validation error (unknown event name, disallowed extra property, or invalid slug/enum). |
 | `403` | Unauthenticated, non-board actor, or caller lacks access to `companyId`. |
 | `429` | Per-actor rate limit exceeded (default 120 events per 60 seconds). |
+
+## Server-Emitted Chat Event
+
+The browser events above depend on the wizard and on the browser. A person can reach a chat without them (for example, a resumed or skipped wizard). So Paperclip Cloud also emits `chat.started` from the server, with no browser request.
+
+| Event | When | Properties |
+| --- | --- | --- |
+| `chat.started` | A new chat between one person and one agent commits. It fires once per agent and person. A rolled-back or duplicate create emits nothing. | `surface`: `onboarding_chat` \| `agent_chat`; `agent_id` |
+
+`task.created` does not fire for chats, so `chat.started` is the server-side "chat launched" step for activation funnels. The event goes only through direct PostHog delivery. Self-hosted installs and `PAPERCLIP_POSTHOG_DIRECT=0` emit nothing. The event uses the chat person's user id as its distinct id, the same as the other server-side Cloud events.
