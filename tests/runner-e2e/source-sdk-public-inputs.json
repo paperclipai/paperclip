@@ -516,7 +516,7 @@
     "packages/shared/src/validators/budget.ts": "76ad91791c89d5be0f64cb23dd5587c493a7ead5",
     "packages/shared/src/validators/chat-channels.test.ts": "4f58b4abfbc76bd29fbe3ee321fa664c9eb0a86c",
     "packages/shared/src/validators/chat-channels.ts": "9d0adf5ce89655d22071061d5e085d2ed84625d6",
-    "packages/shared/src/validators/chat-github.ts": "e0db4922db00ce5d445698376d0067b04aeb64b0",
+    "packages/shared/src/validators/chat-github.ts": "0f083e2397acd666c0e9a3b2e4869ffeb008367b",
     "packages/shared/src/validators/claude-setup-token-session.test.ts": "9eca823f24a9f85a20bddc6e61867b73362017e0",
     "packages/shared/src/validators/claude-setup-token-session.ts": "97d25085c8447af97523eb699b3e9bc7ebdc1182",
     "packages/shared/src/validators/company-portability.ts": "6045d608a05e83ccf632b1225f01d352984340eb",
