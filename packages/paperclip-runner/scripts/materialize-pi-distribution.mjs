@@ -19,9 +19,18 @@ const lockDirectory = join(packageRoot, "scripts/pi-distribution");
 const patchPath = join(workspaceRoot, "patches/pi-acp@0.0.33.patch");
 const supportedTargets = new Set(["darwin-arm64", "darwin-x64", "linux-x64"]);
 export const PI_DISTRIBUTION_PINS = Object.freeze({
-  wrapper: "0.0.33", runtime: "1.7.0", sdk: "0.26.0", zod: "3.25.76", nodeVersion: PI_NODE_VERSION, undici: "8.12.4", braceExpansion: "5.0.12", nodeBundledUndici: "7.29.1",
+  wrapper: "0.0.33", runtime: "1.7.0", sdk: "0.26.0", zod: "3.25.76", nodeVersion: PI_NODE_VERSION, undici: "8.12.4", braceExpansion: "5.0.12", minimatch: "11.0.8", nodeBundledUndici: "7.29.1",
   wrapperSha256: "9d129b3d38772e93e97080aa6c4e574ac5df4e47ce5bc331a484a9fbf8188b36",
   helperSha256: "41e0490b617da0d60e0c8ec58ef311236f945129d99f816cff6897f78da7f91d",
+});
+/**
+ * Reviewed npm overrides of an exact Pi dependency pin, for advisories fixed
+ * after the Pi release. `upstream` must still be Pi's pin, so a Pi upgrade
+ * forces a fresh review instead of silently keeping the override.
+ * minimatch 11.0.8 fixes GHSA-cf2h-pxjq-68xw, GHSA-hqmv-qgp3-jx75 and GHSA-c859-jr93-m5j4.
+ */
+export const PI_SECURITY_OVERRIDES = Object.freeze({
+  minimatch: Object.freeze({ upstream: "11.0.3", version: PI_DISTRIBUTION_PINS.minimatch }),
 });
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
@@ -58,10 +67,12 @@ export async function verifyLockedPiPackageGraph(root, lock, target = { platform
   if (runtime.version !== PI_DISTRIBUTION_PINS.runtime) throw new Error("Pi runtime package differs from its pin");
   for (const [name, version] of Object.entries(runtime.dependencies ?? {})) {
     const pinned = lock.packages[`${piPath}/node_modules/${name}`] ?? lock.packages[`node_modules/${name}`];
-    if (!pinned || pinned.version !== version) throw new Error(`Pi distribution does not install Pi's pinned dependency ${name}`);
+    const override = Object.hasOwn(PI_SECURITY_OVERRIDES, name) ? PI_SECURITY_OVERRIDES[name] : undefined;
+    if (override && version !== override.upstream) throw new Error(`Pi changed its ${name} pin; review the security override again`);
+    if (!pinned || pinned.version !== (override?.version ?? version)) throw new Error(`Pi distribution does not install Pi's pinned dependency ${name}`);
   }
   // Reviewed security floors: every copy in the graph must be the reviewed release.
-  for (const [name, version] of [["undici", PI_DISTRIBUTION_PINS.undici], ["brace-expansion", PI_DISTRIBUTION_PINS.braceExpansion]]) {
+  for (const [name, version] of [["undici", PI_DISTRIBUTION_PINS.undici], ["brace-expansion", PI_DISTRIBUTION_PINS.braceExpansion], ["minimatch", PI_DISTRIBUTION_PINS.minimatch]]) {
     const copies = Object.entries(lock.packages).filter(([path]) => path === `node_modules/${name}` || path.endsWith(`/node_modules/${name}`));
     if (!copies.length || copies.some(([, entry]) => entry.version !== version)) throw new Error(`Pi distribution ${name} differs from its reviewed security pin`);
   }

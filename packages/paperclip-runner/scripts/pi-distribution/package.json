@@ -9,6 +9,9 @@
     "pi-acp": "0.0.33",
     "zod": "3.25.76"
   },
+  "overrides": {
+    "minimatch": "11.0.8"
+  },
   "engines": {
     "node": ">=24.11.0"
   }

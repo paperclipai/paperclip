@@ -9,7 +9,7 @@
  * three pins. Never accept a digest supplied only by an installed manifest.
  */
 export const PI_DISTRIBUTION_CLOSURE_SHA256 = Object.freeze({
-  "darwin-arm64": "14dbc2b713de99a87d7247c336f6db11d01c72111f2fc14503b61e619180ca10",
-  "darwin-x64": "4db678edccc316296a5ea05e46445c6707e4ebf31253653156c15af24e40cf94",
-  "linux-x64": "385141f7c5a0ee1865651561bc4704ae519c7587564930a4a846d16757d23465",
+  "darwin-arm64": "0f412b4cca4549753e083324c3e1a851bbc380f042f9a1ff7fdbfdc7c145b1cb",
+  "darwin-x64": "84d2c1bd61dd4ce49fcab8974d88da0f65291d819a32caf85c8b19af700e9629",
+  "linux-x64": "f1369263b0d2e470f7e5daaac19cbbefc543bb2e920efbaafadaf534aaaba71e",
 });

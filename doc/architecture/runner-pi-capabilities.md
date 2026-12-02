@@ -57,7 +57,10 @@ fixes. Since 1.6.0, Pi publishes exact dependency pins instead of a bundled
 `npm-shrinkwrap.json`, and pins `brace-expansion` 5.0.12 itself, so the
 materializer no longer applies a brace-expansion patch. It now checks that
 every dependency Pi declares installs at exactly that version and that every
-`undici` and `brace-expansion` copy in the lock is the reviewed release. The
+`undici`, `brace-expansion` and `minimatch` copy in the lock is the reviewed
+release. Pi 1.7.0 pins minimatch 11.0.3, so the distribution overrides it to
+11.0.8 (`PI_SECURITY_OVERRIDES`); the override fails closed when Pi changes
+that pin, so the next Pi upgrade reviews it again. The
 profile version is unchanged; the new `commandDigest` starts saved Pi sessions
 fresh.
 

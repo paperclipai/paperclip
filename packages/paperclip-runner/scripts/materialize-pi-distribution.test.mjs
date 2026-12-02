@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } f
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { assertPiNodeSystemDependencies, downloadPinnedPiNodeArchive, PI_DISTRIBUTION_PINS, materializePiDistribution, resolvePiBundledNpm, piDistributionInstallCommand, verifyLockedPiPackageGraph, writePiDistributionManifest } from "./materialize-pi-distribution.mjs";
+import { assertPiNodeSystemDependencies, downloadPinnedPiNodeArchive, PI_DISTRIBUTION_PINS, PI_SECURITY_OVERRIDES, materializePiDistribution, resolvePiBundledNpm, piDistributionInstallCommand, verifyLockedPiPackageGraph, writePiDistributionManifest } from "./materialize-pi-distribution.mjs";
 import { verifyPiRuntimeManifest } from "../src/drivers/acpx/pi-verified-runtime.ts";
 
 async function fixture(t) {
@@ -30,7 +30,9 @@ test("distribution lock closes exact wrapper, SDK and upstream Pi graph with int
   const pkg = JSON.parse(await readFile(new URL("./pi-distribution/package.json", import.meta.url), "utf8"));
   const lock = JSON.parse(await readFile(new URL("./pi-distribution/package-lock.json", import.meta.url), "utf8"));
   assert.deepEqual(lock.packages[""].dependencies, pkg.dependencies);
-  assert.equal(pkg.overrides, undefined);
+  // Only reviewed security overrides may replace one of Pi's exact pins.
+  assert.deepEqual(pkg.overrides, Object.fromEntries(Object.entries(PI_SECURITY_OVERRIDES).map(([name, { version }]) => [name, version])));
+  assert.equal(lock.packages["node_modules/minimatch"].version, "11.0.8");
   assert.equal(lock.packages["node_modules/brace-expansion"].version, "5.0.12");
   assert.equal(lock.packages["node_modules/undici"].version, "8.12.4");
   assert.equal(PI_DISTRIBUTION_PINS.undici, "8.12.4");
@@ -58,12 +60,14 @@ test("package verification requires Pi's declared pins and the reviewed security
     [pi]: entry("pi-coding-agent", PI_DISTRIBUTION_PINS.runtime),
     "node_modules/undici": entry("undici", PI_DISTRIBUTION_PINS.undici),
     "node_modules/brace-expansion": entry("brace-expansion", PI_DISTRIBUTION_PINS.braceExpansion),
+    "node_modules/minimatch": entry("minimatch", PI_DISTRIBUTION_PINS.minimatch),
   } };
   await write(`${pi}/package.json`, JSON.stringify({ version: PI_DISTRIBUTION_PINS.runtime, dependencies: { undici: PI_DISTRIBUTION_PINS.undici, "brace-expansion": PI_DISTRIBUTION_PINS.braceExpansion } }));
   await assert.rejects(verifyLockedPiPackageGraph(root, lock), /missing locked package/);
   await write("node_modules/undici/package.json", JSON.stringify({ version: PI_DISTRIBUTION_PINS.undici }));
   await write("node_modules/brace-expansion/package.json", JSON.stringify({ version: PI_DISTRIBUTION_PINS.braceExpansion }));
-  assert.equal(await verifyLockedPiPackageGraph(root, lock), 3);
+  await write("node_modules/minimatch/package.json", JSON.stringify({ version: PI_DISTRIBUTION_PINS.minimatch }));
+  assert.equal(await verifyLockedPiPackageGraph(root, lock), 4);
   await write("node_modules/undici/package.json", JSON.stringify({ version: "8.10.2" }));
   await assert.rejects(verifyLockedPiPackageGraph(root, lock), /differs from its lock/);
   await write("node_modules/undici/package.json", JSON.stringify({ version: PI_DISTRIBUTION_PINS.undici }));
@@ -76,6 +80,16 @@ test("package verification requires Pi's declared pins and the reviewed security
   await assert.rejects(verifyLockedPiPackageGraph(root, lock), /Pi's pinned dependency undici/);
   await write(`${pi}/package.json`, JSON.stringify({ version: "1.0.0" }));
   await assert.rejects(verifyLockedPiPackageGraph(root, lock), /differs from its lock|Pi runtime package differs from its pin/);
+  // A reviewed override is accepted only while Pi still pins the reviewed upstream version.
+  const overridden = structuredClone(lock);
+  await write(`${pi}/package.json`, JSON.stringify({ version: PI_DISTRIBUTION_PINS.runtime, dependencies: { minimatch: PI_SECURITY_OVERRIDES.minimatch.upstream } }));
+  assert.equal(await verifyLockedPiPackageGraph(root, overridden), 4);
+  await write(`${pi}/package.json`, JSON.stringify({ version: PI_DISTRIBUTION_PINS.runtime, dependencies: { minimatch: "11.0.9" } }));
+  await assert.rejects(verifyLockedPiPackageGraph(root, overridden), /review the security override again/);
+  const vulnerable = structuredClone(overridden); vulnerable.packages["node_modules/minimatch"] = entry("minimatch", "11.0.3");
+  await write("node_modules/minimatch/package.json", JSON.stringify({ version: "11.0.3" }));
+  await write(`${pi}/package.json`, JSON.stringify({ version: PI_DISTRIBUTION_PINS.runtime, dependencies: { minimatch: PI_SECURITY_OVERRIDES.minimatch.upstream } }));
+  await assert.rejects(verifyLockedPiPackageGraph(root, vulnerable), /Pi's pinned dependency minimatch/);
 });
 
 test("manifest includes resources and emitted extension and rejects byte changes or links escaping the graph", async (t) => {
