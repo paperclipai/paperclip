@@ -92,10 +92,10 @@ vi.mock("./onboarding/OnboardingCharacter", () => ({
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
 
-async function flushMicrotasks(ticks = 6) {
+async function flushQueries(ticks = 6) {
   for (let i = 0; i < ticks; i += 1) {
     await act(async () => {
-      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
   }
 }
@@ -153,7 +153,7 @@ describe("OnboardingWizard Step 3 early setup draft gating", () => {
     mockCloudInferenceGetStatus.mockReturnValue(new Promise((resolve) => { resolveStatus = resolve; }));
 
     mountWizard();
-    await flushMicrotasks();
+    await flushQueries();
 
     // Still pending: must NOT create a provisional setup draft yet.
     expect(mockAgentsCreate).not.toHaveBeenCalled();
@@ -182,7 +182,7 @@ describe("OnboardingWizard Step 3 early setup draft gating", () => {
       trialAgents: [],
       blockedRun: null,
     });
-    await flushMicrotasks();
+    await flushQueries();
 
     expect(mockAgentsCreate).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain("Start chatting");
@@ -214,7 +214,7 @@ describe("OnboardingWizard Step 3 early setup draft gating", () => {
     });
 
     mountWizard();
-    await flushMicrotasks(10);
+    await flushQueries(10);
 
     expect(mockAgentsCreate).toHaveBeenCalledTimes(1);
     expect(mockAgentsCreate).toHaveBeenCalledWith(
