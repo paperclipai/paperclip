@@ -57,4 +57,3 @@ export function projectInheritedExecutionEnv(
   }
   return projected;
 }
-
