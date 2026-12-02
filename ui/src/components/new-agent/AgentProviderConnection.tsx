@@ -54,6 +54,7 @@ export function AgentProviderConnection({
   onDraftChanged,
   onBack,
   testConnection,
+  testConnectionPending = false,
   testError,
   managedAccount,
   advancedConnection,
@@ -70,6 +71,7 @@ export function AgentProviderConnection({
   onDraftChanged?: () => void;
   onBack: () => void;
   testConnection: (connection: ProviderConnection) => Promise<boolean>;
+  testConnectionPending?: boolean;
   testError?: string | null;
   advancedConnection?: { content: ReactNode; value?: AiConnectionBinding };
   /** Connections supplies its access intent; presentation and login controllers stay shared. */
@@ -220,7 +222,7 @@ export function AgentProviderConnection({
     enabled: !managedAccount && !advanced && adapterType !== "antigravity_runtime",
   });
   async function connect() {
-    if (busy || managedAccount?.disabled) return;
+    if (busy || testConnectionPending || managedAccount?.disabled) return;
     const run = ++epoch.current;
     setBusy(true);
     setError(null);
@@ -572,6 +574,7 @@ export function AgentProviderConnection({
                 : "Connect"
         }
         primaryDisabled={
+          (needsLogin ? loginHostPending : testConnectionPending) ||
           (inlineLogin && !(localReady && error)) || managedAccount?.disabled ||
           (Boolean(managedAccount) && method === "subscription" && !canLogin && !canUseLocalLogin) ||
           (needsHealth && health.isPending) ||
