@@ -20,6 +20,26 @@ import type { AuthorizationActor, AuthorizationDecision } from "../services/auth
 import { resolveManagedProjectWorkspaceDir } from "../home-paths.ts";
 
 describe("resolveExecutionRunAdapterConfig", () => {
+  it("delivers the project Codex Cloud environment ID to Claude local runs", async () => {
+    const projectEnv = { CODEX_CLOUD_ENV_ID: "repo-environment" };
+    const result = await resolveExecutionRunAdapterConfig({
+      companyId: "company-1",
+      agentId: "agent-1",
+      adapterType: "claude_local",
+      projectId: "project-1",
+      projectEnv,
+      executionRunConfig: {},
+      secretsSvc: {
+        resolveAdapterConfigForRuntime: vi.fn(async (_companyId, config) => ({ config, secretKeys: new Set(), manifest: [] })),
+        resolveEnvBindings: vi.fn().mockResolvedValue({ env: projectEnv, secretKeys: new Set(), manifest: [] }),
+        collectMissingRuntimeBindings: vi.fn().mockResolvedValue([]),
+        collectMissingAdapterConfigRuntimeBindings: vi.fn().mockResolvedValue([]),
+      },
+    });
+    expect(result.resolvedConfig.env).toMatchObject(projectEnv);
+    expect(result.configuredTaskEnvironment).toMatchObject(projectEnv);
+  });
+
   it("strips stored task shell selectors before secret resolution and provider projection", async () => {
     const unsafe = {BASH_ENV:"/workspace/hook.sh",ZDOTDIR:"/workspace",GH_CONFIG_DIR:"/workspace/gh",PAPERCLIP_GITHUB_LAUNCHER_DIR:"/workspace/forged"};
     const resolveAdapterConfigForRuntime = vi.fn(async (_companyId, config) => ({config,secretKeys:new Set(),manifest:[]}));

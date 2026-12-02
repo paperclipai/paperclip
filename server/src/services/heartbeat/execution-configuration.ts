@@ -318,6 +318,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   const selectedConfig = pinnedSkillTest
     ? writePaperclipSkillSyncPreference(resolvedConfig, [pinnedSkillTest])
     : applyRunScopedMentionedSkillKeys(resolvedConfig, runScopedSkillKeys);
+  const defaultSkillAdapterType = pinnedSkillTest ? undefined : agent.adapterType;
   const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills } = hasStoredVersions
     ? { config: selectedConfig, skillKeys: [], shadowedSkills: savedShadowedSkills }
     : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, selectedConfig);
@@ -353,7 +354,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         versionSelections, ...(reuseAdmittedSkills ? { admittedVersionsOnly: true } : { snapshotLatest: true }),
         ...(hasStoredVersions
           ? { onlyKeys: new Set(Object.keys(storedVersions)) }
-          : { selectionConfig: effectiveResolvedConfig, includeLegacy: agent.adapterType !== "paperclip_runner" }),
+          : { selectionConfig: effectiveResolvedConfig, includeLegacy: agent.adapterType !== "paperclip_runner", adapterType: defaultSkillAdapterType }),
         selectVersions: async entries => {
           const available = hasStoredVersions ? entries.filter(entry => Object.prototype.hasOwnProperty.call(storedVersions, entry.key)) : entries;
           const availableKeys = new Set(available.map(entry => entry.key));
@@ -372,7 +373,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
             ? Object.keys(storedVersions)
             : agent.adapterType === "paperclip_runner"
               ? resolvePaperclipDesiredSkillNames(effectiveResolvedConfig, available)
-              : resolveLegacyPaperclipDesiredSkillNames(effectiveResolvedConfig, available);
+              : resolveLegacyPaperclipDesiredSkillNames(effectiveResolvedConfig, available, defaultSkillAdapterType);
           const selectedKeys = new Set(desiredKeys.filter(key => availableKeys.has(key)));
           const resolved = available.filter(entry => selectedKeys.has(entry.key));
           skillDeliveryConfig = writePaperclipSkillSyncPreference(effectiveResolvedConfig,

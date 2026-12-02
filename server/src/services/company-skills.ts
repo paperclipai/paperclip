@@ -414,6 +414,7 @@ type RuntimeSkillEntryOptions = {
   versionSelections?: Map<string, string | null>;
   selectionConfig?: Record<string, unknown>;
   includeLegacy?: boolean;
+  adapterType?: string;
   onlyKeys?: Set<string>;
   snapshotLatest?: boolean;
   /**
@@ -6222,7 +6223,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const references = !options.onlyKeys && options.selectionConfig ? await listReferenceTargets(companyId) : [];
     const selectedKeys = options.onlyKeys ?? (options.selectionConfig ? new Set(
       (options.includeLegacy ? resolveLegacyPaperclipDesiredSkillNames : resolvePaperclipDesiredSkillNames)(
-        options.selectionConfig, references.map(skill => ({ key: skill.key, runtimeName: buildSkillRuntimeName(skill.key, skill.slug) }))),
+        options.selectionConfig, references.map(skill => ({ key: skill.key, runtimeName: buildSkillRuntimeName(skill.key, skill.slug) })), options.adapterType),
     ) : undefined);
     let skills = await measureRunPhase("skills.rows", () => readFullSkillRows(companyId, selectedKeys, unrestrictedOnly));
     for (const [key, versionId] of options.versionSelections ?? []) {
