@@ -3234,6 +3234,35 @@ describe("AI connection repaired outside the card (ORG-1406)", () => {
       expect(wakeup).not.toHaveBeenCalled();
     }
   }, 30000);
+
+  it("retires the setup card for an execution that already ran after setup", async () => {
+    const userId = `completed-setup-${randomUUID()}`;
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Verified agent", status: "active", adapterType: "claude_local", runtimeConfig: { aiConnection: binding } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Setup completed outside the card", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", responsibleUserId: userId, contextSnapshot: { issueId } });
+    const pending = await connectionIntentService(db).request({ sub: agentId, company_id: companyId, run_id: runId, responsible_user_id: userId }, "anthropic", { purpose: "ai" });
+    const [original] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, pending.interactionId!));
+    await db.update(issueThreadInteractions).set({
+      payload: { ...original!.payload, agentSetup: true, agentSetupOperationId: randomUUID() },
+    }).where(eq(issueThreadInteractions.id, pending.interactionId!));
+    await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
+    await db.update(heartbeatRuns).set({ status: "succeeded", runtimeMode: "native", startedAt: new Date(), finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    const recheck = satisfiedConnectionIntentService(db);
+    const scope = { companyId, userId, interactionId: pending.interactionId! };
+    expect(await recheck.sweepPending(scope)).toMatchObject({ satisfied: 0 });
+    await create(userId, `Verified ${issueId}`);
+    expect(await recheck.sweepPending(scope)).toMatchObject({ satisfied: 1 });
+    expect(await recheck.sweepPending(scope)).toMatchObject({ satisfied: 0 });
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, pending.interactionId!));
+    expect(card.status).toBe("expired");
+    expect(card.result).toMatchObject({ outcome: "expired" });
+    expect(card.result).not.toHaveProperty("connectionId");
+    expect(await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, pending.interactionId!))).toEqual([]);
+  }, 30000);
 });
 
 function deferredSignal() {
