@@ -166,7 +166,9 @@ async function resolveInteractionOnce(
       interactionResolutionErrorCode(error) === "interaction_already_resolved"
     ) {
       const current = await api
-        .get<IssueThreadInteraction[]>(`/issues/${issueId}/interactions`)
+        .get<IssueThreadInteraction[]>(`/issues/${issueId}/interactions`, {
+          timeoutMs: INTERACTION_RESOLUTION_TIMEOUT_MS,
+        })
         .then((rows) => rows.find((row) => row.id === interactionId) ?? null)
         .catch((readError: unknown) => {
           // A temporary read failure is no verdict: let it escape so the

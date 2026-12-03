@@ -14,6 +14,7 @@ import { issuesApi } from "../api/issues";
 import { createConnectivityStore } from "../lib/connectivity";
 import { bindConnectivity, createAppQueryClient } from "../lib/query-client";
 import { AttentionInteractionResolver } from "./AttentionInteractionResolver";
+import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
 import { TaskChatCompactInteractionCard } from "./task-chat/TaskChatCompactInteractionCard";
 import { interactionQuestionDraftKey } from "@/lib/question-draft";
 import { questionSetForInteraction } from "./task-chat/InteractionQuestionForm";
