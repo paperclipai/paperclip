@@ -232,6 +232,16 @@ export async function resolveGitHubWorkspacePrepareCredentials(
   }
   const pat = await resolveAuthorizedGitHubPat(db, run, context);
   if (pat) {
+    if (pat.status === "unavailable") {
+      return {
+        identityContextId: context.id,
+        revision: context.revision,
+        status: "unavailable" as const,
+        source: pat.source,
+        reason: pat.reason,
+        env: {} as Record<string, string>,
+      };
+    }
     return {
       identityContextId: context.id,
       revision: context.revision,
@@ -284,16 +294,25 @@ async function allowsLowTrustWorkspacePrepareCheckout(
   });
 }
 
+type AuthorizedGitHubPatResult =
+  | {
+      status: "available";
+      connectionId: string;
+      grantId: string;
+      source: "dedicated" | "personal";
+      token: string;
+    }
+  | {
+      status: "unavailable";
+      source: "dedicated" | "personal";
+      reason: string;
+    };
+
 async function resolveAuthorizedGitHubPat(
   db: Db,
   run: GitHubCredentialRun,
   context: RunIdentityContext,
-): Promise<{
-  connectionId: string;
-  grantId: string;
-  source: "dedicated" | "personal";
-  token: string;
-} | null> {
+): Promise<AuthorizedGitHubPatResult | null> {
   const connections = await db
     .select({
       id: toolConnections.id,
@@ -354,6 +373,9 @@ async function resolveAuthorizedGitHubPat(
   );
   if (eligibleConnections.length === 0) return null;
 
+  // Query all matching grants before checking status so revoking a higher-priority
+  // dedicated grant fails closed instead of silently switching to a personal or
+  // organization credential.
   const grants = await db
     .select()
     .from(connectionGrants)
@@ -364,8 +386,11 @@ async function resolveAuthorizedGitHubPat(
           connectionGrants.connectionId,
           eligibleConnections.map((connection) => connection.id),
         ),
-        eq(connectionGrants.status, "active"),
-        or(eq(connectionGrants.kind, "agent"), eq(connectionGrants.kind, "user")),
+        or(
+          eq(connectionGrants.kind, "agent"),
+          eq(connectionGrants.kind, "user"),
+          eq(connectionGrants.kind, "organization"),
+        ),
       ),
     );
   const ownDedicated = grants.filter(
@@ -375,7 +400,13 @@ async function resolveAuthorizedGitHubPat(
     ownDedicated.length > 0
       ? []
       : grants.filter((grant) => grant.kind === "agent" && sharedGrants.has(grant.id));
-  const dedicated = ownDedicated.length > 0 ? ownDedicated : sharedDedicated;
+  const liveSharedDedicated = sharedDedicated.filter((grant) => grant.status === "active");
+  const dedicated =
+    ownDedicated.length > 0
+      ? ownDedicated
+      : liveSharedDedicated.length > 0
+        ? liveSharedDedicated
+        : sharedDedicated;
   const responsibleUserId =
     context.cause === "company_default" ? null : (context.responsibleUserId ?? null);
   const personal = responsibleUserId
@@ -383,16 +414,62 @@ async function resolveAuthorizedGitHubPat(
         (grant) => grant.kind === "user" && grant.subjectUserId === responsibleUserId,
       )
     : [];
-  const candidates = dedicated.length > 0 ? dedicated : personal;
-  if (candidates.length !== 1) return null;
+  const sharedPolicyConnectionIds = new Set(
+    eligibleConnections
+      .filter((connection) => connection.credentialPolicy === "shared")
+      .map((connection) => connection.id),
+  );
+  const organization = grants.filter(
+    (grant) =>
+      grant.kind === "organization" &&
+      grant.isDefault === true &&
+      sharedPolicyConnectionIds.has(grant.connectionId),
+  );
+  const candidates =
+    dedicated.length > 0
+      ? dedicated
+      : personal.length > 0
+        ? personal
+        : organization;
+  if (candidates.length === 0) return null;
+  const identitySource: "dedicated" | "personal" =
+    dedicated.length > 0 || (personal.length === 0 && organization.length > 0)
+      ? "dedicated"
+      : "personal";
+  if (candidates.length !== 1) {
+    return {
+      status: "unavailable",
+      source: identitySource,
+      reason: "More than one GitHub PAT authorization matches this run",
+    };
+  }
 
   const grant = candidates[0]!;
+  if (grant.status !== "active") {
+    return {
+      status: "unavailable",
+      source: identitySource,
+      reason: "The configured GitHub PAT authorization must be reconnected",
+    };
+  }
   const connection = eligibleConnections.find((item) => item.id === grant.connectionId);
-  if (!connection) return null;
+  if (!connection) {
+    return {
+      status: "unavailable",
+      source: identitySource,
+      reason: "The configured GitHub PAT connection is unavailable",
+    };
+  }
   const authRef = connection.credentialRefs.find(
     (ref) => ref.placement === "header" && ref.key.toLowerCase() === "authorization",
   );
-  if (!authRef) return null;
+  if (!authRef) {
+    return {
+      status: "unavailable",
+      source: identitySource,
+      reason: "The configured GitHub PAT credential is incomplete",
+    };
+  }
 
   const grantRef = connectionGrantCredentialRef(grant, authRef);
   const accessContext = {
@@ -408,7 +485,13 @@ async function resolveAuthorizedGitHubPat(
   try {
     let raw: string;
     if (grant.kind === "user") {
-      if (!grant.subjectUserId || !grantRef) return null;
+      if (!grant.subjectUserId || !grantRef) {
+        return {
+          status: "unavailable",
+          source: "personal",
+          reason: "The personal GitHub PAT credential is invalid",
+        };
+      }
       const [membership] = await db
         .select({ id: companyMemberships.id, role: companyMemberships.membershipRole })
         .from(companyMemberships)
@@ -421,7 +504,13 @@ async function resolveAuthorizedGitHubPat(
           ),
         )
         .limit(1);
-      if (!membership || membership.role === "viewer") return null;
+      if (!membership || membership.role === "viewer") {
+        return {
+          status: "unavailable",
+          source: "personal",
+          reason: "The personal GitHub PAT owner is not an authorized company member",
+        };
+      }
       const [secret] = await db
         .select({ userSecretDefinitionId: companySecrets.userSecretDefinitionId })
         .from(companySecrets)
@@ -433,7 +522,13 @@ async function resolveAuthorizedGitHubPat(
           ),
         )
         .limit(1);
-      if (!secret?.userSecretDefinitionId) return null;
+      if (!secret?.userSecretDefinitionId) {
+        return {
+          status: "unavailable",
+          source: "personal",
+          reason: "The personal GitHub PAT credential is invalid",
+        };
+      }
       const resolved = await secrets.resolveUserSecretValue(
         run.companyId,
         {
@@ -444,7 +539,13 @@ async function resolveAuthorizedGitHubPat(
         },
         accessContext,
       );
-      if (!resolved) return null;
+      if (!resolved) {
+        return {
+          status: "unavailable",
+          source: "personal",
+          reason: "The personal GitHub PAT credential is missing",
+        };
+      }
       raw = resolved.value;
     } else {
       const secretId = grantRef?.secretId ?? authRef.secretId;
@@ -454,15 +555,26 @@ async function resolveAuthorizedGitHubPat(
       });
     }
     const token = raw.trim().replace(/^(?:Bearer|token)\s+/i, "").trim();
-    if (!token) return null;
+    if (!token) {
+      return {
+        status: "unavailable",
+        source: identitySource,
+        reason: "The configured GitHub PAT credential is empty",
+      };
+    }
     return {
+      status: "available",
       connectionId: connection.id,
       grantId: grant.id,
-      source: grant.kind === "agent" ? "dedicated" : "personal",
+      source: identitySource,
       token,
     };
   } catch {
-    return null;
+    return {
+      status: "unavailable",
+      source: identitySource,
+      reason: "GitHub PAT credentials are temporarily unavailable",
+    };
   }
 }
 

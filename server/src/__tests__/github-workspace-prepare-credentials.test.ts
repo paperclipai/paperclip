@@ -272,7 +272,7 @@ const support = external
     async function addGitHubPatConnection(
       fixture: Awaited<ReturnType<typeof seedLowTrustFixture>>,
       opts: {
-        kind: "agent" | "user";
+        kind: "agent" | "user" | "organization";
         tokenValue: string;
         grantStatus?: "active" | "revoked";
       },
@@ -281,6 +281,7 @@ const support = external
       const connectionId = randomUUID();
       const grantId = randomUUID();
       const isPersonal = opts.kind === "user";
+      const isOrg = opts.kind === "organization";
       await db.insert(toolApplications).values({
         id: applicationId,
         companyId: fixture.companyId,
@@ -305,7 +306,7 @@ const support = external
         authKind: "api_key",
         status: "active",
         enabled: true,
-        credentialPolicy: isPersonal ? "per_user" : "per_agent",
+        credentialPolicy: isPersonal ? "per_user" : isOrg ? "shared" : "per_agent",
         config: { sourceTemplateKey: "github" },
         credentialRefs: [
           {
@@ -330,7 +331,9 @@ const support = external
         kind: opts.kind,
         ...(isPersonal
           ? { subjectUserId: fixture.responsibleUserId }
-          : { subjectAgentId: fixture.agentId }),
+          : isOrg
+            ? { isDefault: true }
+            : { subjectAgentId: fixture.agentId }),
         status: opts.grantStatus ?? "active",
         credentialSecretRefs: [
           {
@@ -518,6 +521,57 @@ const support = external
       });
       expect(runtimeCreds.status).toBe("unavailable");
       expect(runtimeCreds.env).toEqual({});
+    });
+
+    it("supports shared (organization) PAT grants and blocks fallback to personal PAT when a dedicated PAT is revoked", async () => {
+      const sharedFixture = await seedLowTrustFixture();
+      const orgPat = await addGitHubPatConnection(sharedFixture, {
+        kind: "organization",
+        tokenValue: "github_pat_shared_org_789",
+      });
+      const orgResult = await resolveGitHubWorkspacePrepareCredentials(db, {
+        companyId: sharedFixture.companyId,
+        agentId: sharedFixture.agentId,
+        runId: sharedFixture.runId,
+        remoteUrl: sharedFixture.repoUrl,
+      });
+      expect(orgResult.status).toBe("available");
+      expect(orgResult.grantId).toBe(orgPat.grantId);
+      expect(orgResult.env.PAPERCLIP_GIT_TOKEN).toBe("github_pat_shared_org_789");
+
+      await db
+        .update(connectionGrants)
+        .set({ status: "revoked" })
+        .where(eq(connectionGrants.id, orgPat.grantId));
+      const revokedOrgResult = await resolveGitHubWorkspacePrepareCredentials(db, {
+        companyId: sharedFixture.companyId,
+        agentId: sharedFixture.agentId,
+        runId: sharedFixture.runId,
+        remoteUrl: sharedFixture.repoUrl,
+      });
+      expect(revokedOrgResult.status).toBe("unavailable");
+      expect(revokedOrgResult.env).toEqual({});
+
+      // Revoking a dedicated PAT must fail closed rather than switching to an installed personal PAT.
+      const mixedFixture = await seedLowTrustFixture();
+      await addGitHubPatConnection(mixedFixture, {
+        kind: "agent",
+        tokenValue: "github_pat_revoked_dedicated",
+        grantStatus: "revoked",
+      });
+      await addGitHubPatConnection(mixedFixture, {
+        kind: "user",
+        tokenValue: "github_pat_personal_should_not_be_used",
+        grantStatus: "active",
+      });
+      const mixedResult = await resolveGitHubWorkspacePrepareCredentials(db, {
+        companyId: mixedFixture.companyId,
+        agentId: mixedFixture.agentId,
+        runId: mixedFixture.runId,
+        remoteUrl: mixedFixture.repoUrl,
+      });
+      expect(mixedResult.status).toBe("unavailable");
+      expect(mixedResult.env).toEqual({});
     });
 
     it("never falls back to company secrets or server-env GITHUB_TOKEN for low-trust workspace_prepare", async () => {
