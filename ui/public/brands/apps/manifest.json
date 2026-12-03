@@ -311,6 +311,12 @@
       "localAsset": "/brands/apps/kernel.svg"
     },
     {
+      "slug": "kitful",
+      "provider": "Kitful",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/kitful.svg"
+    },
+    {
       "slug": "linear",
       "provider": "Linear",
       "catalogVisible": true,
