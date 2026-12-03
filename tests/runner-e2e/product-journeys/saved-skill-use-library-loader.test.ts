@@ -21,7 +21,7 @@ function observations() {
     sha256: createHash("sha256").update(fixture.markdown).digest("hex"), nextOffset: null,
     files: [{ kind: "skill", path: "SKILL.md" }], fileCount: 1, nextFileOffset: null };
   const output = JSON.stringify({ type: "inputText", text: JSON.stringify(result) });
-  const events = ["started", "progressed", "completed"].map((phase, index) => {
+  const events: Row[] = ["started", "progressed", "completed"].map((phase, index) => {
     const eventType = `tool.execution.${phase}`;
     return { ...binding, seq: index + 1, eventType, protocolSchemaVersion: 1,
       sourceInstanceId: "runner", sourceSeq: index + 1, sourceEventId: `event-${index}`,
