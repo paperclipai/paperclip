@@ -19,7 +19,6 @@ import type { AcpxEngineExecutorOptions } from "@paperclipai/adapter-utils/acpx-
 import {
   asString,
   asStringArray,
-  buildRuntimeToolsEnv,
   ensureCommandResolvable,
   parseObject,
 } from "@paperclipai/adapter-utils/server-utils";
@@ -81,10 +80,7 @@ export function firstShellWord(command: string): string {
   return word;
 }
 
-export function buildMcodeAcpConfig(
-  config: Record<string, unknown>,
-  runtimeTools?: AdapterExecutionContext["runtimeTools"],
-): Record<string, unknown> {
+export function buildMcodeAcpConfig(config: Record<string, unknown>): Record<string, unknown> {
   const stateDir = firstNonEmptyString(config.stateDir, config.acpStateDir);
   const next: Record<string, unknown> = {
     ...config,
@@ -101,7 +97,6 @@ export function buildMcodeAcpConfig(
       config.acpWarmHandleIdleMs ??
       DEFAULT_ACP_ENGINE_WARM_HANDLE_IDLE_MS,
     agentCommand: resolveMcodeAcpCommand(config),
-    env: { ...buildRuntimeToolsEnv(runtimeTools), ...parseObject(config.env) },
     ...(stateDir ? { stateDir } : {}),
   };
   const model = asString(next.model, "").trim();
@@ -120,7 +115,7 @@ export function createMcodeAcpExecutor(options: McodeAcpExecutorOptions = {}): M
       const { createAcpxEngineExecutor } = await import("@paperclipai/adapter-utils/acpx-engine/execute");
       executor = createAcpxEngineExecutor({ ...options, adapterType: "mcode_local", moduleDir, packageRootDir });
     }
-    return executor({ ...ctx, config: buildMcodeAcpConfig(ctx.config, ctx.runtimeTools) });
+    return executor({ ...ctx, config: buildMcodeAcpConfig(ctx.config) });
   };
 }
 

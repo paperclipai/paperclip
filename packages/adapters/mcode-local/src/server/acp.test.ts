@@ -21,23 +21,6 @@ describe("buildMcodeAcpConfig", () => {
     expect(resolveMcodeAcpCommand({ command: "/opt/MiniMax Code/mcode" })).toBe("'/opt/MiniMax Code/mcode' acp");
   });
 
-  it("passes the runtime tools env and lets user env win", () => {
-    const runtimeTools = {
-      mcpEndpoint: "https://tools.example.test/mcp",
-      bearerToken: "tool-token",
-      expiresAt: "2030-01-01T00:00:00.000Z",
-      rest: { connectionsSearch: "https://tools.example.test/search", connectionRequest: "https://tools.example.test/request" },
-      tools: ["search"],
-      guidance: "use tools",
-    } as never;
-    const env = buildMcodeAcpConfig({ env: { PAPERCLIP_RUNTIME_TOOLS_TOKEN: "user-token", A: "1" } }, runtimeTools).env;
-    expect(env).toMatchObject({
-      PAPERCLIP_RUNTIME_TOOLS_MCP_URL: "https://tools.example.test/mcp",
-      PAPERCLIP_RUNTIME_TOOLS_TOKEN: "user-token",
-      A: "1",
-    });
-  });
-
   it("prefers an explicit agentCommand override", () => {
     expect(buildMcodeAcpConfig({ agentCommand: "/opt/mcode acp" }).agentCommand).toBe("/opt/mcode acp");
   });

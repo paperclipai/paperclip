@@ -962,7 +962,7 @@ const kimiLocalAdapter: ServerAdapterModule = {
 
 const mcodeLocalAdapter: ServerAdapterModule = {
   type: "mcode_local",
-  runtimeToolDelivery: "environment",
+  runtimeToolDelivery: "native_mcp",
   execute: mcodeExecute,
   testEnvironment: mcodeTestEnvironment,
   acp: {
