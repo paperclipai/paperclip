@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agentWakeupRequests, agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues,
+  agentWakeupRequests, agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
@@ -78,6 +78,28 @@ const support = await getEmbeddedPostgresTestSupport();
     // The recovery record is kept for the stopped run's agent.
     expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.hold.id)))[0])
       .toMatchObject({ status: "resolved", outcome: "blocked" });
+  });
+
+  it("keeps the hold for a comment wake of the stopped run's agent after the task changed owner", async () => {
+    const f = await seed();
+    await db.update(issues).set({ assigneeAgentId: f.nextAgentId }).where(eq(issues.id, f.issueId));
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+      authorUserId: "board", body: "Developer, please look again" }).returning();
+
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.failedAgentId, status: "running" });
+    await heartbeatService(db).wakeup(f.failedAgentId, { source: "automation", triggerDetail: "system",
+      reason: "issue_commented", payload: { issueId: f.issueId, commentId: comment.id },
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: comment.id, wakeCommentId: comment.id,
+        wakeReason: "issue_commented", source: "issue.comment" },
+      requestedByActorType: "user", requestedByActorId: "board" });
+    const wakes = await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.agentId, f.failedAgentId), sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`));
+    expect(wakes.map(wake => wake.status)).toEqual(["deferred_issue_execution"]);
+    expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.failedAgentId),
+      eq(heartbeatRuns.status, "queued")))).toHaveLength(0);
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId, { executingAgentId: f.failedAgentId }))
+      .toMatchObject({ recoveryActionId: f.hold.id });
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId, { executingAgentId: f.nextAgentId })).toBeNull();
   });
 
   it("does not block the next review participant", async () => {

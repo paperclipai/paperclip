@@ -117,7 +117,7 @@ export async function hasPendingRunCleanup(db: Db, companyId: string, runId: str
 }
 
 /** Resolved recovery bookkeeping can still carry an effective no-replay hold. */
-export function executionBlockerPredicate() {
+export function executionBlockerPredicate(executingAgentId?: string | null) {
   return and(
     not(conversationRecoveryActionPredicate()!),
     not(preDispatchExecutionWaitRecoveryActionPredicate()),
@@ -143,7 +143,7 @@ export function executionBlockerPredicate() {
         and coalesce(${issueRecoveryActions.evidence}->>'workspaceRestoreFailure', '') <> 'restore_unsafe_archive'
         and coalesce(${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema', '') <> ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}
     ))`,
-    sql`not ${legacyHoldReleasedForAnotherOwnerCondition()}`,
+    sql`not ${legacyHoldReleasedForAnotherOwnerCondition(executingAgentId)}`,
     or(unreconciledNativeExportPredicate(), effectiveReconciliationHoldPredicate()),
   );
 }
@@ -262,9 +262,10 @@ function taskOwnedByAnotherAgentCondition() {
  * A settled no-replay hold on a finished legacy run binds only that run's
  * agent. Another owner's turn is a fresh assignment, not a replay, so the
  * stopped run's unknown outcomes stay with its own agent, which keeps the
- * hold. Workspace restore holds keep their own release rule.
+ * hold, including for its own runs while another agent owns the task.
+ * Workspace restore holds keep their own release rule.
  */
-function legacyHoldReleasedForAnotherOwnerCondition() {
+function legacyHoldReleasedForAnotherOwnerCondition(executingAgentId?: string | null) {
   return sql`(${issueRecoveryActions.cause} = 'legacy_execution_requires_reconciliation'
     and ${issueRecoveryActions.status} not in ('active', 'escalated')
     and coalesce(${issueRecoveryActions.evidence}->>'workspaceRestoreFailure', '') <> 'restore_unsafe_archive'
@@ -276,6 +277,7 @@ function legacyHoldReleasedForAnotherOwnerCondition() {
         and stopped.runtime_mode = 'legacy'
         and stopped.status in ('failed', 'timed_out', 'interrupted', 'cancelled')
         and stopped.finished_at is not null
+        ${executingAgentId ? sql`and stopped.agent_id::text <> ${executingAgentId}` : sql``}
         and ${taskOwnedByAnotherAgentCondition()}))`;
 }
 
@@ -367,6 +369,8 @@ export async function getExecutionBlocker(db: Db, companyId: string, issueId: st
   lockedIssue?: Pick<typeof issues.$inferSelect, keyof typeof blockerIssueFields>;
   /** The native run being dispatched; its own scheduled resume does not block it. */
   resumingNativeRunId?: string | null;
+  /** The agent that would execute; a stopped run's hold always binds its own agent. */
+  executingAgentId?: string | null;
   recoveryHoldOnly?: boolean;
 }): Promise<ExecutionBlocker | null> {
   const lockedIssue = options?.lockedIssue;
@@ -380,7 +384,7 @@ export async function getExecutionBlocker(db: Db, companyId: string, issueId: st
   const [restoreHold] = await db.select().from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, companyId),
     eq(issueRecoveryActions.sourceIssueId, issueId),
-    executionBlockerPredicate(),
+    executionBlockerPredicate(options?.executingAgentId),
     not(restoreHoldReleasedForCurrentOwnerPredicate()),
     restoreHoldPredicate(),
   )).orderBy(desc(issueRecoveryActions.updatedAt)).limit(1);
@@ -404,7 +408,7 @@ export async function getExecutionBlocker(db: Db, companyId: string, issueId: st
   const [action] = restoreHold ? [restoreHold] : await db.select().from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, companyId),
     eq(issueRecoveryActions.sourceIssueId, issueId),
-    executionBlockerPredicate(),
+    executionBlockerPredicate(options?.executingAgentId),
     not(restoreHoldReleasedForCurrentOwnerPredicate()),
     boundary ? or(gt(issueRecoveryActions.createdAt, boundary.createdAt), nativeExecutionRecoveryActionPredicate()) : undefined,
     options?.resumingNativeRunId ? not(ownNativeResumePredicate(options.resumingNativeRunId)) : undefined,
