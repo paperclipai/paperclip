@@ -140,13 +140,13 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   ]);
   expect(new Set(listed.map(tool => tool.name))).toEqual(expectedNames);
 
-  // Measure both inputSchema bytes and full tool declaration bytes (name + description + inputSchema).
-  const totalSchemaBytes = listed.reduce((sum, tool) => sum + JSON.stringify(tool.inputSchema).length, 0);
-  const totalDeclarationBytes = listed.reduce((sum, tool) => sum + JSON.stringify(tool).length, 0);
+  // Measure both inputSchema UTF-8 bytes and full tool declaration UTF-8 bytes (name + description + inputSchema).
+  const totalSchemaBytes = listed.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool.inputSchema), "utf8"), 0);
+  const totalDeclarationBytes = listed.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool), "utf8"), 0);
   expect(totalSchemaBytes).toBeLessThan(25_000);
   expect(totalDeclarationBytes).toBeLessThan(35_000);
   for (const tool of listed as Array<{ name: string; description?: string }>) {
-    expect((tool.description ?? "").length).toBeLessThanOrEqual(120);
+    expect(Buffer.byteLength(tool.description ?? "", "utf8")).toBeLessThanOrEqual(120);
   }
 
   // Property names that match JSON Schema metadata keywords must never be stripped.
@@ -155,13 +155,19 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   expect(createTaskProps).toHaveProperty("title");
   expect(createTaskProps).toHaveProperty("description");
 
-  // paperclip_finish and paperclip_block must be present and compacted.
-  const finish = listed.find(tool => tool.name === "paperclip_finish");
-  const block = listed.find(tool => tool.name === "paperclip_block");
+  // Nullable fields like set_task_monitor.monitor must keep null allowed so clearing works.
+  const setTaskMonitor = listed.find(tool => tool.name === "set_task_monitor");
+  expect(JSON.stringify(setTaskMonitor?.inputSchema)).toContain('"null"');
+
+  // paperclip_finish and paperclip_block must be present, compacted, and have complete sentences.
+  const finish = listed.find(tool => tool.name === "paperclip_finish") as { description?: string; inputSchema: unknown } | undefined;
+  const block = listed.find(tool => tool.name === "paperclip_block") as { description?: string; inputSchema: unknown } | undefined;
   expect(finish).toBeDefined();
   expect(block).toBeDefined();
-  expect(JSON.stringify(finish).length).toBeLessThan(3_000);
-  expect(JSON.stringify(block).length).toBeLessThan(3_000);
+  expect(finish!.description).toBe("Report completed work, work requiring review, or an explicit wait.");
+  expect(block!.description?.endsWith(".")).toBe(true);
+  expect(Buffer.byteLength(JSON.stringify(finish), "utf8")).toBeLessThan(3_000);
+  expect(Buffer.byteLength(JSON.stringify(block), "utf8")).toBeLessThan(3_000);
 
   // Original full Ajv validation still enforces stripped keywords (additionalProperties: false, minimum: 1, and pattern).
   const rejectedExtraProp = await rpc(bridge, {
@@ -237,10 +243,10 @@ it("preserves literal objects inside enum and const verbatim while still transfo
       choice: { enum: literalEnum },
       fixed: { const: literalConst },
       enum: { type: "string" },
-      const: { type: "string" },
-      nullableType: { type: "string" },
+      const: { anyOf: [{ type: "string" }, { type: "null" }] },
+      nullableType: { type: ["string", "null"] },
     },
     required: ["choice", "fixed"],
   });
-  expect(compactToolDescription("A ".repeat(80), 40)).toBe(`${"A ".repeat(19)}A…`);
+  expect(compactToolDescription("word ".repeat(30), 40)).toBe("word word word word word word word...");
 });
