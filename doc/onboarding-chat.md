@@ -47,10 +47,9 @@ results. A passing model is saved in the configuration used to finish setup.
 API/gateway selections and existing configured agents retain their explicit
 model. The check consumes a small amount of the connected account's allowance.
 
-A blocked subscription setup offers another saved personal account, a fresh
-sign-in, provider switching, and confirmed connection removal. Removal uses the
-ordinary connection teardown API and its authorization and credential cleanup.
-It affects agents using that connection and does not cancel the paid plan.
-Account labels are masked from product analytics. Changing providers keeps the
-organization and agent details. Account and provider changes clear prior model
-verification and require a new check before setup can finish.
+Failed setup keeps the existing error display, buttons and retry/sign-in flow.
+When the provider reports a known cause, that display explains it: missing model
+access, a failed sign-in, insufficient permission, exhausted usage, rate limiting,
+a provider outage or a timeout. Unknown failures keep a generic error message.
+No account chooser, connection-removal control or additional recovery action is
+introduced during onboarding.

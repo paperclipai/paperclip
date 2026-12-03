@@ -4,13 +4,13 @@ import type { AdapterEnvironmentCheck } from "@paperclipai/adapter-utils";
 export function setupProbeFailure(error: unknown): AdapterEnvironmentCheck {
   const failure = providerFailureFromError(error);
   const messages = {
-    model_unavailable: "This subscription cannot use the selected model. Use another subscription or change provider.",
-    authentication: "This subscription needs a new sign-in. Reconnect it or use another subscription.",
-    permission: "This account does not permit this request. Use another subscription or change provider.",
-    quota_exhausted: "This subscription has no usage allowance available. Wait for its allowance to reset or use another subscription.",
-    rate_limit: "This subscription is temporarily rate limited. Try again later or use another subscription.",
-    overloaded: "The provider is temporarily unavailable. Try again shortly or change provider.",
-    timeout: "The provider did not respond in time. Try again or change provider.",
+    model_unavailable: "Your account does not have access to the selected model.",
+    authentication: "Your sign-in could not be verified. Please sign in again.",
+    permission: "Your account does not have permission to make this request.",
+    quota_exhausted: "Your account has no usage remaining. Check your plan's limits or available credits.",
+    rate_limit: "Your account is temporarily rate limited. Please wait before trying again.",
+    overloaded: "The provider is temporarily unavailable. Please try again shortly.",
+    timeout: "The provider did not respond in time. Please try again.",
   };
   if (failure && failure.category in messages) {
     const category = failure.category as keyof typeof messages;
@@ -18,5 +18,5 @@ export function setupProbeFailure(error: unknown): AdapterEnvironmentCheck {
       level: "error", message: messages[category] };
   }
   return { code: "runner_hello_probe_failed", level: "error",
-    message: "Paperclip could not verify this connection. Try again, use another subscription, or change provider." };
+    message: "Paperclip could not verify your account. Please try again." };
 }

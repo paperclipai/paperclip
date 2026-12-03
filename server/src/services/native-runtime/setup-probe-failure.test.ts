@@ -9,6 +9,7 @@ it.each(["model_unavailable", "authentication", "permission", "quota_exhausted",
     const check = setupProbeFailure(new Error("wrapped", { cause: error }));
     expect(check).toMatchObject({ code: `runner_hello_probe_${category === "authentication" ? "auth_required" : category}`, level: "error" });
     expect(JSON.stringify(check)).not.toMatch(/internal\.example|fixture-secret|private account/);
+    expect(check.message).not.toMatch(/another subscription|change provider|reconnect|saved credentials/i);
   },
 );
 it("does not infer plan restrictions from arbitrary errors", () => {
