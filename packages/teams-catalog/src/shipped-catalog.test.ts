@@ -16,6 +16,7 @@ const EXPECTED_BUNDLED_KEYS = [
 const EXPECTED_OPTIONAL_KEYS = [
   "paperclipai/optional/communications/speko-company-phone-agent",
   "paperclipai/optional/content/content-machine",
+  "paperclipai/optional/software-development/app-factory",
 ];
 
 const PACKAGE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -101,6 +102,11 @@ describe("shipped teams catalog", () => {
       "product-engineering/senior-coder": { role: "engineer", reportsTo: "cto", skills: ["github-pr-workflow", "doc-maintenance"] },
       "product-design/ux-designer": { role: "designer", reportsTo: null, skills: ["wireframe", "design-critique", "task-planning"] },
       "speko-company-phone-agent/speko-company-phone-agent": { role: "general", reportsTo: null, skills: undefined },
+      "app-factory/factory-lead": { role: "product-manager", reportsTo: null, skills: ["trend-scouting", "store-release", "monetization-guardrails"] },
+      "app-factory/trend-scout": { role: "market-analyst", reportsTo: "factory-lead", skills: ["trend-scouting"] },
+      "app-factory/flutter-builder": { role: "mobile-engineer", reportsTo: "factory-lead", skills: ["flutter-app-scaffold", "monetization-guardrails"] },
+      "app-factory/store-publisher": { role: "release-manager", reportsTo: "factory-lead", skills: ["store-release", "monetization-guardrails"] },
+      "app-factory/growth-analyst": { role: "data-analyst", reportsTo: "factory-lead", skills: ["monetization-guardrails", "trend-scouting"] },
       "content-machine/content-lead": { role: "content-strategist", reportsTo: null, skills: ["content-calendar"] },
     };
     const observed: Record<string, unknown> = {};

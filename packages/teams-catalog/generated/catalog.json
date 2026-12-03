@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "packageName": "@paperclipai/teams-catalog",
   "packageVersion": "0.1.0",
-  "generatedAt": "2026-11-09T20:56:53.242Z",
+  "generatedAt": "2026-12-03T01:45:07.564Z",
   "teams": [
     {
       "id": "paperclipai:bundled:company-defaults:core-exec-team",
@@ -534,6 +534,182 @@
       "trustLevel": "markdown_only",
       "compatibility": "compatible",
       "contentHash": "sha256:06822cec5f2b6910cb37ba0ebd5e04ed5c7e34f77225564ddddc2470779cdaa6"
+    },
+    {
+      "id": "paperclipai:optional:software-development:app-factory",
+      "key": "paperclipai/optional/software-development/app-factory",
+      "kind": "optional",
+      "category": "software-development",
+      "slug": "app-factory",
+      "name": "App Factory",
+      "description": "Optional mobile app factory team that scouts growing app categories, builds Flutter apps with subscriptions and ads, and publishes them to the App Store and Google Play through a daily pipeline.",
+      "path": "catalog/optional/software-development/app-factory",
+      "entrypoint": "TEAM.md",
+      "schema": "agentcompanies/v1",
+      "defaultInstall": false,
+      "recommendedForCompanyTypes": [
+        "startup",
+        "software",
+        "agency"
+      ],
+      "tags": [
+        "mobile",
+        "flutter",
+        "publishing",
+        "monetization",
+        "routines"
+      ],
+      "counts": {
+        "agents": 5,
+        "projects": 1,
+        "tasks": 0,
+        "routines": 2,
+        "localSkills": 4,
+        "catalogSkills": 0,
+        "externalSkillSources": 0
+      },
+      "rootAgentSlugs": [
+        "factory-lead"
+      ],
+      "agentSlugs": [
+        "factory-lead",
+        "flutter-builder",
+        "growth-analyst",
+        "store-publisher",
+        "trend-scout"
+      ],
+      "projectSlugs": [
+        "app-pipeline"
+      ],
+      "requiredSkills": [
+        {
+          "type": "local",
+          "ref": "flutter-app-scaffold",
+          "agentSlugs": [
+            "flutter-builder"
+          ],
+          "resolved": true,
+          "localPath": "skills/flutter-app-scaffold/SKILL.md"
+        },
+        {
+          "type": "local",
+          "ref": "monetization-guardrails",
+          "agentSlugs": [
+            "factory-lead",
+            "flutter-builder",
+            "growth-analyst",
+            "store-publisher"
+          ],
+          "resolved": true,
+          "localPath": "skills/monetization-guardrails/SKILL.md"
+        },
+        {
+          "type": "local",
+          "ref": "store-release",
+          "agentSlugs": [
+            "factory-lead",
+            "store-publisher"
+          ],
+          "resolved": true,
+          "localPath": "skills/store-release/SKILL.md"
+        },
+        {
+          "type": "local",
+          "ref": "trend-scouting",
+          "agentSlugs": [
+            "factory-lead",
+            "growth-analyst",
+            "trend-scout"
+          ],
+          "resolved": true,
+          "localPath": "skills/trend-scouting/SKILL.md"
+        }
+      ],
+      "envInputs": [],
+      "sourceRefs": [],
+      "files": [
+        {
+          "path": "TEAM.md",
+          "kind": "team",
+          "sizeBytes": 2196,
+          "sha256": "3cb66ba30ade6105148d1f35a7d2eb96c61cb793860dbb7e007843a8aadb18cf"
+        },
+        {
+          "path": "agents/factory-lead/AGENTS.md",
+          "kind": "agent",
+          "sizeBytes": 540,
+          "sha256": "19dd22ad158b415e5fb5b388545b748ba6ef0103282b899182495eb2fc6b43c3"
+        },
+        {
+          "path": "agents/flutter-builder/AGENTS.md",
+          "kind": "agent",
+          "sizeBytes": 442,
+          "sha256": "0eb597e235e855a464da34a0adb17647bead0a08bb3e7da20a19f5c2500e51e2"
+        },
+        {
+          "path": "agents/growth-analyst/AGENTS.md",
+          "kind": "agent",
+          "sizeBytes": 395,
+          "sha256": "3528c14a156143d125bd10e4044aee478febc763e9888609df524733200d4f45"
+        },
+        {
+          "path": "agents/store-publisher/AGENTS.md",
+          "kind": "agent",
+          "sizeBytes": 422,
+          "sha256": "615aee4b755a69c32d508f2cdbca381819d2e849223ded5dddc3b84c801ec0ad"
+        },
+        {
+          "path": "agents/trend-scout/AGENTS.md",
+          "kind": "agent",
+          "sizeBytes": 378,
+          "sha256": "f89213e1a0f7582d10cfb5b4afe269332b21632a3a4cc32b2e507cf5f4b29d84"
+        },
+        {
+          "path": "projects/app-pipeline/PROJECT.md",
+          "kind": "project",
+          "sizeBytes": 384,
+          "sha256": "61c99d3888ecf5ad579c4bf45780603577743c7e47f4c22f60c65fe9784c4df4"
+        },
+        {
+          "path": "projects/app-pipeline/tasks/daily-trend-scout/TASK.md",
+          "kind": "task",
+          "sizeBytes": 308,
+          "sha256": "426c346275eb6f862484f2569ffee3e273095ea023775383ed79fd96cfc29825"
+        },
+        {
+          "path": "projects/app-pipeline/tasks/weekly-portfolio-review/TASK.md",
+          "kind": "task",
+          "sizeBytes": 301,
+          "sha256": "e870f24e1ea2b66b47c881c6a83962ed1521993dbf00161d896b3c6a0c7ba956"
+        },
+        {
+          "path": "skills/flutter-app-scaffold/SKILL.md",
+          "kind": "skill",
+          "sizeBytes": 2350,
+          "sha256": "3618ecdd0475054799bc91d662cb11ce67966cd6a366237a84fa9af57abcaa5f"
+        },
+        {
+          "path": "skills/monetization-guardrails/SKILL.md",
+          "kind": "skill",
+          "sizeBytes": 2008,
+          "sha256": "b5b16c0db8f4a243967e5e7f2a9cd846849e6c3ab26e3ebd422aadf1054d01b6"
+        },
+        {
+          "path": "skills/store-release/SKILL.md",
+          "kind": "skill",
+          "sizeBytes": 2196,
+          "sha256": "6ae199bfa3eab5cadf663d159a0bdc8b117caec899648a41b7318fb6072860b7"
+        },
+        {
+          "path": "skills/trend-scouting/SKILL.md",
+          "kind": "skill",
+          "sizeBytes": 2232,
+          "sha256": "de485d8527a8d122fa8976c71d159c03b83a3357f13ad98354389d78b4a15b2f"
+        }
+      ],
+      "trustLevel": "markdown_only",
+      "compatibility": "compatible",
+      "contentHash": "sha256:2e207c0dbf8c8569f146bd47e55d13f27e16fccf5ec0258d826c64c4649390fc"
     }
   ]
 }
