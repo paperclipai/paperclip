@@ -6319,8 +6319,6 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
   }
   if (!prior || prior.run.runtimeMode !== "native") return refuse("owner_missing");
   if (!TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.run.status)) return refuse("owner_run_not_terminal");
-  // A stopped run never commits a result. Its acknowledged Stop settles the
-  // same facts once the provider confirms that no session state remains.
   const stoppedOwner = confirmedGonePluginTask && prior.run.status === "cancelled"
     && prior.owner.phase === "terminal_failure" && prior.owner.failureCode === "native_retry_cancelled"
     && !prior.owner.resultId && hasAcknowledgedNativeRunStopReceipt(prior.run);

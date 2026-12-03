@@ -84,7 +84,6 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.publish()).toBe("published");
     expect(await f.read()).toMatchObject({ lastRunId: f.runId, sessionDisplayId: "provider-thread", lastError: null,
       sessionParamsJson: { ...f.context.sessionParamsJson, sessionId: f.sessionId } });
-    // A repeat has nothing left to do.
     expect(await f.publish()).toBe("already_linked");
   });
 

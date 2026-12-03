@@ -579,7 +579,6 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true, adapterResult: { usage: { inputTokens: 7, outputTokens: 3 }, usageComplete: true } });
     expect(adapter.execute).not.toHaveBeenCalled();
     expect(input.effects.onNativeDispatchStarted).toHaveBeenCalledOnce();
-    // Teardown links a stopped run's session with the context that native execution received.
     expect(input.effects.onTaskSessionPublicationReady).toHaveBeenCalledExactlyOnceWith(
       vi.mocked(executePaperclipNativeSession).mock.lastCall![0].taskSessionPublication);
     expect(await read(run.id)).toMatchObject({ status: "running", usageJson: { inputTokens: 7, outputTokens: 3, accountingReceiptReady: true } });
