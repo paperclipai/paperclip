@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agents, companies, companyMemberships, connectionGrants, createDb, environmentLeases, environments, heartbeatRuns, plugins, toolConnections,
@@ -10,7 +10,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
-import { registerPluginTaskCredentialHandoff } from "../services/plugin-task-credential-writeback.js";
+import { registerPluginTaskCredentialHandoff, syncPluginTaskCredentialHandoff } from "../services/plugin-task-credential-writeback.js";
 import { settleDispatchedEnvironmentTask } from "../services/environment-task-runtime.js";
 import { secretService } from "../services/secrets.js";
 import { preparePluginRunnerCredentials } from "../services/native-runtime/plugin-runner-credentials.js";
@@ -57,7 +57,7 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
   afterAll(async () => { await database?.cleanup(); vi.unstubAllEnvs(); if (home) await rm(home, { recursive: true, force: true }); });
   afterEach(() => { vi.unstubAllGlobals(); secretRead.fail = false; Object.assign(google, { email: "alice@example.test", rotate: undefined, fail: false, calls: 0 }); });
 
-  async function fixture(saved = signIn("fixture-original", { project_id: "fixture-project" })) {
+  async function fixture(saved = signIn("fixture-original", { project_id: "fixture-project" }), authFile = false) {
     stubGoogle();
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID(), leaseId = randomUUID();
     const owner = `fixture-${randomUUID()}`;
@@ -79,7 +79,7 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running" });
     await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: runId, provider: `plugin:${pluginId}:tasks`, providerLeaseId: "fixture-task", status: "active",
       metadata: { driver: "plugin", pluginId, driverKey: "tasks", runnerTaskLease: true, runnerTaskDispatched: true, runnerTaskExecutionStopped: false } });
-    await registerPluginTaskCredentialHandoff(db, { companyId, leaseId }, managed.sessionIdentity, managed.credentialWriteback!);
+    await registerPluginTaskCredentialHandoff(db, { companyId, leaseId }, managed.sessionIdentity, managed.credentialWriteback!, authFile ? "antigravity" : undefined);
     await managed.cleanup();
     const calls: string[] = [];
     let exported: unknown = { type: "provider-env", provider: "antigravity", environment: { [SIGN_IN]: signIn("fixture-refreshed", { project_id: "fixture-project" }) } };
@@ -102,7 +102,7 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
       const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, grant!.connectionId));
       return service.credential({ connection: connection!, grant: grant! });
     };
-    return { companyId, owner, managed, transfer, calls, lease, activity, credential,
+    return { companyId, leaseId, owner, managed, transfer, calls, lease, activity, credential,
       exportCredential(value: unknown) { exported = value; },
       failExport(value: boolean) { failExport = value; },
       settle: () => settleDispatchedEnvironmentTask(db, workers, { companyId, id: leaseId }) };
@@ -113,9 +113,43 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
   it("delivers the sanitized saved sign-in and binds writeback to its exact generation", async () => {
     const saved = signIn("fixture-original", { project_id: "fixture-project" });
     const f = await fixture(saved);
-    expect(f.transfer).toMatchObject({ needsWriteback: true, credential: { type: "provider-env", provider: "antigravity", environment: { [SIGN_IN]: saved } } });
+    expect(f.transfer).toMatchObject({ writeback: { mode: "live", requiresGoogleGeneration: true }, credential: { type: "auth-file", provider: "antigravity", content: saved } });
     expect(f.managed.credentialWriteback).toMatchObject({ google: { credentialSha256: createHash("sha256").update(saved).digest("hex") } });
     expect(leaked(JSON.stringify((await f.lease()).metadata))).toEqual([]);
+  });
+
+  it("saves successive live rotations to the seeded connection and discards updates after reconnect", async () => {
+    const f = await fixture(undefined, true);
+    const sync = (token: string) => syncPluginTaskCredentialHandoff(db, f, async () => ({
+      type: "auth-file", provider: "antigravity", content: signIn(token),
+    }));
+    expect(await sync("fixture-refreshed")).toBe("rotated");
+    expect(await sync("fixture-refreshed")).toBe("unchanged");
+    expect(await sync("fixture-rotated")).toBe("rotated");
+    expect(await f.credential()).toBe(signIn("fixture-rotated", { project_id: "fixture-project" }));
+    expect(google.calls).toBe(0);
+    await secretService(db).rotate(f.managed.credentialWriteback!.secretId, { value: signIn("fixture-reconnected") }, { userId: f.owner });
+    expect(await sync("fixture-other")).toBe("binding_changed");
+    expect(await f.credential()).toBe(signIn("fixture-reconnected"));
+  });
+
+  it("keeps a live export that overlaps task stop from consuming the final generation", async () => {
+    const f = await fixture(undefined, true);
+    const file = (token: string) => ({ type: "auth-file" as const, provider: "antigravity" as const, content: signIn(token) });
+    const live = syncPluginTaskCredentialHandoff(db, f, async () => {
+      await db.update(environmentLeases).set({
+        metadata: sql`${environmentLeases.metadata} || '{"runnerTaskExecutionStopped":true}'::jsonb`,
+      }).where(eq(environmentLeases.id, f.leaseId));
+      return file("fixture-refreshed");
+    });
+    await expect(live).rejects.toThrow("authority changed");
+    const exportAfterStop = vi.fn(async () => file("fixture-refreshed"));
+    await syncPluginTaskCredentialHandoff(db, f, exportAfterStop);
+    expect(exportAfterStop).not.toHaveBeenCalled();
+    f.exportCredential(file("fixture-rotated"));
+    expect(await f.settle()).toBe("completed");
+    expect(await f.credential()).toBe(signIn("fixture-rotated", { project_id: "fixture-project" }));
+    expect((await f.lease()).metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: "rotated" });
   });
 
   it("saves a rotated refresh token for the same Google account and records it without the token", async () => {
@@ -201,7 +235,7 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
   });
 
   it.each([
-    ["a Codex credential", { type: "codex-auth-json", authJson: "{\"tokens\":{}}" }],
+    ["a Codex credential", { type: "auth-file", provider: "codex", content: "{\"tokens\":{}}" }],
     ["a Gemini API key", { type: "provider-env", provider: "antigravity", environment: { GEMINI_API_KEY: "fixture-gemini" } }],
     ["an invalid sign-in", { type: "provider-env", provider: "antigravity", environment: { [SIGN_IN]: "{\"refresh_token\":\"fixture-refreshed\"}" } }],
   ])("refuses %s as a Google sign-in snapshot without saving or echoing it", async (_name, snapshot) => {

@@ -25,6 +25,7 @@ export type CloudInstanceHealthStatus = {
   stackSlug: string | null;
   stackDisplayName?: string;
   cloudBaseUrl: string | null;
+  runtimeIdentity?: { canonicalOrigin: string; stackSlug: string };
 };
 
 export type HealthStatus = {

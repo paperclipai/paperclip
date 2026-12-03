@@ -49,6 +49,7 @@ const apiPrefixes: Record<string, string> = {
   "email.ts": "/api",
   "cloud.ts": "/api/cloud",
   "cloud-inference.ts": "/api",
+  "onboarding-telemetry.ts": "/api",
   "customer-success.ts": "/api/customer-success/v1",
   "companies.ts": "/api/companies",
   "company-skills.ts": "/api",
@@ -72,6 +73,9 @@ const apiPrefixes: Record<string, string> = {
   "folders.ts": "/api",
   "goals.ts": "/api",
   "health.ts": "/api/health",
+  "headless-channels-schemas.ts": "/api",
+  "headless-identity.ts": "/api",
+  "headless-queues-events.ts": "/api",
   "ready.ts": "/api/ready",
   "liveness.ts": "/api/liveness",
   "inbox-agent-policy.ts": "/api",
@@ -1368,7 +1372,11 @@ describe("openapi routes", () => {
       expect(operation.responses["404"]).toBeDefined();
     }
     expect(spec.paths[`${base}/greeting`].post.responses["200"].content["application/json"].schema)
-      .toMatchObject({ type: "object", required: ["started"], properties: { started: { type: "boolean" } } });
+      .toMatchObject({
+        type: "object",
+        required: ["started", "runId"],
+        properties: { started: { type: "boolean" }, runId: { type: "string", nullable: true } },
+      });
   });
 
   it("documents bounded bulk keyed document reads for native discovery", () => {

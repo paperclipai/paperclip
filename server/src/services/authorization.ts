@@ -12,6 +12,8 @@ import {
   approvals,
   issueApprovals,
   authUsers,
+  channelAccessMembers,
+  channels,
   companyMemberships,
   chatConversations,
   chatDeliveries,
@@ -362,7 +364,7 @@ type IssueAuthorizationRow = {
   originId: string | null;
 };
 
-function evaluateAuthorizationPolicyForAssignment(
+export function evaluateAuthorizationPolicyForAssignment(
   policy: Record<string, unknown> | null | undefined,
   label: string,
 ): AssignmentPolicyEffect {
@@ -682,11 +684,26 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
     where p.id = n.project_id and p.company_id = n.company_id and p.visibility = 'private'
       and m.subject_type = ${principal.type} and m.subject_id = ${principal.id}
   )` : sql`false`;
-  // A standalone open task without a project has no restricted ancestor.
+  const issueChannelMember = principal ? sql`exists (
+    select 1 from ${channels} ch
+    where ch.id = ${issues.channelId} and ch.company_id = ${issues.companyId} and ch.visibility = 'private'
+      and (
+        ${principal.type === "agent" ? sql`ch.created_by_agent_id = ${principal.id}` : sql`ch.created_by_user_id = ${principal.id}`}
+        or exists (
+          select 1 from ${channelAccessMembers} cm
+          where cm.channel_id = ch.id and cm.subject_type = ${principal.type} and cm.subject_id = ${principal.id}
+        )
+      )
+  )` : sql`false`;
+  const channelPrivacyGate = sql<boolean>`(${issues.channelId} is null or not exists (
+    select 1 from ${channels} ch
+    where ch.id = ${issues.channelId} and ch.company_id = ${issues.companyId} and ch.visibility = 'private'
+  ) or ${issueChannelMember})`;
+  // A standalone open task without a project or private channel has no restricted ancestor.
   // Keep the recursive predicate for every other shape, including inherited
   // privacy and delegated principals. This avoids one recursive walk per row
   // in large readable-child aggregates.
-  return sql<boolean>`((${issues.visibility} = 'open'
+  return sql<boolean>`(${channelPrivacyGate} and ((${issues.visibility} = 'open'
     and ${issues.privacyParentIssueId} is null and ${issues.projectId} is null) or exists (
     with recursive privacy_ancestors as (
       select p.id, p.company_id, p.privacy_parent_issue_id, p.visibility, p.project_id,
@@ -708,13 +725,21 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
     )
     select 1 from privacy_ancestors n
     where ${implicit} or ${grant} or ${projectMember}
+      or (n.id = ${issues.id} and ${issueChannelMember}
+        and not exists (select 1 from projects pp where pp.id = n.project_id and pp.company_id = n.company_id and pp.visibility = 'private')
+        and not exists (
+          select 1 from privacy_ancestors restricted
+          left join projects private_project on private_project.id = restricted.project_id
+            and private_project.company_id = restricted.company_id
+          where restricted.id <> n.id and (restricted.visibility = 'private' or private_project.visibility = 'private')
+        ))
       or not exists (
         select 1 from privacy_ancestors restricted
         left join projects private_project on private_project.id = restricted.project_id
           and private_project.company_id = restricted.company_id
         where restricted.visibility = 'private' or private_project.visibility = 'private'
       )
-  ))`;
+  )))`;
 }
 
 function issuePrivacyCondition(actor: AuthorizationActor): SQL<boolean> {

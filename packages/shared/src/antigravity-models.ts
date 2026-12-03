@@ -105,13 +105,18 @@ export function antigravityModelChoice(model: { id: string; label?: string }, op
   return { familyId: variant.familyId, familyLabel: known ?? (fromLabel && fromLabel !== model.id ? fromLabel : variant.familyId), level: variant.level, levelLabel };
 }
 
-/** Gemini 4 families the server lists only for Agent Platform. With an API key
- * they run through the exact-model admission path, which needs a Gemini API
- * plan with Gemini 4 quota (the free tier has none). */
+/** Gemini 4 families need a Gemini API plan with Gemini 4 quota when used with
+ * an API key (the free tier has none). */
 export function antigravityModelNeedsPaidGeminiApiPlan(id: string): boolean {
   const variant = parseAntigravityModelId(id, { catalog: "server" });
-  return Boolean(variant && FAMILIES.get(variant.familyId)?.agentPlatformOnly
-    && (FAMILIES.get(variant.familyId)!.levels as readonly string[]).includes(variant.level));
+  if (!variant) return false;
+  const family = FAMILIES.get(variant.familyId);
+  if (!family) return false;
+  const matchesLevel = (family.levels as readonly string[]).some(
+    level => level === variant.level || antigravityServerThinkingLevel(level) === variant.level,
+  );
+  if (!matchesLevel) return false;
+  return family.agentPlatformOnly || variant.familyId.startsWith("gemini-4-");
 }
 
 export const ANTIGRAVITY_PAID_PLAN_NOTE = "needs a paid Gemini API plan";
@@ -120,11 +125,22 @@ export const ANTIGRAVITY_PAID_PLAN_NOTE = "needs a paid Gemini API plan";
  * runtime. These are suggestions, not an allowlist: an explicit id stays
  * accepted and native admission decides. */
 export function antigravityApiKeyModels(): Array<{ id: string; label: string }> {
-  const listed = CATALOG.apiKey.models.map(model => ({ id: model.id, label: model.label }));
-  const gemini4 = CATALOG.families.filter(family => family.agentPlatformOnly).flatMap(family => family.levels.map(level => ({
-    id: `${family.id}-${level}`,
-    label: `${family.label} (${LEVEL_LABELS[level as AntigravityThinkingLevel]}) · ${ANTIGRAVITY_PAID_PLAN_NOTE}`,
-  })));
+  const seen = new Set<string>();
+  const listed = CATALOG.apiKey.models.map(model => {
+    seen.add(model.id);
+    const label = antigravityModelNeedsPaidGeminiApiPlan(model.id)
+      ? `${model.label} · ${ANTIGRAVITY_PAID_PLAN_NOTE}`
+      : model.label;
+    return { id: model.id, label };
+  });
+  const gemini4 = CATALOG.families.filter(family => family.agentPlatformOnly).flatMap(family =>
+    family.levels
+      .map(level => ({
+        id: `${family.id}-${level}`,
+        label: `${family.label} (${LEVEL_LABELS[(antigravityServerThinkingLevel(level) ?? level) as AntigravityThinkingLevel]}) · ${ANTIGRAVITY_PAID_PLAN_NOTE}`,
+      }))
+      .filter(entry => !seen.has(entry.id)),
+  );
   return [...listed, ...gemini4];
 }
 

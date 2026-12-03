@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::credential_write_back::{self, WriteBack, ACPX_AUTH_JSON_FILE_ENV};
 use crate::durable::{
     create_private_temporary_file, open_private_regular_file, verify_private_directory,
     DurableRunnerError, EventPriority, PolledEvent,
@@ -22,6 +23,9 @@ const SCHEMA: &str = "paperclip.runner.credential-observer.v1";
 const MAX_BYTES: u64 = 256 * 1024;
 const MAX_REVISION: u64 = 9_007_199_254_740_991;
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
+const WRITE_BACK_ATTEMPTS: usize = 3;
+const KEPT_DECISION_TTL: Duration = Duration::from_secs(60);
+const KEPT_DECISIONS: usize = 2;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +45,12 @@ struct State {
     revision: u64,
     armed: bool,
     pending: Option<PolledEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    write_intent: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    silent: bool,
 }
 
 pub(crate) struct CredentialObserver {
@@ -51,6 +61,8 @@ pub(crate) struct CredentialObserver {
     watcher: Option<RecommendedWatcher>,
     dirty: Arc<AtomicBool>,
     last_scan: Instant,
+    now_ms: fn() -> f64,
+    written: Vec<(String, Option<credential_write_back::HostStamp>, Instant)>,
 }
 
 impl CredentialObserver {
@@ -63,10 +75,19 @@ impl CredentialObserver {
             watcher: None,
             dirty: Arc::new(AtomicBool::new(true)),
             last_scan: Instant::now() - SCAN_INTERVAL,
+            now_ms: credential_write_back::now_ms,
+            written: Vec::new(),
         }
     }
 
     pub(crate) fn restore(&mut self) -> Result<(), DurableRunnerError> {
+        self.restore_with_host_file(host_credential_file)
+    }
+
+    fn restore_with_host_file(
+        &mut self,
+        host_file: impl FnOnce() -> Result<Option<PathBuf>, DurableRunnerError>,
+    ) -> Result<(), DurableRunnerError> {
         if self.loaded {
             return Ok(());
         }
@@ -92,32 +113,85 @@ impl CredentialObserver {
             |value: &str| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit());
         if state.schema != SCHEMA
             || state.session_id != self.session_id
-            || !matches!(state.provider.as_str(), "codex" | "grok")
+            || !matches!(state.provider.as_str(), "codex" | "grok" | "antigravity")
             || !state.path.is_absolute()
-            || state
-                .path
-                .file_name()
-                .is_none_or(|name| name != "auth.json")
+            || state.path.file_name().is_none_or(|name| {
+                name != if state.provider == "antigravity" {
+                    "acp_token.json"
+                } else {
+                    "auth.json"
+                }
+            })
+            || state.write_intent.as_ref().is_some_and(|digest| {
+                state.provider != "antigravity"
+                    || state.host_file.is_none()
+                    || state.pending.is_some()
+                    || !valid_digest(digest)
+            })
             || state.revision > MAX_REVISION
             || state
                 .snapshot
                 .as_ref()
                 .is_some_and(|s| !valid_digest(&s.identity) || !valid_digest(&s.fingerprint))
             || state.pending.as_ref().is_some_and(|event| {
-                event != &update_event(&state.provider, state.revision) || state.revision == 0
+                event != &update_event(&state.provider, state.revision)
+                    || state.revision == 0
+                    || state.silent
             })
+            || state
+                .host_file
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute())
         {
             return Err(observer_error("state has an invalid session binding"));
         }
         self.state = Some(state);
+        self.reconcile_host_file(host_file()?)?;
         self.loaded = true;
         self.watch_directory();
         Ok(())
     }
 
+    fn reconcile_host_file(
+        &mut self,
+        host_file: Option<PathBuf>,
+    ) -> Result<(), DurableRunnerError> {
+        let Some(state) = self.state.as_ref() else {
+            return Ok(());
+        };
+        if state.host_file == host_file {
+            return Ok(());
+        }
+        if host_file.is_some() && !is_acpx_credential_path(&state.provider, &state.path) {
+            return Err(observer_error(
+                "credential file requires a supported ACPX session",
+            ));
+        }
+        let mut next = state.clone();
+        next.host_file = host_file;
+        next.write_intent = None;
+        self.save(&next)?;
+        self.state = Some(next);
+        self.written.clear();
+        self.dirty.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
     pub(crate) fn configure(&mut self, payload: &Value) -> Result<(), DurableRunnerError> {
         self.restore()?;
-        if self.state.is_some() || payload.get("observeCredentials") != Some(&Value::Bool(true)) {
+        if self.state.is_some() {
+            return Ok(());
+        }
+        self.configure_with_host_file(payload, host_credential_file()?)
+    }
+
+    fn configure_with_host_file(
+        &mut self,
+        payload: &Value,
+        host_file: Option<PathBuf>,
+    ) -> Result<(), DurableRunnerError> {
+        let observe = payload.get("observeCredentials") == Some(&Value::Bool(true));
+        if !observe && host_file.is_none() {
             return Ok(());
         }
         let provider = &payload["provider"];
@@ -125,7 +199,17 @@ impl CredentialObserver {
             .get("kind")
             .or_else(|| provider.get("provider"))
             .and_then(Value::as_str);
-        let (name, path, seed) = match kind {
+        let acpx_file_agent = kind == Some("acpx")
+            && matches!(
+                provider["agent"].as_str(),
+                Some("grok" | "codex" | "antigravity")
+            );
+        if host_file.is_some() && kind.is_some() && !acpx_file_agent {
+            return Err(observer_error(
+                "credential file requires a supported ACPX session",
+            ));
+        }
+        let (name, path, mut seed) = match kind {
             Some("codex") => {
                 let Some(home) = std::env::var_os("CODEX_HOME") else {
                     return Ok(());
@@ -138,7 +222,7 @@ impl CredentialObserver {
                     .map_err(|_| observer_error("credential home is unavailable"))?;
                 ("codex", home.join("auth.json"), None)
             }
-            Some("acpx") if provider["agent"] == "grok" || provider["agent"] == "codex" => {
+            Some("acpx") if acpx_file_agent => {
                 let Some(root) = provider["runtimeDirectory"].as_str() else {
                     return Ok(());
                 };
@@ -151,15 +235,33 @@ impl CredentialObserver {
                 let name = provider["agent"].as_str().expect("matched agent");
                 crate::acpx_provider_backend::secure_directory(Path::new(root), "ACPX runtime")
                     .map_err(|_| observer_error("runtime home is unavailable"))?;
-                let root = fs::canonicalize(root)
-                    .map_err(|_| observer_error("runtime home is unavailable"))?;
+                let root = match provider["harnessStateDirectory"].as_str() {
+                    Some(directory) => fs::canonicalize(directory)
+                        .map_err(|_| observer_error("harness state home is unavailable"))?,
+                    None => fs::canonicalize(root)
+                        .map_err(|_| observer_error("runtime home is unavailable"))?,
+                };
                 let path = root
                     .join("acpx")
                     .join(acpx_session_directory(session))
                     .join(format!("{name}-home"))
-                    .join("auth.json");
-                let seed = if name == "grok" {
-                    std::env::var("PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET").ok()
+                    .join(if name == "antigravity" {
+                        "antigravity-acp/acp_token.json"
+                    } else {
+                        "auth.json"
+                    });
+                let seed = if let Some(file) = host_file.as_deref() {
+                    credential_write_back::read_host_credential(file)
+                        .ok()
+                        .map(|(bytes, _)| bytes)
+                } else if name == "grok" || name == "antigravity" {
+                    std::env::var(if name == "grok" {
+                        "PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET"
+                    } else {
+                        "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET"
+                    })
+                    .ok()
+                    .map(String::into_bytes)
                 } else {
                     None
                 };
@@ -170,13 +272,27 @@ impl CredentialObserver {
         if !path.is_absolute() {
             return Err(observer_error("credential home is not absolute"));
         }
-        let mut seed = seed.map(String::into_bytes);
+        if name == "antigravity" && seed.is_none() {
+            if host_file.is_some() {
+                return Err(observer_error("bound Google credential unavailable"));
+            }
+            return Ok(());
+        }
         let snapshot = seed
             .as_ref()
             .and_then(|bytes| parse_snapshot(name, bytes))
-            .or_else(|| read_snapshot(name, &path));
+            .or_else(|| {
+                if name == "antigravity" {
+                    None
+                } else {
+                    read_snapshot(name, &path)
+                }
+            });
         if let Some(bytes) = seed.as_mut() {
             bytes.fill(0);
+        }
+        if name == "antigravity" && snapshot.is_none() {
+            return Err(observer_error("invalid Google credential seed"));
         }
         let state = State {
             schema: SCHEMA.to_owned(),
@@ -187,6 +303,9 @@ impl CredentialObserver {
             revision: 0,
             armed: false,
             pending: None,
+            write_intent: None,
+            host_file,
+            silent: !observe,
         };
         self.save(&state)?;
         self.state = Some(state);
@@ -205,7 +324,15 @@ impl CredentialObserver {
         if let Ok(mut watcher) = notify::recommended_watcher(move |_| {
             dirty.store(true, Ordering::Relaxed);
         }) {
-            if watcher.watch(parent, RecursiveMode::NonRecursive).is_ok() {
+            let cli = self
+                .state
+                .as_ref()
+                .filter(|state| state.provider == "antigravity")
+                .and_then(|_| parent.parent())
+                .map(|home| home.join("antigravity-cli"));
+            let watching_cli =
+                cli.is_some_and(|dir| watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok());
+            if watcher.watch(parent, RecursiveMode::NonRecursive).is_ok() || watching_cli {
                 self.watcher = Some(watcher);
             }
         }
@@ -213,11 +340,9 @@ impl CredentialObserver {
 
     pub(crate) fn poll(&mut self, force: bool) -> Result<(), DurableRunnerError> {
         self.restore()?;
-        if self
-            .state
-            .as_ref()
-            .is_none_or(|state| !state.armed || state.pending.is_some())
-        {
+        if self.state.as_ref().is_none_or(|state| {
+            !state.armed || (state.host_file.is_none() && (state.pending.is_some() || state.silent))
+        }) {
             return Ok(());
         }
         if !force
@@ -229,18 +354,38 @@ impl CredentialObserver {
         self.last_scan = Instant::now();
         self.watch_directory();
         let state = self.state.as_ref().expect("configured observer");
-        let snapshot = read_snapshot(&state.provider, &state.path).or_else(|| {
-            fs::symlink_metadata(&state.path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                .then(|| {
-                    read_snapshot(
-                        &state.provider,
-                        &state.path.with_file_name("auth-refresh.json"),
-                    )
-                })
+        if state.provider == "antigravity" {
+            return self.poll_antigravity();
+        }
+        let auth = read_private_credential(&state.path);
+        let auth_missing = auth.is_none()
+            && fs::symlink_metadata(&state.path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        let refresh = (auth_missing || state.host_file.is_some())
+            .then(|| read_private_credential(&state.path.with_file_name("auth-refresh.json")))
+            .flatten();
+        let (mut bytes, mut retained) = if auth_missing {
+            (refresh, None)
+        } else {
+            (auth, refresh)
+        };
+        let host_file = state.host_file.clone();
+        let provider = state.provider.clone();
+        let written = host_file.map_or(Ok(()), |host_file| {
+            [retained.as_deref(), bytes.as_deref()]
+                .into_iter()
                 .flatten()
+                .try_for_each(|candidate| self.write_back(&provider, candidate, &host_file))
         });
-        let Some(snapshot) = snapshot else {
+        let snapshot = bytes
+            .as_deref()
+            .and_then(|bytes| parse_snapshot(&provider, bytes));
+        for buffer in [bytes.as_mut(), retained.as_mut()].into_iter().flatten() {
+            buffer.fill(0);
+        }
+        written?;
+        let state = self.state.as_ref().expect("configured observer");
+        let Some(snapshot) = snapshot.filter(|_| !state.silent && state.pending.is_none()) else {
             return Ok(());
         };
         if state.snapshot.as_ref() == Some(&snapshot) {
@@ -259,6 +404,152 @@ impl CredentialObserver {
         self.save(&next)?;
         self.state = Some(next);
         Ok(())
+    }
+
+    fn poll_antigravity(&mut self) -> Result<(), DurableRunnerError> {
+        let state = self.state.clone().expect("configured observer");
+        if state.pending.is_some() {
+            return Ok(());
+        }
+        if let (Some(intent), Some(file)) = (&state.write_intent, &state.host_file) {
+            let (mut bytes, _) = credential_write_back::read_host_credential(file)
+                .map_err(|_| observer_error("cannot recover the bound Google credential"))?;
+            let host = parse_snapshot("antigravity", &bytes);
+            bytes.fill(0);
+            if let Some(host) = host.filter(|host| &host.fingerprint == intent) {
+                return self.finish_antigravity_rotation(state, host);
+            }
+        }
+        let acp = state
+            .path
+            .parent()
+            .ok_or_else(|| observer_error("missing credential directory"))?;
+        let home = acp
+            .parent()
+            .ok_or_else(|| observer_error("missing harness home"))?;
+        let cli = home.join("antigravity-cli/antigravity-oauth-token");
+        let mut bytes = None;
+        for path in [&cli, &state.path, &acp.join("auth-refresh.json")] {
+            if fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
+            bytes = read_private_credential(path);
+            break;
+        }
+        let Some(mut bytes) = bytes else {
+            return Ok(());
+        };
+        let candidate = serde_json::from_slice::<Value>(&bytes).ok();
+        bytes.fill(0);
+        let Some(token) = candidate.as_ref().and_then(antigravity_refresh_token) else {
+            return Ok(());
+        };
+        let snapshot = antigravity_snapshot(token);
+        if state.snapshot.as_ref() == Some(&snapshot) {
+            return Ok(());
+        }
+        if let Some(previous) = &state.snapshot {
+            if let Some(file) = &state.host_file {
+                let (mut content, metadata) = credential_write_back::read_host_credential(file)
+                    .map_err(|_| observer_error("cannot read the bound Google credential"))?;
+                let doc = serde_json::from_slice::<Value>(&content);
+                content.fill(0);
+                let mut doc = doc.map_err(|_| observer_error("invalid bound Google credential"))?;
+                let current = doc
+                    .get("refresh_token")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| observer_error("missing bound Google token"))?;
+                if current != token {
+                    if antigravity_snapshot(current) != *previous {
+                        return Ok(());
+                    }
+                    doc["refresh_token"] = Value::String(token.to_owned());
+                    let mut output = serde_json::to_vec(&doc)
+                        .map_err(|_| observer_error("invalid Google credential"))?;
+                    let mut intent = state.clone();
+                    intent.write_intent = Some(snapshot.fingerprint.clone());
+                    self.save(&intent)?;
+                    self.state = Some(intent);
+                    let written =
+                        credential_write_back::replace_if_unchanged(&output, file, &metadata);
+                    output.fill(0);
+                    match written {
+                        Ok(WriteBack::Written) => {}
+                        Ok(_) => return Ok(()),
+                        Err(_) => {
+                            return Err(observer_error("cannot save the bound Google credential"))
+                        }
+                    }
+                }
+            }
+        }
+        self.finish_antigravity_rotation(state, snapshot)
+    }
+
+    fn finish_antigravity_rotation(
+        &mut self,
+        mut next: State,
+        snapshot: Snapshot,
+    ) -> Result<(), DurableRunnerError> {
+        if !next.silent {
+            next.revision = next
+                .revision
+                .checked_add(1)
+                .filter(|n| *n <= MAX_REVISION)
+                .ok_or_else(|| observer_error("revision exhausted"))?;
+            next.pending = Some(update_event(&next.provider, next.revision));
+        }
+        next.write_intent = None;
+        next.snapshot = Some(snapshot);
+        self.save(&next)?;
+        self.state = Some(next);
+        Ok(())
+    }
+
+    fn write_back(
+        &mut self,
+        provider: &str,
+        bytes: &[u8],
+        host_file: &Path,
+    ) -> Result<(), DurableRunnerError> {
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        if self.written.iter().any(|(written, stamp, decided)| {
+            *written == digest
+                && decided.elapsed() < KEPT_DECISION_TTL
+                && stamp.as_ref().is_none_or(|stamp| {
+                    credential_write_back::host_stamp(host_file).as_ref() == Some(stamp)
+                })
+        }) {
+            return Ok(());
+        }
+        for _ in 0..WRITE_BACK_ATTEMPTS {
+            match credential_write_back::write_back(provider, bytes, host_file, (self.now_ms)()) {
+                Ok(WriteBack::Kept(stamp)) => {
+                    self.written.retain(|(written, ..)| *written != digest);
+                    if self.written.len() == KEPT_DECISIONS {
+                        self.written.remove(0);
+                    }
+                    self.written.push((digest, stamp, Instant::now()));
+                    return Ok(());
+                }
+                Ok(WriteBack::Written) => {
+                    self.written.clear();
+                    return Ok(());
+                }
+                Ok(WriteBack::Raced) => {}
+                Err(error) => {
+                    return Err(observer_error(&format!(
+                        "{provider} write-back to the host credential file failed ({:?})",
+                        error.kind()
+                    )))
+                }
+            }
+        }
+        Err(observer_error(&format!(
+            "{provider} write-back to the host credential file failed: the file kept changing"
+        )))
     }
 
     pub(crate) fn pending(&self) -> Option<PolledEvent> {
@@ -320,6 +611,21 @@ fn update_event(provider: &str, revision: u64) -> PolledEvent {
     }
 }
 
+fn is_acpx_credential_path(provider: &str, path: &Path) -> bool {
+    let home = if provider == "antigravity" {
+        path.parent().and_then(Path::parent)
+    } else {
+        path.parent()
+    };
+    home.and_then(Path::file_name)
+        .is_some_and(|name| name == format!("{provider}-home").as_str())
+        && home
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "acpx")
+}
+
 fn acpx_session_directory(session: &str) -> String {
     let readable: String = session
         .chars()
@@ -349,11 +655,31 @@ fn acpx_session_directory(session: &str) -> String {
     )
 }
 
+fn antigravity_refresh_token(value: &Value) -> Option<&str> {
+    value
+        .get("refresh_token")
+        .or_else(|| value.get("token")?.get("refresh_token"))?
+        .as_str()
+        .filter(|token| {
+            !token.is_empty() && token.len() <= 16384 && !token.bytes().any(|b| b <= 32 || b == 127)
+        })
+}
+
+fn antigravity_snapshot(token: &str) -> Snapshot {
+    Snapshot {
+        identity: format!("{:x}", Sha256::digest(b"antigravity")),
+        fingerprint: format!("{:x}", Sha256::digest(token.as_bytes())),
+    }
+}
+
 fn parse_snapshot(provider: &str, bytes: &[u8]) -> Option<Snapshot> {
     if bytes.len() as u64 > MAX_BYTES {
         return None;
     }
     let value: Value = serde_json::from_slice(bytes).ok()?;
+    if provider == "antigravity" {
+        return antigravity_refresh_token(&value).map(antigravity_snapshot);
+    }
     let nonempty = |v: &Value| {
         v.as_str()
             .filter(|s| !s.trim().is_empty())
@@ -393,8 +719,32 @@ fn parse_snapshot(provider: &str, bytes: &[u8]) -> Option<Snapshot> {
     })
 }
 
-#[cfg(unix)]
 fn read_snapshot(provider: &str, path: &Path) -> Option<Snapshot> {
+    let mut bytes = read_private_credential(path)?;
+    let snapshot = parse_snapshot(provider, &bytes);
+    bytes.fill(0);
+    snapshot
+}
+
+fn host_credential_file() -> Result<Option<PathBuf>, DurableRunnerError> {
+    parse_host_credential_file(std::env::var_os(ACPX_AUTH_JSON_FILE_ENV))
+}
+
+fn parse_host_credential_file(
+    value: Option<std::ffi::OsString>,
+) -> Result<Option<PathBuf>, DurableRunnerError> {
+    let Some(path) = value.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err(observer_error("credential file is not absolute"));
+    }
+    Ok(Some(path))
+}
+
+#[cfg(unix)]
+fn read_private_credential(path: &Path) -> Option<Vec<u8>> {
     use rustix::fs::{open, openat, Mode, OFlags};
     use std::os::unix::fs::MetadataExt;
     let parent = path.parent()?;
@@ -440,320 +790,19 @@ fn read_snapshot(provider: &str, path: &Path) -> Option<Snapshot> {
             && before.mtime() == after.mtime()
             && before.mtime_nsec() == after.mtime_nsec()
     });
-    let snapshot = if read.is_ok() && stable {
-        parse_snapshot(provider, &bytes)
+    if read.is_ok() && stable {
+        Some(bytes)
     } else {
+        bytes.fill(0);
         None
-    };
-    bytes.fill(0);
-    snapshot
+    }
 }
 
 #[cfg(not(unix))]
-fn read_snapshot(_provider: &str, _path: &Path) -> Option<Snapshot> {
+fn read_private_credential(_path: &Path) -> Option<Vec<u8>> {
     None
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::{symlink, PermissionsExt};
-
-    struct Fixture {
-        root: PathBuf,
-        observer: CredentialObserver,
-    }
-    impl Fixture {
-        fn new(provider: &str, seed: &Value) -> Self {
-            let root =
-                std::env::temp_dir().join(format!("credential-observer-{}", uuid::Uuid::new_v4()));
-            fs::create_dir(&root).unwrap();
-            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-            let root = fs::canonicalize(root).unwrap();
-            let mut observer = CredentialObserver::new(&root, "session");
-            observer.loaded = true;
-            observer.state = Some(State {
-                schema: SCHEMA.to_owned(),
-                session_id: "session".to_owned(),
-                provider: provider.to_owned(),
-                path: root.join("auth.json"),
-                snapshot: parse_snapshot(provider, &serde_json::to_vec(seed).unwrap()),
-                revision: 0,
-                armed: false,
-                pending: None,
-            });
-            observer.save(observer.state.as_ref().unwrap()).unwrap();
-            Self { root, observer }
-        }
-        fn write(&self, name: &str, value: &Value) {
-            let path = self.root.join(name);
-            fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            self.observer.watcher = None;
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
-
-    fn codex(marker: &str) -> Value {
-        json!({"tokens":{"account_id":"account-1", "access_token":format!("access-{marker}"),
-            "refresh_token":format!("refresh-{marker}"), "id_token":format!("identity-{marker}")}, "last_refresh":"metadata"})
-    }
-    fn grok(marker: &str) -> Value {
-        json!({"https://issuer.example::12345678-1234-1234-1234-123456789abc":{
-            "key":format!("access-{marker}"), "refresh_token":format!("refresh-{marker}"), "expires_at":1234}})
-    }
-
-    #[test]
-    fn refresh_is_durable_replayable_content_free_and_monotonic() {
-        let mut f = Fixture::new("codex", &codex("before"));
-        f.write("auth.json", &codex("before"));
-        f.observer.activate().unwrap();
-        assert!(f.observer.pending().is_none());
-        f.write("auth.json", &codex("after"));
-        f.observer.poll(true).unwrap();
-        let event = f.observer.pending().unwrap();
-        assert_eq!(event, update_event("codex", 1));
-        let persisted = fs::read_to_string(f.root.join(STATE_FILE)).unwrap();
-        for secret in [
-            "access-before",
-            "refresh-before",
-            "identity-before",
-            "access-after",
-            "refresh-after",
-            "identity-after",
-        ] {
-            assert!(!persisted.contains(secret));
-            assert!(!event.payload.to_string().contains(secret));
-        }
-        let mut recovered = CredentialObserver::new(&f.root, "session");
-        recovered.restore().unwrap();
-        assert_eq!(recovered.pending(), Some(event));
-        f.write("auth.json", &codex("newest"));
-        recovered.poll(true).unwrap();
-        assert_eq!(recovered.pending(), Some(update_event("codex", 1)));
-        recovered.acknowledge(1).unwrap();
-        recovered.poll(true).unwrap();
-        assert_eq!(recovered.pending(), Some(update_event("codex", 2)));
-        recovered.acknowledge(1).unwrap();
-        recovered.poll(true).unwrap();
-        assert!(recovered.pending().is_none());
-        assert_eq!(recovered.state.as_ref().unwrap().revision, 2);
-    }
-
-    #[test]
-    fn directory_watch_handles_atomic_replacement() {
-        let mut f = Fixture::new("codex", &codex("before"));
-        f.write("auth.json", &codex("before"));
-        f.observer.activate().unwrap();
-        f.observer.dirty.store(false, Ordering::Relaxed);
-        f.write("auth.tmp", &codex("after"));
-        fs::rename(f.root.join("auth.tmp"), f.root.join("auth.json")).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while f.observer.pending().is_none() && Instant::now() < deadline {
-            f.observer.poll(false).unwrap();
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(f.observer.pending(), Some(update_event("codex", 1)));
-    }
-
-    #[test]
-    fn periodic_reread_works_without_native_notifications() {
-        let mut f = Fixture::new("codex", &codex("before"));
-        f.write("auth.json", &codex("before"));
-        f.observer.activate().unwrap();
-        f.write("auth.json", &codex("after"));
-        f.observer.watcher = None;
-        f.observer.dirty.store(false, Ordering::Relaxed);
-        f.observer.last_scan = Instant::now() - SCAN_INTERVAL;
-        f.observer.poll(false).unwrap();
-        assert_eq!(f.observer.pending(), Some(update_event("codex", 1)));
-    }
-
-    #[test]
-    fn ignores_metadata_partial_writes_and_deletion() {
-        let mut f = Fixture::new("codex", &codex("before"));
-        f.write("auth.json", &codex("before"));
-        f.observer.activate().unwrap();
-        let mut metadata = codex("before");
-        metadata["last_refresh"] = json!("new metadata");
-        f.write("auth.json", &metadata);
-        f.observer.poll(true).unwrap();
-        assert!(f.observer.pending().is_none());
-        fs::write(f.root.join("auth.json"), "{partial").unwrap();
-        f.observer.poll(true).unwrap();
-        assert!(f.observer.pending().is_none());
-        fs::remove_file(f.root.join("auth.json")).unwrap();
-        f.observer.poll(true).unwrap();
-        f.write("auth.json", &codex("after"));
-        f.observer.poll(true).unwrap();
-        assert_eq!(f.observer.pending(), Some(update_event("codex", 1)));
-    }
-
-    #[test]
-    fn account_changes_and_later_refreshes_survive_recovery_without_exposing_identity() {
-        for provider in ["codex", "grok"] {
-            let original = if provider == "codex" {
-                codex("before")
-            } else {
-                grok("before")
-            };
-            let mut f = Fixture::new(provider, &original);
-            f.write("auth.json", &original);
-            f.observer.activate().unwrap();
-            let mut changed = original.clone();
-            let account = if provider == "codex" {
-                changed["tokens"]["account_id"] = json!("different-account");
-                "different-account"
-            } else {
-                let auth = changed
-                    .as_object()
-                    .unwrap()
-                    .values()
-                    .next()
-                    .unwrap()
-                    .clone();
-                changed =
-                    json!({"https://issuer.example::87654321-4321-4321-4321-cba987654321": auth});
-                "87654321-4321-4321-4321-cba987654321"
-            };
-            f.write("auth.json", &changed);
-            f.observer.poll(true).unwrap();
-            assert_eq!(f.observer.pending(), Some(update_event(provider, 1)));
-            let persisted = fs::read_to_string(f.root.join(STATE_FILE)).unwrap();
-            assert!(!persisted.contains(account));
-            assert!(!f
-                .observer
-                .pending()
-                .unwrap()
-                .payload
-                .to_string()
-                .contains(account));
-            let mut recovered = CredentialObserver::new(&f.root, "session");
-            recovered.restore().unwrap();
-            assert_eq!(recovered.pending(), Some(update_event(provider, 1)));
-            if provider == "codex" {
-                changed["tokens"]["access_token"] = json!("refreshed-access");
-            } else {
-                changed
-                    .as_object_mut()
-                    .unwrap()
-                    .values_mut()
-                    .next()
-                    .unwrap()["key"] = json!("refreshed-access");
-            }
-            f.write("auth.json", &changed);
-            recovered.poll(true).unwrap();
-            assert_eq!(recovered.pending(), Some(update_event(provider, 1)));
-            recovered.acknowledge(1).unwrap();
-            recovered.poll(true).unwrap();
-            assert_eq!(recovered.pending(), Some(update_event(provider, 2)));
-            recovered.acknowledge(1).unwrap();
-            recovered.poll(true).unwrap();
-            assert!(recovered.pending().is_none());
-            f.write("auth.json", &original);
-            recovered.poll(true).unwrap();
-            assert_eq!(recovered.pending(), Some(update_event(provider, 3)));
-        }
-    }
-
-    #[test]
-    fn grok_seed_catches_pre_start_refresh_and_close_handoff() {
-        let mut f = Fixture::new("grok", &grok("seed"));
-        f.observer.poll(true).unwrap();
-        assert!(f.observer.pending().is_none());
-        f.write("auth.json", &grok("startup"));
-        f.observer.activate().unwrap();
-        assert_eq!(f.observer.pending(), Some(update_event("grok", 1)));
-        f.observer.acknowledge(1).unwrap();
-        f.write("auth-refresh.json", &grok("close"));
-        fs::remove_file(f.root.join("auth.json")).unwrap();
-        f.observer.poll(true).unwrap();
-        assert_eq!(f.observer.pending(), Some(update_event("grok", 2)));
-    }
-
-    #[test]
-    fn codex_close_handoff_preserves_shutdown_refresh() {
-        let mut f = Fixture::new("codex", &codex("seed"));
-        f.write("auth.json", &codex("seed"));
-        f.observer.activate().unwrap();
-        assert!(f.observer.pending().is_none());
-        f.write("auth-refresh.json", &codex("close"));
-        fs::remove_file(f.root.join("auth.json")).unwrap();
-        f.observer.poll(true).unwrap();
-        assert_eq!(f.observer.pending(), Some(update_event("codex", 1)));
-        f.observer.acknowledge(1).unwrap();
-        f.observer.poll(true).unwrap();
-        assert!(f.observer.pending().is_none());
-    }
-
-    #[test]
-    fn rejects_symlinks_unsafe_permissions_and_oversized_stores() {
-        let f = Fixture::new("codex", &codex("seed"));
-        f.write("auth.json", &codex("seed"));
-        symlink(f.root.join("auth.json"), f.root.join("symlink.json")).unwrap();
-        assert!(read_snapshot("codex", &f.root.join("symlink.json")).is_none());
-        symlink(&f.root, f.root.join("parent-link")).unwrap();
-        assert!(read_snapshot("codex", &f.root.join("parent-link/auth.json")).is_none());
-        fs::set_permissions(f.root.join("auth.json"), fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(read_snapshot("codex", &f.root.join("auth.json")).is_none());
-        fs::set_permissions(f.root.join("auth.json"), fs::Permissions::from_mode(0o600)).unwrap();
-        fs::write(f.root.join("auth.json"), vec![b' '; MAX_BYTES as usize + 1]).unwrap();
-        assert!(read_snapshot("codex", &f.root.join("auth.json")).is_none());
-    }
-
-    #[test]
-    fn observer_requires_opt_in_and_rejects_cross_session_recovery() {
-        let f = Fixture::new("codex", &codex("seed"));
-        let mut wrong_session = CredentialObserver::new(&f.root, "different-session");
-        assert!(wrong_session.restore().is_err());
-        let path = f.root.join("unused");
-        fs::create_dir(&path).unwrap();
-        let mut disabled = CredentialObserver::new(&path, "session");
-        disabled
-            .configure(&json!({"provider":{"kind":"codex"}}))
-            .unwrap();
-        assert!(disabled.state.is_none());
-        disabled
-            .configure(&json!({"observeCredentials":true,"provider":{"kind":"opencode"}}))
-            .unwrap();
-        assert!(disabled.state.is_none());
-    }
-
-    #[test]
-    fn fresh_acpx_observers_create_a_private_runtime_directory() {
-        let f = Fixture::new("codex", &codex("seed"));
-        for provider in ["codex", "grok"] {
-            let state_dir = f.root.join(provider);
-            fs::create_dir(&state_dir).unwrap();
-            fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
-            let runtime = state_dir.join("runtime");
-            assert!(!runtime.exists());
-            let mut observer = CredentialObserver::new(&state_dir, "session");
-            observer.configure(&json!({"observeCredentials":true,"provider":{
-                "kind":"acpx", "agent":provider, "runtimeDirectory":runtime, "normalizedSessionId":"session"
-            }})).unwrap();
-            assert_eq!(
-                fs::metadata(&runtime).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-            assert_eq!(observer.state.as_ref().unwrap().provider, provider);
-            assert!(observer.pending().is_none());
-            observer.activate().unwrap();
-            assert!(observer.pending().is_none());
-        }
-    }
-
-    #[test]
-    fn acpx_directory_matches_the_typescript_session_layout() {
-        assert_eq!(
-            acpx_session_directory("session-1"),
-            "session-1-84097828fc31a8c8"
-        );
-        let session = "...";
-        assert!(acpx_session_directory(session).starts_with("session-"));
-    }
-}
+#[path = "tests/credential_observer.rs"]
+mod tests;
