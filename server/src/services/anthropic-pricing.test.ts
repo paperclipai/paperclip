@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { usdToUnits } from "@paperclipai/shared";
 import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
-import { priceAnthropicReceipt } from "./anthropic-pricing.js";
+import {
+  ANTHROPIC_FAMILY_MAX_RATE_CARDS,
+  ANTHROPIC_RATE_CARDS,
+  anthropicModelFamily,
+  priceAnthropicReceipt,
+} from "./anthropic-pricing.js";
 
 const receipt: AdapterUsageCheckpoint = { complete: true, usageBasis: "per_run", provider: "anthropic", biller: "anthropic",
   billingType: "metered_api", model: "claude-sonnet-5", costUsd: null, costStatus: "unpriced",
@@ -26,7 +32,7 @@ describe("complete Anthropic receipt pricing", () => {
     expect(priced.pricingProvenance).toMatchObject({ source: "rate_card" });
     expect(priced.pricingProvenance?.evidence).toMatch(/one-hour upper rate used; not an invoice; observed usage is a lower bound$/);
   });
-  it("prices Fable 5.2 (including [1m] suffix) and other shipped Anthropic models", () => {
+  it("prices Fable 5.2, Sonnet 4.5 standard rates, legacy Opus 4.1, and other shipped Anthropic models", () => {
     const fable52 = priceAnthropicReceipt({ ...receipt, model: "claude-fable-5-2" });
     expect(fable52.costStatus).toBe("estimated");
     expect(fable52.pricingProvenance).toMatchObject({
@@ -38,9 +44,35 @@ describe("complete Anthropic receipt pricing", () => {
       outputCentsPerMillion: "4000",
     });
 
+    // Long-context [1m] variants are not silently discounted to the base card;
+    // they conservatively fall back to the family maximum.
     const fable52Long = priceAnthropicReceipt({ ...receipt, model: "claude-fable-5-2[1m]" });
-    expect(fable52Long.costUsdExact).toBe(fable52.costUsdExact);
-    expect(fable52Long.pricingProvenance?.version).toBe("anthropic-standard-2026-12-03");
+    expect(fable52Long.pricingProvenance).toMatchObject({
+      source: "rate_card",
+      version: "anthropic-fable-family-max-2026-12-03",
+      inputCentsPerMillion: "1000",
+      cachedInputCentsPerMillion: "100",
+      cacheWriteCentsPerMillion: "2000",
+      outputCentsPerMillion: "5000",
+    });
+
+    const sonnet45 = priceAnthropicReceipt({ ...receipt, model: "claude-sonnet-4-5" });
+    expect(sonnet45.costStatus).toBe("estimated");
+    expect(sonnet45.pricingProvenance).toMatchObject({
+      inputCentsPerMillion: "300",
+      cachedInputCentsPerMillion: "30",
+      cacheWriteCentsPerMillion: "600",
+      outputCentsPerMillion: "1500",
+    });
+
+    const opus41 = priceAnthropicReceipt({ ...receipt, model: "claude-opus-4-1" });
+    expect(opus41.costStatus).toBe("estimated");
+    expect(opus41.pricingProvenance).toMatchObject({
+      inputCentsPerMillion: "1500",
+      cachedInputCentsPerMillion: "150",
+      cacheWriteCentsPerMillion: "3000",
+      outputCentsPerMillion: "7500",
+    });
 
     const sonnet55 = priceAnthropicReceipt({ ...receipt, model: "claude-sonnet-5-5" });
     expect(sonnet55.costStatus).toBe("estimated");
@@ -60,10 +92,20 @@ describe("complete Anthropic receipt pricing", () => {
       outputCentsPerMillion: "500",
     });
   });
+  it("keeps every immutable family-max fallback >= every explicit card in its family", () => {
+    for (const [modelId, card] of Object.entries(ANTHROPIC_RATE_CARDS)) {
+      const family = anthropicModelFamily(modelId);
+      expect(family).not.toBeNull();
+      const maxCard = ANTHROPIC_FAMILY_MAX_RATE_CARDS[family!];
+      for (let i = 0; i < 4; i++) {
+        expect(usdToUnits(maxCard.rates[i])).toBeGreaterThanOrEqual(usdToUnits(card.rates[i]));
+      }
+    }
+  });
   it.each([
     { model: "claude-fable-5-9", family: "fable", input: "1000", cached: "100", cacheWrite: "2000", output: "5000" },
     { model: "claude-mythos-6", family: "mythos", input: "1000", cached: "100", cacheWrite: "2000", output: "5000" },
-    { model: "claude-opus-6", family: "opus", input: "500", cached: "50", cacheWrite: "1000", output: "2500" },
+    { model: "claude-opus-6", family: "opus", input: "1500", cached: "150", cacheWrite: "3000", output: "7500" },
     { model: "claude-sonnet-latest", family: "sonnet", input: "300", cached: "30", cacheWrite: "600", output: "1500" },
     { model: "claude-haiku-6", family: "haiku", input: "100", cached: "10", cacheWrite: "200", output: "500" },
   ])("defaults uncataloged $model to the most expensive rate in the $family group", ({ model, family, input, cached, cacheWrite, output }) => {

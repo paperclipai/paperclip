@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, BudgetIncident } from "@paperclipai/shared";
 import { MemoryRouter } from "@/lib/router";
-import { IssueAssigneePausedNotice } from "./IssueChatThread";
+import { IssueAssigneePausedNotice } from "./IssueAssigneePausedNotice";
 import { BudgetIncidentCard } from "./BudgetIncidentCard";
 
 vi.mock("@/context/CompanyContext", () => ({
@@ -118,7 +118,7 @@ describe("IssueAssigneePausedNotice and BudgetIncidentCard", () => {
     expect(onResume).toHaveBeenCalledTimes(1);
   });
 
-  it("distinguishes unpriced-usage budget stops from spend-limit stops on BudgetIncidentCard", () => {
+  it("distinguishes incomplete-accounting stops from spend-limit stops and omits the invalid raise-budget action", () => {
     act(() => {
       root.render(
         <BudgetIncidentCard
@@ -129,9 +129,11 @@ describe("IssueAssigneePausedNotice and BudgetIncidentCard", () => {
       );
     });
 
-    expect(container.textContent).toContain("unpriced usage stop");
+    expect(container.textContent).toContain("incomplete accounting stop");
     expect(container.textContent).toContain("$1.67 of $1,000.00");
-    expect(container.textContent).toContain("unpriced model usage");
+    expect(container.textContent).toContain("unpriced or unaccounted usage");
+    expect(container.textContent).toContain("Raising the dollar limit will not clear this stop");
     expect(container.textContent).toContain("Keeping paused dismisses this alert without resuming work.");
+    expect(container.textContent).not.toContain("Raise budget & resume");
   });
 });

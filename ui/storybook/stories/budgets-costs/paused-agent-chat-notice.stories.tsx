@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import type { Agent, BudgetIncident } from "@paperclipai/shared";
 import { expect, userEvent, within } from "storybook/test";
-import { IssueAssigneePausedNotice } from "@/components/IssueChatThread";
+import { IssueAssigneePausedNotice } from "@/components/IssueAssigneePausedNotice";
 import { BudgetIncidentCard } from "@/components/BudgetIncidentCard";
 import { TaskChatBubble } from "@/components/task-chat/TaskChatBubble";
 
@@ -92,10 +92,7 @@ function PausedAgentChatSurface({
         <div className="pt-2">
           <BudgetIncidentCard
             incident={{ ...unpricedIncident, status: incidentStatus }}
-            onRaiseAndResume={() => {
-              setIncidentStatus("resolved");
-              setResumed(true);
-            }}
+            onRaiseAndResume={() => undefined}
             onKeepPaused={() => setIncidentStatus("dismissed")}
           />
         </div>
@@ -138,8 +135,9 @@ export const BudgetPausedWithUnpricedIncident: Story = {
   args: { pauseReason: "budget", showIncidentCard: true },
   play: async ({ canvasElement }) => {
     const c = within(canvasElement);
-    await expect(c.getByText(/unpriced usage stop/i)).toBeInTheDocument();
+    await expect(c.getByText(/incomplete accounting stop/i)).toBeInTheDocument();
     await expect(c.getByText(/\$1\.67 of \$1,000\.00/)).toBeInTheDocument();
+    await expect(c.queryByRole("button", { name: "Raise budget & resume" })).not.toBeInTheDocument();
     await expect(
       c.getByText(/Keeping paused dismisses this alert without resuming work\./),
     ).toBeInTheDocument();
