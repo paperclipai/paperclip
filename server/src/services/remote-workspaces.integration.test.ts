@@ -313,6 +313,27 @@ suite("remote workspace lifecycle with real Postgres and independent filesystem 
       status: 409, message: "Workspace ownership changed.", details: { code: "remote_workspace_retired" } });
   });
 
+  it.each(["archived", "cleanup_failed"] as const)("replaces a task's binding to its own %s workspace when no workspace is requested", async status => {
+    const reserved = await reserve({ kind: "empty" });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, ids.run));
+    const [retired] = await db.update(executionWorkspaces).set({ status }).where(eq(executionWorkspaces.id, reserved.id)).returning();
+    const [before] = await db.select().from(issues).where(eq(issues.id, ids.issue));
+    expect(before.executionWorkspaceId).toBe(retired.id);
+    const nextRun = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: nextRun, companyId: ids.company, agentId: ids.agent,
+      nativeIssueId: ids.issue, runtimeMode: "native", status: "running" });
+    const replacement = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue,
+      runId: nextRun, agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null,
+      existingWorkspaceId: null, source: { kind: "empty" } });
+    expect(replacement.id).not.toBe(retired.id);
+    expect(replacement).toMatchObject({ status: "active", sourceIssueId: ids.issue,
+      metadata: { remoteWorkspace: { epoch: 1, snapshotId: null, writerRunId: nextRun } } });
+    const [after] = await db.select().from(issues).where(eq(issues.id, ids.issue));
+    expect(after).toMatchObject({ executionWorkspaceId: replacement.id, workspaceBindingRevision: before.workspaceBindingRevision + 1 });
+    const [unchanged] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, retired.id));
+    expect(unchanged).toMatchObject({ status, metadata: retired.metadata });
+  });
+
   it.each(["initial", "follow-up"] as const)("edits and cold-restores both an anchor and a referenced project's task copy (%s attachment)", async attachment => {
     vi.stubEnv("PAPERCLIP_MULTI_PROJECT_WORKSPACE_SYNC", "true");
     vi.stubEnv("PAPERCLIP_MULTI_PROJECT_WORKSPACE_SYNC_REMOTE", "true");
