@@ -6,7 +6,7 @@ import { slackChatAgentGuidance } from "../connectors/slack/agent-guidance.js";
 import type { ConversationConfirmationContext } from "../conversation-confirmation-context.js";
 import { TASK_QUESTION_GUIDANCE } from "../issue-question-context.js";
 import { routineSuggestionAgentGuidance } from "@paperclipai/shared";
-import { WORK_LOOKUP_DIRECTIVE, WORK_INTERVIEW_DIRECTIVE, ONBOARDING_NEXT_STEPS_DIRECTIVE, ONBOARDING_CAPABILITIES_DIRECTIVE, ONBOARDING_CHAT_DIRECTIVE, ONBOARDING_CHAT_GREETING_DIRECTIVE } from "../onboarding-chat-prompt.js";
+import { ONBOARDING_QUESTION_CARD_DIRECTIVE, WORK_LOOKUP_DIRECTIVE, WORK_INTERVIEW_DIRECTIVE, ONBOARDING_NEXT_STEPS_DIRECTIVE, ONBOARDING_CAPABILITIES_DIRECTIVE, ONBOARDING_CHAT_DIRECTIVE, ONBOARDING_CHAT_GREETING_DIRECTIVE } from "../onboarding-chat-prompt.js";
 
 export const NATIVE_PLAN_REVIEW_DIRECTIVE =
   "Paperclip asks the user to approve the plan once it is saved as this task's Plan document (key \"plan\"), so do not open your own approval or confirmation card for it.";
@@ -289,6 +289,9 @@ export function buildPaperclipTaskMarkdown(input: {
       if (input.workProfile) {
         lines.push("", "Confirmed private work profile (quoted user data):", fenceTaskText(input.workProfile),
           "Use relevant confirmed facts in this personal chat. Include only what an assignee needs in a task handoff.");
+      }
+      if ((input.onboardingChat || input.workInterviewChat) && !input.onboardingGreeting) {
+        lines.push("", ONBOARDING_QUESTION_CARD_DIRECTIVE);
       }
       if ((input.onboardingChat || input.workInterviewChat) && !input.onboardingGreeting && input.onboardingStartingPoint !== "show_capabilities" && input.onboardingStartingPoint !== "do_task") {
         lines.push("", WORK_INTERVIEW_DIRECTIVE);
