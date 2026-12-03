@@ -22,7 +22,7 @@ Status: curated remote MCP definition, `catalogVisible: false`. Public discovery
 ## Transport & Auth
 
 - Transport & endpoint: `mcp_remote`, `https://efekto.ai/api/mcp` (Streamable HTTP).
-- Auth mode & OAuth client ownership: `oauth`, `ownershipModes: ["dcr"]`. The authorization server also advertises CIMD (`client_id_metadata_document_supported: true`).
+- Auth mode & OAuth client ownership: `oauth`, `ownershipModes: ["dcr"]`, `oauthClientRegistration` left unset (default client selection). The authorization server advertises CIMD (`client_id_metadata_document_supported: true`) and DCR, so an instance with a public HTTPS callback uses a Client ID Metadata Document, and a loopback or private instance falls back to DCR.
 - Scopes (exact reviewed allowlist): `efekto`, `offline_access`. These are the only scopes in the protected-resource and authorization-server metadata, and the `WWW-Authenticate` challenge asks for both.
 - Grant identity: `organization` (default). The connection acts for one Efekto user. Efekto limits budget and spend actions to the account owner or an admin.
 - Secret storage: `paperclip_vault`.
@@ -39,7 +39,11 @@ sequenceDiagram
     E-->>P: 401 WWW-Authenticate with resource_metadata
     P->>E: GET /.well-known/oauth-protected-resource/api/mcp
     P->>E: GET /.well-known/oauth-authorization-server
-    P->>E: POST /api/oauth/register (DCR, public client, PKCE S256)
+    alt Instance has a public HTTPS callback
+        Note over P,E: CIMD: client_id is the instance's metadata document URL, no registration request
+    else Loopback or private instance
+        P->>E: POST /api/oauth/register (DCR, public client, PKCE S256)
+    end
     U->>E: GET /oauth/authorize (sign in and approve)
     E-->>P: redirect to /api/tools/oauth/callback with code and iss
     P->>E: POST /api/oauth/token (code and PKCE verifier)
@@ -49,15 +53,15 @@ sequenceDiagram
 - Discovery: `https://efekto.ai/.well-known/oauth-protected-resource/api/mcp`, `https://efekto.ai/.well-known/oauth-authorization-server`
 - Authorize: `https://efekto.ai/oauth/authorize`
 - Token: `https://efekto.ai/api/oauth/token`
-- Registration: `https://efekto.ai/api/oauth/register`
+- Client registration: CIMD first (no request to Efekto), DCR at `https://efekto.ai/api/oauth/register` as the fallback
 - Revocation: `https://efekto.ai/api/oauth/revoke`
 - Callback: the instance's own `/api/tools/oauth/callback`
 - Redirect constraints: `https-or-loopback-http` (declared, not yet probed with a live registration).
-- Service involvement: neither Paperclip ID nor the Paperclip Cloud broker participates. DCR is instance-local.
+- Service involvement: neither Paperclip ID nor the Paperclip Cloud broker participates. Client registration (CIMD or DCR) is instance-local.
 
 ## Administrator Setup
 
-- What the admin must register: nothing. The instance registers its own public client through DCR.
+- What the admin must register: nothing. The instance identifies itself with a CIMD client ID when its callback is public HTTPS, and otherwise registers its own public client through DCR.
 - Instance prerequisites: a reachable callback URL. An Efekto account for the business. Publishing ads needs an active Efekto plan.
 - How to verify end to end: connect with **Sign in with Efekto**, confirm the catalog lists the 12 tools below, then run `get_account_status` from Permissions > Test.
 
