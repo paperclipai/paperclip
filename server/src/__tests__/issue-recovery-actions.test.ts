@@ -2222,6 +2222,12 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.hold.id));
     await seedLiveOwnerRun(f);
     await request(f.agent).patch(`/api/issues/${f.sourceIssueId}`).send({ status: "todo" }).expect(200);
+    await vi.waitFor(async () => {
+      const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+      expect(wakes).toEqual(expect.arrayContaining([expect.objectContaining({
+        agentId: f.coderId, payload: expect.objectContaining({ issueId: f.sourceIssueId }),
+      })]));
+    }, { timeout: 5_000 });
   });
 
   async function seedReconciledDelivery() {
