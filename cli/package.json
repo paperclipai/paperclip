@@ -46,6 +46,7 @@
   },
   "dependencies": {
     "@clack/prompts": "^1.7.0",
+    "@paperclipai/adapter-atomcode-local": "workspace:*",
     "@paperclipai/adapter-claude-local": "workspace:*",
     "@paperclipai/adapter-codex-local": "workspace:*",
     "@paperclipai/adapter-cursor-cloud": "workspace:*",

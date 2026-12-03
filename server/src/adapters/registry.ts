@@ -137,6 +137,12 @@ import {
   listPiModels,
 } from "@paperclipai/adapter-pi-local/server";
 import { agentConfigurationDoc as piAgentConfigurationDoc } from "@paperclipai/adapter-pi-local";
+import {
+  execute as atomCodeExecute,
+  testEnvironment as atomCodeTestEnvironment,
+  sessionCodec as atomCodeSessionCodec,
+} from "@paperclipai/adapter-atomcode-local/server";
+import { agentConfigurationDoc as atomCodeAgentConfigurationDoc } from "@paperclipai/adapter-atomcode-local";
 import { BUILTIN_ADAPTER_TYPES } from "./builtin-adapter-types.js";
 import { buildExternalAdapters } from "./plugin-loader.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
@@ -1012,6 +1018,20 @@ const piLocalAdapter: ServerAdapterModule = {
   agentConfigurationDoc: piAgentConfigurationDoc,
 };
 
+const atomCodeLocalAdapter: ServerAdapterModule = {
+  type: "atomcode_local",
+  // AtomCode reads provider credentials from its own ~/.atomcode/config.toml,
+  // so Paperclip delivers run context through the environment rather than
+  // through a per-adapter credential handshake.
+  runtimeToolDelivery: "environment",
+  execute: atomCodeExecute,
+  testEnvironment: atomCodeTestEnvironment,
+  sessionCodec: atomCodeSessionCodec,
+  models: [],
+  supportsLocalAgentJwt: true,
+  agentConfigurationDoc: atomCodeAgentConfigurationDoc,
+};
+
 const headlessAdapter: ServerAdapterModule = {
   type: "headless",
   runtimeToolDelivery: "invocation_context",
@@ -1054,6 +1074,7 @@ function registerBuiltInAdapters() {
     paperclipRunnerAdapter,
     openCodeLocalAdapter,
     piLocalAdapter,
+    atomCodeLocalAdapter,
     cursorCloudAdapter,
     cursorLocalAdapter,
     geminiLocalAdapter,

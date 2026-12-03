@@ -8,6 +8,7 @@
     { "path": "./packages/shared" },
     { "path": "./packages/db" },
     { "path": "./packages/adapters/claude-local" },
+    { "path": "./packages/adapters/atomcode-local" },
     { "path": "./packages/adapters/codex-local" },
     { "path": "./packages/adapters/cursor-local" },
     { "path": "./packages/adapters/hermes-gateway" },

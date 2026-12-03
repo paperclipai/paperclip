@@ -10,6 +10,7 @@ import { formatStdoutEvent as printHermesGatewayStreamEvent } from "@paperclipai
 import { printHermesStreamEvent } from "@paperclipai/hermes-paperclip-adapter/cli";
 import { printOpenCodeStreamEvent } from "@paperclipai/adapter-opencode-local/cli";
 import { printPiStreamEvent } from "@paperclipai/adapter-pi-local/cli";
+import { printAtomCodeStreamEvent } from "@paperclipai/adapter-atomcode-local/cli";
 import { printOpenClawGatewayStreamEvent } from "@paperclipai/adapter-openclaw-gateway/cli";
 import { processCLIAdapter } from "./process/index.js";
 import { httpCLIAdapter } from "./http/index.js";
@@ -32,6 +33,11 @@ const openCodeLocalCLIAdapter: CLIAdapterModule = {
 const piLocalCLIAdapter: CLIAdapterModule = {
   type: "pi_local",
   formatStdoutEvent: printPiStreamEvent,
+};
+
+const atomCodeLocalCLIAdapter: CLIAdapterModule = {
+  type: "atomcode_local",
+  formatStdoutEvent: printAtomCodeStreamEvent,
 };
 
 const cursorLocalCLIAdapter: CLIAdapterModule = {
