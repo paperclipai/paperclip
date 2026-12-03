@@ -98,6 +98,7 @@ export function AgentSelect({
                 aria-label={`Select ${agent.name}`}
                 onClick={() => {
                   onChange(agent.id);
+                  setFilter("");
                   setOpen(false);
                 }}
               >
