@@ -4,7 +4,7 @@ import { aiConnectionsApi } from "@/api/ai-connections";
 import { useLocalAiLogin } from "../ai-connections/useLocalAiLogin";
 import type { AiConnectionBinding, AiConnectionLoginIntent } from "@paperclipai/shared";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Cable, Cpu, Loader2 } from "lucide-react";
+import { Cable, Loader2 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { motion } from "motion/react";
 import {
@@ -25,7 +25,7 @@ import {
 } from "../AdapterLoginChrome";
 import { Button } from "../ui/button";
 import { ModelSourceMark } from "../onboarding/ModelSourceMark";
-import { ModelSourceTiles, type ModelConnectionMode } from "../onboarding/ModelSourceTiles";
+import { ModelSourceTiles, otherModelsTile, type ModelConnectionMode } from "../onboarding/ModelSourceTiles";
 import { useQueryView } from "../QueryView";
 import { CredentialModeLink } from "../onboarding/CredentialModeLink";
 import { FooterNav } from "../onboarding/FooterNav";
@@ -306,8 +306,7 @@ export function AgentProviderConnection({
     onBeforeRetry: () => setError(null),
   });
   const localLoginAction = localLoginPrimary.action;
-  const wizardCard = managedAccount?.defaultAccountDialog &&
-    (adapterType === "claude_local" || adapterType === "codex_local");
+  const wizardCard = managedAccount?.defaultAccountDialog;
   const inlineLogin = Boolean((wizardCard || managedAccount?.providerDialog) && opened && method === "subscription");
   const localReady = inlineLogin && !needsLogin && canUseLocalLogin && localLogin.status === "ready";
   const autoSaved = useRef(false);
@@ -357,14 +356,14 @@ export function AgentProviderConnection({
             label: provider,
             icon: providerMark,
           },
-          ...(wizardCard && managedAccount?.onOtherModels ? [{ id: "other", label: "Other Models", icon: <Cpu className="size-5" /> }] : []),
+          ...(managedAccount?.onOtherModels ? [otherModelsTile] : []),
         ]}
         mode={advanced ? "advanced" : method}
         selectedId={advancedConnection ? (advanced ? "advanced" : method) : opened ? adapterType : null}
         collapsed={!managedAccount?.providerDialog && !wizardCard && !advancedConnection && opened}
         onSelect={id => {
-          if (managedAccount?.disabled) return;
           if (id === "other") { managedAccount?.onOtherModels?.(); return; }
+          if (managedAccount?.disabled) return;
           if (advancedConnection) switchMode(id as ModelConnectionMode);
           else setOpened(true);
         }}
@@ -559,8 +558,8 @@ export function AgentProviderConnection({
       )}
       {managedAccount?.accessSettings && <div className="mt-6">{managedAccount.accessSettings}</div>}
       {managedAccount?.advancedProviders && <div className="pt-2">{managedAccount.advancedProviders}</div>}
-      <FooterNav
-        onBack={() => {
+      {(!inlineLogin || (localReady && error)) && <FooterNav
+        onBack={managedAccount?.onOtherModels || managedAccount?.defaultAccountDialog || managedAccount?.providerDialog ? undefined : () => {
           if (opened && !advancedConnection) {
             localLoginPrimary.resetSubmitting();
             cancel();
@@ -627,7 +626,7 @@ export function AgentProviderConnection({
             return;
           } else void connect();
         }}
-      />
+      />}
       </>}
     </div>
   );
