@@ -1,6 +1,6 @@
 import { issueDisplayStatusSql } from "./issue-display-status.js";
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
-import { activityLog, issueComments, issueReadStates, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { activityLog, issueComments, issueReadStates, issueThreadInteractions, issues, routineRuns, type Db } from "@paperclipai/db";
 import { ISSUE_SUMMARIES_MAX_IDS } from "@paperclipai/shared";
 import { directHumanCommentCondition } from "./issue-participation.js";
 import { inboxVisibleForUserCondition, mineParticipationIssueIds, unreadForUserCondition } from "./issues.js";
@@ -62,7 +62,7 @@ export async function listIssueNavigationState(
   // MATERIALIZED prevents PostgreSQL from repeating privacy and viewer facts
   // across the task-state and child-count branches of the final union.
   const rows = await db.execute<{
-    kind: string; id: string; unread: boolean; participant: boolean; archived: boolean; total: number; unread_count: number;
+    kind: string; id: string; unread: boolean; participant: boolean; started: boolean; archived: boolean; total: number; unread_count: number;
   }>(sql`
     with navigation_candidates as materialized (
       select ${issues.id}, ${issues.parentId}, ${issues.conversationAgentId},
@@ -123,11 +123,21 @@ export async function listIssueNavigationState(
       select issues.id, issues.parent_id, issues.conversation_agent_id, coalesce(${unread}, false) as unread
       from navigation_facts as issues
     )
-    select 'task' as kind, c.id, coalesce(s.unread, false) as unread, p.id is not null as participant, c.archived, 0 as total, 0 as unread_count
+    select 'task' as kind, c.id, coalesce(s.unread, false) as unread, p.id is not null as participant,
+      exists (
+        -- The viewer started the routine run that created this task. This is
+        -- recent personal activity, but not Mine participation.
+        select 1 from ${issues} join ${routineRuns}
+          on ${routineRuns.id}::text = ${issues.originRunId} and ${routineRuns.companyId} = ${companyId}
+        where ${issues.id} = c.id and ${issues.companyId} = ${companyId}
+          and ${issues.createdByUserId} = ${userId} and ${issues.createdByAgentId} is null
+          and ${routineRuns.source} = 'manual'
+      ) as started,
+      c.archived, 0 as total, 0 as unread_count
       from navigation_candidates c left join navigation_state s on s.id = c.id
       left join navigation_participants p on p.id = c.id where c.id in (${requested})
     union all
-    select 'children', c.parent_id, false, false, false, count(*)::int, count(*) filter (where s.unread)::int
+    select 'children', c.parent_id, false, false, false, false, count(*)::int, count(*) filter (where s.unread)::int
       from navigation_candidates c left join navigation_state s on s.id = c.id
       where c.parent_id in (${requested}) and c.conversation_agent_id is null group by c.parent_id
   `);
@@ -135,6 +145,7 @@ export async function listIssueNavigationState(
   const children = new Map(rows.filter(row => row.kind === "children").map(row => [row.id, row]));
   return new Map(ids.map(id => [id, {
     isParticipantForMe: tasks.get(id)?.participant ?? false,
+    isRecentEligibleForMe: Boolean(tasks.get(id)?.participant || tasks.get(id)?.started),
     isUnreadForMe: tasks.get(id)?.unread ?? false,
     isArchivedForMe: tasks.get(id)?.archived ?? false,
     subtaskCount: children.get(id)?.total ?? 0,

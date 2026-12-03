@@ -6,7 +6,7 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import * as schema from "@paperclipai/db/schema/index";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
-  activityLog, agents, chatConversations, chatEndpoints, companyMemberships, heartbeatRuns, issueComments, issueInboxArchives, issueReadStates, issueRelations, issues, issueThreadInteractions, toolApplications, toolConnections,
+  activityLog, agents, chatConversations, chatEndpoints, companyMemberships, heartbeatRuns, issueComments, issueInboxArchives, issueReadStates, issueRelations, issues, issueThreadInteractions, routineRuns, routines, toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { ISSUE_SUMMARIES_MAX_IDS } from "@paperclipai/shared";
 import { issueRoutes } from "../routes/issues.js";
@@ -84,6 +84,30 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
     expect(general.body.map((row: { title: string }) => row.title)).toEqual(["archived", "cancelled"]);
     expect(general.body[0]).not.toHaveProperty("isArchivedForMe");
     expect(res.body.every((row: { isParticipantForMe: unknown }) => typeof row.isParticipantForMe === "boolean")).toBe(true);
+  });
+
+  it("admits a task from the viewer's own manual routine run to Recents without Mine participation", async () => {
+    const f = await fixture();
+    const user = f.actor.userId!;
+    const [routine] = await ctx.db.insert(routines).values({ companyId: f.companyId, title: "Daily scan" }).returning();
+    const runs = await ctx.db.insert(routineRuns).values(["manual", "manual", "schedule"].map(source => ({
+      companyId: f.companyId, routineId: routine!.id, source,
+    }))).returning();
+    const names = ["mine", "someone-else", "scheduled", "manual-task"];
+    const rows = await ctx.db.insert(issues).values(names.map((title, index) => ({
+      companyId: f.companyId, title,
+      originKind: title === "manual-task" ? "manual" : "routine_execution",
+      originRunId: title === "manual-task" ? null : runs[Math.min(index, 2)]!.id,
+      createdByUserId: title === "someone-else" ? "other-user" : title === "scheduled" ? null : user,
+      responsibleUserId: user,
+    }))).returning();
+    const res = await request(app(f.actor)).get(url(f.companyId)).query({ ids: rows.map(row => row.id).join(","), navigation: "true" }).expect(200);
+    const byTitle = new Map(res.body.map((row: { title: string }) => [row.title, row]));
+    // Mine keeps routine work out, including runs the person starts manually.
+    expect(byTitle.get("mine")).toMatchObject({ isParticipantForMe: false, isRecentEligibleForMe: true });
+    expect(byTitle.get("someone-else")).toMatchObject({ isParticipantForMe: false, isRecentEligibleForMe: false });
+    expect(byTitle.get("scheduled")).toMatchObject({ isParticipantForMe: false, isRecentEligibleForMe: false });
+    expect(byTitle.get("manual-task")).toMatchObject({ isParticipantForMe: true, isRecentEligibleForMe: true });
   });
 
   it("matches the inbox unread predicate across participation, request, withdrawal and read histories", async () => {

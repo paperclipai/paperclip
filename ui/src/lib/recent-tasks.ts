@@ -191,6 +191,28 @@ export function recordRecentTask(
   );
 }
 
+/**
+ * Puts a task the viewer just started from a manual routine run at the top of
+ * Recents before they open it. The run response has only the task ID, so the
+ * entry has no snapshot; the navigation summary supplies title and status and
+ * confirms that this viewer started the run before the row is shown.
+ */
+export function recordStartedRoutineRunTask(
+  companyId: string,
+  issueId: string,
+  userId: string | null | undefined,
+  recordedAt = Date.now(),
+) {
+  const storageKey = getRecentTasksStorageKey(companyId, userId);
+  const current = readRecentTasks(storageKey, companyId);
+  const existing = current.find((candidate) => candidate.id === issueId);
+  if (existing && existing.recordedAt >= recordedAt) return;
+  const entry: RecentTaskEntry = existing
+    ? { ...existing, recordedAt }
+    : { id: issueId, companyId, title: "", identifier: null, status: "todo", recordedAt };
+  writeRecentTasks(storageKey, [entry, ...current.filter((candidate) => candidate.id !== issueId)]);
+}
+
 export function pruneRecentTasks(
   storageKey: string,
   companyId: string,

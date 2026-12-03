@@ -123,7 +123,9 @@ Sidebar Recents and Classic Recent Tasks show tasks from the viewer’s own
 recent activity as a flat list. A subtask has its own row and its own unread
 marker. Tasks archived from the viewer’s inbox leave Recents. Canceled and
 completed tasks remain eligible. Opening a recent task moves its row to the top
-of Recents.
+of Recents. When a person runs a routine manually, the task that run creates goes
+to the top of their Recents at once, before they open it. This does not add the
+task to Mine.
 
 Standard Recents also shows recent chats and projects.
 The Coordinator sidebar pins **Plugins** above **More** by default. Users can
