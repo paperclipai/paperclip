@@ -33,6 +33,7 @@ export type TaskSidePanelTabPayload =
   | { kind: "browser"; browserId: string }
   | { kind: "plugin-panel"; pluginKey: string; slotId: string; entityId: string }
   | { kind: "properties" }
+  | { kind: "issue-conversation"; issueId: string }
   | { kind: "subtasks" }
   | { kind: "artifacts" }
   | { kind: "agent-tasks" }
@@ -224,6 +225,15 @@ export function writeTaskSidePanelState(
 
 export function taskPanelPropertiesTab(): SidePanelTabRecord<TaskSidePanelTabPayload> {
   return { id: "properties", type: "properties", label: "Properties", closable: true, contentMode: "padded", payload: { kind: "properties" } };
+}
+
+export function taskPanelConversationTab(issue: { id: string; identifier: string | null; title: string }): SidePanelTabRecord<TaskSidePanelTabPayload> {
+  return {
+    id: `conversation:${issue.id}`, type: "issue-conversation",
+    label: issue.identifier ?? issue.title, ariaLabel: issue.title,
+    closable: true, contentMode: "full-bleed",
+    payload: { kind: "issue-conversation", issueId: issue.id },
+  };
 }
 
 export function taskPanelSubtasksTab(): SidePanelTabRecord<TaskSidePanelTabPayload> {

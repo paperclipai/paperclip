@@ -279,6 +279,7 @@ import {
   type IssuePropertiesDocumentDeepLink,
 } from "../components/IssueProperties";
 import { TaskSidePanel, type TaskSidePanelProps } from "../components/task-side-panel";
+import { taskConversationTargetFromUrl, type TaskConversationTarget } from "@/lib/task-conversation-target";
 import { SidePanelToggleButton } from "../components/side-panel";
 import {
   TaskTreeControlDialog,
@@ -4222,6 +4223,45 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     }
     setPanelVisible(true);
   }, [issue?.id, setPanelVisible, suppressPanelUntilPlan]);
+  const [taskConversationOwner, setTaskConversationOwner] = useState<string | null>(null);
+  const [taskConversationRequests, setTaskConversationRequests] = useState<
+    Array<NonNullable<TaskSidePanelProps["openConversations"]>[number] & { ownerIssueId: string }>
+  >([]);
+  const taskConversationSequence = useRef(0);
+  const activeConversationSequence = useRef(0);
+  const conversationGeneration = useRef(0);
+  const [taskConversationRevision, setTaskConversationRevision] = useState(0);
+  const noteTaskConversationResponse = useCallback(() => setTaskConversationRevision(value => value + 1), []);
+  const markConversationsOpened = useCallback((requestIds: number[]) => {
+    const opened = new Set(requestIds);
+    setTaskConversationRequests(current => current.filter(request => !opened.has(request.requestId)));
+  }, []);
+  const openTaskConversation = useCallback((target: TaskConversationTarget) => {
+    if (!issue?.id || !target?.issueId ||
+        target.issueId.toLowerCase() === issue.id.toLowerCase() ||
+        target.issueId.toLowerCase() === issue.identifier?.toLowerCase()) return false;
+    const ownerIssueId = issue.id;
+    const requestId = ++taskConversationSequence.current;
+    const generation = conversationGeneration.current;
+    void issuesApi.get(target.issueId).then(source => {
+      if (generation !== conversationGeneration.current || source.id === ownerIssueId) return;
+      const activate = requestId > activeConversationSequence.current;
+      if (activate) activeConversationSequence.current = requestId;
+      setTaskConversationOwner(ownerIssueId);
+      setTaskConversationRequests(current => [...current, { issue: source, ownerIssueId, requestId, target, activate }]);
+      openTaskSidePanel();
+      if (isMobile) setMobilePropsOpen(true);
+    }, () => {
+      if (generation === conversationGeneration.current) {
+        pushToast({ title: "Could not open task conversation", tone: "error" });
+      }
+    });
+    return true;
+  }, [issue?.id, issue?.identifier, openTaskSidePanel, isMobile, pushToast]);
+  useLayoutEffect(() => () => { conversationGeneration.current += 1; }, [issue?.id]);
+  const currentConversationRequests = useMemo(() =>
+    taskConversationRequests.filter(request => request.ownerIssueId === issue?.id),
+  [issue?.id, taskConversationRequests]);
   const handleAttachmentOpened = useCallback(() => setOpenAttachment(null), []);
   const handleOpenTextAttachment = useCallback((id: string, title: string) => {
     if (!issue?.id) return;
@@ -6498,10 +6538,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       openSkillName: openSkill?.name ?? null,
       onSkillOpened: handleSkillOpened,
     };
-    if (taskChatShellEnabled) {
+    if (taskChatShellEnabled || taskConversationOwner === panelIssue.id) {
       openPanel(
         <IssueGalleryContext.Provider value={openIssueGallery}>
           <TaskSidePanel
+            openConversations={!isMobile ? currentConversationRequests : undefined}
+            onConversationsOpened={markConversationsOpened}
+            onConversationResponse={noteTaskConversationResponse}
+            conversationUserId={currentUserId}
             documentEditor={taskDocumentEditor}
             pluginPanels={pluginPanels}
             pluginPanelsLoading={pluginPanelsLoading}
@@ -6546,6 +6590,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     openNewSubIssue,
     openPanel,
     openAttachment,
+    taskConversationOwner,
+    currentConversationRequests,
+    markConversationsOpened,
+    noteTaskConversationResponse,
     handleAttachmentOpened,
     openSkill,
     handleSkillOpened,
@@ -8399,6 +8447,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       <PluginSlotOutlet
         slotTypes={["taskDetailView"]}
         entityType="issue"
+        componentProps={{ openTaskConversation, taskConversationRevision }}
         context={{
           companyId: issue.companyId,
           projectId: issue.projectId ?? null,
@@ -8785,6 +8834,18 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(issueId!) });
                     void queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(issueId!) });
                   }} />
+                <div className="contents" onClickCapture={event => {
+                  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
+                      !(event.target instanceof Element)) return;
+                  const link = event.target.closest<HTMLAnchorElement>("a[href]");
+                  if (!link || !event.currentTarget.contains(link) || link.hasAttribute("download") ||
+                      (link.target && link.target !== "_self")) return;
+                  const target = taskConversationTargetFromUrl(new URL(link.href, window.location.href), window.location.origin);
+                  if (target && openTaskConversation(target)) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                  }
+                }}>
                 <IssueDetailChatTab
                   executionBlocked={Boolean(issue.executionBlocker)}
                   interruption={issue.interruption}
@@ -9079,6 +9140,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   }
                   linkCaseReferences={casesChipsEnabled}
                 />
+                </div>
                 </DispositionRecoveryProvider>
                 </WorkspaceBaseRefRecoveryProvider>
               ) : null}
@@ -9221,12 +9283,16 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     : undefined
               }
             >
-              {taskChatShellEnabled ? (
+              {taskChatShellEnabled || taskConversationOwner === issue.id ? (
                 <>
                   <SheetHeader className="sr-only">
                     <SheetTitle>Task side panel</SheetTitle>
                   </SheetHeader>
                   <TaskSidePanel
+                    openConversations={currentConversationRequests}
+                    onConversationsOpened={markConversationsOpened}
+                    onConversationResponse={noteTaskConversationResponse}
+                    conversationUserId={currentUserId}
                     documentEditor={taskDocumentEditor}
                     pluginPanels={pluginPanels}
                     pluginPanelsLoading={pluginPanelsLoading}

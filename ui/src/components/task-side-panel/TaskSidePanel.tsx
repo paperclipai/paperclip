@@ -101,9 +101,23 @@ import { TaskDocumentPanel, TaskDocumentSourceLink } from "./TaskDocumentPanel";
 import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { TaskWorkspaceFilePanel } from "./TaskWorkspaceFilePanel";
 import { TaskSkillPanel } from "./TaskSkillPanel";
+import { TaskConversationPanel } from "./TaskConversationPanel";
+import { taskPanelConversationTab } from "@/lib/task-side-panel-state";
+import type { TaskConversationTarget } from "@/lib/task-conversation-target";
+
+export interface TaskConversationOpenRequest {
+  issue: Issue;
+  requestId: number;
+  target: TaskConversationTarget;
+  activate: boolean;
+}
 
 export interface TaskSidePanelProps {
   issue: Issue;
+  openConversations?: TaskConversationOpenRequest[];
+  onConversationsOpened?: (requestIds: number[]) => void;
+  onConversationResponse?: () => void;
+  conversationUserId?: string | null;
   documentEditor?: TaskDocumentEditorOptions;
   pluginPanels?: TaskPluginPanel[];
   pluginPanelsLoading?: boolean;
@@ -150,6 +164,7 @@ const EMPTY_PLUGIN_PANELS: TaskPluginPanel[] = [];
 function tabIcon(tab: SidePanelTabRecord<TaskSidePanelTabPayload>): ReactNode {
   switch (tab.payload.kind) {
     case "browser": return <Globe />;
+    case "issue-conversation": return <AppWindow />;
     case "plugin-panel": return <AppWindow />;
     case "properties": return <SlidersHorizontal />;
     case "subtasks": return <ListTree />;
@@ -301,6 +316,10 @@ function TaskSidePanelForScope({
   openSkillId,
   openSkillName,
   onSkillOpened,
+  openConversations,
+  onConversationsOpened,
+  onConversationResponse,
+  conversationUserId = null,
 }: TaskSidePanelProps) {
   const location = useLocation();
   const handleScroll = useScrollbarWhileScrolling();
@@ -371,8 +390,9 @@ function TaskSidePanelForScope({
   }, []);
 
   const persist = useCallback((state: { tabs: SidePanelTabRecord<TaskSidePanelTabPayload>[]; activeTabId: string | null }) => {
+    const tabs = state.tabs.filter(tab => tab.payload.kind !== "issue-conversation");
     writeTaskSidePanelState(accountScope, issue.companyId, issue.id, {
-      state,
+      state: { tabs, activeTabId: tabs.some(tab => tab.id === state.activeTabId) ? state.activeTabId : null },
       launcherOpen,
       userInteracted: userInteractedRef.current,
       autoPlanHandled: autoPlanHandledRef.current,
@@ -380,6 +400,22 @@ function TaskSidePanelForScope({
     });
   }, [accountScope, issue.companyId, issue.id, launcherOpen]);
   const controller = useSidePanelTabs<TaskSidePanelTabPayload>({ initialState, onStateChange: persist });
+  const [conversations, setConversations] = useState<Record<string, TaskConversationOpenRequest>>({});
+  const addTab = controller.openTab;
+  useEffect(() => {
+    if (!openConversations?.length) return;
+    setConversations(current => {
+      const next = { ...current };
+      for (const request of openConversations) {
+        if ((next[request.issue.id]?.requestId ?? 0) < request.requestId) next[request.issue.id] = request;
+      }
+      return next;
+    });
+    setLauncherOpen(false);
+    userInteractedRef.current = true;
+    for (const request of openConversations) addTab(taskPanelConversationTab(request.issue), request.activate);
+    onConversationsOpened?.(openConversations.map(request => request.requestId));
+  }, [addTab, onConversationsOpened, openConversations]);
   const localOpenedPluginPanels = useRef(new Set<string>());
   const openedPluginPanels = openedPluginPanelKeys ?? localOpenedPluginPanels.current;
   const localDismissedPluginPanels = useRef(new Set<string>());
@@ -618,6 +654,14 @@ function TaskSidePanelForScope({
       const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === tabId);
       if (panel) { dismissedPluginPanels.add(pluginPanelKey(panel)); notifyTaskPluginPanelClosed(panel, issue.id); }
     }
+    if (tab?.payload.kind === "issue-conversation") {
+      const { issueId } = tab.payload;
+      setConversations(current => {
+        const next = { ...current };
+        delete next[issueId];
+        return next;
+      });
+    }
     controller.closeTab(tabId);
     if (tabId === controller.activeTabId && (tab?.payload.kind === "workspace-file" || tab?.payload.kind === "files-browser")) {
       viewer.close();
@@ -824,6 +868,18 @@ function TaskSidePanelForScope({
     content = <SidePanelLauncher sections={launcherSections} onSelect={selectLauncherItem} />;
   } else if (activeTab.payload.kind === "browser") {
     content = null; // Mounted below independently of the selected tab.
+  } else if (activeTab.payload.kind === "issue-conversation") {
+    const conversation = conversations[activeTab.payload.issueId];
+    content = conversation ? (
+      <TaskConversationPanel
+        key={conversation.issue.id}
+        issue={conversation.issue}
+        target={conversation.target}
+        requestId={conversation.requestId}
+        currentUserId={conversationUserId}
+        onResponse={onConversationResponse}
+      />
+    ) : null;
   } else if (activeTab.payload.kind === "plugin-panel") {
     const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === activeTab.id);
     content = panel ? (
