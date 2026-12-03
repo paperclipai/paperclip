@@ -75,6 +75,11 @@ export const createConnectionGrantDelegationSchema = z.object({
   agentId: z.string().guid(),
 });
 export type CreateConnectionGrantDelegation = z.infer<typeof createConnectionGrantDelegationSchema>;
+export const DEDICATED_ACCOUNT_SHARE_LIMIT = 1000;
+export const replaceDedicatedAccountAgentsSchema = z.object({
+  agentIds: z.array(z.string().guid()).max(DEDICATED_ACCOUNT_SHARE_LIMIT),
+}).strict();
+export type ReplaceDedicatedAccountAgents = z.infer<typeof replaceDedicatedAccountAgentsSchema>;
 export const toolConnectionCredentialPolicySchema = z.enum(["shared", "per_user", "per_user_with_fallback", "per_agent"]);
 export const toolConnectionStatusSchema = z.enum(["draft", "active", "disabled", "archived"]);
 export const toolConnectionInstallTargetTypeSchema = z.enum(["company", "agent"]);
@@ -522,13 +527,6 @@ export const connectToolAppSchema = z.object({
   }
   if (value.resumeConnectionId && value.reconnectConnectionId) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["reconnectConnectionId"], message: "Choose resume or reconnect, not both" });
-  }
-  if (value.resumeConnectionId && !value.galleryKey) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ["resumeConnectionId"],
-      message: "Only gallery app setup can resume a draft connection",
-    });
   }
   const source = value.credentialSource ?? "paperclip_vault";
   if (source === "vercel_connect") {

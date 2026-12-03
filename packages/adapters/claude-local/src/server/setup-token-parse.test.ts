@@ -283,6 +283,20 @@ describe("parseSetupTokenPrompt", () => {
     expect(result?.url).toBe(shortCode);
   });
 
+  it("accepts the claude 2.1.333+ opaque short authorization URL", () => {
+    const opaqueUrl = "https://claude.ai/oauth/authorize?IQ2RDWoHouqywHRo76dCv-ms1Qxya8PGzuNNvHH1OX8o";
+    const result = parseSetupTokenPrompt(completeOutput(opaqueUrl));
+    expect(result).not.toBeNull();
+    expect(result?.url).toBe(opaqueUrl);
+  });
+
+  it("rejects opaque authorization URLs that are too short or contain an API key prefix", () => {
+    expect(parseSetupTokenPrompt(completeOutput("https://claude.ai/oauth/authorize?tooshort"))).toBeNull();
+    expect(
+      parseSetupTokenPrompt(completeOutput("https://claude.ai/oauth/authorize?sk-ant-api03-1234567890abcdef1234567890")),
+    ).toBeNull();
+  });
+
   it("returns null for an empty code value", () => {
     const emptyCode = CLAUDE_COM_URL.replace(`code=${CODE}`, "code=");
     expect(parseSetupTokenPrompt(completeOutput(emptyCode))).toBeNull();

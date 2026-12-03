@@ -7,6 +7,10 @@ import { useQueryView } from "./QueryView";
 
 export const repositoryOptionsKey = (companyId: string) => ["project-repositories", companyId] as const;
 
+export function useProjectRepositoryOptions(companyId: string) {
+  return useQuery({ queryKey: repositoryOptionsKey(companyId), queryFn: () => projectsApi.repositoryOptions(companyId), staleTime: 30_000 });
+}
+
 export function ProjectRepositoryInput({ companyId, selected, onChange, onConnect, disabled }: {
   companyId: string;
   selected: ProjectRepository[];
@@ -14,7 +18,7 @@ export function ProjectRepositoryInput({ companyId, selected, onChange, onConnec
   onConnect: () => void;
   disabled?: boolean;
 }) {
-  const query = useQuery({ queryKey: repositoryOptionsKey(companyId), queryFn: () => projectsApi.repositoryOptions(companyId), staleTime: 30_000 });
+  const query = useProjectRepositoryOptions(companyId);
   // Read through the shared view so cached options stay visible while a transient
   // refetch fails; only a no-data failure lands in the error state with Retry.
   const view = useQueryView(query);

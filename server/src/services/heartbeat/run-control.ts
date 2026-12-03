@@ -137,6 +137,8 @@ import { parseObject } from "../../adapters/utils.js";
 import { resumePreservedResultFinalization } from "../preserved-result-finalization.js";
 import { isNativeRunnerOwnershipHeld, nativeManualAdmissionOwnerColumns, nativeRunnerOwnershipNotHeldCondition } from "../native-runtime/native-runner-ownership.js";
 import { readNativeStartupCleanup, acknowledgeNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
+import { prepareNativeStartupRequeue } from "../native-runtime/native-startup-requeue.js";
+import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import {
   withCurrentBudgetEnforcement,
   type BudgetEnforcementScope,
@@ -1303,6 +1305,28 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       budgetEnforcement: { ...intent, deliveredAt: deliveredAt.toISOString() } } } : {};
   }
 
+  async function settleStartupCleanup(run: { id: string; companyId: string }): Promise<boolean> {
+    const scope = { companyId: run.companyId, runId: run.id };
+    const requeue = await prepareNativeStartupRequeue(db, scope);
+    if (requeue) {
+      const refusal = await dependencies.scheduleBoundedRetry(run.id, { retryReason: INTERRUPTED_PREPARATION_RETRY_REASON,
+        preserveWakeContext: true, forceFreshSession: requeue.forceFreshSession })
+        .then(retry => retry.outcome === "scheduled" ? null : { outcome: retry.outcome }, (err: unknown) => {
+          if (err instanceof HttpError && err.status < 500) return { err };
+          throw err;
+        });
+      if (refusal) logger.warn({ runId: run.id, ...refusal }, "a startup that timed out could not be queued again");
+    }
+    return acknowledgeNativeStartupCleanup(db, scope);
+  }
+
+  async function releaseStartupCleanup(run: typeof heartbeatRuns.$inferSelect, reason: string): Promise<void> {
+    await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: run.finishedAt ?? new Date(), error: reason });
+    await releaseIssueExecutionAndPromote(run);
+    await finalizeAgentStatus(run.agentId, "cancelled", undefined, { wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run) });
+    await startNextQueuedRunForAgent(run.agentId);
+  }
+
   async function cancelRun(
     runId: string,
     reason: string,
@@ -1456,6 +1480,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           throw conflict("Budget Stop is committed, but provider termination has not been acknowledged", { runId: run.id });
         }
         await acknowledgeBudgetCancellation(run, terminationProof);
+      }
+      if (run.status === "cancelled" && readNativeStartupCleanup(run)?.state === "complete" && await settleStartupCleanup(run)) {
+        await releaseStartupCleanup(run, reason);
       }
       return run;
     }
@@ -1765,7 +1792,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const cancelled = cancellation.run;
 
       if (cancellation.updated && cancelled) {
-        if (readNativeStartupCleanup(cancelled)) await acknowledgeNativeStartupCleanup(db, { companyId: cancelled.companyId, runId: cancelled.id });
+        if (readNativeStartupCleanup(cancelled)) await settleStartupCleanup(cancelled);
         await setWakeupStatus(run.wakeupRequestId, "cancelled", {
           finishedAt: cancelled.finishedAt ?? new Date(),
           error: reason,
