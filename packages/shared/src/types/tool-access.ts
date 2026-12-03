@@ -340,6 +340,8 @@ export interface ConnectionGrantsResponse {
   capabilities: ToolConnectionCapabilities;
   currentUserId: string | null;
   members: ConnectionAudienceMember[];
+  dedicatedAgentIds?: string[];
+  canShareDedicatedIdentity?: boolean;
 }
 
 /** A company member that can appear in an organization grant's audience. */

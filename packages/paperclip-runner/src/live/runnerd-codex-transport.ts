@@ -94,6 +94,7 @@ import {
   type QualifiedAcpxAgent,
 } from "../drivers/acpx/qualified-profiles.js";
 import { ACPX_CREDENTIAL_BINDING_ENV, createAcpxCredentialBinding, createSanitizedAcpxSpawnInput } from "../drivers/acpx/environment.js";
+import { ACPX_AUTH_JSON_FILE_ENV, assertAcpxCredentialFileAdmissible } from "../drivers/acpx/credential-file.js";
 import {
   createSanitizedAwsAgentCoreEnvironment,
   createSanitizedClaudeManagedEnvironment,
@@ -1762,6 +1763,7 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   /** Digest of the build-owned provider-pack manifest that authorized remote artifacts. */
   providerPackAuthorityDigest?: string;
   acpxRuntimeDirectory?: string;
+  harnessStateDirectory?: string;
   managedProfile?: {
     profileId: string;
     anthropicAgentId: string;
@@ -3942,6 +3944,9 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
       PAPERCLIP_OPENCODE_RUNTIME_DIR:
         input.options.opencodeRuntimeDirectory ??
         resolve(input.options.stateDirectory ?? tmpdir(), "opencode"),
+      ...(input.options.harnessStateDirectory === undefined
+        ? {}
+        : { PAPERCLIP_RUNNER_HARNESS_STATE_DIR: input.options.harnessStateDirectory }),
       ...commonIdentity,
     };
   }
@@ -3956,6 +3961,7 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
     const credentialBinding = createAcpxCredentialBinding(
       input.options.environment, input.options.acpxAgent ?? "codex", input.identity.normalizedSessionId,
     );
+    const credentialFile = assertAcpxCredentialFileAdmissible(input.options.environment, input.options.acpxAgent ?? "codex");
     return {
       ...createSanitizedAcpxSpawnInput(
         input.options.environment,
@@ -3964,6 +3970,7 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
       ...(credentialBinding === undefined ? {} : { [ACPX_CREDENTIAL_BINDING_ENV]: credentialBinding }),
       ...(input.options.acpxAgent === "grok" && input.options.environment?.PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET
         ? { PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET: input.options.environment.PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET } : {}),
+      ...(credentialFile === undefined ? {} : { [ACPX_AUTH_JSON_FILE_ENV]: credentialFile }),
       ...(input.options.acpxAgent === "antigravity" && input.options.environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET
         ? { PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: input.options.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET } : {}),
       ...commonIdentity,
@@ -5702,7 +5709,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await awaitProbeProof(() => pids.every(maintenanceProcessAbsent), deadline, "confirming recorded process absence");
       if (this.options.provider === "acpx" && this.options.acpxAgent === "antigravity") {
         const sessionId = this.#eventIdentity?.normalizedSessionId ?? this.options.prpIdentity?.normalizedSessionId;
-        if (sessionId) await awaitProbeCleanup(confirmAntigravityProbeNativeRetirement(this.options.acpxRuntimeDirectory ?? resolve(this.#root, "acpx"), sessionId), deadline, "confirming the original Google owner retirement");
+        if (sessionId) await awaitProbeCleanup(confirmAntigravityProbeNativeRetirement(this.options.acpxRuntimeDirectory ?? resolve(this.#root, "acpx"), sessionId, this.options.harnessStateDirectory), deadline, "confirming the original Google owner retirement");
         else if (handle?.child.pid !== undefined) throw new Error("Native probe credential lifetime is unidentified");
       }
     })();
@@ -9815,7 +9822,10 @@ export async function probeNativeRunnerEnvironment(options: {
       }
       if (event.eventType === "turn.failed" || event.eventType === "turn.interrupted" || event.eventType === "turn.cancelled") {
         const detail = record(event.payload.error).message;
-        throw new Error(typeof detail === "string" ? detail : "The native provider hello probe failed.");
+        const providerFailure = readProviderFailure(record(event.payload.error).providerFailure)
+          ?? readProviderFailure(event.payload.providerFailure);
+        throw Object.assign(new Error(typeof detail === "string" ? detail : "The native provider hello probe failed."),
+          providerFailure ? { providerFailure } : {});
       }
     }
     throw new Error("The native provider hello probe ended without a successful turn.");

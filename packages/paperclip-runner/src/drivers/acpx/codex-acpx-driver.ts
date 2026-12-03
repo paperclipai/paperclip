@@ -29,6 +29,7 @@ import {
   HarnessCapabilityUnavailableError,
   HarnessRuntimeRequestResolutionError,
   HarnessStaleTurnError,
+  PROVIDER_ATTACH_REFUSED,
   harnessRuntimeInputExpiredOutcome,
   harnessRuntimeRequestOutcome,
   parseHarnessRuntimeRequestResolution,
@@ -156,6 +157,7 @@ export interface CodexAcpxDriverOptions {
   /** Defaults to Codex for backward compatibility. */
   agent?: QualifiedAcpxAgent;
   runtimeDirectory: string;
+  harnessStateDirectory?: string;
   model: string;
   permissionMode?: NativeAcpxPermissionMode;
   mode?: string;
@@ -167,7 +169,7 @@ export interface CodexAcpxDriverOptions {
   runtimeContext?: OpenAcpxRuntimeHostOptions["runtimeContext"];
   systemInstructions?: string;
   environment?: NodeJS.ProcessEnv;
-  managedCodexCredentialSourcePath?: string;
+  managedCredentialSourcePath?: string;
   dynamicTools?: readonly Readonly<Record<string, unknown>>[];
   dynamicToolHandler?: (call: CodexAcpxDynamicToolCall) => Promise<unknown>;
   /** Server-owned task completion validation, shared with Codex tool calls. */
@@ -385,6 +387,15 @@ export class CodexAcpxDriver implements HarnessDriver {
         this.#retryQuarantinedHostCleanups(),
       );
       validateRecoverySnapshot(snapshot);
+      // The session's records and agent home live where it was opened. Another
+      // directory would look like a missing session while it survives there.
+      if (snapshot.harnessStateDirectory !== this.#options.harnessStateDirectory) {
+        return {
+          recovered: false,
+          reason: "persisted ACPX session keeps its state in a different harness state directory",
+          failureClass: PROVIDER_ATTACH_REFUSED,
+        };
+      }
       const terminalTurnIds = new Set(
         (snapshot.terminalTurns ?? []).map(({ turnId }) => turnId),
       );
@@ -471,6 +482,9 @@ export class CodexAcpxDriver implements HarnessDriver {
     const host = await this.#openHostForAdmission(
       {
         runtimeDirectory: this.#options.runtimeDirectory,
+        ...(this.#options.harnessStateDirectory === undefined
+          ? {}
+          : { harnessStateDirectory: this.#options.harnessStateDirectory }),
         normalizedSessionId: input.normalizedSessionId,
         workingDirectory: input.workingDirectory,
         agent: this.#options.agent ?? "codex",
@@ -485,8 +499,8 @@ export class CodexAcpxDriver implements HarnessDriver {
         runtimeContext: this.#options.runtimeContext,
         systemInstructions: this.#options.systemInstructions,
         environment: this.#options.environment,
-        managedCodexCredentialSourcePath:
-          this.#options.managedCodexCredentialSourcePath,
+        managedCredentialSourcePath:
+          this.#options.managedCredentialSourcePath,
         ...(assertWorkspaceHeld === undefined ? {} : { assertWorkspaceHeld }),
         ...(snapshot?.providerIdentity?.kind === "acpx"
           ? { expectedIdentity: snapshot.providerIdentity }
@@ -512,6 +526,9 @@ export class CodexAcpxDriver implements HarnessDriver {
         host,
         agent: this.#options.agent ?? "codex",
         input,
+        ...(this.#options.harnessStateDirectory === undefined
+          ? {}
+          : { harnessStateDirectory: this.#options.harnessStateDirectory }),
         dynamicToolHandler: this.#options.dynamicToolHandler,
         completionFeedback: this.#options.completionFeedback,
         now: this.#options.now ?? (() => new Date()),
@@ -756,6 +773,7 @@ class CodexAcpxSession implements HarnessSession {
   readonly #host: CodexAcpxHost;
   readonly #agent: QualifiedAcpxAgent;
   readonly #input: OpenHarnessSessionInput;
+  readonly #harnessStateDirectory: string | undefined;
   readonly #dynamicToolHandler?: CodexAcpxDriverOptions["dynamicToolHandler"];
   readonly #completionFeedback?: CodexAcpxDriverOptions["completionFeedback"];
   readonly #now: () => Date;
@@ -821,6 +839,7 @@ class CodexAcpxSession implements HarnessSession {
     host: CodexAcpxHost;
     agent: QualifiedAcpxAgent;
     input: OpenHarnessSessionInput;
+    harnessStateDirectory?: string;
     dynamicToolHandler?: CodexAcpxDriverOptions["dynamicToolHandler"];
     completionFeedback?: CodexAcpxDriverOptions["completionFeedback"];
     now: () => Date;
@@ -838,6 +857,7 @@ class CodexAcpxSession implements HarnessSession {
     this.#host = input.host;
     this.#agent = input.agent;
     this.#input = structuredClone(input.input);
+    this.#harnessStateDirectory = input.harnessStateDirectory;
     this.#dynamicToolHandler = input.dynamicToolHandler;
     this.#completionFeedback = input.completionFeedback;
     this.#now = input.now;
@@ -1327,6 +1347,9 @@ class CodexAcpxSession implements HarnessSession {
       providerRecoveryPolicy: this.#providerRecoveryPolicy,
       runId: this.#input.runId,
       normalizedSessionId: this.#input.normalizedSessionId,
+      ...(this.#harnessStateDirectory === undefined
+        ? {}
+        : { harnessStateDirectory: this.#harnessStateDirectory }),
       activeTurnId: this.#activeTurnId,
       lastSourceSequence: this.#sourceSequence,
       providerIdentity: {
