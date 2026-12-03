@@ -3,24 +3,23 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { agents, companies, completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { ISSUE_STATUSES } from "@paperclipai/shared";
-import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { inspectRemoteWarmSessionRecovery } from "./remote-warm-session-recovery.js";
 
-// The saved execution input is the only replaced part: its schema is covered by its own tests.
 const saved = vi.hoisted(() => ({ runId: "" }));
 vi.mock("../../vendor/paperclip-runner/index.js", async original => ({ ...(await original<object>()),
   parseNativeExecutionInput: () => ({ binding: { runId: saved.runId },
     session: { driverKind: "acpx_runtime", lifecyclePolicy: { mode: "warm", idleTimeoutMs: 1 } } }) }));
 
 describeEmbeddedPostgres("warm session recovery revalidation", () => {
-  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
   let db: ReturnType<typeof createDb>;
   const companyId = randomUUID(), agentId = randomUUID(), otherAgentId = randomUUID(), environmentId = randomUUID();
 
   beforeAll(async () => {
-    temporary = await startEmbeddedPostgresTestDatabase("remote-warm-session-recovery-");
+    temporary = await startRecoveryPostgres("remote-warm-session-recovery-");
     db = createDb(temporary.connectionString);
     await db.insert(companies).values({ id: companyId, name: "Warm recovery", issuePrefix: "WSR" });
     await db.insert(agents).values([agentId, otherAgentId].map(id => ({ id, companyId, name: id, adapterType: "paperclip_runner" })));
@@ -28,7 +27,6 @@ describeEmbeddedPostgres("warm session recovery revalidation", () => {
   }, 60_000);
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
 
-  /** A finished run whose warm session outlived its controller, and the run that follows it, as dispatch leaves them. */
   async function fixture() {
     const issueId = randomUUID(), priorRunId = randomUUID(), runId = randomUUID(), leaseId = randomUUID(), providerLeaseId = randomUUID();
     const identity = { runId: priorRunId, normalizedSessionId: randomUUID(), runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(),
@@ -65,8 +63,6 @@ describeEmbeddedPostgres("warm session recovery revalidation", () => {
     return { issueId, runId, revalidate: () => recovery!.revalidate("owner") };
   }
 
-  // Run dispatch decides which tasks a run may start on. A comment starts one on a task that stays in review, and a
-  // task can be closed or parked while its run starts.
   it.each(ISSUE_STATUSES)("resumes the saved session of a task that is %s", async status => {
     const f = await fixture();
     await db.update(issues).set({ status }).where(eq(issues.id, f.issueId));

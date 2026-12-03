@@ -102,7 +102,6 @@ async function inspect(tx: Transaction, input: {
   const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, input.leaseId))).for("update");
   const [agent] = await tx.select().from(agents).where(and(eq(agents.companyId, input.companyId), eq(agents.id, binding.agentId)));
   const [company] = await tx.select().from(companies).where(eq(companies.id, input.companyId));
-  // The task's status is not checked, as in remote warm recovery: run dispatch owns it.
   if (!owner || !owner.leaseOwner || !owner.leaseExpiresAt || owner.leaseExpiresAt.getTime() <= Date.now() ||
       !isCurrentNativeControllerProcess(owner) || owner.resultId || ["committed", "applied", "terminal_failure"].includes(owner.phase) ||
       !prior || prior.phase !== "committed" || !prior.resultId || prior.leaseOwner ||

@@ -3,13 +3,12 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { agents, companies, completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { ISSUE_STATUSES } from "@paperclipai/shared";
-import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { claimPluginTaskSourceRecovery } from "./plugin-task-source-recovery.js";
 
-// Replaced: the parsers of saved state and the resume lookup, which their own tests cover.
 const saved = vi.hoisted(() => ({ identity: {} as Record<string, string>, sourceTask: "" }));
 vi.mock("../../vendor/paperclip-runner/index.js", async original => ({ ...(await original<object>()),
   parseNativeExecutionInput: (value: unknown) => value, inspectDurablePrpCheckpointHeader: () => saved.identity }));
@@ -17,12 +16,12 @@ vi.mock("./native-runner-checkpoint.js", async original => ({ ...(await original
 vi.mock("../plugin-task-resume.js", async original => ({ ...(await original<object>()), resolvePluginTaskResume: async () => saved.sourceTask }));
 
 describeEmbeddedPostgres("plugin task source recovery", () => {
-  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
   let db: ReturnType<typeof createDb>;
   const companyId = randomUUID(), agentId = randomUUID(), otherAgentId = randomUUID(), environmentId = randomUUID();
 
   beforeAll(async () => {
-    temporary = await startEmbeddedPostgresTestDatabase("plugin-task-source-recovery-");
+    temporary = await startRecoveryPostgres("plugin-task-source-recovery-");
     db = createDb(temporary.connectionString);
     await db.insert(companies).values({ id: companyId, name: "Source recovery", issuePrefix: "PSR" });
     await db.insert(agents).values([agentId, otherAgentId].map(id => ({ id, companyId, name: id, adapterType: "paperclip_runner" })));
@@ -30,7 +29,6 @@ describeEmbeddedPostgres("plugin task source recovery", () => {
   }, 60_000);
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
 
-  /** A finished run that left its session on one plugin task, and the run that follows it on another. */
   async function fixture() {
     const issueId = randomUUID(), sourceRunId = randomUUID(), runId = randomUUID(), sourceLeaseId = randomUUID(), leaseId = randomUUID();
     const identity = { runnerInstanceId: randomUUID(), environmentLeaseId: sourceLeaseId, runId: sourceRunId, normalizedSessionId: randomUUID(),
