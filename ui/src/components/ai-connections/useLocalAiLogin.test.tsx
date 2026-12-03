@@ -194,7 +194,7 @@ it("immediately triggers check after submitting a hosted Google redirect URL", a
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "http://127.0.0.1:41234/?state=hosted&code=abc123");
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
-  flushSync(() => Array.from(host.querySelectorAll("button")).find(b => b.textContent === "Submit redirect URL")!.click());
+  flushSync(() => Array.from(host.querySelectorAll("button")).find(b => b.textContent === "Submit")!.click());
 
   await vi.waitFor(() => expect(api.submitLocalLoginCode).toHaveBeenCalledWith("company", "attempt-1", "http://127.0.0.1:41234/?state=hosted&code=abc123"));
   await vi.waitFor(() => expect(api.checkLocalLogin).toHaveBeenCalledTimes(2));
