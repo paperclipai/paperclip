@@ -232,9 +232,10 @@ the agent.
 
 Saving an environment or the instance default that gives such a plugin to `ready`
 or `verifying` agents without that selection returns a conflict. The same applies
-when the change keeps the plugin but changes its driver; then every `ready` or
-`verifying` agent on the environment needs setup. Pause those agents, save the
-change, and then resume them.
+when the change keeps the plugin but changes its driver; then every `ready`,
+`preparing`, or `verifying` agent on the environment needs setup. A preparation
+in progress belongs to the previous driver. Pause those agents, save the change,
+and then resume them.
 
 This save check trusts a selection when the old environment uses another plugin
 or none. An agent keeps its selection after it leaves the plugin's environment.
