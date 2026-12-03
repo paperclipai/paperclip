@@ -21,6 +21,7 @@ import {
   LOW_TRUST_QUARANTINED_BODY,
   buildPromotedSourceTrust,
   isLowTrustQuarantined,
+  isPositivelyLowTrustReaderForIssue,
   redactQuarantinedBodyForHigherTrust,
   resolveActorSourceTrustForIssue,
   sanitizeQuarantinedCommentForHigherTrust,
@@ -554,17 +555,178 @@ describeEmbeddedPostgres("resolveActorSourceTrustForIssue", () => {
       callId: "call-list-docs-1",
       tool: "list_documents",
       arguments: {},
-    })) as { documents: Array<{ key: string; body: string; sourceTrust: unknown }> };
+    })) as { documents: Array<{ key: string; title: string | null; body: string; sourceTrust: unknown }> };
     const pilotEntry = listed.documents.find((doc) => doc.key === "pilot-report");
     expect(pilotEntry?.body).toBe(LOW_TRUST_QUARANTINED_BODY);
     expect(pilotEntry?.body).not.toContain("RAW_LOW_TRUST_MARKER_DOC");
+    expect(pilotEntry?.title).toBeNull();
 
     const readDoc = (await ctoAuthority.execute({
       callId: "call-read-doc-1",
       tool: "read_document",
       arguments: { key: "pilot-report" },
-    })) as { document: { body: string; sourceTrust: unknown } };
+    })) as { document: { title: string | null; body: string; sourceTrust: unknown; latestRevisionId: string } };
     expect(readDoc.document.body).toBe(LOW_TRUST_QUARANTINED_BODY);
     expect(readDoc.document.body).not.toContain("RAW_LOW_TRUST_MARKER_DOC");
+    expect(readDoc.document.title).toBeNull();
+
+    // Current quarantined revision must be redacted in list_document_revisions (body, title, changeSummary).
+    const initialRevisions = (await ctoAuthority.execute({
+      callId: "call-list-revisions-1",
+      tool: "list_document_revisions",
+      arguments: { key: "pilot-report" },
+    })) as { revisions: Array<{ revisionNumber: number; body: string; title: string | null; changeSummary: string | null }> };
+    expect(initialRevisions.revisions).toHaveLength(1);
+    expect(initialRevisions.revisions[0]!.body).toBe(LOW_TRUST_QUARANTINED_BODY);
+    expect(initialRevisions.revisions[0]!.body).not.toContain("RAW_LOW_TRUST_MARKER_DOC");
+    expect(initialRevisions.revisions[0]!.title).toBeNull();
+    expect(initialRevisions.revisions[0]!.changeSummary).toBeNull();
+
+    // After a higher-trust agent overwrites the document with revision 2, revision 1 (historical low-trust)
+    // must remain redacted while revision 2 is visible.
+    await ctoAuthority.execute({
+      callId: "call-doc-cto-2",
+      tool: "write_document",
+      arguments: {
+        key: "pilot-report",
+        title: "CTO Sanitized Report",
+        body: "TRUSTED_CTO_REVISION_2",
+        changeSummary: "Sanitized summary",
+        baseRevisionId: readDoc.document.latestRevisionId,
+        idempotencyKey: `doc-cto-${randomUUID()}`,
+      },
+    });
+    const revisionsAfterUpdate = (await ctoAuthority.execute({
+      callId: "call-list-revisions-2",
+      tool: "list_document_revisions",
+      arguments: { key: "pilot-report" },
+    })) as { revisions: Array<{ revisionNumber: number; body: string; title: string | null; changeSummary: string | null }> };
+    expect(revisionsAfterUpdate.revisions).toHaveLength(2);
+    const rev2 = revisionsAfterUpdate.revisions.find((r) => r.revisionNumber === 2);
+    const rev1 = revisionsAfterUpdate.revisions.find((r) => r.revisionNumber === 1);
+    expect(rev2?.body).toBe("TRUSTED_CTO_REVISION_2");
+    expect(rev1?.body).toBe(LOW_TRUST_QUARANTINED_BODY);
+    expect(rev1?.body).not.toContain("RAW_LOW_TRUST_MARKER_DOC");
+    expect(rev1?.title).toBeNull();
+    expect(rev1?.changeSummary).toBeNull();
+
+    // Restoring the low-trust revision 1 into the trusted document must re-apply quarantined sourceTrust.
+    const restored = await documentService(db).restoreIssueDocumentRevision({
+      issueId: issue!.id,
+      key: "pilot-report",
+      revisionId: readDoc.document.latestRevisionId,
+      createdByAgentId: lowTrustAgent.id,
+      createdByRunId: lowTrustRun!.id,
+    });
+    expect(restored.document.sourceTrust).toMatchObject({
+      preset: LOW_TRUST_REVIEW_PRESET,
+      disposition: "quarantined",
+      sourceIssueId: issue!.id,
+    });
+
+    // Accepted plan markdown in get_task_context must also be redacted when authored by a low-trust agent.
+    await db
+      .update(issues)
+      .set({ assigneeAgentId: lowTrustAgent.id, executionRunId: lowTrustRun!.id })
+      .where(eq(issues.id, issue!.id));
+    const planWrite = (await lowTrustAuthority.execute({
+      callId: "call-plan-1",
+      tool: "write_document",
+      arguments: {
+        key: "plan",
+        title: "Low-Trust Plan",
+        body: "RAW_LOW_TRUST_PLAN_MARKDOWN",
+        idempotencyKey: `plan-${randomUUID()}`,
+      },
+    })) as { document: { latestRevisionId: string } };
+    await db
+      .update(heartbeatRuns)
+      .set({
+        contextSnapshot: {
+          issueId: issue!.id,
+          planReviewInteraction: {
+            acceptedTargetRevision: { revisionId: planWrite.document.latestRevisionId },
+          },
+        },
+      })
+      .where(eq(heartbeatRuns.id, ctoRun!.id));
+    await db
+      .update(issues)
+      .set({ assigneeAgentId: ctoAgent.id, executionRunId: ctoRun!.id })
+      .where(eq(issues.id, issue!.id));
+
+    const taskContext = (await ctoAuthority.execute({
+      callId: "call-context-1",
+      tool: "get_task_context",
+      arguments: {},
+    })) as { acceptedPlan: { markdown: string } | null };
+    expect(taskContext.acceptedPlan?.markdown).toBe(LOW_TRUST_QUARANTINED_BODY);
+    expect(taskContext.acceptedPlan?.markdown).not.toContain("RAW_LOW_TRUST_PLAN_MARKDOWN");
+  });
+
+  it("does not treat an unknown or agent-mismatched reader run as a positively established low-trust reader", async () => {
+    const company = await createCompany();
+    const actorAgent = await createAgent(company.id);
+    const otherAgent = await createAgent(company.id);
+    const [issue] = await db
+      .insert(issues)
+      .values({
+        companyId: company.id,
+        title: "Unverified reader run",
+        status: "in_progress",
+        priority: "high",
+        assigneeAgentId: actorAgent.id,
+      })
+      .returning();
+    const [otherRun] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId: company.id,
+        agentId: otherAgent.id,
+        status: "running",
+        contextSnapshot: { issueId: issue!.id },
+      })
+      .returning();
+
+    const unknownRunResult = await isPositivelyLowTrustReaderForIssue({
+      db,
+      issue: { id: issue!.id, companyId: company.id, projectId: null, executionPolicy: null },
+      actor: { actorType: "agent", actorId: actorAgent.id, agentId: actorAgent.id, runId: randomUUID() },
+    });
+    expect(unknownRunResult).toBe(false);
+
+    const mismatchedRunResult = await isPositivelyLowTrustReaderForIssue({
+      db,
+      issue: { id: issue!.id, companyId: company.id, projectId: null, executionPolicy: null },
+      actor: { actorType: "agent", actorId: actorAgent.id, agentId: actorAgent.id, runId: otherRun!.id },
+    });
+    expect(mismatchedRunResult).toBe(false);
+  });
+
+  it("normalizes stale createdByRunId on standard-trust document upserts without false quarantine", async () => {
+    const company = await createCompany();
+    const standardAgent = await createAgent(company.id);
+    const [issue] = await db
+      .insert(issues)
+      .values({
+        companyId: company.id,
+        title: "Stale run id document write",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: standardAgent.id,
+      })
+      .returning();
+
+    const result = await documentService(db).upsertIssueDocument({
+      issueId: issue!.id,
+      key: "notes",
+      title: "Standard Notes",
+      format: "markdown",
+      body: "Standard-trust document body.",
+      createdByAgentId: standardAgent.id,
+      createdByRunId: randomUUID(),
+    });
+
+    expect(result.document.sourceTrust).toBeNull();
   });
 });
