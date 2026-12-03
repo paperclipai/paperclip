@@ -4306,6 +4306,35 @@ it("recovers provider readiness from an already-committed journal without replay
   ).toEqual(persistedReady);
 });
 
+it("preserves a model refusal through the native hello turn and confirms cleanup", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runnerd-model-access-probe-"));
+  const command = join(root, "provider.cjs");
+  const cleanup = vi.fn(async () => {});
+  await writeFile(command, `
+    const { spawn } = require('node:child_process');
+    const child = spawn(${JSON.stringify(fakeCodex)}, ${JSON.stringify(fakeCodexArgs(root, "--fail-turn-immediately"))}, { stdio: ['pipe', 'pipe', 'pipe'] });
+    process.stdin.pipe(child.stdin);
+    child.stderr.pipe(process.stderr);
+    require('node:readline').createInterface({ input: child.stdout }).on('line', line => {
+      const event = JSON.parse(line);
+      if (event.params?.turn?.status === 'failed') event.params.turn.error = {
+        message: JSON.stringify({ error: { code: 'model_not_found', message: 'Fixture model is unavailable to this account' } })
+      };
+      process.stdout.write(JSON.stringify(event) + String.fromCharCode(10));
+    });
+    process.on('SIGTERM', () => child.kill('SIGTERM'));
+    child.on('exit', code => process.exit(code ?? 1));
+  `);
+  try {
+    await expect(probeNativeRunnerEnvironment({ runtimeDirectory: root, provider: "codex", model: "gpt-test",
+      environment: { PATH: process.env.PATH, OPENAI_API_KEY: "inert-probe-key" }, timeoutMs: 10_000,
+      transportOptions: { runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: process.execPath,
+        codexArgs: [command], sourceCodexHome: "" }, onCleanupConfirmed: cleanup,
+    })).rejects.toMatchObject({ providerFailure: { category: "model_unavailable", providerCode: "model_not_found" } });
+    expect(cleanup).toHaveBeenCalledOnce();
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 it("keeps the Copilot authentication launch requirements free of Codex search policy", async () => {
   const root = await mkdtemp(join(tmpdir(), "runnerd-copilot-probe-policy-"));
   let captured: RunnerProviderLaunchRequirements | undefined;

@@ -4,6 +4,7 @@ import {
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
   DEFAULT_ONBOARDING_VARIANT,
+  FAST_RESPONSE_DEFAULT_MODEL,
   FREE_INFERENCE_ONBOARDING_VARIANT,
   isFreeInferenceOnboardingVariant,
   normalizeOnboardingVariant,
@@ -366,6 +367,11 @@ export function createCloudTrialKeyStore(opts: CloudTrialKeyStoreOptions = {}) {
     return resolveCloudTrialModel(env.PAPERCLIP_CLOUD_TRIAL_MODEL);
   }
 
+  function configuredFastResponseModel(): string {
+    const raw = env.PAPERCLIP_CLOUD_TRIAL_FAST_RESPONSE_MODEL?.trim();
+    return raw ? stripOpenRouterPrefix(raw) : FAST_RESPONSE_DEFAULT_MODEL;
+  }
+
   function configuredMigrationTargets(): CloudTrialMigrationTargetOverrides {
     return parseCloudTrialMigrationTargetsEnv(env.PAPERCLIP_CLOUD_TRIAL_MIGRATION_TARGETS);
   }
@@ -633,9 +639,11 @@ export function createCloudTrialKeyStore(opts: CloudTrialKeyStoreOptions = {}) {
     },
     upstreamBaseUrl,
     configuredDefaultModel,
+    configuredFastResponseModel,
     configuredMigrationTargets,
     fetchKeyFromCloudOrLocal,
     fetchOnboardingConfig,
+    fallbackOnboardingConfig,
     getCachedOnboardingConfig: () => cachedOnboardingConfig,
     getHeldIssues,
     holdIssue,

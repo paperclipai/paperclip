@@ -16,6 +16,7 @@ import {
 } from "./cloud-trial-migration.js";
 import {
   createCloudTrialProxy,
+  type PreparedCloudTrialFastResponse,
   type PreparedCloudTrialRuntime,
 } from "./cloud-trial-proxy.js";
 import {
@@ -37,6 +38,7 @@ export {
   isCloudTrialGateError,
   isCloudTrialWorkGateExecutableStatus,
   isCloudTrialWorkGateExemptOriginKind,
+  type PreparedCloudTrialFastResponse,
   type PreparedCloudTrialRuntime,
 };
 
@@ -56,6 +58,9 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
 
   return {
     prepareCloudTrialRuntime: proxy.prepareCloudTrialRuntime,
+    isCloudTrialFastResponseEligible: proxy.isCloudTrialFastResponseEligible,
+    prepareCloudTrialFastResponse: proxy.prepareCloudTrialFastResponse,
+    getFastResponseModel: proxy.getFastResponseModel,
     proxyOpenRouterRequest: proxy.proxyOpenRouterRequest,
     resolveOnboardingConfig: (db: Db, options: { forceRefresh?: boolean } = {}) =>
       resolveEffectiveOnboardingConfig(db, keyStore, options),

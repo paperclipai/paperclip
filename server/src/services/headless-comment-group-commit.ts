@@ -273,6 +273,10 @@ async function runCoalescedCommentsBatch(
               commentId,
               identifier,
               internal: item.internal,
+              source: "headless",
+              ...(item.actor.actorProfile
+                ? { actorProfile: item.actor.actorProfile }
+                : {}),
             },
           };
         },

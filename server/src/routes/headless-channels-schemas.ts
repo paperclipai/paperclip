@@ -843,6 +843,8 @@ export function headlessChannelsSchemasRoutes(
               commentId: inserted!.id,
               identifier,
               internal: Boolean(b.internal),
+              source: "headless",
+              ...(actor.actorProfile ? { actorProfile: actor.actorProfile } : {}),
             },
           },
           publications,

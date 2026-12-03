@@ -93,6 +93,8 @@ import { toolsApi } from "@/api/tools";
 import { agentsApi } from "@/api/agents";
 import { appCopyFor, credentialFieldLabel } from "@/lib/app-gallery-copy";
 import { JsonSchemaForm, validateJsonSchemaForm, type JsonSchemaNode } from "@/components/JsonSchemaForm";
+import { credentialAccessBadges } from "./credential-access-badges";
+import { Avatar, AvatarFallback, AvatarGroup, AvatarGroupCount } from "@/components/ui/avatar";
 import { AgentMultiSelect, type AgentMultiSelectOption } from "@/components/AgentMultiSelect";
 import { describeError, errorStatus } from "@/api/errors";
 import { InlineBanner } from "@/components/InlineBanner";
@@ -4333,6 +4335,7 @@ export function AccessStepContent({
   hideFooter = false,
   /** Embedded: drop the page-level width cap so it fits its container. */
   bare = false,
+  flat = false,
   onBack,
   onContinue,
 }: {
@@ -4364,6 +4367,7 @@ export function AccessStepContent({
   pending?: boolean;
   hideFooter?: boolean;
   bare?: boolean;
+  flat?: boolean;
   onBack: () => void;
   onContinue: () => void;
 }) {
@@ -4414,9 +4418,9 @@ export function AccessStepContent({
 
   return (
     <div className={bare ? "" : "mx-auto max-w-2xl"}>
-      <div className="overflow-hidden rounded-xl border border-border bg-background">
+      <div className={flat ? undefined : "overflow-hidden rounded-xl border border-border bg-background"}>
         <div className="divide-y divide-border">
-          <section className="p-6">
+          <section className={flat ? "py-4" : "p-6"}>
             <h2 className="text-sm font-semibold text-foreground">{identityHeading}</h2>
             {githubIdentity && grantKind === "agent" ? (
               <p className="mt-2 text-sm text-muted-foreground">This agent uses this GitHub account for everyone’s work, instead of the person giving instructions.</p>
@@ -4510,7 +4514,7 @@ export function AccessStepContent({
             )}
           </section>
 
-          <section className="p-6">
+          <section className={flat ? "py-4" : "p-6"}>
             <h2 className="text-sm font-semibold text-foreground">{agentAccessHeading}</h2>
             {preserveAgentAccess ? (
               <div className="mt-4 flex items-start gap-3 rounded-md border border-border bg-muted/40 p-4">
@@ -4655,6 +4659,7 @@ export function ConnectionAccessDefaults({
   sentence,
   notice,
   extra,
+  flat = false,
   forceOpen = false,
   disabled = false,
   ...accessProps
@@ -4681,17 +4686,41 @@ export function ConnectionAccessDefaults({
 }) {
   const [open, setOpen] = useState(false);
   const expanded = open || forceOpen;
+  const { installChoice, installAgentIds } = accessProps;
+  const { visible, remaining } = useMemo(
+    () => credentialAccessBadges(flat ? agents ?? [] : [], installAgentIds, installChoice === "all"),
+    [flat, agents, installAgentIds, installChoice],
+  );
+  const ownerLabel = accessProps.grantKind === "organization" ? "Organization" : "You";
+
   return (
-    <Collapsible open={expanded} onOpenChange={setOpen} className="mt-6 rounded-lg border border-border bg-muted/30 px-4 py-3">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <p className="text-sm text-muted-foreground">{sentence}</p>
+    <Collapsible open={expanded} onOpenChange={setOpen} className={flat ? "w-full" : "mt-6 rounded-lg border border-border bg-muted/30 px-4 py-3"}>
+      <div className={cn("flex flex-wrap justify-between gap-x-3 gap-y-1", flat ? "items-center" : "items-baseline")}>
+        <div className="grid gap-2">
+          <p className={cn("text-muted-foreground", flat ? "text-xs" : "text-sm")}>{sentence}</p>
+          {flat && <AvatarGroup aria-label="Credential access">
+            <Avatar title={ownerLabel} aria-label={ownerLabel} role="img">
+              <AvatarFallback className="bg-linear-to-b from-accent to-secondary text-foreground">
+                {accessProps.grantKind === "organization" ? <UsersRound className="size-4" /> : <UserRound className="size-4" />}
+              </AvatarFallback>
+            </Avatar>
+            {visible.map((agent, index) => (
+              <Avatar key={agent.id} title={agent.name} aria-label={agent.name} role="img">
+                <AvatarFallback className={cn("bg-linear-to-b from-background/60 text-foreground", [
+                  "bg-(--status-task-icon-done)/50", "bg-(--status-task-icon-todo)/50", "bg-(--status-task-icon-in_review)/50", "bg-(--status-task-icon-in_progress)/50",
+                ][index])}>{Array.from(agent.name.trim())[0]?.toLocaleUpperCase()}</AvatarFallback>
+              </Avatar>
+            ))}
+            {remaining > 0 && <AvatarGroupCount aria-label={`${remaining} more agents`}>+{remaining}</AvatarGroupCount>}
+          </AvatarGroup>}
+        </div>
         <CollapsibleTrigger asChild><Button
           type="button"
           variant="link"
           className="h-auto p-0 text-xs font-semibold underline underline-offset-2"
           disabled={disabled}
         >
-          Change
+          {expanded && !forceOpen ? "Done" : "Change"}
         </Button></CollapsibleTrigger>
       </div>
       {(notice ?? []).map((reason) => (
@@ -4701,8 +4730,8 @@ export function ConnectionAccessDefaults({
         <div className="mt-3 space-y-6">
           {extra}
           {agents
-            ? <AccessStepContent {...accessProps} agents={agents} bare hideFooter submitLabel="" onBack={() => {}} onContinue={() => {}} />
-            : <AccessStep {...accessProps} companyId={companyId} bare hideFooter submitLabel="" onBack={() => {}} onContinue={() => {}} />}
+            ? <AccessStepContent flat={flat} {...accessProps} agents={agents} bare hideFooter submitLabel="" onBack={() => {}} onContinue={() => {}} />
+            : <AccessStep flat={flat} {...accessProps} companyId={companyId} bare hideFooter submitLabel="" onBack={() => {}} onContinue={() => {}} />}
         </div>
       </CollapsibleContent>
     </Collapsible>
