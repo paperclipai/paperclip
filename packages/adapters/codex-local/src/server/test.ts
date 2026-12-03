@@ -343,11 +343,7 @@ export async function testEnvironment(
     if (typeof value === "string") env[key] = value;
   }
   const codexAcpProbe = config.codexAcpProbe === true;
-  const envCodexPath = isNonEmpty(env.CODEX_PATH)
-    ? env.CODEX_PATH.trim()
-    : !targetIsRemote && !Object.hasOwn(env, "CODEX_PATH") && isNonEmpty(process.env.CODEX_PATH)
-    ? process.env.CODEX_PATH.trim()
-    : null;
+  const envCodexPath = isNonEmpty(env.CODEX_PATH) ? env.CODEX_PATH.trim() : null;
   const bundledAcpCodex = codexAcpProbe && !targetIsRemote && !envCodexPath
     ? resolveCodexAcpBundledCliPath()
     : null;
