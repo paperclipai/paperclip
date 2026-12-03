@@ -420,7 +420,7 @@ describe("session replay", () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "http://127.0.0.1:41234/?state=bad&code=abc");
       input!.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit redirect URL") as HTMLButtonElement;
+    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit") as HTMLButtonElement;
     await act(async () => { submitButton.click(); });
     await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("does not match"));
     expect(submitCode).toHaveBeenCalledWith("http://127.0.0.1:41234/?state=bad&code=abc");
@@ -432,13 +432,13 @@ describe("session replay", () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(retryInput, "http://127.0.0.1:41234/?state=good&code=xyz");
       retryInput!.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    const retrySubmit = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit redirect URL") as HTMLButtonElement;
+    const retrySubmit = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit") as HTMLButtonElement;
     await act(async () => { retrySubmit.click(); });
     await vi.waitFor(() => expect(container.textContent).toContain("Finishing sign-in"));
     expect(submitCode).toHaveBeenCalledWith("http://127.0.0.1:41234/?state=good&code=xyz");
   });
 
-  it("prompts for an authorization code with a Submit code button for antigravity.google/oauth-callback", async () => {
+  it("prompts for an authorization code with a Submit button for antigravity.google/oauth-callback", async () => {
     const submitCode = vi.fn().mockResolvedValueOnce(undefined);
     const container = await render(
       <LocalProviderLoginInstructions
@@ -459,7 +459,7 @@ describe("session replay", () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "4/0code-value");
       input!.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit code") as HTMLButtonElement | undefined;
+    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit") as HTMLButtonElement | undefined;
     expect(submitButton).toBeDefined();
     await act(async () => { submitButton!.click(); });
     expect(submitCode).toHaveBeenCalledWith("4/0code-value");
