@@ -5,8 +5,10 @@ import {
   allowlistedOAuthProviderError,
   oauthCallbackErrorMessage,
   oauthFailureMessage,
+  oauthStartFailureMessage,
   readConnectionIntentOAuthFailureCode,
   readConnectionIntentOAuthProviderError,
+  readOAuthApiErrorDetails,
 } from "./oauthFailureMessages";
 export {
   oauthCallbackErrorMessage,
@@ -87,13 +89,14 @@ import { useToast } from "@/context/ToastContext";
 import { useChatConnectorsEnabled, chatProviderVisible } from "@/hooks/useChatConnectorsEnabled";
 import { queryKeys } from "@/lib/queryKeys";
 import { RadioCardGroup } from "@/components/ui/radio-card";
-import { ApiError } from "@/api/client";
 import { toolsApi } from "@/api/tools";
 import { agentsApi } from "@/api/agents";
 import { appCopyFor, credentialFieldLabel } from "@/lib/app-gallery-copy";
 import { JsonSchemaForm, validateJsonSchemaForm, type JsonSchemaNode } from "@/components/JsonSchemaForm";
+import { credentialAccessBadges } from "./credential-access-badges";
+import { Avatar, AvatarFallback, AvatarGroup, AvatarGroupCount } from "@/components/ui/avatar";
 import { AgentMultiSelect, type AgentMultiSelectOption } from "@/components/AgentMultiSelect";
-import { describeError } from "@/api/errors";
+import { describeError, errorStatus } from "@/api/errors";
 import { InlineBanner } from "@/components/InlineBanner";
 import { useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -125,12 +128,17 @@ import {
   endpointHost,
   genericConnectGuidance,
   genericConnectPayload,
+  genericGuidanceFormPatch,
   newCustomHeaderRow,
   oauthCallbackUrlForBrowser,
   type CustomHeaderRow,
   type GenericConnectGuidance,
   type GenericMcpAuthMode,
 } from "@/pages/apps/generic-mcp-connect";
+import {
+  grantKindFromConnection,
+  useGenericDraftResume,
+} from "./useGenericDraftResume";
 import { autoExtendNotice, INSTALL_ALL_WARNING, installInfoNotice, installPayload } from "@/lib/tool-installs";
 
 type Step = "gallery" | "key" | "success";
@@ -822,6 +830,7 @@ function StandardConnectionSetupFlow({
   // A draft that sign-in already created, to be resumed with an operator's own
   // OAuth client when automatic registration was refused.
   const customerClientResumeRef = useRef<string | null>(null);
+  const genericDraftResume = useGenericDraftResume({ reconnectConnectionId });
   const hydratedResumeConnectionIdRef = useRef<string | null>(null);
   const [hydratedResumeConnectionId, setHydratedResumeConnectionId] = useState<string | null>(null);
   // Finishing a resumed unauthenticated/API-key draft activates that exact row.
@@ -864,11 +873,12 @@ function StandardConnectionSetupFlow({
       setCancellingSignIn(false);
     }
     firstSignInDraftRef.current = null;
+    genericDraftResume.clear(connectionId);
     setConnectResult((current) => current?.connectionId === connectionId ? null : current);
     void queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.tools.applications(selectedCompanyId) });
     return true;
-  }, [pushToast, queryClient, selectedCompanyId]);
+  }, [genericDraftResume, pushToast, queryClient, selectedCompanyId]);
   useEffect(() => {
     if (pendingOAuthLookupRef.current && pendingOAuthLookupRef.current.scope !== oauthLookupScope) {
       cancelOAuthLookup();
@@ -1487,6 +1497,15 @@ function StandardConnectionSetupFlow({
     : null;
   const instructionsValid = !instructionValue || Boolean(instructionValue.text.trim());
 
+  const applyGenericConnectGuidance = useCallback((guidance: GenericConnectGuidance) => {
+    const patch = genericGuidanceFormPatch(guidance);
+    setLinkGuidance(patch.guidance);
+    setGenericOAuthPending(patch.genericOAuthPending);
+    if (patch.authMode !== undefined) setLinkAuthMode(patch.authMode);
+    if (patch.needsKey !== undefined) setLinkNeedsKey(patch.needsKey);
+    if (patch.advancedOpen !== undefined) setLinkAdvancedOpen(patch.advancedOpen);
+  }, []);
+
   const oauthStartMutation = useMutation({
     // Retry/reconnect reads identity from the durable connection. Provider is
     // not identity: an organization Notion connection must stay organization-
@@ -1517,20 +1536,31 @@ function StandardConnectionSetupFlow({
       });
     },
     onSuccess: (start) => void prepareAndOpenOAuth(start),
-    onError: (error) => {
+    onError: (error, connection) => {
       oauthPopupRef.current?.close();
       oauthPopupRef.current = null;
-      const details = error instanceof ApiError && error.body && typeof error.body === "object"
-        ? (error.body as { details?: { code?: unknown } }).details
-        : null;
-      setOAuthPhase("error");
       workspaceSelectionRef.current = null;
+      if (!entry && linkUrl) {
+        const { code, providerError, upstreamStatus, connectionId } = readOAuthApiErrorDetails(error);
+        const draftConnectionId = connectionId ?? (connection.status === "draft" ? connection.id : null);
+        genericDraftResume.remember(draftConnectionId, {
+          linkUrl,
+          companyId: selectedCompanyId,
+          grantKind: grantKindFromConnection(connection),
+          subjectAgentId: configuredAgentIdentity(connection) ?? ([...installAgentIds][0] ?? null),
+        });
+        const guidance = genericConnectGuidance(code, describeError(error).body, { providerError, upstreamStatus });
+        if (guidance.focus === "oauth_client") {
+          applyGenericConnectGuidance(guidance);
+          setOAuthPhase("entry");
+          setOAuthError(null);
+          onPhaseChange?.("needs_retry");
+          return;
+        }
+      }
+      setOAuthPhase("error");
       onPhaseChange?.("needs_retry");
-      setOAuthError(
-        details?.code === "invalid_grant"
-          ? "Your authorization expired or was revoked. Reconnect to continue."
-          : describeError(error).body,
-      );
+      setOAuthError(oauthStartFailureMessage(error, describeError(error).body));
     },
   });
   const mutateOAuthStart = oauthStartMutation.mutate;
@@ -1569,6 +1599,7 @@ function StandardConnectionSetupFlow({
   };
 
   const effectiveGrantKind = fixedGrantKind ?? grantKind;
+  const effectiveSubjectAgentId = effectiveGrantKind === "agent" ? ([...installAgentIds][0] ?? null) : null;
   // A dedicated agent identity is never "all agents": keep the picker on so
   // the connect request can name its one agent.
   useEffect(() => {
@@ -1577,6 +1608,7 @@ function StandardConnectionSetupFlow({
   // A connected result (from the link probe or machine sign-in) goes straight to
   // review with every discovered action enabled by default.
   function acceptConnectedResult(result: ConnectToolAppResult) {
+    genericDraftResume.clear();
     setLinkGuidance(null);
     setConnectResult(result);
     const defaults: Record<string, boolean> = {};
@@ -1661,9 +1693,21 @@ function StandardConnectionSetupFlow({
           genericPayload.name ?? defaultGenericMcpName(linkUrl) ?? "Custom app",
           effectiveGrantKind,
         );
+        const genericResumeId = genericDraftResume.resolve({
+          resumeConnectionId,
+          reconnectConnectionId,
+          linkUrl,
+          companyId: selectedCompanyId,
+          grantKind: effectiveGrantKind,
+          subjectAgentId: effectiveSubjectAgentId,
+        });
         result = await toolsApi.connectApp(selectedCompanyId!, {
           ...genericPayload,
-          ...(reconnectConnectionId ? { reconnectConnectionId } : {}),
+          ...(genericResumeId
+            ? { resumeConnectionId: genericResumeId }
+            : reconnectConnectionId
+              ? { reconnectConnectionId }
+              : {}),
           // Zapier issues a credential-bearing URL, so its branded setup keeps
           // the compact pasted-URL step. It is still a curated app, though: the
           // gallery identity must reach the server or Browse can only see a
@@ -1700,13 +1744,21 @@ function StandardConnectionSetupFlow({
         if (result.auth.manualClientRequired) {
           oauthPopupRef.current?.close();
           oauthPopupRef.current = null;
+          if (!entry && linkUrl && result.connection.status === "draft") {
+            genericDraftResume.remember(result.connectionId, {
+              linkUrl,
+              companyId: selectedCompanyId,
+              grantKind: grantKindFromConnection(result.connection),
+              subjectAgentId: configuredAgentIdentity(result.connection) ?? effectiveSubjectAgentId,
+            });
+          }
           const guidance = genericConnectGuidance("oauth_manual_client_required", null);
-          setLinkGuidance(result.auth.manualClientReason ? { ...guidance, body: result.auth.manualClientReason } : guidance);
-          setLinkAuthMode("oauth");
-          setLinkAdvancedOpen(true);
-          setGenericOAuthPending(false);
+          applyGenericConnectGuidance(
+            result.auth.manualClientReason ? { ...guidance, body: result.auth.manualClientReason } : guidance,
+          );
           return;
         }
+        genericDraftResume.clear();
         setOAuthPhase("starting");
         setGenericOAuthPending(!entry);
         const startUrl = result.auth.startUrl?.trim();
@@ -1726,34 +1778,30 @@ function StandardConnectionSetupFlow({
       oauthPopupRef.current?.close();
       oauthPopupRef.current = null;
       if (awsRoleSetup.acceptError(error)) return;
-      const details = error instanceof ApiError && error.body && typeof error.body === "object"
-        ? (error.body as { details?: { code?: unknown } }).details
-        : null;
       if (entry?.slug === "google-workspace") workspaceSelectionRef.current = null;
       if (automaticOAuthEntry) {
         setOAuthPhase("error");
         onPhaseChange?.("needs_retry");
-        setOAuthError(
-          details?.code === "invalid_grant"
-            ? "Your authorization expired or was revoked. Reconnect to continue."
-            : describeError(error).body,
-        );
+        setOAuthError(oauthStartFailureMessage(error, describeError(error).body));
         return;
       }
       // The generic URL path explains the specific corrective action inline,
       // beside the fields the operator has to change. A toast can't do that, and
       // for a pasted address "check your key" is usually the wrong advice.
       if (!entry && linkUrl) {
-        const code = typeof details?.code === "string" ? details.code : null;
-        const guidance = genericConnectGuidance(code, describeError(error).body);
-        setLinkGuidance(guidance);
-        setGenericOAuthPending(false);
-        if (guidance.focus === "credentials") {
-          // The probe is the answer to "does it need a key?", so the field
-          // appears now rather than being offered as a guess beforehand.
-          setLinkNeedsKey(true);
-          setLinkAdvancedOpen(true);
+        const { code, providerError, upstreamStatus, connectionId } = readOAuthApiErrorDetails(error);
+        if (errorStatus(error) === 404 || code === "connection_setup_not_incomplete") {
+          genericDraftResume.clear();
+        } else if (connectionId) {
+          genericDraftResume.remember(connectionId, {
+            linkUrl,
+            companyId: selectedCompanyId,
+            grantKind: effectiveGrantKind,
+            subjectAgentId: effectiveSubjectAgentId,
+          });
         }
+        const guidance = genericConnectGuidance(code, describeError(error).body, { providerError, upstreamStatus });
+        applyGenericConnectGuidance(guidance);
         return;
       }
       pushToast({
@@ -3007,6 +3055,7 @@ function StandardConnectionSetupFlow({
           onOAuthClientIdChange={setLinkOAuthClientId}
           oauthClientSecret={linkOAuthClientSecret}
           onOAuthClientSecretChange={setLinkOAuthClientSecret}
+          callbackUrl={callbackUrlForSetup}
           advancedOpen={linkAdvancedOpen}
           onAdvancedOpenChange={setLinkAdvancedOpen}
           guidance={linkGuidance}
@@ -4286,6 +4335,7 @@ export function AccessStepContent({
   hideFooter = false,
   /** Embedded: drop the page-level width cap so it fits its container. */
   bare = false,
+  flat = false,
   onBack,
   onContinue,
 }: {
@@ -4317,6 +4367,7 @@ export function AccessStepContent({
   pending?: boolean;
   hideFooter?: boolean;
   bare?: boolean;
+  flat?: boolean;
   onBack: () => void;
   onContinue: () => void;
 }) {
@@ -4367,9 +4418,9 @@ export function AccessStepContent({
 
   return (
     <div className={bare ? "" : "mx-auto max-w-2xl"}>
-      <div className="overflow-hidden rounded-xl border border-border bg-background">
+      <div className={flat ? undefined : "overflow-hidden rounded-xl border border-border bg-background"}>
         <div className="divide-y divide-border">
-          <section className="p-6">
+          <section className={flat ? "py-4" : "p-6"}>
             <h2 className="text-sm font-semibold text-foreground">{identityHeading}</h2>
             {githubIdentity && grantKind === "agent" ? (
               <p className="mt-2 text-sm text-muted-foreground">This agent uses this GitHub account for everyone’s work, instead of the person giving instructions.</p>
@@ -4463,7 +4514,7 @@ export function AccessStepContent({
             )}
           </section>
 
-          <section className="p-6">
+          <section className={flat ? "py-4" : "p-6"}>
             <h2 className="text-sm font-semibold text-foreground">{agentAccessHeading}</h2>
             {preserveAgentAccess ? (
               <div className="mt-4 flex items-start gap-3 rounded-md border border-border bg-muted/40 p-4">
@@ -4608,6 +4659,7 @@ export function ConnectionAccessDefaults({
   sentence,
   notice,
   extra,
+  flat = false,
   forceOpen = false,
   disabled = false,
   ...accessProps
@@ -4634,17 +4686,41 @@ export function ConnectionAccessDefaults({
 }) {
   const [open, setOpen] = useState(false);
   const expanded = open || forceOpen;
+  const { installChoice, installAgentIds } = accessProps;
+  const { visible, remaining } = useMemo(
+    () => credentialAccessBadges(flat ? agents ?? [] : [], installAgentIds, installChoice === "all"),
+    [flat, agents, installAgentIds, installChoice],
+  );
+  const ownerLabel = accessProps.grantKind === "organization" ? "Organization" : "You";
+
   return (
-    <Collapsible open={expanded} onOpenChange={setOpen} className="mt-6 rounded-lg border border-border bg-muted/30 px-4 py-3">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <p className="text-sm text-muted-foreground">{sentence}</p>
+    <Collapsible open={expanded} onOpenChange={setOpen} className={flat ? "w-full" : "mt-6 rounded-lg border border-border bg-muted/30 px-4 py-3"}>
+      <div className={cn("flex flex-wrap justify-between gap-x-3 gap-y-1", flat ? "items-center" : "items-baseline")}>
+        <div className="grid gap-2">
+          <p className={cn("text-muted-foreground", flat ? "text-xs" : "text-sm")}>{sentence}</p>
+          {flat && <AvatarGroup aria-label="Credential access">
+            <Avatar title={ownerLabel} aria-label={ownerLabel} role="img">
+              <AvatarFallback className="bg-linear-to-b from-accent to-secondary text-foreground">
+                {accessProps.grantKind === "organization" ? <UsersRound className="size-4" /> : <UserRound className="size-4" />}
+              </AvatarFallback>
+            </Avatar>
+            {visible.map((agent, index) => (
+              <Avatar key={agent.id} title={agent.name} aria-label={agent.name} role="img">
+                <AvatarFallback className={cn("bg-linear-to-b from-background/60 text-foreground", [
+                  "bg-(--status-task-icon-done)/50", "bg-(--status-task-icon-todo)/50", "bg-(--status-task-icon-in_review)/50", "bg-(--status-task-icon-in_progress)/50",
+                ][index])}>{Array.from(agent.name.trim())[0]?.toLocaleUpperCase()}</AvatarFallback>
+              </Avatar>
+            ))}
+            {remaining > 0 && <AvatarGroupCount aria-label={`${remaining} more agents`}>+{remaining}</AvatarGroupCount>}
+          </AvatarGroup>}
+        </div>
         <CollapsibleTrigger asChild><Button
           type="button"
           variant="link"
           className="h-auto p-0 text-xs font-semibold underline underline-offset-2"
           disabled={disabled}
         >
-          Change
+          {expanded && !forceOpen ? "Done" : "Change"}
         </Button></CollapsibleTrigger>
       </div>
       {(notice ?? []).map((reason) => (
@@ -4654,8 +4730,8 @@ export function ConnectionAccessDefaults({
         <div className="mt-3 space-y-6">
           {extra}
           {agents
-            ? <AccessStepContent {...accessProps} agents={agents} bare hideFooter submitLabel="" onBack={() => {}} onContinue={() => {}} />
-            : <AccessStep {...accessProps} companyId={companyId} bare hideFooter submitLabel="" onBack={() => {}} onContinue={() => {}} />}
+            ? <AccessStepContent flat={flat} {...accessProps} agents={agents} bare hideFooter submitLabel="" onBack={() => {}} onContinue={() => {}} />
+            : <AccessStep flat={flat} {...accessProps} companyId={companyId} bare hideFooter submitLabel="" onBack={() => {}} onContinue={() => {}} />}
         </div>
       </CollapsibleContent>
     </Collapsible>

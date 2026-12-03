@@ -134,6 +134,9 @@ export interface TaskChatMessageItem {
   authorUserId?: string | null;
   authorAvatarUrl?: string | null;
   isCurrentUser?: boolean;
+  actorProfileAttribution?: import("../CommentStructuredMeta").ResolvedActorProfileAttribution | null;
+  kvLabels?: Record<string, string> | null;
+  schemaBlocks?: readonly import("@paperclipai/shared").SchemaBlock[] | null;
   text: string;
   /** Runner-authored output channel. Legacy adapters leave this unset. */
   channel?: "progress" | "final" | "unknown";

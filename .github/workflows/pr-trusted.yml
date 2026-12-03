@@ -1944,6 +1944,7 @@ jobs:
 
       - name: Run e2e tests
         env:
+          CI_PLAN: ${{ needs.gate.outputs.plan }}
           PAPERCLIP_E2E_SKIP_LLM: "true"
           PAPERCLIP_PLAYWRIGHT_CHANNEL: "chrome"
           PAPERCLIP_E2E_SKIP_UI_BUILD: ${{ steps.e2e_ui_dist.outputs.cache-hit == 'true' && '1' || '' }}
