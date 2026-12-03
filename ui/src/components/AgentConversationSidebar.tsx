@@ -27,6 +27,7 @@ export interface AgentConversationSidebarProps {
   onRetry?: () => void;
   initialSearch?: string;
   onSelect?: (agent: Agent, signal?: AbortSignal) => void | Promise<void>;
+  onOpenOverview?: () => void;
   onBrowse?: () => void;
   onAddChat?: (agent: Agent, signal?: AbortSignal) => void | Promise<void>;
   historyLoading?: boolean;
@@ -42,7 +43,7 @@ const NO_PINNED_AGENTS: readonly string[] = [];
 const contactRowClassName = "agent-pin-row agent-contact-pin-row group/agent-pin relative rounded-md";
 
 /** Searchable navigation for one conversation per agent. */
-export function AgentConversationSidebar({ agents, compact = false, mobileSwitcher = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, onReorderPins }: AgentConversationSidebarProps) {
+export function AgentConversationSidebar({ agents, compact = false, mobileSwitcher = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onOpenOverview, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, onReorderPins }: AgentConversationSidebarProps) {
   const navigate = useNavigate();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [search, setSearch] = useState(initialSearch);
@@ -178,7 +179,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
             <AgentAvatar agent={agent} size={40} />
           </Link>
           <span className="agent-pin-text pointer-events-none relative flex min-w-0 flex-1 flex-col gap-0.5">
-            <Link to={`/agents/${routeRef}/overview`} aria-label={`View overview for ${agent.name}`}
+            <Link to={`/agents/${routeRef}/overview`} onClick={onOpenOverview} aria-label={`View overview for ${agent.name}`}
               className="pointer-events-auto max-w-full self-start truncate text-sm font-medium hover:underline focus-visible:underline">{agent.name}</Link>
             <span className="truncate text-xs text-muted-foreground">{agent.status === "terminated" ? "Terminated" : agent.title ?? agent.role}</span>
           </span>
