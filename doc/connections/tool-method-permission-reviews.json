@@ -3011,6 +3011,26 @@
       "reviewedAt": "2026-11-18",
       "liveProof": "2026-11-18 spike in the Paperclip dev AWS account (doc/plans/2026-11-17-aws-connector-and-minted-credentials.md, Spike findings): a Paperclip-signed connection token assumed its role, another connection's token was denied, the bearer exchange and tools/list passed, and run_script read and wrote. A read-only session read and AWS refused its write. Both access-key paths obtained a bearer. The production connector path itself is not yet live-tested.",
       "keyPermissions": "Use a dedicated IAM user for this connection. It needs AWSMCPSignInOAuthAccessPolicy, sts:GetFederationToken, and the permissions agents should have; Paperclip cannot raise them."
+    },
+    {
+      "app": "efekto",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "efekto",
+        "offline_access"
+      ],
+      "capability": "write",
+      "supportedActions": "Read account status, businesses, pending ads, leads and campaign results; preview ads for a website; approve or reject ads. Spend-affecting writes (publish_ads, resume_campaign, set_daily_budget) and pause_campaign are exposed; the first three require a provider-side two-step confirmation token, and budget raises are capped by the provider (one raise per 24 hours, limited multiple of the current budget, owner or admin only).",
+      "evidence": [
+        "https://efekto.ai/docs/mcp",
+        "https://efekto.ai/.well-known/oauth-protected-resource/api/mcp",
+        "https://efekto.ai/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-03",
+      "liveProof": "not-run: public discovery only (POST initialize returns 401 with WWW-Authenticate and resource_metadata; protected-resource and authorization-server metadata fetched). No DCR, consent, catalog or tool call was run.",
+      "evidenceLimit": "Public metadata and provider documentation only. The protected-resource and authorization-server metadata advertise exactly efekto and offline_access, and the WWW-Authenticate challenge requests both; per-action limits are enforced server-side. Account grant, authenticated catalog, safe read and governed write remain unverified."
     }
   ]
 }

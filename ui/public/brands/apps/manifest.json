@@ -751,6 +751,12 @@
       "provider": "Tailscale",
       "catalogVisible": false,
       "localAsset": "/brands/apps/tailscale.png"
+    },
+    {
+      "slug": "efekto",
+      "provider": "Efekto",
+      "catalogVisible": false,
+      "localAsset": "/brands/apps/efekto.png"
     }
   ]
 }
