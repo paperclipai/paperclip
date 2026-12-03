@@ -58,6 +58,7 @@ import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
+import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import { createdFromIssueCondition } from "./issue-creation-origin.js";
 import { loadRunBoundIssue } from "./issue-creation-source.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
@@ -13997,13 +13998,23 @@ export function issueService(db: Db) {
       // The query below locks human comments on caller-owned transactions too,
       // sharing the fence with both question creation and Slack settlement.
       const issueQuery = dbOrTx
-        .select({ companyId: issues.companyId, conversationAgentId: issues.conversationAgentId })
+        .select({
+          companyId: issues.companyId,
+          projectId: issues.projectId,
+          executionPolicy: issues.executionPolicy,
+          conversationAgentId: issues.conversationAgentId,
+        })
         .from(issues)
         .where(eq(issues.id, issueId));
       // Caller-owned transactions (including chat and review comments) must
       // serialize with question creation before inserting the human comment.
       const issue = await (actor.userId || (actor.runId && dbOrTx !== db) ? issueQuery.for("update") : issueQuery)
-        .then((rows: Array<{ companyId: string; conversationAgentId: string | null }>) => rows[0] ?? null);
+        .then((rows: Array<{
+          companyId: string;
+          projectId: string | null;
+          executionPolicy: unknown;
+          conversationAgentId: string | null;
+        }>) => rows[0] ?? null);
 
       if (!issue) throw notFound("Issue not found");
 
@@ -14297,6 +14308,26 @@ export function issueService(db: Db) {
       }
       const insertedNewComment = !comment;
       if (!comment) {
+        const resolvedSourceTrust =
+          options?.sourceTrust !== undefined
+            ? options.sourceTrust
+            : actor.agentId
+              ? await resolveActorSourceTrustForIssue({
+                  db: dbOrTx,
+                  issue: {
+                    id: issueId,
+                    companyId: issue.companyId,
+                    projectId: issue.projectId,
+                    executionPolicy: issue.executionPolicy,
+                  },
+                  actor: {
+                    actorType: "agent",
+                    actorId: actor.agentId,
+                    agentId: actor.agentId,
+                    runId: createdByRunId,
+                  },
+                })
+              : null;
         [comment] = await measureRunPhase("response.write", () => insertIssueComment(dbOrTx, {
           companyId: issue.companyId,
           issueId,
@@ -14311,7 +14342,7 @@ export function issueService(db: Db) {
           metadata,
           ...(options?.kvLabels !== undefined ? { kvLabels: options.kvLabels } : {}),
           ...(options?.schemaBlocks !== undefined ? { schemaBlocks: options.schemaBlocks } : {}),
-          sourceTrust: options?.sourceTrust ?? null,
+          sourceTrust: resolvedSourceTrust ?? null,
           createdAt: validCreatedAt ?? currentInsertTimestamp!,
           ...(currentInsertTimestamp
             ? { updatedAt: currentInsertTimestamp }

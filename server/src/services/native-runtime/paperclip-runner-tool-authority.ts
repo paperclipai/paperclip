@@ -46,7 +46,7 @@ import { assertAssignableAgent } from "../agent-assignability.js";
 import { approvalReadSqlCondition, canActorReadApproval, authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { normalizeIssueExecutionPolicy, redactIssueMonitorExternalRef } from "../issue-execution-policy.js";
-import { buildLowTrustSourceTrust, isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY, resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
+import { buildLowTrustSourceTrust, isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY, redactQuarantinedBodyForHigherTrust, resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { handoffPlanContext } from "./handoff-plan-context.js";
 import { callCreateSkillTool, callUpdateSkillDetailsTool, callUpdateSkillTool } from "../skill-tools.js";
 import { callProjectTool } from "../project-tools.js";
@@ -2115,8 +2115,8 @@ export class PaperclipRunnerToolAuthority {
           this.binding.companyId,
           { explicitBlocks: input.schemaBlocks, body },
         );
-        const sourceTrust = this.binding.museRuntime ? await resolveActorSourceTrustForIssue({ db: tx, issue: context.issue,
-          actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId, runId: this.binding.runId } }) : undefined;
+        const sourceTrust = await resolveActorSourceTrustForIssue({ db: tx, issue: context.issue,
+          actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId, runId: this.binding.runId } });
         const comment = await issueService(tx).addComment(
           this.binding.issueId,
           body,
@@ -2170,8 +2170,8 @@ export class PaperclipRunnerToolAuthority {
       if (recovering && !nativeToolAllowedInMode("write_document", context.issue.workMode)) {
         throw new Error("paperclip_runner_tool_mode_denied");
       }
-      const sourceTrust = this.binding.museRuntime ? await resolveActorSourceTrustForIssue({ db: tx, issue: context.issue,
-        actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId, runId: this.binding.runId } }) : undefined;
+      const sourceTrust = await resolveActorSourceTrustForIssue({ db: tx, issue: context.issue,
+        actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId, runId: this.binding.runId } });
       const write = await documentService(tx).upsertIssueDocument({
         issueId: this.binding.issueId,
         key: requiredString(input.key),
@@ -3122,7 +3122,13 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #visibleMuseDocuments(issue: typeof issues.$inferSelect, documents: NativeIssueDocument[]) {
-    if (!this.binding.museRuntime) return documents;
+    if (!this.binding.museRuntime) {
+      if (!documents.some(document => isLowTrustQuarantined(document.sourceTrust))) return documents;
+      const readerSourceTrust = await resolveActorSourceTrustForIssue({ db: this.db, issue,
+        actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId, runId: this.binding.runId } });
+      if (isLowTrustQuarantined(readerSourceTrust)) return documents;
+      return documents.map(document => redactQuarantinedBodyForHigherTrust(document));
+    }
     const visible = await this.#projectMuseDocumentContent(issue, documents.map(document => ({
       id: document.latestRevisionId, documentId: document.id, body: document.body ?? "",
     })), documents);

@@ -11,6 +11,7 @@ import { isUniqueViolation } from "../db-errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import type { ImportIssueDocumentRow } from "./import-write-types.js";
 import { emitPlanCreatedAfterCommit } from "./product-telemetry.js";
+import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 
 // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
 export const ISSUE_DOCUMENT_BATCH_MAX_BYTES = 8 * 1024 * 1024;
@@ -266,8 +267,14 @@ export function documentService(db: Db) {
     }, options: { initialTaskCreation?: boolean } = {}) => {
       const key = normalizeDocumentKey(input.key);
       const issue = await db
-        .select({ id: issues.id, companyId: issues.companyId, createdByUserId: issues.createdByUserId,
-          responsibleUserId: issues.responsibleUserId })
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          projectId: issues.projectId,
+          executionPolicy: issues.executionPolicy,
+          createdByUserId: issues.createdByUserId,
+          responsibleUserId: issues.responsibleUserId,
+        })
         .from(issues)
         .where(eq(issues.id, input.issueId))
         .then((rows) => rows[0] ?? null);
@@ -316,6 +323,27 @@ export function documentService(db: Db) {
             ], lock: true,
           });
 
+          const resolvedSourceTrust =
+            input.sourceTrust !== undefined
+              ? input.sourceTrust
+              : input.createdByAgentId
+                ? await resolveActorSourceTrustForIssue({
+                    db: tx as unknown as Db,
+                    issue: {
+                      id: issue.id,
+                      companyId: issue.companyId,
+                      projectId: issue.projectId,
+                      executionPolicy: issue.executionPolicy,
+                    },
+                    actor: {
+                      actorType: "agent",
+                      actorId: input.createdByAgentId,
+                      agentId: input.createdByAgentId,
+                      runId: input.createdByRunId ?? null,
+                    },
+                  })
+                : null;
+
           if (existing) {
             if (existing.lockedAt) {
               if (input.lockedDocumentStrategy === "create_new_document") {
@@ -342,7 +370,7 @@ export function documentService(db: Db) {
                     lockedAt: null,
                     lockedByAgentId: null,
                     lockedByUserId: null,
-                    sourceTrust: input.sourceTrust ?? null,
+                    sourceTrust: resolvedSourceTrust ?? null,
                     createdAt: now,
                     updatedAt: now,
                   })
@@ -456,7 +484,7 @@ export function documentService(db: Db) {
                 latestRevisionNumber: nextRevisionNumber,
                 updatedByAgentId: input.createdByAgentId ?? null,
                 updatedByUserId: input.createdByUserId ?? null,
-                sourceTrust: input.sourceTrust ?? null,
+                sourceTrust: resolvedSourceTrust ?? null,
                 updatedAt: now,
               })
               .where(eq(documents.id, existing.id));
@@ -481,7 +509,7 @@ export function documentService(db: Db) {
                 lockedAt: existing.lockedAt,
                 lockedByAgentId: existing.lockedByAgentId,
                 lockedByUserId: existing.lockedByUserId,
-                sourceTrust: input.sourceTrust ?? null,
+                sourceTrust: resolvedSourceTrust ?? null,
                 updatedAt: now,
               },
             };
@@ -508,7 +536,7 @@ export function documentService(db: Db) {
               lockedAt: null,
               lockedByAgentId: null,
               lockedByUserId: null,
-              sourceTrust: input.sourceTrust ?? null,
+              sourceTrust: resolvedSourceTrust ?? null,
               createdAt: now,
               updatedAt: now,
             })
