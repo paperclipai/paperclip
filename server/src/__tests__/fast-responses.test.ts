@@ -3,14 +3,17 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   createDb,
   companies,
+  projects,
   agents,
   companyMemberships,
   companyFastResponses,
   costEvents,
+  costAdjustments,
+  activityLog,
   fastResponseRequests,
   connectionGrants,
   connectionGrantMembers,
@@ -33,10 +36,18 @@ import {
   fastResponseReceipt,
   type FastResponseOutcome,
 } from "../services/fast-response-provider.js";
+import { FAST_RESPONSE_DEFAULT_MODEL } from "@paperclipai/shared";
+import {
+  createCloudTrialInferenceController,
+  setDefaultCloudTrialInferenceController,
+} from "../services/cloud-trial-inference.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { settleConversationTurn } from "../services/agent-conversations.js";
 import { buildLowTrustSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
-import { deliverBudgetEnforcement } from "../services/budgets.js";
+import { deliverBudgetEnforcement, flushBudgetEvaluationWork } from "../services/budgets.js";
+import { withAccountingTransaction } from "../services/accounting-transaction.js";
+import { deleteAgentDependencies } from "../services/agent-deletion.js";
+import { billingReconciliationService } from "../services/billing-reconciliation.js";
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined,
   db: ReturnType<typeof createDb>,
   home: string;
@@ -187,6 +198,7 @@ describe("fast response accepted turns", () => {
       const events = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
       expect(events).toHaveLength(1);
       expect(events[0]).toMatchObject({ usageKind: "fast_response", costCents: 2 });
+      await flushBudgetEvaluationWork(db, { companyId: f.companyId });
       const [policy] = await db.select().from(budgetPolicies).where(eq(budgetPolicies.companyId, f.companyId));
       expect(policy.enforcementVersion).toBeGreaterThan(policy.enforcementDeliveredVersion);
       delivery = deliverBudgetEnforcement(db, { cancelWorkForScope }, f.companyId);
@@ -195,6 +207,118 @@ describe("fast response accepted turns", () => {
       release(); await delivery;
       expect((await db.select().from(budgetPolicies).where(eq(budgetPolicies.id, policy.id)))[0].enforcementDeliveredVersion).toBe(policy.enforcementVersion);
     } finally { release(); await pending.catch(() => undefined); await delivery?.catch(() => undefined); }
+  });
+  it.each(["company", "agent", "policy"] as const)("settles while an unrelated %s accounting row is locked", async locked => {
+    const f = await fixture(), request = await f.enqueue();
+    const [policy] = await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
+      windowKind: "calendar_month_utc", amount: 100, notifyEnabled: false }).returning();
+    let providerEntered!: () => void, finishProvider!: () => void, unlock!: () => void, lockedRow!: () => void;
+    const entered = new Promise<void>(resolve => { providerEntered = resolve; });
+    const providerGate = new Promise<void>(resolve => { finishProvider = resolve; });
+    const lockGate = new Promise<void>(resolve => { unlock = resolve; });
+    const acquired = new Promise<void>(resolve => { lockedRow = resolve; });
+    f.provider.mockImplementationOnce(async () => { providerEntered(); await providerGate; return structuredClone(outcome); });
+    const pending = f.service.process(request);
+    await entered;
+    const blocker = db.transaction(async tx => {
+      if (locked === "company") await tx.select().from(companies).where(eq(companies.id, f.companyId)).for("no key update");
+      if (locked === "agent") await tx.select().from(agents).where(eq(agents.id, f.agentId)).for("no key update");
+      if (locked === "policy") await tx.select().from(budgetPolicies).where(eq(budgetPolicies.id, policy.id)).for("no key update");
+      lockedRow(); await lockGate;
+    });
+    let finished = false;
+    void pending.finally(() => { finished = true; }).catch(() => undefined);
+    try {
+      await acquired; finishProvider();
+      await vi.waitFor(() => expect(finished).toBe(true), { timeout: 3000 });
+      expect(await pending).toMatchObject({ status: "succeeded", text: outcome.text });
+      expect((await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId)))[0].state).toBe("settled");
+    } finally { unlock(); finishProvider(); await blocker; await pending.catch(() => undefined); }
+  });
+  it.each(["company", "project"] as const)("denies paid admission when %s manual pause wins its control fence", async scope => {
+    const f = await fixture();
+    const [project] = await db.insert(projects).values({ companyId: f.companyId, name: "Control fence" }).returning();
+    await db.update(issues).set({ projectId: project.id }).where(eq(issues.id, f.issueId));
+    const request = await f.enqueue();
+    let unlock!: () => void, locked!: (pid: number) => void;
+    const gate = new Promise<void>(resolve => { unlock = resolve; });
+    const acquired = new Promise<number>(resolve => { locked = resolve; });
+    const holding = db.transaction(async tx => {
+      if (scope === "company") await tx.select().from(companies).where(eq(companies.id, f.companyId)).for("no key update");
+      else await tx.select().from(projects).where(eq(projects.id, project.id)).for("no key update");
+      const [row] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      locked(row.pid); await gate;
+      if (scope === "company") await tx.update(companies).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(companies.id, f.companyId));
+      else await tx.update(projects).set({ pauseReason: "manual", pausedAt: new Date() }).where(eq(projects.id, project.id));
+    });
+    const pid = await acquired;
+    const pending = f.service.process(request);
+    try {
+      await vi.waitFor(async () => {
+        const [row] = await db.execute<{ count: number }>(sql`select count(*)::int as count from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid))`);
+        expect(row.count).toBeGreaterThan(0);
+      }, { timeout: 3000 });
+      unlock(); await holding;
+      expect(await pending).toMatchObject({ status: "unavailable" });
+      expect(f.provider).not.toHaveBeenCalled();
+      expect(await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId))).toHaveLength(0);
+      expect((await db.select().from(fastResponseRequests).where(eq(fastResponseRequests.id, request.id)))[0].status).toBe("skipped");
+    } finally { unlock(); await holding; await pending.catch(() => undefined); }
+  });
+  it.each([
+    { recoveryFirst: true, priced: true, corrected: false }, { recoveryFirst: false, priced: true, corrected: false },
+    { recoveryFirst: true, priced: false, corrected: false }, { recoveryFirst: false, priced: false, corrected: false },
+    { recoveryFirst: true, priced: true, corrected: true },
+  ])("keeps a real result with recovery first: $recoveryFirst, priced: $priced, corrected: $corrected", async ({ recoveryFirst, priced, corrected }) => {
+    const f = await fixture(), request = await f.enqueue();
+    const realOutcome: FastResponseOutcome = priced ? structuredClone(outcome) : { ...structuredClone(outcome), receipt: {
+      ...outcome.receipt, costCents: null, costStatus: "unpriced", pricingProvenance: { source: "unknown" } } };
+    let finishProvider!: () => void, providerEntered!: () => void;
+    const gate = new Promise<void>(resolve => { finishProvider = resolve; });
+    const entered = new Promise<void>(resolve => { providerEntered = resolve; });
+    f.provider.mockImplementationOnce(async () => { providerEntered(); await gate; return realOutcome; });
+    const pending = f.service.process(request);
+    await entered;
+    await db.update(fastResponseRequests).set({ expiresAt: new Date(Date.now() - 60_000) }).where(eq(fastResponseRequests.id, request.id));
+    let originalHash: string | null = null;
+    try {
+      if (recoveryFirst) {
+        await Promise.all([f.service.sweepPending(), f.service.sweepPending()]);
+        const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+        expect(event.costStatus).toBe("unpriced"); originalHash = event.receiptHash;
+        if (corrected) await billingReconciliationService(db).adjust(f.companyId, event.id, { idempotencyKey: "invoice-before-receipt",
+          expectedCents: "0", correctedCents: "0.005", reason: "Verified invoice before provider completed", pricing: { source: "operator" } }, "alice");
+      }
+      finishProvider();
+      expect(await pending).toMatchObject({ status: "succeeded", text: outcome.text });
+      await f.service.sweepPending();
+      const events = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ costStatus: priced ? "reported" : "unpriced", costCents: corrected ? 0.005 : priced ? 0.001 : 0 });
+      expect(events[0]).toMatchObject({ inputTokens: 80, cachedInputTokens: 0, outputTokens: 16,
+        providerRequestId: outcome.receipt.providerRequestId });
+      const corrections = await db.select().from(costAdjustments).where(eq(costAdjustments.companyId, f.companyId));
+      expect(corrections).toHaveLength(recoveryFirst ? corrected ? 2 : 1 : 0);
+      if (recoveryFirst) {
+        expect(events[0]).toMatchObject({ receiptHash: originalHash, reportedCostCents: "0.0000000",
+          reportedUsageJson: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, providerRequestId: null } });
+        expect(corrections.find(row => row.idempotencyKey.endsWith(":late-receipt") || row.idempotencyKey.endsWith(":late-usage"))?.previousUsageJson)
+          .toMatchObject({ inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, providerRequestId: null });
+        if (priced && !corrected) expect(JSON.parse(corrections[0].pricing.evidence as string)).toMatchObject({ inputTokens: 80, outputTokens: 16 });
+      }
+      if (corrected) {
+        expect(events[0].pricingProvenance).toEqual({ source: "operator" });
+        const observed = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "accounting.late_receipt_observed")));
+        expect(observed).toHaveLength(1);
+        expect(observed[0].details).toMatchObject({ effectiveCostCents: "0.0050000", costCents: "0.0010000", inputTokens: 80, outputTokens: 16 });
+      }
+      expect((await db.select().from(fastResponseRequests).where(eq(fastResponseRequests.id, request.id)))[0]).toMatchObject({
+        status: "succeeded", costEventId: events[0].id, inputTokens: 80, outputTokens: 16 });
+      expect((await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId)))[0].state).toBe(priced ? "settled" : "held");
+      expect(await db.select().from(issueComments).where(and(eq(issueComments.companyId, f.companyId), eq(issueComments.origin, "fast_response"))))
+        .toHaveLength(recoveryFirst ? 0 : 1);
+      expect(f.provider).toHaveBeenCalledOnce();
+    } finally { finishProvider(); await pending.catch(() => undefined); }
   });
   it("does not enqueue or infer while the experimental setting is disabled", async () => {
     const f = await fixture();
@@ -511,6 +635,8 @@ describe("fast response accepted turns", () => {
           .where(eq(budgetReservations.fastResponseRequestId, row.id))
       )[0].state,
     ).toBe("held");
+    await expect(withAccountingTransaction(db, f.companyId, tx => deleteAgentDependencies(tx, f.companyId, f.agentId)))
+      .rejects.toMatchObject({ status: 409, details: { code: "agent_fast_response_accounting_pending" } });
   });
   it("sponsors accepted unlinked senders using only destination-authorized context", async () => {
     const f = await fixture();
@@ -659,5 +785,424 @@ describe("fast response accepted turns", () => {
         .from(issueComments)
         .where(eq(issueComments.companyId, f.companyId)),
     ).toHaveLength(1);
+  });
+
+  it("enables fast responses by default with the Cloud starter inference key and cleanly hands off after connecting a model", async () => {
+    await instanceSettingsService(db).updateExperimental({
+      enableFastResponses: false,
+      enableCloudTrialInference: true,
+    });
+    const starterKey = "sk-or-v1-starter-secret-key-do-not-leak";
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      const target = String(url);
+      if (target.endsWith("/key")) {
+        return new Response(JSON.stringify({ data: { usage: 0.05, limit: 1.0 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const controller = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: starterKey,
+      },
+      fetchImpl: fetchMock,
+    });
+    setDefaultCloudTrialInferenceController(controller);
+    try {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const issueId = randomUUID();
+      await db.insert(companies).values({
+        id: companyId,
+        name: "Starter Trial Fast Response Co",
+        issuePrefix: `ST${++sequence}`,
+      });
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "Chief of Staff",
+        adapterType: "paperclip_runner",
+        runtimeConfig: { cloudTrialInference: true },
+      });
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: "alice",
+        membershipRole: "owner",
+        status: "active",
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Welcome chat",
+        status: "in_progress",
+        originKind: "onboarding_first_task",
+        assigneeAgentId: agentId,
+        issueNumber: 1,
+        identifier: `ST${sequence}-1`,
+      });
+      const [comment] = await db
+        .insert(issueComments)
+        .values({
+          companyId,
+          issueId,
+          authorUserId: "alice",
+          body: "Help me plan our product launch.",
+        })
+        .returning();
+
+      const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
+      const service = fastResponseService(db, { provider });
+
+      // Settings & availability report default starter inference without leaking raw key
+      const settings = await service.settings(companyId);
+      expect(settings).toMatchObject({
+        companyId,
+        enabled: true,
+        connectionId: null,
+        grantId: null,
+        provider: "openrouter",
+        model: FAST_RESPONSE_DEFAULT_MODEL,
+        allowSponsored: false,
+        usingCloudTrialDefault: true,
+      });
+      expect(JSON.stringify(settings)).not.toContain(starterKey);
+      expect(await service.availability(companyId, "alice")).toEqual({ available: true });
+
+      // Enqueue and process even while experimental enableFastResponses is false
+      const source = {
+        companyId,
+        issueId,
+        agentId,
+        responsibleUserId: "alice",
+        sourceCommentId: comment.id,
+        sourceKey: `comment:${comment.id}`,
+        acceptedAt: new Date(),
+      };
+      await db.transaction((tx) => enqueueFastResponse(tx as unknown as typeof db, source));
+      const [request] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.companyId, companyId));
+      expect(request).toBeTruthy();
+
+      const result = await service.process(request!);
+      expect(result.status).toBe("succeeded");
+      expect(provider).toHaveBeenCalledTimes(1);
+      expect(provider.mock.calls[0][0]).toMatchObject({
+        credential: starterKey,
+        model: FAST_RESPONSE_DEFAULT_MODEL,
+        metadata: { provider: "openrouter", method: "api_key" },
+      });
+
+      const receipts = await db
+        .select()
+        .from(issueComments)
+        .where(and(eq(issueComments.issueId, issueId), eq(issueComments.origin, "fast_response")));
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0].body).toBe(outcome.text);
+
+      // History labels starter inference clearly and never leaks the raw key
+      const history = await service.history(companyId, {
+        type: "board",
+        userId: "alice",
+        source: "session",
+        companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      });
+      expect(history[0]).toMatchObject({
+        provider: "openrouter",
+        model: FAST_RESPONSE_DEFAULT_MODEL,
+        connectionName: "Paperclip Starter Inference",
+      });
+      expect(JSON.stringify(history)).not.toContain(starterKey);
+
+      // Work gate (`work_requires_model`) blocks fast responses
+      await controller.holdIssueForWorkGate(db, companyId, {
+        id: randomUUID(),
+        identifier: `ST${sequence}-2`,
+        title: "Held subtask",
+        assigneeAgentId: agentId,
+      });
+      expect(await service.availability(companyId, "alice")).toEqual({
+        available: false,
+        reason: "disabled",
+      });
+      await db.transaction((tx) =>
+        enqueueFastResponse(tx as unknown as typeof db, {
+          ...source,
+          sourceKey: `comment:${randomUUID()}`,
+        }),
+      );
+      expect(
+        await db
+          .select()
+          .from(fastResponseRequests)
+          .where(eq(fastResponseRequests.companyId, companyId)),
+      ).toHaveLength(1);
+
+      // Explicit company_fast_responses opt-out (`enabled: false`) takes precedence over starter default
+      const optOutController = createCloudTrialInferenceController({
+        env: {
+          PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+          PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: starterKey,
+        },
+        fetchImpl: fetchMock,
+      });
+      setDefaultCloudTrialInferenceController(optOutController);
+      await db.insert(companyFastResponses).values({
+        companyId,
+        enabled: false,
+        connectionId: null,
+        grantId: null,
+        provider: null,
+        model: null,
+        allowSponsored: false,
+      });
+      expect(await service.availability(companyId, "alice")).toEqual({
+        available: false,
+        reason: "disabled",
+      });
+      await db.delete(companyFastResponses).where(eq(companyFastResponses.companyId, companyId));
+
+      // Clean handoff once user connects their own model provider
+      const resetController = createCloudTrialInferenceController({
+        env: {
+          PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+          PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: starterKey,
+        },
+        fetchImpl: fetchMock,
+      });
+      setDefaultCloudTrialInferenceController(resetController);
+      await aiConnectionService(db).save(
+        companyId,
+        "alice",
+        {
+          name: "User OpenAI",
+          provider: "openai",
+          method: "api_key",
+          ownership: "shared",
+          apiKey: "sk-user-owned-key",
+          agentIds: [],
+          allAgents: true,
+        },
+        "sk-user-owned-key",
+      );
+      expect(await service.availability(companyId, "alice")).toEqual({
+        available: false,
+        reason: "disabled",
+      });
+      expect(await service.settings(companyId)).toMatchObject({
+        enabled: false,
+        connectionId: null,
+      });
+    } finally {
+      setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+      await instanceSettingsService(db).updateExperimental({
+        enableCloudTrialInference: false,
+      });
+    }
+  });
+
+  it("marks Cloud starter inference exhausted when OpenRouter returns HTTP 402 during a fast response", async () => {
+    await instanceSettingsService(db).updateExperimental({
+      enableFastResponses: false,
+      enableCloudTrialInference: true,
+    });
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      const target = String(url);
+      if (target.endsWith("/key")) {
+        return new Response(JSON.stringify({ data: { usage: 0.99, limit: 1.0 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: "Key limit exceeded" } }), {
+        status: 402,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const controller = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-exhausted-test",
+      },
+      fetchImpl: fetchMock,
+    });
+    setDefaultCloudTrialInferenceController(controller);
+    try {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      await db.insert(companies).values({
+        id: companyId,
+        name: "Starter Exhausted Fast Response Co",
+        issuePrefix: `SE${++sequence}`,
+      });
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "Chief of Staff",
+        adapterType: "paperclip_runner",
+        runtimeConfig: { cloudTrialInference: true },
+      });
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: "alice",
+        membershipRole: "owner",
+        status: "active",
+      });
+
+      const provider = vi.fn(async (_input, opts?: { fetch?: typeof fetch }) => {
+        await opts?.fetch?.("https://openrouter.ai/api/v1/chat/completions", { method: "POST" });
+        return {
+          errorCode: "provider_failed",
+          receipt: fastResponseReceipt(),
+        };
+      });
+      const service = fastResponseService(db, { provider });
+      const res = await service.test(companyId, "alice");
+      expect(res.status).toBe("failed");
+
+      // Subsequent availability and status reflect exhaustion immediately
+      expect(await service.availability(companyId, "alice")).toEqual({
+        available: false,
+        reason: "disabled",
+      });
+      const status = await controller.getCompanyStatus(db, companyId);
+      expect(status.status).toBe("exhausted");
+      expect(status.llmBlocked).toBe(true);
+    } finally {
+      setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+      await instanceSettingsService(db).updateExperimental({
+        enableCloudTrialInference: false,
+      });
+    }
+  });
+
+  it("uses configurable starter fast-response model, respects custom OpenRouter upstream base, and never fetches Cloud config inside enqueueFastResponse", async () => {
+    await instanceSettingsService(db).updateExperimental({
+      enableFastResponses: false,
+      enableCloudTrialInference: true,
+    });
+    const customModel = "openai/gpt-4o-mini";
+    const customUpstream = "https://openrouter-proxy.example.test/api/v1";
+    const observedUrls: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      const target = String(url);
+      observedUrls.push(target);
+      if (target.endsWith("/key")) {
+        return new Response(JSON.stringify({ data: { usage: 0.01, limit: 1.0 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const controller = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
+        PAPERCLIP_CLOUD_STACK_ID: "stack-test-fast",
+        PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+        PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: Buffer.alloc(32, 7).toString("base64url"),
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-custom-upstream",
+        PAPERCLIP_CLOUD_TRIAL_FAST_RESPONSE_MODEL: `openrouter/${customModel}`,
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_BASE_URL: customUpstream,
+      },
+      fetchImpl: fetchMock,
+    });
+    setDefaultCloudTrialInferenceController(controller);
+    try {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const issueId = randomUUID();
+      await db.insert(companies).values({
+        id: companyId,
+        name: "Custom Upstream Fast Response Co",
+        issuePrefix: `CU${++sequence}`,
+      });
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "Chief of Staff",
+        adapterType: "paperclip_runner",
+        runtimeConfig: { cloudTrialInference: true },
+      });
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: "alice",
+        membershipRole: "owner",
+        status: "active",
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Custom upstream chat",
+        status: "in_progress",
+        originKind: "onboarding_first_task",
+        assigneeAgentId: agentId,
+        issueNumber: 1,
+        identifier: `CU${sequence}-1`,
+      });
+      const [comment] = await db
+        .insert(issueComments)
+        .values({
+          companyId,
+          issueId,
+          authorUserId: "alice",
+          body: "Ping",
+        })
+        .returning();
+
+      // enqueueFastResponse must NOT trigger remote /v1/tenant/onboarding-config inside the transaction
+      await db.transaction((tx) =>
+        enqueueFastResponse(tx as unknown as typeof db, {
+          companyId,
+          issueId,
+          agentId,
+          responsibleUserId: "alice",
+          sourceCommentId: comment.id,
+          sourceKey: `comment:${comment.id}`,
+          acceptedAt: new Date(),
+        }),
+      );
+      expect(observedUrls.some((u) => u.includes("/v1/tenant/onboarding-config"))).toBe(false);
+
+      const provider = vi.fn(async (input, opts?: { fetch?: typeof fetch }) => {
+        expect(input.model).toBe(customModel);
+        await opts?.fetch?.("https://openrouter.ai/api/v1/chat/completions", { method: "POST" });
+        return structuredClone(outcome);
+      });
+      const service = fastResponseService(db, { provider });
+      expect(await service.settings(companyId)).toMatchObject({
+        enabled: true,
+        model: customModel,
+        usingCloudTrialDefault: true,
+      });
+
+      const [request] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.companyId, companyId));
+      const result = await service.process(request!);
+      expect(result.status).toBe("succeeded");
+      expect(observedUrls).toContain(`${customUpstream}/chat/completions`);
+    } finally {
+      setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+      await instanceSettingsService(db).updateExperimental({
+        enableCloudTrialInference: false,
+      });
+    }
   });
 });

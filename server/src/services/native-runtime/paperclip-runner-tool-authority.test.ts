@@ -2,13 +2,19 @@ import * as connectorRuntime from "../connector-runtime.js";
 import * as cloudIdentity from "../cloud-runtime-identity.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
+import { RESPONSIBILITY_TOOL_NAMES } from "../responsibility-tools.js";
+import { createServer } from "node:http";
+import { createPaperclipHttpServer } from "../../http/server.js";
 import { LOW_TRUST_REVIEW_PRESET, upsertIssueDocumentSchema } from "@paperclipai/shared";
 import { and, eq, inArray } from "drizzle-orm";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   authUsers,
   approvals,
+  channelAccessMembers,
+  channels,
   companies,
   companyMemberships,
   createDb,
@@ -16,8 +22,13 @@ import {
   heartbeatRuns,
   issueApprovals,
   issueComments,
+  issueLabels,
   issueThreadInteractions,
+  issueWatchdogs,
   issues,
+  labels,
+  projectWorkspaces,
+  projects,
 } from "@paperclipai/db";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "../../__tests__/helpers/full-database-response-capture.js";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
@@ -25,6 +36,8 @@ import { initializeRunIdentity, reserveSteeredIdentity, reconcileSteeredIdentity
 import { documentService } from "../documents.js";
 import { issueService } from "../issues.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { TOOL_CALL_LOOP_HINT, ToolCallLoopError } from "./repeated-tool-failure-guard.js";
+import { cancelStoppedRunContinuation } from "./native-tool-receipt-limit.js";
 import { PaperclipRunnerSemanticAuthority } from "./runner-semantic-authority.js";
 import { createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import type { ToolGatewayService } from "../tool-gateway.js";
@@ -32,6 +45,7 @@ import { CURRENT_WAKE_COMMENTS_BINDING_SCHEMA, READ_CURRENT_WAKE_COMMENTS_TOOL_N
 import { NativeChatAttachmentReadScope, READ_CHAT_ATTACHMENT_TOOL_NAME } from "./chat-attachment-read.js";
 import { buildLowTrustSourceTrust, buildPromotedSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import { CAPABILITY_SEMANTIC_TOOL_CATALOG, runnerCodexDynamicToolsFit } from "../../vendor/paperclip-runner/index.js";
+import { resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
 
 describe("PaperclipRunnerToolAuthority", () => {
   const credentialDocumentBody = "Use a secret manager for credential handling.\nAuthorization: Bearer intentional-document-credential";
@@ -101,6 +115,46 @@ describe("PaperclipRunnerToolAuthority", () => {
     await temporary?.cleanup();
   });
 
+  it("routes call_api through the private controller instead of the public callback origin", async () => {
+    const privateRequests: Array<{ path: string | undefined; authenticated: boolean }> = [];
+    const callbackRequests: string[] = [];
+    const controller = createPaperclipHttpServer((request, response) => {
+      privateRequests.push({ path: request.url, authenticated: /^Bearer /.test(request.headers.authorization ?? "") });
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ workProducts: [] }));
+    }, { apiUrl: "https://advertised.example.test" });
+    const callback = createServer((request, response) => {
+      callbackRequests.push(request.url ?? "");
+      response.writeHead(404).end();
+    });
+    await Promise.all([controller, callback].map(server => new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))));
+    try {
+      const controllerAddress = controller.address();
+      const callbackAddress = callback.address();
+      if (!controllerAddress || typeof controllerAddress === "string" || !callbackAddress || typeof callbackAddress === "string") throw new Error("Expected owned TCP listeners");
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "private-controller-test-secret");
+      vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_ENABLED", "true");
+      vi.stubEnv("PAPERCLIP_API_URL", `http://127.0.0.1:${callbackAddress.port}`);
+      vi.stubEnv("PAPERCLIP_AUTH_PUBLIC_BASE_URL", "https://callback-only.example.test");
+      vi.stubEnv("PAPERCLIP_LISTEN_HOST", "127.0.0.1");
+      vi.stubEnv("PAPERCLIP_LISTEN_PORT", String(controllerAddress.port));
+      vi.stubEnv("PORT", "3100");
+      const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId,
+        apiUrl: resolveLocalRuntimeApiUrl() });
+      const result = await authority.execute({ tool: "call_api", callId: "private-controller-read", arguments: {
+        operationId: "GET /api/issues/{id}/work-products", pathParams: { id: issueId },
+      } });
+      expect(result).toMatchObject({ ok: true, status: 200 });
+      expect(privateRequests).toEqual([{ path: `/api/issues/${issueId}/work-products`, authenticated: true }]);
+      expect(callbackRequests).toEqual([]);
+      expect(process.env.PAPERCLIP_API_URL).toBe(`http://127.0.0.1:${callbackAddress.port}`);
+    } finally {
+      await Promise.all([controller, callback].map(server => new Promise<void>((resolve, reject) => {
+        server.closeAllConnections();
+        server.close(error => error ? reject(error) : resolve());
+      })));
+    }
+  });
+
   it("registers pinned connector definitions without discovery and rejects revoked assignments at use", async () => {
     const connectorAssignments = connectorRuntime.connectorToolDefinitionsForSkills(new Set([
       "paperclipai/paperclip/slack", "paperclipai/paperclip/browser-use-cloud", "custom/agentmail",
@@ -113,6 +167,47 @@ describe("PaperclipRunnerToolAuthority", () => {
       .rejects.toThrow("This connector is no longer assigned or authorized");
   });
 
+  it("names a missing agent id and its closest real agent instead of a bare code (restart chaos t06)", async () => {
+    const claudeId = "0cb62ac2-742d-442c-abb4-edfcc60defe4";
+    await db.insert(agents).values({ id: claudeId, companyId, name: "Chaos claude", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "claude" }, runtimeConfig: {}, status: "active" });
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    const spliced = "0cb62ac2-742d-442c-acc9-d21dd936e716";
+    for (const call of [
+      { tool: "create_task", callId: "t06-spliced-assignee", arguments: { idempotencyKey: "t06-spliced", title: "Part 2", assigneeActorId: spliced } },
+      { tool: "get_agent", callId: "t06-spliced-read", arguments: { actorId: spliced } },
+    ]) {
+      const error = await authority.execute(call).then(() => null, (failure: Error) => failure);
+      expect(error?.message).toMatch(/^paperclip_runner_agent_not_found: /);
+      expect(error?.message).toContain(spliced);
+      expect(error?.message).toContain(`Chaos claude (${claudeId})`);
+      expect(error?.message).toContain("list_agents");
+    }
+    const recovered = await authority.recover({ tool: "get_agent", callId: "t06-spliced-recovered", arguments: { actorId: spliced } });
+    expect(recovered).toMatchObject({ isError: true });
+    const text = JSON.stringify(recovered);
+    expect(text).toContain("paperclip_runner_agent_not_found: ");
+    expect(text).toContain(`Chaos claude (${claudeId})`);
+    expect(text).toContain("list_agents");
+    const created = await db.select({ id: issues.id }).from(issues).where(eq(issues.originId,
+      `paperclip-runner:create-task:${issueId}:t06-spliced`));
+    expect(created).toEqual([]);
+    await db.delete(agents).where(eq(agents.id, claudeId));
+  });
+
+  it("advertises the responsibility tools only while the instance has them on", async () => {
+    const tools = [...RESPONSIBILITY_TOOL_NAMES];
+    const off = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    expect(off.definitions().map(tool => tool.name)).not.toEqual(expect.arrayContaining([tools[0]]));
+    // A hidden tool called by name says the feature is off, so the agent does not report an empty list.
+    await expect(off.execute({ tool: "list_responsibilities", callId: randomUUID(), arguments: {} }))
+      .rejects.toThrow("Areas and responsibilities are turned off");
+
+    const on = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, responsibilitiesEnabled: true });
+    expect(on.definitions()).toHaveLength(off.definitions().length + tools.length);
+    expect(on.definitions().map(tool => tool.name)).toEqual(expect.arrayContaining(tools));
+  });
+
   it("advertises only real bindings and reads the bound task", async () => {
     const authority = new PaperclipRunnerToolAuthority(db, {
       companyId,
@@ -120,10 +215,16 @@ describe("PaperclipRunnerToolAuthority", () => {
       issueId,
       runId,
     });
-    expect(authority.definitions()).toHaveLength(51);
+    expect(authority.definitions()).toHaveLength(57);
     expect(authority.definitions().map(tool => tool.name)).toEqual(expect.arrayContaining([
       "get_workspace", "list_workspaces", "select_workspace", "prepare_repository",
+      "search_skills", "load_skill", "list_routines", "update_routine", "update_skill_details",
     ]));
+    // The read-only response export is its own tool, so call_api offers no save flag on writes.
+    const save = authority.definitions().find(tool => tool.name === "save_api_response")!;
+    expect(Object.keys((save.inputSchema as { properties: object }).properties).sort()).toEqual(["operationId", "pathParams", "query"]);
+    const callApi = authority.definitions().find(tool => tool.name === "call_api")!;
+    expect((callApi.inputSchema as { properties: object }).properties).not.toHaveProperty("saveResponse");
     const questions = authority.definitions().find(tool => tool.name === "request_human_input")!;
     expect(questions.description).toContain("ask only the next unanswered question");
     expect(questions.description).toContain("Never fabricate answers");
@@ -983,6 +1084,24 @@ describe("PaperclipRunnerToolAuthority", () => {
     }
   });
 
+  it("moves assigned tools on demand when the run's reserved attachment bytes leave no room for them", async () => {
+    const listToolsForNamedGateway = vi.fn().mockResolvedValue(Array.from({ length: 40 }, (_, i) => ({
+      name: `app.lookup_${i}`, displayName: `Lookup ${i}`, description: "Read a fixture",
+      parametersSchema: { type: "object", properties: { query: { type: "string", description: "Lookup field documentation. ".repeat(80) } } }, risk: "read",
+    })));
+    const assignedMcpTools = await createAssignedMcpTools({
+      gateway: { listToolsForNamedGateway } as unknown as ToolGatewayService,
+      gatewayPublicId: "fixture", bearerToken: "fixture-token",
+    });
+    const binding = { companyId, agentId, issueId, runId, assignedMcpTools };
+    const direct = new PaperclipRunnerToolAuthority(db, binding).definitions().map(tool => String(tool.name));
+    expect(direct.filter(name => name.includes("lookup"))).toHaveLength(40);
+    const reserved = new PaperclipRunnerToolAuthority(db, { ...binding, runAttachReservedBytes: 340 * 1024 })
+      .definitions().map(tool => String(tool.name));
+    expect(reserved.filter(name => name.includes("lookup"))).toEqual([]);
+    expect(reserved).toEqual(expect.arrayContaining(["paperclip_search_assigned_tools", "paperclip_call_assigned_tool"]));
+  });
+
   it("fits large assigned catalogs alongside workspace and completion tools without dropping task tools", async () => {
     const listToolsForNamedGateway = vi.fn().mockResolvedValue(Array.from({ length: 224 }, (_, i) => ({
       name: `app.action_${i}`, displayName: `Action ${i}`, description: "Read a fixture",
@@ -1018,9 +1137,10 @@ describe("PaperclipRunnerToolAuthority", () => {
   it("relays assigned MCP calls only while the native run still owns its task", async () => {
     const tool = { name: "app_mem0_recall", description: "Recall memory", inputSchema: { type: "object" } };
     const execute = vi.fn().mockResolvedValue({ content: "synthetic memory" });
+    const close = vi.fn();
     const authority = new PaperclipRunnerToolAuthority(db, {
       companyId, agentId, issueId, runId,
-      assignedMcpTools: { definitions: () => [tool], has: (name) => name === tool.name, execute },
+      assignedMcpTools: { definitions: () => [tool], has: (name) => name === tool.name, execute, close },
     });
     expect(authority.definitions()).toContainEqual(tool);
     const call = { tool: tool.name, callId: "assigned-mcp", arguments: { query: "compass" } };
@@ -1041,6 +1161,9 @@ describe("PaperclipRunnerToolAuthority", () => {
     } finally {
       await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId));
     }
+    expect(close).not.toHaveBeenCalled();
+    authority.close();
+    expect(close).toHaveBeenCalledOnce();
   });
 
   it("does not advertise delegation tools during pre-acceptance planning", () => {
@@ -1239,6 +1362,101 @@ describe("PaperclipRunnerToolAuthority", () => {
     ).rejects.toThrow("paperclip_runner_tool_idempotency_conflict");
   });
 
+  it("honors the revision limit and returns a read too large to journal as a small named tool error", async () => {
+    // A Sentry case document accumulates many large revisions. Its full
+    // history once exceeded the PRP command bound, so the run disconnected
+    // and restart recovery reran the same read and failed the run.
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    let baseRevisionId: string | null = null;
+    for (let revision = 1; revision <= 5; revision += 1) {
+      const written = await authority.execute({ tool: "write_document", callId: `history-${revision}`, arguments: {
+        idempotencyKey: `history-${revision}`, key: "large-history", title: "Case", baseRevisionId,
+        body: `Revision ${revision}\n${"evidence ".repeat(18_000)}`, changeSummary: `Revision ${revision}`,
+      } }) as { document: { latestRevisionId: string } };
+      baseRevisionId = written.document.latestRevisionId;
+    }
+
+    const latest = await authority.execute({ tool: "list_document_revisions", callId: "latest-revision",
+      arguments: { key: "large-history", limit: 1 } }) as { revisions: Array<{ revisionNumber: number }> };
+    expect(latest.revisions.map(revision => revision.revisionNumber)).toEqual([5]);
+    const recent = await authority.execute({ tool: "list_document_revisions", callId: "recent-revisions",
+      arguments: { key: "large-history", limit: 2 } }) as { revisions: Array<{ revisionNumber: number }> };
+    expect(recent.revisions.map(revision => revision.revisionNumber)).toEqual([5, 4]);
+
+    const oversized = { tool: "list_document_revisions", callId: "whole-history", arguments: { key: "large-history" } };
+    await expect(authority.execute(oversized)).rejects.toThrow(/^paperclip_runner_read_result_too_large: The list_document_revisions result is \d+ bytes/);
+    const recovered = await authority.recover(oversized);
+    expect(recovered).toMatchObject({ isError: true, result: { success: false,
+      contentItems: [{ type: "inputText", text: expect.stringContaining("paperclip_runner_read_result_too_large") }] } });
+    expect(Buffer.byteLength(JSON.stringify(recovered))).toBeLessThan(1_000);
+  });
+
+  it("settles a write_document a restart orphaned from its transactional receipt, applying it at most once", async () => {
+    // A restart can cut a write_document callback after the runner journaled
+    // its input but before any result was saved. The revision and its receipt
+    // commit in one transaction, so recovery can prove which side it is on.
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    const notApplied = {
+      tool: "write_document",
+      callId: "orphaned-write-not-applied",
+      arguments: { idempotencyKey: "orphaned-write-not-applied", key: "orphan-brief", title: "Brief",
+        body: "Recovered once.", baseRevisionId: null, changeSummary: "Initial brief" },
+    };
+    // No receipt: the write provably never applied. Recovery applies it once.
+    const recovered = await authority.recover(notApplied);
+    expect(recovered).toMatchObject({ result: { disposition: "applied", created: true, document: { key: "orphan-brief" } } });
+    expect(recovered?.isError).not.toBe(true);
+    const applied = await documentService(db).getIssueDocumentByKey(issueId, "orphan-brief");
+    expect(applied).toMatchObject({ body: "Recovered once.", latestRevisionNumber: 1 });
+    // A second recovery, and the original callback arriving late, both replay
+    // the receipt instead of writing again.
+    expect(await authority.recover(notApplied)).toEqual(recovered);
+    expect(await authority.execute(notApplied)).toEqual(recovered!.result);
+    expect(await documentService(db).getIssueDocumentByKey(issueId, "orphan-brief"))
+      .toMatchObject({ latestRevisionNumber: 1 });
+
+    // Receipt present: the write applied before the restart. Recovery returns
+    // the saved result and writes nothing.
+    const update = {
+      tool: "write_document",
+      callId: "orphaned-write-applied",
+      arguments: { idempotencyKey: "orphaned-write-applied", key: "orphan-brief", title: "Brief",
+        body: "Second revision.", baseRevisionId: applied!.latestRevisionId, changeSummary: "Update" },
+    };
+    const original = await authority.execute(update);
+    expect(await authority.recover(update)).toEqual({ result: original });
+    expect(await documentService(db).getIssueDocumentByKey(issueId, "orphan-brief"))
+      .toMatchObject({ body: "Second revision.", latestRevisionNumber: 2 });
+
+    // A write whose base moved on cannot apply. Recovery reports the definite
+    // conflict as a tool error and changes nothing.
+    const stale = {
+      tool: "write_document",
+      callId: "orphaned-write-stale",
+      arguments: { idempotencyKey: "orphaned-write-stale", key: "orphan-brief", title: "Brief",
+        body: "Stale.", baseRevisionId: applied!.latestRevisionId, changeSummary: "Stale" },
+    };
+    // A task switched to ask mode refuses a write that never applied, while
+    // a write that did apply still replays its receipt.
+    await db.update(issues).set({ workMode: "ask" }).where(eq(issues.id, issueId));
+    try {
+      const askMode = await authority.recover({ ...notApplied, callId: "orphaned-write-ask",
+        arguments: { ...notApplied.arguments, idempotencyKey: "orphaned-write-ask", key: "orphan-ask" } });
+      expect(JSON.stringify(askMode)).toContain("paperclip_runner_tool_mode_denied");
+      expect(askMode).toMatchObject({ isError: true });
+      expect(await documentService(db).getIssueDocumentByKey(issueId, "orphan-ask")).toBeNull();
+      expect(await authority.recover(update)).toEqual({ result: original });
+    } finally {
+      await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, issueId));
+    }
+
+    const conflict = await authority.recover(stale);
+    expect(conflict).toMatchObject({ isError: true, result: { success: false } });
+    expect(JSON.stringify(conflict)).toContain("Document was updated by someone else");
+    expect(await documentService(db).getIssueDocumentByKey(issueId, "orphan-brief"))
+      .toMatchObject({ body: "Second revision.", latestRevisionNumber: 2 });
+  });
+
   it("returns the exact accepted plan revision in task context", async () => {
     const plan = await documentService(db).getIssueDocumentByKey(
       issueId,
@@ -1334,6 +1552,203 @@ describe("PaperclipRunnerToolAuthority", () => {
         markdown: credentialDocumentBody,
       },
     });
+  });
+
+  it("places create_task beside a child task, except for watchdog-scoped runs", async () => {
+    const rootId = randomUUID();
+    await db.insert(issues).values({ id: rootId, companyId, title: "Depth root", status: "todo", workMode: "standard" });
+    async function childRun(watchdog: boolean, watchdogStatus = "active") {
+      const childId = randomUUID();
+      const childRunId = randomUUID();
+      await db.insert(issues).values({
+        id: childId, companyId, parentId: rootId, title: `Depth child ${watchdog ? "watchdog" : "ordinary"}`,
+        status: "in_progress", workMode: "standard", assigneeAgentId: agentId,
+      });
+      await db.insert(heartbeatRuns).values({
+        id: childRunId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: childId,
+        invocationSource: "assignment", triggerDetail: "system",
+        contextSnapshot: watchdog ? { issueId: childId, taskWatchdog: { watchedIssueId: childId } } : { issueId: childId },
+      });
+      await db.update(issues).set({ executionRunId: childRunId }).where(eq(issues.id, childId));
+      if (watchdog) await db.insert(issueWatchdogs).values({ companyId, issueId: childId, watchdogAgentId: agentId, status: watchdogStatus });
+      const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId: childId, runId: childRunId, workMode: "standard" });
+      const created = await authority.execute({
+        tool: "create_task",
+        callId: `depth-${childId}`,
+        arguments: { idempotencyKey: `depth-${childId}`, title: "Follow-up from the child", status: "backlog" },
+      }) as { task: { id: string; parentId: string | null } };
+      const [row] = await db.select({ originIssueId: issues.originIssueId }).from(issues).where(eq(issues.id, created.task.id));
+      return { childId, parentId: created.task.parentId, originIssueId: row?.originIssueId };
+    }
+
+    const ordinary = await childRun(false);
+    expect(ordinary).toMatchObject({ parentId: rootId, originIssueId: ordinary.childId });
+    const watchdog = await childRun(true);
+    expect(watchdog).toMatchObject({ parentId: watchdog.childId, originIssueId: watchdog.childId });
+    // A disabled watchdog no longer earns the exception.
+    const disabled = await childRun(true, "disabled");
+    expect(disabled).toMatchObject({ parentId: rootId, originIssueId: disabled.childId });
+    // An active watchdog may not name a parent outside its watched subtree.
+    const outsideId = randomUUID();
+    await db.insert(issues).values({ id: outsideId, companyId, title: "Outside the watched subtree", status: "todo", workMode: "standard" });
+    const [watchdogRun] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.nativeIssueId, watchdog.childId));
+    const scoped = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId: watchdog.childId, runId: watchdogRun!.id, workMode: "standard" });
+    await expect(scoped.execute({
+      tool: "create_task", callId: "watchdog-outside",
+      arguments: { idempotencyKey: "watchdog-outside", title: "Elsewhere", status: "backlog", parentTaskId: outsideId },
+    })).rejects.toThrow(/watched issue subtree/);
+  });
+
+  it("authorizes the placed parent: a hidden root rejects a named child parent and makes the default standalone", async () => {
+    const hiddenRootId = randomUUID();
+    const openChildId = randomUUID();
+    const projectId = randomUUID();
+    const featureWorkspaceId = randomUUID();
+    await db.insert(projects).values({ id: projectId, companyId, name: "Depth workspace project" });
+    await db.insert(projectWorkspaces).values([
+      { companyId, projectId, name: "Default checkout", isPrimary: true },
+      { id: featureWorkspaceId, companyId, projectId, name: "Feature checkout" },
+    ]);
+    await db.insert(issues).values({
+      id: hiddenRootId, companyId, title: "Private root", status: "todo", workMode: "standard",
+      visibility: "private", privacyRootIssueId: hiddenRootId, responsibleUserId: "someone-else",
+    });
+    await db.insert(issues).values({
+      id: openChildId, companyId, parentId: hiddenRootId, title: "Open child", status: "in_progress",
+      workMode: "standard", assigneeAgentId: agentId, projectId, projectWorkspaceId: featureWorkspaceId,
+    });
+    const named = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, workMode: "standard" });
+    await expect(named.execute({
+      tool: "create_task", callId: "hidden-root-named",
+      arguments: { idempotencyKey: "hidden-root-named", title: "Under the open child", status: "backlog", parentTaskId: openChildId },
+    })).rejects.toThrow();
+
+    const childRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: childRunId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: openChildId,
+      invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId: openChildId },
+    });
+    await db.update(issues).set({ executionRunId: childRunId }).where(eq(issues.id, openChildId));
+    const fromChild = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId: openChildId, runId: childRunId, workMode: "standard" });
+    const created = await fromChild.execute({
+      tool: "create_task", callId: "hidden-root-default",
+      arguments: { idempotencyKey: "hidden-root-default", title: "Default follow-up", status: "backlog" },
+    }) as { task: { id: string; parentId: string | null } };
+    expect(created.task.parentId).toBeNull();
+    const [row] = await db.select({ originIssueId: issues.originIssueId, projectWorkspaceId: issues.projectWorkspaceId })
+      .from(issues).where(eq(issues.id, created.task.id));
+    expect(row?.originIssueId).toBe(openChildId);
+    // Dropping the structural parent keeps the requester's workspace.
+    expect(row?.projectWorkspaceId).toBe(featureWorkspaceId);
+  });
+
+  it("lets a conversation create a top-level task and subtasks with parentTaskId", async () => {
+    const conversationId = randomUUID();
+    const conversationRunId = randomUUID();
+    await db.insert(issues).values({
+      id: conversationId, companyId, title: "Chat with runner agent", status: "in_progress", workMode: "standard",
+      assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: "chat-user", conversationState: "active",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: conversationRunId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: conversationId,
+      invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId: conversationId },
+    });
+    await db.update(issues).set({ executionRunId: conversationRunId }).where(eq(issues.id, conversationId));
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId, agentId, issueId: conversationId, runId: conversationRunId, workMode: "standard",
+    });
+    const create = async (key: string, args: Record<string, unknown>) => await authority.execute({
+      tool: "create_task", callId: key, arguments: { idempotencyKey: key, status: "backlog", ...args },
+    }) as { task: { id: string; parentId: string | null } };
+
+    const parent = await create("chat-parent", { title: "Referral launch" });
+    expect(parent.task.parentId).toBeNull();
+    const subtask = await create("chat-subtask", { title: "Landing page", parentTaskId: parent.task.id });
+    expect(subtask.task.parentId).toBe(parent.task.id);
+    const [row] = await db.select({ originIssueId: issues.originIssueId }).from(issues).where(eq(issues.id, subtask.task.id));
+    // Provenance names the chat whose run created it; the parent is structure.
+    expect(row?.originIssueId).toBe(conversationId);
+
+    // A child of a child is placed beside it.
+    const deeper = await create("chat-deeper", { title: "Landing copy", parentTaskId: subtask.task.id });
+    expect(deeper.task.parentId).toBe(parent.task.id);
+
+    await expect(create("chat-under-conversation", { title: "Under the chat", parentTaskId: conversationId }))
+      .rejects.toThrow(/conversation cannot be a parent/i);
+  });
+
+  it.each([
+    ["the assignee", null],
+    ["a completion reviewer", { nativeReviewInteractionId: "7f0b4f3e-2c1d-4a5b-8c6d-0e1f2a3b4c5d", nativeReviewDecisionId: "8a1c5e4f-3d2e-4b6c-9d7e-1f2a3b4c5d6e" }],
+  ] as const)("queues one fresh-session continuation outbox for %s stopped by a tool-call loop", async (_who, nativeReview) => {
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId, agentId, issueId, runId, workMode: "standard", ...(nativeReview ? { nativeReview } : {}),
+    });
+    const key = `agent_tool_call_loop:${runId}`;
+    const loop = new ToolCallLoopError("call_api", 6, 6, ["operationId", "pathParams"], 400, "refused");
+    await expect(authority.scheduleToolCallLoopContinuation(loop)).resolves.toBe(true);
+    await expect(authority.scheduleToolCallLoopContinuation(loop)).resolves.toBe(true);
+    const rows = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, key));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      agentId, status: "queued", runId: null, requestedByActorType: "system", requestedByActorId: "native-status-committer",
+      reason: nativeReview ? "native_completion_review" : "issue_continuation_needed",
+      payload: {
+        issueId, sourceRunId: runId, continuationCause: "agent_tool_call_loop", tool: "call_api", argumentNames: ["operationId", "pathParams"],
+        ...(nativeReview ?? {}),
+        _paperclipWakeContext: { issueId, forceFreshSession: true, livenessContinuationSourceRunId: runId,
+          livenessContinuationReason: "agent_tool_call_loop", livenessContinuationInstruction: TOOL_CALL_LOOP_HINT, ...(nativeReview ?? {}) },
+      },
+    });
+    await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, key));
+  });
+
+  it("queues no tool-call loop continuation for a run a person stopped, and cancels one queued before the Stop", async () => {
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, workMode: "standard" });
+    const key = `agent_tool_call_loop:${runId}`;
+    const loop = new ToolCallLoopError("call_api", 6, 6, ["operationId"], 400, "refused");
+    await expect(authority.scheduleToolCallLoopContinuation(loop)).resolves.toBe(true);
+    const [before] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const stopped = { ...before!, resultJson: { ...before!.resultJson, cancelledByActorType: "user", cancelledByUserId: "board-user" } };
+    await db.update(heartbeatRuns).set({ resultJson: stopped.resultJson }).where(eq(heartbeatRuns.id, runId));
+    try {
+      await expect(cancelStoppedRunContinuation(db, stopped, key)).resolves.toBe(1);
+      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, key)))
+        .map(row => row.status)).toEqual(["cancelled"]);
+      await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, key));
+      await expect(authority.scheduleToolCallLoopContinuation(loop)).resolves.toBe(false);
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, key))).toHaveLength(0);
+    } finally {
+      await db.update(heartbeatRuns).set({ resultJson: before!.resultJson }).where(eq(heartbeatRuns.id, runId));
+      await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, key));
+    }
+  });
+
+  it("orders the loop continuation's locks task first, like Stop, so a concurrent Stop wins without a deadlock", async () => {
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, workMode: "standard" });
+    const key = `agent_tool_call_loop:${runId}`;
+    const loop = new ToolCallLoopError("call_api", 6, 6, ["operationId"], 400, "refused");
+    const [before] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    let holdingTask!: () => void;
+    const taskLocked = new Promise<void>(resolve => { holdingTask = resolve; });
+    try {
+      const stop = db.transaction(async tx => {
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
+        holdingTask();
+        await new Promise(resolve => setTimeout(resolve, 300));
+        await tx.update(heartbeatRuns).set({ resultJson: { ...before!.resultJson, cancelledByActorType: "user", cancelledByUserId: "board-user" } })
+          .where(eq(heartbeatRuns.id, runId));
+      });
+      await taskLocked;
+      const scheduled = authority.scheduleToolCallLoopContinuation(loop);
+      await expect(stop).resolves.toBeUndefined();
+      await expect(scheduled).resolves.toBe(false);
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, key))).toHaveLength(0);
+    } finally {
+      await db.update(heartbeatRuns).set({ resultJson: before!.resultJson }).where(eq(heartbeatRuns.id, runId));
+      await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, key));
+    }
   });
 
   it("creates ordinary children, preserves blockers, and deduplicates across runs", async () => {
@@ -1691,6 +2106,451 @@ describe("PaperclipRunnerToolAuthority", () => {
     } });
     const interactions = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
     expect(interactions.find((row) => row.title === "Approve continuation")?.sourceIdentityContextId).toBe(pending!.id);
+  });
+
+  it("supports kvLabels, channels, schemaBlocks, resultSchemaRef, and private-channel boundaries across task tools", async () => {
+    const parityIssueId = randomUUID();
+    const parityRunId = randomUUID();
+    const openRootId = randomUUID();
+    const openSubId = randomUUID();
+    const privateAllowedId = randomUUID();
+    const privateDeniedId = randomUUID();
+    const tagLabelId = randomUUID();
+    const createdIssueIds: string[] = [parityIssueId];
+
+    await db.insert(channels).values([
+      { id: openRootId, companyId, path: "build", visibility: "open" },
+      { id: openSubId, companyId, path: "build/auth", visibility: "open" },
+      { id: privateAllowedId, companyId, path: "sec-allowed", visibility: "private" },
+      { id: privateDeniedId, companyId, path: "sec-denied", visibility: "private" },
+    ]);
+    await db.insert(channelAccessMembers).values({
+      companyId,
+      channelId: privateAllowedId,
+      subjectType: "agent",
+      subjectId: agentId,
+    });
+    await db.insert(labels).values({
+      id: tagLabelId,
+      companyId,
+      name: "urgent-tag",
+      color: "#ef4444",
+    });
+    await db.insert(issues).values({
+      id: parityIssueId,
+      companyId,
+      title: "Parity parent task",
+      status: "in_progress",
+      workMode: "standard",
+      assigneeAgentId: agentId,
+      channelId: openRootId,
+      scope: "channel",
+      kvLabels: { env: "staging", role: "coordinator" },
+      resultSchemaRef: "test-report@1",
+      schemaBlocks: [{ schema: "finding", version: 1, data: { severity: "low", title: "Seeded block" } }],
+    });
+    await db.insert(heartbeatRuns).values({
+      id: parityRunId,
+      companyId,
+      agentId,
+      status: "running",
+      runtimeMode: "native",
+      nativeIssueId: parityIssueId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      contextSnapshot: { issueId: parityIssueId },
+    });
+    await db.update(issues).set({ executionRunId: parityRunId }).where(eq(issues.id, parityIssueId));
+
+    try {
+      const authority = new PaperclipRunnerToolAuthority(db, {
+        companyId,
+        agentId,
+        issueId: parityIssueId,
+        runId: parityRunId,
+      });
+
+      // 1. create_task with kvLabels, resultSchemaRef, and auto-created open subchannel
+      const createdOpen = (await authority.execute({
+        tool: "create_task",
+        callId: "create-open-channel",
+        arguments: {
+          idempotencyKey: "parity-open-child",
+          title: "Parity child in build/api",
+          kvLabels: [
+            { key: "env", value: "staging" },
+            { key: "role", value: "scanner" },
+          ],
+          resultSchemaRef: "test-report@1",
+          channel: "build/api",
+        },
+      })) as {
+        disposition: string;
+        task: {
+          id: string;
+          channelId: string | null;
+          channelPath: string | null;
+          kvLabels: Record<string, string>;
+          resultSchemaRef: string | null;
+        };
+      };
+      createdIssueIds.push(createdOpen.task.id);
+      expect(createdOpen).toMatchObject({
+        disposition: "applied",
+        task: {
+          channelPath: "build/api",
+          kvLabels: { env: "staging", role: "scanner" },
+          resultSchemaRef: "test-report@1",
+        },
+      });
+      expect(createdOpen.task.channelId).toEqual(expect.any(String));
+
+      // Also accepts plain-object kvLabels at runtime and enforces private channel membership
+      const createdPrivate = (await authority.execute({
+        tool: "create_task",
+        callId: "create-private-allowed",
+        arguments: {
+          idempotencyKey: "parity-private-allowed",
+          title: "Parity child in allowed private channel",
+          kvLabels: { env: "staging", role: "worker" },
+          channel: privateAllowedId,
+        },
+      })) as { task: { id: string; channelId: string | null; channelPath: string | null; kvLabels: Record<string, string> } };
+      createdIssueIds.push(createdPrivate.task.id);
+      expect(createdPrivate.task).toMatchObject({
+        channelId: privateAllowedId,
+        channelPath: "sec-allowed",
+        kvLabels: { env: "staging", role: "worker" },
+      });
+      const [privateRow] = await db.select().from(issues).where(eq(issues.id, createdPrivate.task.id));
+      expect(privateRow).toMatchObject({ visibility: "private", scope: "channel" });
+      await db.insert(issueLabels).values({
+        companyId,
+        issueId: createdOpen.task.id,
+        labelId: tagLabelId,
+      });
+
+      // Denied on inaccessible private channel or child path under inaccessible private ancestor, and unknown schema
+      await expect(
+        authority.execute({
+          tool: "create_task",
+          callId: "create-private-denied",
+          arguments: {
+            idempotencyKey: "parity-private-denied",
+            title: "Should fail private channel access",
+            channel: "sec-denied",
+          },
+        }),
+      ).rejects.toThrow(/access|private|forbidden|not found/i);
+      await expect(
+        authority.execute({
+          tool: "create_task",
+          callId: "create-private-sub-denied",
+          arguments: {
+            idempotencyKey: "parity-private-sub-denied",
+            title: "Should fail private ancestor access",
+            channel: "sec-denied/sub",
+          },
+        }),
+      ).rejects.toThrow(/access|private|forbidden|not found/i);
+      await expect(
+        authority.execute({
+          tool: "create_task",
+          callId: "create-unknown-schema",
+          arguments: {
+            idempotencyKey: "parity-unknown-schema",
+            title: "Should fail schema check",
+            resultSchemaRef: "missing-schema@1",
+          },
+        }),
+      ).rejects.toThrow(/missing-schema@1/);
+
+      // Insert a task inside the inaccessible private channel to prove neither context nor search leaks it
+      const secretTaskId = randomUUID();
+      createdIssueIds.push(secretTaskId);
+      await db.insert(issues).values({
+        id: secretTaskId,
+        companyId,
+        parentId: parityIssueId,
+        title: "Parity child in denied private channel",
+        status: "todo",
+        channelId: privateDeniedId,
+        scope: "channel",
+        kvLabels: { env: "staging", role: "scanner" },
+      });
+
+      // 2. get_task_context includes channelId, channelPath, kvLabels, resultSchemaRef, schemaBlocks and hides denied channel child
+      const contextResult = (await authority.execute({
+        tool: "get_task_context",
+        callId: "parity-context",
+        arguments: {},
+      })) as {
+        activeTask: Record<string, unknown>;
+        childTasks: Array<Record<string, unknown>>;
+      };
+      expect(contextResult.activeTask).toMatchObject({
+        id: parityIssueId,
+        channelId: openRootId,
+        channelPath: "build",
+        kvLabels: { env: "staging", role: "coordinator" },
+        resultSchemaRef: "test-report@1",
+        schemaBlocks: [{ schema: "finding", version: 1, data: { severity: "low", title: "Seeded block" } }],
+      });
+      expect(contextResult.childTasks.map((t) => t.id)).toContain(createdOpen.task.id);
+      expect(contextResult.childTasks.map((t) => t.id)).toContain(createdPrivate.task.id);
+      expect(contextResult.childTasks.map((t) => t.id)).not.toContain(secretTaskId);
+      expect(contextResult.childTasks.find((t) => t.id === createdOpen.task.id)).toMatchObject({
+        channelPath: "build/api",
+        kvLabels: { env: "staging", role: "scanner" },
+        resultSchemaRef: "test-report@1",
+      });
+
+      // 3. report_progress validates & deduplicates explicit schemaBlocks + fenced json schema blocks, and get_task_history returns & redacts them
+      const progress = (await authority.execute({
+        tool: "report_progress",
+        callId: "parity-progress",
+        arguments: {
+          idempotencyKey: "parity-progress-1",
+          kvLabels: [{ key: "stage", value: "verification" }],
+          schemaBlocks: [
+            {
+              schema: "test-report",
+              version: 1,
+              dataJson: JSON.stringify({ passed: true, total: 12, failed: 0 }),
+            },
+          ],
+          body: [
+            "All checks green.",
+            "```json schema=test-report@1",
+            '{"total":12,"passed":true,"failed":0}',
+            "```",
+            "```json schema=finding@1",
+            '{"severity":"low","title":"Clean run"}',
+            "```",
+          ].join("\n"),
+        },
+      })) as { commentId: string; disposition: string };
+      expect(progress.disposition).toBe("applied");
+
+      await expect(
+        authority.execute({
+          tool: "report_progress",
+          callId: "parity-progress-invalid",
+          arguments: {
+            idempotencyKey: "parity-progress-invalid",
+            body: "```json schema=test-report@1\n{\"passed\":\"not-a-boolean\"}\n```",
+          },
+        }),
+      ).rejects.toThrow(/passed/);
+
+      // Add a quarantined low-trust comment with actorProfile + kvLabels + schemaBlocks to verify redaction for higher-trust reader
+      const quarantinedCommentId = randomUUID();
+      await db.insert(issueComments).values({
+        id: quarantinedCommentId,
+        companyId,
+        issueId: parityIssueId,
+        body: "Untrusted comment",
+        actorProfile: "Spoofed Trusted Reviewer",
+        kvLabels: { leaked: "secret" },
+        schemaBlocks: [{ schema: "finding", version: 1, data: { severity: "high", title: "Spoofed" } }],
+        sourceTrust: buildLowTrustSourceTrust({ issueId: parityIssueId }),
+      });
+
+      const history = (await authority.execute({
+        tool: "get_task_history",
+        callId: "parity-history",
+        arguments: {},
+      })) as {
+        comments: Array<{
+          id: string;
+          body: string;
+          actorProfile: string | null;
+          kvLabels: Record<string, string>;
+          schemaBlocks: unknown[];
+        }>;
+      };
+      const savedComment = history.comments.find((c) => c.id === progress.commentId);
+      expect(savedComment).toMatchObject({
+        actorProfile: "Runner agent",
+        kvLabels: { stage: "verification" },
+        schemaBlocks: [
+          { schema: "test-report", version: 1, data: { passed: true, total: 12, failed: 0 } },
+          { schema: "finding", version: 1, data: { severity: "low", title: "Clean run" } },
+        ],
+      });
+      const redactedComment = history.comments.find((c) => c.id === quarantinedCommentId);
+      expect(redactedComment).toMatchObject({
+        body: LOW_TRUST_QUARANTINED_BODY,
+        actorProfile: null,
+        kvLabels: {},
+        schemaBlocks: [],
+      });
+
+      // 4. search_tasks with labelFilter, channel (exact, subtree build/*, UUID), private channel exclusion, and cursor pagination
+      const byRoleUnion = (await authority.execute({
+        tool: "search_tasks",
+        callId: "search-label-union",
+        arguments: { query: "Parity", labelFilter: "role=scanner|worker", limit: 1 },
+      })) as {
+        tasks: Array<{ id: string; channelPath: string | null; kvLabels: Record<string, string> }>;
+        hasMore: boolean;
+        nextCursor: string | null;
+      };
+      expect(byRoleUnion.tasks).toHaveLength(1);
+      expect(byRoleUnion.hasMore).toBe(true);
+      expect(byRoleUnion.nextCursor).toBe(byRoleUnion.tasks[0]!.id);
+      const secondPage = (await authority.execute({
+        tool: "search_tasks",
+        callId: "search-label-union-p2",
+        arguments: {
+          query: "Parity",
+          labelFilter: "role=scanner|worker",
+          limit: 1,
+          cursor: byRoleUnion.nextCursor,
+        },
+      })) as { tasks: Array<{ id: string }>; hasMore: boolean; nextCursor: string | null };
+      expect(secondPage.tasks).toHaveLength(1);
+      expect(secondPage.hasMore).toBe(false);
+      expect(secondPage.nextCursor).toBeNull();
+      const unionIds = [byRoleUnion.tasks[0]!.id, secondPage.tasks[0]!.id].sort();
+      expect(unionIds).toEqual([createdOpen.task.id, createdPrivate.task.id].sort());
+
+      const byTagLabel = (await authority.execute({
+        tool: "search_tasks",
+        callId: "search-tag-label",
+        arguments: { labelFilter: "urgent-tag" },
+      })) as { tasks: Array<{ id: string }> };
+      expect(byTagLabel.tasks.map((t) => t.id)).toEqual([createdOpen.task.id]);
+
+      const bySubtree = (await authority.execute({
+        tool: "search_tasks",
+        callId: "search-subtree",
+        arguments: { channel: "build/*" },
+      })) as { tasks: Array<{ id: string; channelPath: string | null }> };
+      expect(bySubtree.tasks.map((t) => t.id).sort()).toEqual([parityIssueId, createdOpen.task.id].sort());
+
+      const byDeniedPrivate = (await authority.execute({
+        tool: "search_tasks",
+        callId: "search-denied-private",
+        arguments: { channel: "sec-denied" },
+      })) as { tasks: unknown[]; hasMore: boolean; nextCursor: string | null };
+      expect(byDeniedPrivate).toMatchObject({ tasks: [], hasMore: false, nextCursor: null });
+    } finally {
+      await db.delete(issues).where(inArray(issues.id, createdIssueIds));
+      await db.delete(labels).where(eq(labels.id, tagLabelId));
+      await db.delete(channels).where(
+        and(eq(channels.companyId, companyId), inArray(channels.path, ["build", "build/auth", "build/api", "sec-allowed", "sec-denied"])),
+      );
+    }
+  });
+
+  it("replays previous-release create_task and report_progress receipts cleanly across upgrade recovery", async () => {
+    const upgradeIssueId = randomUUID();
+    const upgradeRunId = randomUUID();
+    const legacyChildId = randomUUID();
+    const legacyCommentId = randomUUID();
+    await db.insert(issues).values({
+      id: upgradeIssueId,
+      companyId,
+      title: "Upgrade recovery parent",
+      status: "in_progress",
+      workMode: "standard",
+      assigneeAgentId: agentId,
+    });
+    const legacyCreateInput = {
+      idempotencyKey: "legacy-create-key",
+      title: "Legacy child created before parity fields",
+    };
+    const legacyCreateResult = {
+      commandId: `create-task:${legacyChildId}`,
+      disposition: "applied",
+      stateRevision: 1,
+      entityRefs: [legacyChildId],
+      scheduledWakeIds: [],
+      task: {
+        id: legacyChildId,
+        identifier: "RNT-777",
+        parentId: upgradeIssueId,
+        projectId: null,
+        status: "todo",
+        assigneeActorId: agentId,
+        assigneeUserId: null,
+      },
+    };
+    const legacyProgressInput = {
+      idempotencyKey: "legacy-progress-key",
+      body: "Legacy progress comment before kvLabels and schemaBlocks",
+    };
+    const legacyProgressResult = {
+      commentId: legacyCommentId,
+      issueId: upgradeIssueId,
+      disposition: "applied",
+    };
+    await db.insert(heartbeatRuns).values({
+      id: upgradeRunId,
+      companyId,
+      agentId,
+      status: "running",
+      runtimeMode: "native",
+      nativeIssueId: upgradeIssueId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      contextSnapshot: { issueId: upgradeIssueId },
+      resultJson: {
+        semanticToolReceipts: {
+          "legacy-create-key": {
+            operationId: "create_task",
+            input: legacyCreateInput,
+            result: legacyCreateResult,
+          },
+          "legacy-progress-key": {
+            operationId: "report_progress",
+            input: legacyProgressInput,
+            result: legacyProgressResult,
+          },
+        },
+      },
+    });
+    await db.update(issues).set({ executionRunId: upgradeRunId }).where(eq(issues.id, upgradeIssueId));
+
+    try {
+      const authority = new PaperclipRunnerToolAuthority(db, {
+        companyId,
+        agentId,
+        issueId: upgradeIssueId,
+        runId: upgradeRunId,
+      });
+
+      await expect(
+        authority.recover({
+          tool: "create_task",
+          callId: "recover-legacy-create",
+          arguments: legacyCreateInput,
+        }),
+      ).resolves.toEqual({ result: legacyCreateResult });
+
+      await expect(
+        authority.recover({
+          tool: "report_progress",
+          callId: "recover-legacy-progress",
+          arguments: legacyProgressInput,
+        }),
+      ).resolves.toEqual({ result: legacyProgressResult });
+
+      await expect(
+        authority.execute({
+          tool: "report_progress",
+          callId: "replay-legacy-progress",
+          arguments: legacyProgressInput,
+        }),
+      ).resolves.toEqual(legacyProgressResult);
+
+      expect(
+        await db.select().from(issueComments).where(eq(issueComments.issueId, upgradeIssueId)),
+      ).toHaveLength(0);
+    } finally {
+      await db.delete(issues).where(eq(issues.id, upgradeIssueId));
+    }
   });
 
   it("fails closed once the run is no longer active", async () => {
