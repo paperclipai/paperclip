@@ -115,7 +115,7 @@ it("tells the model in plain words which rule a value broke when the CLI never s
   expect(text).toContain("key: Stable document identifier, not a filename or path");
 });
 
-it("compacts tools/list schemas below agy's MCP budget while preserving property names and full call validation", async () => {
+it("compacts tools/list schemas below agy's MCP budget while preserving property names, enum/const literals, and full call validation", async () => {
   const { PAPERCLIP_SEMANTIC_ACTION_CATALOG } = await import("../catalog/semantic-action-catalog.js");
   const tools = PAPERCLIP_SEMANTIC_ACTION_CATALOG.map(action => ({
     name: action.operationId,
@@ -131,8 +131,20 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   });
   bridges.push(bridge);
   const listed = (await rpc(bridge, { id: 1, method: "tools/list" })).result.tools!;
+
+  // Exact set of admitted tool names must be served (nothing silently dropped).
+  const expectedNames = new Set([
+    ...PAPERCLIP_SEMANTIC_ACTION_CATALOG.map(action => action.operationId),
+    "paperclip_finish",
+    "paperclip_block",
+  ]);
+  expect(new Set(listed.map(tool => tool.name))).toEqual(expectedNames);
+
+  // Measure both inputSchema bytes and full tool declaration bytes (name + description + inputSchema).
   const totalSchemaBytes = listed.reduce((sum, tool) => sum + JSON.stringify(tool.inputSchema).length, 0);
+  const totalDeclarationBytes = listed.reduce((sum, tool) => sum + JSON.stringify(tool).length, 0);
   expect(totalSchemaBytes).toBeLessThan(35_000);
+  expect(totalDeclarationBytes).toBeLessThan(60_000);
 
   // Property names that match JSON Schema metadata keywords must never be stripped.
   const createTask = listed.find(tool => tool.name === "create_task");
@@ -142,14 +154,59 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
 
   // paperclip_finish and paperclip_block must be present and compacted.
   const finish = listed.find(tool => tool.name === "paperclip_finish");
+  const block = listed.find(tool => tool.name === "paperclip_block");
   expect(finish).toBeDefined();
+  expect(block).toBeDefined();
   expect(JSON.stringify(finish!.inputSchema).length).toBeLessThan(3_500);
+  expect(JSON.stringify(block!.inputSchema).length).toBeLessThan(3_500);
 
-  // Original full Ajv validation (including additionalProperties: false) still enforces on tools/call.
-  const rejected = await rpc(bridge, {
+  // Original full Ajv validation still enforces stripped keywords (additionalProperties: false and minimum: 1).
+  const rejectedExtraProp = await rpc(bridge, {
     id: 2,
     method: "tools/call",
     params: { name: "get_task_context", arguments: { unexpectedField: true } },
   });
-  expect(rejected.result.isError).toBe(true);
+  expect(rejectedExtraProp.result.isError).toBe(true);
+
+  const rejectedRange = await rpc(bridge, {
+    id: 3,
+    method: "tools/call",
+    params: { name: "get_task_history", arguments: { limit: 0 } },
+  });
+  expect(rejectedRange.result.isError).toBe(true);
+});
+
+it("preserves literal objects inside enum and const verbatim when compacting or rewriting RE2 schemas", async () => {
+  const literalEnum = [{ title: "Deploy", description: "Run deploy", minimum: 1, additionalProperties: false }];
+  const literalConst = { title: "Exact", description: "Exact value", pattern: "\\u212a" };
+  const bridge = await startRunnerToolBridge({
+    preserveToolNames: true,
+    schemaPatternDialect: "re2",
+    compactToolSchemas: true,
+    tools: [{
+      name: "choose_action",
+      description: "Pick an action.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          choice: { enum: literalEnum, description: "Stripped schema description" },
+          fixed: { const: literalConst, title: "Stripped schema title" },
+        },
+        required: ["choice", "fixed"],
+        additionalProperties: false,
+      },
+    }],
+    handler: async () => ({ ok: true }),
+  });
+  bridges.push(bridge);
+  const listed = (await rpc(bridge, { id: 1, method: "tools/list" })).result.tools!;
+  const choose = listed.find(tool => tool.name === "choose_action");
+  expect(choose?.inputSchema).toEqual({
+    type: "object",
+    properties: {
+      choice: { enum: literalEnum },
+      fixed: { const: literalConst },
+    },
+    required: ["choice", "fixed"],
+  });
 });

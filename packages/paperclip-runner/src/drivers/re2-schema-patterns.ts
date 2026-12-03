@@ -77,13 +77,17 @@ function escapesToRe2(pattern: string): string | null {
   return output;
 }
 
+const LITERAL_DATA_SCHEMA_KEYWORDS = new Set(["enum", "const"]);
+
 /** A copy of `schema` whose `pattern` values and `patternProperties` keys are RE2-portable. */
 export function re2PortableSchema(schema: Json): Json {
   if (Array.isArray(schema)) return schema.map(re2PortableSchema);
   if (schema === null || typeof schema !== "object") return schema;
   const result: Record<string, Json> = {};
   for (const [key, value] of Object.entries(schema as Record<string, Json>)) {
-    if (key === "pattern" && typeof value === "string") {
+    if (LITERAL_DATA_SCHEMA_KEYWORDS.has(key)) {
+      result[key] = structuredClone(value);
+    } else if (key === "pattern" && typeof value === "string") {
       const portable = re2PortablePattern(value);
       if (portable !== null) result[key] = portable;
     } else if (key === "patternProperties" && value !== null && typeof value === "object" && !Array.isArray(value)) {
@@ -127,8 +131,9 @@ const COMPACT_SCHEMA_MAP_KEYWORDS = new Set([
  * byte budget (e.g., Antigravity CLI, which packs MCP tools smallest-first and
  * drops large schemas like `paperclip_finish` when the server exceeds ~40 KB).
  * Drops metadata/range keywords from schema nodes while preserving all property
- * names (including keys named `description` or `title`), types, enums, and
- * `required` lists. Calls are still validated against the original full schema.
+ * names (including keys named `description` or `title`), literal `enum`/`const`
+ * values, types, and `required` lists. Calls are still validated against the
+ * original full schema.
  */
 export function compactToolInputSchema(schema: Json): Json {
   if (Array.isArray(schema)) return schema.map(compactToolInputSchema);
@@ -137,7 +142,9 @@ export function compactToolInputSchema(schema: Json): Json {
   for (const [key, value] of Object.entries(schema as Record<string, Json>)) {
     if (COMPACT_DROPPED_SCHEMA_KEYWORDS.has(key)) continue;
     if (key === "additionalProperties" && value === false) continue;
-    if (COMPACT_SCHEMA_MAP_KEYWORDS.has(key) && value !== null && typeof value === "object" && !Array.isArray(value)) {
+    if (LITERAL_DATA_SCHEMA_KEYWORDS.has(key)) {
+      result[key] = structuredClone(value);
+    } else if (COMPACT_SCHEMA_MAP_KEYWORDS.has(key) && value !== null && typeof value === "object" && !Array.isArray(value)) {
       const entries: Record<string, Json> = {};
       for (const [propName, propSchema] of Object.entries(value as Record<string, Json>)) {
         entries[propName] = compactToolInputSchema(propSchema);
