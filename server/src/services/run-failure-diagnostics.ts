@@ -426,6 +426,10 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
       const reasonCode = read(error, "reasonCode");
       if (typeof reasonCode === "string") entry.code = reasonCode;
     }
+    if (entry.code === undefined) {
+      const detailCode = read(read(error, "details"), "code");
+      if (typeof detailCode === "string" && /^[a-z][a-z0-9_]{1,99}$/.test(detailCode)) entry.code = detailCode;
+    }
     const status = read(error, "status") ?? read(error, "statusCode");
     if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) entry.status = status;
     const requestId = read(error, "requestId") ?? read(error, "request_id");
