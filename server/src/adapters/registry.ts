@@ -833,8 +833,6 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
 
 const cursorLocalAdapter: ServerAdapterModule = {
   type: "cursor",
-  // Local runs get the runtime tools as native MCP through <workspace>/.cursor/mcp.json.
-  // The env vars stay set as a fallback (remote runs, nativeMcp: false).
   runtimeToolDelivery: "native_mcp",
   execute: cursorExecute,
   testEnvironment: cursorTestEnvironment,

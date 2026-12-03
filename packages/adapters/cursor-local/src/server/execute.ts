@@ -350,10 +350,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const nativeMcp = await prepareCursorNativeMcp({
     enabled: config.nativeMcp !== false,
     executionTargetIsRemote,
-    workspaceDir: cwd,
+    homeDir: env.HOME || process.env.HOME || os.homedir(),
     servers: ctx.runtimeMcp?.getServers() ?? [],
-    trustWorkspace: config.nativeMcpTrustWorkspace !== false,
-    extraArgs,
     onLog,
   });
   Object.assign(env, nativeMcp.env);
@@ -618,7 +616,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       if (model) args.push("--model", model);
       if (mode) args.push("--mode", mode);
       if (autoTrustEnabled) args.push("--yolo");
-      args.push(...nativeMcp.args);
       if (extraArgs.length > 0) args.push(...extraArgs);
       return args;
     };
@@ -839,6 +836,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         if (localSkillsDir) {
           await fs.rm(localSkillsDir, { recursive: true, force: true }).catch(() => undefined);
         }
+        await nativeMcp.cleanup();
       }
     }
   }
