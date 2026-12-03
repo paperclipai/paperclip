@@ -254,12 +254,16 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     runOptions,
   } = input.reuse;
   // A retired remote task workspace is not reused, as for a retired host
-  // workspace: the run starts a new one. A native recovery or a saved Retry
-  // stays bound to the workspace it admitted and still gets the conflict.
+  // workspace: the run starts a new one. The task still uses remote storage,
+  // so the retired workspace keeps deciding the storage authority. A native
+  // recovery or a saved Retry stays bound to the workspace it admitted and
+  // still gets the conflict.
   const boundTaskWorkspace = reusableExistingExecutionWorkspace ?? existingExecutionWorkspace;
+  let retiredRemoteWorkspace: ExecutionWorkspace | null = null;
   if (boundTaskWorkspace && isRetiredExecutionWorkspaceStatus(boundTaskWorkspace.status)
     && readRemoteWorkspaceAuthority(boundTaskWorkspace.metadata)
     && !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput && !input.task.freshWorkspace) {
+    retiredRemoteWorkspace = boundTaskWorkspace;
     existingExecutionWorkspace = null;
     reusableExistingExecutionWorkspace = null;
     requestedShouldReuseExisting = false;
@@ -292,7 +296,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         { reason: "remote_workspace_migration_in_progress" });
     }
   }
-  const enrolledRemoteWorkspace = reusableExistingExecutionWorkspace ?? existingExecutionWorkspace;
+  const enrolledRemoteWorkspace = reusableExistingExecutionWorkspace ?? existingExecutionWorkspace ?? retiredRemoteWorkspace;
   const enrolledRemoteAuthority = readRemoteWorkspaceAuthority(enrolledRemoteWorkspace?.metadata) !== null;
   if (!controllerOnly && enrolledRemoteAuthority
     && !supportsRemoteWorkspaceExecution(agent.adapterType, selectedEnvironmentForConfig?.driver ?? null)) {
@@ -321,7 +325,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     environmentDriver: selectedEnvironmentForConfig?.driver ?? null,
     experimentalEnabled: (process.env.PAPERCLIP_EPHEMERAL_SERVER === "true" || resolvedInstanceSettings.experimental.remoteWorkspaceStorageEnabled) && Boolean(issueId && issueRef)
       && !projectExecutionWorkspacePolicy?.storageProviderPluginId,
-    existingWorkspace: reusableExistingExecutionWorkspace ?? existingExecutionWorkspace,
+    existingWorkspace: enrolledRemoteWorkspace,
   });
   const projectStorageEnvironmentIncompleteFailure = (details: {
     message: string;

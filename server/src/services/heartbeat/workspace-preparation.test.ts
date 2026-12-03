@@ -302,8 +302,15 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect((await readIssue(issue.id)).executionWorkspaceId).toBe(workspace.id);
   });
 
-  it.each(["archived", "cleanup_failed"] as const)("starts a new remote workspace for a task whose own saved remote workspace is %s", async status => {
+  it.each([
+    { status: "archived", storageEnabled: true },
+    { status: "cleanup_failed", storageEnabled: true },
+    { status: "archived", storageEnabled: false },
+  ] as const)("starts a new remote workspace for a task whose own saved remote workspace is $status (new-task remote storage: $storageEnabled)", async ({ status, storageEnabled }) => {
     const { input, source, issue, envOrchestrator } = await fixture(true);
+    // The task already uses remote storage, so it stays there even when the
+    // instance no longer enrolls new tasks.
+    input.environment.resolvedInstanceSettings.experimental.remoteWorkspaceStorageEnabled = storageEnabled;
     const [savedEnvironment] = await db.insert(environments).values({ name: `Remote ${randomUUID()}`,
       driver: "sandbox", status: "active", config: { provider: "daytona" } }).returning();
     await db.update(agents).set({ adapterType: "paperclip_runner" }).where(eq(agents.id, input.agent.id));
@@ -337,7 +344,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
       throw new Error("reached remote acquisition");
     });
     configureRemotePersistence();
-    process.env.PAPERCLIP_EPHEMERAL_SERVER = "true";
+    process.env.PAPERCLIP_EPHEMERAL_SERVER = storageEnabled ? "true" : "false";
 
     await expect(prepareHeartbeatWorkspace(db, input)).rejects.toThrow("reached remote acquisition");
 
