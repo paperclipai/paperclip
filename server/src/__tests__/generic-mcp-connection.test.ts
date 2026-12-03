@@ -2047,8 +2047,9 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
     }
     const retry = await service.connectGalleryApp(company.id, { ...input, resumeConnectionId: first.connectionId }, actor);
     expect(retry.catalog).toHaveLength(3);
-    await expect(db.select().from(toolProfiles).where(eq(toolProfiles.companyId, company.id))).resolves.toHaveLength(1);
-    await expect(db.select().from(toolProfileBindings).where(eq(toolProfileBindings.companyId, company.id))).resolves.toHaveLength(1);
+    await expect(service.getConnection(first.connectionId)).resolves.toMatchObject({ status: "draft", credentialPolicy: "per_user" });
+    await expect(db.select().from(toolProfiles).where(eq(toolProfiles.companyId, company.id))).resolves.toHaveLength(0);
+    await expect(db.select().from(toolProfileBindings).where(eq(toolProfileBindings.companyId, company.id))).resolves.toHaveLength(0);
   });
 
   it("creates an empty user grant after a personal public URL probe succeeds", async () => {
@@ -2443,6 +2444,67 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
     // The draft connection is real; only the client is missing. Losing the draft
     // here would make the operator start over just to paste a client id.
     expect(response.body.auth).toMatchObject({ kind: "oauth", startUrl: null, manualClientRequired: true });
+    await expect(db.select().from(toolConnections)).resolves.toHaveLength(1);
+  });
+
+  it("returns the draft connectionId when DCR rejects the callback URL so manual client retry resumes without duplicating", async () => {
+    installMcpOAuthFixture({
+      auth: "oauth",
+      registrationFailure: {
+        status: 400,
+        body: { error: "invalid_redirect_uri", error_description: "Redirect URI not allowed" },
+      },
+    });
+    const company = await createCompany(db);
+    const app = createRouteApp(db);
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", PUBLIC_BASE_URL);
+
+    const failed = await request(app)
+      .post(`/api/companies/${company.id}/tools/apps/connect`)
+      .send({ link: MCP_URL, name: "Fixture DCR rejected" })
+      .expect(502);
+
+    const draftConnectionId = failed.body?.details?.connectionId;
+    expect(draftConnectionId).toEqual(expect.any(String));
+    expect(failed.body).toMatchObject({
+      code: "oauth_dynamic_client_registration_failed",
+      details: {
+        code: "oauth_dynamic_client_registration_failed",
+        providerError: "invalid_redirect_uri",
+        status: 400,
+        connectionId: draftConnectionId,
+      },
+    });
+    await expect(db.select().from(toolConnections)).resolves.toHaveLength(1);
+
+    await request(app)
+      .post(`/api/companies/${company.id}/tools/apps/connect`)
+      .send({
+        link: "https://other.example.test/mcp",
+        name: "Fixture DCR rejected",
+        authMode: "oauth",
+        resumeConnectionId: draftConnectionId,
+        oauthClient: { clientId: "operator-client" },
+      })
+      .expect(400);
+
+    const resumed = await request(app)
+      .post(`/api/companies/${company.id}/tools/apps/connect`)
+      .send({
+        link: MCP_URL,
+        name: "Fixture DCR rejected",
+        authMode: "oauth",
+        resumeConnectionId: draftConnectionId,
+        oauthClient: { clientId: "operator-client", clientSecret: "operator-secret" },
+      })
+      .expect(201);
+
+    expect(resumed.body.connectionId).toBe(draftConnectionId);
+    expect(resumed.body.auth).toMatchObject({
+      kind: "oauth",
+      registrationSource: "manual",
+      startUrl: expect.any(String),
+    });
     await expect(db.select().from(toolConnections)).resolves.toHaveLength(1);
   });
 

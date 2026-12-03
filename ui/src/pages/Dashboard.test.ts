@@ -42,6 +42,48 @@ describe("derivePausedAgentBanner", () => {
     ]);
     expect(banner).toBeNull();
   });
+
+  it("ignores unfinished onboarding setup drafts and terminated agents", () => {
+    expect(
+      derivePausedAgentBanner([
+        agent({ id: "setup-1", status: "paused", pauseReason: "setup" }),
+      ]),
+    ).toBeNull();
+    expect(
+      derivePausedAgentBanner([
+        agent({ id: "setup-1", status: "paused", pauseReason: "setup" }),
+        agent({ id: "term-1", status: "terminated", pauseReason: null }),
+      ]),
+    ).toBeNull();
+  });
+
+  it("handles a large mixed-agent organization within a bounded linear property-read budget", () => {
+    const TOTAL = 500;
+    const MAX_READS = TOTAL * 6;
+    let reads = 0;
+
+    const rawAgents: Agent[] = Array.from({ length: TOTAL }, (_, index) => {
+      if (index % 10 === 0) return agent({ id: `setup-${index}`, status: "paused", pauseReason: "setup" });
+      if (index % 10 === 1) return agent({ id: `term-${index}`, status: "terminated", pauseReason: null });
+      return agent({ id: `paused-${index}`, status: "paused", pauseReason: "manual" });
+    });
+
+    const countedAgents = rawAgents.map(
+      (entry) =>
+        new Proxy(entry, {
+          get(target, prop, receiver) {
+            reads += 1;
+            if (reads > MAX_READS) {
+              throw new Error(`derivePausedAgentBanner exceeded property read budget (${reads} > ${MAX_READS})`);
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        }),
+    );
+
+    expect(derivePausedAgentBanner(countedAgents)).toEqual({ kind: "all-paused" });
+    expect(reads).toBeLessThanOrEqual(MAX_READS);
+  });
 });
 
 describe("dashboard recent tasks from the task index", () => {

@@ -442,6 +442,7 @@
 
   /* State/component-scoped — grouped for the tweak panel (tunable) */
   --motion-marker-enter: var(--motion-duration-base);
+  --motion-welcome-character-interval: 28ms;
   --motion-bubble-enter: var(--motion-duration-fast);
   --motion-cot-line-stagger: 40ms;
   --motion-cot-collapse: var(--motion-duration-base);
@@ -548,6 +549,7 @@
   --artifact-play-scrim: rgba(0, 0, 0, 0.55);
   --artifact-hover-ease: 300ms cubic-bezier(0.3, 0, 0.1, 1);
   --tc-interaction-card-max-h: 50dvh;
+  --tc-mobile-interaction-card-max-h: var(--tc-interaction-card-max-h);
   /* About 3.5 queued rows, and less on short windows so the conversation stays visible. */
   --tc-queued-list-max-h: min(calc(var(--spacing) * 40), 28dvh);
   --shadow-task-composer: 0 2px 8px -2px color-mix(in oklab, var(--foreground) 7%, transparent),
@@ -978,6 +980,10 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   transition: bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
 }
 
+.paperclip-app-shell {
+  --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
+}
+
 html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]),
 html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]) body,
 html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]),
@@ -1332,6 +1338,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   :root {
     --motion-duration-instant: 0ms;
     --motion-duration-fast: 0ms;
+    --motion-welcome-character-interval: 0ms;
     --motion-duration-base: 0ms;
     --motion-duration-slow: 0ms;
     --motion-duration-deliberate: 0ms;
@@ -1353,6 +1360,15 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   }
 }
 
+/* Reserve two instruction lines, their gap, the control row, and the card padding. */
+.connect-account-dialog [data-login-card] {
+  min-height: calc(2 * var(--text-xs) * var(--text-xs--line-height) + 13 * var(--spacing) + var(--sz-44px));
+}
+
+.connect-account-dialog [data-login-card].flex-col {
+  justify-content: space-between;
+}
+
 /* ────────────────────────────────────────────────────────────────────────
    Chat-style task thread animation utilities (default view; classic legacy
    view sits behind enableClassicTaskInterface).
@@ -1363,6 +1379,17 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
    them live by writing the tokens on :root. Keep timing here, in tokens — the
    components only add class names.
    ──────────────────────────────────────────────────────────────────────── */
+@media (prefers-reduced-motion: no-preference) {
+  .connect-account-dialog .onboarding-subscription-reveal {
+    animation: none;
+  }
+
+  .connect-account-dialog[data-state="open"],
+  .onboarding-subscription-reveal {
+    animation: tc-fade-rise var(--onboarding-motion-card-enter) ease-out;
+  }
+}
+
 @keyframes tc-fade-rise {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: none; }
@@ -1385,6 +1412,16 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 @keyframes tc-cursor-blink {
   0%, 45% { opacity: 1; }
   55%, 100% { opacity: 0; }
+}
+@keyframes tc-onboarding-arrive {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.tc-onboarding-welcome {
+  animation: tc-onboarding-arrive var(--motion-duration-deliberate) var(--motion-ease-standard) var(--motion-duration-base) both;
+}
+.tc-onboarding-choices {
+  animation: tc-onboarding-arrive var(--motion-duration-slow) var(--motion-ease-standard) var(--motion-duration-fast) both;
 }
 .tc-enter-bubble { animation: tc-fade-rise var(--motion-bubble-enter) var(--motion-ease-out-expo) both; }
 .tc-enter-marker { animation: tc-fade-in var(--motion-marker-enter) var(--motion-ease-out) both; }
@@ -1571,6 +1608,8 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .tc-onboarding-welcome,
+  .tc-onboarding-choices,
   .tc-enter-bubble,
   .tc-enter-marker,
   .tc-enter-tool,

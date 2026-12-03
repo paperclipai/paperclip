@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 import { queryKeys } from "../lib/queryKeys";
+import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
 
 describe("LiveUpdatesProvider issue invalidation", () => {
   it("discovers first proactive deliveries without invalidating another human's chat list", () => {
@@ -44,6 +45,28 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       expect(cancel).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
       expect(cancel).toHaveBeenCalledWith({ queryKey: ["issues", "interactions"] });
     }
+    client.clear();
+  });
+  it.each([
+    ["tool_connection.created", true],
+    ["tool_app.oauth_connected", true],
+    ["tool_connection.machine_sign_in_created", true],
+    ["ai_connection.connected", true],
+    ["chat_endpoint.created", true],
+    ["tool_connection.health_check", false],
+  ] as const)("masks session replay work content until sources reload after %s", (action, resets) => {
+    const client = new QueryClient();
+    const connections = replayWorkContentQueryKeys.connections("company-1");
+    const endpoints = replayWorkContentQueryKeys.chatEndpoints("company-1");
+    client.setQueryData(connections, { connections: [] });
+    client.setQueryData(endpoints, []);
+    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
+      entityType: "tool_connection", entityId: "connection-1", action,
+    }, { userId: "user-1", agentId: null });
+    // A reset drops the cached "no Google or Slack" answer, so the check
+    // reads as unknown (masked) until the lists load again.
+    expect(client.getQueryData(connections) === undefined).toBe(resets);
+    expect(client.getQueryData(endpoints) === undefined).toBe(resets);
     client.clear();
   });
   it("refreshes cached tasks whose relation summaries embed a changed blocker", () => {
@@ -281,7 +304,8 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     "refreshes company AI account previews after %s", (action) => {
       const invalidateQueries = vi.fn();
       __liveUpdatesTestUtils.invalidateActivityQueries(
-        { invalidateQueries, getQueryData: () => undefined, getQueryCache: () => ({ findAll: () => [] }) } as never,
+        // `ai_connection.*` also resets the session replay source check.
+        { invalidateQueries, resetQueries: vi.fn(), getQueryData: () => undefined, getQueryCache: () => ({ findAll: () => [] }) } as never,
         "company-1", { entityType: "connection_grant", entityId: "grant-1", action },
         { userId: "owner", agentId: null },
       );
@@ -576,6 +600,29 @@ describe("LiveUpdatesProvider issue invalidation", () => {
         currentStatusMessage: "Syncing workspace",
         currentToolName: "bash",
       }),
+    ]);
+  });
+
+  it("patches a run's startup stage and drops unknown stages", () => {
+    const read = (stage: unknown, sessionResumed?: unknown) =>
+      __liveUpdatesTestUtils.readRunLiveStatusPatchFromPayload(
+        { runId: "run-1", agentId: "agent-1", issueId: "issue-1", stage, sessionResumed },
+        "2026-04-06T12:00:09.000Z",
+        "heartbeat.run.startup_stage",
+      );
+    expect(read("connecting_tools")).toEqual({
+      runId: "run-1", agentId: "agent-1", issueId: "issue-1",
+      startupStage: "connecting_tools", startupSessionResumed: false,
+    });
+    expect(read("starting_agent", true)).toMatchObject({ startupStage: "starting_agent", startupSessionResumed: true });
+    expect(read(null)).toMatchObject({ startupStage: null });
+    expect(read("made_up_stage")).toMatchObject({ startupStage: null });
+
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.liveRuns("company-1"), [{ id: "run-1", status: "running", startupStage: "getting_ready" }]);
+    __liveUpdatesTestUtils.applyRunLiveStatusPatchToCaches(client, "company-1", "/", read("restoring_session")!);
+    expect(client.getQueryData(queryKeys.liveRuns("company-1"))).toEqual([
+      expect.objectContaining({ startupStage: "restoring_session", startupSessionResumed: false }),
     ]);
   });
 
@@ -1407,6 +1454,175 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(invalidate).not.toHaveBeenCalledWith({
       queryKey: queryKeys.issues.comments("PAP-759"), refetchType: "inactive",
     });
+    client.clear();
+  });
+
+  it("actively refreshes an open unfocused issue page on headless pc reply even as local-board", () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.issues.detail("DEM-1"), {
+      id: "issue-dem-1",
+      companyId: "company-1",
+      identifier: "DEM-1",
+      title: "Demo issue",
+    });
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      "company-1",
+      {
+        entityType: "issue",
+        entityId: "issue-dem-1",
+        action: "issue.comment_added",
+        actorType: "user",
+        actorId: "local-board",
+        details: {
+          commentId: "comment-pc-1",
+          identifier: "DEM-1",
+          internal: false,
+          source: "headless",
+          actorProfile: "ci-bot",
+        },
+      },
+      { userId: "local-board", agentId: null },
+      { pathname: "/DEM/issues/DEM-1", isForegrounded: false },
+    );
+
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.detail("DEM-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.activity("DEM-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments("DEM-1") });
+    expect(invalidate).not.toHaveBeenCalledWith({
+      queryKey: queryKeys.issues.comments("DEM-1"),
+      refetchType: "inactive",
+    });
+    client.clear();
+  });
+
+  it("actively refreshes an unfocused issue detail keyed by identifier on authenticated board.comment.posted with stripped details", () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.issues.detail("DEM-1"), {
+      id: "issue-dem-1",
+      companyId: "company-1",
+      identifier: "DEM-1",
+      title: "Demo issue",
+    });
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      "company-1",
+      {
+        entityType: "issue",
+        entityId: "issue-dem-1",
+        action: "board.comment.posted",
+        actorType: "user",
+        actorId: "user-1",
+      },
+      { userId: "user-1", agentId: null },
+      { pathname: "/DEM/issues/DEM-1", isForegrounded: false },
+    );
+
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.detail("DEM-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.activity("DEM-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments("DEM-1") });
+    expect(invalidate).not.toHaveBeenCalledWith({
+      queryKey: queryKeys.issues.comments("DEM-1"),
+      refetchType: "inactive",
+    });
+    client.clear();
+  });
+
+  it("refreshes open issue details, related blockers, and attention views on headless board task events", () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.issues.detail("DEM-1"), {
+      id: "issue-dem-1",
+      companyId: "company-1",
+      identifier: "DEM-1",
+      title: "Demo blocker",
+    });
+    client.setQueryData(queryKeys.issues.detail("DEM-2"), {
+      id: "issue-dem-2",
+      companyId: "company-1",
+      identifier: "DEM-2",
+      title: "Blocked downstream task",
+      blockedBy: [{ id: "issue-dem-1", identifier: "DEM-1" }],
+    });
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      "company-1",
+      {
+        entityType: "issue",
+        entityId: "issue-dem-1",
+        action: "board.task.completed",
+        actorType: "user",
+        actorId: "local-board",
+      },
+      { userId: "local-board", agentId: null },
+      { pathname: "/DEM/issues/DEM-1", isForegrounded: false },
+    );
+
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.detail("DEM-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.activity("DEM-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments("DEM-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
+    expect(invalidate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        queryKey: ["issues", "detail"],
+        predicate: expect.any(Function),
+      }),
+    );
+    client.clear();
+  });
+
+  it("refreshes open comments, related blockers, and attention views on pc fail, handoff, and dependency changes", () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.issues.detail("DEM-1"), {
+      id: "issue-dem-1",
+      companyId: "company-1",
+      identifier: "DEM-1",
+      title: "Demo blocker",
+    });
+    client.setQueryData(queryKeys.issues.detail("DEM-2"), {
+      id: "issue-dem-2",
+      companyId: "company-1",
+      identifier: "DEM-2",
+      title: "Blocked downstream task",
+      blockedBy: [{ id: "issue-dem-1", identifier: "DEM-1" }],
+    });
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+
+    for (const action of [
+      "board.task.failed",
+      "board.task.handed_off",
+      "board.task.dependencies_changed",
+    ] as const) {
+      invalidate.mockClear();
+      __liveUpdatesTestUtils.invalidateActivityQueries(
+        client,
+        "company-1",
+        {
+          entityType: "issue",
+          entityId: "issue-dem-1",
+          action,
+          actorType: "user",
+          actorId: "local-board",
+        },
+        { userId: "local-board", agentId: null },
+        { pathname: "/DEM/issues/DEM-1", isForegrounded: false },
+      );
+
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.detail("DEM-1") });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments("DEM-1") });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
+      expect(invalidate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          queryKey: ["issues", "detail"],
+          predicate: expect.any(Function),
+        }),
+      );
+    }
     client.clear();
   });
 

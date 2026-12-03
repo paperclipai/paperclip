@@ -618,6 +618,7 @@ export function TaskChatRunnerActivityGroup({
         <div
           className="min-w-0 px-1 text-sm text-foreground/90"
           data-testid="task-chat-phase-interstitial"
+          data-reply-run={item.interstitial.channel === "final" ? item.interstitial.sourceRunId : undefined}
           data-conversation-text={item.interstitial.channel === "final" ? "final" : "progress"}
         >
           <MarkdownBody softBreaks linkIssueReferences>

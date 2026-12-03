@@ -25,10 +25,12 @@ export type CloudInstanceHealthStatus = {
   stackSlug: string | null;
   stackDisplayName?: string;
   cloudBaseUrl: string | null;
+  runtimeIdentity?: { canonicalOrigin: string; stackSlug: string };
 };
 
 export type HealthStatus = {
   status: "ok" | "starting";
+  onboardingModels?: Record<string, string[]>;
   version?: string;
   /** Commit of the running server; null when build metadata is unavailable. */
   commit?: string | null;
