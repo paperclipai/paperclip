@@ -267,6 +267,15 @@ describe("quoted CLI secret option values containing whitespace", () => {
     expect(redactCommandText('tool --token "my secret \\"TAIL\\" end" --verbose'))
       .toBe(`tool --token "${REDACTED_COMMAND_TEXT_VALUE}" --verbose`);
   });
+
+  it("redacts a double-quoted value that ends in a backslash", () => {
+    expect(redactCommandText('tool --token "secret\\" --verbose'))
+      .toBe(`tool --token "${REDACTED_COMMAND_TEXT_VALUE}" --verbose`);
+    expect(redactCommandText('tool --token "secret\\\\" --verbose'))
+      .toBe(`tool --token "${REDACTED_COMMAND_TEXT_VALUE}" --verbose`);
+    expect(redactCommandText('tool --password="C:\\keys\\"'))
+      .toBe(`tool --password="${REDACTED_COMMAND_TEXT_VALUE}"`);
+  });
 });
 
 describe("SigV4 presigned URLs", () => {
