@@ -11,6 +11,7 @@ const stub = `
   export async function runDatabaseBackup() {
     await new Promise(resolve => setTimeout(resolve, 20));
     if (${JSON.stringify(outcome)} === "failure") throw new Error("test failure");
+    if (${JSON.stringify(outcome)} === "unexpected") throw new Error("unexpected test failure");
     return { backupFile: "test.sql.gz", sizeBytes: 24, prunedCount: 0 };
   }
   export function formatDatabaseBackupResult(result) { return result.backupFile; }
@@ -32,7 +33,8 @@ try {
     json: process.argv[3] === "json",
   });
   console.log("BACKUP_SUCCESS");
-} catch {
+} catch (error) {
+  if (outcome !== "failure" || !(error instanceof Error) || error.message !== "test failure") throw error;
   console.log("EXPECTED_BACKUP_FAILURE");
 }
 

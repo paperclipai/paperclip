@@ -33,6 +33,23 @@ describe("db:backup in a non-interactive script", () => {
     }
   }
 
+  it("fails the child on an unexpected backup error", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "paperclip-backup-stdin-"));
+    try {
+      const result = spawnSync(process.execPath, ["--import", loader, fixture, root, "text", "unexpected"], {
+        encoding: "utf8",
+        input: "SENTINEL_NEXT_COMMAND\n",
+        timeout: 15_000,
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("unexpected test failure");
+      expect(result.stdout).not.toContain("EXPECTED_BACKUP_FAILURE");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   it("leaves standard input unread for JSON output even when both streams are TTYs", () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "paperclip-backup-stdin-"));
     try {
