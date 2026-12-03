@@ -41,7 +41,6 @@ export function createPluginRunnerTaskOwner(input: {
   priorIdentity?: DurableRecoveryIdentity;
   /** Current authenticated lease owner; the restored PRP identity may belong to its predecessor. */
   authorityRunId?: string;
-  codexSourceRecoveryVersion?: 1;
   credentialIdentity?: string;
   accountIdentity?: string;
   credential?: PluginEnvironmentTaskCredential;
@@ -147,10 +146,7 @@ export function createPluginRunnerTaskOwner(input: {
       return recovery;
     }
     const authorityRunId = input.authorityRunId ?? input.executionContext?.execution.binding.runId;
-    const sourceRecovery = !!authorityRunId && requirements.identity.runId !== authorityRunId;
-    if (sourceRecovery && (input.codexSourceRecoveryVersion !== 1 || !input.resumeFrom || !input.priorIdentity || !input.accountIdentity ||
-        input.harness !== "codex" || input.adoptIdentity || Object.entries(input.priorIdentity).some(([key, value]) =>
-          requirements.identity[key as keyof DurableRecoveryIdentity] !== value))) {
+    if (authorityRunId && requirements.identity.runId !== authorityRunId) {
       throw new Error("Plugin Runner source reconciliation unavailable");
     }
     if (input.githubBroker && input.githubCredentialBrokerVersion !== 1) {
@@ -161,7 +157,7 @@ export function createPluginRunnerTaskOwner(input: {
       ...(preparationDigest ? { preparationDigest, runDigest: runnerLaunchRunDigest(preparationDigest, requirements) } : {}),
       ...(input.githubBroker ? { githubBroker: input.githubBroker } : {}),
       projectIds: [...input.projectIds], ...(recovery ? { recovery } : {}),
-      ...(input.resumeFrom && (!authorityRunId || !launchIdentity || launchIdentity.runId === authorityRunId || sourceRecovery)
+      ...(input.resumeFrom && (!authorityRunId || !launchIdentity || launchIdentity.runId === authorityRunId)
         ? { resumeFrom: input.resumeFrom } : {}),
       ...(input.accountIdentity ? { accountIdentity: input.accountIdentity } : {}),
       ...(launched && preparedIdentity && requirements.identity.runId !== preparedIdentity.runId
@@ -468,7 +464,6 @@ export function createPluginRunnerTaskOwner(input: {
     },
     get authorityRunId() { return input.authorityRunId ?? input.executionContext?.execution.binding.runId; },
     get relaunchReleasedRunner() { return launched && input.resumeIdentityVersion === 1 ? input.relaunch?.source : undefined; },
-    get codexSourceRecoveryVersion() { return input.codexSourceRecoveryVersion; },
     prepareLaunch, authorizeRunnerAdoption, readRunnerState, runnerProcessLauncher: launcher,
     // The provider resolves the authorized retained task before each state operation.
     prepareExternalRunnerState: async () => {},
