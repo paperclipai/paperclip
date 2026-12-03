@@ -23,6 +23,7 @@ import {
 } from "../conversation-continuation.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import {
+  BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON,
   executionFailureRetryCount,
   executionRetryAttemptCount,
   accountingForScheduledRetry,
@@ -152,8 +153,6 @@ export interface HeartbeatRetryDependencies {
 export const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS = [
   30_000, 60_000,
 ] as const;
-
-const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON = "transient_failure";
 
 const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_WAKE_REASON = "transient_failure_retry";
 
