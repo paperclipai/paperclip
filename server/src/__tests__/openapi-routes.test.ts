@@ -1579,6 +1579,11 @@ describe("openapi routes", () => {
     const { spec } = loadSpecRoutes();
 
     expect(spec.paths["/api/openapi.json"].get.security).toEqual([]);
+    const runtimeToolsGet = spec.paths["/mcp/runtime-tools"].get;
+    expect(runtimeToolsGet.security).toEqual([]);
+    expect(runtimeToolsGet.responses["401"]).toBeUndefined();
+    expect(runtimeToolsGet.responses["403"]).toBeUndefined();
+    expect(runtimeToolsGet.responses["405"]).toBeDefined();
     expect(
       spec.paths["/runtime-tools/github/credentials"].post.security,
     ).toEqual([{ RuntimeToolsBearerAuth: [] }]);
