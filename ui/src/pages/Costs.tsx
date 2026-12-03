@@ -596,6 +596,10 @@ export function Costs({
     agent: budgetPolicies.filter((policy) => policy.scopeType === "agent"),
     project: budgetPolicies.filter((policy) => policy.scopeType === "project"),
   }), [budgetPolicies]);
+  const budgetPolicyById = useMemo(
+    () => new Map(budgetPolicies.map((policy) => [policy.policyId, policy])),
+    [budgetPolicies],
+  );
 
   if (!selectedCompanyId) {
     return <EmptyState icon={DollarSign} message="Select an organization to view costs." />;
@@ -892,7 +896,7 @@ export function Costs({
                     <BudgetIncidentCard
                       key={incident.id}
                       incident={incident}
-                      policy={budgetData?.policies.find((p) => p.policyId === incident.policyId) ?? null}
+                      policy={budgetPolicyById.get(incident.policyId) ?? null}
                       isMutating={incidentMutation.isPending}
                       onKeepPaused={() => incidentMutation.mutate({ incidentId: incident.id, action: "keep_paused" })}
                       onRaiseAndResume={(amount) =>
@@ -977,7 +981,7 @@ export function Costs({
                       <BudgetIncidentCard
                         key={incident.id}
                         incident={incident}
-                        policy={budgetData?.policies.find((p) => p.policyId === incident.policyId) ?? null}
+                        policy={budgetPolicyById.get(incident.policyId) ?? null}
                         isMutating={incidentMutation.isPending}
                         onKeepPaused={() => incidentMutation.mutate({ incidentId: incident.id, action: "keep_paused" })}
                         onRaiseAndResume={(amount) =>

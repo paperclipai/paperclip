@@ -44,8 +44,9 @@ export function BudgetIncidentCard({
   const isIncompleteAccountingHardStop =
     incident.thresholdType === "hard" &&
     (policy
-      ? policy.unpricedUsagePolicy !== "allow" &&
-        (policy.unpricedEventCount > 0 || (policy.status === "hard_stop" && policy.observedAmount < policy.amount))
+      ? (policy.unpricedUsageBlocked ??
+        (policy.unpricedUsagePolicy !== "allow" &&
+          (policy.unpricedEventCount > 0 || (policy.status === "hard_stop" && policy.observedAmount < policy.amount))))
       : incident.amountObserved < incident.amountLimit);
   const [draftAmount, setDraftAmount] = useState(
     centsInputValue(isWarning
