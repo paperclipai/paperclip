@@ -1529,6 +1529,24 @@ it("infers a remote provider turn until its own terminal event is durable", () =
   ).toBe(false);
 });
 
+it("holds a run terminal only while the run's last turn waits for the provider's own next turn", () => {
+  const event = (eventType: string, payload: Record<string, unknown> = {}, runId = "run") => ({ eventType, envelope: { runId, payload: { payload } } });
+  const waiting = event("turn.completed", { awaitingProviderTurn: true });
+  const held = (...events: ReturnType<typeof event>[]) => runnerdRecoveryInternals.runnerHoldsRunTerminal(events, "run");
+  expect(held(event("turn.started"), waiting)).toBe(true);
+  expect(held(event("turn.started"), waiting, event("turn.started", { origin: "provider" }), waiting)).toBe(true);
+  expect(held(waiting, event("item.completed", { kind: "usage" }))).toBe(true);
+  expect(held(waiting, event("run.terminal", {}, "earlier"))).toBe(true);
+  expect(held()).toBe(false);
+  expect(held(event("turn.completed"))).toBe(false);
+  expect(held(waiting, event("run.terminal"))).toBe(false);
+  expect(held(waiting, event("turn.started", { origin: "provider" }))).toBe(false);
+  expect(held(waiting, event("turn.completed"))).toBe(false);
+  expect(held(waiting, event("turn.interrupted"))).toBe(false);
+  expect(held(event("turn.completed", { awaitingProviderTurn: true }, "earlier"))).toBe(false);
+  expect(held(event("turn.failed", { awaitingProviderTurn: true }))).toBe(false);
+});
+
 it("accepts only the observed provider start correlated by the command result", () => {
   const requestedTurnId = "turn_lab_0123456789abcdef0123456789abcdef";
   expect(

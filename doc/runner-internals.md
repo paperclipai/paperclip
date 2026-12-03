@@ -624,6 +624,10 @@ The outcome is logged as `stopped run's task session`. If the provider later
 confirms that the retained state is gone, the next run retires the stopped run's
 controller state and starts a new session.
 
+A Stop that ends a wait for background work counts as a Stop of that turn: the
+saved session records it as cancelled and no longer waiting, and the closing
+Runner commits the run terminal that it held for the wait.
+
 A rejected warm-session close retains its owner, even when no managed instruction
 copy exists. Idle expiry, failed-turn release, and restart must not report that
 owner as quiet or launch a replacement over it. The next retirement attempt uses
