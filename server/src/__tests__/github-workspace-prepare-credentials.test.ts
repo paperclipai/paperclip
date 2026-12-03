@@ -10,6 +10,7 @@ import {
   agents,
   companies,
   companyMemberships,
+  connectionGrantMembers,
   connectionGrants,
   createDb,
   heartbeatRuns,
@@ -572,6 +573,29 @@ const support = external
       });
       expect(mixedResult.status).toBe("unavailable");
       expect(mixedResult.env).toEqual({});
+
+      // Shared organization PAT with a user-restricted audience denies users outside the audience.
+      const restrictedFixture = await seedLowTrustFixture({
+        responsibleUserId: "user-outside-audience",
+      });
+      const restrictedOrgPat = await addGitHubPatConnection(restrictedFixture, {
+        kind: "organization",
+        tokenValue: "github_pat_restricted_org_audience",
+      });
+      await db.insert(connectionGrantMembers).values({
+        companyId: restrictedFixture.companyId,
+        grantId: restrictedOrgPat.grantId,
+        subjectType: "user",
+        subjectId: "user-inside-audience",
+      });
+      const deniedAudienceResult = await resolveGitHubWorkspacePrepareCredentials(db, {
+        companyId: restrictedFixture.companyId,
+        agentId: restrictedFixture.agentId,
+        runId: restrictedFixture.runId,
+        remoteUrl: restrictedFixture.repoUrl,
+      });
+      expect(deniedAudienceResult.status).toBe("unavailable");
+      expect(deniedAudienceResult.env).toEqual({});
     });
 
     it("never falls back to company secrets or server-env GITHUB_TOKEN for low-trust workspace_prepare", async () => {

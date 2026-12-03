@@ -5,6 +5,7 @@ import {
   agents,
   companyMemberships,
   companySecrets,
+  connectionGrantMembers,
   connectionGrants,
   heartbeatRuns,
   issues,
@@ -548,6 +549,46 @@ async function resolveAuthorizedGitHubPat(
       }
       raw = resolved.value;
     } else {
+      if (grant.kind === "organization") {
+        const activeAudienceMember = responsibleUserId
+          ? await db
+              .select({ id: companyMemberships.id, role: companyMemberships.membershipRole })
+              .from(companyMemberships)
+              .where(
+                and(
+                  eq(companyMemberships.companyId, run.companyId),
+                  eq(companyMemberships.principalType, "user"),
+                  eq(companyMemberships.principalId, responsibleUserId),
+                  eq(companyMemberships.status, "active"),
+                ),
+              )
+              .limit(1)
+              .then((rows) => rows[0] ?? null)
+          : null;
+        const audience = await db
+          .select({ subjectId: connectionGrantMembers.subjectId })
+          .from(connectionGrantMembers)
+          .where(
+            and(
+              eq(connectionGrantMembers.companyId, run.companyId),
+              eq(connectionGrantMembers.grantId, grant.id),
+              eq(connectionGrantMembers.subjectType, "user"),
+            ),
+          );
+        if (
+          (responsibleUserId !== null &&
+            (!activeAudienceMember || activeAudienceMember.role === "viewer")) ||
+          (audience.length > 0 &&
+            (!responsibleUserId ||
+              !audience.some((member) => member.subjectId === responsibleUserId)))
+        ) {
+          return {
+            status: "unavailable",
+            source: "dedicated",
+            reason: "The responsible user is not in this GitHub PAT grant's audience",
+          };
+        }
+      }
       const secretId = grantRef?.secretId ?? authRef.secretId;
       const version = grantRef?.versionSelector ?? authRef.version ?? "latest";
       raw = await secrets.resolveSecretValue(run.companyId, secretId, version, {
