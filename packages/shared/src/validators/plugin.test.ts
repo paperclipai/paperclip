@@ -26,6 +26,16 @@ function buildSandboxProviderManifest(driver: Record<string, unknown>) {
   };
 }
 
+it("validates ordered login drivers against the same manifest", () => {
+  const manifest = buildSandboxProviderManifest({ kind: "environment_driver", supportsTasks: true, supportsLoginPty: true, creationOperationVersion: 1 });
+  const key = manifest.environmentDrivers[0]!.driverKey;
+  expect(pluginManifestV1Schema.safeParse({ ...manifest, loginDriverPreference: [key] }).success).toBe(true);
+  for (const preference of [[], [key, key], ["undeclared"]]) {
+    expect(pluginManifestV1Schema.safeParse({ ...manifest, loginDriverPreference: preference }).success).toBe(false);
+  }
+  expect(pluginManifestV1Schema.safeParse({ ...buildSandboxProviderManifest({}), loginDriverPreference: [key] }).success).toBe(false);
+});
+
 describe("plugin capability constants", () => {
   it("exposes each capability once", () => {
     expect(new Set(PLUGIN_CAPABILITIES).size).toBe(PLUGIN_CAPABILITIES.length);
@@ -342,6 +352,16 @@ describe("plugin UI slot validators", () => {
 });
 
 describe("sandbox provider capability declaration validators", () => {
+  it("bounds an optional per-agent concurrency default", () => {
+    for (const value of [1, 2, 50]) {
+      const parsed = pluginManifestV1Schema.parse(buildSandboxProviderManifest({ defaultMaxConcurrentRuns: value }));
+      expect(parsed.environmentDrivers?.[0]?.defaultMaxConcurrentRuns).toBe(value);
+    }
+    for (const value of [0, 51, 1.5, "2"]) {
+      expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ defaultMaxConcurrentRuns: value })).success).toBe(false);
+    }
+  });
+
   it("preserves a declared acquisition budget and keeps it optional", () => {
     const parsed = pluginManifestV1Schema.parse(
       buildSandboxProviderManifest({ defaultAcquireTimeoutMs: 300_000 }),
@@ -567,5 +587,28 @@ describe("agent environment slot requirements", () => {
   });
   it.each([{ agentEnvironmentDriver: "" }, { entityTypes: ["issue"] }, { entityTypes: ["agent", "issue"] }, { type: "page" }])("rejects unsupported requirements %j", patch => {
     expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, ...patch }).success).toBe(false);
+  });
+});
+
+describe("supported adapters", () => {
+  const taskDriver = { kind: "environment_driver", supportsTasks: true, supportsLoginPty: true, creationOperationVersion: 1 };
+  it("accepts a task driver that hosts the sign-in of every listed adapter", () => {
+    const parsed = pluginManifestV1Schema.parse(buildSandboxProviderManifest({ ...taskDriver,
+      supportedAdapters: ["claude_local", "codex_local", "grok_local", "copilot_runtime", "opencode_local"] }));
+    expect(parsed.environmentDrivers?.[0]?.supportedAdapters).toEqual(["claude_local", "codex_local", "grok_local", "copilot_runtime", "opencode_local"]);
+  });
+  it("rejects an adapter with a Paperclip sign-in on a driver that cannot host it", () => {
+    for (const driver of [{ ...taskDriver, supportsLoginPty: false }, { ...taskDriver, creationOperationVersion: undefined }]) {
+      expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...driver, supportedAdapters: ["grok_local"] })).success).toBe(false);
+    }
+    expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportsLoginPty: false,
+      supportedAdapters: ["copilot_runtime", "opencode_local"] })).success).toBe(true);
+  });
+  it("rejects the list outside a Runner task environment driver, and duplicates", () => {
+    for (const kind of ["sandbox_provider", undefined]) {
+      expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, kind, supportedAdapters: ["copilot_runtime"] })).success).toBe(false);
+    }
+    expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportsTasks: false, supportedAdapters: ["copilot_runtime"] })).success).toBe(false);
+    expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportedAdapters: ["claude_local", "claude_local"] })).success).toBe(false);
   });
 });

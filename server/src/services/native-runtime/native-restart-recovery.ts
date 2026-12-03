@@ -1657,6 +1657,17 @@ export async function claimNativeRestartRecoveries(input: {
         && !durableAuthority && stagedAttachment === null && providerEvents.length === 0;
       const inheritedRunnerIdentity = inheritedCheckpointOnly && Boolean(row.run.processPid || row.run.processGroupId)
         && await carriesInheritedRunnerIdentity(tx, row.run);
+      const pendingInheritedRequests = Array.isArray(checkpointRecord.pendingRuntimeRequests)
+        && checkpointRecord.pendingRuntimeRequests.length > 0;
+      const continuedSessionOnly = hasCheckpoint && checkpointIdentityMatches && providerEvents.length === 0
+        && !pendingInheritedRequests && checkpointRecord.activeTurnId == null && checkpointRecord.semanticResult == null
+        && checkpointRecord.terminal == null;
+      // Admission of a continued-session follow-up records the previous turn's
+      // provider session as sessionIdBefore and rebinds that turn's checkpoint
+      // to this run. Before any executor claims the run, both are inherited,
+      // not this run's provider work.
+      const unclaimedContinuedSessionCandidate = Boolean(row.run.sessionIdBefore) && continuedSessionOnly
+        && inheritedCheckpointOnly && checkpointRecord.providerSessionId === row.run.sessionIdBefore;
       let unclaimedBootstrap =
         remoteWorkspace?.state === "prepared" &&
         row.run.runnerProfileJson?.nativePreparationFencingVersion === NATIVE_PREPARATION_FENCING_VERSION &&
@@ -1672,11 +1683,16 @@ export async function claimNativeRestartRecoveries(input: {
         (!row.coordinator.leaseExpiresAt || row.coordinator.leaseExpiresAt <= now) &&
         !row.coordinator.failureDetail?.successorRunId &&
         (inheritedRunnerIdentity || (!row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt)) &&
-        !row.run.sessionIdBefore &&
+        (!row.run.sessionIdBefore || unclaimedContinuedSessionCandidate) &&
         !row.run.sessionIdAfter &&
         Boolean(row.run.nativeSessionId && row.run.runnerInstanceId) &&
         (!hasCheckpoint || inheritedCheckpointOnly) &&
         (!hasProviderEvidence || inheritedCheckpointOnly);
+      // Only a session that a settled earlier run of this session saved is
+      // inherited; any other carried session keeps its existing recovery decision.
+      if (unclaimedBootstrap && row.run.sessionIdBefore) {
+        unclaimedBootstrap = await carriesSettledPredecessorSession(tx, row.run, checkpointRecord.providerSessionId);
+      }
       if (unclaimedBootstrap) {
         if (activeNativeExecutionRunIds.has(row.run.id) &&
             controller.bootId === (await currentNativeControllerIdentity()).bootId) {
@@ -1690,11 +1706,6 @@ export async function claimNativeRestartRecoveries(input: {
       // backend may spawn a runner, and a remote runner exchanges commands only
       // through a Postgres controller checkpoint. With neither, nothing reached
       // a runner. The previous controller is gone (takeover was allowed above).
-      const pendingInheritedRequests = Array.isArray(checkpointRecord.pendingRuntimeRequests)
-        && checkpointRecord.pendingRuntimeRequests.length > 0;
-      const continuedSessionOnly = hasCheckpoint && checkpointIdentityMatches && providerEvents.length === 0
-        && !pendingInheritedRequests && checkpointRecord.activeTurnId == null && checkpointRecord.semanticResult == null
-        && checkpointRecord.terminal == null;
       const portablePreparation = pluginTask?.unlaunchedPortable === true && row.run.status === "running" &&
         row.coordinator.phase === "observed" && !durableAuthority && !row.run.sessionIdAfter &&
         row.run.runnerProfileJson?.nativePreparationFencingVersion === NATIVE_PREPARATION_FENCING_VERSION &&

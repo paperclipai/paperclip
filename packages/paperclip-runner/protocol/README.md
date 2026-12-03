@@ -63,7 +63,7 @@ unknown optional property. Existing runner binaries ignore the optional flag
 and do not provide observation; absence of an event does not establish support.
 
 The current Unix runner observes native Codex's managed `CODEX_HOME/auth.json`
-and the Codex/Grok ACPX session homes. It uses a non-recursive directory watch
+and the Codex/Grok ACPX session homes. For Antigravity it compares the refresh token in the ACP server or unified CLI credential file against the session seed. It uses a non-recursive directory watch
 plus a one-second polling fallback, so atomic file replacement is handled.
 Grok's initial inline subscription credential is the baseline, allowing a
 refresh during launcher startup to be detected. A first valid credential file
@@ -72,6 +72,9 @@ Account identity changes also emit updates, even when token values stay the
 same, and establish the baseline for later refreshes on the new account.
 Hosts must evaluate the current credential through their private credential
 channel and account checks; the event does not authorize an account switch.
+When the execution host supplies `PAPERCLIP_ACPX_AUTH_JSON_FILE` (see the
+Runner README), the observer also writes fresher same-account refreshes back
+to that file before the event, and does so even without the opt-in.
 Metadata-only changes, partial writes, and deletion do not emit updates.
 Unsupported harnesses and refreshes retained only in memory need
 their own observer or native-hook integration; adding this event does not make
