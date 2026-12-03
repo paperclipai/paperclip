@@ -416,6 +416,15 @@ release recorded for such a run no longer blocks execution, so the next wake or
 Retry starts normally. The failure-retry count of the chain does not change this,
 because the cancelled run did not make an attempt.
 
+The scheduled-retry promotion gate follows the same rule. When it refuses a
+retry that is still parked in `scheduled_retry`, it cancels the row with the
+gate's own error code (for example `issue_disposition_repair_superseded` when the
+user's new run superseded a disposition repair) and writes no cancellation
+record. Such a row, with `scheduledRetryAt` set, a gate error code, the same
+missing retained execution evidence and a settled predecessor, does not create
+a reconciliation hold either, and an earlier hold on it no longer blocks
+execution.
+
 Scheduling is in `server/src/services/heartbeat/scheduling.ts`. It owns timer
 ticks, issue-monitor claims and dispatch, exhausted-monitor recovery, and
 session-goal recovery. `createHeartbeatScheduling` binds explicit dependencies
