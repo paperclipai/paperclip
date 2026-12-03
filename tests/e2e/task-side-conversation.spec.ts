@@ -216,7 +216,7 @@ test("the related conversation follows a live source run", async ({ page, reques
   const agent = await read(await request.post(`/api/companies/${company.id}/agents`, { data: {
     name: "Process worker",
     adapterType: "process",
-    adapterConfig: { command: process.execPath, args: ["-e", "setTimeout(() => {}, 30000)"] },
+    adapterConfig: { command: process.execPath, args: ["-e", "require(\"node:net\").createServer().listen(0, \"localhost\")"], timeoutSec: 30 },
     runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
   } }));
   await read(await request.patch(`/api/issues/${source.id}`, { data: { assigneeAgentId: agent.id } }));

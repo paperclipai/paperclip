@@ -211,7 +211,7 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
               threadHeader={hasEarlier ? (
                 <button type="button" className="mx-auto block rounded px-3 py-2 text-sm hover:underline"
                   disabled={earlier.isFetching} onClick={() => { void earlier.load(); }}>
-                  {earlier.isFetching ? "Loading earlier messages…" : earlier.isError ? "Retry earlier messages" : "Load earlier messages"}
+                  {earlier.isFetching ? "Loading earlier messages…" : "Load earlier messages"}
                 </button>
               ) : undefined}
               interactions={interactions.data ?? []}
