@@ -223,6 +223,7 @@ export function AttentionInteractionResolver({
   };
 
   const acceptMutation = useMutation({
+    meta: { replay: "idempotent" },
     mutationFn: (input: {
       interaction: SuggestTasksInteraction | RequestConfirmationInteraction | RequestCheckboxConfirmationInteraction;
       selectedClientKeys?: string[];
@@ -240,6 +241,7 @@ export function AttentionInteractionResolver({
   });
 
   const rejectMutation = useMutation({
+    meta: { replay: "idempotent" },
     mutationFn: (input: { interactionId: string; reason?: string }) =>
       issuesApi.rejectInteraction(issueId, input.interactionId, input.reason),
     onMutate: () => onResolving?.({ label: "Rejected", outcome: "rejected" }),
@@ -248,6 +250,7 @@ export function AttentionInteractionResolver({
   });
 
   const respondMutation = useMutation({
+    meta: { replay: "idempotent" },
     mutationFn: (input: { interactionId: string; answers: AskUserQuestionsAnswer[] }) =>
       issuesApi.respondToInteraction(issueId, input.interactionId, { answers: input.answers }),
     onMutate: () => onResolving?.({ label: "Answered", outcome: "answered" }),
@@ -256,6 +259,7 @@ export function AttentionInteractionResolver({
   });
 
   const verdictsMutation = useMutation({
+    meta: { replay: "idempotent" },
     mutationFn: (input: {
       interactionId: string;
       verdicts: { id: string; verdict: RequestItemVerdictValue; reason?: string }[];
