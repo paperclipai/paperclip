@@ -1070,7 +1070,7 @@ export function connectionIntentService(db: Db) {
       eq(issueThreadInteractions.status, "pending"),
       eq(issueThreadInteractions.addresseeUserId, responsibleUserId),
       sql`${issueThreadInteractions.payload}->>'purpose' = 'ai'`,
-      sql`${issueThreadInteractions.payload}->>'serviceSlug' = ${provider}`,
+      sql`${issueThreadInteractions.payload}->>'serviceSlug' in (${provider}, ${aiConnectionCatalogSlug(provider)})`,
       sql`${issueThreadInteractions.payload}->>'repairConnectionId' = ${connectionId}`,
       sql`${issueThreadInteractions.payload}->'agentSetup' is null`,
     )).orderBy(desc(issueThreadInteractions.createdAt)).limit(1).for("update");
