@@ -1,8 +1,9 @@
 # AdKit
 
 Updated: 2026-12-03. Status: catalog definition reviewed against official
-documentation, live provider metadata and the provider's server source; live
-account qualification outstanding.
+documentation, live provider metadata and the provider's server source. A
+local instance completed discovery, client registration and the start of
+sign-in. Live account qualification is outstanding.
 
 AdKit (`adkit.so`) is an ads manager for AI agents. Its hosted MCP server reads
 and changes ad campaigns on Meta, Google, TikTok, LinkedIn, Reddit, Microsoft
@@ -64,8 +65,7 @@ sequenceDiagram
     actor U as User's browser
     participant UI as Paperclip UI<br/>/apps/connect?source=adkit
     participant S as Paperclip instance server<br/>(cloud or self-hosted, same path)
-    participant M as mcp.adkit.so<br/>(MCP resource and authorization server)
-    participant A as app.adkit.so<br/>(sign-in and approval screen)
+    participant M as mcp.adkit.so<br/>(MCP resource, authorization server and approval screen)
 
     U->>UI: Click "Continue to sign in"
     UI->>S: POST /companies/:id/tools/apps/connect with galleryKey adkit
@@ -82,8 +82,8 @@ sequenceDiagram
     S-->>UI: authorize URL with PKCE S256, state, scope and resource
     UI->>U: Open the authorize URL
     U->>M: GET /api/mcp/oauth/authorize (scope mcp)
-    M-->>U: Redirect to the AdKit approval screen
-    U->>A: Sign in, choose the access level, click "Authorize agent"
+    M-->>U: 302 to the AdKit approval screen at /setup
+    U->>M: Sign in, choose the access level, click "Authorize agent"
     U->>S: 302 to GET /api/tools/oauth/callback with code and state
     S->>M: POST /api/mcp/oauth/token (code and code_verifier)
     M-->>S: access_token and refresh_token
@@ -180,8 +180,14 @@ The AdKit approval screen shows the client name, the redirect URL, the access
 level, the signed-in email address, and the **Authorize agent** and **Deny**
 buttons. **Authorize agent** is enabled as soon as the screen loads; there is
 no intentional delay. A signed-out user signs in first and returns to the same
-screen. This description comes from the AdKit application source. The screen
-was not opened through Paperclip.
+screen. This description comes from the AdKit application source.
+
+On 2026-12-03 a local instance built the authorize URL, and AdKit answered it
+with HTTP 302 to the approval screen at `https://mcp.adkit.so/setup`. The
+request carried the client name `Paperclip localhost-3199`. No person signed
+in, so the screen itself was not exercised. Paperclip opens the screen in a
+new window and keeps an **Open sign-in in a new tab** link for browsers that
+block the window.
 
 ## Capabilities and policy
 
@@ -278,13 +284,15 @@ frame.
 
 ## Validation hook
 
-No account-bound live proof was run. The rows below record what was checked
-on 2026-12-03 without an AdKit account.
+Environment: local instance in `local_trusted` mode at
+`http://127.0.0.1:3199`, embedded database, 2026-12-03, on `master` at
+`0208bbfbf` plus this definition. No AdKit account was used, so the lifecycle
+stops before consent.
 
 | Scenario | `mcp-oauth` |
 | --- | --- |
-| Setup and consent | Not run. |
-| Authentication | Not run. Public metadata and the four registration probes above passed. |
+| Setup and consent | Partial. The AdKit card and both icons show in Apps in the light and dark themes. `/apps/connect?source=adkit` opened the sign-in method. Preflight reported a reachable endpoint (HTTP 401), OAuth metadata and a registration endpoint. Consent: not run. |
+| Authentication | Partial. Discovery selected the issuer `https://mcp.adkit.so`. Registration returned a public client for `http://localhost:3199/api/tools/oauth/callback`, and Paperclip saved a draft connection. The authorize URL carried PKCE `S256`, `state`, the scope `mcp` and the resource `https://mcp.adkit.so`. AdKit answered it with HTTP 302 to its approval screen. Sign-in and the token exchange: not run. |
 | Catalog and configuration | Not run. A unit test covers the reviewed tool list. |
 | Allowed execution | Not run. |
 | Denied execution | Not run. |
@@ -296,7 +304,7 @@ on 2026-12-03 without an AdKit account.
 Limits of this evidence:
 
 - No sign-in, token exchange, tool discovery or governed call was made
-  through Paperclip.
+  through Paperclip. The draft connection never became active.
 - The token lifetime, the refresh grant and the approval screen are described
   from the AdKit source, not from an observed connection.
 - Sign-in from an HTTPS instance was not exercised. Registration with an HTTPS

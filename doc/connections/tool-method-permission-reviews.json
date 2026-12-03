@@ -82,7 +82,7 @@
       ],
       "reviewedAt": "2026-12-03",
       "liveProof": "not-run",
-      "evidenceLimit": "Public metadata, the provider's documentation and the provider's server source only. 2026-12-03: the protected-resource document names one authorization server and the scope mcp; the authorization-server document advertises the authorization_code and refresh_token grants, PKCE S256, public clients and a registration endpoint. Registration probes returned HTTP 200 for a localhost callback, a Paperclip Cloud HTTPS callback and a self-hosted HTTPS callback. No Paperclip account connection, sign-in, discovery, governed call, token refresh or revocation was run."
+      "evidenceLimit": "Public metadata, the provider's documentation and the provider's server source only. 2026-12-03: the protected-resource document names one authorization server and the scope mcp; the authorization-server document advertises the authorization_code and refresh_token grants, PKCE S256, public clients and a registration endpoint. Registration probes returned HTTP 200 for a localhost callback, a Paperclip Cloud HTTPS callback and a self-hosted HTTPS callback. A local instance ran preflight, discovery and dynamic client registration, saved a draft connection, and built an authorize URL that AdKit answered with HTTP 302 to its approval screen. No sign-in, token exchange, tool discovery, governed call, token refresh or revocation was run."
     },
     {
       "app": "airtable",
