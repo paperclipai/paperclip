@@ -103,6 +103,17 @@ import {
   models as kimiModels,
 } from "@paperclipai/adapter-kimi-local";
 import {
+  execute as mcodeExecute,
+  listMcodeSkills,
+  syncMcodeSkills,
+  testEnvironment as mcodeTestEnvironment,
+  sessionCodec as mcodeSessionCodec,
+} from "@paperclipai/adapter-mcode-local/server";
+import {
+  agentConfigurationDoc as mcodeAgentConfigurationDoc,
+  models as mcodeModels,
+} from "@paperclipai/adapter-mcode-local";
+import {
   createHermesGatewayServerAdapter,
   createHermesLocalServerAdapter,
 } from "@paperclipai/hermes-paperclip-adapter";
@@ -949,6 +960,32 @@ const kimiLocalAdapter: ServerAdapterModule = {
   agentConfigurationDoc: kimiAgentConfigurationDoc,
 };
 
+const mcodeLocalAdapter: ServerAdapterModule = {
+  type: "mcode_local",
+  runtimeToolDelivery: "environment",
+  execute: mcodeExecute,
+  testEnvironment: mcodeTestEnvironment,
+  acp: {
+    agentId: "mcode",
+    skillsMode: "unsupported",
+    prerequisites: {
+      packages: ["@minimax-ai/code"],
+    },
+  },
+  listSkills: listMcodeSkills,
+  syncSkills: syncMcodeSkills,
+  sessionCodec: mcodeSessionCodec,
+  sessionManagement: getAdapterSessionManagement("mcode_local") ?? undefined,
+  models: mcodeModels,
+  supportsLocalAgentJwt: true,
+  supportsInstructionsBundle: true,
+  instructionsPathKey: "instructionsFilePath",
+  requiresMaterializedRuntimeSkills: false,
+  getRuntimeCommandSpec: (config) =>
+    buildNpmRuntimeCommandSpec(config, "mcode", "@minimax-ai/code"),
+  agentConfigurationDoc: mcodeAgentConfigurationDoc,
+};
+
 const hermesGatewayAdapter: ServerAdapterModule = {
   ...createHermesGatewayServerAdapter(),
   runtimeToolDelivery: "invocation_context",
@@ -1059,6 +1096,7 @@ function registerBuiltInAdapters() {
     geminiLocalAdapter,
     grokLocalAdapter,
     kimiLocalAdapter,
+    mcodeLocalAdapter,
     hermesGatewayAdapter,
     hermesLocalAdapter,
     openclawGatewayAdapter,

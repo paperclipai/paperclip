@@ -106,6 +106,11 @@ const adapterDisplayMap: Record<string, AdapterDisplayInfo> = {
     description: "Kimi Code CLI harness",
     icon: Moon,
   },
+  mcode_local: {
+    label: "MiniMax Code",
+    description: "MiniMax Code CLI harness",
+    icon: Sparkles,
+  },
   hermes_gateway: {
     label: "Hermes Gateway",
     description: "Remote Hermes API server",

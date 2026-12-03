@@ -503,7 +503,7 @@ describe("shared ACPX engine runtime behavior", () => {
     const resaved = await fs.readFile(file, "utf8");
     for (const value of ["first-fixture-credential", "legacy-fixture-credential", "rotated-fixture-credential"]) expect(resaved).not.toContain(value);
   });
-  it.each(["claude", "codex", "gemini", "kimi", "custom"])("defaults the legacy %s engine to full auto on fresh and resumed runs", async (agent) => {
+  it.each(["claude", "codex", "gemini", "kimi", "mcode", "custom"])("defaults the legacy %s engine to full auto on fresh and resumed runs", async (agent) => {
     const root = await makeTempRoot();
     const config = {
       agent, cwd: root, stateDir: path.join(root, "state"),
@@ -801,6 +801,18 @@ describe("shared ACPX engine runtime behavior", () => {
     ]);
   });
 
+  it("sends MiniMax Code its model and thinking effort under its own option keys", async () => {
+    const { configOptions } = await runExecutor({
+      agent: "mcode",
+      model: "m:minimax:MiniMax-M3:v:thinking",
+      thinkingEffort: "high",
+    });
+    expect(configOptions).toEqual([
+      { key: "model", value: "m:minimax:MiniMax-M3:v:thinking" },
+      { key: "thinkingEffort", value: "high" },
+    ]);
+  });
+
   it("bounds Codex shell inheritance even without model overrides or an agent identity", async () => {
     const { configOptions, meta } = await runExecutor({ agent: "codex" });
 
@@ -813,7 +825,7 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(configOptions).toEqual([]);
   });
 
-  it.each(["claude", "codex", "gemini", "kimi", "custom"])("delivers the shared owned sections at the %s ACP turn boundary", async (agent) => {
+  it.each(["claude", "codex", "gemini", "kimi", "mcode", "custom"])("delivers the shared owned sections at the %s ACP turn boundary", async (agent) => {
     const root = await makeTempRoot();
     const context = createPromptContextFixture();
     const config = { agent, agentCommand: "node ./fixture-acp.js", cwd: root, stateDir: path.join(root, "state"), mode: "persistent" };
@@ -3213,7 +3225,7 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(first.result.sessionParams?.configFingerprint).not.toBe(second.result.sessionParams?.configFingerprint);
   });
 
-  it.each(["claude", "codex", "grok", "gemini", "kimi"])("resumes %s with added and removed MCP servers and current credentials", async (agent) => {
+  it.each(["claude", "codex", "grok", "gemini", "kimi", "mcode"])("resumes %s with added and removed MCP servers and current credentials", async (agent) => {
     const root = await makeTempRoot();
     // This fixture injects its runtime. Keep session identity independent of
     // host CLI discovery/version probes while testing MCP credential changes.

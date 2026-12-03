@@ -15,6 +15,7 @@ const brandMarks: Record<string, { src: string; dark?: string }> = {
     src: "/brands/adapters/kimi-color-light.svg",
     dark: "/brands/adapters/kimi-color.svg",
   },
+  mcode_local: { src: "/brands/adapters/minimax-color.svg" },
   kimi_runtime: {
     src: "/brands/adapters/kimi-color-light.svg",
     dark: "/brands/adapters/kimi-color.svg",

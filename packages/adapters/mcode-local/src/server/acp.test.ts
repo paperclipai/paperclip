@@ -1,0 +1,68 @@
+import { describe, expect, it, vi } from "vitest";
+import { buildMcodeAcpConfig, mcodeAcpUnavailableReason, resolveMcodeAcpCommand } from "./acp.js";
+import { execute } from "./execute.js";
+import { testEnvironment } from "./test.js";
+
+describe("buildMcodeAcpConfig", () => {
+  it("targets the mcode agent and derives the `mcode acp` command from `command`", () => {
+    const out = buildMcodeAcpConfig({ command: "mcode", cwd: "/work" });
+    expect(out).toMatchObject({ agent: "mcode", agentCommand: "mcode acp", mode: "persistent", cwd: "/work" });
+  });
+
+  it("appends shell-quoted extraArgs to the ACP command", () => {
+    expect(resolveMcodeAcpCommand({ extraArgs: ["--append-system-prompt", "it's fine"] }))
+      .toBe(`mcode acp '--append-system-prompt' 'it'"'"'s fine'`);
+  });
+
+  it("prefers an explicit agentCommand override", () => {
+    expect(buildMcodeAcpConfig({ agentCommand: "/opt/mcode acp" }).agentCommand).toBe("/opt/mcode acp");
+  });
+
+  it("drops the default model and keeps any other", () => {
+    expect("model" in buildMcodeAcpConfig({ model: "m:minimax:MiniMax-M3.1-Flash:v:thinking" })).toBe(false);
+    expect(buildMcodeAcpConfig({ model: "m:minimax:MiniMax-M3:v:" }).model).toBe("m:minimax:MiniMax-M3:v:");
+  });
+
+  it("keeps the thinking effort only for models that advertise it", () => {
+    expect(buildMcodeAcpConfig({ effort: "high" }).effort).toBe("high");
+    expect(buildMcodeAcpConfig({ model: "m:minimax:MiniMax-M3.1-Flash:v:", effort: "high" }).effort).toBe("high");
+    expect("effort" in buildMcodeAcpConfig({ model: "m:minimax:MiniMax-M3:v:thinking", effort: "high" })).toBe(false);
+  });
+});
+
+describe("mcode availability", () => {
+  const missing = { command: "/nonexistent/paperclip-test/mcode" };
+
+  it("reports a missing command", async () => {
+    await expect(mcodeAcpUnavailableReason({ config: {} })).resolves.toBeNull();
+    await expect(mcodeAcpUnavailableReason({ config: missing })).resolves.toContain("not available");
+  });
+
+  it("rejects a remote target", async () => {
+    const executionTarget = {
+      kind: "remote" as const,
+      transport: "ssh" as const,
+      remoteCwd: "/remote/workspace",
+      workspaceRealization: { mode: "in_place" as const, authoritativeRoot: "/remote/workspace", pathAliases: [], outboundRestorePaths: [] },
+      spec: { useHostAuth: true, host: "ssh.example.test", port: 22, username: "fixture", remoteCwd: "/remote/workspace",
+        remoteWorkspacePath: "/remote/workspace", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+    };
+    await expect(mcodeAcpUnavailableReason({ config: {}, executionTarget })).resolves.toContain("local environment only");
+  });
+
+  it("fails the run before starting a process when the command is missing", async () => {
+    const onSpawn = vi.fn();
+    await expect(execute({ config: missing, onSpawn } as never)).resolves.toMatchObject({
+      exitCode: 1,
+      errorCode: "adapter_engine_unavailable",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    });
+    expect(onSpawn).not.toHaveBeenCalled();
+  });
+
+  it("fails the environment test when the command is missing", async () => {
+    const result = await testEnvironment({ adapterType: "mcode_local", config: missing } as never);
+    expect(result.status).toBe("fail");
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "mcode_command_missing", level: "error" }));
+  });
+});

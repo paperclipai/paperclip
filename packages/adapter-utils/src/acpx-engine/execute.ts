@@ -665,6 +665,7 @@ const ACPX_INHERITED_PROVIDER_ENV_KEYS: Readonly<Record<string, ReadonlySet<stri
     "KIMI_MODEL_PROVIDER_TYPE",
     "KIMI_CODE_HOME",
   ]),
+  mcode: new Set(["MINIMAX_DATA_DIR"]),
   grok: new Set(["XAI_API_KEY"]),
 };
 
@@ -898,6 +899,9 @@ async function resolveBuiltInAgentCommand(input: {
     // Kimi Code exposes its ACP server via the `kimi acp` subcommand (stdio),
     // rather than a flag (gemini) or a dedicated bin (claude/codex).
     return { command: "kimi acp", shellCommand: "kimi acp" };
+  }
+  if (agent === "mcode") {
+    return { command: "mcode acp", shellCommand: "mcode acp" };
   }
   const binName = agent === "claude" ? "claude-agent-acp" : agent === "codex" ? "codex-acp" : null;
   if (!binName) return null;
@@ -2334,7 +2338,7 @@ async function buildRuntime(input: {
       : null,
     // Qualified built-in ACP harnesses reconnect to the supplied MCP servers
     // on session/load. Keep their conversation identity independent of tools.
-    mcpServers: ["claude", "codex", "grok", "gemini", "kimi"].includes(acpxAgent) ? [] : mcpIdentity,
+    mcpServers: ["claude", "codex", "grok", "gemini", "kimi", "mcode"].includes(acpxAgent) ? [] : mcpIdentity,
     secretManifestHash: shortHash(secretManifest),
     // Fold the resolved adapter env (all applied user-configured values —
     // plain, secret_ref, and stable PAPERCLIP_* config such as an explicit
@@ -2811,7 +2815,7 @@ function sessionConfigOptions(prepared: AcpxPreparedRuntime): Array<{ key: strin
   }
   if (prepared.requestedThinkingEffort && prepared.acpxAgent !== "codex") {
     options.push({
-      key: "effort",
+      key: prepared.acpxAgent === "mcode" ? "thinkingEffort" : "effort",
       value: prepared.requestedThinkingEffort,
     });
   }
