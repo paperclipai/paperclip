@@ -89,6 +89,10 @@ must be null. The actual run's admitted assignment, runner, session, turn, item
 and one ordered start/completion pair must agree. Progress events can occur
 between the pair. Duplicate start/completion events fail. This path does not
 change the independent saved-output, revision authorship, reload or source checks.
+Verified library and assigned-skill text retains literal numeric line prefixes.
+Only file-reader output has presentation line numbers removed. Native loaders
+share run admission and ordered call checks; Codex uses the same run admission
+with its own semantic receipt checks.
 
 Codex's dynamic tool display is not first-party authority. Its raw name,
 optional namespace or read-only hint cannot qualify a read. For Codex, the

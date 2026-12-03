@@ -7,18 +7,18 @@ const fixture = savedSkillFixture("library-loader", "62ff548dfec748da8fef6d5fbf6
 const binding = { companyId: "company", agentId: "agent", runId: "run" };
 const key = `company/${binding.companyId}/${fixture.slug}`;
 
-function observations() {
+function observations(sourceFixture = fixture) {
   const skill = { id: "skill", key, currentVersionId: "version" };
   const assignments = { entries: [{ key, versionId: "version" }] };
   const run: Row = { ...binding, id: binding.runId, runtimeMode: "native", runnerInstanceId: "runner", nativeSessionId: "session",
     contextSnapshot: { skillSelectionSnapshot: true, skillVersions: { [key]: "version" } },
     runnerProfileJson: { nativeExecutionInput: { provider: { kind: "opencode" }, runtimeContext: { skills: assignments.entries } } } };
   // Shape of a retained native library load. All identities and source bytes are synthetic.
-  const result: Row = { id: skill.id, skillId: skill.id, key, name: fixture.name, slug: fixture.slug,
+  const result: Row = { id: skill.id, skillId: skill.id, key, name: sourceFixture.name, slug: sourceFixture.slug,
     versionId: "version", sourceType: "managed", trustLevel: "markdown_only", compatibility: "compatible",
     description: "Make a receipt using this saved procedure.", instruction: "Use this versionId for further pages and referenced files.",
-    path: "SKILL.md", text: fixture.markdown, byteSize: Buffer.byteLength(fixture.markdown),
-    sha256: createHash("sha256").update(fixture.markdown).digest("hex"), nextOffset: null,
+    path: "SKILL.md", text: sourceFixture.markdown, byteSize: Buffer.byteLength(sourceFixture.markdown),
+    sha256: createHash("sha256").update(sourceFixture.markdown).digest("hex"), nextOffset: null,
     files: [{ kind: "skill", path: "SKILL.md" }], fileCount: 1, nextFileOffset: null };
   const output = JSON.stringify({ type: "inputText", text: JSON.stringify(result) });
   const events: Row[] = ["started", "progressed", "completed"].map((phase, index) => {
@@ -37,7 +37,7 @@ function observations() {
 }
 type Observations = ReturnType<typeof observations>;
 const completed = (v: Observations) => v.events.find(row => row.eventType === "tool.execution.completed")!.payload.prpEvent.payload;
-const read = (v: Observations) => savedSkillReadReceipts(v.events, binding, fixture, undefined,
+const read = (v: Observations, sourceFixture = fixture) => savedSkillReadReceipts(v.events, binding, sourceFixture, undefined,
   savedSkillReadAssignment(v.skill, v.assignments, v.run), v.run);
 function result(v: Observations, change: (r: Row) => void) {
   const p = completed(v), wrapper = JSON.parse(p.output), value = JSON.parse(wrapper.text);
@@ -52,6 +52,11 @@ describe("saved-skill native library load", () => {
     const v = observations();
     for (const row of v.events) delete row.payload.prpEvent.payload.target;
     expect(read(v)).toHaveLength(1);
+  });
+  it.each(["1: ", "2|", "3→"])("preserves literal source prefixes %s", prefix => {
+    const procedure = `${prefix}${fixture.procedure}`;
+    const sourceFixture = { ...fixture, procedure, markdown: fixture.markdown.replace(fixture.procedure, procedure) };
+    expect(read(observations(sourceFixture), sourceFixture)).toHaveLength(1);
   });
   it.each([
     ["skill id", (v: Observations) => result(v, r => { r.skillId = "foreign"; })],
