@@ -26,17 +26,23 @@ function pointerSelector(): string {
   return block.slice(selectorStart, declaration).replace(/\s+/g, " ").trim();
 }
 
+function pointerSelectors(): string[] {
+  return pointerSelector()
+    .split(",")
+    .map((selector) => selector.replace(/^@layer base \{\s*/, "").replace(/\s*\{$/, "").trim());
+}
+
 describe("base-layer pointer cursor", () => {
   it("shows the pointer on enabled native buttons and button-role elements", () => {
-    const selector = pointerSelector();
-    expect(selector).toContain("button:not(:disabled)");
-    expect(selector).toContain('[role="button"]:not([aria-disabled="true"])');
+    const selectors = pointerSelectors();
+    expect(selectors).toContain("button:not(:disabled):not([aria-disabled=\"true\"]):not([role=\"option\"]):not([role=\"menuitem\"]):not([role=\"menuitemcheckbox\"]):not([role=\"menuitemradio\"])");
+    expect(selectors).toContain('[role="button"]:not([aria-disabled="true"])');
   });
 
   it("keeps disabled, option, and menu-item controls on the default cursor", () => {
-    const selector = pointerSelector();
-    expect(selector).toContain('[aria-disabled="true"]');
-    expect(selector).toContain('[role="option"]');
-    expect(selector).toContain('[role="menuitem"]');
+    const [nativeButton] = pointerSelectors();
+    for (const exclusion of ['[aria-disabled="true"]', '[role="option"]', '[role="menuitem"]', '[role="menuitemcheckbox"]', '[role="menuitemradio"]']) {
+      expect(nativeButton).toContain(`:not(${exclusion})`);
+    }
   });
 });
