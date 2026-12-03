@@ -182,4 +182,42 @@ describe("managed Runner connection test status", () => {
     const result = readiness(); result.checks.push({ code: "provider_configuration_warning", level: "warn", message: "Check the selected provider configuration." }); runtimeProbe.mockResolvedValue(result);
     expect((await testConnection()).status).toBe("warn");
   });
+  it("marks local OpenAI subscription hello probes from ACP codex configs with codexAcpProbe", async () => {
+    const service = agentEnvironmentTestService({} as Db);
+    claudeProbe
+      .mockResolvedValueOnce({
+        adapterType: "codex_local",
+        status: "pass",
+        testedAt: checkedAt,
+        checks: [{ code: "codex_acp_runtime_scaffold", level: "info", message: "ACP ready." }],
+      })
+      .mockResolvedValueOnce({
+        adapterType: "codex_local",
+        status: "pass",
+        testedAt: checkedAt,
+        checks: [{ code: "codex_hello_probe_passed", level: "info", message: "Codex hello probe succeeded." }],
+      });
+    const binding = {
+      provider: "openai",
+      method: "subscription",
+      mode: "shared",
+      connectionId: "connection-1",
+      grantId: "grant-1",
+    } as const;
+    const managed = {
+      identity: "fixture-identity",
+      attribution: { provider: "openai", connectionId: "connection-1", grantId: "grant-1" },
+    } as Parameters<typeof service.testManagedEnvironment>[3];
+    const result = await service.testManagedEnvironment("codex_local", {
+      companyId: "company-1",
+      adapterType: "codex_local",
+      executionTarget: null,
+      config: { model: "gpt-6.2-astra", env: {}, managedAiConnection: { method: "subscription" } },
+    }, binding, managed);
+    expect(result.status).toBe("pass");
+    expect(claudeProbe).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      adapterType: "codex_local",
+      config: expect.objectContaining({ engine: "cli", codexAcpProbe: true }),
+    }));
+  });
 });

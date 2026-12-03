@@ -679,3 +679,120 @@ describe("codex remote environment diagnostics", () => {
     expect(await fs.readFile(path.join(externalHome, "auth.json"), "utf8")).toBe(external);
   });
 });
+
+describe("codex ACP hello probe binary resolution", () => {
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("probes the bundled codex-acp Codex binary rather than global codex for local ACP probes", async () => {
+    const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-test-acp-bundled-"));
+    try {
+      runAdapterExecutionTargetProcess.mockResolvedValueOnce({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        stdout: "codex-cli 0.170.0\n",
+        stderr: "",
+        pid: 111,
+        startedAt: new Date().toISOString(),
+      });
+
+      const result = await testEnvironment({
+        companyId: "company-1",
+        adapterType: "codex_local",
+        config: {
+          engine: "cli",
+          codexAcpProbe: true,
+          cwd,
+          model: "gpt-6.2-astra",
+          managedAiConnection: { method: "subscription" },
+          env: {},
+        },
+        executionTarget: null,
+      });
+
+      expect(result.status).toBe("pass");
+      expect(result.checks.find((check) => check.code === "codex_cli_version_compatible")).toMatchObject({
+        level: "info",
+        message: "Codex CLI 0.170.0 satisfies the 0.169.1 minimum for gpt-6.2-astra.",
+      });
+      expect(result.checks.some((check) => check.code === "codex_hello_probe_passed")).toBe(true);
+      expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(2);
+      const versionCall = runAdapterExecutionTargetProcess.mock.calls[0] as unknown as [string, unknown, string, string[]];
+      const probeCall = runAdapterExecutionTargetProcess.mock.calls[1] as unknown as [string, unknown, string, string[]];
+      expect(versionCall[2]).toBe(process.execPath);
+      expect(versionCall[3]?.[0]).toMatch(/bin[\\/]codex\.js$/);
+      expect(versionCall[3]?.[1]).toBe("--version");
+      expect(probeCall[2]).toBe(process.execPath);
+      expect(probeCall[3]?.[0]).toBe(versionCall[3]?.[0]);
+      expect(probeCall[3]).toContain("exec");
+    } finally {
+      await fs.rm(cwd, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it("uses CODEX_PATH when configured for a local ACP probe and keeps plain codex for explicit CLI", async () => {
+    const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-test-acp-codex-path-"));
+    try {
+      runAdapterExecutionTargetProcess.mockResolvedValueOnce({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        stdout: "codex-cli 0.170.0\n",
+        stderr: "",
+        pid: 111,
+        startedAt: new Date().toISOString(),
+      });
+
+      const acpWithOverride = await testEnvironment({
+        companyId: "company-1",
+        adapterType: "codex_local",
+        config: {
+          engine: "cli",
+          codexAcpProbe: true,
+          cwd,
+          model: "gpt-6.2-astra",
+          env: { OPENAI_API_KEY: "sk-test", CODEX_PATH: "/custom/bin/codex-0.170" },
+        },
+        executionTarget: null,
+      });
+
+      expect(acpWithOverride.status).toBe("pass");
+      const overrideCall = runAdapterExecutionTargetProcess.mock.calls[0] as unknown as [string, unknown, string, string[]];
+      expect(overrideCall[2]).toBe("/custom/bin/codex-0.170");
+      expect(overrideCall[3]).toEqual(["--version"]);
+
+      runAdapterExecutionTargetProcess.mockClear();
+      runAdapterExecutionTargetProcess.mockResolvedValueOnce({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        stdout: "codex-cli 0.169.0\n",
+        stderr: "",
+        pid: 112,
+        startedAt: new Date().toISOString(),
+      });
+
+      const explicitCli = await testEnvironment({
+        companyId: "company-1",
+        adapterType: "codex_local",
+        config: {
+          engine: "cli",
+          cwd,
+          model: "gpt-6.2-astra",
+          env: { OPENAI_API_KEY: "sk-test" },
+        },
+        executionTarget: null,
+      });
+
+      expect(explicitCli.status).toBe("fail");
+      expect(explicitCli.checks.some((check) => check.code === "codex_cli_version_incompatible")).toBe(true);
+      const cliCall = runAdapterExecutionTargetProcess.mock.calls[0] as unknown as [string, unknown, string, string[]];
+      expect(cliCall[2]).toBe("codex");
+      expect(cliCall[3]).toEqual(["--version"]);
+    } finally {
+      await fs.rm(cwd, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+});
