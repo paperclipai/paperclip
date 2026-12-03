@@ -520,19 +520,20 @@ describe("session replay", () => {
   it("hides the inline error retry link only when primaryHandlesRetry is enabled", async () => {
     const failedLogin = {
       ...login,
+      isolated: true,
       status: "expired" as const,
       error: "Google sign-in did not complete. Start sign-in again.",
     };
     const standalone = await render(
       <LocalProviderLoginInstructions adapterType="antigravity_runtime" hostedRedirect login={failedLogin} />,
     );
-    expect(standalone.textContent).toContain("Start sign-in again");
+    expect(standalone.textContent).toContain("Restart sign-in");
 
     const footerOwned = await render(
       <LocalProviderLoginInstructions adapterType="antigravity_runtime" hostedRedirect primaryHandlesRetry login={failedLogin} />,
     );
     expect(footerOwned.textContent).toContain("Google sign-in did not complete.");
-    expect(Array.from(footerOwned.querySelectorAll("button")).find(b => b.textContent === "Start sign-in again")).toBeUndefined();
+    expect(Array.from(footerOwned.querySelectorAll("button")).find(b => b.textContent === "Restart sign-in")).toBeUndefined();
   });
 
   it("maps local/hosted sign-in state to the expected primary footer CTA", () => {

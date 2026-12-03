@@ -918,6 +918,6 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
       </div>}
     </>}
     {login?.error && <p role="alert">{login.error}</p>}
-    {showInlineRetry && <button type="button" className="underline underline-offset-4" onClick={login!.retry}>{isolated ? "Start sign-in again" : "Check again"}</button>}
+    {showInlineRetry && <button type="button" className="underline underline-offset-4" onClick={login!.retry}>{isolated ? "Restart sign-in" : "Check again"}</button>}
   </div>;
 }
