@@ -116,7 +116,7 @@ export function TaskChatAgentIdentity({
   return (
     <Link
       to={taskAgents ? `/chats/${encodeURIComponent(agentRef)}` : agentDetailHref(agent.id)}
-      className={cn(className, "no-underline hover:no-underline")}
+      className={cn(className, "hover:underline focus-visible:underline")}
       data-testid="task-chat-agent-identity"
     >
       {identity}
