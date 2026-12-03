@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { agents, companies, companySkills, createDb, environments, pluginCompanySettings, plugins, resourceLifecycleEvents, type Db } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -210,7 +210,18 @@ describeDatabase("environment managed skills", () => {
       expect((await create("Unavailable")).status).toBe(201);
       expect(await installed()).toHaveLength(0);
       await db.update(plugins).set({ status: "ready" }).where(eq(plugins.id, pluginId));
-      expect((await create("Draft")).status).toBe(201);
+      const held = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+      const lock = db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`environment-skill:${companyId}:${pluginId}:computer-use`}, 0))`);
+        held.resolve();
+        await release.promise;
+      });
+      try {
+        await held.promise;
+        const response = await Promise.race([create("Draft"), new Promise<null>(resolve => setTimeout(() => resolve(null), 15_000))]);
+        expect(response?.status).toBe(201);
+        expect(await installed()).toHaveLength(0);
+      } finally { release.resolve(); await lock; }
       await vi.waitFor(async () => expect(await installed()).toHaveLength(1), { timeout: 20_000, interval: 50 });
     } finally { await instanceSettingsService(db).update({ defaultEnvironmentId: null }); }
   });
