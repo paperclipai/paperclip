@@ -190,6 +190,23 @@ test("canary dry run, runner support, chat, docker and test-only edits select th
     assert.equal(selected(plan([file]), "docker_context_integrity"), true, `docker: ${file}`);
   }
   assert.deepEqual([...selectedTasks(plan(["tests/e2e/smoke.spec.ts"]))].sort(), ["ci:e2e", "ci:typecheck"]);
+  for (const file of [
+    "tests/release-smoke/docker-auth-onboarding.spec.ts",
+    "tests/release-smoke/onboarding-scenario.ts",
+    "tests/release-smoke/playwright.config.ts",
+  ]) {
+    const result = plan([file]);
+    assert.equal(result.forceReason, null, file);
+    assert.deepEqual([...selectedTasks(result)].sort(), ["ci:e2e", "ci:typecheck"], file);
+  }
+  for (const file of [
+    "ui/src/components/OnboardingWizard.tsx",
+    "ui/src/pages/AgentChat.tsx",
+    "server/src/services/onboarding-chat.ts",
+    "packages/shared/src/question-set.ts",
+  ]) {
+    assert.equal(selected(plan([file]), "e2e_shards"), true, file);
+  }
   assert.deepEqual([...selectedTasks(plan(["tests/runner-e2e/catalog.test.ts"]))].sort(), ["ci:runner-e2e-support", "ci:runner-package", "ci:runner-static", "ci:typecheck"]);
   assert.equal(selectedTasks(plan(["packages/paperclip-runner/src/index.ts"])).has("ci:runner-package"), true);
   assert.equal(selectedTasks(plan(["packages/adapter-utils/src/github-launcher.ts"])).has("ci:runner-package"), true);

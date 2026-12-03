@@ -227,7 +227,7 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
       await vi.waitFor(() => expect(login.authorizationUrl).toBe(url), { timeout: 5000 });
       login.submitCode?.("fixture-code");
       await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
-      expect(login.error).toContain("Claude rejected the authorization code");
+      expect(login.error).toContain("Claude could not finish sign-in");
       expect(login.error).not.toContain("fixture-code");
       await expect(readFile(path.join(home, ".credentials.json"))).rejects.toMatchObject({ code: "ENOENT" });
     } finally { login.abort(); }

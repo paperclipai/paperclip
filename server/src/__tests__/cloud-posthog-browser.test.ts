@@ -49,23 +49,28 @@ describe("browser analytics config exposure", () => {
       environment: "production",
       stackId: "stack-1",
       replayEnabled,
-      consentRequired: null,
+      replayWorkContentEnabled: false,
+      consentRequired: false,
       cloudTrialInferenceEnabled: false,
+      onboardingVariant: "baseline",
     });
   });
 
-  it("decides consent from the configured edge country header, and leaves it to the browser otherwise", () => {
+  it("exposes the deployment's work content opt-in only while replay is on", () => {
+    const env = { ...CLOUD, ...TOKEN, ...BROWSER, PAPERCLIP_POSTHOG_REPLAY_WORK_CONTENT_ENABLED: "1" };
+    expect(resolveBrowserAnalyticsConfig(env)?.replayWorkContentEnabled).toBe(true);
+    expect(resolveBrowserAnalyticsConfig({ ...env, PAPERCLIP_POSTHOG_REPLAY_ENABLED: "0" })?.replayWorkContentEnabled).toBe(false);
+  });
+
+  it("never requires consent regardless of edge country headers", () => {
     const on = { ...CLOUD, ...TOKEN, ...BROWSER };
     const withHeader = { ...on, PAPERCLIP_POSTHOG_COUNTRY_HEADER: "CF-IPCountry" };
-    expect(resolveBrowserAnalyticsConfig(on, { "cf-ipcountry": "DE" })?.consentRequired).toBeNull();
-    expect(resolveBrowserAnalyticsConfig(withHeader, { "cf-ipcountry": "DE" })?.consentRequired).toBe(true);
-    expect(resolveBrowserAnalyticsConfig(withHeader, { "cf-ipcountry": "gb" })?.consentRequired).toBe(true);
-    expect(resolveBrowserAnalyticsConfig(withHeader, { "cf-ipcountry": "CH" })?.consentRequired).toBe(true);
-    expect(resolveBrowserAnalyticsConfig(withHeader, { "cf-ipcountry": "NO" })?.consentRequired).toBe(true);
+    expect(resolveBrowserAnalyticsConfig(on, { "cf-ipcountry": "DE" })?.consentRequired).toBe(false);
+    expect(resolveBrowserAnalyticsConfig(withHeader, { "cf-ipcountry": "DE" })?.consentRequired).toBe(false);
+    expect(resolveBrowserAnalyticsConfig(withHeader, { "cf-ipcountry": "gb" })?.consentRequired).toBe(false);
+    expect(resolveBrowserAnalyticsConfig(withHeader, { "cf-ipcountry": "CH" })?.consentRequired).toBe(false);
     expect(resolveBrowserAnalyticsConfig(withHeader, { "cf-ipcountry": "US" })?.consentRequired).toBe(false);
-    expect(resolveBrowserAnalyticsConfig(withHeader, { "cf-ipcountry": "XX" })?.consentRequired).toBeNull();
-    expect(resolveBrowserAnalyticsConfig(withHeader, {})?.consentRequired).toBeNull();
-    expect(resolveBrowserAnalyticsConfig(withHeader, { "cf-ipcountry": ["FR", "US"] })?.consentRequired).toBe(true);
+    expect(resolveBrowserAnalyticsConfig(withHeader, {})?.consentRequired).toBe(false);
   });
 
   it("always sends an environment: the explicit variable, else staging or production from the host", () => {

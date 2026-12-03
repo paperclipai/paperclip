@@ -2,6 +2,7 @@ import type { IssueCommentMetadata, IssueCommentPresentation } from "@paperclipa
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
+import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
 import {
   workspaceProviderFailureMessage,
   type WorkspaceProviderFailureSummary,
@@ -81,6 +82,7 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
   remote_workspace_prepare_timeout: { title: "Workspace setup timed out", nextAction: TEMPORARY_SETUP_NEXT_ACTION },
   remote_workspace_restore_failed: { title: "Saved workspace could not be restored", nextAction: REMOTE_WORKSPACE_RESTORE_NEXT_ACTION },
   plugin_worker_unavailable: { title: "Environment plugin was not running", nextAction: "The plugin that starts this agent's sandbox was not running, so no agent work started. Press Retry once it is running again." },
+  workspace_storage_pending: { title: "Project storage was still being prepared", nextAction: "The project's workspace storage was not ready yet, so no agent work started. Press Retry once the project's storage is ready." },
   environment_provider_unavailable: { title: "Environment provider was temporarily unavailable", nextAction: "Paperclip kept retrying automatically for 30 minutes, but the provider was still unavailable. No agent work started. Retry the task once the provider is available." },
   reusable_sandbox_resume_failed: { title: "Saved sandbox could not be resumed", nextAction: "The sandbox service did not start the saved sandbox in time. "
     + "The saved sandbox and its files were kept, and no agent work started. Paperclip tries again automatically." },
@@ -144,6 +146,7 @@ export function buildWorkspaceValidationRecoveryNoticeSeed(): StrandedRecoveryNo
 }
 
 export const SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON = "sandbox_provider_plugin_not_ready";
+export const REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION = "Assign the task to an agent whose environment can use this saved workspace, or change this agent's environment, then press Retry.";
 export const PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION = "Assign the task to an agent whose environment can use this project's workspace storage, or choose a workspace from a project for this agent's environment, then press Retry.";
 
 function readNonEmptyStringField(payload: Record<string, unknown> | null | undefined, key: string): string | null {
@@ -255,6 +258,15 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
       title: "Workspace storage unavailable",
       body: "The agent did not start because the project that stores this task's files uses workspace storage that the agent's environment cannot use.",
       nextAction: PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION,
+      tone: "danger",
+    };
+  }
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE) {
+    return {
+      title: "Saved workspace needs a compatible environment",
+      body: "The agent did not start because this task's saved workspace is kept in remote workspace storage, "
+        + "and the agent's environment cannot use it. Only a Paperclip Runner agent in a sandbox environment, or a supported agent in an SSH environment, can continue this workspace.",
+      nextAction: REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION,
       tone: "danger",
     };
   }

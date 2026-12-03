@@ -1,5 +1,6 @@
 import { issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
-import type { issues } from "@paperclipai/db";
+import { agentWakeupRequests, issues, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { forbidden, unprocessable } from "../errors.js";
 import type { accessService } from "./access.js";
@@ -166,7 +167,7 @@ export function prepareIssueMonitorUpdate(
 /** A saved result can settle into this schedule even if its limits elapsed
  * during workspace recovery. The scheduler owns applying those limits next. */
 export function scheduledIssueMonitorWait(
-  issue: typeof issues.$inferSelect,
+  issue: Pick<typeof issues.$inferSelect, "assigneeAgentId" | "assigneeUserId" | "status" | "monitorNextCheckAt" | "executionPolicy">,
   agentId: string,
 ): string | null {
   if (issue.assigneeAgentId !== agentId || issue.assigneeUserId ||
@@ -189,4 +190,60 @@ export function eligibleIssueMonitorWait(
   if ((monitor.timeoutAt && Date.parse(monitor.timeoutAt) <= now.getTime()) ||
       (monitor.maxAttempts != null && issue.monitorAttemptCount >= monitor.maxAttempts)) return null;
   return nextCheckAt;
+}
+
+export async function verifyIssueMonitorWake(
+  db: Pick<Db, "select">,
+  input: {
+    companyId: string;
+    issueId: string;
+    agentId: string;
+    contextSnapshot: Record<string, unknown> | null | undefined;
+    wakeupRequestId?: string | null;
+    issue?: Pick<
+      typeof issues.$inferSelect,
+      "assigneeAgentId" | "assigneeUserId" | "status" | "monitorNextCheckAt" | "monitorWakeRequestedAt"
+    > & { executionPolicy?: typeof issues.$inferSelect["executionPolicy"] } | null;
+  },
+): Promise<boolean> {
+  const context = input.contextSnapshot;
+  if (!context || context.source !== "issue.monitor") return false;
+  const nextCheckAt = typeof context.nextCheckAt === "string" && context.nextCheckAt.length > 0 ? context.nextCheckAt : null;
+  if (!nextCheckAt) return false;
+  const serverRetry = typeof context.retryOfRunId === "string" && context.retryOfRunId.length > 0;
+  if (context.wakeReason !== "issue_monitor_due" && !serverRetry) return false;
+  if (input.issue) {
+    if (!input.issue.monitorWakeRequestedAt || !input.issue.monitorNextCheckAt) return false;
+    const executionPolicy =
+      input.issue.executionPolicy !== undefined
+        ? input.issue.executionPolicy
+        : (await db
+            .select({ executionPolicy: issues.executionPolicy })
+            .from(issues)
+            .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)))
+            .limit(1))[0]?.executionPolicy ?? null;
+    return scheduledIssueMonitorWait({ ...input.issue, executionPolicy }, input.agentId) === nextCheckAt;
+  }
+  const [wake] = await db
+    .select({ id: agentWakeupRequests.id })
+    .from(agentWakeupRequests)
+    .innerJoin(issues, and(
+      eq(issues.id, input.issueId),
+      eq(issues.companyId, input.companyId),
+      eq(issues.assigneeAgentId, input.agentId),
+      isNull(issues.assigneeUserId),
+      inArray(issues.status, ["in_progress", "in_review"]),
+    ))
+    .where(and(
+      eq(agentWakeupRequests.companyId, input.companyId),
+      eq(agentWakeupRequests.agentId, input.agentId),
+      eq(agentWakeupRequests.reason, "issue_monitor_due"),
+      notInArray(agentWakeupRequests.status, ["skipped", "cancelled"]),
+      eq(agentWakeupRequests.idempotencyKey, `issue-monitor:${input.issueId}:${nextCheckAt}`),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
+      sql`${agentWakeupRequests.payload}->>'nextCheckAt' = ${nextCheckAt}`,
+      !serverRetry && input.wakeupRequestId ? eq(agentWakeupRequests.id, input.wakeupRequestId) : undefined,
+    ))
+    .limit(1);
+  return Boolean(wake);
 }

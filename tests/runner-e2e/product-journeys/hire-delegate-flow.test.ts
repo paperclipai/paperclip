@@ -11,7 +11,10 @@ import { JourneyError, type JourneyContext, type JourneyEvidence, type TargetSes
 
 vi.mock("@playwright/test", () => ({ expect: (value: unknown) => Object.assign(expect(value), { toBeVisible: async () => {}, toHaveURL: async (predicate: (url: URL) => boolean) => { expect(predicate(new URL((value as Row).currentUrl ?? "https://qa.example.test/QA/issues/QA-2"))).toBe(true); } }) }));
 vi.mock("../chat-flow.js", () => ({ sendChatMessage: vi.fn(), readChatOutputDocument: vi.fn() }));
-vi.mock("./hire-delegate-composer.js", () => ({ sendHireHandoffMessage: (page: any, text: string) => sendChatMessage(page, text) }));
+vi.mock("./hire-delegate-composer.js", () => ({ sendHireHandoffMessage: async (page: any, text: string, _references: unknown, _deadlineAt: number, beforeSubmit?: () => Promise<void>) => {
+  await beforeSubmit?.();
+  await sendChatMessage(page, text);
+} }));
 type Row = Record<string, any>;
 const directories: string[] = [];
 afterEach(async () => { vi.mocked(sendChatMessage).mockReset(); await Promise.all(directories.splice(0).map(directory => rm(directory, { recursive: true, force: true }))); });
@@ -203,7 +206,7 @@ it("ends a missing saved result at the original deadline without a click or repl
     { id: "review", identifier: "QA-2", title: "Saved review" }, Date.now() + 10, { companyId: "company", chatId: "chat", runId: "callback" })).toBe(false);
 });
 
-it.each(["stale", "foreign", "truncated", "late-reply", "wrong-author", "activity-linked", "foreign-run", "contradictory-run", "extra-run", "fallback", "fallback-changed", "fallback-subscription", "fallback-subscription-wrong-method", "creation-backlog-reassigned"])("re-reads %s callback task state while preserving strict scope and seven-run accounting", async snapshot => {
+it.each(["stale", "foreign", "truncated", "late-reply", "wrong-author", "activity-linked", "foreign-run", "contradictory-run", "extra-run", "fallback", "fallback-changed", "fallback-subscription", "fallback-subscription-wrong-method", "creation-backlog-reassigned", "review-navigation-failed"])("re-reads %s callback task state while preserving strict scope and seven-run accounting", async snapshot => {
   const fallback = snapshot.startsWith("fallback"), subscription = snapshot.startsWith("fallback-subscription");
   const provider = subscription ? "codex" : "opencode", accountProvider = subscription ? "openai" : "openrouter", method = subscription ? "subscription" : "api_key";
   const campaignId = "journey-1-deadbeef", names = hireDelegateNames(campaignId), binding = fallback
@@ -300,7 +303,11 @@ it.each(["stale", "foreign", "truncated", "late-reply", "wrong-author", "activit
     throw new Error(route);
   }, async post() { return { id: "project", companyId: "company", name: names.project }; } };
   const visited: string[] = [];
-  const page: Row = { currentUrl: "https://qa.example.test/QA/chats/lead", async goto(url: string) { page.currentUrl = url; }, async reload() {},
+  const navigationError = new Error("review_navigation_failed");
+  const page: Row = { currentUrl: "https://qa.example.test/QA/chats/lead", async goto(url: string) {
+    if (snapshot === "review-navigation-failed" && sent === 2) throw navigationError;
+    page.currentUrl = url;
+  }, async reload() {},
     locator(selector: string) {
       const comment = comments.find(row => selector === `[id=${JSON.stringify(`comment-${row.id}`)}]`);
       return { async isVisible() { return Boolean(comment); }, locator(selector: string) {
@@ -316,6 +323,14 @@ it.each(["stale", "foreign", "truncated", "late-reply", "wrong-author", "activit
   const directory = await mkdtemp(path.join(os.tmpdir(), "hire-completion-")); directories.push(directory);
   const execution = hireDelegateReuse(context, { async own(row: Row) { owned.push(row); } } as unknown as TargetSession, campaignId, evidence,
     { deadlineAt: Date.now() + 10_000, directory, capture: async () => {} });
+  if (snapshot === "review-navigation-failed") {
+    await expect(execution).rejects.toBe(navigationError);
+    expect(sent).toBe(2);
+    expect(owned.some(row => row.name === names.checklist)).toBe(true);
+    expect(owned.some(row => row.name === names.review)).toBe(false);
+    expect(tasks.map(task => task.id)).toEqual(["task-2"]);
+    return;
+  }
   if (["foreign", "wrong-author", "foreign-run", "contradictory-run", "extra-run", "fallback-changed", "fallback-subscription-wrong-method", "creation-backlog-reassigned"].includes(snapshot)) {
     const code = snapshot === "creation-backlog-reassigned" ? "hire_initial_assignee_mismatch" : snapshot === "foreign" ? "hire_resource_scope_mismatch" : snapshot === "wrong-author" ? "hire_completion_reply_mismatch"
       : snapshot === "extra-run" ? "hire_requested_turn_mismatch" : snapshot === "fallback-changed" ? "hire_native_binding_mismatch"
@@ -370,4 +385,12 @@ it("retains an exact failed message comparison before grading, without retaining
   expect(raw).not.toContain("private fixture message");
   expect(raw).not.toContain("Hire exactly one");
   expect(sendChatMessage).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the delegated creation intent when a send fails after the submission boundary", async () => {
+  const f = await fixture();
+  await expect(f.run()).rejects.toBe(f.stop);
+  expect(f.owned).toContainEqual({ kind: "issue", name: hireDelegateNames("journey-1-deadbeef").checklist,
+    journeyId: "hire-delegate-reuse" });
+  expect(sendChatMessage).toHaveBeenCalledTimes(2);
 });
