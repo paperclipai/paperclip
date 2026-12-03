@@ -524,7 +524,7 @@ export function ProviderSubscriptionCard({
         <span>{failureMessage ?? (failure === "expired" ? "This sign-in expired. Retry signing in to get a new code." : "Sign-in didn’t finish. Try signing in again.")}</span>
         <span>Your setup is saved.</span>
       </span>}>
-        <div className="flex min-h-(--sz-44px) items-center gap-3">
+        <div className="flex min-h-(--sz-44px) flex-col gap-3 sm:flex-row sm:items-center">
           {retry && <Button type="button" className="gap-1 rounded-full py-0 pl-3 pr-6" onClick={retry}>
             <span className="size-(--sz-30px) shrink-0">{mark}</span>Retry sign in
           </Button>}
@@ -547,7 +547,7 @@ export function ProviderSubscriptionCard({
         </span>
       }>
         <div className="flex flex-col gap-2">
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
             {waiting ? (
               <Button type="button" disabled className="rounded-full px-5">
                 <Loader2 className="size-4 motion-safe:animate-spin" />
@@ -556,7 +556,7 @@ export function ProviderSubscriptionCard({
             ) : <Button type="button" disabled={!authorizationUrl} className="gap-1 rounded-full py-0 pl-3 pr-6" onClick={openAuthorizationLink}>
               <span className="size-(--sz-30px) shrink-0">{mark}</span>Sign in
             </Button>}
-            <div className="min-h-(--sz-44px) min-w-0 flex-1 basis-44">{children}</div>
+            <div className="min-h-(--sz-44px) min-w-0 sm:flex-1">{children}</div>
           </div>
           {waiting && authorizationUrl && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
@@ -882,29 +882,31 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
         {submitError && <p role="alert" className="px-2 text-xs text-destructive">{submitError}</p>}
         {!onboardingSignIn && <Button type="button" disabled={!browserCode.trim() || submitting} onClick={() => void submitBrowserCode()}>Submit code</Button>}
       </div> : hostedGoogleRedirect ? <div className="flex flex-col gap-2">
-        <p className="px-2 text-xs text-muted-foreground">
+        {(!onboardingSignIn || optionalHostedGoogleRedirect) && <p className="px-2 text-xs text-muted-foreground">
           {optionalHostedGoogleRedirect
             ? <>Finish signing in in the Antigravity browser window, then return here. If your browser is on another machine and the <code className="font-mono">127.0.0.1</code> redirect page won’t load, copy the full URL from your address bar and paste it below.</>
             : isHostedAntigravityCodeCallback(safeAuthorizationUrl)
               ? <>After signing in to Antigravity, copy the authorization code shown on the page and paste it below.</>
               : <>After signing in to Antigravity, copy the authorization code or full callback URL from your browser and paste it below.</>}
-        </p>
-        <OnboardingCardField
-          label={isHostedAntigravityCodeCallback(safeAuthorizationUrl) ? "Antigravity authorization code" : "Antigravity authorization code or callback URL"}
-          placeholder={isHostedAntigravityCodeCallback(safeAuthorizationUrl) ? "Paste authorization code here" : "Paste authorization code or callback URL here"}
-          className={cn(ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS)}
-          value={browserCode}
-          onChange={(value) => {
-            setSubmitError(null);
-            setBrowserCode(value);
-          }}
-          onPaste={pasteBrowserCode}
-          onSubmit={() => void submitBrowserCode()}
-          disabled={submitting}
-        />
-        <Button type="button" disabled={!browserCode.trim() || submitting} onClick={() => void submitBrowserCode()}>
-          {isHostedAntigravityCodeCallback(safeAuthorizationUrl) ? "Submit code" : "Submit redirect URL"}
-        </Button>
+        </p>}
+        <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
+          <OnboardingCardField
+            label={isHostedAntigravityCodeCallback(safeAuthorizationUrl) ? "Antigravity authorization code" : "Antigravity authorization code or callback URL"}
+            placeholder={isHostedAntigravityCodeCallback(safeAuthorizationUrl) ? "Paste authorization code here" : "Paste authorization code or callback URL here"}
+            className={cn(ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS)}
+            value={browserCode}
+            onChange={(value) => {
+              setSubmitError(null);
+              setBrowserCode(value);
+            }}
+            onPaste={pasteBrowserCode}
+            onSubmit={() => void submitBrowserCode()}
+            disabled={submitting}
+          />
+          <Button type="button" disabled={!browserCode.trim() || submitting} onClick={() => void submitBrowserCode()}>
+            Submit
+          </Button>
+        </div>
         {submitError && <p role="alert" className="px-2 text-xs text-destructive">{submitError}</p>}
       </div> : adapterType === "antigravity_runtime" ? <p>Finish signing in in the Antigravity browser window, then return here.</p> : <OnboardingLoginCodeRow code={login?.code ?? ""} />}
     </ProviderSubscriptionCard>}

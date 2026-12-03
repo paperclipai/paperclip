@@ -93,6 +93,7 @@ import { toolsApi } from "@/api/tools";
 import { agentsApi } from "@/api/agents";
 import { appCopyFor, credentialFieldLabel } from "@/lib/app-gallery-copy";
 import { JsonSchemaForm, validateJsonSchemaForm, type JsonSchemaNode } from "@/components/JsonSchemaForm";
+import { Avatar, AvatarFallback, AvatarGroup, AvatarGroupCount } from "@/components/ui/avatar";
 import { AgentMultiSelect, type AgentMultiSelectOption } from "@/components/AgentMultiSelect";
 import { describeError, errorStatus } from "@/api/errors";
 import { InlineBanner } from "@/components/InlineBanner";
@@ -4684,10 +4685,33 @@ export function ConnectionAccessDefaults({
 }) {
   const [open, setOpen] = useState(false);
   const expanded = open || forceOpen;
+  const badgeAgents = flat ? (agents ?? []).filter(agent =>
+    accessProps.installChoice === "all" || accessProps.installAgentIds.has(agent.id)) : [];
+  const agentCount = accessProps.installChoice === "all" ? badgeAgents.length : accessProps.installAgentIds.size;
+  const visibleAgents = badgeAgents.slice(0, 4);
+  const ownerLabel = accessProps.grantKind === "organization" ? "Organization" : "You";
+
   return (
     <Collapsible open={expanded} onOpenChange={setOpen} className={flat ? "w-full" : "mt-6 rounded-lg border border-border bg-muted/30 px-4 py-3"}>
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <p className="text-sm text-muted-foreground">{sentence}</p>
+      <div className={cn("flex flex-wrap justify-between gap-x-3 gap-y-1", flat ? "items-center" : "items-baseline")}>
+        <div className="grid gap-2">
+          <p className={cn("text-muted-foreground", flat ? "text-xs" : "text-sm")}>{sentence}</p>
+          {flat && <AvatarGroup aria-label="Credential access">
+            <Avatar title={ownerLabel} aria-label={ownerLabel} role="img">
+              <AvatarFallback className="bg-linear-to-b from-accent to-secondary text-foreground">
+                {accessProps.grantKind === "organization" ? <UsersRound className="size-4" /> : <UserRound className="size-4" />}
+              </AvatarFallback>
+            </Avatar>
+            {visibleAgents.map((agent, index) => (
+              <Avatar key={agent.id} title={agent.name} aria-label={agent.name} role="img">
+                <AvatarFallback className={cn("bg-linear-to-b from-background/60 text-foreground", [
+                  "bg-emerald-500/50", "bg-amber-500/50", "bg-pink-500/50", "bg-blue-500/50",
+                ][index])}>{Array.from(agent.name.trim())[0]?.toLocaleUpperCase()}</AvatarFallback>
+              </Avatar>
+            ))}
+            {agentCount > visibleAgents.length && <AvatarGroupCount aria-label={`${agentCount - visibleAgents.length} more agents`}>+{agentCount - visibleAgents.length}</AvatarGroupCount>}
+          </AvatarGroup>}
+        </div>
         <CollapsibleTrigger asChild><Button
           type="button"
           variant="link"

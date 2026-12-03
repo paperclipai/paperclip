@@ -322,6 +322,14 @@ export function AgentProviderConnection({
   const providerMark = (wizardCard || managedAccount?.providerDialog) && (adapterType === "claude_local" || adapterType === "codex_local")
     ? <ModelSourceMark type={adapterType} Fallback={Loader2} />
     : <AdapterMark type={adapterType} className={managedAccount?.providerDialog ? "size-full" : undefined} />;
+  // Claude and OpenAI already include the inset in their artwork.
+  const signInMark = adapterType === "claude_local" || adapterType === "codex_local" ? providerMark : (
+    <span className="grid size-full place-items-center">
+      {adapterType === "grok_local"
+        ? <span aria-hidden className="size-(--sz-22px) bg-current mask-[url('/brands/adapters/grok.svg')] mask-contain mask-center mask-no-repeat" />
+        : <AdapterMark type={adapterType} className="size-5" />}
+    </span>
+  );
   const switchMode = (next: ModelConnectionMode) => {
     if (advancedConnection && next === (advanced ? "advanced" : method)) return;
     onDraftChanged?.();
@@ -399,7 +407,7 @@ export function AgentProviderConnection({
             />
           </div>
         )}
-      <OnboardingSignInMark.Provider value={inlineLogin ? providerMark : null}>
+      <OnboardingSignInMark.Provider value={inlineLogin ? signInMark : null}>
       <motion.div
         initial={false}
         animate={{ height: opened ? "auto" : 0, opacity: opened ? 1 : 0 }}
@@ -469,7 +477,7 @@ export function AgentProviderConnection({
               <OnboardingLoginCard revealTogether instruction={`Connect your ${provider} subscription.`}>
                 <Button type="button" disabled={managedAccount?.disabled} className="w-fit gap-1 rounded-full py-0 pl-3 pr-6"
                   onClick={() => setLoginRequested(true)}>
-                  <span className="size-(--sz-30px) shrink-0">{providerMark}</span>Prepare sign-in
+                  <span className="size-(--sz-30px) shrink-0">{signInMark}</span>Prepare sign-in
                 </Button>
               </OnboardingLoginCard>
             ) : needsLogin ? !awaitingLoginRequest && (
@@ -557,6 +565,7 @@ export function AgentProviderConnection({
           if (opened && !advancedConnection) {
             localLoginPrimary.resetSubmitting();
             cancel();
+            if (managedAccount?.providerDialog) onBack();
           } else onBack();
         }}
         compact={Boolean(wizardCard)}
