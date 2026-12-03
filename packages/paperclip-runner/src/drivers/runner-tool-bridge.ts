@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { re2PortableSchema } from "./re2-schema-patterns.js";
+import { compactToolInputSchema, re2PortableSchema } from "./re2-schema-patterns.js";
 import { appendSemanticToolReceipt, semanticCanonicalJson as canonicalJson, semanticInputSha256, type SemanticToolReceipt } from "./semantic-tool-receipt.js";
 import {
   createServer,
@@ -71,6 +71,11 @@ export interface RunnerToolBridgeOptions {
   /** Regex dialect of the client reading tools/list. "re2" serves RE2-portable
    * patterns (Antigravity CLI); calls are still validated with the originals. */
   schemaPatternDialect?: "ecma" | "re2";
+  /** Strip verbose schema metadata from tools/list so MCP clients with a tight
+   * tool-declaration byte budget (Antigravity CLI) keep every Paperclip tool
+   * including `paperclip_finish` and `paperclip_block`. Calls are still
+   * validated against the original full schemas. */
+  compactToolSchemas?: boolean;
 }
 
 export interface RunnerToolBridge {
@@ -171,9 +176,16 @@ export async function startRunnerToolBridge(
     }
   }
   const admittedTools = [...visibleTools, ...privateTools];
-  const servedTools = options.schemaPatternDialect === "re2"
-    ? visibleTools.map(tool => ({ ...tool, inputSchema: re2PortableSchema(tool.inputSchema) as Record<string, unknown> }))
-    : visibleTools;
+  const servedTools = visibleTools.map(tool => {
+    let inputSchema = tool.inputSchema;
+    if (options.schemaPatternDialect === "re2") {
+      inputSchema = re2PortableSchema(inputSchema) as Record<string, unknown>;
+    }
+    if (options.compactToolSchemas === true) {
+      inputSchema = compactToolInputSchema(inputSchema) as Record<string, unknown>;
+    }
+    return inputSchema === tool.inputSchema ? tool : { ...tool, inputSchema };
+  });
   const calls = new Map<string, AdmittedCall>();
   const controllers = new Map<string, AbortController>();
   const context = {
