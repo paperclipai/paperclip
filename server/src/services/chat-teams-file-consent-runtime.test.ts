@@ -136,11 +136,14 @@ interface AppSeam {
       check(header: string, body: Record<string, unknown>): Promise<unknown>;
     };
   };
-  activitySender: {
-    client: { post(url: string, data: unknown): Promise<{ data: unknown }> };
-  };
-  api: { serviceUrl: string };
+  api: { serviceUrl: string; http: object };
 }
+// Teams SDK 2.0 posts through activitySender.client, and 2.2 and later through
+// a per-call clone of the API client's HTTP transport. Both are instances of
+// one HTTP client class, so the final HTTP post is replaced on its prototype.
+type HttpSeam = {
+  post(url: string, data: unknown): Promise<{ data: unknown }>;
+};
 
 // Real installed adapter/App router, App.send, ActivitySender and API client.
 // Only service JWT verification and final HTTP post are replaced. There is no
@@ -206,7 +209,7 @@ describe("Teams opt-in file-consent runtime", () => {
         };
       });
     const post = vi
-      .spyOn(app.activitySender.client, "post")
+      .spyOn(Object.getPrototypeOf(app.api.http) as HttpSeam, "post")
       .mockResolvedValue({ data: { id: "card-receipt-1" } });
     const dispatch = (
       activity: unknown,
@@ -272,7 +275,9 @@ describe("Teams opt-in file-consent runtime", () => {
       h.runtime.sendTeamsFileConsentCard(thread(), card),
     ).resolves.toEqual({ id: "card-receipt-1" });
     expect(h.post).toHaveBeenCalledTimes(1);
-    expect(h.post.mock.calls[0]).toEqual([
+    // Teams SDK 2.2 passes its own telemetry request config as a third
+    // argument; the URL and body are the contract checked here.
+    expect(h.post.mock.calls[0]?.slice(0, 2)).toEqual([
       `${amer.replace(/\/$/, "")}/v3/conversations/${conversationId}/activities`,
       expect.objectContaining({
         type: "message",

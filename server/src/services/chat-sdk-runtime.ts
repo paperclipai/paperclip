@@ -916,6 +916,9 @@ function assertDiscordAdapterCompatibility(adapter: Adapter, chat: Chat): void {
 interface TeamsApiClientInternals {
   _apiClientSettings?: unknown;
   constructor: Function;
+  // @microsoft/teams.api 2.2 and later. It clones the HTTP transport and
+  // binds the app token provider to the clone again.
+  fromServiceUrl?: (options: { serviceUrl: string }) => TeamsApiClientInternals;
   http: unknown;
   serviceUrl: string;
 }
@@ -1193,16 +1196,25 @@ export function scopeMicrosoftTeamsEgress(
       serviceUrlValue,
       trustedConfiguredApiUrl,
     );
-    const ApiClient = defaultApi.constructor as new (
-      serviceUrl: string,
-      http: unknown,
-      settings?: unknown,
-    ) => TeamsApiClientInternals;
-    const scopedApi = new ApiClient(
-      serviceUrl,
-      defaultApi.http,
-      defaultApi._apiClientSettings,
-    );
+    // Teams SDK 2.2 and later refuse a client that reuses the default HTTP
+    // transport, because that transport already carries the token-provider
+    // token ("Cannot use both a token provider and an HTTP client token").
+    // Use the SDK factory when it exists. Older SDKs do not have it.
+    let scopedApi: TeamsApiClientInternals;
+    if (typeof defaultApi.fromServiceUrl === "function") {
+      scopedApi = defaultApi.fromServiceUrl({ serviceUrl });
+    } else {
+      const ApiClient = defaultApi.constructor as new (
+        serviceUrl: string,
+        http: unknown,
+        settings?: unknown,
+      ) => TeamsApiClientInternals;
+      scopedApi = new ApiClient(
+        serviceUrl,
+        defaultApi.http,
+        defaultApi._apiClientSettings,
+      );
+    }
     return await apiScope.run(scopedApi, operation);
   };
   const withThreadServiceUrl = async <T>(
