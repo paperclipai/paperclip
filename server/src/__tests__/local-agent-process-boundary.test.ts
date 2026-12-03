@@ -264,7 +264,7 @@ describe.skipIf(process.platform !== "linux").each(["127.0.0.1", "::1"])(
         const peer = await accepted;
         const deadline = Date.now() + 3_000;
         let status = "";
-        while (Date.now() < deadline && !/^Threads:\s+2$/m.test(status)) {
+        while (Date.now() < deadline && (!/^State:\s+Z/m.test(status) || !/^Threads:\s+2$/m.test(status))) {
           await new Promise((resolve) => setTimeout(resolve, 20));
           status = await readFile(`/proc/${child.pid}/status`, "utf8").catch(() => "");
         }
