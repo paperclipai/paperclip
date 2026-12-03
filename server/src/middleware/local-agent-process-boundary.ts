@@ -35,6 +35,7 @@ export interface LocalProcessInfo {
   ppid: number;
   executable: string | null;
   environment: Map<string, string>;
+  startTime?: number;
 }
 
 export type LocalPeerOwner = number | null | "unsupported" | { candidates: number[] };
@@ -133,14 +134,26 @@ function runCommand(command: string, args: string[]): Promise<string | null> {
   });
 }
 
-function linuxParentPid(stat: string): number {
-  return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+function linuxStatFields(stat: string): string[] {
+  return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
 }
 
-async function ownedByServerUser(pid: string): Promise<boolean> {
+function linuxParentPid(stat: string): number {
+  return Number(linuxStatFields(stat)[1]);
+}
+
+function linuxStartTime(stat: string): number {
+  return Number(linuxStatFields(stat)[19]);
+}
+
+export function processHasExited(status: string): boolean {
+  return /^State:\s+Z/m.test(status) && /^Threads:\s+1$/m.test(status);
+}
+
+async function mayOwnServerUserSocket(pid: string): Promise<boolean> {
   const status = await readFile(`/proc/${pid}/status`, "utf8").catch(() => "");
   const realUid = /^Uid:\s+(\d+)/m.exec(status)?.[1];
-  return realUid !== undefined && Number(realUid) === process.getuid?.();
+  return realUid !== undefined && Number(realUid) === process.getuid?.() && !processHasExited(status);
 }
 
 async function readProcNetTables(): Promise<string[] | null> {
@@ -178,6 +191,7 @@ async function linuxProcessInfo(pid: number): Promise<LocalProcessInfo | null> {
     ppid: linuxParentPid(stat),
     executable: cmdline.split("\0")[0] || null,
     environment: parseEnvironmentBlock(environ.split("\0")),
+    startTime: linuxStartTime(stat),
   };
 }
 
@@ -195,7 +209,7 @@ const linuxInspector: LocalProcessInspector = {
       for (const pid of [String(process.pid), ...others]) {
         if (owners.size === wanted.size) break;
         const fds = await readdir(`/proc/${pid}/fd`).catch(async (error: NodeJS.ErrnoException) => {
-          if ((error.code === "EACCES" || error.code === "EPERM") && await ownedByServerUser(pid)) hidden.push(Number(pid));
+          if ((error.code === "EACCES" || error.code === "EPERM") && await mayOwnServerUserSocket(pid)) hidden.push(Number(pid));
           return [] as string[];
         });
         for (const fd of fds) {
@@ -359,6 +373,7 @@ export function createLocalAgentProcessBoundary(options: LocalAgentProcessBounda
   const serverEnvironment = options.serverEnvironment ?? process.env;
   const classifications = new WeakMap<object, Promise<LocalPeerClassification>>();
   let serverAncestors: Promise<ReadonlySet<number>> | null = null;
+  let serverStart: Promise<number | undefined> | null = null;
   let warnedUnsupported = false;
   let queued: { socket: LocalPeerEndpoints; resolve: (result: LocalPeerClassification) => void }[] = [];
   let scanning = false;
@@ -367,6 +382,11 @@ export function createLocalAgentProcessBoundary(options: LocalAgentProcessBounda
     serverAncestors ??= (inspector?.ancestorPids(serverPid) ?? Promise.resolve(null))
       .then((pids) => new Set([serverPid, ...(pids ?? [])]));
     return serverAncestors;
+  }
+
+  function serverStartTime(source: LocalProcessInspector): Promise<number | undefined> {
+    serverStart ??= source.ancestries([serverPid], new Set()).then((chains) => chains.get(serverPid)?.[0]?.startTime);
+    return serverStart;
   }
 
   async function classifyBatch(sockets: readonly LocalPeerEndpoints[]): Promise<LocalPeerClassification[]> {
@@ -383,11 +403,18 @@ export function createLocalAgentProcessBoundary(options: LocalAgentProcessBounda
       const chain = chains.get(pid);
       return Boolean(chain) && chain!.length >= minimumChain && !chainBelongsToAgentRun(chain!, serverEnvironment);
     };
+    const hiddenOwner = owners.some((owner) => owner !== null && typeof owner === "object");
+    const serverStarted = hiddenOwner ? await serverStartTime(inspector) : undefined;
+    const olderBesideServer = (pid: number) => {
+      const chain = chains.get(pid);
+      const started = chain?.length === 1 && stopAt.has(chain[0]!.ppid) ? chain[0]!.startTime : undefined;
+      return started !== undefined && serverStarted !== undefined && started < serverStarted;
+    };
     return owners.map((owner): LocalPeerClassification => {
       if (owner === "unsupported") return "unsupported";
       if (owner === null) return "agent_run";
       if (typeof owner === "number") return operatorPid(owner, 0) ? "operator" : "agent_run";
-      return owner.candidates.length && owner.candidates.every((pid) => operatorPid(pid, 2)) ? "operator" : "agent_run";
+      return owner.candidates.length && owner.candidates.every((pid) => operatorPid(pid, olderBesideServer(pid) ? 1 : 2)) ? "operator" : "agent_run";
     });
   }
 
