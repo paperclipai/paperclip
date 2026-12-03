@@ -892,6 +892,7 @@ export function Costs({
                     <BudgetIncidentCard
                       key={incident.id}
                       incident={incident}
+                      policy={budgetData?.policies.find((p) => p.policyId === incident.policyId) ?? null}
                       isMutating={incidentMutation.isPending}
                       onKeepPaused={() => incidentMutation.mutate({ incidentId: incident.id, action: "keep_paused" })}
                       onRaiseAndResume={(amount) =>
@@ -976,6 +977,7 @@ export function Costs({
                       <BudgetIncidentCard
                         key={incident.id}
                         incident={incident}
+                        policy={budgetData?.policies.find((p) => p.policyId === incident.policyId) ?? null}
                         isMutating={incidentMutation.isPending}
                         onKeepPaused={() => incidentMutation.mutate({ incidentId: incident.id, action: "keep_paused" })}
                         onRaiseAndResume={(amount) =>

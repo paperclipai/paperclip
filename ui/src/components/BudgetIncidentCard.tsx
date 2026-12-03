@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { BudgetIncident } from "@paperclipai/shared";
+import type { BudgetIncident, BudgetPolicySummary } from "@paperclipai/shared";
 import { AlertOctagon, AlertTriangle, ArrowUpRight, PauseCircle } from "lucide-react";
 import { formatCents } from "../lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -27,22 +27,30 @@ function incidentStateLabel(incident: BudgetIncident) {
 
 export function BudgetIncidentCard({
   incident,
+  policy,
   onRaiseAndResume,
   onKeepPaused,
   isMutating,
 }: {
   incident: BudgetIncident;
+  policy?: BudgetPolicySummary | null;
   onRaiseAndResume: (amountCents: number) => void;
   onKeepPaused: () => void;
   isMutating?: boolean;
 }) {
   const isWarning = incident.thresholdType === "soft";
+  const effectiveObserved = policy ? policy.observedAmount : incident.amountObserved;
+  const effectiveLimit = policy ? policy.amount : incident.amountLimit;
   const isIncompleteAccountingHardStop =
-    incident.thresholdType === "hard" && incident.amountObserved < incident.amountLimit;
+    incident.thresholdType === "hard" &&
+    (policy
+      ? policy.unpricedUsagePolicy !== "allow" &&
+        (policy.unpricedEventCount > 0 || (policy.status === "hard_stop" && policy.observedAmount < policy.amount))
+      : incident.amountObserved < incident.amountLimit);
   const [draftAmount, setDraftAmount] = useState(
     centsInputValue(isWarning
-      ? Math.max(incident.amountObserved, incident.amountLimit) + 1000
-      : Math.max(incident.amountObserved + 1000, incident.amountLimit)),
+      ? Math.max(effectiveObserved, effectiveLimit) + 1000
+      : Math.max(effectiveObserved + 1000, effectiveLimit)),
   );
   const parsed = parseDollarInput(draftAmount);
   const stateLabel = incidentStateLabel(incident);
@@ -65,8 +73,8 @@ export function BudgetIncidentCard({
             <CardTitle className={isWarning ? "mt-1 text-base" : "mt-1 text-base text-red-950 dark:text-red-50"}>{incident.scopeName}</CardTitle>
             <CardDescription className={isWarning ? "mt-1" : "mt-1 text-red-900/75 dark:text-red-100/70"}>
               {isIncompleteAccountingHardStop
-                ? `Known spend is ${formatCents(incident.amountObserved)} of ${formatCents(incident.amountLimit)}, but accounting is incomplete (unpriced or unaccounted usage) and this policy blocks incomplete accounting.`
-                : `Spending reached ${formatCents(incident.amountObserved)} against a limit of ${formatCents(incident.amountLimit)}.`}
+                ? `Known spend is ${formatCents(effectiveObserved)} of ${formatCents(effectiveLimit)}, but accounting is incomplete (unpriced or unaccounted usage) and this policy blocks incomplete accounting.`
+                : `Spending reached ${formatCents(effectiveObserved)} against a limit of ${formatCents(effectiveLimit)}.`}
             </CardDescription>
           </div>
           {isWarning ? (
@@ -121,7 +129,7 @@ export function BudgetIncidentCard({
               />
               <Button
                 className="gap-2"
-                disabled={isMutating || parsed === null || parsed <= incident.amountObserved}
+                disabled={isMutating || parsed === null || parsed <= effectiveObserved}
                 onClick={() => {
                   if (typeof parsed === "number") onRaiseAndResume(parsed);
                 }}
@@ -130,7 +138,7 @@ export function BudgetIncidentCard({
                 {isMutating ? "Applying..." : isWarning ? "Raise budget" : "Raise budget & resume"}
               </Button>
             </div>
-            {parsed !== null && parsed <= incident.amountObserved ? (
+            {parsed !== null && parsed <= effectiveObserved ? (
               <p className="mt-2 text-xs text-red-700 dark:text-red-200/80">
                 The new budget must exceed current observed spend.
               </p>
