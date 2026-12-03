@@ -1,11 +1,19 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import { sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { IsolatedRepositorySourceBusy, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
 import { withIndependentWorkspaceSourceLocks } from "./workspace-source-lock.js";
+import { ensureManagedProjectWorkspace } from "./heartbeat/workspaces.js";
+
+const runGit = promisify(execFile);
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
@@ -119,5 +127,41 @@ describePostgres("workspace source ownership during preparation", () => {
       release();
     }
     expect(await preparation).toEqual({ value: "prepared" });
+  });
+
+  it("lets the project lock holder prepare a managed checkout that another run waits to start", async () => {
+    const companyId = randomUUID(), projectId = randomUUID();
+    const home = await mkdtemp(join(tmpdir(), "paperclip-managed-checkout-lock-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("PAPERCLIP_INSTANCE_ID", "managed-checkout-lock");
+    try {
+      const repoUrl = join(home, "source");
+      await mkdir(repoUrl);
+      await runGit("git", ["init", repoUrl]);
+      await writeFile(join(repoUrl, "README.md"), "shared checkout\n");
+      await runGit("git", ["-C", repoUrl, "add", "README.md"]);
+      await runGit("git", ["-C", repoUrl, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "initial"]);
+      let holding!: () => void, entered!: () => void;
+      const held = new Promise<void>(resolve => { holding = resolve; });
+      const waiting = new Promise<void>(resolve => { entered = resolve; });
+      const holder = withIndependentWorkspaceSourceLocks(db, { companyId, issueIds: [randomUUID()], projectIds: [projectId] }, async () => {
+        holding();
+        await waiting;
+        while ((await db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and not granted`)).length === 0) await delay(50);
+        return ensureManagedProjectWorkspace({ companyId, projectId, repoUrl });
+      });
+      await held;
+      const waiter = withIndependentWorkspaceSourceLocks(db, { companyId, issueIds: [randomUUID()] }, async () => {
+        entered();
+        return ensureManagedProjectWorkspace({ companyId, projectId, repoUrl });
+      });
+      const [first, second] = await Promise.all([holder, waiter]);
+      expect(first).toEqual({ cwd: second.cwd, warning: null });
+      expect(second.warning).toBeNull();
+      expect(await readFile(join(first.cwd, "README.md"), "utf8")).toBe("shared checkout\n");
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
   });
 });
