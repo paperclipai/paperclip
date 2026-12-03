@@ -252,6 +252,25 @@ describe("heartbeat retry module callbacks", () => {
       .scheduleInteractionContinuationInfrastructureRetryIfEligible(spawnFailure, { adapterType: "codex_local" } as Agent);
     expect(spawnDeps.appendRunEvent).toHaveBeenCalledWith(spawnFailure, exhaustion);
     expect(database.access).not.toHaveBeenCalled();  });
+
+  it("holds provider_quota retries without a reset timestamp for the default cooldown", () => {
+    const finishedAt = new Date("2026-10-08T12:00:00Z");
+    const run = {
+      ...unitRun(),
+      status: "failed",
+      errorCode: "provider_quota",
+      finishedAt,
+      resultJson: { errorFamily: "provider_quota" },
+    } as Run;
+    const contract = extracted.readTransientRecoveryContractFromRun(run);
+    expect(contract).toEqual({ errorFamily: "provider_quota", retryNotBefore: null });
+
+    const immediateNotBefore = extracted.resolveTransientRetryNotBefore(run, contract, new Date("2026-10-08T12:00:05Z"));
+    expect(immediateNotBefore?.toISOString()).toBe("2026-10-08T13:00:00.000Z");
+
+    const explicitOverride = extracted.resolveTransientRetryNotBefore(run, contract, new Date("2026-10-08T12:00:05Z"), 5000);
+    expect(explicitOverride).toBeNull();
+  });
 });
 
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
