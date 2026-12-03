@@ -48,7 +48,7 @@ import { useAdapterCapabilities } from "@/adapters/use-adapter-capabilities";
 import { MarkdownEditor } from "../components/MarkdownEditor";
 import { assetsApi } from "../api/assets";
 import { StatusBadge } from "../components/StatusBadge";
-import { AgentLifecycleStatus, useAgentLifecycleStatus } from "../components/AgentLifecycleStatus";
+import { AgentPausePill, AgentLifecycleStatus, useAgentLifecycleStatus } from "../components/AgentLifecycleStatus";
 import { MarkdownBody } from "../components/MarkdownBody";
 import { CopyText } from "../components/CopyText";
 import { IssueRow } from "../components/IssueRow";
@@ -351,6 +351,14 @@ export function AgentDetail() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const location = useLocation();
+  const previewPause = import.meta.env.DEV && new URLSearchParams(location.search).get("preview") === "pause";
+  const [previewPhase, setPreviewPhase] = useState<"ready" | "pausing" | "paused" | "resuming">("ready");
+  const previewPending = previewPhase === "pausing" || previewPhase === "resuming";
+  useEffect(() => {
+    if (!previewPause || (previewPhase !== "pausing" && previewPhase !== "resuming")) return;
+    const timer = window.setTimeout(() => setPreviewPhase(previewPhase === "pausing" ? "paused" : "ready"), 1800);
+    return () => window.clearTimeout(timer);
+  }, [previewPause, previewPhase]);
   const [actionError, setActionError] = useState<string | null>(null);
   const [dismissedLeftAgentIds, setDismissedLeftAgentIds] = useState<Set<string>>(() => new Set());
   const activeView: AgentDetailView = urlRunId ? "run-detail"
@@ -792,6 +800,10 @@ export function AgentDetail() {
   const agentStarPending = agentMembershipPending && membershipMutation.variables?.starred !== undefined;
   const agentJoinLeavePending = agentMembershipPending && membershipMutation.variables?.starred === undefined;
 
+  const pauseState = previewPause ? previewPhase : currentAgent.lifecycleState ?? currentAgent.status;
+  const showPausePill = (previewPause || !currentAgent.lifecycleError)
+    && (pauseState === "pausing" || pauseState === "paused" || pauseState === "resuming");
+
   return (
     <div className={cn("agent-settings-content mx-auto max-w-5xl space-y-8", `agent-settings-${activeView}`, showConfigActionBar && "agent-settings-with-save-bar")}>
       {showLeftAgentNotice ? (
@@ -874,6 +886,7 @@ export function AgentDetail() {
               onSave={(name) => saveHeaderField({ name })}
             />
             <PrimaryAgentCrownButton agent={agent} />
+            <AgentPausePill state={showPausePill ? pauseState : undefined} />
           </div>
           <div className="mt-1 flex min-w-0 items-center gap-2 text-sm leading-5 text-muted-foreground">
             <Link
@@ -896,9 +909,22 @@ export function AgentDetail() {
               onSave={(title) => saveHeaderField({ title: title || null })}
             />
           </div>
-          <AgentLifecycleStatus agent={currentAgent} refreshError={lifecycle.isError} onRetry={() => agentAction.mutate("retryLifecycle")} retryPending={agentAction.isPending} />
+          <AgentLifecycleStatus
+            agent={currentAgent}
+            refreshError={lifecycle.isError}
+            onRetry={() => agentAction.mutate("retryLifecycle")}
+            retryPending={agentAction.isPending}
+          />
         </div>
-        <AgentActionButtons
+        {previewPause ? (
+          <Button
+            variant="outline"
+            disabled={previewPending}
+            onClick={() => setPreviewPhase(previewPhase === "paused" ? "resuming" : "pausing")}
+          >
+            {previewPhase === "paused" || previewPhase === "resuming" ? "Preview resume" : "Preview pause"}
+          </Button>
+        ) : <AgentActionButtons
           agent={currentAgent}
           companyId={resolvedCompanyId}
           assignLabel="New task"
@@ -943,7 +969,7 @@ export function AgentDetail() {
               <span className="text-(length:--text-micro) font-medium text-blue-600 dark:text-blue-400">Live</span>
             </Link>
           )}
-        </AgentActionButtons>
+        </AgentActionButtons>}
       </header>
       <AgentHistoryDialog agent={agent} companyId={resolvedCompanyId ?? undefined} open={historyOpen} onOpenChange={setHistoryOpen} />
       <AlertDialog open={pendingLeave !== null} onOpenChange={(open) => (open ? undefined : setPendingLeave(null))}>
