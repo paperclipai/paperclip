@@ -233,10 +233,15 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
       required: true,
       maxLength: MAX_OAUTH_DCR_CLIENT_ID_LENGTH,
     })!;
-    const clientSecret = parseOAuthDcrString(record, "client_secret", {
-      required: tokenEndpointAuthMethod !== "none",
-      maxLength: MAX_OAUTH_DCR_CLIENT_SECRET_LENGTH,
-    });
+    // Some public-client registrars (including Ramp) return an empty secret
+    // instead of omitting it. For a public client that means no secret issued.
+    const clientSecret =
+      tokenEndpointAuthMethod === "none" && record.client_secret === ""
+        ? null
+        : parseOAuthDcrString(record, "client_secret", {
+            required: tokenEndpointAuthMethod !== "none",
+            maxLength: MAX_OAUTH_DCR_CLIENT_SECRET_LENGTH,
+          });
     // Some authorization servers add provider-owned metadata to the registered
     // client. Paperclip still uses only the exact redirect, grant and response
     // types it requested, so accept bounded supersets while requiring every
