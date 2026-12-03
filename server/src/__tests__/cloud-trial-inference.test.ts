@@ -787,14 +787,50 @@ describe("cloud-trial-inference", () => {
       });
       expect(tamperedRes.status).toBe(401);
 
-      // Company token revocation (on migration) immediately rejects the warm token with 401
-      controller2.revokeCompanyTokens("comp-warm");
+      // Partial migration revokes ONLY the migrated agent, leaving sibling trial agents working
+      const siblingRun = await controller2.prepareCloudTrialRuntime(db, {
+        companyId: "comp-warm",
+        agentId: "agent-sibling",
+        runId: "run-sibling",
+        model: "openrouter/openai/gpt-6-luna",
+      });
+      const siblingToken = siblingRun.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+      controller2.revokeAgentTokens("comp-warm", ["agent-warm"]);
       const revokedRes = await fetch(`${proxy2.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
         method: "POST",
         headers: { authorization: `Bearer ${token1}`, "content-type": "application/json" },
         body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
       });
       expect(revokedRes.status).toBe(401);
+      const siblingRes = await fetch(`${proxy2.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${siblingToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [{ role: "user", content: "sibling ok?" }] }),
+      });
+      expect(siblingRes.status).toBe(200);
+      await siblingRun.cleanup();
+
+      // Changing PAPERCLIP_CLOUD_TRIAL_MODEL invalidates tokens signed for the old model (403)
+      const rotatedController = createCloudTrialInferenceController({
+        env: { ...sharedEnv, PAPERCLIP_CLOUD_TRIAL_MODEL: "openrouter/openai/gpt-6-new" },
+        fetchImpl: mockFetch,
+      });
+      const rotatedApp = express();
+      rotatedApp.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(rotatedController));
+      const rotatedProxy = await listenExpress(rotatedApp);
+      try {
+        const staleModelRes = await fetch(
+          `${rotatedProxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`,
+          {
+            method: "POST",
+            headers: { authorization: `Bearer ${siblingToken}`, "content-type": "application/json" },
+            body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
+          },
+        );
+        expect(staleModelRes.status).toBe(403);
+      } finally {
+        await rotatedProxy.close();
+      }
     } finally {
       await proxy1.close();
       await proxy2.close();
