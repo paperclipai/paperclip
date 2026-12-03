@@ -310,8 +310,11 @@ export function detachInflightGets(): void {
   inflightGets.clear();
 }
 
+const REQUEST_OPTION_KEYS = new Set(["fresh", "timeoutMs", "signal", "headers", "cache"]);
+
 function isRequestOptions(value: unknown): value is RequestOptions {
-  return typeof value === "object" && value !== null && "signal" in value;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  return ("signal" in value || "timeoutMs" in value) && Object.keys(value).every((key) => REQUEST_OPTION_KEYS.has(key));
 }
 
 export const api = {
