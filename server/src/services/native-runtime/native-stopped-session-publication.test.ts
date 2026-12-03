@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
-import { agents, agentTaskSessions, companies, createDb, environmentLeases, environments, heartbeatRuns, issues,
-  nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentTaskSessions, companies, createDb, environmentLeases, environments, heartbeatRunEvents,
+  heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { uniqueIssuePrefix } from "../../__tests__/helpers/issue-prefix.js";
 
@@ -14,7 +14,7 @@ const { publishStoppedNativeSession } = await import("./native-stopped-session-p
 
 const support = await getEmbeddedPostgresTestSupport();
 
-(support.supported ? describe : describe.skip)("stopped first run's task session", () => {
+(support.supported ? describe : describe.skip)("stopped run's task session", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   beforeAll(async () => {
@@ -42,7 +42,8 @@ const support = await getEmbeddedPostgresTestSupport();
         reportedWorkDisposition: "yielded" } };
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "cancelled", runtimeMode: "native",
       nativeIssueId: issueId, issueId, nativeSessionId: sessionId, runnerInstanceId: runner,
-      resultJson: { nativeCancellation }, runnerProfileJson: { sessionCheckpoint } });
+      startedAt: new Date("2026-01-01T00:10:00Z"), finishedAt: new Date("2026-01-01T00:20:00Z"), resultJson: { nativeCancellation }, runnerProfileJson: { sessionCheckpoint } });
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 1, eventType: "turn.accepted" });
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "terminal_failure",
       failureCode: "native_retry_cancelled", attempt: 1 });
     await db.insert(environments).values({ id: environmentId, name: `Environment ${environmentId}`, driver: "plugin" });
@@ -73,6 +74,13 @@ const support = await getEmbeddedPostgresTestSupport();
       metadata, control, context, read, setRun, setLease, publish: () => publishStoppedNativeSession(db, runId, context) };
   }
   type Fixture = Awaited<ReturnType<typeof fixture>>;
+  const linkEarlierRun = async (f: Fixture, sessionId: string, run: Partial<typeof heartbeatRuns.$inferInsert> = {}) => {
+    const id = randomUUID();
+    await db.insert(heartbeatRuns).values({ id, companyId: f.companyId, agentId: f.agentId, status: "succeeded", issueId: f.issueId,
+      startedAt: new Date("2026-01-01T00:00:00Z"), finishedAt: new Date("2026-01-01T00:05:00Z"), ...run });
+    await db.update(agentTaskSessions).set({ lastRunId: id, sessionDisplayId: "earlier-thread",
+      sessionParamsJson: { sessionId, paperclipSessionConfigFingerprint: "earlier" } }).where(eq(agentTaskSessions.taskKey, f.issueId));
+  };
   const newerRun = async (f: Fixture) => {
     const id = randomUUID();
     await db.insert(heartbeatRuns).values({ id, companyId: f.companyId, agentId: f.agentId, status: "queued", issueId: f.issueId });
@@ -84,7 +92,30 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.publish()).toBe("published");
     expect(await f.read()).toMatchObject({ lastRunId: f.runId, sessionDisplayId: "provider-thread", lastError: null,
       sessionParamsJson: { ...f.context.sessionParamsJson, sessionId: f.sessionId } });
-    expect(await f.publish()).toBe("already_linked");
+    expect(await f.publish()).toBe("published");
+  });
+
+  it.each([
+    ["the same session", (f: Fixture) => f.sessionId],
+    ["another session", () => randomUUID()],
+  ])("replaces an earlier run's link to %s", async (_name, linkedSession) => {
+    const f = await fixture();
+    await linkEarlierRun(f, linkedSession(f));
+    expect(await f.publish()).toBe("published");
+    expect(await f.read()).toMatchObject({ lastRunId: f.runId, sessionDisplayId: "provider-thread",
+      sessionParamsJson: { ...f.context.sessionParamsJson, sessionId: f.sessionId } });
+  });
+
+  it("replaces an earlier run that finished when this run started", async () => {
+    const f = await fixture();
+    await linkEarlierRun(f, randomUUID(), { finishedAt: new Date("2026-01-01T00:10:00Z") });
+    expect(await f.publish()).toBe("published");
+  });
+
+  it("accepts the provider's own turn start", async () => {
+    const f = await fixture();
+    await db.update(heartbeatRunEvents).set({ eventType: "turn.started" }).where(eq(heartbeatRunEvents.runId, f.runId));
+    expect(await f.publish()).toBe("published");
   });
 
   it("accepts the issue's execution lock when this run still holds it", async () => {
@@ -115,6 +146,12 @@ const support = await getEmbeddedPostgresTestSupport();
       { ...f.sessionCheckpoint, pendingRuntimeRequests: [{ requestId: "request" }] } } })],
     ["a goal is recorded", "turn_unsettled", f => f.setRun({ runnerProfileJson: { sessionCheckpoint:
       { ...f.sessionCheckpoint, goal: { status: "active" } } } })],
+    ["the provider never accepted a turn", "turn_not_started", f => db.update(heartbeatRunEvents)
+      .set({ eventType: "turn.submitted" }).where(eq(heartbeatRunEvents.runId, f.runId))],
+    ["only another run's turn was accepted", "turn_not_started", async f => {
+      const runId = await newerRun(f);
+      await db.update(heartbeatRunEvents).set({ runId }).where(eq(heartbeatRunEvents.runId, f.runId));
+    }],
     ["the journal is missing", "journal_unsettled", () => { journal.load.mockResolvedValue(null); }],
     ["the journal cannot be read", "journal_unsettled", () => { journal.load.mockRejectedValue(new Error("retired")); }],
     ["the journal names another run", "journal_unsettled", f => { (f.control.identity as Record<string, unknown>).runId = randomUUID(); }],
@@ -143,15 +180,30 @@ const support = await getEmbeddedPostgresTestSupport();
     ["a newer run wrote the session row", "superseded", async f => db.update(agentTaskSessions)
       .set({ goalSourceId: `${f.runner}:${await newerRun(f)}` }).where(eq(agentTaskSessions.taskKey, f.issueId))],
     ["the session was reset", "session_row_missing", f => db.delete(agentTaskSessions).where(eq(agentTaskSessions.taskKey, f.issueId))],
-    ["an earlier run already linked a session", "already_linked", async f => db.update(agentTaskSessions)
-      .set({ lastRunId: await newerRun(f), sessionParamsJson: { sessionId: randomUUID() } }).where(eq(agentTaskSessions.taskKey, f.issueId))],
+    ["a later run wrote the link", "superseded", f => linkEarlierRun(f, randomUUID(), {
+      startedAt: new Date("2026-01-01T00:21:00Z"), finishedAt: new Date("2026-01-01T00:22:00Z") })],
+    ["the linked run has not finished", "superseded", f => linkEarlierRun(f, randomUUID(), { status: "running", finishedAt: null })],
+    ["the linked run belongs to another task", "superseded", async f => {
+      const issueId = randomUUID();
+      await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: "Other task", status: "todo" });
+      await linkEarlierRun(f, randomUUID(), { issueId });
+    }],
+    ["the linked run belongs to another agent", "superseded", async f => {
+      const agentId = randomUUID();
+      await db.insert(agents).values({ id: agentId, companyId: f.companyId, name: "Other agent", adapterType: "paperclip_runner" });
+      await linkEarlierRun(f, randomUUID(), { agentId });
+    }],
+    ["this run has no start time", "superseded", async f => {
+      await linkEarlierRun(f, randomUUID());
+      await f.setRun({ startedAt: null });
+    }],
     ["the task is a conversation", "unsupported_task", f => db.update(issues).set({ conversationAgentId: f.agentId,
       conversationUserId: "stopped-session-user", conversationState: "active" }).where(eq(issues.id, f.issueId))],
     ["the run's content was deleted", "unsupported_task", f => f.setRun({
       resultJson: { nativeCancellation: f.nativeCancellation, contentDeletedAt: new Date(0).toISOString() } })],
   ];
 
-  it.each(refusals)("leaves the task without a link when %s", async (_name, outcome, change) => {
+  it.each(refusals)("leaves the task session unchanged when %s", async (_name, outcome, change) => {
     const f = await fixture();
     await change(f);
     const before = await f.read();

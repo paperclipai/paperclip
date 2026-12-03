@@ -3,11 +3,12 @@ import { agentTaskSessions, environmentLeases, heartbeatRuns, issues, nativeRunF
 import { hasAcknowledgedNativeRunStopReceipt } from "../acknowledged-native-stop.js";
 import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
-import type { NativeTaskSessionPublicationContext } from "./native-task-session-publication.js";
+import { taskSessionLinkReplaceable, type NativeTaskSessionPublicationContext } from "./native-task-session-publication.js";
+import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { isSettledRemoteWarmControlState } from "./remote-warm-session-recovery.js";
 
-export type StoppedSessionOutcome = "published" | "stop_unproven" | "turn_unsettled" | "session_not_retained"
-  | "journal_unsettled" | "unsupported_task" | "superseded" | "session_row_missing" | "already_linked";
+export type StoppedSessionOutcome = "published" | "stop_unproven" | "turn_unsettled" | "turn_not_started"
+  | "session_not_retained" | "journal_unsettled" | "unsupported_task" | "superseded" | "session_row_missing";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Lease = typeof environmentLeases.$inferSelect;
@@ -58,6 +59,7 @@ export async function publishStoppedNativeSession(db: Db, runId: string,
   const [observed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).limit(1);
   if (!observed?.nativeIssueId || !hasAcknowledgedNativeRunStopReceipt(observed)) return "stop_unproven";
   if (!settledSnapshot(observed)) return "turn_unsettled";
+  if (await readProviderAttemptOutcome(db, { runId, sinceSeq: 0 }) === "provider_not_started") return "turn_not_started";
   if (!await journalSettled(db, observed)) return "journal_unsettled";
   const companyId = observed.companyId, issueId = observed.nativeIssueId;
   return db.transaction(async tx => {
@@ -83,8 +85,8 @@ export async function publishStoppedNativeSession(db: Db, runId: string,
       eq(agentTaskSessions.agentId, run.agentId), eq(agentTaskSessions.adapterType, context.adapterType),
       eq(agentTaskSessions.taskKey, context.taskKey))).for("update").limit(1);
     if (!row) return "session_row_missing";
-    if (row.lastRunId || row.sessionParamsJson?.sessionId) return "already_linked";
-    if (!row.goalSourceId?.endsWith(`:${runId}`)) return "superseded";
+    if (!row.goalSourceId?.endsWith(`:${runId}`) || !await taskSessionLinkReplaceable(tx, row.lastRunId, {
+      companyId, agentId: run.agentId, issueId, runId, startedAt: run.startedAt })) return "superseded";
     await tx.update(agentTaskSessions).set({
       sessionParamsJson: { ...context.sessionParamsJson, sessionId: session.sessionId },
       sessionDisplayId: session.displayId, lastRunId: runId, lastError: null, updatedAt: new Date(),
