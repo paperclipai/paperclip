@@ -636,6 +636,13 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     } finally { scan.mockRestore(); }
   });
 
+  it("does not reschedule a refused local workspace for an immediate retry", async () => {
+    await seedTerminalWorkspace();
+    const service = executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 });
+    expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedUndelivered: 1 });
+    expect(service.takeDueTerminalWorkspaceTargets()).toEqual({ workspaceIds: [], rotation: false });
+  });
+
   it("invalidates a candidate backoff after its real PR producer commits", async () => {
     const seed = await seedTerminalWorkspace();
     const service = executionWorkspaceService(db, {
