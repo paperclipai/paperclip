@@ -127,7 +127,14 @@ for (const [layout, decision] of [
       return cards.find((row: { id: string }) => row.id === card.id)?.status;
     }).toBe(decision);
     await expect(side.getByText("Response recorded", { exact: true })).toBeVisible();
-    if (mobile) await page.keyboard.press("Escape");
+    if (mobile) {
+      await page.keyboard.press("Escape");
+      await expect(side).toBeHidden();
+      await page.getByRole("button", { name: "Properties", exact: true }).first().click();
+      await expect(side).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(side).toBeHidden();
+    }
     await expect(composer).toContainText("Keep this draft in the main conversation");
     await page.locator(`a[href$="/issues/${source.identifier}"]`).filter({ hasText: "Open related task" }).first().click({ timeout: 10_000 });
     await expect(side).toBeVisible();
@@ -135,3 +142,149 @@ for (const [layout, decision] of [
     await expect(page).toHaveURL(new RegExp(`${mainPath}$`));
   });
 }
+
+test("the side conversation loads bounded history and opens files for the source task", async ({ page, request }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const company = await read(await request.post("/api/companies", { data: { name: "Related file scope" } }));
+  const create = (title: string) => request.post(`/api/companies/${company.id}/issues`, { data: { title } }).then(read);
+  const main = await create("Main task");
+  const source = await create("Related task");
+  const mainPath = `/${company.issuePrefix}/issues/${main.identifier}`;
+  const sourcePath = `/${company.issuePrefix}/issues/${source.identifier}`;
+  const post = (id: string, body: string) => request.post(`/api/issues/${id}/comments`, { data: { body } }).then(read);
+  for (let i = 0; i < 8; i++) await post(source.id, `Historical entry ${i}`);
+  await post(source.id, "[Read related notes](workspace-file:?path=src%2Freadme.md&workspace=execution)");
+  await post(main.id, `[Open related task](${sourcePath})`);
+
+  const settings = await read(await request.get("/api/instance/settings/experimental"));
+  await page.route("**/api/instance/settings/experimental", route =>
+    route.fulfill({ json: { ...settings, enableExperimentalFileViewer: true } }));
+  const requests: URL[] = [];
+  page.on("request", request => { requests.push(new URL(request.url())); });
+  await page.goto(mainPath);
+  await page.locator(`a[href$="/issues/${source.identifier}"]`).filter({ hasText: "Open related task" }).first().click({ timeout: 10_000 });
+  const side = page.getByRole("region", { name: `Conversation ${source.identifier}` });
+  const file = side.getByRole("button", { name: "Open src/readme.md in the file viewer" });
+  await expect(file).toHaveAttribute("href", new RegExp(`^${sourcePath}\\?`));
+  await expect(side.getByText("Historical entry 1", { exact: true })).toHaveCount(0);
+  const sourceRefs = [source.id, source.identifier];
+  const sourceRequested = (path: string) =>
+    requests.some(url => sourceRefs.some(ref => url.pathname === `/api/issues/${ref}/${path}`));
+  expect(sourceRequested("recent-comments") || sourceRequested("chat-bootstrap")).toBe(true);
+  expect(sourceRequested("comments")).toBe(false);
+
+  await side.getByRole("button", { name: "Load earlier messages" }).click();
+  await expect(side.getByText("Historical entry 1", { exact: true })).toBeAttached();
+  const resolve = page.waitForResponse(response => new URL(response.url()).pathname.endsWith("/file-resources/resolve"));
+  await file.click();
+  expect(new URL((await resolve).url()).pathname).toBe(`/api/issues/${source.id}/file-resources/resolve`);
+  await expect(page).toHaveURL(new RegExp(`${mainPath}$`));
+});
+
+test("skipping an item review records the outcome on the related task", async ({ page, request }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const company = await read(await request.post("/api/companies", { data: { name: "Related review" } }));
+  const create = (title: string) => request.post(`/api/companies/${company.id}/issues`, { data: { title } }).then(read);
+  const main = await create("Main task");
+  const source = await create("Review task");
+  const card = await read(await request.post(`/api/issues/${source.id}/interactions`, { data: {
+    kind: "request_item_verdicts",
+    title: "Review related item",
+    continuationPolicy: "none",
+    payload: { version: 1, prompt: "Review the item", items: [{ id: "sample", label: "Sample item" }] },
+  } }));
+  await read(await request.post(`/api/issues/${main.id}/comments`, { data: {
+    body: `[Open related review](/${company.issuePrefix}/issues/${source.identifier}#interaction-${card.id})`,
+  } }));
+  await page.goto(`/${company.issuePrefix}/issues/${main.identifier}`);
+  await page.locator(`a[href$="#interaction-${card.id}"]`).filter({ hasText: "Open related review" }).first().click({ timeout: 10_000 });
+  const side = page.getByRole("region", { name: `Conversation ${source.identifier}` });
+  await side.getByRole("button", { name: "Skip", exact: true }).click();
+  await expect.poll(async () => {
+    const cards = await read(await request.get(`/api/issues/${source.id}/interactions`));
+    const saved = cards.find((row: { id: string }) => row.id === card.id);
+    return [saved?.status, saved?.result?.outcome];
+  }).toEqual(["cancelled", "skipped"]);
+});
+
+test("the related conversation follows a live source run", async ({ page, request }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const company = await read(await request.post("/api/companies", { data: { name: "Related live run" } }));
+  const create = (title: string) => request.post(`/api/companies/${company.id}/issues`, { data: { title, status: "todo" } }).then(read);
+  const main = await create("Main task");
+  const source = await create("Live task");
+  const agent = await read(await request.post(`/api/companies/${company.id}/agents`, { data: {
+    name: "Process worker",
+    adapterType: "process",
+    adapterConfig: { command: process.execPath, args: ["-e", "setTimeout(() => {}, 30000)"] },
+    runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+  } }));
+  await read(await request.patch(`/api/issues/${source.id}`, { data: { assigneeAgentId: agent.id } }));
+  await read(await request.patch(`/api/agents/${agent.id}`, { data: {
+    runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+  } }));
+  await read(await request.post(`/api/issues/${main.id}/comments`, { data: {
+    body: `[Open live task](/${company.issuePrefix}/issues/${source.identifier})`,
+  } }));
+  const run = await read(await request.post(`/api/agents/${agent.id}/wakeup`, { data: {
+    source: "on_demand", reason: "manual", payload: { issueId: source.id, taskId: source.id },
+  } }));
+  try {
+    await page.goto(`/${company.issuePrefix}/issues/${main.identifier}`);
+    await page.locator(`a[href$="/issues/${source.identifier}"]`).filter({ hasText: "Open live task" }).first().click({ timeout: 10_000 });
+    const side = page.getByRole("region", { name: `Conversation ${source.identifier}` });
+    await expect(side.getByTestId("task-chat-live-run-pill")).toBeVisible({ timeout: 12_000 });
+  } finally {
+    if (run?.id) await request.post(`/api/heartbeat-runs/${run.id}/cancel`);
+  }
+});
+
+test("dismissing a related question saves the dismissal on the source task", async ({ page, request }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const company = await read(await request.post("/api/companies", { data: { name: "Related question dismissal" } }));
+  const create = (title: string) => request.post(`/api/companies/${company.id}/issues`, { data: { title } }).then(read);
+  const main = await create("Main task");
+  const source = await create("Question task");
+  const card = await read(await request.post(`/api/issues/${source.id}/interactions`, { data: {
+    kind: "ask_user_questions",
+    title: "Related question",
+    continuationPolicy: "none",
+    payload: { version: 1, questions: [{ id: "question", prompt: "Choose a result", required: true,
+      selectionMode: "single", options: [{ id: "one", label: "First result" }, { id: "two", label: "Second result" }] }] },
+  } }));
+  await read(await request.post(`/api/issues/${main.id}/comments`, { data: {
+    body: `[Open related question](/${company.issuePrefix}/issues/${source.identifier}#interaction-${card.id})`,
+  } }));
+  await page.goto(`/${company.issuePrefix}/issues/${main.identifier}`);
+  await page.locator(`a[href$="#interaction-${card.id}"]`).filter({ hasText: "Open related question" }).first().click({ timeout: 10_000 });
+  const side = page.getByRole("region", { name: `Conversation ${source.identifier}` });
+  await side.getByRole("button", { name: "Dismiss Related question", exact: true }).click({ timeout: 10_000 });
+  await expect.poll(async () => {
+    const cards = await read(await request.get(`/api/issues/${source.id}/interactions`));
+    const saved = cards.find((row: { id: string }) => row.id === card.id);
+    return [saved?.status, Boolean(saved?.dismissedAt)];
+  }).toEqual(["pending", true]);
+});
+
+test("a source access denial hides previously loaded side conversation content", async ({ page, request }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const company = (name: string) => request.post("/api/companies", { data: { name } }).then(read);
+  const [mainCompany, sourceCompany] = await Promise.all([company("Access main"), company("Access source")]);
+  const create = (companyId: string, title: string) =>
+    request.post(`/api/companies/${companyId}/issues`, { data: { title } }).then(read);
+  const main = await create(mainCompany.id, "Main task");
+  const source = await create(sourceCompany.id, "Related task");
+  await read(await request.post(`/api/issues/${source.id}/comments`, { data: { body: "Previously visible source message" } }));
+  await read(await request.post(`/api/issues/${main.id}/comments`, { data: {
+    body: `[Open related task](/${sourceCompany.issuePrefix}/issues/${source.identifier})`,
+  } }));
+  await page.goto(`/${mainCompany.issuePrefix}/issues/${main.identifier}`);
+  await page.locator(`a[href$="/issues/${source.identifier}"]`).filter({ hasText: "Open related task" }).first().click({ timeout: 10_000 });
+  const side = page.getByRole("region", { name: `Conversation ${source.identifier}` });
+  await expect(side.getByText("Previously visible source message", { exact: true })).toBeVisible();
+  await page.route(`**/api/issues/${source.id}/recent-comments`, route => route.fulfill({
+    status: 403, json: { error: "Forbidden" },
+  }));
+  await expect(side.getByRole("alert")).toContainText("Could not load task conversation", { timeout: 12_000 });
+  await expect(side.getByText("Previously visible source message", { exact: true })).toHaveCount(0);
+});

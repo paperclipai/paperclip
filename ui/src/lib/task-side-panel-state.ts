@@ -49,6 +49,7 @@ export type TaskSidePanelTabPayload =
     }
   | {
       kind: "workspace-file";
+      sourceIssueId?: string;
       path: string;
       workspace: WorkspaceFileSelector;
       projectId: string | null;
@@ -277,6 +278,7 @@ export function taskPanelFilesTab(): SidePanelTabRecord<TaskSidePanelTabPayload>
 
 export function taskPanelWorkspaceFileTab(input: {
   path: string;
+  sourceIssueId?: string;
   workspace?: WorkspaceFileSelector;
   projectId?: string | null;
   workspaceId?: string | null;
@@ -287,7 +289,7 @@ export function taskPanelWorkspaceFileTab(input: {
   const workspaceId = input.workspaceId ?? null;
   const scope = projectId && workspaceId ? `${projectId}:${workspaceId}` : input.workspace ?? "auto";
   return {
-    id: `workspace-file:${scope}:${input.path}`,
+    id: `workspace-file:${input.sourceIssueId ? `issue:${input.sourceIssueId}:` : ""}${scope}:${input.path}`,
     type: "workspace-file",
     label: input.path.split("/").filter(Boolean).at(-1) ?? input.path,
     ariaLabel: input.path,
@@ -295,6 +297,7 @@ export function taskPanelWorkspaceFileTab(input: {
     contentMode: "full-bleed",
     payload: {
       kind: "workspace-file",
+      ...(input.sourceIssueId ? { sourceIssueId: input.sourceIssueId } : {}),
       path: input.path,
       workspace: input.workspace ?? "auto",
       projectId,

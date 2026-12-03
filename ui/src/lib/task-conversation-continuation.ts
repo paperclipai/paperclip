@@ -19,9 +19,6 @@ export function nativeConversationContinuationStarted(
 ): boolean {
   if (!run.processStartedAt || !card.resolvedAt || !source.assigneeAgentId ||
       run.issueId !== source.id || run.agentId !== source.assigneeAgentId) return false;
-  // A native delivered/steered receipt can mean that an answer was queued
-  // for an already-running provider. An earlier process start proves nothing
-  // about the answer. Without a consumption event, leave that case unverified.
   if (!(new Date(run.processStartedAt).getTime() >= new Date(card.resolvedAt).getTime())) return false;
   return run.id === deliveredRunId || (
     run.contextSnapshot?.interactionId === card.id && run.contextSnapshot?.interactionStatus === card.status

@@ -4228,6 +4228,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     Array<NonNullable<TaskSidePanelProps["openConversations"]>[number] & { ownerIssueId: string }>
   >([]);
   const taskConversationSequence = useRef(0);
+  const taskConversationSession = useRef<NonNullable<TaskSidePanelProps["conversationSession"]>["current"]>(null);
   const activeConversationSequence = useRef(0);
   const conversationGeneration = useRef(0);
   const [taskConversationRevision, setTaskConversationRevision] = useState(0);
@@ -6543,6 +6544,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         <IssueGalleryContext.Provider value={openIssueGallery}>
           <TaskSidePanel
             openConversations={!isMobile ? currentConversationRequests : undefined}
+            conversationSession={taskConversationSession}
             onConversationsOpened={markConversationsOpened}
             onConversationResponse={noteTaskConversationResponse}
             conversationUserId={currentUserId}
@@ -8835,10 +8837,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     void queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(issueId!) });
                   }} />
                 <div className="contents" onClickCapture={event => {
-                  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
+                  if (conversation || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
                       !(event.target instanceof Element)) return;
                   const link = event.target.closest<HTMLAnchorElement>("a[href]");
-                  if (!link || !event.currentTarget.contains(link) || link.hasAttribute("download") ||
+                  if (!link || !event.currentTarget.contains(link) || link.hasAttribute("download") || link.hasAttribute("data-open-task-page") ||
                       (link.target && link.target !== "_self")) return;
                   const target = taskConversationTargetFromUrl(new URL(link.href, window.location.href), window.location.origin);
                   if (target && openTaskConversation(target)) {
@@ -9290,6 +9292,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   </SheetHeader>
                   <TaskSidePanel
                     openConversations={currentConversationRequests}
+                    conversationSession={taskConversationSession}
                     onConversationsOpened={markConversationsOpened}
                     onConversationResponse={noteTaskConversationResponse}
                     conversationUserId={currentUserId}

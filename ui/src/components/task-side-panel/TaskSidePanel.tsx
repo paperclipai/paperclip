@@ -16,6 +16,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
@@ -61,10 +62,12 @@ import {
   type SidePanelLauncherSection,
   type SidePanelTabItem,
   type SidePanelTabRecord,
+  type SidePanelTabsState,
 } from "@/components/side-panel";
 import { Button } from "@/components/ui/button";
 import {
   FILE_VIEWER_NAVIGATE_OPTIONS,
+  FileViewerProvider,
   getCurrentFileViewerSearch,
   readBrowseStateFromSearch,
   readFileViewerStateFromSearch,
@@ -112,12 +115,19 @@ export interface TaskConversationOpenRequest {
   activate: boolean;
 }
 
+type TaskConversationSession = {
+  scope: string;
+  state: SidePanelTabsState<TaskSidePanelTabPayload>;
+  conversations: Record<string, TaskConversationOpenRequest>;
+};
+
 export interface TaskSidePanelProps {
   issue: Issue;
   openConversations?: TaskConversationOpenRequest[];
   onConversationsOpened?: (requestIds: number[]) => void;
   onConversationResponse?: () => void;
   conversationUserId?: string | null;
+  conversationSession?: RefObject<TaskConversationSession | null>;
   documentEditor?: TaskDocumentEditorOptions;
   pluginPanels?: TaskPluginPanel[];
   pluginPanelsLoading?: boolean;
@@ -320,6 +330,7 @@ function TaskSidePanelForScope({
   onConversationsOpened,
   onConversationResponse,
   conversationUserId = null,
+  conversationSession,
 }: TaskSidePanelProps) {
   const location = useLocation();
   const handleScroll = useScrollbarWhileScrolling();
@@ -338,6 +349,11 @@ function TaskSidePanelForScope({
   const restoredRef = useRef(
     readTaskSidePanelState(accountScope, issue.companyId, issue.id, fileTabsEnabled),
   );
+  const scope = JSON.stringify([accountScope, issue.companyId, issue.id]);
+  const restoredSession = useRef(conversationSession?.current?.scope === scope ? conversationSession.current : null);
+  const [conversations, setConversations] = useState<Record<string, TaskConversationOpenRequest>>(
+    () => restoredSession.current?.conversations ?? {},
+  );
   const taskCount = tasksTab?.count ?? childIssues.length;
   const taskLabel = tasksTab ? "Tasks" : "Subtasks";
   const initialSubtasksAvailableRef = useRef(showRelatedTasks && (taskCount > 0 || tasksTab?.hasError === true));
@@ -354,6 +370,7 @@ function TaskSidePanelForScope({
   const handledArtifactsRequestRef = useRef<number | undefined>(undefined);
   const handledDocumentRequestRef = useRef<number | undefined>(undefined);
   const initialState = useMemo(() => {
+    if (restoredSession.current) return restoredSession.current.state;
     const restored = restoredRef.current?.state;
     // The coordinator panel opens empty on demand, except a chat opens on
     // the tasks from that conversation.
@@ -389,8 +406,10 @@ function TaskSidePanelForScope({
     };
   }, []);
 
-  const persist = useCallback((state: { tabs: SidePanelTabRecord<TaskSidePanelTabPayload>[]; activeTabId: string | null }) => {
-    const tabs = state.tabs.filter(tab => tab.payload.kind !== "issue-conversation");
+  const persist = useCallback((state: SidePanelTabsState<TaskSidePanelTabPayload>) => {
+    if (conversationSession) conversationSession.current = { scope, state, conversations };
+    const tabs = state.tabs.filter(({ payload }) => payload.kind !== "issue-conversation" &&
+      !(payload.kind === "workspace-file" && payload.sourceIssueId));
     writeTaskSidePanelState(accountScope, issue.companyId, issue.id, {
       state: { tabs, activeTabId: tabs.some(tab => tab.id === state.activeTabId) ? state.activeTabId : null },
       launcherOpen,
@@ -398,9 +417,8 @@ function TaskSidePanelForScope({
       autoPlanHandled: autoPlanHandledRef.current,
       updatedAt: Date.now(),
     });
-  }, [accountScope, issue.companyId, issue.id, launcherOpen]);
+  }, [accountScope, conversations, conversationSession, issue.companyId, issue.id, launcherOpen, scope]);
   const controller = useSidePanelTabs<TaskSidePanelTabPayload>({ initialState, onStateChange: persist });
-  const [conversations, setConversations] = useState<Record<string, TaskConversationOpenRequest>>({});
   const addTab = controller.openTab;
   useEffect(() => {
     if (!openConversations?.length) return;
@@ -626,7 +644,7 @@ function TaskSidePanelForScope({
     controller.selectTab(tabId);
     const tab = controller.tabs.find((candidate) => candidate.id === tabId);
     if (!tab) return;
-    if (tab.payload.kind === "workspace-file") {
+    if (tab.payload.kind === "workspace-file" && !tab.payload.sourceIssueId) {
       viewer.open(tab.payload);
     } else if (tab.payload.kind === "files-browser") {
       viewer.openBrowse({ q: tab.payload.query ?? undefined });
@@ -691,6 +709,12 @@ function TaskSidePanelForScope({
       line: ref.line ?? null,
       column: ref.column ?? null,
     }, { fromBrowse: true });
+  }
+
+  function openConversationFile(sourceIssueId: string, file: FileViewerUrlState) {
+    markInteracted();
+    controller.openTab(taskPanelWorkspaceFileTab({ ...file, sourceIssueId }));
+    if (viewer.state || viewer.browse) viewer.close();
   }
 
   const documentByKey = useMemo(() => new Map(documents.map((document) => [document.key, document])), [documents]);
@@ -878,6 +902,7 @@ function TaskSidePanelForScope({
         requestId={conversation.requestId}
         currentUserId={conversationUserId}
         onResponse={onConversationResponse}
+        onOpenFile={fileTabsEnabled ? file => openConversationFile(conversation.issue.id, file) : undefined}
       />
     ) : null;
   } else if (activeTab.payload.kind === "plugin-panel") {
@@ -987,15 +1012,25 @@ function TaskSidePanelForScope({
     );
   } else {
     const filePayload = activeTab.payload;
-    content = (
+    const sourceIssueId = filePayload.sourceIssueId;
+    const filePanel = (
       <TaskWorkspaceFilePanel
-        issueId={issue.id}
+        issueId={sourceIssueId ?? issue.id}
         payload={filePayload}
         onFallbackToProject={filePayload.workspace !== "project" && !filePayload.projectId && !filePayload.workspaceId
-          ? () => openWorkspaceFile({ ...filePayload, workspace: "project" })
+          ? () => {
+            const projectFile = { ...filePayload, workspace: "project" } as const;
+            if (sourceIssueId) openConversationFile(sourceIssueId, projectFile);
+            else openWorkspaceFile(projectFile);
+          }
           : undefined}
       />
     );
+    content = sourceIssueId ? (
+      <FileViewerProvider issueId={sourceIssueId} taskPath={`/issues/${encodeURIComponent(sourceIssueId)}`} onOpenFile={file => openConversationFile(sourceIssueId, file)}>
+        {filePanel}
+      </FileViewerProvider>
+    ) : filePanel;
   }
 
   const contentMode = activeTab?.contentMode ?? "full-bleed";

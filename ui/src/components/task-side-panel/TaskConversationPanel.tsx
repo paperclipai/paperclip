@@ -1,24 +1,34 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Issue } from "@paperclipai/shared";
+import type { Issue, IssueComment } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { activityApi } from "@/api/activity";
+import { ApiError } from "@/api/client";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { TaskChatThread } from "@/components/TaskChatThread";
-import { FileViewerProvider } from "@/context/FileViewerContext";
+import { FileViewerProvider, type FileViewerUrlState } from "@/context/FileViewerContext";
+import { useCompanyLiveEvent, useHasCompanyLiveConnection, useTaskRunLiveUpdates } from "@/context/LiveUpdatesProvider";
+import { useConversationHistoryPages } from "@/hooks/useConversationHistoryPages";
+import { fetchRecentIssueRunWindow, recentIssueRunWindowQueryKey } from "@/lib/issue-chat-history-queries";
+import { getIssueRecentCommentsQueryOptions, mergeWindowComments } from "@/lib/issue-comment-window-query";
+import { resolveIssueActiveRun, shouldTrackIssueActiveRun } from "@/lib/issueActiveRun";
+import { liveRunRefetchInterval } from "@/lib/live-runs-cache";
 import { useCompany } from "@/context/CompanyContext";
 import { Link } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import type { TaskConversationTarget } from "@/lib/task-conversation-target";
 import { nativeConversationCandidateRunIds, nativeConversationContinuationStarted, nativeConversationIsWaiting } from "@/lib/task-conversation-continuation";
 
-export function TaskConversationPanel({ issue, target, requestId, currentUserId, onResponse }: {
+const EMPTY_COMMENTS: IssueComment[] = [];
+
+export function TaskConversationPanel({ issue, target, requestId, currentUserId, onResponse, onOpenFile }: {
   issue: Issue;
   target?: TaskConversationTarget;
   requestId?: number;
   currentUserId: string | null;
   onResponse?: () => void;
+  onOpenFile?: (file: FileViewerUrlState) => void;
 }) {
   const { id, companyId } = issue;
   const { companies } = useCompany();
@@ -27,10 +37,28 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
   const client = useQueryClient();
   const container = useRef<HTMLDivElement>(null);
   const [responseId, setResponseId] = useState<string | undefined>(target?.interactionId);
+  const hasLiveConnection = useHasCompanyLiveConnection(companyId);
   const comments = useQuery({
-    queryKey: queryKeys.issues.comments(id),
-    queryFn: () => issuesApi.listComments(id),
+    ...getIssueRecentCommentsQueryOptions(client, id),
+    refetchInterval: hasLiveConnection ? false : 5000,
   });
+  const recentComments = comments.data?.comments ?? EMPTY_COMMENTS;
+  const earlier = useConversationHistoryPages(id, Boolean(comments.data), comments.data?.oldestCommentId, recentComments);
+  const commentId = target?.commentId;
+  const visibleComments = useMemo(
+    () => mergeWindowComments(recentComments, ...(earlier.data?.pages.map(page => page.comments) ?? [])),
+    [recentComments, earlier.data],
+  );
+  const linkedComment = useQuery({
+    queryKey: [...queryKeys.issues.comments(id), "comment", commentId],
+    queryFn: ({ signal }) => issuesApi.getComment(id, commentId!, { signal }),
+    enabled: Boolean(commentId && comments.data && !visibleComments.some(comment => comment.id === commentId)),
+  });
+  const history = useMemo(
+    () => linkedComment.data ? mergeWindowComments(visibleComments, [linkedComment.data]) : visibleComments,
+    [visibleComments, linkedComment.data],
+  );
+  const hasEarlier = earlier.data ? earlier.hasNextPage : comments.data?.hasMore;
   const interactions = useQuery({
     queryKey: queryKeys.issues.interactions(id),
     queryFn: () => issuesApi.listInteractions(id),
@@ -48,10 +76,32 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
   const liveIssue = useQuery({
     queryKey: queryKeys.issues.detail(id),
     queryFn: () => issuesApi.get(id),
-    enabled: checkContinuation,
     refetchInterval: checkContinuation ? 5000 : false,
   });
   const source = liveIssue.data ?? issue;
+  const connected = useTaskRunLiveUpdates({ companyId, issueId: id, issueQueryRef: id, assigneeAgentId: source.assigneeAgentId });
+  const liveRuns = useQuery({
+    queryKey: queryKeys.issues.liveRuns(id),
+    queryFn: () => heartbeatsApi.liveRunsForIssue(id),
+    refetchInterval: query => liveRunRefetchInterval(connected, query.state, 3000),
+  });
+  const activeRun = useQuery({
+    queryKey: queryKeys.issues.activeRun(id),
+    queryFn: () => heartbeatsApi.activeRunForIssue(id),
+    enabled: shouldTrackIssueActiveRun(source),
+    refetchInterval: query => liveRuns.data?.length ? false : liveRunRefetchInterval(connected, query.state, 3000),
+  });
+  const linkedRuns = useQuery({
+    queryKey: recentIssueRunWindowQueryKey(id),
+    queryFn: () => fetchRecentIssueRunWindow(client, id, { conversationMode: true }),
+    refetchInterval: connected ? false : 5000,
+  });
+  useCompanyLiveEvent(event => {
+    if (event.companyId !== companyId || event.payload.issueId !== id ||
+      (event.type !== "heartbeat.run.queued" && event.type !== "heartbeat.run.status")) return;
+    void client.invalidateQueries({ queryKey: recentIssueRunWindowQueryKey(id) });
+    if (event.type === "heartbeat.run.status") void comments.refetch();
+  });
   const relatedRuns = useQuery({
     queryKey: queryKeys.issues.runs(id),
     queryFn: () => activityApi.runsForIssue(id),
@@ -120,7 +170,8 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
     onResponse?.();
     await refresh();
   };
-  const unavailable = comments.isError || interactions.isError;
+  const sourceDenied = liveIssue.error instanceof ApiError && [401, 403, 404].includes(liveIssue.error.status);
+  const unavailable = comments.isError || interactions.isError || sourceDenied;
 
   return (
     <section className="flex h-full min-h-0 flex-col" aria-label={`Conversation ${issue.identifier ?? id}`}>
@@ -143,7 +194,7 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
         </p>
       ) : (
         <div ref={container} className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <FileViewerProvider issueId={id}>
+          <FileViewerProvider issueId={id} enabled={Boolean(onOpenFile)} taskPath={sourceHref} onOpenFile={onOpenFile}>
             <TaskChatThread
               issueId={id}
               companyId={companyId}
@@ -152,7 +203,17 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
               issueAssigneeAgentId={source.assigneeAgentId}
               currentUserId={currentUserId}
               agentMap={agentMap}
-              comments={comments.data ?? []}
+              comments={history}
+              linkedRuns={linkedRuns.data?.runs}
+              liveRuns={liveRuns.data}
+              activeRun={resolveIssueActiveRun(source, activeRun.data ?? null, liveRuns.data)}
+              onRefreshLatestComments={() => { void comments.refetch(); }}
+              threadHeader={hasEarlier ? (
+                <button type="button" className="mx-auto block rounded px-3 py-2 text-sm hover:underline"
+                  disabled={earlier.isFetching} onClick={() => { void earlier.load(); }}>
+                  {earlier.isFetching ? "Loading earlier messages…" : earlier.isError ? "Retry earlier messages" : "Load earlier messages"}
+                </button>
+              ) : undefined}
               interactions={interactions.data ?? []}
               openInteraction={target?.interactionId && requestId !== undefined ? { id: target.interactionId, requestId } : undefined}
               initialHistoryPending={comments.isPending || interactions.isPending}
@@ -163,6 +224,8 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
               }}
               onAcceptInteraction={(card, selectedClientKeys, selectedOptionIds) =>
                 resolve(card.id, issuesApi.acceptInteraction(id, card.id, { selectedClientKeys, selectedOptionIds }))}
+              onSkipInteraction={card => resolve(card.id, issuesApi.skipInteraction(id, card.id))}
+              onDismissInteraction={card => resolve(card.id, issuesApi.dismissInteraction(id, card.id))}
               onRejectInteraction={(card, reason) => resolve(card.id, issuesApi.rejectInteraction(id, card.id, reason))}
               onSubmitInteractionAnswers={(card, answers) =>
                 resolve(card.id, issuesApi.respondToInteraction(id, card.id, { answers }))}
