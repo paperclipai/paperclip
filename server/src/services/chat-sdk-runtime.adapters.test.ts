@@ -2384,10 +2384,6 @@ describe("Chat SDK published adapter integration", () => {
           app: { api: { serviceUrl: string; http: object } };
         }
       ).app;
-      // Teams SDK 2.0 posts through activitySender.client, and 2.2 and later
-      // through a per-call clone of the API client's HTTP transport. Both are
-      // instances of one HTTP client class, so the final HTTP methods are
-      // replaced on its prototype.
       const http = Object.getPrototypeOf(app.api.http) as {
         post(url: string, body: unknown): Promise<{ data: unknown }>;
         put(url: string, body: unknown): Promise<{ data: unknown }>;
@@ -3598,8 +3594,6 @@ describe("Chat SDK published adapter integration", () => {
         readonly http: unknown,
       ) {
         constructed += 1;
-        // Teams SDK 2.2 and later refuse a second client on the default
-        // transport, because that transport carries the token-provider token.
         if (constructed > 1 && http === defaultHttp) {
           throw new Error(
             "Cannot use both a token provider and an HTTP client token.",

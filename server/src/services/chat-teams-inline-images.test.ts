@@ -403,10 +403,6 @@ describe("Teams inline images through pinned runtime/App HTTP", () => {
         app: { api: { serviceUrl: string; http: object } };
       }
     ).app;
-    // Teams SDK 2.0 posts through activitySender.client, and 2.2 and later
-    // through a per-call clone of the API client's HTTP transport. Both are
-    // instances of one HTTP client class, so the final HTTP post is replaced
-    // on its prototype.
     const http = Object.getPrototypeOf(app.api.http) as {
       post(url: string, data: unknown): Promise<{ data: unknown }>;
     };

@@ -1717,11 +1717,6 @@ describeEmbeddedPostgres("chat channels: teams ingress and media", () => {
                 app: { api: { http: object } };
               }
             ).app;
-            // Teams SDK 2.0 posts through activitySender.client, and 2.2 and
-            // later through a per-call clone of the API client's HTTP
-            // transport. Both are instances of one HTTP client class, so the
-            // final HTTP post is replaced on its prototype and restored in
-            // `finally`.
             const http = Object.getPrototypeOf(app.api.http) as {
               post(url: string, body: unknown): Promise<{ data: unknown }>;
             };
@@ -1898,8 +1893,6 @@ describeEmbeddedPostgres("chat channels: teams ingress and media", () => {
             await service.shutdown();
             await pinned?.shutdown();
           } finally {
-            // Restore the shared prototype even if cleanup throws, so later
-            // tests do not inherit the mocked post.
             httpPost?.mockRestore();
           }
         }

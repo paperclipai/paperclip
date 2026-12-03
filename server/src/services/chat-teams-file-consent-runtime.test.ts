@@ -138,9 +138,7 @@ interface AppSeam {
   };
   api: { serviceUrl: string; http: object };
 }
-// Teams SDK 2.0 posts through activitySender.client, and 2.2 and later through
-// a per-call clone of the API client's HTTP transport. Both are instances of
-// one HTTP client class, so the final HTTP post is replaced on its prototype.
+
 type HttpSeam = {
   post(url: string, data: unknown): Promise<{ data: unknown }>;
 };
@@ -275,8 +273,6 @@ describe("Teams opt-in file-consent runtime", () => {
       h.runtime.sendTeamsFileConsentCard(thread(), card),
     ).resolves.toEqual({ id: "card-receipt-1" });
     expect(h.post).toHaveBeenCalledTimes(1);
-    // Teams SDK 2.2 passes its own telemetry request config as a third
-    // argument; the URL and body are the contract checked here.
     expect(h.post.mock.calls[0]?.slice(0, 2)).toEqual([
       `${amer.replace(/\/$/, "")}/v3/conversations/${conversationId}/activities`,
       expect.objectContaining({
