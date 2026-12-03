@@ -12,7 +12,13 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logActivity } from "./activity-log.js";
 import { aiConnectionService } from "./ai-connections.js";
-import { aiConnectionBindingSchema, aiConnectionCatalogSlug, aiConnectionRouterBindingSchema, aiConnectionSourceSlug } from "@paperclipai/shared";
+import {
+  aiConnectionBindingSchema,
+  aiConnectionCatalogSlug,
+  aiConnectionRouterBindingSchema,
+  aiConnectionSourceSlug,
+  isAgentUsingCloudTrialInference,
+} from "@paperclipai/shared";
 import { aiBindingForAuthRecovery, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import {
   detectUnconfiguredGitHubAuthFailureInEvents,
@@ -1541,6 +1547,10 @@ export function connectionIntentService(db: Db) {
       if (!agent) return null;
       const saved = aiConnectionBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
       const router = aiConnectionRouterBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
+      // Cloud starter-inference agents authenticate through Paperclip Cloud's
+      // server-side OpenRouter proxy, not a user-saved OpenRouter connection;
+      // CloudTrialGate owns prompting the user to connect a model provider.
+      if (!saved && !router && isAgentUsingCloudTrialInference(agent.runtimeConfig)) return null;
       const selected = router ? record(run.contextSnapshot?.aiRouterSelection) : null;
       const managed = router && selected ? await managedAgent(run.companyId, run.agentId, String(record(selected.binding)?.provider), { sourceRunId: run.id }) : null;
       const binding = router ? managed?.binding : saved ?? aiBindingForAuthRecovery(agent.adapterType, agent.adapterConfig, run);
