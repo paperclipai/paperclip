@@ -652,7 +652,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     return executionWorkspaceId;
   }
 
-  it("does not retarget a refused shared workspace on every wake", async () => {
+  it("parks a shared workspace refused for local data instead of retargeting it on every wake", async () => {
     const workspaceId = await seedRefusedSharedWorkspace(new Date("2020-01-01T00:00:00Z"));
     const service = executionWorkspaceService(db, { workspaceReaperCooldownDays: 0, terminalWorkspaceInspectionBackoffMs: 300_000 });
     expect(await service.sweepTerminalWorkspaces()).toMatchObject({ checked: 1, archived: 0, skippedUndelivered: 1 });
@@ -660,6 +660,43 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     expect(await service.nextTerminalWorkspaceSweepAt()).toBeNull();
     const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
     expect(row).toMatchObject({ status: "active", closedAt: null });
+  });
+
+  it("re-checks a clean unmerged worktree on a growing interval instead of on every wake", async () => {
+    const seed = await seedTerminalWorkspace();
+    let clock = new Date("2026-01-01T00:00:00Z").getTime();
+    const hour = 60 * 60 * 1000;
+    const service = executionWorkspaceService(db, {
+      workspaceReaperCooldownDays: 0, terminalWorkspaceInspectionBackoffMs: 300_000, now: () => new Date(clock),
+      resolvePullRequestDetails: async (companyId, reference) => pullRequestDetailsByKey.get(`${companyId}:${reference.number}`)
+        ?? { state: "unknown" as const, headRef: null, headSha: null },
+    });
+    const sweepDue = () => service.sweepTerminalWorkspaces(50, undefined, {
+      targets: { workspaceIds: service.takeDueTerminalWorkspaceTargets().workspaceIds, issueIds: [] },
+    });
+
+    expect(await service.sweepTerminalWorkspaces()).toMatchObject({ checked: 1, archived: 0, skippedUndelivered: 1 });
+    expect(await service.nextTerminalWorkspaceSweepAt()).toBe(clock + hour);
+    clock += 30 * 60 * 1000;
+    expect(service.takeDueTerminalWorkspaceTargets().workspaceIds).not.toContain(seed.executionWorkspaceId);
+
+    clock += 30 * 60 * 1000;
+    expect(await sweepDue()).toMatchObject({ checked: 1, archived: 0, skippedUndelivered: 1 });
+    expect(await service.nextTerminalWorkspaceSweepAt()).toBe(clock + 2 * hour);
+
+    clock += 2 * hour;
+    expect(await sweepDue()).toMatchObject({ checked: 1, archived: 0, skippedUndelivered: 1 });
+    expect(await service.nextTerminalWorkspaceSweepAt()).toBe(clock + 4 * hour);
+
+    await db.insert(issueWorkProducts).values({
+      companyId: seed.companyId, issueId: seed.sourceIssueId, executionWorkspaceId: seed.executionWorkspaceId,
+      type: "pull_request", provider: "github", title: "Merged later", url: "https://github.com/paperclipai/paperclip/pull/10623",
+      status: "merged",
+    });
+    clock += 4 * hour;
+    expect(await sweepDue()).toMatchObject({ checked: 1, archived: 1 });
+    const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, seed.executionWorkspaceId));
+    expect(row?.status).not.toBe("active");
   });
 
   it("keeps the compaction deadline of a refused shared workspace", async () => {
