@@ -66,14 +66,19 @@ const scheduledRetryGateSuppressionCodes = Object.entries(scheduledRetryGateSupp
   .filter(([, exempt]) => exempt).map(([errorCode]) => errorCode);
 
 export function isSuppressedScheduledRetryCandidate(run: Pick<typeof heartbeatRuns.$inferSelect,
-  "runtimeMode" | "status" | "errorCode" | "scheduledRetryAt">): boolean {
+  "runtimeMode" | "status" | "errorCode" | "scheduledRetryAt" | "usageJson" | "resultJson">): boolean {
+  const dispatch = run.usageJson?.budgetDispatch as Record<string, unknown> | undefined;
+  const recovery = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
   return run.runtimeMode === "legacy" && run.status === "cancelled" && run.scheduledRetryAt !== null &&
-    scheduledRetryGateSuppressionCodes.includes(run.errorCode ?? "");
+    scheduledRetryGateSuppressionCodes.includes(run.errorCode ?? "") &&
+    dispatch?.handedOffAt == null && recovery?.providerWorkStarted !== true;
 }
 
 export function suppressedScheduledRetryPredicate() {
   return sql`(${inArray(heartbeatRuns.errorCode, scheduledRetryGateSuppressionCodes)}
     and ${heartbeatRuns.scheduledRetryAt} is not null
+    and ${heartbeatRuns.usageJson}#>'{budgetDispatch,handedOffAt}' is null
+    and coalesce(${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}', 'false'::jsonb) = 'false'::jsonb
     and ${settledRetryPredecessorPredicate()})`;
 }
 

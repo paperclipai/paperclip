@@ -296,7 +296,9 @@ describe("legacy continuation persisted authority", () => {
 
     for (const patch of [{ scheduledRetryAt: null }, { errorCode: "adapter_failed" }, { startedAt: new Date() },
       { runtimeModeResolvedAt: new Date() }, { processPid: 123456789 }, { processStartedAt: new Date() },
-      { executionStage: "adapter_running" }, { retryOfRunId: null }]) {
+      { executionStage: "adapter_running" }, { retryOfRunId: null },
+      { errorCode: "issue_reassigned", usageJson: { budgetDispatch: { handedOffAt: new Date().toISOString() } } },
+      { resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: true } } }]) {
       const changed = { ...suppressed, ...patch };
       await db.update(heartbeatRuns).set(changed).where(eq(heartbeatRuns.id, suppressed.id));
       expect(await legacyExecutionNeedsReconciliationWithEvidence(db, changed)).toBe(true);
