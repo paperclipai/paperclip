@@ -610,19 +610,44 @@ describeEmbeddedPostgres("resolveActorSourceTrustForIssue", () => {
     expect(rev1?.title).toBeNull();
     expect(rev1?.changeSummary).toBeNull();
 
-    // Restoring the low-trust revision 1 into the trusted document must re-apply quarantined sourceTrust.
-    const restored = await documentService(db).restoreIssueDocumentRevision({
+    // Restoring the low-trust revision 1 into the trusted document must preserve quarantine
+    // regardless of whether a user or standard-trust agent restores it, including in revision history
+    // after a later standard-trust update.
+    const userRestored = await documentService(db).restoreIssueDocumentRevision({
       issueId: issue!.id,
       key: "pilot-report",
       revisionId: readDoc.document.latestRevisionId,
-      createdByAgentId: lowTrustAgent.id,
-      createdByRunId: lowTrustRun!.id,
+      createdByUserId: "board-user",
     });
-    expect(restored.document.sourceTrust).toMatchObject({
+    expect(userRestored.document.sourceTrust).toMatchObject({
       preset: LOW_TRUST_REVIEW_PRESET,
       disposition: "quarantined",
       sourceIssueId: issue!.id,
     });
+
+    await ctoAuthority.execute({
+      callId: "call-doc-cto-4",
+      tool: "write_document",
+      arguments: {
+        key: "pilot-report",
+        title: "CTO Sanitized Report v4",
+        body: "TRUSTED_CTO_REVISION_4",
+        baseRevisionId: userRestored.document.latestRevisionId,
+        idempotencyKey: `doc-cto-4-${randomUUID()}`,
+      },
+    });
+    const revisionsAfterRestoreAndUpdate = (await ctoAuthority.execute({
+      callId: "call-list-revisions-3",
+      tool: "list_document_revisions",
+      arguments: { key: "pilot-report" },
+    })) as { revisions: Array<{ revisionNumber: number; body: string; title: string | null; changeSummary: string | null }> };
+    const rev4 = revisionsAfterRestoreAndUpdate.revisions.find((r) => r.revisionNumber === 4);
+    const rev3 = revisionsAfterRestoreAndUpdate.revisions.find((r) => r.revisionNumber === 3);
+    expect(rev4?.body).toBe("TRUSTED_CTO_REVISION_4");
+    expect(rev3?.body).toBe(LOW_TRUST_QUARANTINED_BODY);
+    expect(rev3?.body).not.toContain("RAW_LOW_TRUST_MARKER_DOC");
+    expect(rev3?.title).toBeNull();
+    expect(rev3?.changeSummary).toBeNull();
 
     // Accepted plan markdown in get_task_context must also be redacted when authored by a low-trust agent.
     await db

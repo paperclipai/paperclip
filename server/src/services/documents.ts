@@ -799,7 +799,7 @@ export function documentService(db: Db) {
           ? await resolveDocumentCreatedByRunId(tx, existing.companyId, revision.createdByRunId)
           : null;
         const restoredRevisionSourceTrust =
-          !actorSourceTrust && input.createdByAgentId && revision.createdByAgentId
+          !actorSourceTrust && revision.createdByAgentId
             ? await resolveActorSourceTrustForIssue({
                 db: tx as unknown as Db,
                 issue,
@@ -807,11 +807,12 @@ export function documentService(db: Db) {
                   actorType: "agent",
                   actorId: revision.createdByAgentId,
                   agentId: revision.createdByAgentId,
-                  runId: originalRevisionRunId,
+                  runId: revision.createdByRunId ?? null,
                 },
               })
             : null;
         const resolvedSourceTrust = actorSourceTrust ?? restoredRevisionSourceTrust ?? null;
+        const preserveQuarantinedRevisionProvenance = Boolean(!actorSourceTrust && restoredRevisionSourceTrust);
 
         await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
         const now = new Date();
@@ -826,9 +827,15 @@ export function documentService(db: Db) {
             format: revision.format,
             body: revision.body,
             changeSummary: `Restored from revision ${revision.revisionNumber}`,
-            createdByAgentId: input.createdByAgentId ?? null,
-            createdByUserId: input.createdByUserId ?? null,
-            createdByRunId,
+            createdByAgentId: preserveQuarantinedRevisionProvenance
+              ? revision.createdByAgentId
+              : (input.createdByAgentId ?? null),
+            createdByUserId: preserveQuarantinedRevisionProvenance
+              ? null
+              : (input.createdByUserId ?? null),
+            createdByRunId: preserveQuarantinedRevisionProvenance
+              ? originalRevisionRunId
+              : createdByRunId,
             createdAt: now,
           })
           .returning();
