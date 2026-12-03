@@ -1091,6 +1091,39 @@ describe("issue execution policy transitions", () => {
       });
     });
 
+    it.each(["in_progress", "blocked"])(
+      "preserves a drifted %s issue on a metadata-only update with a pending stage",
+      (status) => {
+        const result = applyIssueExecutionPolicyTransition({
+          issue: {
+            status,
+            assigneeAgentId: coderAgentId,
+            assigneeUserId: null,
+            executionPolicy: policy,
+            executionState: {
+              status: "pending",
+              currentStageId: reviewStageId,
+              currentStageIndex: 0,
+              currentStageType: "review",
+              currentParticipant: { type: "agent", agentId: qaAgentId },
+              returnAssignee: { type: "agent", agentId: coderAgentId },
+              completedStageIds: [],
+              lastDecisionId: null,
+              lastDecisionOutcome: null,
+            },
+          },
+          policy,
+          previousPolicy: policy,
+          requestedAssigneePatch: {},
+          actor: { userId: boardUserId },
+          allowBoardOverride: true,
+        });
+
+        expect(result.patch).toEqual({});
+        expect(result.workflowControlledAssignment).toBeUndefined();
+      },
+    );
+
     it("no policy and no state is a no-op", () => {
       const result = applyIssueExecutionPolicyTransition({
         issue: {
