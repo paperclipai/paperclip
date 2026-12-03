@@ -78,6 +78,14 @@ describe("environment acquisition refusal diagnostics", () => {
     expect(readEnvironmentAcquireErrorDiagnostic(plain)).toBeNull();
   });
 
+  it("carries a capacity refusal inside HTTP 200 through interactive setup RPC", async () => {
+    const callError = await acquire(Object.assign(new Error("private provider response"), {
+      status: 200, code: "CAPACITY_EXHAUSTED",
+    }), "environmentStartInteractiveSetup");
+    expect(readEnvironmentAcquireErrorDiagnostic(callError)).toEqual({ httpStatus: 200, errorCode: "CAPACITY_EXHAUSTED" });
+    expect(JSON.stringify(callError.data)).not.toContain("private provider response");
+  });
+
   it("carries the observed step of a removed failed allocation without provider text", async () => {
     const callError = await acquire(new PluginEnvironmentAcquisitionError("Daytona could not start the sandbox.",
       { phase: "create", elapsedMs: 38_000, budgetMs: 90_000, providerState: "error" },

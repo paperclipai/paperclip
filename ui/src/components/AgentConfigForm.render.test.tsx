@@ -243,6 +243,35 @@ describe("AgentConfigForm session replay masking", () => {
     vi.clearAllMocks();
   });
 
+  it.each([
+    ["codex_local", mockAgentsApi.startAdapterAuthLogin],
+    ["claude_local", mockAgentsApi.startClaudeSetupTokenLogin],
+  ])("shows a startup capacity error before an agent exists for %s and keeps Retry", async (adapterType, start) => {
+    const message = "Paperclip’s servers are at capacity. Please try again in a few minutes.";
+    start.mockRejectedValueOnce(new ApiError(message, 503, { error: message, code: "environment_provider_capacity_exhausted" }));
+    mockAgentsApi.getClaudeOAuthTokenStatus.mockRejectedValue(new ApiError("Not found", 404, null));
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    await act(() => root.render(
+      <QueryClientProvider client={client}>
+        <OnboardingSignInMark.Provider value={<span />}>
+          <AdapterLoginPanel companyId="company-1" environmentId="sandbox-1"
+            adapterType={adapterType} autoStart chrome="onboarding" />
+        </OnboardingSignInMark.Provider>
+      </QueryClientProvider>,
+    ));
+    await vi.waitFor(() => expect(container.textContent).toContain(message));
+    expect(container.textContent).toContain("Your setup is saved.");
+    expect(container.textContent).not.toContain("Sign-in didn’t finish.");
+    const retry = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Retry sign in");
+    expect(retry).toBeDefined();
+    expect((retry as HTMLButtonElement).disabled).toBe(false);
+    expect(start).toHaveBeenCalledTimes(1);
+    client.clear();
+  });
+
   it("shows expiry for an ended OpenAI session after its code deadline", async () => {
     const container = document.createElement("div");
     const root = createRoot(container);

@@ -10,10 +10,10 @@ export interface PluginEnvironmentResumeErrorDiagnostic {
 }
 
 const SCHEMA = "paperclip/environment-resume-error/v1";
-// Closed errno-style set. Provider text and identifiers never cross.
+// Closed, provider-independent codes. Provider text and identifiers never cross.
 const ERROR_CODES = new Set([
   "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH",
-  "ABORT_ERR", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "CONNECTION_FAILED",
+  "ABORT_ERR", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "CONNECTION_FAILED", "CAPACITY_EXHAUSTED",
 ]);
 
 /**
@@ -27,7 +27,7 @@ export type EnvironmentRetryScope = "first_acquisition" | "known_host";
 // cancellation: a provider that hit its own deadline reports ETIMEDOUT instead.
 const RETRYABLE_ERROR_CODES = new Set([
   "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ENETUNREACH",
-  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "CONNECTION_FAILED",
+  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "CONNECTION_FAILED", "CAPACITY_EXHAUSTED",
 ]);
 const KNOWN_HOST_RETRYABLE_ERROR_CODES = new Set([...RETRYABLE_ERROR_CODES, "ENOTFOUND"]);
 // 501 and 505 are deterministic. Gateway and edge statuses (520-527, 529, 598, 599) are not.

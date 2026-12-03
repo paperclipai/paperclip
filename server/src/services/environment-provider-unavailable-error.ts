@@ -13,6 +13,7 @@ import { getEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-d
  * with its own idempotent identity, so it can neither reuse nor leak it.
  */
 export const ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE = "environment_provider_unavailable";
+export const ENVIRONMENT_PROVIDER_CAPACITY_EXHAUSTED_CODE = "environment_provider_capacity_exhausted";
 
 /**
  * `reason` names evidence that has neither a provider status nor a deadline:
@@ -61,7 +62,7 @@ export function readTransientEnvironmentProviderFailure(error: unknown): Transie
  * must still be reported. Ownership of a provisional allocation stays with its
  * creation-cleanup record; this only decides the HTTP answer.
  */
-export function readTransientSandboxCreationRefusal(error: unknown): { message: string } | null {
+export function readTransientSandboxCreationRefusal(error: unknown): { message: string; code: string } | null {
   if (!(error instanceof JsonRpcCallError)) return null;
   const acquisition = readEnvironmentAcquisitionDiagnostic(error);
   const envelope = readEnvironmentAcquireErrorDiagnostic(error);
@@ -69,8 +70,12 @@ export function readTransientSandboxCreationRefusal(error: unknown): { message: 
   const httpStatus = envelope?.httpStatus !== undefined && isRetryableEnvironmentHttpStatus(envelope.httpStatus) ? envelope.httpStatus : undefined;
   const errorCode = envelope?.errorCode !== undefined && isRetryableEnvironmentErrorCode(envelope.errorCode) ? envelope.errorCode : undefined;
   if (!timedOut && httpStatus === undefined && errorCode === undefined) return null;
+  if (errorCode === "CAPACITY_EXHAUSTED") return {
+    code: ENVIRONMENT_PROVIDER_CAPACITY_EXHAUSTED_CODE,
+    message: "Paperclip’s servers are at capacity. Please try again in a few minutes.",
+  };
   const evidence = httpStatus !== undefined ? ` (HTTP ${httpStatus})` : errorCode !== undefined ? ` (${errorCode})` : "";
-  return { message: evidence === ""
+  return { code: ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, message: evidence === ""
     ? "The sandbox provider did not finish starting the sandbox in time. Try again in a few minutes."
     : `The sandbox provider was temporarily unavailable${evidence}. Try again in a few minutes.` };
 }

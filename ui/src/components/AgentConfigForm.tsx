@@ -3311,7 +3311,7 @@ function DisplayedCodeLoginPanel({
       <ProviderSubscriptionCard
         loading={retryLogin.isPending || (!prompt && !failure)}
         failure={failure}
-        failureMessage={requiresAgent ? startError ?? undefined : undefined}
+        failureMessage={startError ?? undefined}
         onRetry={!onRetryReady && retryReady ? retryAction : undefined}
         onRefresh={!retryLogin.isPending && !startLogin.isPending ? retryAction : undefined}
         providerName={connectSourceName(adapterType)}
@@ -4153,7 +4153,7 @@ function SubmittedBrowserCodeLoginPanel({
     const failure = !retryLogin.isPending && onboardingFailed
       ? timedOut || status === "timed_out" ? "expired" : "failed"
       : undefined;
-    const onboardingFailureMessage = requiresAgent && startError
+    const onboardingFailureMessage = startError
       ? startError
       : submittedAttemptFailed && failure === "failed"
         ? "That code wasn’t accepted. Copy the full code from Claude (including any # part) or retry sign-in."

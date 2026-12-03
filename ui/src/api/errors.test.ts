@@ -140,6 +140,16 @@ describe("isConnectivityError", () => {
 describe("describeError", () => {
   const rawCode = /\b[a-z]+(?:_[a-z]+)+\b|\b[A-Z]+_[A-Z]+\b/;
 
+  it("describes sandbox capacity without treating it as a disconnected app", () => {
+    const error = apiError(503, { code: "environment_provider_capacity_exhausted", error: "provider details stay private" });
+    expect(describeError(error)).toEqual({
+      title: "Paperclip is at capacity",
+      body: "Paperclip’s servers are at capacity. Please try again in a few minutes.",
+      retryable: true,
+    });
+    expect(isConnectivityError(error)).toBe(false);
+  });
+
   it("never returns a raw code", () => {
     const errors = [
       apiError(503, { error: "tenant_app_unavailable" }),

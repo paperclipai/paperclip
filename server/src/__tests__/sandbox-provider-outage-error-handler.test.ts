@@ -59,6 +59,19 @@ describe("sandbox provider outages during a requested creation", () => {
     expect(captureExceptionMock).not.toHaveBeenCalled();
   });
 
+  it("answers a capacity refusal inside HTTP 200 with a safe retryable capacity error", async () => {
+    const res = await request(createApp(refusal({ schema: "paperclip/environment-acquire-error/v1",
+      providerDiagnostic: { httpStatus: 200, errorCode: "CAPACITY_EXHAUSTED" } }))).post("/start");
+
+    expect(res.status).toBe(503);
+    expect(res.headers["retry-after"]).toBe("30");
+    expect(res.body).toEqual({
+      error: "Paperclip’s servers are at capacity. Please try again in a few minutes.",
+      code: "environment_provider_capacity_exhausted",
+    });
+    expect(captureExceptionMock).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["a definite provider status", refusal({ schema: "paperclip/environment-acquire-error/v1", providerDiagnostic: { httpStatus: 401 } })],
     ["no structured evidence", refusal(undefined)],

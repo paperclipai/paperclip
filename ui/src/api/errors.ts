@@ -54,6 +54,7 @@ const TRANSIENT_CODES = new Set([
   // Plugin bridge (`PluginBridgeErrorCode`).
   "WORKER_UNAVAILABLE",
   "TIMEOUT",
+  "environment_provider_capacity_exhausted",
 ]);
 
 /** Transient errors that say "the whole server is unreachable", not one route. */
@@ -69,6 +70,10 @@ const CONNECTIVITY_CODES = new Set(["tenant_app_unavailable", "tenant_app_starti
 const UNAVAILABLE_BODY = "Paperclip is temporarily unavailable. Please try again in a moment.";
 
 const CODE_COPY: Record<string, { title: string; body: string }> = {
+  environment_provider_capacity_exhausted: {
+    title: "Paperclip is at capacity",
+    body: "Paperclip’s servers are at capacity. Please try again in a few minutes.",
+  },
   tenant_app_unavailable: {
     title: "Reconnecting to Paperclip",
     body: "Paperclip is restarting or updating. Please try again in a moment.",

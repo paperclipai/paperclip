@@ -643,6 +643,12 @@ Core skips computer targets without an eligible agent for the caller. An empty
 selection fails before login starts. Lease acquisition, credential readback,
 and cleanup use the selected environment; a provider failure never starts a
 second login. Task and workspace routing continue to use the task environment.
+For a definite provider capacity refusal, drivers can attach the fixed
+`code: "CAPACITY_EXHAUSTED"` to the acquisition error, even when the provider's
+HTTP response is 200. The SDK carries the code in the acquisition diagnostic;
+Core returns a retryable 503 with `environment_provider_capacity_exhausted`.
+Onboarding shows the capacity message with its existing Retry action, including
+before an agent exists. Provider response text does not enter this diagnostic.
 In New Agent setup, sign-in can use a sandbox or another eligible computer
 while the draft computer prepares. Tests that use the draft computer wait for it.
 
