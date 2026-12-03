@@ -349,6 +349,16 @@ describe("interaction resolution replay", () => {
     await expect(issuesApi.respondToInteraction("issue-1", "interaction-3", { answers: [] })).rejects.toMatchObject({ status: 409 });
     expect(mockApi.get).not.toHaveBeenCalled();
   });
+
+  it("applies a finite request deadline to interaction resolution requests", async () => {
+    mockApi.post.mockResolvedValue({ id: "interaction-1", status: "accepted" });
+    await issuesApi.acceptInteraction("issue-1", "interaction-1");
+    expect(mockApi.post).toHaveBeenCalledWith(
+      "/issues/issue-1/interactions/interaction-1/accept",
+      {},
+      expect.objectContaining({ timeoutMs: expect.any(Number) }),
+    );
+  });
 });
 
 describe("issuesApi.updateKvLabels", () => {

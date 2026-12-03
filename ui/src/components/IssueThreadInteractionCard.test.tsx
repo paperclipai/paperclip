@@ -4,9 +4,13 @@ import { act as reactAct, type ComponentProps, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
 import { ApiError } from "../api/client";
+import { issuesApi } from "../api/issues";
+import { createConnectivityStore } from "../lib/connectivity";
+import { bindConnectivity, createAppQueryClient } from "../lib/query-client";
+import { AttentionInteractionResolver } from "./AttentionInteractionResolver";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
 import { ThemeProvider } from "../context/ThemeContext";
 import { TooltipProvider } from "./ui/tooltip";
@@ -2022,5 +2026,143 @@ describe("IssueThreadInteractionCard resolver audience", () => {
     expect(
       footer?.querySelector('[data-testid="interaction-resolved-by-agent-chip"]'),
     ).not.toBeNull();
+  });
+});
+
+describe("confirmation Approve outage recovery", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    onlineManager.setOnline(true);
+  });
+
+  it("clears Approving state and lets the user retry when Approve times out", async () => {
+    let acceptCalls = 0;
+    const onAcceptInteraction = vi.fn(async () => {
+      acceptCalls += 1;
+      if (acceptCalls === 1) {
+        throw new ApiError("This took too long to respond. Please try again in a moment.", 408, { error: "TIMEOUT" });
+      }
+    });
+
+    const host = renderCard({
+      interaction: pendingRequestConfirmationInteraction,
+      onAcceptInteraction,
+    });
+
+    const approveButton = Array.from(host.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Approve"),
+    );
+    expect(approveButton).toBeTruthy();
+
+    await act(async () => {
+      approveButton!.click();
+    });
+
+    expect(onAcceptInteraction).toHaveBeenCalledTimes(1);
+    expect(host.textContent).not.toContain("Approving…");
+    expect(host.textContent).toContain("This took too long to respond.");
+
+    const retryButton = Array.from(host.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Approve"),
+    );
+    expect(retryButton).toBeTruthy();
+    expect(retryButton?.disabled).toBe(false);
+
+    await act(async () => {
+      retryButton!.click();
+    });
+
+    expect(onAcceptInteraction).toHaveBeenCalledTimes(2);
+    expect(host.textContent).not.toContain("Approving…");
+  });
+
+  it("pauses and replays Approve across a server restart in AttentionInteractionResolver", async () => {
+    vi.useFakeTimers();
+    let reachable = false;
+    const store = createConnectivityStore({
+      probe: async () => (reachable ? { reachable: true } : { reachable: false, retryAfterMs: null }),
+      browserOnline: true,
+    });
+    const queryClient = createAppQueryClient({ connectivity: store });
+    queryClient.mount();
+    const unbind = bindConnectivity(queryClient, store);
+
+    const acceptedInteraction = {
+      ...pendingRequestConfirmationInteraction,
+      status: "accepted" as const,
+      result: { version: 1 as const, outcome: "accepted" as const },
+    };
+    const listSpy = vi
+      .spyOn(issuesApi, "listInteractions")
+      .mockResolvedValue([pendingRequestConfirmationInteraction]);
+    let acceptAttempt = 0;
+    const acceptSpy = vi.spyOn(issuesApi, "acceptInteraction").mockImplementation(async () => {
+      acceptAttempt += 1;
+      if (acceptAttempt === 1) {
+        throw new TypeError("Failed to fetch");
+      }
+      return acceptedInteraction;
+    });
+    const onResolved = vi.fn();
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root?.render(
+          <QueryClientProvider client={queryClient}>
+            <TooltipProvider>
+              <ThemeProvider>
+                <AttentionInteractionResolver
+                  companyId={issueThreadInteractionFixtureMeta.companyId}
+                  issueId={pendingRequestConfirmationInteraction.issueId}
+                  interactionId={pendingRequestConfirmationInteraction.id}
+                  onResolved={onResolved}
+                />
+              </ThemeProvider>
+            </TooltipProvider>
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      const approveButton = Array.from(container.querySelectorAll("button")).find((btn) =>
+        btn.textContent?.includes("Approve"),
+      );
+      expect(approveButton).toBeTruthy();
+
+      await act(async () => {
+        approveButton!.click();
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_500);
+      });
+
+      expect(acceptSpy).toHaveBeenCalledTimes(1);
+      expect(store.getSnapshot().status).toBe("reconnecting");
+      expect(container.textContent).toContain("Approving…");
+
+      reachable = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+
+      expect(listSpy).toHaveBeenCalled();
+      expect(store.getSnapshot().status).toBe("online");
+      expect(acceptSpy).toHaveBeenCalledTimes(2);
+      expect(onResolved).toHaveBeenCalledWith(acceptedInteraction);
+      expect(container.textContent).not.toContain("Approving…");
+    } finally {
+      unbind();
+      queryClient.unmount();
+      queryClient.clear();
+      store.dispose();
+    }
   });
 });

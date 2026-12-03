@@ -309,6 +309,33 @@ describe("per-caller abort semantics", () => {
   });
 });
 
+describe("request timeouts for mutations", () => {
+  it("times out a stalled POST with a transient 408 and clears its timer on settle or abort", async () => {
+    vi.useFakeTimers();
+    fetchMock.mockReturnValueOnce(deferred<Response>().promise);
+    const stalled = api.post("/stalled-post", { ok: true }, { timeoutMs: 100 }).catch((error) => error);
+    const signal = fetchMock.mock.calls[0][1].signal as AbortSignal;
+    expect(signal.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await stalled).toMatchObject({ status: 408, body: { error: "TIMEOUT" } });
+    expect(signal.aborted).toBe(true);
+    expect(isIntentionalAbortReason(signal.reason)).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ ok: true }));
+    await expect(api.post("/fast-post", { ok: true }, { timeoutMs: 100 })).resolves.toEqual({ ok: true });
+    expect(vi.getTimerCount()).toBe(0);
+
+    const caller = new AbortController();
+    fetchMock.mockReturnValueOnce(deferred<Response>().promise);
+    const aborted = api.post("/aborted-post", { ok: true }, { signal: caller.signal, timeoutMs: 100 });
+    caller.abort();
+    await expect(aborted).rejects.toMatchObject({ name: "AbortError" });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
 
 describe("managed-account request isolation", () => {
   it("does not share a previous viewing user's pending account response", async () => {
