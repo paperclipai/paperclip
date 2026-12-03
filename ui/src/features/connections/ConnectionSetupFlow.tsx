@@ -93,6 +93,7 @@ import { toolsApi } from "@/api/tools";
 import { agentsApi } from "@/api/agents";
 import { appCopyFor, credentialFieldLabel } from "@/lib/app-gallery-copy";
 import { JsonSchemaForm, validateJsonSchemaForm, type JsonSchemaNode } from "@/components/JsonSchemaForm";
+import { credentialAccessBadges } from "./credential-access-badges";
 import { Avatar, AvatarFallback, AvatarGroup, AvatarGroupCount } from "@/components/ui/avatar";
 import { AgentMultiSelect, type AgentMultiSelectOption } from "@/components/AgentMultiSelect";
 import { describeError, errorStatus } from "@/api/errors";
@@ -4685,10 +4686,11 @@ export function ConnectionAccessDefaults({
 }) {
   const [open, setOpen] = useState(false);
   const expanded = open || forceOpen;
-  const badgeAgents = flat ? (agents ?? []).filter(agent =>
-    accessProps.installChoice === "all" || accessProps.installAgentIds.has(agent.id)) : [];
-  const agentCount = accessProps.installChoice === "all" ? badgeAgents.length : accessProps.installAgentIds.size;
-  const visibleAgents = badgeAgents.slice(0, 4);
+  const { installChoice, installAgentIds } = accessProps;
+  const { visible, remaining } = useMemo(
+    () => credentialAccessBadges(flat ? agents ?? [] : [], installAgentIds, installChoice === "all"),
+    [flat, agents, installAgentIds, installChoice],
+  );
   const ownerLabel = accessProps.grantKind === "organization" ? "Organization" : "You";
 
   return (
@@ -4702,14 +4704,14 @@ export function ConnectionAccessDefaults({
                 {accessProps.grantKind === "organization" ? <UsersRound className="size-4" /> : <UserRound className="size-4" />}
               </AvatarFallback>
             </Avatar>
-            {visibleAgents.map((agent, index) => (
+            {visible.map((agent, index) => (
               <Avatar key={agent.id} title={agent.name} aria-label={agent.name} role="img">
                 <AvatarFallback className={cn("bg-linear-to-b from-background/60 text-foreground", [
-                  "bg-emerald-500/50", "bg-amber-500/50", "bg-pink-500/50", "bg-blue-500/50",
+                  "bg-(--status-task-icon-done)/50", "bg-(--status-task-icon-todo)/50", "bg-(--status-task-icon-in_review)/50", "bg-(--status-task-icon-in_progress)/50",
                 ][index])}>{Array.from(agent.name.trim())[0]?.toLocaleUpperCase()}</AvatarFallback>
               </Avatar>
             ))}
-            {agentCount > visibleAgents.length && <AvatarGroupCount aria-label={`${agentCount - visibleAgents.length} more agents`}>+{agentCount - visibleAgents.length}</AvatarGroupCount>}
+            {remaining > 0 && <AvatarGroupCount aria-label={`${remaining} more agents`}>+{remaining}</AvatarGroupCount>}
           </AvatarGroup>}
         </div>
         <CollapsibleTrigger asChild><Button

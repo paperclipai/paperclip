@@ -322,7 +322,6 @@ export function AgentProviderConnection({
   const providerMark = (wizardCard || managedAccount?.providerDialog) && (adapterType === "claude_local" || adapterType === "codex_local")
     ? <ModelSourceMark type={adapterType} Fallback={Loader2} />
     : <AdapterMark type={adapterType} className={managedAccount?.providerDialog ? "size-full" : undefined} />;
-  // Claude and OpenAI already include the inset in their artwork.
   const signInMark = adapterType === "claude_local" || adapterType === "codex_local" ? providerMark : (
     <span className="grid size-full place-items-center">
       {adapterType === "grok_local"
