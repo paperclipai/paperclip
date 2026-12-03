@@ -19,6 +19,7 @@ import type { AcpxEngineExecutorOptions } from "@paperclipai/adapter-utils/acpx-
 import {
   asString,
   asStringArray,
+  buildRuntimeToolsEnv,
   ensureCommandResolvable,
   parseObject,
 } from "@paperclipai/adapter-utils/server-utils";
@@ -56,12 +57,34 @@ function firstNonEmptyString(...values: unknown[]): string | undefined {
 export function resolveMcodeAcpCommand(config: Record<string, unknown>): string {
   const configured = firstNonEmptyString(config.agentCommand, config.acpAgentCommand);
   if (configured) return configured;
-  const base = [`${firstNonEmptyString(config.command) ?? "mcode"} acp`];
+  const command = firstNonEmptyString(config.command) ?? "mcode";
+  const base = [`${/^[\w./@:+-]+$/.test(command) ? command : shellQuote(command)} acp`];
   for (const arg of asStringArray(config.extraArgs)) base.push(shellQuote(arg));
   return base.join(" ");
 }
 
-export function buildMcodeAcpConfig(config: Record<string, unknown>): Record<string, unknown> {
+export function firstShellWord(command: string): string {
+  let word = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const char = command[i]!;
+    if (quote) {
+      if (char === quote) quote = null;
+      else if (char === "\\" && quote === '"' && i + 1 < command.length) word += command[++i];
+      else word += char;
+    } else if (char === "'" || char === '"') quote = char;
+    else if (char === "\\" && i + 1 < command.length) word += command[++i];
+    else if (/\s/.test(char)) {
+      if (word) break;
+    } else word += char;
+  }
+  return word;
+}
+
+export function buildMcodeAcpConfig(
+  config: Record<string, unknown>,
+  runtimeTools?: AdapterExecutionContext["runtimeTools"],
+): Record<string, unknown> {
   const stateDir = firstNonEmptyString(config.stateDir, config.acpStateDir);
   const next: Record<string, unknown> = {
     ...config,
@@ -78,6 +101,7 @@ export function buildMcodeAcpConfig(config: Record<string, unknown>): Record<str
       config.acpWarmHandleIdleMs ??
       DEFAULT_ACP_ENGINE_WARM_HANDLE_IDLE_MS,
     agentCommand: resolveMcodeAcpCommand(config),
+    env: { ...buildRuntimeToolsEnv(runtimeTools), ...parseObject(config.env) },
     ...(stateDir ? { stateDir } : {}),
   };
   const model = asString(next.model, "").trim();
@@ -96,7 +120,7 @@ export function createMcodeAcpExecutor(options: McodeAcpExecutorOptions = {}): M
       const { createAcpxEngineExecutor } = await import("@paperclipai/adapter-utils/acpx-engine/execute");
       executor = createAcpxEngineExecutor({ ...options, adapterType: "mcode_local", moduleDir, packageRootDir });
     }
-    return executor({ ...ctx, config: buildMcodeAcpConfig(ctx.config) });
+    return executor({ ...ctx, config: buildMcodeAcpConfig(ctx.config, ctx.runtimeTools) });
   };
 }
 
@@ -114,7 +138,7 @@ export async function mcodeAcpUnavailableReason(input: McodeAvailabilityInput): 
     return "MiniMax Code runs on the local environment only.";
   }
   const command = resolveMcodeAcpCommand(input.config);
-  const token = command.trim().split(/\s+/, 1)[0] ?? "";
+  const token = firstShellWord(command);
   try {
     await ensureCommandResolvable(token, asString(input.config.cwd, process.cwd()), {
       PATH: resolveConfigPath(input.config),
