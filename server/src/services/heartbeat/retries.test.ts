@@ -363,6 +363,33 @@ describePostgres("heartbeat retry module database wiring", () => {
     }
   });
 
+  it("saves a one-hour cooldown retry for a provider_quota run without a reset timestamp", async () => {
+    const { run, agent, issue, companyId } = await fixture();
+    const [quotaRun] = await db.update(heartbeatRuns).set({
+      errorCode: "provider_quota",
+      resultJson: { errorFamily: "provider_quota", executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    }).where(eq(heartbeatRuns.id, run.id)).returning();
+
+    const { retries } = boundRetries();
+    const scheduled = await retries.scheduleBoundedRetryForRun(quotaRun!, agent, {
+      now: new Date(now.getTime() + 1_000),
+      random: () => 0,
+    });
+    expect(scheduled).toMatchObject({ outcome: "scheduled" });
+
+    const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+    const expectedAt = new Date(now.getTime() + 60 * 60_000);
+    expect(saved?.status).toBe("scheduled_retry");
+    expect(saved?.scheduledRetryReason).toBe("transient_failure");
+    expect(saved?.scheduledRetryAt?.getTime()).toBe(expectedAt.getTime());
+    expect(saved?.contextSnapshot).toMatchObject({
+      issueId: issue.id,
+      errorFamily: "provider_quota",
+      providerQuotaRetryNotBefore: expectedAt.toISOString(),
+    });
+    expect(companyId).toBe(run.companyId);
+  });
+
   it("does not retry a setup failure while its workspace's writer hold refuses a start, and retries once it is free", async () => {
     const { run, agent, issue, companyId } = await fixture();
     const [writer] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, scopeKind: "issue", issueId: issue.id,
