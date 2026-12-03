@@ -6,7 +6,7 @@ import { savedSkillDocumentAttributed, savedSkillFixture, savedSkillReadAssignme
 type Row = Record<string, any>;
 const fixture = savedSkillFixture("campaign-id", "62ff548dfec748da8fef6d5fbf6cc23d");
 const binding = { companyId: "company", agentId: "agent", issueId: "issue", runId: "run" };
-const assignment = { key: `company/${binding.companyId}/${fixture.slug}`, versionId: "version" };
+const assignment = { skillId: "skill", key: `company/${binding.companyId}/${fixture.slug}`, versionId: "version" };
 function native(seq: number, eventType: string, payload: Row): Row {
   return { ...binding, seq, eventType, protocolSchemaVersion: 1, sourceSeq: seq, sourceInstanceId: "runner-instance", sourceEventId: `event-${seq}`,
     payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", runId: binding.runId,

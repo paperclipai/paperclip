@@ -51,7 +51,7 @@ export function savedSkillResultMatches(body: unknown, expected: SavedSkillFixtu
   } catch { return false; }
 }
 
-export interface SavedSkillReadAssignment { key: string; versionId: string }
+export interface SavedSkillReadAssignment { key: string; versionId: string; skillId?: string }
 
 /** All native providers share the canonical skill/version selection contract. */
 export function savedSkillReadAssignment(skill: Row, assignments: Row, run: Row): SavedSkillReadAssignment | undefined {
@@ -66,7 +66,8 @@ export function savedSkillReadAssignment(skill: Row, assignments: Row, run: Row)
     || !versions || typeof versions !== "object" || Array.isArray(versions) || !Object.hasOwn(versions, skill.key)
     || versions[skill.key] !== skill.currentVersionId
     || assigned[0].versionId !== skill.currentVersionId || native[0].versionId !== skill.currentVersionId) return undefined;
-  return { key: skill.key, versionId: skill.currentVersionId };
+  return { key: skill.key, versionId: skill.currentVersionId,
+    ...(typeof skill.id === "string" && skill.id.trim() ? { skillId: skill.id } : {}) };
 }
 
 /** OpenCode's file wrapper also needs the exact materialized directory identity. */
@@ -92,6 +93,55 @@ function assignedSkillReadText(output: string, binding: NativePrpRunBinding, fix
       || result.path !== "SKILL.md" || result.nextOffset !== null || result.text !== fixture.markdown
       || result.byteSize !== Buffer.byteLength(fixture.markdown)
       || result.sha256 !== createHash("sha256").update(fixture.markdown).digest("hex")) return undefined;
+    return result.text;
+  } catch { return undefined; }
+}
+
+/** The native library loader returns the immutable source through Core's read API.
+ * OpenCode's proxy reports unknown/false for this tool too. Those hints alone
+ * prove nothing: require the admitted version, exact saved source and paired call.
+ */
+function nativeLibrarySkillLoad(row: Row, bound: Row[], binding: NativePrpRunBinding, fixture: SavedSkillFixture,
+  assignment: SavedSkillReadAssignment | undefined, run: Row | undefined): string | undefined {
+  const event = row.payload.prpEvent, payload = event.payload, input = run?.runnerProfileJson?.nativeExecutionInput;
+  const skills = Array.isArray(input?.runtimeContext?.skills)
+    ? input.runtimeContext.skills.filter((skill: Row) => skill.key === assignment?.key) : [];
+  if (!run || run.runtimeMode !== "native" || input?.provider?.kind !== "opencode"
+    || run.id !== binding.runId || run.companyId !== binding.companyId || run.agentId !== binding.agentId
+    || typeof run.runnerInstanceId !== "string" || !run.runnerInstanceId.trim()
+    || typeof run.nativeSessionId !== "string" || !run.nativeSessionId.trim()
+    || event.sourceInstanceId !== run.runnerInstanceId || event.normalizedSessionId !== run.nativeSessionId
+    || typeof event.itemId !== "string" || !event.itemId.trim() || !Number.isSafeInteger(row.seq)
+    || !assignment || assignment.key !== `company/${binding.companyId}/${fixture.slug}`
+    || typeof assignment.versionId !== "string" || !assignment.versionId.trim()
+    || typeof assignment.skillId !== "string" || !assignment.skillId.trim()
+    || skills.length !== 1 || skills[0].versionId !== assignment.versionId
+    || run.contextSnapshot?.skillSelectionSnapshot !== true
+    || run.contextSnapshot?.skillVersions?.[assignment.key] !== assignment.versionId
+    || payload.name !== "paperclip_load_skill" || payload.operation !== "unknown"
+    || payload.readOnly !== false || payload.target != null) return undefined;
+  try {
+    const wrapper = JSON.parse(payload.output);
+    if (wrapper?.type !== "inputText" || typeof wrapper.text !== "string"
+      || Object.keys(wrapper).sort().join(",") !== "text,type") return undefined;
+    const result = JSON.parse(wrapper.text);
+    if (result?.id !== assignment.skillId || result.skillId !== assignment.skillId || result.key !== assignment.key
+      || result.versionId !== assignment.versionId || result.name !== fixture.name || result.slug !== fixture.slug
+      || result.sourceType !== "managed" || result.path !== "SKILL.md" || result.nextOffset !== null
+      || result.text !== fixture.markdown || result.byteSize !== Buffer.byteLength(fixture.markdown)
+      || result.sha256 !== createHash("sha256").update(fixture.markdown).digest("hex")
+      || result.outcome !== undefined || result.fileCount !== 1 || result.nextFileOffset !== null
+      || !Array.isArray(result.files) || result.files.length !== 1
+      || result.files[0]?.path !== "SKILL.md" || result.files[0]?.kind !== "skill") return undefined;
+    const pair = bound.filter(candidate => ["tool.execution.started", "tool.execution.completed"].includes(candidate.payload.prpEvent.eventType)
+      && candidate.payload.prpEvent.payload?.executionId === payload.executionId);
+    const start = pair.find(candidate => candidate.payload.prpEvent.eventType === "tool.execution.started");
+    const initial = start?.payload.prpEvent, p = initial?.payload;
+    if (pair.length !== 2 || !start || !Number.isSafeInteger(start.seq) || start.seq >= row.seq
+      || initial.sourceSeq >= event.sourceSeq || initial.sourceInstanceId !== event.sourceInstanceId
+      || initial.normalizedSessionId !== event.normalizedSessionId || initial.turnId !== event.turnId || initial.itemId !== event.itemId
+      || p?.schema !== payload.schema || p.name !== payload.name || p.transport !== payload.transport
+      || p.operation !== payload.operation || p.status !== "running" || p.readOnly !== false || p.target != null) return undefined;
     return result.text;
   } catch { return undefined; }
 }
@@ -251,9 +301,10 @@ export function savedSkillReadReceipts(events: Row[], binding: NativePrpRunBindi
       && assignment?.key === `company/${binding.companyId}/${fixture.slug}`
       && typeof assignment.versionId === "string" && assignment.versionId.trim()
       ? assignedSkillReadText(payload.output, binding, fixture, assignment.versionId) : undefined;
-    if (!reading && !loading && !nativeLoading && !wrappedRead && assignedText === undefined) return false;
+    const libraryText = nativeLibrarySkillLoad(row, bound, binding, fixture, assignment, run);
+    if (!reading && !loading && !nativeLoading && !wrappedRead && assignedText === undefined && libraryText === undefined) return false;
     // File readers may prefix each source line with its line number.
-    const output = (assignedText ?? (wrappedRead ? wrapped![2]! : payload.output)).split("\n").map((line: string) => line.replace(/^\s*\d+(?:[:|]|→)\s?/, "")).join("\n");
+    const output = (libraryText ?? assignedText ?? (wrappedRead ? wrapped![2]! : payload.output)).split("\n").map((line: string) => line.replace(/^\s*\d+(?:[:|]|→)\s?/, "")).join("\n");
     if (!output.includes(fixture.procedure.trim())) return false;
     return bound.some(start => {
       const initial = start.payload.prpEvent, p = initial.payload;
