@@ -328,7 +328,7 @@ function sendProductEvent(client: ProductAnalyticsClient, queued: QueuedProductE
   client.capture?.(queued.event, queued.properties, { timestamp: queued.timestamp });
   if (scope) {
     capturedThisPage.add(scope.onceKey);
-    try { window.localStorage.setItem(scope.onceKey, "1"); } catch { /* Keep page-local deduplication. */ }
+    try { window.localStorage.setItem(scope.onceKey, "1"); } catch { return; }
   }
 }
 
@@ -362,8 +362,6 @@ function flushQueuedProductEvents(current: State, client: ProductAnalyticsClient
 function initialize(current: State, client: ProductAnalyticsClient) {
   const { config } = current;
   client.init(config.token, buildPostHogInitOptions(config, window.location.hostname));
-  // The beta gate restores capture for existing product events. Preserve the
-  // initial choice for identity-scoped display measurements.
   current.optedOutAtLoad = client.has_opted_out_capturing?.() === true;
   if (current.optedOutAtLoad) optIn(client, config);
   client.register(superProperties(config));

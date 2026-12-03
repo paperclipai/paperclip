@@ -5,8 +5,6 @@ import { captureProductAnalyticsEvent, hasCapturedProductEvent } from "@/lib/ana
 
 type ChatInput = Pick<IssueComment, "id" | "issueId" | "authorType" | "authorUserId" | "deletedAt" | "createdByRunId">;
 
-// A user may type while a legacy welcome run is still streaming. Only the
-// original wake input establishes which message this run is answering.
 function replyInputs(userId: string, chatId: string, runs: readonly RunForIssue[], comments: readonly ChatInput[],
   welcomeChoice?: IssueThreadInteraction) {
   const own = new Set(comments.filter(comment =>
@@ -26,8 +24,6 @@ function replyInputs(userId: string, chatId: string, runs: readonly RunForIssue[
   return inputs;
 }
 
-// Measure painted text lines, including a line in the middle of a reply
-// taller than the viewport. Bubble padding and markdown controls cannot count.
 function visibleReplyText(body: HTMLElement, viewport: HTMLElement) {
   if (body.closest("[inert], [aria-hidden=true]")) return false;
   if (body.checkVisibility && !body.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;

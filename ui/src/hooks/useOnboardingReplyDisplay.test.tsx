@@ -67,8 +67,6 @@ it("waits for the owner's reply text to enter a visible, focused viewport", asyn
     await act(async () => root.render(<Thread text="The first streamed words" />));
     paint();
     expect(captureProductAnalyticsEvent).not.toHaveBeenCalled();
-    // Only the second line intersects. Neither the top nor the bottom of
-    // the whole message needs to fit.
     top = -80;
     visible = false;
     window.dispatchEvent(new Event("scroll")); paint();
