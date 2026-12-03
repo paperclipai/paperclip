@@ -8,6 +8,7 @@ import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-
 import { latestFailedRunsByAgent } from "@paperclipai/shared";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
+import type { AgentConfigurationRecord, UpdateAgentOptions } from "../lib/agent-records.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
@@ -325,6 +326,21 @@ import { managedAgentProfileService } from "../services/managed-agent-profiles.j
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
+
+function agentWriteFence(
+  req: Request,
+  existing: Pick<AgentConfigurationRecord, "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId">,
+): Pick<UpdateAgentOptions, "expectedConfiguration"> {
+  if (req.actor.type !== "agent") return {};
+  return {
+    expectedConfiguration: structuredClone({
+      adapterType: existing.adapterType,
+      adapterConfig: existing.adapterConfig,
+      runtimeConfig: existing.runtimeConfig,
+      defaultEnvironmentId: existing.defaultEnvironmentId,
+    }),
+  };
+}
 
 function requireAgentSkillAssignmentMode(req: Request, _res: Response, next: NextFunction) {
   if (!AGENT_SKILL_ASSIGNMENT_MODES.includes(req.body?.mode)) {
@@ -4478,6 +4494,7 @@ export function agentRoutes(
     const revisionId = req.params.revisionId as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
+    const writeFence = agentWriteFence(req, existing);
     await assertCanUpdateAgent(req, existing);
 
     const revision = await svc.getConfigRevision(id, revisionId);
@@ -4553,7 +4570,7 @@ export function agentRoutes(
     const updated = await svc.rollbackConfigRevision(id, revisionId, {
       agentId: actor.agentId,
       userId: actor.actorType === "user" ? actor.actorId : null,
-    });
+    }, writeFence);
     if (!updated) {
       res.status(404).json({ error: "Revision not found" });
       return;
@@ -5746,6 +5763,7 @@ export function agentRoutes(
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
+    const writeFence = agentWriteFence(req, existing);
     // A budget change is the board-only budget control (PATCH /agents/:id/budgets),
     // so PATCH is never a way around it.
     if (hasOwn(req.body as object, "budgetMonthlyCents") && req.body.budgetMonthlyCents !== existing.budgetMonthlyCents) {
@@ -6079,6 +6097,7 @@ export function agentRoutes(
         adapterType: existing.adapterType, adapterConfig: existing.adapterConfig,
         runtimeConfig: existing.runtimeConfig, defaultEnvironmentId: existing.defaultEnvironmentId,
       } } : {}),
+      ...writeFence,
       recordRevision: {
         createdByAgentId: actor.agentId,
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,

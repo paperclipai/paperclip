@@ -1350,6 +1350,78 @@ describe("agent permission routes", () => {
       expect(mockAgentService.rollbackConfigRevision).toHaveBeenCalledOnce();
     });
 
+    describe("write fence", () => {
+      const storedConfig = { model: "claude-sonnet-4-5", networkScope: "none" };
+
+      function expectedSnapshot() {
+        return {
+          adapterType: "claude_local",
+          adapterConfig: storedConfig,
+          runtimeConfig: baseAgent.runtimeConfig,
+          defaultEnvironmentId: undefined,
+        };
+      }
+
+      it("sends the read configuration with an agent PATCH", async () => {
+        useExisting(storedConfig);
+        mockAgentService.update.mockResolvedValue({ ...baseAgent });
+        const res = await patchAgent(agentActor, { adapterConfig: { model: "claude-opus-4-1" } });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(mockAgentService.update.mock.calls[0][2]).toEqual(
+          expect.objectContaining({ expectedConfiguration: expectedSnapshot() }),
+        );
+      });
+
+      it("sends the read configuration with a PATCH from another agent", async () => {
+        useExisting(storedConfig);
+        mockAgentService.update.mockResolvedValue({ ...baseAgent });
+        const res = await patchAgent({ ...agentActor, agentId: peerId }, { adapterConfig: { model: "claude-opus-4-1" } });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(mockAgentService.update.mock.calls[0][2]).toEqual(
+          expect.objectContaining({ expectedConfiguration: expectedSnapshot() }),
+        );
+      });
+
+      it("does not fence a board PATCH without runtimeSettings", async () => {
+        useExisting(storedConfig);
+        mockAgentService.update.mockResolvedValue({ ...baseAgent });
+        const res = await patchAgent(boardActor, { adapterConfig: { model: "claude-opus-4-1" } });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(mockAgentService.update.mock.calls[0][2]).not.toHaveProperty("expectedConfiguration");
+      });
+
+      it("sends the read configuration with an agent rollback", async () => {
+        useExisting(storedConfig);
+        mockAgentService.getConfigRevision.mockResolvedValue({
+          id: revisionId,
+          afterConfig: { adapterType: "claude_local", adapterConfig: storedConfig, runtimeConfig: {} },
+        });
+        mockAgentService.rollbackConfigRevision.mockResolvedValue({ ...baseAgent, adapterType: "claude_local" });
+        const res = await rollbackAgent(agentActor);
+
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(mockAgentService.rollbackConfigRevision.mock.calls[0][3]).toEqual({
+          expectedConfiguration: expectedSnapshot(),
+        });
+      });
+
+      it("does not fence a board rollback", async () => {
+        useExisting(storedConfig);
+        mockAgentService.getConfigRevision.mockResolvedValue({
+          id: revisionId,
+          afterConfig: { adapterType: "claude_local", adapterConfig: storedConfig, runtimeConfig: {} },
+        });
+        mockAgentService.rollbackConfigRevision.mockResolvedValue({ ...baseAgent, adapterType: "claude_local" });
+        const res = await rollbackAgent(boardActor);
+
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(mockAgentService.rollbackConfigRevision.mock.calls[0][3]).toEqual({});
+      });
+    });
+
     it("blocks an agent from moving itself to another adapter with permissive defaults", async () => {
       useExisting({ model: "claude-sonnet-4-5" });
       const res = await patchAgent(agentActor, { adapterType: "codex_local", adapterConfig: {} });

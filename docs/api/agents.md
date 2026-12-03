@@ -126,6 +126,10 @@ A board user can make these changes. A peer agent needs `agents:configure`.
 The same rules apply to configuration rollback (see
 [Config Revisions](#config-revisions)).
 
+When an agent sends a PATCH or a rollback, the server returns `409` if the
+target agent's configuration changed after the server read it. Read the agent
+again, then send the request again.
+
 ### Harnesses a Runner environment supports
 
 A plugin environment driver that runs Paperclip Runner tasks can declare
