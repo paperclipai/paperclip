@@ -9,6 +9,7 @@ import type {
 import {
   buildPersistentSkillSnapshot,
   ensurePaperclipSkillSymlink,
+  isPaperclipManagedSkillInstallation,
   readPaperclipRuntimeSkillEntries,
   readInstalledSkillTargets,
   resolveLegacyPaperclipDesiredSkillNames,
@@ -76,7 +77,7 @@ export async function syncCursorSkills(
     const available = availableByRuntimeName.get(name);
     if (!available) continue;
     if (desiredSet.has(available.key)) continue;
-    if (installedEntry.targetPath !== available.source) continue;
+    if (!isPaperclipManagedSkillInstallation(installedEntry, available.source)) continue;
     await fs.unlink(path.join(skillsHome, name)).catch(() => {});
   }
 

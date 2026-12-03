@@ -4091,6 +4091,18 @@ function areSiblingPaperclipSkillVersions(left: string, right: string): boolean 
   );
 }
 
+export function isPaperclipManagedSkillInstallation(
+  installedEntry: InstalledSkillTarget,
+  source: string,
+): boolean {
+  if (installedEntry.targetPath === source) return true;
+  return (
+    installedEntry.kind === "symlink" &&
+    installedEntry.targetPath !== null &&
+    areSiblingPaperclipSkillVersions(installedEntry.targetPath, source)
+  );
+}
+
 export function buildPersistentSkillSnapshot(
   options: PersistentSkillSnapshotOptions,
 ): AdapterSkillSnapshot {
@@ -4141,13 +4153,12 @@ export function buildPersistentSkillSnapshot(
       managed = true;
       state = desired ? "installed" : "stale";
       detail = installedDetail ?? null;
-    } else if (
-      installedEntry?.kind === "symlink" &&
-      installedEntry.targetPath &&
-      areSiblingPaperclipSkillVersions(installedEntry.targetPath, available.source)
-    ) {
+    } else if (installedEntry && isPaperclipManagedSkillInstallation(installedEntry, available.source)) {
       managed = true;
       state = "stale";
+      detail = desired
+        ? "Linked to a different version of this skill. Sync refreshes it to the selected version."
+        : installedDetail ?? null;
     } else if (installedEntry) {
       state = "external";
       detail = desired ? externalConflictDetail : externalDetail;

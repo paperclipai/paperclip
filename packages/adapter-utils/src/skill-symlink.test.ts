@@ -38,11 +38,31 @@ describe("persistent versioned skill installations", () => {
       desiredSkills: ["company/example"],
       installed: await readInstalledSkillTargets(home),
       skillsHome: home,
+      installedDetail: "Installed",
       missingDetail: "Missing",
       externalConflictDetail: "Conflict",
       externalDetail: "External",
     });
-    expect(snapshot.entries[0]).toMatchObject({ managed: true, state: "stale" });
+    expect(snapshot.entries[0]).toMatchObject({ managed: true, state: "stale", desired: true });
+    expect(snapshot.entries[0]?.detail).toBeTruthy();
+    expect(snapshot.entries[0]?.detail).not.toBe("Installed");
+    expect(snapshot.warnings).toEqual([]);
+  });
+
+  it("reports another installed version of an unwanted skill as stale with the installed detail", async () => {
+    const { selected, home } = await makeInstallation();
+    const snapshot = buildPersistentSkillSnapshot({
+      adapterType: "opencode_local",
+      availableEntries: [{ key: "company/example", runtimeName: "example", source: selected }],
+      desiredSkills: [],
+      installed: await readInstalledSkillTargets(home),
+      skillsHome: home,
+      installedDetail: "Installed",
+      missingDetail: "Missing",
+      externalConflictDetail: "Conflict",
+      externalDetail: "External",
+    });
+    expect(snapshot.entries[0]).toMatchObject({ managed: true, state: "stale", desired: false, detail: "Installed" });
   });
 
   it("refreshes a live version link and can select the previous pinned version", async () => {
