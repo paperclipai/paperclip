@@ -1015,6 +1015,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       heartbeatRunId: run.id,
       responsibleUserId: run.responsibleUserId,
       agentId: agent.id,
+      purpose: "workspace_prepare",
     },
   );
   if (freshNeedsSeed && issueId && !pluginPrepared && !pluginTaskWorkspace && !remoteAuthority) {
