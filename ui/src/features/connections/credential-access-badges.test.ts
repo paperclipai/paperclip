@@ -1,14 +1,12 @@
 import { expect, it, vi } from "vitest";
-import { credentialAccessBadges } from "./credential-access-badges";
+import { partitionCredentialAgents } from "./credential-access-badges";
 
-it("limits the visible badges and stops scanning once the first four matches are found", () => {
+it("shows every selected agent and offers only unselected agents in one pass", () => {
   const agents = Array.from({ length: 500 }, (_, i) => ({ id: String(i) }));
-  const selected = new Set(["4", "10", "100", "200", "400"]);
-  const lookups = vi.spyOn(selected, "has");
-  expect(credentialAccessBadges(agents, selected, true)).toEqual({ visible: agents.slice(0, 4), remaining: 496 });
-  expect(lookups).not.toHaveBeenCalled();
-  expect(credentialAccessBadges(agents, selected, false)).toEqual({
-    visible: [agents[4], agents[10], agents[100], agents[200]], remaining: 1,
-  });
-  expect(lookups).toHaveBeenCalledTimes(201);
+  const ids = new Set(["4", "10", "100", "200", "400"]);
+  const lookups = vi.spyOn(ids, "has");
+  const { selected, available } = partitionCredentialAgents(agents, ids);
+  expect(lookups).toHaveBeenCalledTimes(agents.length);
+  expect(selected.map(agent => agent.id)).toEqual([...ids]);
+  expect(available).toEqual(agents.filter(agent => !ids.has(agent.id)));
 });
