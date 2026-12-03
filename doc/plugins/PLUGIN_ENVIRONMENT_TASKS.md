@@ -387,48 +387,12 @@ authority as submission.
 Core requires preparation version 1 for native plugin execution. It validates
 and saves the result before it submits its configuration ID.
 
-### Stopped source reconciliation
+### Stopped source fields
 
-A plugin’s `describe` response advertises `codexSourceRecoveryVersion: 1` for
-Codex App Server and `acpxSourceRecoveryVersion: 1` for ACPX. It can advertise
-either, both, or neither. Each field means the host can verify and restore a
-stopped source for that provider without starting another turn. Core requires
-the field for the selected provider and verifies the run’s eligibility.
-
-Core admission recognizes native Codex and qualified Claude through ACPX. ACPX
-Codex is a different provider and cannot use either attestation. Claude admission
-checks both saved and current profiles against Runner’s qualified catalog;
-decodable historical profiles do not authorize recovery. Preparation, submission
-and attachment retain that provider binding. Runner’s launch factory normalizes
-Claude’s model, mode, permissions, effort and runtime content before Core compares
-them with the saved source or current owner. Core revalidates the claim and
-profiles after worker replies. This admission does not activate executor recovery.
-It grants no replacement authority or exception to deterministic recovery refusals.
-
-The authenticated request belongs to
-the current run while `prepare` and `submit` carry the predecessor Runner identity.
-Core derives this relationship from its saved source-consumer claim; a mismatched
-run ID alone never grants recovery. Both operations must name the same `resumeFrom`, exact source Runner identity, and current
-`accountIdentity`. The request and lease still belong to the current run.
-Preparation must save this source binding with its new configuration. Submission
-must verify the same binding before it starts the source process.
-
-Core requires the source run to have a committed successful result, an encrypted
-PRP journal, confirmed physical termination, and no other source consumer. Core
-claims the source under the current native controller lease. This does not change
-the source run's status or result. A stale source controller cannot write its
-journal after this claim. Workspace export and settlement holds still apply.
-After source submission, the same current owner can prepare its attachment with
-the exact source as `priorIdentity`. This does not grant ordinary warm reuse.
-
-The provider must verify the original account, workspace, runtime, and source
-ownership before launch. The provider must reject saved active goals, pending tools, ambiguous starts, and
-uncertain work before launch. Runner verifies that a saved idle provider remains
-idle when restored.
-Until the existing authenticated `run.attach` operation changes authority, the
-Core retains semantic inputs and sends no fresh predecessor business commands
-while the restored source reconciles its journal and known cleanup. Ordinary suspended recovery and live attachment keep their existing
-checks. Providers that omit the capability do not support predecessor recovery.
+A `describe` response can include `codexSourceRecoveryVersion: 1` and
+`acpxSourceRecoveryVersion: 1`. Core accepts these fields for compatibility and
+does not use them. Core does not prepare or submit a predecessor's launch under
+a later run.
 
 ## Launch authentication validation
 
