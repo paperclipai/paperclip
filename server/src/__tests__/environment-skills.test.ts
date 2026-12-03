@@ -7,7 +7,11 @@ import { agents, companies, companySkills, createDb, environments, pluginCompany
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import express from "express";
+import request from "supertest";
 import { environmentSkillConfig } from "../services/environment-skills.js";
+import { agentRoutes } from "../routes/agents.js";
+import { errorHandler } from "../middleware/error-handler.js";
 import { pluginAgentRuntimeState } from "../services/plugin-agent-runtime-state.js";
 import { companySkillService } from "../services/company-skills.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -176,6 +180,39 @@ describeDatabase("environment managed skills", () => {
     const restored = await pluginAgentRuntimeState(db, pluginId, companyId, agent.id, undefined, true);
     expect(restored!.skills.map(skill => skill.key)).toEqual([original.key]);
     expect(restored!.shadowedSkills).toBeUndefined();
+  });
+  it("checks the bundled skills once for every skill that it installs", async () => {
+    const skills = ["second", "third"].map(skillKey => ({ skillKey, displayName: skillKey }));
+    await db.update(plugins).set({ manifestJson: { ...manifest, skills: [...manifest.skills!, ...skills],
+      environmentDrivers: manifest.environmentDrivers!.map(driver => ({ ...driver, skillKeys: ["computer-use", "second", "third"] })) } }).where(eq(plugins.id, pluginId));
+    const readFile = vi.spyOn(fs, "readFile");
+    const bundledChecks = () => readFile.mock.calls.filter(([file]) => String(file).endsWith(path.join("skills", "first-task", "SKILL.md"))).length;
+    try {
+      await companySkillService(db).refreshInventory(companyId);
+      const readsPerCheck = bundledChecks();
+      expect(readsPerCheck).toBeGreaterThan(0);
+      expect((await environmentSkillConfig(db, companyId, environment, {})).skillKeys).toHaveLength(3);
+      expect(bundledChecks()).toBe(readsPerCheck * 2);
+      await environmentSkillConfig(db, companyId, environment, {});
+      expect(bundledChecks()).toBe(readsPerCheck * 2);
+    } finally { readFile.mockRestore(); }
+  });
+  it("imports the skills in the background when a setup draft is created", async () => {
+    const [env] = await db.insert(environments).values({ name: randomUUID(), ...environment, status: "active" }).returning();
+    await instanceSettingsService(db).update({ defaultEnvironmentId: env.id });
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "owner", isInstanceAdmin: true, companyIds: [companyId] }; next(); });
+    app.use("/api", agentRoutes(db)); app.use(errorHandler);
+    const create = (name: string) => request(app).post(`/api/companies/${companyId}/agents`).send({ name, adapterType: "process", setupId: randomUUID() });
+    const installed = () => db.select().from(companySkills).where(and(eq(companySkills.companyId, companyId), eq(companySkills.key, `plugin/fixture-${pluginId}/computer-use`)));
+    try {
+      await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.id, pluginId));
+      expect((await create("Unavailable")).status).toBe(201);
+      expect(await installed()).toHaveLength(0);
+      await db.update(plugins).set({ status: "ready" }).where(eq(plugins.id, pluginId));
+      expect((await create("Draft")).status).toBe(201);
+      await vi.waitFor(async () => expect(await installed()).toHaveLength(1), { timeout: 20_000, interval: 50 });
+    } finally { await instanceSettingsService(db).update({ defaultEnvironmentId: null }); }
   });
   it("keeps installations company-scoped and rejects disabled providers", async () => {
     const peerId = randomUUID();
