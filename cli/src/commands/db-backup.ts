@@ -67,8 +67,9 @@ export async function dbBackupCommand(opts: DbBackupOptions): Promise<void> {
   p.log.message(pc.dim(`Backup dir: ${backupDir}`));
   p.log.message(pc.dim(`Retention: ${retentionDays} day(s)`));
 
-  const spinner = p.spinner();
-  spinner.start("Creating database backup...");
+  const spinner = !opts.json && process.stdin.isTTY && process.stdout.isTTY ? p.spinner() : null;
+  if (spinner) spinner.start("Creating database backup...");
+  else p.log.message("Creating database backup...");
   try {
     const result = await runDatabaseBackup({
       connectionString: connection.value,
@@ -76,7 +77,9 @@ export async function dbBackupCommand(opts: DbBackupOptions): Promise<void> {
       retention: { dailyDays: retentionDays, weeklyWeeks: 4, monthlyMonths: 1 },
       filenamePrefix,
     });
-    spinner.stop(`Backup saved: ${formatDatabaseBackupResult(result)}`);
+    const message = `Backup saved: ${formatDatabaseBackupResult(result)}`;
+    if (spinner) spinner.stop(message);
+    else p.log.success(message);
 
     if (opts.json) {
       console.log(
@@ -96,7 +99,8 @@ export async function dbBackupCommand(opts: DbBackupOptions): Promise<void> {
     }
     p.outro(pc.green("Backup completed."));
   } catch (err) {
-    spinner.stop(pc.red("Backup failed."));
+    if (spinner) spinner.stop(pc.red("Backup failed."));
+    else p.log.error("Backup failed.");
     throw err;
   }
 }
