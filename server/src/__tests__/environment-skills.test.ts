@@ -218,8 +218,9 @@ describeDatabase("environment managed skills", () => {
       });
       try {
         await held.promise;
-        const response = await Promise.race([create("Draft"), new Promise<null>(resolve => setTimeout(() => resolve(null), 15_000))]);
-        expect(response?.status).toBe(201);
+        let status: number | undefined;
+        void create("Draft").then(response => { status = response.status; });
+        await vi.waitFor(() => expect(status).toBe(201), { timeout: 15_000, interval: 50 });
         expect(await installed()).toHaveLength(0);
       } finally { release.resolve(); await lock; }
       await vi.waitFor(async () => expect(await installed()).toHaveLength(1), { timeout: 20_000, interval: 50 });
