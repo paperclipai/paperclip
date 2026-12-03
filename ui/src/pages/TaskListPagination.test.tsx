@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, type ReactNode } from "react";
+import { act, useEffect, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -10,7 +10,7 @@ import { Issues } from "./Issues";
 import { BlockedInboxView } from "@/components/BlockedInboxView";
 
 const api = vi.hoisted(() => ({ compact: vi.fn(), list: vi.fn(), taskIndex: vi.fn(), agents: vi.fn(), projects: vi.fn(), directory: vi.fn(), labels: vi.fn() }));
-const route = vi.hoisted(() => ({ params: new URLSearchParams("view=all"), navigate: vi.fn(), setParams: vi.fn(), setBreadcrumbs: vi.fn() }));
+const route = vi.hoisted(() => ({ params: new URLSearchParams("view=all"), navigate: vi.fn(), setParams: vi.fn(), setBreadcrumbs: vi.fn(), autoScroll: false, streamlined: false }));
 vi.mock("@/api/issues", () => ({ issuesApi: { listCompact: api.compact, list: api.list, listLabels: api.labels } }));
 vi.mock("@/api/attention", () => ({ attentionApi: { taskIndex: api.taskIndex } }));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: api.agents } }));
@@ -20,7 +20,7 @@ vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompan
 vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: route.setBreadcrumbs }) }));
 vi.mock("@/context/DialogContext", () => ({ useDialogActions: () => ({ openNewIssue: () => {} }) }));
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => ({ userId: "user-1", loaded: true }) }));
-vi.mock("@/hooks/useStreamlinedUiEnabled", () => ({ useStreamlinedUiEnabled: () => ({ enabled: false }) }));
+vi.mock("@/hooks/useStreamlinedUiEnabled", () => ({ useStreamlinedUiEnabled: () => ({ enabled: route.streamlined }) }));
 vi.mock("@/hooks/useCombinedInboxTasksEnabled", () => ({ useCombinedInboxTasksEnabled: () => ({ enabled: false }) }));
 vi.mock("@/hooks/useShowAgentCreatedTasks", () => ({ useShowAgentCreatedTasks: () => false }));
 vi.mock("@/hooks/usePageContentReady", () => ({ usePageContentReady: () => {} }));
@@ -38,8 +38,14 @@ vi.mock("@/lib/router", () => ({
 }));
 vi.mock("@/components/TaskList", async importOriginal => ({ ...await importOriginal<typeof import("@/components/TaskList")>(), TaskList: ({ items }: { items: { issue: Issue }[] }) => <>{items.map(({ issue }) => <span data-task key={issue.id}>{issue.title}</span>)}</> }));
 vi.mock("@/components/TaskListToolbar", () => ({ TaskListToolbar: () => null }));
-vi.mock("@/components/IssuesList", () => ({ IssuesList: ({ issues, pagedIssuesProvided }: { issues: Issue[]; pagedIssuesProvided: boolean }) =>
-  <div data-paged={pagedIssuesProvided}>{issues.map(issue => <span data-task key={issue.id}>{issue.title}</span>)}</div> }));
+vi.mock("@/components/IssuesList", () => ({ IssuesList: ({ issues, pagedIssuesProvided, hasMoreIssues, isLoadingMoreIssues, onLoadMoreIssues }: {
+  issues: Issue[]; pagedIssuesProvided: boolean; hasMoreIssues?: boolean; isLoadingMoreIssues?: boolean; onLoadMoreIssues?: () => void;
+}) => {
+  useEffect(() => {
+    if (route.autoScroll && hasMoreIssues && !isLoadingMoreIssues) onLoadMoreIssues?.();
+  }, [hasMoreIssues, isLoadingMoreIssues, onLoadMoreIssues]);
+  return <div data-paged={pagedIssuesProvided}>{issues.map(issue => <span data-task key={issue.id}>{issue.title}</span>)}</div>;
+} }));
 vi.mock("@/components/KanbanBoard", () => ({ KanbanBoard: () => null }));
 vi.mock("@/components/TruncatedText", () => ({ TruncatedTextMarqueeProvider: ({ children }: { children: ReactNode }) => children }));
 vi.mock("@/components/ui/flyout", () => ({ FlyoutAppearanceProvider: ({ children }: { children: ReactNode }) => children }));
@@ -62,6 +68,8 @@ beforeEach(async () => {
   vi.stubGlobal("IntersectionObserver", class { observe() {} disconnect() {} });
   ({ createIssue } = await vi.importActual<typeof import("../../storybook/fixtures/paperclipData")>("../../storybook/fixtures/paperclipData"));
   route.params = new URLSearchParams("view=all");
+  route.autoScroll = false;
+  route.streamlined = false;
   api.agents.mockResolvedValue([]); api.projects.mockResolvedValue([]); api.directory.mockResolvedValue({ users: [] }); api.labels.mockResolvedValue([]);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   container = document.createElement("div");
@@ -144,5 +152,26 @@ it("keeps the classic Tasks view and server search paginated", async () => {
   await act(async () => more()!.click());
   await vi.waitFor(() => expect(rows()).toHaveLength(105));
   expect(api.compact.mock.calls.map(([, filters]) => [filters.offset, filters.q])).toEqual([[0, "comment-only-match"], [100, "comment-only-match"]]);
+  expect(more()).toBeUndefined();
+});
+
+it.each([false, true])("waits for manual retry after automatic paging fails with streamlined=%s", async streamlined => {
+  route.streamlined = streamlined;
+  route.autoScroll = true;
+  const tasks = Array.from({ length: 105 }, (_, index) => createIssue({ id: `task-${index}`, companyId: "company-1", title: `Task ${index}` }));
+  let laterPageAttempts = 0;
+  api.compact.mockImplementation(async (_company, filters) => {
+    if (filters.offset === 100 && ++laterPageAttempts === 1) throw new Error("page failed");
+    return tasks.slice(filters.offset, filters.offset + filters.limit);
+  });
+  await render(<Issues />);
+  await vi.waitFor(() => expect(more()?.textContent).toBe("Retry loading tasks"));
+  expect(rows()).toHaveLength(100);
+  expect(api.compact).toHaveBeenCalledTimes(2);
+  await render(<Issues />);
+  expect(api.compact).toHaveBeenCalledTimes(2);
+  await act(async () => more()!.click());
+  await vi.waitFor(() => expect(rows()).toHaveLength(105));
+  expect(api.compact.mock.calls.map(([, filters]) => filters.offset)).toEqual([0, 100, 100]);
   expect(more()).toBeUndefined();
 });

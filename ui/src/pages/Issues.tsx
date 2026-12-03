@@ -413,8 +413,8 @@ function OrganizationIssues({
       onUpdatedBeforeChange={setUpdatedBefore}
       updatedFilter={updatedFilter}
       onUpdatedFilterChange={handleUpdatedFilterChange}
-      hasMoreIssues={hasMoreServerIssues}
-      onLoadMoreIssues={loadMoreServerIssues}
+      hasMoreIssues={hasMoreServerIssues && !issuesQuery.isFetchNextPageError}
+      onLoadMoreIssues={issuesQuery.isFetchNextPageError ? undefined : loadMoreServerIssues}
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
       searchFilters={participantAgentId || workspaceIdFilter || originKind || includeBlockedBy || inboxArchive || updatedBefore ? {
         participantAgentId, workspaceId: workspaceIdFilter, originKind, inboxArchive, updatedBefore,
