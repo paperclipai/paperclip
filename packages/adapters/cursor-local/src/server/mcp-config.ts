@@ -102,19 +102,39 @@ async function withConfigLock<T>(configDir: string, fn: () => Promise<T>): Promi
   }
 }
 
-function parseLeases(text: string | null): Record<string, number> {
+type Leases = Record<string, Record<string, number>>;
+
+function parseLeases(text: string | null): Leases {
   if (!text) return {};
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(text);
-    if (!isRecord(parsed)) return {};
-    const leases: Record<string, number> = {};
-    for (const [name, expiresAt] of Object.entries(parsed)) {
-      if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) leases[name] = expiresAt;
-    }
-    return leases;
+    parsed = JSON.parse(text);
   } catch {
     return {};
   }
+  if (!isRecord(parsed)) return {};
+  const leases: Leases = {};
+  for (const [name, value] of Object.entries(parsed)) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      leases[name] = { unknown: value };
+      continue;
+    }
+    if (!isRecord(value)) continue;
+    const owners: Record<string, number> = {};
+    for (const [owner, expiresAt] of Object.entries(value)) {
+      if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) owners[owner] = expiresAt;
+    }
+    leases[name] = owners;
+  }
+  return leases;
+}
+
+function liveOwners(owners: Record<string, number> | undefined, now: number): Record<string, number> {
+  const live: Record<string, number> = {};
+  for (const [owner, expiresAt] of Object.entries(owners ?? {})) {
+    if (expiresAt > now) live[owner] = expiresAt;
+  }
+  return live;
 }
 
 type ConfigDocument = { document: Record<string, unknown>; servers: Record<string, unknown> };
@@ -140,6 +160,7 @@ export type CursorMcpConfigResult =
 
 export async function writeCursorUserMcpConfig(input: {
   configDir: string;
+  runId: string;
   servers: AdapterRuntimeMcpServer[];
   now?: number;
   leaseMs?: number;
@@ -162,17 +183,20 @@ export async function writeCursorUserMcpConfig(input: {
 
     const ours = new Map(input.servers.map((server) => [cursorMcpEntryName(server), server]));
     const mcpServers: Record<string, unknown> = {};
-    const nextLeases: Record<string, number> = {};
+    const nextLeases: Leases = {};
     for (const [name, entry] of Object.entries(parsed.servers)) {
       if (!isPaperclipManagedEntry(entry)) {
         mcpServers[name] = entry;
         continue;
       }
-      if (ours.has(name)) continue;
-      const expiresAt = leases[name];
-      if (expiresAt !== undefined && expiresAt > now) {
+      const owners = liveOwners(leases[name], now);
+      if (ours.has(name)) {
+        nextLeases[name] = owners;
+        continue;
+      }
+      if (Object.keys(owners).length > 0) {
         mcpServers[name] = entry;
-        nextLeases[name] = expiresAt;
+        nextLeases[name] = owners;
       }
     }
 
@@ -183,7 +207,7 @@ export async function writeCursorUserMcpConfig(input: {
       const tokenEnvKey = cursorMcpTokenEnvKey(name);
       mcpServers[name] = { url: server.url, headers: { Authorization: `Bearer \${env:${tokenEnvKey}}` } };
       env[tokenEnvKey] = server.token;
-      nextLeases[name] = now + leaseMs;
+      nextLeases[name] = { ...(nextLeases[name] ?? {}), [input.runId]: now + leaseMs };
       serverNames.push(name);
     }
 
@@ -196,25 +220,41 @@ export async function writeCursorUserMcpConfig(input: {
   });
 }
 
-export async function removeCursorUserMcpEntries(input: { configDir: string; names: string[] }): Promise<void> {
+export async function removeCursorUserMcpEntries(input: {
+  configDir: string;
+  runId: string;
+  names: string[];
+  now?: number;
+}): Promise<void> {
   if (input.names.length === 0) return;
   const configPath = path.join(input.configDir, MCP_CONFIG_FILE);
   const leasesPath = path.join(input.configDir, LEASES_FILE);
+  const now = input.now ?? Date.now();
   await withConfigLock(input.configDir, async () => {
+    const leasesText = await readTextIfExists(leasesPath);
+    const leases = parseLeases(leasesText);
+    const unowned: string[] = [];
+    for (const name of input.names) {
+      const owners = liveOwners(leases[name], now);
+      delete owners[input.runId];
+      if (Object.keys(owners).length > 0) {
+        leases[name] = owners;
+      } else {
+        delete leases[name];
+        unowned.push(name);
+      }
+    }
     const existingText = await readTextIfExists(configPath);
     const parsed = parseConfigDocument(existingText);
-    if (!("invalid" in parsed)) {
+    if (!("invalid" in parsed) && unowned.length > 0) {
       const mcpServers = { ...parsed.servers };
-      for (const name of input.names) {
+      for (const name of unowned) {
         if (isPaperclipManagedEntry(mcpServers[name])) delete mcpServers[name];
       }
       const nextText = `${JSON.stringify({ ...parsed.document, mcpServers }, null, 2)}\n`;
       if (existingText !== null && existingText !== nextText) await writeAtomic(configPath, nextText);
     }
-    const leasesText = await readTextIfExists(leasesPath);
     if (leasesText === null) return;
-    const leases = parseLeases(leasesText);
-    for (const name of input.names) delete leases[name];
     const nextLeasesText = `${JSON.stringify(leases, null, 2)}\n`;
     if (leasesText !== nextLeasesText) await writeAtomic(leasesPath, nextLeasesText);
   });
@@ -230,6 +270,7 @@ export async function prepareCursorNativeMcp(input: {
   enabled: boolean;
   executionTargetIsRemote: boolean;
   homeDir: string;
+  runId: string;
   servers: AdapterRuntimeMcpServer[];
   onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 }): Promise<CursorNativeMcpSetup> {
@@ -245,7 +286,7 @@ export async function prepareCursorNativeMcp(input: {
   const configDir = cursorUserConfigDir(input.homeDir);
   let result: CursorMcpConfigResult;
   try {
-    result = await writeCursorUserMcpConfig({ configDir, servers: input.servers });
+    result = await writeCursorUserMcpConfig({ configDir, runId: input.runId, servers: input.servers });
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     await input.onLog("stdout", `[paperclip] Warning: could not write Cursor MCP config: ${reason}\n`);
@@ -265,7 +306,7 @@ export async function prepareCursorNativeMcp(input: {
       ? [`Exposed ${names.length} Paperclip MCP server(s) (${names.join(", ")}) via ${result.configPath}. Tokens are passed per run through env.`]
       : [],
     cleanup: async () => {
-      await removeCursorUserMcpEntries({ configDir, names }).catch(async (err) => {
+      await removeCursorUserMcpEntries({ configDir, runId: input.runId, names }).catch(async (err) => {
         const reason = err instanceof Error ? err.message : String(err);
         await input.onLog("stdout", `[paperclip] Warning: could not remove Cursor MCP entries: ${reason}\n`).catch(() => undefined);
       });

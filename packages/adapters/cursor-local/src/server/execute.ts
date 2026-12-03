@@ -351,6 +351,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     enabled: config.nativeMcp !== false,
     executionTargetIsRemote,
     homeDir: env.HOME || process.env.HOME || os.homedir(),
+    runId,
     servers: ctx.runtimeMcp?.getServers() ?? [],
     onLog,
   });

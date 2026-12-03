@@ -61,7 +61,7 @@ afterEach(async () => {
 describe("writeCursorUserMcpConfig", () => {
   it("writes an env placeholder, never the token, and returns the token as env", async () => {
     const configDir = await tempDir();
-    const result = await writeCursorUserMcpConfig({ configDir, servers: [agentA] });
+    const result = await writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [agentA] });
     if (result.status === "skipped") throw new Error("unexpected skip");
 
     const name = cursorMcpEntryName(agentA);
@@ -89,8 +89,8 @@ describe("writeCursorUserMcpConfig", () => {
 
   it("keeps the live entry of another run and gives each run only its own token", async () => {
     const configDir = await tempDir();
-    await writeCursorUserMcpConfig({ configDir, servers: [agentA] });
-    const result = await writeCursorUserMcpConfig({ configDir, servers: [agentB] });
+    await writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [agentA] });
+    const result = await writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [agentB] });
     if (result.status === "skipped") throw new Error("unexpected skip");
 
     expect(Object.keys((await readConfig(configDir)).mcpServers).sort()).toEqual(
@@ -101,8 +101,8 @@ describe("writeCursorUserMcpConfig", () => {
 
   it("removes the entry of another run after its lease expires", async () => {
     const configDir = await tempDir();
-    await writeCursorUserMcpConfig({ configDir, servers: [agentA], now: 0, leaseMs: 1_000 });
-    await writeCursorUserMcpConfig({ configDir, servers: [agentB], now: 5_000, leaseMs: 1_000 });
+    await writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [agentA], now: 0, leaseMs: 1_000 });
+    await writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [agentB], now: 5_000, leaseMs: 1_000 });
 
     expect(Object.keys((await readConfig(configDir)).mcpServers)).toEqual([cursorMcpEntryName(agentB)]);
     const leases = JSON.parse(await fs.readFile(path.join(configDir, "paperclip-mcp-leases.json"), "utf8"));
@@ -114,14 +114,14 @@ describe("writeCursorUserMcpConfig", () => {
     await writeConfig(configDir, {
       mcpServers: { old: { url: "http://x/mcp", headers: { Authorization: "Bearer ${env:PAPERCLIP_MCP_TOKEN_OLD}" } } },
     });
-    await writeCursorUserMcpConfig({ configDir, servers: [agentA] });
+    await writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [agentA] });
     expect(Object.keys((await readConfig(configDir)).mcpServers)).toEqual([cursorMcpEntryName(agentA)]);
   });
 
   it("is stable across runs of one agent with different tokens", async () => {
     const configDir = await tempDir();
-    await writeCursorUserMcpConfig({ configDir, servers: [agentA], now: 0 });
-    const second = await writeCursorUserMcpConfig({ configDir, servers: [{ ...agentA, token: "next-token" }], now: 0 });
+    await writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [agentA], now: 0 });
+    const second = await writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [{ ...agentA, token: "next-token" }], now: 0 });
     if (second.status === "skipped") throw new Error("unexpected skip");
     expect(second.status).toBe("unchanged");
     expect(Object.values(second.env)).toEqual(["next-token"]);
@@ -130,7 +130,7 @@ describe("writeCursorUserMcpConfig", () => {
   it("serialises concurrent writers so no entry is lost", async () => {
     const configDir = await tempDir();
     const servers = manyServers(8);
-    await Promise.all(servers.map((server) => writeCursorUserMcpConfig({ configDir, servers: [server] })));
+    await Promise.all(servers.map((server) => writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [server] })));
     expect(Object.keys((await readConfig(configDir)).mcpServers).sort()).toEqual(
       servers.map((server) => cursorMcpEntryName(server)).sort(),
     );
@@ -141,7 +141,7 @@ describe("writeCursorUserMcpConfig", () => {
     const configDir = await tempDir();
     await makeStaleLock(configDir);
     const servers = manyServers(8);
-    await Promise.all(servers.map((server) => writeCursorUserMcpConfig({ configDir, servers: [server] })));
+    await Promise.all(servers.map((server) => writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [server] })));
     expect(Object.keys((await readConfig(configDir)).mcpServers).sort()).toEqual(
       servers.map((server) => cursorMcpEntryName(server)).sort(),
     );
@@ -155,7 +155,7 @@ describe("writeCursorUserMcpConfig", () => {
     await fs.mkdir(lockPath);
     await fs.writeFile(path.join(lockPath, "owner"), "another-writer");
     let finished = false;
-    const write = writeCursorUserMcpConfig({ configDir, servers: [agentA] }).then((result) => {
+    const write = writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [agentA] }).then((result) => {
       finished = true;
       return result;
     });
@@ -169,7 +169,7 @@ describe("writeCursorUserMcpConfig", () => {
   it("keeps user servers and other top-level keys", async () => {
     const configDir = await tempDir();
     await writeConfig(configDir, { mcpServers: { mine: { command: "my-mcp" } }, extra: true });
-    await writeCursorUserMcpConfig({ configDir, servers: [agentA] });
+    await writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [agentA] });
     const config = await readConfig(configDir);
     expect(config.extra).toBe(true);
     expect(config.mcpServers.mine).toEqual({ command: "my-mcp" });
@@ -179,7 +179,7 @@ describe("writeCursorUserMcpConfig", () => {
     const configDir = await tempDir();
     const name = cursorMcpEntryName(agentA);
     await writeConfig(configDir, { mcpServers: { [name]: { command: "mine" } } });
-    const result = await writeCursorUserMcpConfig({ configDir, servers: [agentA] });
+    const result = await writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [agentA] });
     if (result.status === "skipped") throw new Error("unexpected skip");
     expect(result.serverNames).toEqual([]);
     expect((await readConfig(configDir)).mcpServers[name]).toEqual({ command: "mine" });
@@ -187,7 +187,7 @@ describe("writeCursorUserMcpConfig", () => {
 
   it("creates nothing when there are no servers", async () => {
     const configDir = path.join(await tempDir(), ".cursor");
-    const result = await writeCursorUserMcpConfig({ configDir, servers: [] });
+    const result = await writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [] });
     expect(result.status).toBe("skipped");
     await expect(fs.stat(configDir)).rejects.toThrow();
   });
@@ -195,9 +195,70 @@ describe("writeCursorUserMcpConfig", () => {
   it("leaves an invalid file untouched", async () => {
     const configDir = await tempDir();
     await fs.writeFile(path.join(configDir, "mcp.json"), "{not json");
-    const result = await writeCursorUserMcpConfig({ configDir, servers: [agentA] });
+    const result = await writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [agentA] });
     expect(result.status).toBe("skipped");
     expect(await fs.readFile(path.join(configDir, "mcp.json"), "utf8")).toBe("{not json");
+  });
+});
+
+describe("shared entries", () => {
+  const projectTools = {
+    name: "Paperclip projects",
+    url: "http://127.0.0.1:3100/api/mcp/project-tools",
+    token: "run-a-token",
+    connectionId: "paperclip-project-tools",
+  };
+  const logs: string[] = [];
+  const onLog = async (_stream: "stdout" | "stderr", chunk: string) => {
+    logs.push(chunk);
+  };
+
+  it("keeps an entry that another live run shares when one run ends", async () => {
+    const homeDir = await tempDir();
+    const configDir = cursorUserConfigDir(homeDir);
+    const runA = await prepareCursorNativeMcp({
+      enabled: true, executionTargetIsRemote: false, homeDir, runId: "run-a", servers: [projectTools], onLog,
+    });
+    const runB = await prepareCursorNativeMcp({
+      enabled: true, executionTargetIsRemote: false, homeDir, runId: "run-b",
+      servers: [{ ...projectTools, token: "run-b-token" }], onLog,
+    });
+    const name = cursorMcpEntryName(projectTools);
+
+    await runA.cleanup();
+    expect(Object.keys((await readConfig(configDir)).mcpServers)).toEqual([name]);
+    expect(Object.values(runB.env)).toEqual(["run-b-token"]);
+
+    await runB.cleanup();
+    expect((await readConfig(configDir)).mcpServers).toEqual({});
+  });
+
+  it("removes a shared entry after the lease of its last live owner expires", async () => {
+    const configDir = await tempDir();
+    await writeCursorUserMcpConfig({ configDir, runId: "crashed", servers: [projectTools], now: 0, leaseMs: 1_000 });
+    await writeCursorUserMcpConfig({ configDir, runId: "live", servers: [agentA], now: 5_000, leaseMs: 1_000 });
+    expect(Object.keys((await readConfig(configDir)).mcpServers)).toEqual([cursorMcpEntryName(agentA)]);
+  });
+
+  it("reads a lease file with one expiry per entry", async () => {
+    const configDir = await tempDir();
+    await writeCursorUserMcpConfig({ configDir, runId: "a", servers: [agentA], now: 0 });
+    const name = cursorMcpEntryName(agentA);
+    await fs.writeFile(path.join(configDir, "paperclip-mcp-leases.json"), JSON.stringify({ [name]: 10_000 }));
+    await writeCursorUserMcpConfig({ configDir, runId: "b", servers: [agentB], now: 5_000 });
+    expect(Object.keys((await readConfig(configDir)).mcpServers).sort()).toEqual([name, cursorMcpEntryName(agentB)].sort());
+    await writeCursorUserMcpConfig({ configDir, runId: "b", servers: [agentB], now: 20_000 });
+    expect(Object.keys((await readConfig(configDir)).mcpServers)).toEqual([cursorMcpEntryName(agentB)]);
+  });
+
+  it("keeps a shared entry while one owner is live, even after another owner expired", async () => {
+    const configDir = await tempDir();
+    await writeCursorUserMcpConfig({ configDir, runId: "old", servers: [projectTools], now: 0, leaseMs: 1_000 });
+    await writeCursorUserMcpConfig({ configDir, runId: "new", servers: [projectTools], now: 900, leaseMs: 1_000 });
+    await writeCursorUserMcpConfig({ configDir, runId: "other", servers: [agentA], now: 1_500, leaseMs: 1_000 });
+    expect(Object.keys((await readConfig(configDir)).mcpServers).sort()).toEqual(
+      [cursorMcpEntryName(projectTools), cursorMcpEntryName(agentA)].sort(),
+    );
   });
 });
 
@@ -205,10 +266,10 @@ describe("removeCursorUserMcpEntries", () => {
   it("removes only the named managed entries and their leases", async () => {
     const configDir = await tempDir();
     await writeConfig(configDir, { mcpServers: { mine: { command: "my-mcp" } } });
-    await writeCursorUserMcpConfig({ configDir, servers: [agentA] });
-    await writeCursorUserMcpConfig({ configDir, servers: [agentB] });
+    await writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [agentA] });
+    await writeCursorUserMcpConfig({ configDir, runId: "run-1", servers: [agentB] });
 
-    await removeCursorUserMcpEntries({ configDir, names: [cursorMcpEntryName(agentA), "mine"] });
+    await removeCursorUserMcpEntries({ configDir, runId: "run-1", names: [cursorMcpEntryName(agentA), "mine"] });
 
     const servers = (await readConfig(configDir)).mcpServers;
     expect(Object.keys(servers).sort()).toEqual(["mine", cursorMcpEntryName(agentB)].sort());
@@ -235,7 +296,7 @@ describe("prepareCursorNativeMcp", () => {
     const workspaceBefore = await fs.readFile(path.join(workspaceDir, ".cursor", "mcp.json"), "utf8");
 
     const setup = await prepareCursorNativeMcp({
-      enabled: true, executionTargetIsRemote: false, homeDir, servers: [agentA], onLog,
+      enabled: true, executionTargetIsRemote: false, homeDir, runId: "run-1", servers: [agentA], onLog,
     });
 
     expect(setup).not.toHaveProperty("args");
@@ -255,7 +316,7 @@ describe("prepareCursorNativeMcp", () => {
       { enabled: false, servers: [agentA] },
       { enabled: true, servers: [] },
     ]) {
-      const setup = await prepareCursorNativeMcp({ ...input, executionTargetIsRemote: false, homeDir, onLog });
+      const setup = await prepareCursorNativeMcp({ ...input, executionTargetIsRemote: false, homeDir, runId: "run-1", onLog });
       expect(setup.env).toEqual({});
       expect(setup.notes).toEqual([]);
     }
@@ -265,7 +326,7 @@ describe("prepareCursorNativeMcp", () => {
   it("skips remote targets with a log line and writes no file", async () => {
     const homeDir = await tempDir();
     const setup = await prepareCursorNativeMcp({
-      enabled: true, executionTargetIsRemote: true, homeDir, servers: [agentA], onLog,
+      enabled: true, executionTargetIsRemote: true, homeDir, runId: "run-1", servers: [agentA], onLog,
     });
     expect(setup.env).toEqual({});
     expect(logs.join("")).toContain("not available on remote execution targets");
@@ -276,7 +337,7 @@ describe("prepareCursorNativeMcp", () => {
     const homeDir = await tempDir();
     await fs.writeFile(path.join(homeDir, ".cursor"), "a file, not a directory");
     const setup = await prepareCursorNativeMcp({
-      enabled: true, executionTargetIsRemote: false, homeDir, servers: [agentA], onLog,
+      enabled: true, executionTargetIsRemote: false, homeDir, runId: "run-1", servers: [agentA], onLog,
     });
     expect(setup.env).toEqual({});
     expect(logs.join("")).toContain("could not write Cursor MCP config");
