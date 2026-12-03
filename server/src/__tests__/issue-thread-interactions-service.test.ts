@@ -323,6 +323,16 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       expect(await assigneeOf(fixture.issueId)).toEqual({ a: fixture.agentId, u: null });
     });
 
+    it("bumps statusVersion on adoption (DB assignment trigger), so a caller holding the pre-adoption version is rejected", async () => {
+      const fixture = await ownerless({});
+      const versionOf = async () =>
+        (await db.select({ v: issues.statusVersion }).from(issues).where(eq(issues.id, fixture.issueId)))[0]!.v;
+      const before = await versionOf();
+      await interactionsSvc.create({ id: fixture.issueId, companyId: fixture.companyId },
+        questionCreateInput(fixture.runId), { agentId: fixture.agentId });
+      expect(await versionOf()).toBe(before + 1);
+    });
+
     it("rejects an ownerless wake_assignee interaction whose source run is not bound to the issue, leaving nothing behind", async () => {
       const fixture = await ownerless({ issueId: null });
       await db.update(heartbeatRuns).set({ contextSnapshot: {} }).where(eq(heartbeatRuns.id, fixture.runId));
