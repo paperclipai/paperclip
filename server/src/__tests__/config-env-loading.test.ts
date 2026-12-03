@@ -18,6 +18,42 @@ afterEach(async () => {
 });
 
 describe("config env loading", () => {
+  it("does not crash when an optional env file vanishes during same-file comparison", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-config-race-"));
+    const instanceDir = path.join(root, "instance");
+    const cwdEnvPath = path.join(root, ".env");
+    let racedReads = 0;
+    try {
+      await fs.mkdir(path.join(root, ".git"), { recursive: true });
+      await fs.mkdir(instanceDir, { recursive: true });
+      await fs.writeFile(cwdEnvPath, "", "utf8");
+      await fs.writeFile(path.join(instanceDir, ".env"), "", "utf8");
+      process.env.PAPERCLIP_CONFIG = path.join(instanceDir, "config.json");
+      process.env.PAPERCLIP_HOME = path.join(root, "home");
+      process.env.PAPERCLIP_INSTANCE_ID = "default";
+      process.chdir(root);
+      vi.resetModules();
+      vi.doMock("node:fs", async () => {
+        const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
+        return {
+          ...actual,
+          realpathSync: (filePath: string) => {
+            if (filePath === cwdEnvPath) {
+              racedReads += 1;
+              throw Object.assign(new Error("optional env disappeared"), { code: "ENOENT" });
+            }
+            return actual.realpathSync(filePath);
+          },
+        };
+      });
+      await expect(import("../config.ts")).resolves.toBeDefined();
+      expect(racedReads).toBeGreaterThan(0);
+    } finally {
+      vi.doUnmock("node:fs");
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("loads the repo-root .env when started from a nested server cwd", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-config-env-"));
     const serverDir = path.join(root, "server");

@@ -82,9 +82,14 @@ if (!isCloudManagedInstance()) {
 
   const CWD_ENV_PATH = resolve(process.cwd(), ".env");
   const cwdEnvExists = existsSync(CWD_ENV_PATH);
-  const isSameFile = cwdEnvExists && existsSync(PAPERCLIP_ENV_FILE_PATH)
-    ? realpathSync(CWD_ENV_PATH) === realpathSync(PAPERCLIP_ENV_FILE_PATH)
-    : CWD_ENV_PATH === PAPERCLIP_ENV_FILE_PATH;
+  let isSameFile = CWD_ENV_PATH === PAPERCLIP_ENV_FILE_PATH;
+  if (cwdEnvExists && existsSync(PAPERCLIP_ENV_FILE_PATH)) {
+    try {
+      isSameFile = realpathSync(CWD_ENV_PATH) === realpathSync(PAPERCLIP_ENV_FILE_PATH);
+    } catch {
+      isSameFile = CWD_ENV_PATH === PAPERCLIP_ENV_FILE_PATH;
+    }
+  }
   if (shouldLoadWorkingDirectoryEnv({
     cwdEnvExists,
     isPaperclipEnvFile: isSameFile,
