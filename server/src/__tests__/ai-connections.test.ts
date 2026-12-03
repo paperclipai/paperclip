@@ -16,7 +16,7 @@ import { promises as fs } from "node:fs";
 import { mkdtemp, realpath, rm, access, readFile, writeFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { createDb, type Db, activityLog, companies, agents, agentTaskSessions, heartbeatRuns, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
@@ -1351,20 +1351,27 @@ describe("managed AI connections", () => {
       const [row] = await service.quotaAccounts(companyId, owner);
       return { account, row };
     };
-    const runInput = (owner: string) => ({ companyId, agentId, responsibleUserId: owner, adapterType: "codex_local",
-      binding: { provider: "openai", method: "subscription", mode: "responsible_user" } as const, config: {} });
+    const runInput = (owner: string, heartbeatRunId?: string) => ({ companyId, agentId, responsibleUserId: owner, adapterType: "codex_local",
+      binding: { provider: "openai", method: "subscription", mode: "responsible_user" } as const, config: {}, heartbeatRunId });
+    const insertRun = async (status: "queued" | "running", grantId?: string) => {
+      const id = randomUUID();
+      await db.insert(heartbeatRuns).values({ id, companyId, agentId, invocationSource: "on_demand", status,
+        contextSnapshot: grantId ? { aiConnection: { grantId } } : {} });
+      return id;
+    };
 
-    it("renews a credential near expiry once for concurrent runs, while another run is active", async () => {
+    it("renews a credential near expiry once for concurrent runs being admitted", async () => {
       const owner = "codex-renewal-concurrent";
       const original = auth(owner, accessToken("old", 2 * hour), "single-use");
       const { account, row } = await connect(owner, original);
       const renewedAccess = accessToken("new", 240 * hour);
       const request = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ access_token: renewedAccess, refresh_token: "rotated-once" }));
-      const activeId = randomUUID();
-      await db.insert(heartbeatRuns).values({ id: activeId, companyId, agentId, invocationSource: "on_demand", status: "running", contextSnapshot: { aiConnection: { grantId: account.grantId } } });
+      // A queued run has no copy of the credential yet, even with a recorded grant.
+      const admitted = [await insertRun("running"), await insertRun("running"), await insertRun("running")];
+      const queued = await insertRun("queued", account.grantId);
       const runtimes: Awaited<ReturnType<typeof prepareManagedAiRuntime>>[] = [];
       try {
-        runtimes.push(...await Promise.all([1, 2, 3].map(() => prepareManagedAiRuntime(db, runInput(owner)))));
+        runtimes.push(...await Promise.all(admitted.map(id => prepareManagedAiRuntime(db, runInput(owner, id)))));
         expect(request).toHaveBeenCalledTimes(1);
         expect(JSON.parse(String((request.mock.calls[0][1] as RequestInit).body))).toMatchObject({ grant_type: "refresh_token", refresh_token: "single-use" });
         for (const runtime of runtimes) {
@@ -1377,9 +1384,59 @@ describe("managed AI connections", () => {
           .toEqual([expect.objectContaining({ actorId: "execution_renewal" })]);
       } finally {
         for (const runtime of runtimes) await runtime.cleanup();
-        await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, activeId));
+        await db.update(heartbeatRuns).set({ status: "succeeded" }).where(inArray(heartbeatRuns.id, [...admitted, queued]));
         request.mockRestore();
       }
+    });
+
+    it("hands out the saved credential without renewing while another running run holds a copy", async () => {
+      const owner = "codex-renewal-held";
+      const original = auth(owner, accessToken("old", 2 * hour), "held-single-use");
+      const { account, row } = await connect(owner, original);
+      const renewedAccess = accessToken("new", 240 * hour);
+      const request = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ access_token: renewedAccess, refresh_token: "held-rotated" }));
+      const holder = await insertRun("running", account.grantId);
+      const admitted = await insertRun("running");
+      const runtimes: Awaited<ReturnType<typeof prepareManagedAiRuntime>>[] = [];
+      const authFile = (runtime: Awaited<ReturnType<typeof prepareManagedAiRuntime>>) =>
+        readFile(path.join(String(runtime.config.env.CODEX_HOME), "auth.json"), "utf8");
+      try {
+        runtimes.push(await prepareManagedAiRuntime(db, runInput(owner, admitted)));
+        expect(request).not.toHaveBeenCalled();
+        expect(await authFile(runtimes[0])).toBe(original);
+        expect(await service.credential(row)).toBe(original);
+        // The holder itself is the run being admitted, so it does not block its own renewal.
+        runtimes.push(await prepareManagedAiRuntime(db, runInput(owner, holder)));
+        expect(request).toHaveBeenCalledTimes(1);
+        expect(JSON.parse(await authFile(runtimes[1]))).toMatchObject({ tokens: { access_token: renewedAccess, refresh_token: "held-rotated" } });
+      } finally {
+        for (const runtime of runtimes) await runtime.cleanup();
+        await db.update(heartbeatRuns).set({ status: "succeeded" }).where(inArray(heartbeatRuns.id, [holder, admitted]));
+        request.mockRestore();
+      }
+    });
+
+    it("defers the run instead of handing out the spent credential when the renewed one cannot be saved", async () => {
+      const owner = "codex-renewal-unsaved";
+      const original = auth(owner, accessToken("old", 2 * hour), "consumed-once");
+      const { row } = await connect(owner, original);
+      let exchanged = false;
+      const request = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        exchanged = true;
+        return Response.json({ access_token: accessToken("lost", 240 * hour), refresh_token: "lost-replacement" });
+      });
+      const transaction = db.transaction.bind(db);
+      // Every transaction that runs during or after the exchange rolls back.
+      const rollback = vi.spyOn(db, "transaction").mockImplementation(async (work, config) => transaction(async tx => {
+        const result = await work(tx);
+        if (exchanged) throw new Error("fixture rollback");
+        return result;
+      }, config));
+      try {
+        await expect(service.runtimeCredential(row)).rejects.toMatchObject({ details: { code: "ai_connection_busy" } });
+        expect(request).toHaveBeenCalledTimes(1);
+      } finally { rollback.mockRestore(); request.mockRestore(); }
+      expect(await service.credential(row)).toBe(original);
     });
 
     it("hands out a credential that is not near expiry without renewing it", async () => {
