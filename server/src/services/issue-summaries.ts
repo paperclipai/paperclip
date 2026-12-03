@@ -127,8 +127,11 @@ export async function listIssueNavigationState(
       exists (
         -- The viewer started the routine run that created this task. This is
         -- recent personal activity, but not Mine participation.
+        -- The linked-issue index bounds this lookup; the origin-run check keeps
+        -- only the run that created the task, not later runs coalesced into it.
         select 1 from ${issues} join ${routineRuns}
-          on ${routineRuns.id}::text = ${issues.originRunId} and ${routineRuns.companyId} = ${companyId}
+          on ${routineRuns.linkedIssueId} = ${issues.id} and ${routineRuns.companyId} = ${companyId}
+            and ${routineRuns.id}::text = ${issues.originRunId}
         where ${issues.id} = c.id and ${issues.companyId} = ${companyId}
           and ${issues.createdByUserId} = ${userId} and ${issues.createdByAgentId} is null
           and ${routineRuns.source} = 'manual'

@@ -101,6 +101,10 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
       createdByUserId: title === "someone-else" ? "other-user" : title === "scheduled" ? null : user,
       responsibleUserId: user,
     }))).returning();
+    // A run links the task it created, as the routine service records it.
+    for (const row of rows.filter(row => row.originRunId)) {
+      await ctx.db.update(routineRuns).set({ linkedIssueId: row.id }).where(eq(routineRuns.id, row.originRunId!));
+    }
     const res = await request(app(f.actor)).get(url(f.companyId)).query({ ids: rows.map(row => row.id).join(","), navigation: "true" }).expect(200);
     const byTitle = new Map(res.body.map((row: { title: string }) => [row.title, row]));
     // Mine keeps routine work out, including runs the person starts manually.
