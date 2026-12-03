@@ -878,22 +878,53 @@ export function IssueAssigneePausedNotice({
     );
   }
 
+  const isBudgetPause = agent.pauseReason === "budget";
   const pauseDetail =
-    agent.pauseReason === "budget"
-      ? "It was paused by a budget hard stop."
-      : agent.pauseReason === "import"
-        ? "It arrived paused from an organization import — imported agents stay parked until you resume them."
-        : agent.pauseReason === "system"
-          ? "It was paused by the system."
-          : agent.pauseReason === "company_archived"
-            ? "It was paused because its company is archived."
-            : agent.pauseReason === "manual"
-              ? "It was paused manually."
-              : "";
-  // Budget pauses clear on their own when the budget resets and archive pauses
-  // clear when the company is restored; resuming by hand would fight either, so
-  // the action is only offered for the rest.
-  const canResume = Boolean(onResume) && agent.pauseReason !== "budget" && agent.pauseReason !== "company_archived";
+    agent.pauseReason === "import"
+      ? "It arrived paused from an organization import — imported agents stay parked until you resume them."
+      : agent.pauseReason === "system"
+        ? "It was paused by the system."
+        : agent.pauseReason === "manual"
+          ? "It was paused manually."
+          : "";
+  // Budget pauses clear when the budget stop is resolved and archive pauses
+  // clear when the company is restored; resuming directly from chat would fight
+  // either, so budget pauses link to the agent's budget page instead.
+  const canResume = Boolean(onResume) && !isBudgetPause && agent.pauseReason !== "company_archived";
+
+  const title = isBudgetPause ? (
+    <>
+      <span className="font-medium">{agent.name}</span> is paused by a budget stop.
+    </>
+  ) : (
+    <>
+      <span className="font-medium">{agent.name}</span> is paused.
+    </>
+  );
+
+  const body = isBudgetPause
+    ? `Messages you send won’t get a reply until the budget stop is resolved and ${agent.name} is resumed.`
+    : agent.pauseReason === "company_archived"
+      ? "Messages you send won’t get a reply while this company is archived."
+      : `Messages you send won’t get a reply until ${agent.name} is resumed.${pauseDetail ? ` ${pauseDetail}` : ""}`;
+
+  const actions = isBudgetPause ? (
+    <Button size="sm" variant="outline" asChild>
+      <Link to={`${agentUrl(agent)}/budgets`} data-testid="issue-assignee-paused-budget">
+        Review budget
+      </Link>
+    </Button>
+  ) : canResume ? (
+    <Button
+      size="sm"
+      variant="outline"
+      onClick={onResume}
+      disabled={resuming}
+      data-testid="issue-assignee-paused-resume"
+    >
+      {resuming ? "Resuming…" : "Resume agent"}
+    </Button>
+  ) : undefined;
 
   return (
     <div data-testid="issue-assignee-paused-notice" className="mb-3">
@@ -901,26 +932,10 @@ export function IssueAssigneePausedNotice({
         tone="warning"
         icon={PauseCircle}
         compact
-        title={
-          <>
-            <span className="font-medium">{agent.name}</span> is paused.
-          </>
-        }
-        actions={
-          canResume ? (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={onResume}
-              disabled={resuming}
-              data-testid="issue-assignee-paused-resume"
-            >
-              {resuming ? "Resuming…" : "Resume agent"}
-            </Button>
-          ) : undefined
-        }
+        title={title}
+        actions={actions}
       >
-        New runs will not start until the agent is resumed.{pauseDetail ? ` ${pauseDetail}` : ""}
+        {body}
       </InlineBanner>
     </div>
   );

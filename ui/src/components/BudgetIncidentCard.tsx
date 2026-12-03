@@ -37,6 +37,8 @@ export function BudgetIncidentCard({
   isMutating?: boolean;
 }) {
   const isWarning = incident.thresholdType === "soft";
+  const isUnpricedHardStop =
+    incident.thresholdType === "hard" && incident.amountObserved < incident.amountLimit;
   const [draftAmount, setDraftAmount] = useState(
     centsInputValue(isWarning
       ? Math.max(incident.amountObserved, incident.amountLimit) + 1000
@@ -54,7 +56,7 @@ export function BudgetIncidentCard({
               <div className={isWarning
                 ? "text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-amber-700 dark:text-amber-200"
                 : "text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-red-700/90 dark:text-red-200/80"}>
-                {incident.scopeType} {isWarning ? "budget warning" : "hard stop"}
+                {incident.scopeType} {isWarning ? "budget warning" : isUnpricedHardStop ? "unpriced usage stop" : "hard stop"}
               </div>
               <Badge variant={incident.status === "resolved" ? "outline" : "secondary"}>
                 {stateLabel}
@@ -62,8 +64,8 @@ export function BudgetIncidentCard({
             </div>
             <CardTitle className={isWarning ? "mt-1 text-base" : "mt-1 text-base text-red-950 dark:text-red-50"}>{incident.scopeName}</CardTitle>
             <CardDescription className={isWarning ? "mt-1" : "mt-1 text-red-900/75 dark:text-red-100/70"}>
-              {incident.thresholdType === "hard" && incident.amountObserved < incident.amountLimit
-                ? `Accounting is incomplete. Known spend is ${formatCents(incident.amountObserved)}; review pending or unpriced usage in the budget policy.`
+              {isUnpricedHardStop
+                ? `Known spend is ${formatCents(incident.amountObserved)} of ${formatCents(incident.amountLimit)}, but recent runs have unpriced model usage and this policy blocks unpriced usage.`
                 : `Spending reached ${formatCents(incident.amountObserved)} against a limit of ${formatCents(incident.amountLimit)}.`}
             </CardDescription>
           </div>
@@ -90,9 +92,13 @@ export function BudgetIncidentCard({
           <div className="flex items-start gap-2 rounded-xl border border-red-400/20 bg-red-500/10 px-3 py-2 text-sm text-red-950/90 dark:text-red-50/90">
             <PauseCircle className="mt-0.5 h-4 w-4 shrink-0" />
             <div>
-              {incident.scopeType === "project"
-                ? "Project execution is paused. New work in this project will not start until you resolve the budget incident."
-                : "This scope is paused. New heartbeats will not start until you resolve the budget incident."}
+              {isUnpricedHardStop
+                ? incident.scopeType === "project"
+                  ? "Project execution is paused because unpriced usage is blocked. Allow unpriced usage in this policy or wait for pricing, then resume."
+                  : "This scope is paused because unpriced usage is blocked. Messages and new runs won’t start until unpriced usage is allowed or priced and this scope is resumed."
+                : incident.scopeType === "project"
+                  ? "Project execution is paused. New work in this project will not start until you raise the budget and resume."
+                  : "This scope is paused. Messages and new runs won’t start until you raise the budget and resume."}
             </div>
           </div>
         )}
@@ -126,7 +132,12 @@ export function BudgetIncidentCard({
           ) : null}
         </div>
 
-        <div className="flex justify-end">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {!isWarning ? (
+            <p className="text-xs text-muted-foreground">
+              Keeping paused dismisses this alert without resuming work.
+            </p>
+          ) : <span />}
           <Button variant="ghost" className="text-muted-foreground" disabled={isMutating} onClick={onKeepPaused}>
             {isWarning ? "Dismiss warning" : "Keep paused"}
           </Button>
