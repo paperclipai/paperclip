@@ -114,3 +114,42 @@ it("tells the model in plain words which rule a value broke when the CLI never s
   // The rule the served schema no longer carried, as the schema's own words.
   expect(text).toContain("key: Stable document identifier, not a filename or path");
 });
+
+it("compacts tools/list schemas below agy's MCP budget while preserving property names and full call validation", async () => {
+  const { PAPERCLIP_SEMANTIC_ACTION_CATALOG } = await import("../catalog/semantic-action-catalog.js");
+  const tools = PAPERCLIP_SEMANTIC_ACTION_CATALOG.map(action => ({
+    name: action.operationId,
+    description: action.description,
+    inputSchema: action.inputSchema as Record<string, unknown>,
+  }));
+  const bridge = await startRunnerToolBridge({
+    preserveToolNames: true,
+    schemaPatternDialect: "re2",
+    compactToolSchemas: true,
+    tools,
+    handler: async () => ({ ok: true }),
+  });
+  bridges.push(bridge);
+  const listed = (await rpc(bridge, { id: 1, method: "tools/list" })).result.tools!;
+  const totalSchemaBytes = listed.reduce((sum, tool) => sum + JSON.stringify(tool.inputSchema).length, 0);
+  expect(totalSchemaBytes).toBeLessThan(35_000);
+
+  // Property names that match JSON Schema metadata keywords must never be stripped.
+  const createTask = listed.find(tool => tool.name === "create_task");
+  const createTaskProps = (createTask?.inputSchema as { properties?: Record<string, unknown> })?.properties;
+  expect(createTaskProps).toHaveProperty("title");
+  expect(createTaskProps).toHaveProperty("description");
+
+  // paperclip_finish and paperclip_block must be present and compacted.
+  const finish = listed.find(tool => tool.name === "paperclip_finish");
+  expect(finish).toBeDefined();
+  expect(JSON.stringify(finish!.inputSchema).length).toBeLessThan(3_500);
+
+  // Original full Ajv validation (including additionalProperties: false) still enforces on tools/call.
+  const rejected = await rpc(bridge, {
+    id: 2,
+    method: "tools/call",
+    params: { name: "get_task_context", arguments: { unexpectedField: true } },
+  });
+  expect(rejected.result.isError).toBe(true);
+});

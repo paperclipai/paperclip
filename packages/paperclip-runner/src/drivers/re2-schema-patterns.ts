@@ -99,3 +99,53 @@ export function re2PortableSchema(schema: Json): Json {
   }
   return result;
 }
+
+const COMPACT_DROPPED_SCHEMA_KEYWORDS = new Set([
+  "description",
+  "title",
+  "$schema",
+  "$id",
+  "examples",
+  "default",
+  "minLength",
+  "maxLength",
+  "minItems",
+  "maxItems",
+  "minimum",
+  "maximum",
+]);
+
+const COMPACT_SCHEMA_MAP_KEYWORDS = new Set([
+  "properties",
+  "patternProperties",
+  "$defs",
+  "definitions",
+]);
+
+/**
+ * Compact a JSON Schema for MCP clients with a tight total tool-declaration
+ * byte budget (e.g., Antigravity CLI, which packs MCP tools smallest-first and
+ * drops large schemas like `paperclip_finish` when the server exceeds ~40 KB).
+ * Drops metadata/range keywords from schema nodes while preserving all property
+ * names (including keys named `description` or `title`), types, enums, and
+ * `required` lists. Calls are still validated against the original full schema.
+ */
+export function compactToolInputSchema(schema: Json): Json {
+  if (Array.isArray(schema)) return schema.map(compactToolInputSchema);
+  if (schema === null || typeof schema !== "object") return schema;
+  const result: Record<string, Json> = {};
+  for (const [key, value] of Object.entries(schema as Record<string, Json>)) {
+    if (COMPACT_DROPPED_SCHEMA_KEYWORDS.has(key)) continue;
+    if (key === "additionalProperties" && value === false) continue;
+    if (COMPACT_SCHEMA_MAP_KEYWORDS.has(key) && value !== null && typeof value === "object" && !Array.isArray(value)) {
+      const entries: Record<string, Json> = {};
+      for (const [propName, propSchema] of Object.entries(value as Record<string, Json>)) {
+        entries[propName] = compactToolInputSchema(propSchema);
+      }
+      result[key] = entries;
+    } else {
+      result[key] = compactToolInputSchema(value);
+    }
+  }
+  return result;
+}
