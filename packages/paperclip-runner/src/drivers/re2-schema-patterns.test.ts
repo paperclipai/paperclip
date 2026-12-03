@@ -176,7 +176,7 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   expect(rejectedRange.result.isError).toBe(true);
 });
 
-it("preserves literal objects inside enum and const verbatim when compacting or rewriting RE2 schemas", async () => {
+it("preserves literal objects inside enum and const verbatim while still transforming properties named enum or const", async () => {
   const literalEnum = [{ title: "Deploy", description: "Run deploy", minimum: 1, additionalProperties: false }];
   const literalConst = { title: "Exact", description: "Exact value", pattern: "\\u212a" };
   const bridge = await startRunnerToolBridge({
@@ -191,6 +191,8 @@ it("preserves literal objects inside enum and const verbatim when compacting or 
         properties: {
           choice: { enum: literalEnum, description: "Stripped schema description" },
           fixed: { const: literalConst, title: "Stripped schema title" },
+          enum: { type: "string", pattern: "^\\u212a$", description: "Property literally named enum" },
+          const: { type: "string", pattern: "^\\u212a$", title: "Property literally named const" },
         },
         required: ["choice", "fixed"],
         additionalProperties: false,
@@ -206,6 +208,8 @@ it("preserves literal objects inside enum and const verbatim when compacting or 
     properties: {
       choice: { enum: literalEnum },
       fixed: { const: literalConst },
+      enum: { type: "string", pattern: String.raw`^\x{212a}$` },
+      const: { type: "string", pattern: String.raw`^\x{212a}$` },
     },
     required: ["choice", "fixed"],
   });
