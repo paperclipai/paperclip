@@ -126,6 +126,8 @@ completed tasks remain eligible. Opening a recent task moves its row to the top
 of Recents.
 
 Standard Recents also shows recent chats and projects.
+The Coordinator sidebar pins **Plugins** above **More** by default. Users can
+unpin it there and pin it again from **More**. The browser remembers their choice.
 Coordinator Recents lets you pin tasks, agent chats, and projects above More.
 The pin button appears on the current row or when a row is hovered or focused
 with the keyboard. Shortcuts share the saved order with pinned pages and stay
