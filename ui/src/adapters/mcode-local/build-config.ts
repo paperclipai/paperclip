@@ -1,5 +1,5 @@
 import { buildAdapterEnvConfig, type CreateConfigValues } from "@paperclipai/adapter-utils";
-import { DEFAULT_MCODE_LOCAL_MODEL } from "../index.js";
+const DEFAULT_MCODE_LOCAL_MODEL = "m:minimax:MiniMax-M3.1-Flash:v:thinking";
 
 function parseCommaArgs(value: string): string[] {
   return value

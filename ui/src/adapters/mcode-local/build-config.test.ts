@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CreateConfigValues } from "@paperclipai/adapter-utils";
-import { DEFAULT_MCODE_LOCAL_MODEL } from "../index.js";
-import { buildMcodeLocalConfig } from "./build-config.js";
+import { buildMcodeLocalConfig } from "./build-config";
 
 function makeValues(overrides: Partial<CreateConfigValues> = {}): CreateConfigValues {
   return {
@@ -39,7 +38,7 @@ function makeValues(overrides: Partial<CreateConfigValues> = {}): CreateConfigVa
 describe("buildMcodeLocalConfig", () => {
   it("defaults the model and run limits", () => {
     expect(buildMcodeLocalConfig(makeValues())).toEqual({
-      model: DEFAULT_MCODE_LOCAL_MODEL,
+      model: "m:minimax:MiniMax-M3.1-Flash:v:thinking",
       timeoutSec: 0,
       graceSec: 15,
     });
