@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -27,6 +27,7 @@ import {
 const PROXY_REQUEST_TIMEOUT_MS = 180_000;
 const MAX_PROXY_REQUEST_BYTES = 16 * 1024 * 1024;
 const RUN_TOKEN_PREFIX = "pctrial_";
+const SIGNED_TOKEN_PREFIX = "pctrial_v1.";
 
 interface RunProxyTokenRecord {
   token: string;
@@ -61,30 +62,101 @@ function looksLikeOpenRouterLimitExhausted(status: number, bodyText: string): bo
   return false;
 }
 
+function deriveProxyTokenSigningKey(env: CloudTrialKeyStore["env"]): Buffer {
+  const seed =
+    env.PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY?.trim() ||
+    env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN?.trim() ||
+    env.PAPERCLIP_AGENT_JWT_SECRET?.trim() ||
+    env.BETTER_AUTH_SECRET?.trim();
+  if (seed) {
+    return createHash("sha256")
+      .update("paperclip-cloud-trial-proxy-token-v1:")
+      .update(seed)
+      .digest();
+  }
+  return randomBytes(32);
+}
+
 /**
- * Per-run OpenRouter reverse proxy for starter-trial runs.
+ * OpenRouter reverse proxy for starter-trial runs.
  *
- * Ephemeral tokens live in this single-replica stack process for the lifetime
- * of the active run (sliding idle TTL refreshed on every proxied request, and
- * revoked immediately on run exit or budget exhaustion).
+ * Issues a stable, HMAC-signed per-(companyId, agentId, allowedModel) proxy
+ * token so warm OpenCode sessions reused across consecutive turns (or across
+ * stack restarts / sleep-wake) keep authenticating through `/api/internal/cloud-inference/v1`
+ * without failing on a deleted single-run token. Tokens fail closed immediately
+ * on `work_requires_model`, `$1` budget exhaustion, wrong model, or migration.
  */
 export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
   const { env, fetchImpl } = keyStore;
+  const signingKey = deriveProxyTokenSigningKey(env);
   const activeRunTokens = new Map<string, RunProxyTokenRecord>();
+  const revokedCompanies = new Set<string>();
 
   keyStore.setOnExhausted(() => {
     activeRunTokens.clear();
   });
+
+  function signProxyToken(companyId: string, agentId: string, allowedModel: string): string {
+    const payloadB64 = Buffer.from(
+      JSON.stringify({ c: companyId, a: agentId, m: allowedModel }),
+      "utf8",
+    ).toString("base64url");
+    const sigB64 = createHmac("sha256", signingKey).update(payloadB64).digest("base64url");
+    return `${SIGNED_TOKEN_PREFIX}${payloadB64}.${sigB64}`;
+  }
+
+  function verifySignedProxyToken(presented: string): RunProxyTokenRecord | null {
+    if (!presented.startsWith(SIGNED_TOKEN_PREFIX)) return null;
+    const rest = presented.slice(SIGNED_TOKEN_PREFIX.length);
+    const dotIndex = rest.indexOf(".");
+    if (dotIndex <= 0 || dotIndex === rest.length - 1 || rest.indexOf(".", dotIndex + 1) !== -1) {
+      return null;
+    }
+    const payloadB64 = rest.slice(0, dotIndex);
+    const sigB64 = rest.slice(dotIndex + 1);
+    const expectedSigB64 = createHmac("sha256", signingKey).update(payloadB64).digest("base64url");
+    const actualBuf = Buffer.from(sigB64, "utf8");
+    const expectedBuf = Buffer.from(expectedSigB64, "utf8");
+    if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
+      return null;
+    }
+    try {
+      const parsed = readJsonRecord(JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8")));
+      const companyId = typeof parsed.c === "string" ? parsed.c.trim() : "";
+      const agentId = typeof parsed.a === "string" ? parsed.a.trim() : "";
+      const allowedModel = typeof parsed.m === "string" ? parsed.m.trim() : "";
+      if (!companyId || !agentId || !allowedModel) return null;
+      if (revokedCompanies.has(companyId)) return null;
+      return {
+        token: presented,
+        companyId,
+        agentId,
+        runId: activeRunTokens.get(presented)?.runId ?? "warm-session",
+        allowedModel,
+      };
+    } catch {
+      return null;
+    }
+  }
 
   function findActiveRunToken(presented: string): RunProxyTokenRecord | null {
     const presentedBuf = Buffer.from(presented, "utf8");
     for (const [stored, record] of activeRunTokens) {
       const storedBuf = Buffer.from(stored, "utf8");
       if (storedBuf.length === presentedBuf.length && timingSafeEqual(storedBuf, presentedBuf)) {
-        return record;
+        return revokedCompanies.has(record.companyId) ? null : record;
       }
     }
-    return null;
+    return verifySignedProxyToken(presented);
+  }
+
+  function revokeCompanyTokens(companyId: string): void {
+    revokedCompanies.add(companyId);
+    for (const [stored, record] of activeRunTokens) {
+      if (record.companyId === companyId) {
+        activeRunTokens.delete(stored);
+      }
+    }
   }
 
   /**
@@ -159,18 +231,18 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
 
     const serverOrigin = (env.PAPERCLIP_API_URL?.trim() || "http://127.0.0.1:3100").replace(/\/+$/, "");
     const proxyUrl = `${serverOrigin}/api/internal/cloud-inference/v1`;
-    const token = `${RUN_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
+    const token = signProxyToken(input.companyId, input.agentId, allowedModel);
     if (!input.probeOnly) {
+      revokedCompanies.delete(input.companyId);
       keyStore.recordRunPrepared();
+      activeRunTokens.set(token, {
+        token,
+        companyId: input.companyId,
+        agentId: input.agentId,
+        runId: input.runId,
+        allowedModel,
+      });
     }
-
-    activeRunTokens.set(token, {
-      token,
-      companyId: input.companyId,
-      agentId: input.agentId,
-      runId: input.runId,
-      allowedModel,
-    });
 
     return {
       env: {
@@ -181,7 +253,8 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       secretValues: [token, state.apiKey],
       defaultModel: state.defaultModel,
       cleanup: async () => {
-        activeRunTokens.delete(token);
+        // Keep the signed token valid for warm OpenCode session reuse across
+        // consecutive turns; revocation happens on exhaustion, work gate, or migration.
         await keyStore.probeOpenRouterUsage(input.companyId, true);
       },
     };
@@ -583,6 +656,10 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
     prepareCloudTrialFastResponse,
     getFastResponseModel: keyStore.configuredFastResponseModel,
     proxyOpenRouterRequest,
-    clearTokens: () => activeRunTokens.clear(),
+    revokeCompanyTokens,
+    clearTokens: () => {
+      activeRunTokens.clear();
+      revokedCompanies.clear();
+    },
   };
 }
