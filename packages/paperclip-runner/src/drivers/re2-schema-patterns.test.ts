@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { taskDocumentKeySchema } from "../protocol-actions/task-document-key-schema.js";
-import { re2Incompatibility, re2PortableSchema } from "./re2-schema-patterns.js";
+import { compactToolDescription, re2Incompatibility, re2PortableSchema } from "./re2-schema-patterns.js";
 import { startRunnerToolBridge, type RunnerToolBridge } from "./runner-tool-bridge.js";
 
 const bridges: RunnerToolBridge[] = [];
@@ -143,8 +143,11 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   // Measure both inputSchema bytes and full tool declaration bytes (name + description + inputSchema).
   const totalSchemaBytes = listed.reduce((sum, tool) => sum + JSON.stringify(tool.inputSchema).length, 0);
   const totalDeclarationBytes = listed.reduce((sum, tool) => sum + JSON.stringify(tool).length, 0);
-  expect(totalSchemaBytes).toBeLessThan(35_000);
-  expect(totalDeclarationBytes).toBeLessThan(60_000);
+  expect(totalSchemaBytes).toBeLessThan(25_000);
+  expect(totalDeclarationBytes).toBeLessThan(35_000);
+  for (const tool of listed as Array<{ name: string; description?: string }>) {
+    expect((tool.description ?? "").length).toBeLessThanOrEqual(120);
+  }
 
   // Property names that match JSON Schema metadata keywords must never be stripped.
   const createTask = listed.find(tool => tool.name === "create_task");
@@ -157,10 +160,10 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   const block = listed.find(tool => tool.name === "paperclip_block");
   expect(finish).toBeDefined();
   expect(block).toBeDefined();
-  expect(JSON.stringify(finish!.inputSchema).length).toBeLessThan(3_500);
-  expect(JSON.stringify(block!.inputSchema).length).toBeLessThan(3_500);
+  expect(JSON.stringify(finish).length).toBeLessThan(3_000);
+  expect(JSON.stringify(block).length).toBeLessThan(3_000);
 
-  // Original full Ajv validation still enforces stripped keywords (additionalProperties: false and minimum: 1).
+  // Original full Ajv validation still enforces stripped keywords (additionalProperties: false, minimum: 1, and pattern).
   const rejectedExtraProp = await rpc(bridge, {
     id: 2,
     method: "tools/call",
@@ -174,43 +177,70 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
     params: { name: "get_task_history", arguments: { limit: 0 } },
   });
   expect(rejectedRange.result.isError).toBe(true);
+
+  const rejectedPattern = await rpc(bridge, {
+    id: 4,
+    method: "tools/call",
+    params: { name: "read_document", arguments: { key: "notes.md" } },
+  });
+  expect(rejectedPattern.result.isError).toBe(true);
 });
 
 it("preserves literal objects inside enum and const verbatim while still transforming properties named enum or const", async () => {
   const literalEnum = [{ title: "Deploy", description: "Run deploy", minimum: 1, additionalProperties: false }];
   const literalConst = { title: "Exact", description: "Exact value", pattern: "\\u212a" };
+  const schema = {
+    type: "object",
+    properties: {
+      choice: { enum: literalEnum, description: "Stripped schema description" },
+      fixed: { const: literalConst, title: "Stripped schema title" },
+      enum: { type: "string", pattern: "^\\u212a$", description: "Property literally named enum" },
+      const: { anyOf: [{ type: "string", format: "uuid", pattern: "^\\u212a$" }, { type: "null" }], title: "Property literally named const" },
+      nullableType: { type: ["string", "null"] },
+    },
+    required: ["choice", "fixed"],
+    additionalProperties: false,
+  };
+
+  // re2PortableSchema rewrites patterns inside properties named enum/const while leaving literal enum/const untouched.
+  const re2Only = re2PortableSchema(schema) as {
+    properties: Record<string, Record<string, unknown>>;
+  };
+  expect(re2Only.properties.choice.enum).toEqual(literalEnum);
+  expect(re2Only.properties.fixed.const).toEqual(literalConst);
+  expect(re2Only.properties.enum.pattern).toBe(String.raw`^\x{212a}$`);
+  expect((re2Only.properties.const.anyOf as Array<{ pattern?: string }>)[0]?.pattern).toBe(String.raw`^\x{212a}$`);
+
+  // compactToolSchemas strips metadata/format/pattern and collapses nullable unions while preserving literals.
   const bridge = await startRunnerToolBridge({
     preserveToolNames: true,
     schemaPatternDialect: "re2",
     compactToolSchemas: true,
     tools: [{
       name: "choose_action",
-      description: "Pick an action.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          choice: { enum: literalEnum, description: "Stripped schema description" },
-          fixed: { const: literalConst, title: "Stripped schema title" },
-          enum: { type: "string", pattern: "^\\u212a$", description: "Property literally named enum" },
-          const: { type: "string", pattern: "^\\u212a$", title: "Property literally named const" },
-        },
-        required: ["choice", "fixed"],
-        additionalProperties: false,
-      },
+      description: "Pick an action. This second sentence is intentionally very long so that description compaction trims it back to the first sentence.",
+      inputSchema: schema,
     }],
     handler: async () => ({ ok: true }),
   });
   bridges.push(bridge);
-  const listed = (await rpc(bridge, { id: 1, method: "tools/list" })).result.tools!;
+  const listed = (await rpc(bridge, { id: 1, method: "tools/list" })).result.tools! as Array<{
+    name: string;
+    description?: string;
+    inputSchema: Record<string, unknown>;
+  }>;
   const choose = listed.find(tool => tool.name === "choose_action");
+  expect(choose?.description).toBe("Pick an action.");
   expect(choose?.inputSchema).toEqual({
     type: "object",
     properties: {
       choice: { enum: literalEnum },
       fixed: { const: literalConst },
-      enum: { type: "string", pattern: String.raw`^\x{212a}$` },
-      const: { type: "string", pattern: String.raw`^\x{212a}$` },
+      enum: { type: "string" },
+      const: { type: "string" },
+      nullableType: { type: "string" },
     },
     required: ["choice", "fixed"],
   });
+  expect(compactToolDescription("A ".repeat(80), 40)).toBe(`${"A ".repeat(19)}A…`);
 });

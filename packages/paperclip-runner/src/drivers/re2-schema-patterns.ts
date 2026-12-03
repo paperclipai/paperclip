@@ -123,6 +123,8 @@ const COMPACT_DROPPED_SCHEMA_KEYWORDS = new Set([
   "$id",
   "examples",
   "default",
+  "format",
+  "pattern",
   "minLength",
   "maxLength",
   "minItems",
@@ -131,24 +133,56 @@ const COMPACT_DROPPED_SCHEMA_KEYWORDS = new Set([
   "maximum",
 ]);
 
+const DEFAULT_COMPACT_DESCRIPTION_MAX_LENGTH = 120;
+
+/**
+ * Compact a tool's top-level MCP description for clients with a tight total
+ * tool-declaration budget (e.g., Antigravity CLI, which counts full
+ * `functionDeclarations` including descriptions and silently drops large tools
+ * like `paperclip_finish` / `paperclip_block` when the server overflows).
+ */
+export function compactToolDescription(
+  description: string | undefined,
+  maxLength = DEFAULT_COMPACT_DESCRIPTION_MAX_LENGTH,
+): string | undefined {
+  if (description === undefined) return undefined;
+  const normalized = description.trim().replace(/\s+/g, " ");
+  if (normalized.length <= maxLength) return normalized;
+  const sentenceEnd = normalized.indexOf(". ");
+  if (sentenceEnd > 0 && sentenceEnd < maxLength) {
+    return normalized.slice(0, sentenceEnd + 1);
+  }
+  return `${normalized.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
+}
+
+function isNullOnlySchema(value: Json): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const entries = Object.entries(value as Record<string, Json>);
+  return entries.length === 1 && entries[0]?.[0] === "type" && entries[0]?.[1] === "null";
+}
+
 /**
  * Compact a JSON Schema for MCP clients with a tight total tool-declaration
  * byte budget (e.g., Antigravity CLI, which packs MCP tools smallest-first and
- * drops large schemas like `paperclip_finish` when the server exceeds ~40 KB).
- * Drops metadata/range keywords from schema nodes while preserving all property
- * names (including keys named `description` or `title`), literal `enum`/`const`
- * values, types, and `required` lists. Calls are still validated against the
- * original full schema.
+ * drops large tools like `paperclip_finish` when the server overflows).
+ * Drops metadata/format/pattern/range keywords and collapses nullable unions
+ * from schema nodes while preserving all property names (including keys named
+ * `description` or `title`), literal `enum`/`const` values, types, and
+ * `required` lists. Calls are still validated against the original full schema.
  */
 export function compactToolInputSchema(schema: Json): Json {
   if (Array.isArray(schema)) return schema.map(compactToolInputSchema);
   if (schema === null || typeof schema !== "object") return schema;
+  const record = schema as Record<string, Json>;
   const result: Record<string, Json> = {};
-  for (const [key, value] of Object.entries(schema as Record<string, Json>)) {
+  for (const [key, value] of Object.entries(record)) {
     if (COMPACT_DROPPED_SCHEMA_KEYWORDS.has(key)) continue;
     if (key === "additionalProperties" && value === false) continue;
     if (LITERAL_DATA_SCHEMA_KEYWORDS.has(key)) {
       result[key] = structuredClone(value);
+    } else if (key === "type" && Array.isArray(value)) {
+      const nonNull = value.filter(entry => entry !== "null");
+      result[key] = nonNull.length === 1 ? nonNull[0] : structuredClone(value);
     } else if ((key === "patternProperties" || SCHEMA_MAP_KEYWORDS.has(key)) && value !== null && typeof value === "object" && !Array.isArray(value)) {
       const entries: Record<string, Json> = {};
       for (const [propName, propSchema] of Object.entries(value as Record<string, Json>)) {
@@ -157,6 +191,15 @@ export function compactToolInputSchema(schema: Json): Json {
       result[key] = entries;
     } else {
       result[key] = compactToolInputSchema(value);
+    }
+  }
+  for (const unionKey of ["anyOf", "oneOf"] as const) {
+    const branches = result[unionKey];
+    if (Array.isArray(branches)) {
+      const nonNull = branches.filter(branch => !isNullOnlySchema(branch));
+      if (nonNull.length === 1 && nonNull.length < branches.length && Object.keys(result).length === 1) {
+        return nonNull[0];
+      }
     }
   }
   return result;
