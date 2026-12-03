@@ -247,7 +247,7 @@ describe("captureRunFailure", () => {
       { code: "remote_workspace_writer_pending" })));
     sentryModule.captureRunFailure(setupFailure(conflict("This workspace requires a supported remote execution environment.",
       { code: "remote_workspace_execution_required" })));
-    sentryModule.captureRunFailure(setupFailure(conflict("Workspace ownership changed.")));
+    sentryModule.captureRunFailure(setupFailure(conflict("The task workspace selection changed.")));
 
     const prefix = ["setup_failed", "paperclip_runner", "setup"];
     expect(captureException.mock.calls.map(([, context]) => context?.fingerprint)).toEqual([
