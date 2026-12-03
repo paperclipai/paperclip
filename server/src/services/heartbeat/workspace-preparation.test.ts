@@ -278,7 +278,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
       name: "ConfigurationIncompleteFailure",
       code: "configuration_incomplete",
       message: `This task's saved workspace is kept in remote workspace storage, which the environment "Agent Computer" cannot use. `
-        + "Only a Paperclip Runner agent in a sandbox or SSH environment can continue it.",
+        + "Only a Paperclip Runner agent in a sandbox environment, or a supported agent in an SSH environment, can continue it.",
       resultJson: {
         configurationIncomplete: {
           reason: "remote_workspace_environment_incompatible",

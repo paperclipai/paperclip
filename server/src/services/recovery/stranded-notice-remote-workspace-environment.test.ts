@@ -10,7 +10,7 @@ describe("remote workspace environment configuration notice", () => {
     expect(notice).toEqual({
       title: "Saved workspace needs a compatible environment",
       body: "The agent did not start because this task's saved workspace is kept in remote workspace storage, "
-        + "and the agent's environment cannot use it. Only a Paperclip Runner agent in a sandbox or SSH environment can continue this workspace.",
+        + "and the agent's environment cannot use it. Only a Paperclip Runner agent in a sandbox environment, or a supported agent in an SSH environment, can continue this workspace.",
       nextAction: "Assign the task to an agent whose environment can use this saved workspace, or change this agent's environment, then press Retry.",
       tone: "danger",
     });

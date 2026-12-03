@@ -283,15 +283,12 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   }
   const enrolledRemoteWorkspace = reusableExistingExecutionWorkspace ?? existingExecutionWorkspace;
   const enrolledRemoteAuthority = readRemoteWorkspaceAuthority(enrolledRemoteWorkspace?.metadata) !== null;
-  // A saved remote workspace is restored only by the executors that wrote it.
-  // Another environment (for example after the agent moved to a plugin
-  // computer) fails the same way on every retry until an owner acts.
   if (!controllerOnly && enrolledRemoteAuthority
     && !supportsRemoteWorkspaceExecution(agent.adapterType, selectedEnvironmentForConfig?.driver ?? null)) {
     const environmentId = selectedEnvironmentForConfig?.id ?? selectedEnvironmentId ?? null;
     throw new ConfigurationIncompleteFailure(
       `This task's saved workspace is kept in remote workspace storage, which the environment "${selectedEnvironmentForConfig?.name ?? "unknown"}" cannot use. `
-        + "Only a Paperclip Runner agent in a sandbox or SSH environment can continue it.",
+        + "Only a Paperclip Runner agent in a sandbox environment, or a supported agent in an SSH environment, can continue it.",
       {
         configurationIncomplete: {
           reason: REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE,

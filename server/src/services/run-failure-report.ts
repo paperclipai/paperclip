@@ -185,11 +185,7 @@ const WORKSPACE_STORAGE_ENVIRONMENT_REASONS: ReadonlySet<unknown> = new Set([
   PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE, REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE,
 ]);
 
-/**
- * The task's workspace storage (its source project's provider, or its saved
- * remote workspace) cannot serve the agent's environment, refused before
- * dispatch; the task notice names the owner action.
- */
+/** The source project's storage cannot serve the agent's environment, refused before dispatch; the task notice names the owner action. */
 function isWorkspaceStorageEnvironmentBlocker(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
   if (
     run.status !== "failed" || run.errorCode !== "configuration_incomplete" ||

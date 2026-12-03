@@ -99,7 +99,6 @@ export function supportsSshRemoteWorkspace(adapterType: string, environmentDrive
   return environmentDriver === "ssh" && adapterSupportsRemoteManagedEnvironments(adapterType);
 }
 
-/** Only these executors can restore, write, and save a workspace kept in remote storage. */
 export function supportsRemoteWorkspaceExecution(adapterType: string, environmentDriver: string | null | undefined) {
   return adapterType === "paperclip_runner" && environmentDriver === "sandbox"
     || supportsSshRemoteWorkspace(adapterType, environmentDriver);
