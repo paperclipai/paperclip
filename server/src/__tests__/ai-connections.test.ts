@@ -2083,14 +2083,17 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       const sweeper = satisfiedConnectionIntentService(db);
       for (let page = 0; page < 20; page++) if ((await sweeper.sweepPending()).scanned < 50) break;
     };
-    async function fleet(label: string, agentCount: number, options: { userId?: string } = {}) {
+    async function fleet(label: string, agentCount: number, options: { userId?: string; provider?: "anthropic" | "google" | "github" } = {}) {
+      const provider = options.provider ?? binding.provider;
+      const agentBinding = { ...binding, provider };
+      const adapterType = { anthropic: "claude_local", google: "gemini_local", github: "copilot_runtime" }[provider];
       const userId = options.userId ?? `repair-card-${label}-${randomUUID()}`;
       if (!options.userId) await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
       const agentIds = Array.from({ length: agentCount }, () => randomUUID());
-      for (const id of agentIds) await db.insert(agents).values({ id, companyId, name: `Repair ${label}`, adapterType: "claude_local", runtimeConfig: { aiConnection: binding } });
-      const account = await service.save(companyId, userId, { provider: "anthropic", method: "api_key", ownership: "personal", name: `Repair ${label}`, apiKey: "fixture", agentIds, allAgents: false }, `fixture-repair-${label}`);
+      for (const id of agentIds) await db.insert(agents).values({ id, companyId, name: `Repair ${label}`, adapterType, runtimeConfig: { aiConnection: agentBinding } });
+      const account = await service.save(companyId, userId, { provider, method: "api_key", ownership: "personal", name: `Repair ${label}`, apiKey: "fixture", agentIds, allAgents: false }, `fixture-repair-${label}`);
       const attribution = async (agentId: string) => {
-        const runtime = await prepareManagedAiRuntime(db, { companyId, agentId, responsibleUserId: userId, adapterType: "claude_local", binding, config: {} });
+        const runtime = await prepareManagedAiRuntime(db, { companyId, agentId, responsibleUserId: userId, adapterType, binding: agentBinding, config: {} });
         try { return { ...runtime.attribution, identity: runtime.identity }; } finally { await runtime.cleanup(); }
       };
       const failedRun = async (agentId: string, issueId: string, aiConnection: Record<string, unknown> | null) => {
@@ -2104,7 +2107,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
         await db.insert(issues).values({ id: issueId, companyId, title: `Repair ${label}`, status: "in_progress", assigneeAgentId: agentId });
         tasks.push({ agentId, issueId });
       }
-      const reconnect = () => service.save(companyId, userId, { provider: "anthropic", method: "api_key", ownership: "personal", name: `Repair ${label}`,
+      const reconnect = () => service.save(companyId, userId, { provider, method: "api_key", ownership: "personal", name: `Repair ${label}`,
         connectionId: account.connectionId, apiKey: "fixture", agentIds, allAgents: false }, `fixture-repair-${label}-reconnected-${randomUUID()}`);
       const cardsFor = async (issueIds: string[]) => (await db.select().from(issueThreadInteractions).where(and(
         eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.kind, "connection_intent"))))
@@ -2120,8 +2123,8 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       };
       return { userId, agentIds, account, attribution, failedRun, tasks, reconnect, cardsFor, deliverAll };
     }
-    async function latchedFleet(label: string, agentCount: number) {
-      const f = await fleet(label, agentCount);
+    async function latchedFleet(label: string, agentCount: number, provider?: "anthropic" | "google" | "github") {
+      const f = await fleet(label, agentCount, { provider });
       const identity = await f.attribution(f.agentIds[0]!);
       await f.failedRun(f.agentIds[0]!, randomUUID(), identity);
       for (const task of f.tasks) task.runId = await f.failedRun(task.agentId, task.issueId, identity);
@@ -2143,6 +2146,23 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       const again = f.tasks.find(task => task !== owner)!;
       expect((await connectionIntentService(db).requestForRunAuthFailure(again.runId!))?.interactionId).toBe(cards[0]!.id);
       expect(await f.cardsFor(f.tasks.map(task => task.issueId))).toHaveLength(1);
+    });
+
+    it.each([
+      { provider: "google", catalogSlug: "antigravity" },
+      { provider: "github", catalogSlug: "github-copilot" },
+    ] as const)("joins the existing $catalogSlug card when the next $provider failure names the raw provider", async ({ provider, catalogSlug }) => {
+      const f = await latchedFleet(`alias-${provider}`, 2, provider);
+      const [first, second] = f.tasks;
+      const opened = await connectionIntentService(db).requestForRunAuthFailure(first!.runId!);
+      expect(opened).toMatchObject({ state: "needs_user_action" });
+      const [card] = await f.cardsFor([first!.issueId]);
+      expect((card!.payload as { serviceSlug: string }).serviceSlug).toBe(catalogSlug);
+      const joined = await connectionIntentService(db).requestForRunAuthFailure(second!.runId!);
+      expect(joined?.interactionId).toBe(opened!.interactionId);
+      const cards = await f.cardsFor(f.tasks.map(task => task.issueId));
+      expect(cards.filter(item => item.status === "pending")).toHaveLength(1);
+      expect(((cards[0]!.payload as { linkedIssues?: Array<{ issueId: string }> }).linkedIssues ?? []).map(entry => entry.issueId)).toEqual([second!.issueId]);
     });
 
     it("wakes every linked task once after the person reconnects and completes the card", async () => {
