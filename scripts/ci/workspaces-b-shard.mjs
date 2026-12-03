@@ -17,6 +17,7 @@ export const WORKSPACES_B_PROJECT_DURATIONS_MS = Object.freeze({
   "@paperclipai/plugin-sdk": 6_000,
   "@paperclipai/adapter-opencode-local": 5_100,
   "@paperclipai/adapter-kimi-local": 5_000,
+  "@paperclipai/adapter-mcode-local": 1_500,
   "@paperclipai/adapter-openclaw-gateway": 4_100,
   "@paperclipai/adapter-cursor-local": 4_000,
   "@paperclipai/adapter-pi-local": 2_300,
