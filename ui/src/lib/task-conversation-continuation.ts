@@ -1,5 +1,16 @@
 import type { HeartbeatRun, Issue, IssueThreadInteraction } from "@paperclipai/shared";
 
+export function nativeConversationCandidateRunIds(
+  runs: ReadonlyArray<{ runId: string; agentId: string; createdAt: string }>,
+  assigneeAgentId: string | null,
+  resolvedAt: number,
+  deliveredRunId: string | null,
+): string[] {
+  const candidates = runs.filter(run => run.agentId === assigneeAgentId &&
+    Date.parse(run.createdAt) >= resolvedAt).slice(0, 10).map(run => run.runId);
+  return [...new Set(deliveredRunId ? [deliveredRunId, ...candidates] : candidates)];
+}
+
 export function nativeConversationContinuationStarted(
   run: HeartbeatRun,
   source: Issue,

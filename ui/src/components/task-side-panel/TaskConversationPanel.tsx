@@ -11,7 +11,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { Link } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import type { TaskConversationTarget } from "@/lib/task-conversation-target";
-import { nativeConversationContinuationStarted, nativeConversationIsWaiting } from "@/lib/task-conversation-continuation";
+import { nativeConversationCandidateRunIds, nativeConversationContinuationStarted, nativeConversationIsWaiting } from "@/lib/task-conversation-continuation";
 
 export function TaskConversationPanel({ issue, target, requestId, currentUserId, onResponse }: {
   issue: Issue;
@@ -68,11 +68,9 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
     event.details?.interactionId === response?.id);
   const deliveredRunId = typeof delivery?.details?.targetRunId === "string" ? delivery.details.targetRunId : null;
   const resolvedAt = response?.resolvedAt ? new Date(response.resolvedAt).getTime() : Number.NaN;
-  const runIds = useMemo(() => {
-    if (deliveredRunId) return [deliveredRunId];
-    return (relatedRuns.data ?? []).filter(run => run.agentId === source.assigneeAgentId &&
-      Date.parse(run.createdAt) >= resolvedAt).slice(0, 10).map(run => run.runId);
-  }, [deliveredRunId, relatedRuns.data, resolvedAt, source.assigneeAgentId]);
+  const runIds = useMemo(() => nativeConversationCandidateRunIds(
+    relatedRuns.data ?? [], source.assigneeAgentId, resolvedAt, deliveredRunId,
+  ), [deliveredRunId, relatedRuns.data, resolvedAt, source.assigneeAgentId]);
   const continuation = useQuery({
     queryKey: ["task-conversation", "continuation", id, response?.id, source.assigneeAgentId, runIds],
     enabled: checkContinuation && Boolean(liveIssue.data) && runIds.length > 0,

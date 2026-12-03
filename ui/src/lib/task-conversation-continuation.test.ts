@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
 import type { HeartbeatRun, Issue, IssueThreadInteraction } from "@paperclipai/shared";
 import {
+  nativeConversationCandidateRunIds,
   nativeConversationContinuationStarted,
   nativeConversationIsWaiting,
 } from "./task-conversation-continuation";
@@ -18,6 +19,16 @@ test("a queued input on an older process is not a continuation start", () => {
   expect(nativeConversationContinuationStarted({
     ...old, processStartedAt: answeredAt, contextSnapshot: { interactionId: card.id, interactionStatus: "answered" },
   }, source, card, null)).toBe(true);
+});
+
+test("a queued delivery receipt does not hide a later native continuation", () => {
+  const run = { ...old, id: "later", processStartedAt: answeredAt,
+    contextSnapshot: { interactionId: card.id, interactionStatus: "answered" } };
+  const summaries = [{ runId: run.id, agentId: run.agentId, createdAt: answeredAt.toISOString() }];
+  const ids = nativeConversationCandidateRunIds(summaries, source.assigneeAgentId, answeredAt.getTime(), old.id);
+  expect(ids).toEqual([old.id, run.id]);
+  expect(ids.map(id => nativeConversationContinuationStarted(id === old.id ? old : run, source, card, old.id)))
+    .toEqual([false, true]);
 });
 
 test("a run assigned to the previous member does not attest for the current member", () => {
