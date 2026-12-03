@@ -39,14 +39,15 @@ export const otherModelsTile: ModelSource = {
   icon: <Cpu className="size-5" />,
 };
 
-export function AccountProviderTiles({ source, mode, onOtherModels }: {
+export function AccountProviderTiles({ source, mode, disabled, onOtherModels }: {
   source: ModelSource;
   mode: ModelConnectionMode;
+  disabled?: boolean;
   onOtherModels: () => void;
 }) {
-  return <ModelSourceTiles label="Connect your model provider" sources={[source, otherModelsTile]}
+  return <fieldset disabled={disabled} className="min-w-0"><ModelSourceTiles label="Connect your model provider" sources={[source, otherModelsTile]}
     selectedId={source.id} mode={mode} collapsed={false} animateLayout={false}
-    onSelect={id => { if (id === otherModelsTile.id) onOtherModels(); }} />;
+    onSelect={id => { if (id === otherModelsTile.id) onOtherModels(); }} /></fieldset>;
 }
 
 const CREDENTIAL_TAG_LABEL: Record<ModelConnectionMode, string> = {

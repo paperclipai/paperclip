@@ -343,6 +343,7 @@ export function AgentProviderConnection({
   };
   return (
     <div className="min-w-0 max-w-full">
+      <fieldset disabled={busy} className="min-w-0">
       <ModelSourceTiles
         animateLayout={!wizardCard && !managedAccount?.providerDialog}
         label={advancedConnection ? "Connection type" : "Connect your model provider"}
@@ -368,6 +369,7 @@ export function AgentProviderConnection({
           else setOpened(true);
         }}
       />
+      </fieldset>
       {!advancedConnection && (!opened || managedAccount) && !managedAccount?.fixedMethod && (
         <div className="-ml-3 mt-1">
           <CredentialModeLink mode={method} onChange={switchMode} />
