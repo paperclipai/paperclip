@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "packageName": "@paperclipai/teams-catalog",
   "packageVersion": "0.1.0",
-  "generatedAt": "2026-12-03T01:45:07.564Z",
+  "generatedAt": "2026-12-03T02:00:05.401Z",
   "teams": [
     {
       "id": "paperclipai:bundled:company-defaults:core-exec-team",
@@ -635,6 +635,12 @@
           "sha256": "3cb66ba30ade6105148d1f35a7d2eb96c61cb793860dbb7e007843a8aadb18cf"
         },
         {
+          "path": ".paperclip.yaml",
+          "kind": "extension",
+          "sizeBytes": 391,
+          "sha256": "ae1d5892799ffeaaf3edeeabb030ae722533d41d8f39d7dbd33b1b506fd4bd29"
+        },
+        {
           "path": "agents/factory-lead/AGENTS.md",
           "kind": "agent",
           "sizeBytes": 540,
@@ -685,8 +691,8 @@
         {
           "path": "skills/flutter-app-scaffold/SKILL.md",
           "kind": "skill",
-          "sizeBytes": 2350,
-          "sha256": "3618ecdd0475054799bc91d662cb11ce67966cd6a366237a84fa9af57abcaa5f"
+          "sizeBytes": 2451,
+          "sha256": "cacf4bec3da77deb46ba3272faea05ce5f8c1fdf138bab7e9e760477c52503a6"
         },
         {
           "path": "skills/monetization-guardrails/SKILL.md",
@@ -707,9 +713,9 @@
           "sha256": "de485d8527a8d122fa8976c71d159c03b83a3357f13ad98354389d78b4a15b2f"
         }
       ],
-      "trustLevel": "markdown_only",
+      "trustLevel": "assets",
       "compatibility": "compatible",
-      "contentHash": "sha256:2e207c0dbf8c8569f146bd47e55d13f27e16fccf5ec0258d826c64c4649390fc"
+      "contentHash": "sha256:35d44eab749e950ae6f5b7678f1eaac058e8742f3f28644bd7a25f784eb98b24"
     }
   ]
 }

@@ -1,0 +1,16 @@
+schema: paperclip/v1
+routines:
+  daily-trend-scout:
+    triggers:
+      - kind: schedule
+        label: Daily trend scout
+        enabled: true
+        cronExpression: "0 13 * * *"
+        timezone: "UTC"
+  weekly-portfolio-review:
+    triggers:
+      - kind: schedule
+        label: Weekly portfolio review
+        enabled: true
+        cronExpression: "0 14 * * 1"
+        timezone: "UTC"

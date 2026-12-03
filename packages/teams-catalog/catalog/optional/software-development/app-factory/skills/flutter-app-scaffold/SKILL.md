@@ -14,7 +14,7 @@ Use this skill to implement one app per task from its build brief.
 
 ## Project layout
 
-Create one repository per app with a `app.yaml` manifest at the root that records the brief parameters: app name, working title, bundle identifiers, theme colors, screen list, subscription products, and ad unit plan. Generate the app from the factory base template, not from scratch, so every app shares the same structure:
+Create one repository per app with a `app.yaml` manifest at the root that records the brief parameters: app name, working title, bundle identifiers, theme colors, screen list, subscription products, and ad unit plan. If the app owner has supplied a factory base template, generate the app from it. If no template exists yet, create the initial scaffold yourself with the layout below, so every app shares the same structure:
 
 - `lib/core/` for theme, routing, and configuration loaded from the manifest.
 - `lib/features/<screen>/` for each screen in the brief.
