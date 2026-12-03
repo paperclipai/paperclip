@@ -754,4 +754,109 @@ describeEmbeddedPostgres("resolveActorSourceTrustForIssue", () => {
 
     expect(result.document.sourceTrust).toBeNull();
   });
+
+  it("allows a user to restore an agent-written revision even after the original author's trust boundary changes", async () => {
+    const company = await createCompany();
+    const [project] = await db
+      .insert(projects)
+      .values({ companyId: company.id, name: "Restore Policy Project", status: "in_progress" })
+      .returning();
+    const agent = await createAgent(company.id, {
+      trustPreset: LOW_TRUST_REVIEW_PRESET,
+      authorizationPolicy: {
+        trustPreset: LOW_TRUST_REVIEW_PRESET,
+        trustBoundary: {
+          mode: LOW_TRUST_REVIEW_PRESET,
+          companyId: company.id,
+          projectIds: [project!.id],
+        },
+      },
+    });
+    const [issue] = await db
+      .insert(issues)
+      .values({
+        companyId: company.id,
+        projectId: project!.id,
+        title: "Restore after boundary change",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: agent.id,
+      })
+      .returning();
+    const [run] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId: company.id,
+        agentId: agent.id,
+        status: "running",
+        nativeIssueId: issue!.id,
+        contextSnapshot: {
+          issueId: issue!.id,
+          executionPolicy: {
+            trustPreset: LOW_TRUST_REVIEW_PRESET,
+            authorizationPolicy: {
+              trustPreset: LOW_TRUST_REVIEW_PRESET,
+              trustBoundary: {
+                mode: LOW_TRUST_REVIEW_PRESET,
+                companyId: company.id,
+                projectIds: [project!.id],
+              },
+            },
+          },
+        },
+      })
+      .returning();
+
+    const rev1 = await documentService(db).upsertIssueDocument({
+      issueId: issue!.id,
+      key: "report",
+      title: "Initial Report",
+      format: "markdown",
+      body: "Original low-trust body",
+      createdByAgentId: agent.id,
+      createdByRunId: run!.id,
+    });
+    await documentService(db).upsertIssueDocument({
+      issueId: issue!.id,
+      key: "report",
+      title: "Updated Report",
+      format: "markdown",
+      body: "User sanitized body",
+      baseRevisionId: rev1.document.latestRevisionId,
+      createdByUserId: "board-user",
+    });
+
+    // Mutate the original author's trust boundary so it conflicts with the saved run policy.
+    await db
+      .update(agents)
+      .set({
+        permissions: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          authorizationPolicy: {
+            trustPreset: LOW_TRUST_REVIEW_PRESET,
+            trustBoundary: {
+              mode: LOW_TRUST_REVIEW_PRESET,
+              companyId: randomUUID(),
+              projectIds: [randomUUID()],
+            },
+          },
+        },
+      })
+      .where(eq(agents.id, agent.id));
+
+    const restored = await documentService(db).restoreIssueDocumentRevision({
+      issueId: issue!.id,
+      key: "report",
+      revisionId: rev1.document.latestRevisionId,
+      createdByUserId: "board-user",
+    });
+
+    expect(restored.document.body).toBe("Original low-trust body");
+    expect(restored.document.sourceTrust).toMatchObject({
+      preset: LOW_TRUST_REVIEW_PRESET,
+      disposition: "quarantined",
+      sourceIssueId: issue!.id,
+      sourceAgentId: agent.id,
+    });
+  });
 });

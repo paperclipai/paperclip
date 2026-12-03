@@ -6,12 +6,12 @@ import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { documentRevisions, documents, heartbeatRuns, issueDocuments, issues } from "@paperclipai/db";
 import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, isUuidLike, issueDocumentKeySchema } from "@paperclipai/shared";
-import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
+import { HttpError, conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import type { ImportIssueDocumentRow } from "./import-write-types.js";
 import { emitPlanCreatedAfterCommit } from "./product-telemetry.js";
-import { resolveActorSourceTrustForIssue } from "./source-trust.js";
+import { buildLowTrustSourceTrust, resolveActorSourceTrustForIssue } from "./source-trust.js";
 
 // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
 export const ISSUE_DOCUMENT_BATCH_MAX_BYTES = 8 * 1024 * 1024;
@@ -798,19 +798,33 @@ export function documentService(db: Db) {
         const originalRevisionRunId = revision.createdByAgentId
           ? await resolveDocumentCreatedByRunId(tx, existing.companyId, revision.createdByRunId)
           : null;
-        const restoredRevisionSourceTrust =
-          !actorSourceTrust && revision.createdByAgentId
-            ? await resolveActorSourceTrustForIssue({
-                db: tx as unknown as Db,
-                issue,
-                actor: {
-                  actorType: "agent",
-                  actorId: revision.createdByAgentId,
-                  agentId: revision.createdByAgentId,
-                  runId: revision.createdByRunId ?? null,
-                },
-              })
-            : null;
+        let restoredRevisionSourceTrust: typeof documents.$inferInsert.sourceTrust = null;
+        if (!actorSourceTrust && revision.createdByAgentId) {
+          try {
+            restoredRevisionSourceTrust = await resolveActorSourceTrustForIssue({
+              db: tx as unknown as Db,
+              issue,
+              actor: {
+                actorType: "agent",
+                actorId: revision.createdByAgentId,
+                agentId: revision.createdByAgentId,
+                runId: revision.createdByRunId ?? null,
+              },
+            });
+          } catch (error) {
+            // If the original revision author's policy changed and now conflicts (403),
+            // do not block the restore — fail closed by treating the restored content as quarantined.
+            if (error instanceof HttpError && error.status === 403) {
+              restoredRevisionSourceTrust = buildLowTrustSourceTrust({
+                issueId: issue.id,
+                runId: originalRevisionRunId,
+                agentId: revision.createdByAgentId,
+              });
+            } else {
+              throw error;
+            }
+          }
+        }
         const resolvedSourceTrust = actorSourceTrust ?? restoredRevisionSourceTrust ?? null;
         const preserveQuarantinedRevisionProvenance = Boolean(!actorSourceTrust && restoredRevisionSourceTrust);
 
