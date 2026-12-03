@@ -1206,7 +1206,7 @@ function describeIssueUpdate(
   } else if (details.assignment === "unassigned" || details.assigneeAgentId === null || details.assigneeUserId === null) {
     changes.push("unassigned the task");
   }
-  if (details.titleChanged === true || typeof details.title === "string") changes.push("changed the title");
+  // Title edits are routine (often automatic agent titling), so they never toast on their own.
   if (details.descriptionChanged === true || typeof details.description === "string") changes.push("changed the description");
   return changes.length > 0 ? changes.join(", ") : null;
 }

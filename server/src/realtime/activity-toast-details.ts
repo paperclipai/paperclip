@@ -36,7 +36,7 @@ export function activityToastDetails(action: unknown, value: unknown): Record<st
     const assigned = ["assigneeAgentId", "assigneeUserId"].some(key => typeof next(key) === "string");
     result.assignment = assigned ? "reassigned" : "unassigned";
   }
-  if (changed("title")) result.titleChanged = true;
+  // Title edits are routine (often automatic agent titling), so they are never announced.
   if (changed("description")) result.descriptionChanged = true;
   return result;
 }
