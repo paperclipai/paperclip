@@ -46,6 +46,7 @@ import {
   Search,
   UserRound,
   UsersRound,
+  X,
 } from "lucide-react";
 import type {
   AppDefinition,
@@ -93,9 +94,9 @@ import { toolsApi } from "@/api/tools";
 import { agentsApi } from "@/api/agents";
 import { appCopyFor, credentialFieldLabel } from "@/lib/app-gallery-copy";
 import { JsonSchemaForm, validateJsonSchemaForm, type JsonSchemaNode } from "@/components/JsonSchemaForm";
-import { credentialAccessBadges } from "./credential-access-badges";
-import { Avatar, AvatarFallback, AvatarGroup, AvatarGroupCount } from "@/components/ui/avatar";
-import { AgentMultiSelect, type AgentMultiSelectOption } from "@/components/AgentMultiSelect";
+import { partitionCredentialAgents } from "./credential-access-badges";
+import { AgentIdentityChipContent, agentIdentityChipClass } from "@/components/agents/AgentIdentityChip";
+import { AgentMultiSelect, AgentSelect, type AgentMultiSelectOption } from "@/components/AgentMultiSelect";
 import { describeError, errorStatus } from "@/api/errors";
 import { InlineBanner } from "@/components/InlineBanner";
 import { useQueryView } from "@/components/QueryView";
@@ -4687,10 +4688,11 @@ export function ConnectionAccessDefaults({
   const [open, setOpen] = useState(false);
   const expanded = open || forceOpen;
   const { installChoice, installAgentIds } = accessProps;
-  const { visible, remaining } = useMemo(
-    () => credentialAccessBadges(flat ? agents ?? [] : [], installAgentIds, installChoice === "all"),
+  const { selected, available } = useMemo(
+    () => partitionCredentialAgents(flat && installChoice === "specific" ? agents ?? [] : [], installAgentIds),
     [flat, agents, installAgentIds, installChoice],
   );
+  const editable = !disabled && !accessProps.lockedAgentId && !accessProps.preserveAgentAccess && accessProps.grantKind !== "agent";
   const ownerLabel = accessProps.grantKind === "organization" ? "Organization" : "You";
 
   return (
@@ -4698,21 +4700,24 @@ export function ConnectionAccessDefaults({
       <div className={cn("flex flex-wrap justify-between gap-x-3 gap-y-1", flat ? "items-center" : "items-baseline")}>
         <div className="grid gap-2">
           <p className={cn("text-muted-foreground", flat ? "text-xs" : "text-sm")}>{sentence}</p>
-          {flat && <AvatarGroup aria-label="Credential access">
-            <Avatar title={ownerLabel} aria-label={ownerLabel} role="img">
-              <AvatarFallback className="bg-linear-to-b from-accent to-secondary text-foreground">
-                {accessProps.grantKind === "organization" ? <UsersRound className="size-4" /> : <UserRound className="size-4" />}
-              </AvatarFallback>
-            </Avatar>
-            {visible.map((agent, index) => (
-              <Avatar key={agent.id} title={agent.name} aria-label={agent.name} role="img">
-                <AvatarFallback className={cn("bg-linear-to-b from-background/60 text-foreground", [
-                  "bg-(--status-task-icon-done)/50", "bg-(--status-task-icon-todo)/50", "bg-(--status-task-icon-in_review)/50", "bg-(--status-task-icon-in_progress)/50",
-                ][index])}>{Array.from(agent.name.trim())[0]?.toLocaleUpperCase()}</AvatarFallback>
-              </Avatar>
-            ))}
-            {remaining > 0 && <AvatarGroupCount aria-label={`${remaining} more agents`}>+{remaining}</AvatarGroupCount>}
-          </AvatarGroup>}
+          {flat && <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Credential access">
+            <span className={agentIdentityChipClass}>
+              {accessProps.grantKind === "organization" ? <UsersRound className="size-4" /> : <UserRound className="size-4" />}
+              {ownerLabel}
+            </span>
+            {installChoice === "all" && <span className={agentIdentityChipClass}><Bot className="size-4" />Any agent</span>}
+            {selected.map(agent => <span key={agent.id} className={agentIdentityChipClass}>
+              <AgentIdentityChipContent agent={agent} />
+              {editable && <button type="button" aria-label={`Remove ${agent.name}`} className="shrink-0 rounded-sm p-0.5 text-muted-foreground hover:text-foreground" onClick={() => {
+                const next = new Set(installAgentIds);
+                next.delete(agent.id);
+                accessProps.setInstallAgentIds(next);
+              }}><X className="size-3" /></button>}
+            </span>)}
+            {editable && installChoice === "specific" && <AgentSelect addChip agents={available} value="" disabled={!available.length}
+              triggerClassName="size-7 justify-center rounded-md border-dashed bg-transparent p-0 text-muted-foreground"
+              onChange={id => accessProps.setInstallAgentIds(new Set(installAgentIds).add(id))} />}
+          </div>}
         </div>
         <CollapsibleTrigger asChild><Button
           type="button"
