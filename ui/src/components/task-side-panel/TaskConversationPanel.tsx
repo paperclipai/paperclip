@@ -4,10 +4,11 @@ import type { Issue, IssueComment } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { activityApi } from "@/api/activity";
 import { ApiError } from "@/api/client";
+import { describeError } from "@/api/errors";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { TaskChatThread } from "@/components/TaskChatThread";
-import { FileViewerProvider, type FileViewerUrlState } from "@/context/FileViewerContext";
+import { FileViewerProvider, type FileViewerUrlState, type FileViewerFolderState } from "@/context/FileViewerContext";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection, useTaskRunLiveUpdates } from "@/context/LiveUpdatesProvider";
 import { useConversationHistoryPages } from "@/hooks/useConversationHistoryPages";
 import { fetchRecentIssueRunWindow, recentIssueRunWindowQueryKey } from "@/lib/issue-chat-history-queries";
@@ -22,13 +23,14 @@ import { nativeConversationCandidateRunIds, nativeConversationContinuationStarte
 
 const EMPTY_COMMENTS: IssueComment[] = [];
 
-export function TaskConversationPanel({ issue, target, requestId, currentUserId, onResponse, onOpenFile }: {
+export function TaskConversationPanel({ issue, target, requestId, currentUserId, onResponse, onOpenFile, onOpenFolder }: {
   issue: Issue;
   target?: TaskConversationTarget;
   requestId?: number;
   currentUserId: string | null;
   onResponse?: () => void;
   onOpenFile?: (file: FileViewerUrlState) => void;
+  onOpenFolder?: (folder: FileViewerFolderState) => void;
 }) {
   const { id, companyId } = issue;
   const { companies } = useCompany();
@@ -59,6 +61,7 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
     [visibleComments, linkedComment.data],
   );
   const hasEarlier = earlier.data ? earlier.hasNextPage : comments.data?.hasMore;
+  const historyError = earlier.error ? describeError(earlier.error, { action: "load earlier messages" }) : null;
   const interactions = useQuery({
     queryKey: queryKeys.issues.interactions(id),
     queryFn: () => issuesApi.listInteractions(id),
@@ -194,7 +197,7 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
         </p>
       ) : (
         <div ref={container} className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <FileViewerProvider issueId={id} enabled={Boolean(onOpenFile)} taskPath={sourceHref} onOpenFile={onOpenFile}>
+          <FileViewerProvider issueId={id} enabled={Boolean(onOpenFile)} taskPath={sourceHref} onOpenFile={onOpenFile} onOpenFolder={onOpenFolder}>
             <TaskChatThread
               issueId={id}
               companyId={companyId}
@@ -208,11 +211,14 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
               liveRuns={liveRuns.data}
               activeRun={resolveIssueActiveRun(source, activeRun.data ?? null, liveRuns.data)}
               onRefreshLatestComments={() => { void comments.refetch(); }}
-              threadHeader={hasEarlier ? (
-                <button type="button" className="mx-auto block rounded px-3 py-2 text-sm hover:underline"
-                  disabled={earlier.isFetching} onClick={() => { void earlier.load(); }}>
-                  {earlier.isFetching ? "Loading earlier messages…" : "Load earlier messages"}
-                </button>
+              threadHeader={hasEarlier || historyError ? (
+                <div className="text-center text-sm">
+                  {historyError && <p role="alert" className="text-destructive">{historyError.title}. {historyError.body}</p>}
+                  <button type="button" className="rounded px-3 py-2 hover:underline" disabled={earlier.isFetching}
+                    onClick={() => { void (historyError && !earlier.isFetchNextPageError ? earlier.refetch() : earlier.load()); }}>
+                    {earlier.isFetching ? "Loading earlier messages…" : historyError ? "Retry earlier messages" : "Load earlier messages"}
+                  </button>
+                </div>
               ) : undefined}
               interactions={interactions.data ?? []}
               openInteraction={target?.interactionId && requestId !== undefined ? { id: target.interactionId, requestId } : undefined}

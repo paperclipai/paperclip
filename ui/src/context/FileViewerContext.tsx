@@ -136,6 +136,8 @@ export interface FileViewerBrowseState {
   workspaceId: string | null;
 }
 
+export type FileViewerFolderState = FileViewerBrowseState & { workspace: WorkspaceFileSelector };
+
 export function readBrowseStateFromSearch(search: string): FileViewerBrowseState | null {
   const params = new URLSearchParams(search);
   if (params.get("browse") !== "1") return null;
@@ -206,14 +208,15 @@ interface FileViewerProviderProps {
   enabled?: boolean;
   taskPath?: string;
   onOpenFile?: (file: FileViewerUrlState) => void;
+  onOpenFolder?: (folder: FileViewerFolderState) => void;
 }
 
-export function FileViewerProvider({ issueId, children, enabled = true, taskPath, onOpenFile }: FileViewerProviderProps) {
-  if (!enabled) return <>{children}</>;
-  return <EnabledFileViewerProvider issueId={issueId} taskPath={taskPath} onOpenFile={onOpenFile}>{children}</EnabledFileViewerProvider>;
+export function FileViewerProvider({ enabled = true, ...props }: FileViewerProviderProps) {
+  if (!enabled) return <>{props.children}</>;
+  return <EnabledFileViewerProvider {...props} />;
 }
 
-function EnabledFileViewerProvider({ issueId, children, taskPath, onOpenFile }: Omit<FileViewerProviderProps, "enabled">) {
+function EnabledFileViewerProvider({ issueId, children, taskPath, onOpenFile, onOpenFolder }: Omit<FileViewerProviderProps, "enabled">) {
   const location = useLocation();
   const navigate = useNavigate();
   const search = taskPath ? "" : location.search;
@@ -298,14 +301,15 @@ function EnabledFileViewerProvider({ issueId, children, taskPath, onOpenFile }: 
 
   const openFolder = useCallback<FileViewerContextValue["openFolder"]>(
     (ref) => {
-      const nextSearch = writeFolderViewerStateToSearch(search, {
-        path: ref.path,
-        projectId: ref.projectId ?? null,
-        workspaceId: ref.workspaceId ?? null,
-      });
-      navigateSearch(nextSearch);
+      const projectId = ref.projectId ?? null;
+      const workspaceId = ref.workspaceId ?? null;
+      if (onOpenFolder) {
+        onOpenFolder({ q: null, folderPath: ref.path, projectId, workspaceId, workspace: ref.workspace ?? "auto" });
+        return;
+      }
+      navigateSearch(writeFolderViewerStateToSearch(search, { path: ref.path, projectId, workspaceId }));
     },
-    [search, navigateSearch],
+    [search, navigateSearch, onOpenFolder],
   );
 
   const backToFiles = useCallback(() => {

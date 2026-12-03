@@ -1,3 +1,6 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test, type APIResponse } from "@playwright/test";
 
 async function read(response: APIResponse) {
@@ -173,12 +176,70 @@ test("the side conversation loads bounded history and opens files for the source
   expect(sourceRequested("recent-comments") || sourceRequested("chat-bootstrap")).toBe(true);
   expect(sourceRequested("comments")).toBe(false);
 
+  const historyRoute = new RegExp(`/api/issues/${source.id}/comments\\?`);
+  await page.route(historyRoute, route => route.fulfill({
+    status: 409,
+    json: { error: "Earlier messages are temporarily unavailable." },
+  }));
   await side.getByRole("button", { name: "Load earlier messages" }).click();
+  const historyAlert = side.getByRole("alert").filter({ hasText: "Earlier messages are temporarily unavailable." });
+  await expect(historyAlert).toBeVisible();
+  await expect(file).toBeVisible();
+  await page.unroute(historyRoute);
+  await side.getByRole("button", { name: "Retry earlier messages" }).click();
   await expect(side.getByText("Historical entry 1", { exact: true })).toBeAttached();
+  await expect(historyAlert).toHaveCount(0);
   const resolve = page.waitForResponse(response => new URL(response.url()).pathname.endsWith("/file-resources/resolve"));
   await file.click();
   expect(new URL((await resolve).url()).pathname).toBe(`/api/issues/${source.id}/file-resources/resolve`);
   await expect(page).toHaveURL(new RegExp(`${mainPath}$`));
+});
+
+test("a related folder and its files stay in the sidebar and use the source workspace", async ({ page, request }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const company = await read(await request.post("/api/companies", { data: { name: "Related folder scope" } }));
+  const directory = await mkdtemp(join(tmpdir(), "related-workspace-"));
+  try {
+    await mkdir(join(directory, "notes"));
+    await writeFile(join(directory, "notes", "readme.md"), "# Source workspace content");
+    const project = await read(await request.post(`/api/companies/${company.id}/projects`, { data: {
+      name: "Related project",
+      workspace: { name: "Related workspace", sourceType: "non_git_path", cwd: directory, isPrimary: true },
+    } }));
+    const create = (title: string, projectId?: string) =>
+      request.post(`/api/companies/${company.id}/issues`, { data: { title, projectId } }).then(read);
+    const main = await create("Main task");
+    const source = await create("Related task", project.id);
+    const mainPath = `/${company.issuePrefix}/issues/${main.identifier}`;
+    const sourcePath = `/${company.issuePrefix}/issues/${source.identifier}`;
+    const post = (id: string, body: string) => request.post(`/api/issues/${id}/comments`, { data: { body } }).then(read);
+    await post(main.id, `[Open related task](${sourcePath})`);
+    await post(source.id, "[Browse notes](workspace-file:?path=notes&kind=directory&workspace=project)");
+    const settings = await read(await request.get("/api/instance/settings/experimental"));
+    await page.route("**/api/instance/settings/experimental", route =>
+      route.fulfill({ json: { ...settings, enableExperimentalFileViewer: true } }));
+    await page.goto(mainPath);
+    await page.locator(`a[href$="/issues/${source.identifier}"]`).filter({ hasText: "Open related task" }).first().click({ timeout: 10_000 });
+    const side = page.getByRole("region", { name: `Conversation ${source.identifier}` });
+    const listing = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname.endsWith("/file-resources/list") && url.searchParams.get("path") === "notes";
+    });
+    await side.getByRole("button", { name: "Open notes in the workspace browser" }).click();
+    const response = await listing;
+    expect(new URL(response.url()).pathname).toBe(`/api/issues/${source.id}/file-resources/list`);
+    expect(new URL(response.url()).searchParams.get("workspace")).toBe("project");
+    expect(response.ok()).toBe(true);
+    await expect(page).toHaveURL(new RegExp(`${mainPath}$`));
+    await page.getByText("readme.md", { exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Source workspace content", exact: true })).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`${mainPath}$`));
+    await page.locator(`[id="side-panel-tab-files:${source.id}"]`).click();
+    await expect(page.getByText("readme.md", { exact: true }).last()).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`${mainPath}$`));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("skipping an item review records the outcome on the related task", async ({ page, request }) => {

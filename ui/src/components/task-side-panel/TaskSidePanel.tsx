@@ -75,6 +75,7 @@ import {
   writeBrowseStateToSearch,
   writeFileViewerStateToSearch,
   type FileViewerBrowseState,
+  type FileViewerFolderState,
   type FileViewerUrlState,
 } from "@/context/FileViewerContext";
 import { useIssueDocuments } from "@/hooks/useIssueDocuments";
@@ -92,6 +93,7 @@ import {
   taskPanelAttachmentTab,
   taskPanelDocumentTab,
   taskPanelFilesTab,
+  type TaskPanelFileSource,
   taskPanelPropertiesTab,
   taskPanelSkillTab,
   taskPanelSubtasksTab,
@@ -409,7 +411,7 @@ function TaskSidePanelForScope({
   const persist = useCallback((state: SidePanelTabsState<TaskSidePanelTabPayload>) => {
     if (conversationSession) conversationSession.current = { scope, state, conversations };
     const tabs = state.tabs.filter(({ payload }) => payload.kind !== "issue-conversation" &&
-      !(payload.kind === "workspace-file" && payload.sourceIssueId));
+      !((payload.kind === "workspace-file" || payload.kind === "files-browser") && payload.source));
     writeTaskSidePanelState(accountScope, issue.companyId, issue.id, {
       state: { tabs, activeTabId: tabs.some(tab => tab.id === state.activeTabId) ? state.activeTabId : null },
       launcherOpen,
@@ -644,9 +646,9 @@ function TaskSidePanelForScope({
     controller.selectTab(tabId);
     const tab = controller.tabs.find((candidate) => candidate.id === tabId);
     if (!tab) return;
-    if (tab.payload.kind === "workspace-file" && !tab.payload.sourceIssueId) {
+    if (tab.payload.kind === "workspace-file" && !tab.payload.source) {
       viewer.open(tab.payload);
-    } else if (tab.payload.kind === "files-browser") {
+    } else if (tab.payload.kind === "files-browser" && !tab.payload.source) {
       viewer.openBrowse({ q: tab.payload.query ?? undefined });
     } else if (viewer.state || viewer.browse) {
       viewer.close();
@@ -681,7 +683,7 @@ function TaskSidePanelForScope({
       });
     }
     controller.closeTab(tabId);
-    if (tabId === controller.activeTabId && (tab?.payload.kind === "workspace-file" || tab?.payload.kind === "files-browser")) {
+    if (tabId === controller.activeTabId && (tab?.payload.kind === "workspace-file" || tab?.payload.kind === "files-browser") && !tab.payload.source) {
       viewer.close();
     }
   }
@@ -711,9 +713,17 @@ function TaskSidePanelForScope({
     }, { fromBrowse: true });
   }
 
-  function openConversationFile(sourceIssueId: string, file: FileViewerUrlState) {
+  function openConversationFile({ id, companyId }: TaskPanelFileSource, file: Parameters<typeof taskPanelWorkspaceFileTab>[0]) {
     markInteracted();
-    controller.openTab(taskPanelWorkspaceFileTab({ ...file, sourceIssueId }));
+    controller.openTab(taskPanelWorkspaceFileTab({ ...file, source: { id, companyId } }));
+    if (viewer.state || viewer.browse) viewer.close();
+  }
+
+  function openConversationFolder({ id, companyId }: TaskPanelFileSource, folder: FileViewerFolderState) {
+    markInteracted();
+    const tab = taskPanelFilesTab(folder, { id, companyId });
+    controller.openTab(tab);
+    controller.updateTab(tab.id, { payload: tab.payload });
     if (viewer.state || viewer.browse) viewer.close();
   }
 
@@ -902,7 +912,8 @@ function TaskSidePanelForScope({
         requestId={conversation.requestId}
         currentUserId={conversationUserId}
         onResponse={onConversationResponse}
-        onOpenFile={fileTabsEnabled ? file => openConversationFile(conversation.issue.id, file) : undefined}
+        onOpenFile={fileTabsEnabled ? file => openConversationFile(conversation.issue, file) : undefined}
+        onOpenFolder={fileTabsEnabled ? folder => openConversationFolder(conversation.issue, folder) : undefined}
       />
     ) : null;
   } else if (activeTab.payload.kind === "plugin-panel") {
@@ -985,23 +996,27 @@ function TaskSidePanelForScope({
   } else if (activeTab.payload.kind === "skill") {
     content = <TaskSkillPanel companyId={issue.companyId} skillId={activeTab.payload.skillId} />;
   } else if (activeTab.payload.kind === "files-browser") {
+    const { payload } = activeTab;
+    const { source } = payload;
     content = (
       <WorkspaceFileBrowser
-        issueId={issue.id}
-        companyId={issue.companyId}
-        onOpen={openWorkspaceFile}
+        key={activeTab.id}
+        issueId={source?.id ?? issue.id}
+        companyId={source?.companyId ?? issue.companyId}
+        onOpen={source ? file => openConversationFile(source, file) : openWorkspaceFile}
         onBrowseStateChange={(next) => {
           controller.updateTab(activeTab.id, {
             payload: {
-              kind: "files-browser",
+              ...payload,
               query: next.q,
               folderPath: next.folderPath,
               projectId: next.projectId,
               workspaceId: next.workspaceId,
             },
           });
-          viewer.updateBrowseState(next);
+          if (!source) viewer.updateBrowseState(next);
         }}
+        initialWorkspace={payload.workspace}
         initialQuery={activeTab.payload.query}
         initialFolderPath={activeTab.payload.folderPath}
         initialProjectId={activeTab.payload.projectId}
@@ -1012,22 +1027,27 @@ function TaskSidePanelForScope({
     );
   } else {
     const filePayload = activeTab.payload;
-    const sourceIssueId = filePayload.sourceIssueId;
+    const { source } = filePayload;
     const filePanel = (
       <TaskWorkspaceFilePanel
-        issueId={sourceIssueId ?? issue.id}
+        issueId={source?.id ?? issue.id}
         payload={filePayload}
         onFallbackToProject={filePayload.workspace !== "project" && !filePayload.projectId && !filePayload.workspaceId
           ? () => {
             const projectFile = { ...filePayload, workspace: "project" } as const;
-            if (sourceIssueId) openConversationFile(sourceIssueId, projectFile);
+            if (source) openConversationFile(source, projectFile);
             else openWorkspaceFile(projectFile);
           }
           : undefined}
       />
     );
-    content = sourceIssueId ? (
-      <FileViewerProvider issueId={sourceIssueId} taskPath={`/issues/${encodeURIComponent(sourceIssueId)}`} onOpenFile={file => openConversationFile(sourceIssueId, file)}>
+    content = source ? (
+      <FileViewerProvider
+        issueId={source.id}
+        taskPath={`/issues/${encodeURIComponent(source.id)}`}
+        onOpenFile={file => openConversationFile(source, file)}
+        onOpenFolder={folder => openConversationFolder(source, folder)}
+      >
         {filePanel}
       </FileViewerProvider>
     ) : filePanel;

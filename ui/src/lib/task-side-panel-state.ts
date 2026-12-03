@@ -1,4 +1,5 @@
 import type { WorkspaceFileSelector } from "@paperclipai/shared";
+import type { FileViewerFolderState } from "@/context/FileViewerContext";
 import type { SidePanelTabRecord, SidePanelTabsState } from "@/components/side-panel";
 
 const STORAGE_VERSION = 1;
@@ -29,6 +30,11 @@ export function openSkillPanelState(
   };
 }
 
+export interface TaskPanelFileSource {
+  id: string;
+  companyId: string;
+}
+
 export type TaskSidePanelTabPayload =
   | { kind: "browser"; browserId: string }
   | { kind: "plugin-panel"; pluginKey: string; slotId: string; entityId: string }
@@ -42,6 +48,8 @@ export type TaskSidePanelTabPayload =
   | { kind: "issue-document"; documentKey: string; revisionId?: string; documentIssueId?: string }
   | {
       kind: "files-browser";
+      source?: TaskPanelFileSource;
+      workspace?: WorkspaceFileSelector;
       query: string | null;
       folderPath: string | null;
       projectId: string | null;
@@ -49,7 +57,7 @@ export type TaskSidePanelTabPayload =
     }
   | {
       kind: "workspace-file";
-      sourceIssueId?: string;
+      source?: TaskPanelFileSource;
       path: string;
       workspace: WorkspaceFileSelector;
       projectId: string | null;
@@ -265,20 +273,28 @@ export function taskPanelDocumentTab(documentKey: string, label: string, revisio
   };
 }
 
-export function taskPanelFilesTab(): SidePanelTabRecord<TaskSidePanelTabPayload> {
+export function taskPanelFilesTab(folder?: FileViewerFolderState, source?: TaskPanelFileSource): SidePanelTabRecord<TaskSidePanelTabPayload> {
   return {
-    id: "files",
+    id: source ? `files:${source.id}` : "files",
     type: "files-browser",
     label: "Files",
     closable: true,
     contentMode: "full-bleed",
-    payload: { kind: "files-browser", query: null, folderPath: null, projectId: null, workspaceId: null },
+    payload: {
+      kind: "files-browser",
+      ...(source ? { source } : {}),
+      ...(folder ? { workspace: folder.workspace } : {}),
+      query: folder?.q ?? null,
+      folderPath: folder?.folderPath ?? null,
+      projectId: folder?.projectId ?? null,
+      workspaceId: folder?.workspaceId ?? null,
+    },
   };
 }
 
 export function taskPanelWorkspaceFileTab(input: {
   path: string;
-  sourceIssueId?: string;
+  source?: TaskPanelFileSource;
   workspace?: WorkspaceFileSelector;
   projectId?: string | null;
   workspaceId?: string | null;
@@ -289,7 +305,7 @@ export function taskPanelWorkspaceFileTab(input: {
   const workspaceId = input.workspaceId ?? null;
   const scope = projectId && workspaceId ? `${projectId}:${workspaceId}` : input.workspace ?? "auto";
   return {
-    id: `workspace-file:${input.sourceIssueId ? `issue:${input.sourceIssueId}:` : ""}${scope}:${input.path}`,
+    id: `workspace-file:${input.source ? `issue:${input.source.id}:` : ""}${scope}:${input.path}`,
     type: "workspace-file",
     label: input.path.split("/").filter(Boolean).at(-1) ?? input.path,
     ariaLabel: input.path,
@@ -297,7 +313,7 @@ export function taskPanelWorkspaceFileTab(input: {
     contentMode: "full-bleed",
     payload: {
       kind: "workspace-file",
-      ...(input.sourceIssueId ? { sourceIssueId: input.sourceIssueId } : {}),
+      ...(input.source ? { source: input.source } : {}),
       path: input.path,
       workspace: input.workspace ?? "auto",
       projectId,
