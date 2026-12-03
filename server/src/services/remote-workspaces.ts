@@ -99,12 +99,17 @@ export function supportsSshRemoteWorkspace(adapterType: string, environmentDrive
   return environmentDriver === "ssh" && adapterSupportsRemoteManagedEnvironments(adapterType);
 }
 
+/** Only these executors can restore, write, and save a workspace kept in remote storage. */
+export function supportsRemoteWorkspaceExecution(adapterType: string, environmentDriver: string | null | undefined) {
+  return adapterType === "paperclip_runner" && environmentDriver === "sandbox"
+    || supportsSshRemoteWorkspace(adapterType, environmentDriver);
+}
+
 export function shouldUseRemoteWorkspaces(input: {
   adapterType: string; environmentDriver: string | null; experimentalEnabled: boolean; existingWorkspace?: { metadata?: Record<string, unknown> | null } | null;
 }) {
   const enrolled = readRemoteWorkspaceAuthority(input.existingWorkspace?.metadata) !== null;
-  const supported = input.adapterType === "paperclip_runner" && input.environmentDriver === "sandbox"
-    || supportsSshRemoteWorkspace(input.adapterType, input.environmentDriver);
+  const supported = supportsRemoteWorkspaceExecution(input.adapterType, input.environmentDriver);
   if (enrolled && !supported) {
     throw conflict("This workspace requires a supported remote execution environment.", { code: "remote_workspace_execution_required" });
   }
