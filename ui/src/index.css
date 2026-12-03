@@ -180,6 +180,17 @@
   --color-chart-3: var(--chart-3);
   --color-chart-4: var(--chart-4);
   --color-chart-5: var(--chart-5);
+  /* FBOS corporate identity tier (Future Blessing Ltd). Navy foundation,
+     restrained electric blue accent, gold reserved for executive elements. */
+  --color-fbos-navy: var(--fbos-navy);
+  --color-fbos-navy-border: var(--fbos-navy-border);
+  --color-fbos-on-navy: var(--fbos-on-navy);
+  --color-fbos-accent: var(--fbos-accent);
+  --color-fbos-cyan: var(--fbos-cyan);
+  --color-fbos-gold: var(--fbos-gold);
+  --color-fbos-gold-border: var(--fbos-gold-border);
+  --color-fbos-gold-soft: var(--fbos-gold-soft);
+  --color-fbos-gold-foreground: var(--fbos-gold-foreground);
   --color-sidebar: var(--sidebar);
   --color-sidebar-foreground: var(--sidebar-foreground);
   --color-sidebar-primary: var(--sidebar-primary);
@@ -225,6 +236,15 @@
   --composer-effort-press-scale: 1.16;
   --composer-effort-halo: 0 0 0 calc(var(--spacing) * 1.5) color-mix(in oklab, var(--tc-mode-ask) 14%, transparent);
   --radius: 0.5rem;
+  --fbos-navy: oklch(0.24 0.05 258);
+  --fbos-navy-border: oklch(0.36 0.05 258);
+  --fbos-on-navy: oklch(0.98 0.005 258);
+  --fbos-accent: oklch(0.55 0.14 242);
+  --fbos-cyan: oklch(0.64 0.12 220);
+  --fbos-gold: oklch(0.74 0.11 85);
+  --fbos-gold-border: oklch(0.8 0.08 88);
+  --fbos-gold-soft: oklch(0.96 0.03 92);
+  --fbos-gold-foreground: oklch(0.42 0.08 80);
   --background: oklch(1 0 0);
   --background-alt: var(--muted);
   --foreground: oklch(0.145 0 0);
@@ -675,6 +695,15 @@
 .dark {
   --background: oklch(0.205 0 0);
   --foreground: oklch(0.985 0 0);
+  --fbos-navy: oklch(0.26 0.05 258);
+  --fbos-navy-border: oklch(0.4 0.05 258);
+  --fbos-on-navy: oklch(0.98 0.005 258);
+  --fbos-accent: oklch(0.7 0.13 238);
+  --fbos-cyan: oklch(0.74 0.11 220);
+  --fbos-gold: oklch(0.8 0.11 86);
+  --fbos-gold-border: oklch(0.5 0.07 85);
+  --fbos-gold-soft: oklch(0.3 0.04 85);
+  --fbos-gold-foreground: oklch(0.88 0.08 88);
   --artifact-shadow-sheet: drop-shadow(0 3.406px 10px rgba(26, 26, 26, 0.18));
   --artifact-shadow-print: 0 3.406px 20px rgba(26, 26, 26, 0.18);
   --artifact-tile-hover: #202020;

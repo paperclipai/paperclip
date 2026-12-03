@@ -26,6 +26,10 @@ import {
   LayoutGrid,
   Users,
   Compass,
+  Crown,
+  Building2,
+  ShieldCheck,
+  Info,
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -52,6 +56,7 @@ import { PluginSlotOutlet } from "@/plugins/slots";
 import { PluginLauncherOutlet } from "@/plugins/launchers";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { primarySidebarStyles } from "./primary-sidebar-styles";
+import { FbosLogo } from "./FbosLogo";
 
 export function Sidebar({ children }: { children?: ReactNode }) {
   const { enabled } = useCoordinatorWorkspaceEnabled();
@@ -65,6 +70,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   const unreadChatCount = chatNavigation.chats.data?.filter(chat => chat.isUnreadForMe).length ?? 0;
   // Every labeled section is collapsible (session-scoped, default open) —
   // one policy across static nav groups and the data-driven sections.
+  const [fbosOpen, setFbosOpen] = useState(true);
   const [workOpen, setWorkOpen] = useState(true);
   const [organizationOpen, setOrganizationOpen] = useState(true);
   const { selectedCompanyId, selectedCompany } = useCompany();
@@ -174,8 +180,11 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
           the header's spare width goes to the workspace/organization name,
           which is the user's orientation anchor and truncates otherwise.
           Search is the first nav item below instead. */}
-      <div className="flex h-(--sz-60px) shrink-0 items-center gap-1 px-3">
-        <SidebarCompanyMenu />
+      <div className="flex shrink-0 flex-col gap-1.5 px-3 pb-1 pt-3">
+        <FbosLogo className="px-1" />
+        <div className="flex h-(--sz-60px) items-center gap-1">
+          <SidebarCompanyMenu />
+        </div>
       </div>
 
       <nav className={primarySidebarStyles.nav}>
@@ -220,6 +229,15 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
             <SidebarNavItem to="/board-chat" label="Conference Room" icon={MessagesSquare} />
           ) : null}
         </div>
+
+        <SidebarSection label="FBOS" collapsible={{ open: fbosOpen, onOpenChange: setFbosOpen }}>
+          <SidebarNavItem to="/command-centre" label="Command Centre" icon={LayoutDashboard} />
+          <SidebarNavItem to="/executive-office" label="Executive Office" icon={Crown} />
+          <SidebarNavItem to="/companies" label="Companies" icon={Building2} />
+          <SidebarNavItem to="/approvals/pending" label="Approvals" icon={ShieldCheck} />
+          <SidebarNavItem to="/costs" label="Finance" icon={DollarSign} />
+          <SidebarNavItem to="/about" label="About FBOS" icon={Info} />
+        </SidebarSection>
 
         <SidebarSection label="Work" collapsible={{ open: workOpen, onOpenChange: setWorkOpen }}>
           {/* Agent Chat: Chat leads the Work group as a single row — the
@@ -274,10 +292,10 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
             label="Org"
             collapsible={{ open: organizationOpen, onOpenChange: setOrganizationOpen }}
           >
-            <SidebarNavItem to="/agents" label="Agents" icon={Users} />
+            <SidebarNavItem to="/agents" label="AI Workforce" icon={Users} />
             <SidebarNavItem to="/skills" label="Skills" icon={Boxes} />
-            <SidebarNavItem to="/apps" label="Connectors" icon={Unplug} />
-            <SidebarNavItem to="/activity" label="Audit" icon={History} />
+            <SidebarNavItem to="/apps" label="Integrations" icon={Unplug} />
+            <SidebarNavItem to="/activity" label="Audit Logs" icon={History} />
           </SidebarSection>
         ) : null}
 
@@ -294,10 +312,10 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
               collapsible={{ open: organizationOpen, onOpenChange: setOrganizationOpen }}
             >
               <SidebarNavItem to="/org" label="Org" icon={Network} />
-              <SidebarNavItem to="/apps" label="Connectors" icon={Unplug} />
+              <SidebarNavItem to="/apps" label="Integrations" icon={Unplug} />
               <SidebarNavItem to="/timeline" label="Timeline" icon={GanttChartSquare} />
-              <SidebarNavItem to="/costs" label="Costs" icon={DollarSign} />
-              <SidebarNavItem to="/activity" label="Activity" icon={History} />
+              <SidebarNavItem to="/costs" label="Finance" icon={DollarSign} />
+              <SidebarNavItem to="/activity" label="Audit Logs" icon={History} />
               <SidebarNavItem to="/activity/commentary" label="Commentary" icon={History} />
               <SidebarNavItem to="/company/settings" label="Settings" icon={Settings} />
             </SidebarSection>

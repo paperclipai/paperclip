@@ -77,6 +77,9 @@ const Agents = lazy(() => import("./pages/Agents").then((module) => ({ default: 
 const Cases = lazy(() => import("./pages/Cases").then((module) => ({ default: module.Cases })));
 const CaseDetail = lazy(() => import("./pages/CaseDetail").then((module) => ({ default: module.CaseDetail })));
 const Dashboard = lazy(() => import("./pages/Dashboard").then((module) => ({ default: module.Dashboard })));
+const CommandCentre = lazy(() => import("./pages/CommandCentre").then((module) => ({ default: module.CommandCentre })));
+const ExecutiveOffice = lazy(() => import("./pages/ExecutiveOffice").then((module) => ({ default: module.ExecutiveOffice })));
+const AboutFbos = lazy(() => import("./pages/AboutFbos").then((module) => ({ default: module.AboutFbos })));
 const Responsibilities = lazy(() => import("./pages/Responsibilities").then((module) => ({ default: module.Responsibilities })));
 const ResponsibilityDetail = lazy(() => import("./pages/ResponsibilityDetail").then((module) => ({ default: module.ResponsibilityDetail })));
 const DashboardLive = lazy(() => import("./pages/DashboardLive").then((module) => ({ default: module.DashboardLive })));
@@ -159,6 +162,11 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
     <>
       <Route index element={<CompanyHomeRedirect />} />
       <Route path="dashboard" element={<Dashboard />} />
+      {/* FBOS foundation: group executive surfaces built on the existing
+          company/task/approval model. */}
+      <Route path="command-centre" element={<CommandCentre />} />
+      <Route path="executive-office" element={<ExecutiveOffice />} />
+      <Route path="about" element={<AboutFbos />} />
       {/* Areas of responsibility (experimental): home when the flag is on. */}
       <Route element={<ResponsibilitiesGate />}>
         <Route path="responsibilities" element={<Responsibilities />} />
@@ -826,6 +834,8 @@ export function App() {
           <Route path="instance/settings" element={<LegacySettingsRedirect />} />
           <Route path="instance/settings/*" element={<LegacySettingsRedirect />} />
           <Route path="companies" element={<UnprefixedBoardRedirect />} />
+          <Route path="command-centre" element={<UnprefixedBoardRedirect />} />
+          <Route path="executive-office" element={<UnprefixedBoardRedirect />} />
           <Route path="issues" element={<UnprefixedBoardRedirect />} />
           <Route path="tasks" element={<UnprefixedBoardRedirect />} />
           <Route path="issues/:issueId" element={<UnprefixedBoardRedirect />} />

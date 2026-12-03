@@ -22,6 +22,10 @@ import {
   GanttChartSquare,
   LayoutGrid,
   Compass,
+  Crown,
+  Building2,
+  ShieldCheck,
+  Info,
 } from "lucide-react";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -42,11 +46,13 @@ import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSh
 import { PluginSlotOutlet } from "@/plugins/slots";
 import { PluginLauncherOutlet } from "@/plugins/launchers";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu.production";
+import { FbosLogo } from "./FbosLogo";
 
 export function Sidebar() {
   const { openNewIssue } = useDialogActions();
   // Every labeled section is collapsible (session-scoped, default open) —
   // one policy across static nav groups and the data-driven sections.
+  const [fbosOpen, setFbosOpen] = useState(true);
   const [workOpen, setWorkOpen] = useState(true);
   const [companyOpen, setCompanyOpen] = useState(true);
   const { selectedCompanyId, selectedCompany } = useCompany();
@@ -121,8 +127,11 @@ export function Sidebar() {
           the header's spare width goes to the workspace/organization name,
           which is the user's orientation anchor and truncates otherwise.
           Search is the first nav item below instead. */}
-      <div className="flex items-center gap-1 px-3 h-12 shrink-0">
-        <SidebarCompanyMenu />
+      <div className="flex shrink-0 flex-col gap-1.5 px-3 pb-1 pt-3">
+        <FbosLogo className="px-1" />
+        <div className="flex h-9 items-center gap-1">
+          <SidebarCompanyMenu />
+        </div>
       </div>
 
       <nav className="flex-1 min-h-0 overflow-y-auto scrollbar-auto-hide flex flex-col gap-4 pointer-coarse:gap-3 px-3 py-2">
@@ -168,6 +177,15 @@ export function Sidebar() {
             <SidebarNavItem to="/board-chat" label="Conference Room" icon={MessagesSquare} />
           ) : null}
         </div>
+
+        <SidebarSection label="FBOS" collapsible={{ open: fbosOpen, onOpenChange: setFbosOpen }}>
+          <SidebarNavItem to="/command-centre" label="Command Centre" icon={LayoutDashboard} />
+          <SidebarNavItem to="/executive-office" label="Executive Office" icon={Crown} />
+          <SidebarNavItem to="/companies" label="Companies" icon={Building2} />
+          <SidebarNavItem to="/approvals/pending" label="Approvals" icon={ShieldCheck} />
+          <SidebarNavItem to="/costs" label="Finance" icon={DollarSign} />
+          <SidebarNavItem to="/about" label="About FBOS" icon={Info} />
+        </SidebarSection>
 
         <SidebarSection label="Work" collapsible={{ open: workOpen, onOpenChange: setWorkOpen }}>
           {responsibilitiesHome ? null : tasksItem}
@@ -217,11 +235,11 @@ export function Sidebar() {
 
         <SidebarSection label="Company" collapsible={{ open: companyOpen, onOpenChange: setCompanyOpen }}>
           <SidebarNavItem to="/org" label="Org" icon={Network} />
-          {showApps ? <SidebarNavItem to="/apps" label="Connectors" icon={Unplug} /> : null}
+          {showApps ? <SidebarNavItem to="/apps" label="Integrations" icon={Unplug} /> : null}
           <SidebarNavItem to="/timeline" label="Timeline" icon={GanttChartSquare} />
-          <SidebarNavItem to="/costs" label="Costs" icon={DollarSign} />
+          <SidebarNavItem to="/costs" label="Finance" icon={DollarSign} />
           {/* One entry — /audit merged into the rich Activity feed (PAP-16302). */}
-          <SidebarNavItem to="/activity" label="Activity" icon={History} />
+          <SidebarNavItem to="/activity" label="Audit Logs" icon={History} />
           <SidebarNavItem to="/activity/commentary" label="Commentary" icon={History} />
           <SidebarNavItem to="/company/settings" label="Settings" icon={Settings} />
         </SidebarSection>
