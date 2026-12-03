@@ -786,6 +786,25 @@ type ContinuationRetryClassification = {
   errorCode: string | null;
 };
 
+export async function hasPendingWakeInteraction(db: Db, companyId: string, issueId: string) {
+  return db
+    .select({ id: issueThreadInteractions.id })
+    .from(issueThreadInteractions)
+    .where(
+      and(
+        eq(issueThreadInteractions.companyId, companyId),
+        eq(issueThreadInteractions.issueId, issueId),
+        eq(issueThreadInteractions.status, "pending"),
+        inArray(issueThreadInteractions.continuationPolicy, [
+          "wake_assignee",
+          "wake_assignee_on_accept",
+        ]),
+      ),
+    )
+    .limit(1)
+    .then((rows) => Boolean(rows[0]));
+}
+
 export function classifyContinuationFailure(
   latestRun: LatestIssueRun,
 ): ContinuationRetryClassification {
@@ -1392,25 +1411,6 @@ export function recoveryService(
         eq(workspaceOperations.status, "succeeded"), gt(workspaceOperations.finishedAt, blockedTransitionAt)))
       .limit(1);
     return newlyFinalizedBlocker.length === 0;
-  }
-
-  async function hasPendingWakeInteraction(companyId: string, issueId: string) {
-    return db
-      .select({ id: issueThreadInteractions.id })
-      .from(issueThreadInteractions)
-      .where(
-        and(
-          eq(issueThreadInteractions.companyId, companyId),
-          eq(issueThreadInteractions.issueId, issueId),
-          eq(issueThreadInteractions.status, "pending"),
-          inArray(issueThreadInteractions.continuationPolicy, [
-            "wake_assignee",
-            "wake_assignee_on_accept",
-          ]),
-        ),
-      )
-      .limit(1)
-      .then((rows) => Boolean(rows[0]));
   }
 
   /**
@@ -5207,7 +5207,7 @@ export function recoveryService(
         continue;
       }
 
-      if (await hasPendingWakeInteraction(issue.companyId, issue.id)) {
+      if (await hasPendingWakeInteraction(db, issue.companyId, issue.id)) {
         result.skipped += 1;
         continue;
       }
@@ -6448,7 +6448,7 @@ export function recoveryService(
           continue;
         }
 
-        if (await hasPendingWakeInteraction(companyId, candidate.id)) {
+        if (await hasPendingWakeInteraction(db, companyId, candidate.id)) {
           result.interactionSkipped += 1;
           continue;
         }
