@@ -45,8 +45,6 @@ export function isUnclaimedControlPlaneCancellationCandidate(run: Pick<typeof he
     cancellation?.source === "control_plane" && cancellation.expected && cancellation.initiator.type === "system";
 }
 
-// Every code the scheduled-retry promotion gate cancels a parked retry with.
-// Typed against the gate so a new refusal reason must be classified here.
 const scheduledRetryGateSuppressions = {
   agent_not_invokable: true,
   heartbeat_wake_on_demand_disabled: true,
@@ -67,12 +65,6 @@ const scheduledRetryGateSuppressions = {
 const scheduledRetryGateSuppressionCodes = Object.entries(scheduledRetryGateSuppressions)
   .filter(([, exempt]) => exempt).map(([errorCode]) => errorCode);
 
-/** The promotion gate refused a retry that was still parked in
- * `scheduled_retry` (for example a disposition repair superseded by the
- * user's own new run) and cancelled it with the gate's error code. Nothing
- * claimed it. As with an unclaimed control-plane cancellation, this row check
- * only selects a candidate; `suppressedScheduledRetryPredicate` (with the
- * chain rule) plus `noRetainedExecutionPredicate` is the proof. */
 export function isSuppressedScheduledRetryCandidate(run: Pick<typeof heartbeatRuns.$inferSelect,
   "runtimeMode" | "status" | "errorCode" | "scheduledRetryAt">): boolean {
   return run.runtimeMode === "legacy" && run.status === "cancelled" && run.scheduledRetryAt !== null &&

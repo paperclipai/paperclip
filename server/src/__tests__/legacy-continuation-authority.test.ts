@@ -256,11 +256,6 @@ describe("legacy continuation persisted authority", () => {
   });
 
   it("does not hold the task for a disposition repair the promotion gate suppressed before it started", async () => {
-    // A finished turn left no disposition, so a second repair waits in
-    // scheduled_retry. The user comments; their run starts and the gate
-    // suppresses the repair. Reopening the task must not leave it held on the
-    // repair that never ran ("Retry is waiting for Paperclip to verify that the
-    // previous execution stopped").
     const f = await fixture();
     await f.createRecovery().reconcileLegacyContinuation(f.runId);
     const first = (await f.runs()).find(r => r.id !== f.runId)!;
@@ -285,7 +280,6 @@ describe("legacy continuation persisted authority", () => {
     expect(await holds()).toHaveLength(0);
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
 
-    // A hold an earlier release recorded no longer blocks the task; the audit row stays.
     const [hold] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId,
       kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation", ownerType: "board",
       fingerprint: `legacy-execution:${suppressed.id}`, status: "resolved", outcome: "blocked", nextAction: "Reconcile",
@@ -300,7 +294,6 @@ describe("legacy continuation persisted authority", () => {
       expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
     }
 
-    // Any sign that the row is not a parked retry the gate refused keeps the hold.
     for (const patch of [{ scheduledRetryAt: null }, { errorCode: "adapter_failed" }, { startedAt: new Date() },
       { runtimeModeResolvedAt: new Date() }, { processPid: 123456789 }, { processStartedAt: new Date() },
       { executionStage: "adapter_running" }, { retryOfRunId: null }]) {
@@ -312,7 +305,6 @@ describe("legacy continuation persisted authority", () => {
     await db.update(heartbeatRuns).set(suppressed).where(eq(heartbeatRuns.id, suppressed.id));
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
 
-    // An execution event on the retry, or an unsettled predecessor, keeps it too.
     const [event] = await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: suppressed.id,
       agentId: f.agentId, seq: 10, eventType: "adapter.invoke" }).returning();
     expect(await legacyExecutionNeedsReconciliationWithEvidence(db, suppressed)).toBe(true);
