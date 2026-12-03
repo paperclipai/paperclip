@@ -59,21 +59,16 @@ describe("plugin native Runner ownership", () => {
 
   it("publishes current trusted recovery authority through warm owner rebind", () => {
     const { task } = provider();
-    const input = { taskId: "task", task, projectIds: [], harness: "codex", authorityRunId: "first-owner", codexSourceRecoveryVersion: 1 as const, adoptIdentity: requirements.identity };
+    const input = { taskId: "task", task, projectIds: [], harness: "codex", authorityRunId: "first-owner", adoptIdentity: requirements.identity };
     const owner = createPluginRunnerTaskOwner(input);
     expect(owner.driver.authorityRunId).toBe("first-owner");
-    expect(owner.driver.codexSourceRecoveryVersion).toBe(1);
-    owner.rebind({ ...input, authorityRunId: "next-owner", codexSourceRecoveryVersion: undefined });
+    owner.rebind({ ...input, authorityRunId: "next-owner" });
     expect(owner.driver.authorityRunId).toBe("next-owner");
-    expect(owner.driver.codexSourceRecoveryVersion).toBeUndefined();
   });
-  it.each(["capability", "source", "identity", "account", "provider", "adoption"])("refuses an unqualified predecessor preparation: %s", async mode => {
+  it.each(["codex", "claude"])("refuses to prepare a predecessor's %s launch", async harness => {
     const { task } = provider();
-    const owner = createPluginRunnerTaskOwner({ taskId: "task", task, projectIds: [], harness: mode === "provider" ? "claude" : "codex",
-      authorityRunId: "next", codexSourceRecoveryVersion: mode === "capability" ? undefined : 1,
-      resumeFrom: mode === "source" ? undefined : "source-task", priorIdentity: mode === "identity" ? undefined : requirements.identity,
-      accountIdentity: mode === "account" ? undefined : "selected-account", ...(mode === "adoption" ? { adoptIdentity: requirements.identity } : {}),
-    });
+    const owner = createPluginRunnerTaskOwner({ taskId: "task", task, projectIds: [], harness, authorityRunId: "next",
+      resumeFrom: "source-task", priorIdentity: requirements.identity, accountIdentity: "selected-account" });
     await expect(prepare(owner)).rejects.toThrow("source reconciliation unavailable");
     expect(task).not.toHaveBeenCalled();
   });
@@ -88,7 +83,7 @@ describe("plugin native Runner ownership", () => {
       expect(task.mock.calls.map(([operation]) => operation.kind)).toEqual(["check_project_auth"]);
     } finally { context.finish(); }
   });
-  it.each(["same-run", "suspended-predecessor"])("keeps ordinary %s preparation independent of predecessor capability", async mode => {
+  it.each(["same-run", "suspended-predecessor"])("keeps ordinary %s preparation", async mode => {
     const { task } = provider();
     const identity = mode === "same-run" ? requirements.identity : { ...requirements.identity, runId: "next" };
     const owner = createPluginRunnerTaskOwner({ taskId: "task", task, projectIds: [], harness: "codex", projectAuthCheckVersion: 1,
@@ -108,28 +103,6 @@ describe("plugin native Runner ownership", () => {
       await vi.waitFor(() => expect(task.mock.calls.some(([op]) => op.kind === "submit")).toBe(true));
       await prepare(owner);
       expect(task.mock.calls.map(([op]) => op).filter(op => op.kind === "prepare").at(-1)).toMatchObject({ resumeFrom: "source-task" });
-    } finally { await registration.release("detach"); }
-  });
-  it("prepares and submits exact A, then prepares B without copying or reconciling A again", async () => {
-    const { task } = provider();
-    const owner = createPluginRunnerTaskOwner({ taskId: "task", task, projectIds: [], harness: "codex", projectAuthCheckVersion: 1, pollMs: 1,
-      authorityRunId: "next", codexSourceRecoveryVersion: 1, resumeFrom: "source-task", priorIdentity: requirements.identity,
-      accountIdentity: "selected-account" });
-    await expect(prepare(owner, { ...requirements, identity: { ...requirements.identity, runId: "foreign" } })).rejects.toThrow("source reconciliation unavailable");
-    await prepare(owner);
-    const registration = await owner.registration({} as never, "run");
-    try {
-      owner.launcher(launchSpec());
-      await vi.waitFor(() => expect(task.mock.calls.some(([op]) => op.kind === "submit")).toBe(true));
-      const initial = task.mock.calls.map(([op]) => op).filter(op => ["prepare", "submit"].includes(op.kind));
-      expect(initial).toEqual([expect.objectContaining({ kind: "prepare", resumeFrom: "source-task", requirements: expect.objectContaining({ identity: requirements.identity }) }),
-        expect.objectContaining({ kind: "submit", resumeFrom: "source-task", runner: expect.objectContaining({ runId: "run", turnId: "turn", itemId: "item" }) })]);
-      await prepare(owner);
-      expect(task.mock.calls.map(([op]) => op).filter(op => op.kind === "prepare").at(-1)).toMatchObject({ resumeFrom: "source-task" });
-      await prepare(owner, { ...requirements, identity: { ...requirements.identity, runId: "next", turnId: "next-turn", itemId: "next-item" } });
-      const attached = task.mock.calls.map(([op]) => op).filter(op => op.kind === "prepare").at(-1);
-      expect(attached).toMatchObject({ priorIdentity: requirements.identity, requirements: { identity: { runId: "next" } } });
-      expect(attached).not.toHaveProperty("recoveryPurpose"); expect(attached).not.toHaveProperty("resumeFrom");
     } finally { await registration.release("detach"); }
   });
   it.each(["finish", "rebind"])("does not send startup Stop after the context %s", mode => {
@@ -334,7 +307,7 @@ describe("plugin native Runner ownership", () => {
           provider: mode === "wrong-provider" ? "anthropic" : op.provider } : perform(op));
     const owner = createPluginRunnerTaskOwner({ taskId: "task", task, projectIds: [], harness: "codex",
       projectAuthCheckVersion: mode === "unsupported" ? undefined : 1,
-      credentialIdentity: "revision", accountIdentity: "account", credential: { type: "codex-auth-json", authJson: '{"OPENAI_API_KEY":"never-transfer"}' } });
+      credentialIdentity: "revision", accountIdentity: "account", credential: { type: "auth-file", provider: "codex", content: '{"OPENAI_API_KEY":"never-transfer"}' } });
     await expect(prepare(owner)).rejects.toThrow(mode === "unsupported" ? "validation unavailable" : "conflicts");
     expect(() => owner.launcher(launchSpec())).toThrow("requires preparation");
     expect(JSON.stringify(task.mock.calls)).not.toContain("never-transfer");
@@ -349,7 +322,7 @@ describe("plugin native Runner ownership", () => {
   it("collects refreshed credentials after process termination and before releasing task grants", async () => {
     const { task } = provider();
     const perform = task.getMockImplementation()!;
-    const credential = { type: "codex-auth-json" as const, authJson: '{"OPENAI_API_KEY":"fixture-key"}' };
+    const credential = { type: "auth-file" as const, provider: "codex" as const, content: '{"OPENAI_API_KEY":"fixture-key"}' };
     let copied = false;
     task.mockImplementation(async operation => {
       if (operation.kind === "credentials") {
@@ -373,7 +346,7 @@ describe("plugin native Runner ownership", () => {
   it("retains grants when the credential handoff fails", async () => {
     const { task } = provider();
     const perform = task.getMockImplementation()!;
-    task.mockImplementation(async op => op.kind === "credentials" ? { kind: "credentials", taskId: "task", credential: { type: "codex-auth-json", authJson: "{}" } } : perform(op));
+    task.mockImplementation(async op => op.kind === "credentials" ? { kind: "credentials", taskId: "task", credential: { type: "auth-file", provider: "codex", content: "{}" } } : perform(op));
     ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
     const owner = createPluginRunnerTaskOwner({ taskId: "task", projectAuthCheckVersion: 1, task, projectIds: [], harness: "codex", accountIdentity: "account", pollMs: 1,
       onCredentials: async () => { throw new Error("credential handoff failed"); } });
