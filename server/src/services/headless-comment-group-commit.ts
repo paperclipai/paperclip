@@ -14,6 +14,7 @@ import type {
 } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import {
   createActivityDetailsRedactor,
   logActivitiesBatch,
@@ -221,6 +222,25 @@ async function runCoalescedCommentsBatch(
           xid: sql<string>`pg_current_xact_id()::text`,
         });
 
+      // A person's first message in a chat counts as the chat starting. The
+      // issue rows were locked by the update above; visit them in a fixed order.
+      const ownerTurns = new Map<string, { issueId: string; userId: string; commentIds: string[] }>();
+      for (const row of insertedRows) {
+        if (row.authorType !== "user" || !row.authorUserId || row.authorAgentId) continue;
+        const key = `${row.issueId}:${row.authorUserId}`;
+        const turn = ownerTurns.get(key) ?? { issueId: row.issueId, userId: row.authorUserId, commentIds: [] };
+        turn.commentIds.push(row.id);
+        ownerTurns.set(key, turn);
+      }
+      for (const key of [...ownerTurns.keys()].sort()) {
+        const turn = ownerTurns.get(key)!;
+        await emitChatStartedIfFirstOwnerTurn(tx as unknown as Db, {
+          issueId: turn.issueId,
+          actor: { userId: turn.userId },
+          commentIds: turn.commentIds,
+        });
+      }
+
       const insertedById = new Map(insertedRows.map((row) => [row.id, row]));
       const firstXid = insertedRows[0]?.xid;
       if (firstXid) {
@@ -253,6 +273,10 @@ async function runCoalescedCommentsBatch(
               commentId,
               identifier,
               internal: item.internal,
+              source: "headless",
+              ...(item.actor.actorProfile
+                ? { actorProfile: item.actor.actorProfile }
+                : {}),
             },
           };
         },

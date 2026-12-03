@@ -1,9 +1,10 @@
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch } from "../native-runtime/remote-recovery-lease-mismatch.js";
 import { readInheritedRunnerRetainedSandbox } from "../native-runtime/native-inherited-runner-retry.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
-import { assertEphemeralWorkspaceExecution, readRemoteWorkspaceAuthority, RemoteWorkspaceWriterActiveError, reserveRemoteWorkspace, shouldUseRemoteWorkspaces } from "../remote-workspaces.js";
+import { assertEphemeralWorkspaceExecution, readRemoteWorkspaceAuthority, RemoteWorkspaceWriterActiveError, reserveRemoteWorkspace, shouldUseRemoteWorkspaces, supportsRemoteWorkspaceExecution } from "../remote-workspaces.js";
 import { assertProjectStorageEnvironment, listProjectWorkspaceProviders, projectStorageForEnvironment } from "../project-workspace-provider.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
+import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { WorkspaceBusyDeferral } from "./retries.js";
 import { remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
@@ -280,7 +281,30 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         { reason: "remote_workspace_migration_in_progress" });
     }
   }
-  const enrolledRemoteAuthority = readRemoteWorkspaceAuthority((reusableExistingExecutionWorkspace ?? existingExecutionWorkspace)?.metadata) !== null;
+  const enrolledRemoteWorkspace = reusableExistingExecutionWorkspace ?? existingExecutionWorkspace;
+  const enrolledRemoteAuthority = readRemoteWorkspaceAuthority(enrolledRemoteWorkspace?.metadata) !== null;
+  if (!controllerOnly && enrolledRemoteAuthority
+    && !supportsRemoteWorkspaceExecution(agent.adapterType, selectedEnvironmentForConfig?.driver ?? null)) {
+    const environmentId = selectedEnvironmentForConfig?.id ?? selectedEnvironmentId ?? null;
+    throw new ConfigurationIncompleteFailure(
+      `This task's saved workspace is kept in remote workspace storage, which the environment "${selectedEnvironmentForConfig?.name ?? "unknown"}" cannot use. `
+        + "Only a Paperclip Runner agent in a sandbox environment, or a supported agent in an SSH environment, can continue it.",
+      {
+        configurationIncomplete: {
+          reason: REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE,
+          companyId: agent.companyId,
+          agentId: agent.id,
+          issueId: issueId ?? null,
+          executionWorkspaceId: enrolledRemoteWorkspace!.id,
+          environmentId,
+          environmentDriver: selectedEnvironmentForConfig?.driver ?? null,
+          adapterType: agent.adapterType,
+          fingerprint: `remote_workspace_environment:${enrolledRemoteWorkspace!.id}:${environmentId ?? "none"}`,
+          actionUrl: `/agents/${agent.id}/runtime`,
+        },
+      },
+    );
+  }
   let remoteAuthority = !controllerOnly && shouldUseRemoteWorkspaces({
     adapterType: agent.adapterType,
     environmentDriver: selectedEnvironmentForConfig?.driver ?? null,

@@ -879,6 +879,7 @@ export function transcriptToTaskChatItems(
             author: "agent",
             authorName: agentName,
             text: entry.text,
+            ...(channel === "final" ? { sourceRunId: runId } : {}),
             channel,
             streaming: running,
             // Explicit final-answer items stream durably. Unclassified text

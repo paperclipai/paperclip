@@ -659,6 +659,29 @@ describe("buildBrowserSentryInitOptions", () => {
     expect(host?.tags).not.toHaveProperty("browser_plugin_module");
   });
 
+  it("tags a chunk-load error with the reload recovery step that gave up", async () => {
+    const { buildBrowserSentryInitOptions } = await importFreshSentry();
+    const recovery = await import("./chunk-load-recovery");
+    window.sessionStorage.clear();
+    const beforeSend = buildBrowserSentryInitOptions(DSN).beforeSend!;
+    const eventFor = () => ({
+      exception: { values: [{ type: "TypeError", mechanism: { type: "generic", handled: true } }] },
+    });
+
+    // Earlier reloads in this tab already used every retry in the guard window.
+    const exhaustedPage = new TypeError("Importing a module script failed.");
+    const seeded = Date.now();
+    window.sessionStorage.setItem("paperclip:chunk-load-reload-at", String(seeded));
+    window.sessionStorage.setItem("paperclip:chunk-load-reload-attempts", `${seeded}:3`);
+    expect(recovery.reloadForChunkLoadError(exhaustedPage)).toBe(false);
+    const tagged = await beforeSend(eventFor() as never, { originalException: exhaustedPage });
+    expect(tagged?.tags).toMatchObject({ browser_chunk_reload: "retries_exhausted" });
+
+    const renderError = await beforeSend(eventFor() as never, { originalException: new Error("boom") });
+    expect(renderError?.tags).not.toHaveProperty("browser_chunk_reload");
+    window.sessionStorage.clear();
+  });
+
   it("adds diagnostics without a transaction filter", async () => {
     const { buildBrowserSentryInitOptions } = await importFreshSentry();
 

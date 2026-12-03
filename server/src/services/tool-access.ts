@@ -3129,7 +3129,9 @@ export function toolAccessService(
         // later fails: another retry may already be using the committed grant.
         personalPublicSetupEstablished = true;
       }
-      const restoreDraftDefaults = Boolean(revivedConnectionPrevious);
+      const restoreDraftDefaults = Boolean(
+        revivedConnectionPrevious && revivedConnectionPrevious.status !== "draft",
+      );
       const refreshOptions = {
         enableAllByDefault: restoreDraftDefaults && !remoteMcpConnector,
         restoreDraftDefaults,

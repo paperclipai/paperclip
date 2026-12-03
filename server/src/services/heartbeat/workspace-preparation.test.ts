@@ -254,6 +254,54 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect((await db.select().from(executionWorkspaces))[0]?.metadata?.remoteWorkspace).toBeUndefined();
   });
 
+  it("names a remote-storage workspace that the agent's environment cannot use as an owner configuration gap", async () => {
+    const { input, issue, envOrchestrator } = await fixture();
+    const remoteWorkspace = { schema: "paperclip.remote-workspace.v1", epoch: 3, snapshotId: randomUUID(),
+      source: { kind: "empty" }, location: null, writerRunId: null, dirty: false };
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId: issue.companyId,
+      sourceIssueId: issue.id, projectId: issue.projectId, projectWorkspaceId: issue.projectWorkspaceId,
+      name: "Saved sandbox workspace", cwd: null, providerType: "cloud_sandbox", strategyType: "git_worktree",
+      mode: "isolated_workspace", status: "active", metadata: { remoteWorkspace } }).returning();
+    await db.update(issues).set({ executionWorkspaceId: workspace.id }).where(eq(issues.id, issue.id));
+    input.reuse.existingExecutionWorkspace = toExecutionWorkspace(workspace);
+    input.reuse.reusableExistingExecutionWorkspace = toExecutionWorkspace(workspace);
+    input.reuse.requestedShouldReuseExisting = true;
+    input.agent.adapterType = "paperclip_runner";
+    const computer = { ...input.environment.localEnvironment, id: randomUUID(), name: "Agent Computer",
+      driver: "plugin" as const, config: { pluginKey: "agent-computers", driverKey: "tasks", driverConfig: {} } };
+    input.environment.selectedEnvironmentId = computer.id;
+    input.environment.selectedEnvironmentForConfig = computer;
+    const resolve = vi.spyOn(input.services, "resolveWorkspaceForRun");
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun");
+
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({
+      name: "ConfigurationIncompleteFailure",
+      code: "configuration_incomplete",
+      message: `This task's saved workspace is kept in remote workspace storage, which the environment "Agent Computer" cannot use. `
+        + "Only a Paperclip Runner agent in a sandbox environment, or a supported agent in an SSH environment, can continue it.",
+      resultJson: {
+        configurationIncomplete: {
+          reason: "remote_workspace_environment_incompatible",
+          companyId: issue.companyId,
+          agentId: input.agent.id,
+          issueId: issue.id,
+          executionWorkspaceId: workspace.id,
+          environmentId: computer.id,
+          environmentDriver: "plugin",
+          adapterType: "paperclip_runner",
+          fingerprint: `remote_workspace_environment:${workspace.id}:${computer.id}`,
+          actionUrl: `/agents/${input.agent.id}/runtime`,
+        },
+      },
+    });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(acquire).not.toHaveBeenCalled();
+    const [unchanged] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+    expect(unchanged?.metadata).toEqual(workspace.metadata);
+    expect(unchanged?.metadata?.remoteWorkspace).toEqual(remoteWorkspace);
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(workspace.id);
+  });
+
   it.each([
     { kind: "empty", repoUrl: null, branchMode: null, fresh: false, strategyChange: false, ephemeral: true },
     { kind: "git", repoUrl: "https://github.com/example/remote.git", branchMode: null, fresh: false, strategyChange: false },

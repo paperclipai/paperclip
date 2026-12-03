@@ -239,10 +239,15 @@ type State = {
   client: ProductAnalyticsClient | null;
   cancelSchedule: (() => void) | null;
   loading: boolean;
+  optedOutAtLoad: boolean;
   queued: QueuedProductEvent[];
 };
 
+type CaptureScope = { userId: string; onceKey: string };
+const capturedThisPage = new Set<string>();
+
 type QueuedProductEvent = {
+  scope?: CaptureScope;
   event: string;
   properties: Record<string, string>;
   timestamp: Date;
@@ -261,6 +266,7 @@ function createAnalyticsState(config: BrowserAnalyticsConfig): State {
     client: null,
     cancelSchedule: null,
     loading: false,
+    optedOutAtLoad: false,
     queued: [],
   };
 }
@@ -297,12 +303,38 @@ function applyIdentity(client: ProductAnalyticsClient, config: BrowserAnalyticsC
   }
 }
 
-function sendProductEvent(client: ProductAnalyticsClient, queued: QueuedProductEvent) {
-  client.capture?.(queued.event, queued.properties, { timestamp: queued.timestamp });
+export function hasCapturedProductEvent(onceKey: string) {
+  if (capturedThisPage.has(onceKey)) return true;
+  try { return window.localStorage.getItem(onceKey) === "1"; } catch { return false; }
 }
 
-export function captureProductAnalyticsEvent(event: string, properties: Record<string, string> = {}): void {
-  const queued = { event, properties: { ...properties }, timestamp: new Date() };
+function scopedCaptureAllowed() {
+  const nav = navigator as Navigator & { globalPrivacyControl?: boolean };
+  if (state?.optedOutAtLoad || nav.globalPrivacyControl || nav.doNotTrack === "1") return false;
+  try {
+    const choice = window.localStorage.getItem("paperclip.analyticsConsent");
+    return choice !== "denied" && (!state?.config.consentRequired || choice === "granted");
+  } catch {
+    return false;
+  }
+}
+
+function sendProductEvent(client: ProductAnalyticsClient, queued: QueuedProductEvent) {
+  const scope = queued.scope;
+  if (scope) {
+    if (scope.userId !== identifiedUserId || !scopedCaptureAllowed() || client.has_opted_out_capturing?.() || !client.capture) return;
+    if (hasCapturedProductEvent(scope.onceKey)) return;
+  }
+  client.capture?.(queued.event, queued.properties, { timestamp: queued.timestamp });
+  if (scope) {
+    capturedThisPage.add(scope.onceKey);
+    try { window.localStorage.setItem(scope.onceKey, "1"); } catch { return; }
+  }
+}
+
+export function captureProductAnalyticsEvent(event: string, properties: Record<string, string> = {}, scope?: CaptureScope): void {
+  if (scope && (!scopedCaptureAllowed() || hasCapturedProductEvent(scope.onceKey))) return;
+  const queued = { scope, event, properties: { ...properties }, timestamp: new Date() };
   const current = state;
   if (!current) {
     if (preStartQueued.length < MAX_QUEUED_PRODUCT_EVENTS) preStartQueued.push(queued);
@@ -312,6 +344,7 @@ export function captureProductAnalyticsEvent(event: string, properties: Record<s
     sendProductEvent(current.client, queued);
     return;
   }
+  if (scope && current.queued.some(entry => entry.scope?.onceKey === scope.onceKey)) return;
   if (current.queued.length < MAX_QUEUED_PRODUCT_EVENTS) current.queued.push(queued);
 }
 
@@ -329,7 +362,8 @@ function flushQueuedProductEvents(current: State, client: ProductAnalyticsClient
 function initialize(current: State, client: ProductAnalyticsClient) {
   const { config } = current;
   client.init(config.token, buildPostHogInitOptions(config, window.location.hostname));
-  if (client.has_opted_out_capturing?.()) optIn(client, config);
+  current.optedOutAtLoad = client.has_opted_out_capturing?.() === true;
+  if (current.optedOutAtLoad) optIn(client, config);
   client.register(superProperties(config));
   current.client = client;
   applyIdentity(client, config);
@@ -417,6 +451,7 @@ export function cancelPendingProductAnalytics(): void {
 }
 
 export function resetProductAnalyticsForTest(): void {
+  capturedThisPage.clear();
   state?.cancelSchedule?.();
   state = null;
   wantedUser = null;
