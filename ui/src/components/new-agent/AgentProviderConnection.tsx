@@ -77,7 +77,8 @@ export function AgentProviderConnection({
   /** Connections supplies its access intent; presentation and login controllers stay shared. */
   managedAccount?: {
     defaultAccountDialog?: boolean;
-    inlineOpenAiSubscription?: boolean;
+    providerDialog?: boolean;
+    accessSettings?: ReactNode;
     preparingEnvironment?: boolean;
     draft?: {
       method: "subscription" | "api";
@@ -307,7 +308,7 @@ export function AgentProviderConnection({
   const localLoginAction = localLoginPrimary.action;
   const wizardCard = managedAccount?.defaultAccountDialog &&
     (adapterType === "claude_local" || adapterType === "codex_local");
-  const inlineLogin = Boolean((wizardCard || managedAccount?.inlineOpenAiSubscription) && opened && method === "subscription");
+  const inlineLogin = Boolean((wizardCard || managedAccount?.providerDialog) && opened && method === "subscription");
   const localReady = inlineLogin && !needsLogin && canUseLocalLogin && localLogin.status === "ready";
   const autoSaved = useRef(false);
   useEffect(() => {
@@ -318,9 +319,9 @@ export function AgentProviderConnection({
       void connect();
     }
   }, [localReady, managedAccount?.disabled, connect]);
-  const providerMark = wizardCard || inlineLogin
+  const providerMark = (wizardCard || managedAccount?.providerDialog) && (adapterType === "claude_local" || adapterType === "codex_local")
     ? <ModelSourceMark type={adapterType} Fallback={Loader2} />
-    : <AdapterMark type={adapterType} />;
+    : <AdapterMark type={adapterType} className={managedAccount?.providerDialog ? "size-full" : undefined} />;
   const switchMode = (next: ModelConnectionMode) => {
     if (advancedConnection && next === (advanced ? "advanced" : method)) return;
     onDraftChanged?.();
@@ -337,7 +338,7 @@ export function AgentProviderConnection({
   return (
     <div className="min-w-0 max-w-full">
       <ModelSourceTiles
-        animateLayout={!wizardCard}
+        animateLayout={!wizardCard && !managedAccount?.providerDialog}
         label={advancedConnection ? "Connection type" : "Connect your model provider"}
         sources={advancedConnection ? [
           { id: "subscription", label: provider, icon: providerMark, credentialMode: "subscription" },
@@ -353,7 +354,7 @@ export function AgentProviderConnection({
         ]}
         mode={advanced ? "advanced" : method}
         selectedId={advancedConnection ? (advanced ? "advanced" : method) : opened ? adapterType : null}
-        collapsed={!wizardCard && !advancedConnection && opened}
+        collapsed={!managedAccount?.providerDialog && !wizardCard && !advancedConnection && opened}
         onSelect={id => {
           if (managedAccount?.disabled) return;
           if (id === "other") { managedAccount?.onOtherModels?.(); return; }
@@ -459,7 +460,7 @@ export function AgentProviderConnection({
               </p>
             ) : inlineLogin && (managedAccount?.preparingEnvironment || (needsHealth && health.isPending && !needsLogin) ||
                 (canUseLocalLogin && !needsLogin && !localLogin.error && localLogin.status !== "expired" && !localReady &&
-                  (localLogin.preparing || !localLogin.authorizationUrl))) ? (
+                  (adapterType === "grok_local" ? !localLogin.command : localLogin.preparing || !localLogin.authorizationUrl))) ? (
               <ProviderSubscriptionCard loading providerName={provider}
                 mode={adapterType === "claude_local" ? "submitted_code" : "displayed_code"}>
                 {null}
@@ -549,6 +550,7 @@ export function AgentProviderConnection({
       {needsHealth && healthView.kind === "error" && (
         <p role="alert" className="mt-4 text-sm text-destructive">Could not prepare sign-in. Reload this page to try again.</p>
       )}
+      {managedAccount?.accessSettings && <div className="mt-6">{managedAccount.accessSettings}</div>}
       {managedAccount?.advancedProviders && <div className="pt-2">{managedAccount.advancedProviders}</div>}
       <FooterNav
         onBack={() => {

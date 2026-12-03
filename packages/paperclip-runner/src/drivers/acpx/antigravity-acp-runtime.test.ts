@@ -8,7 +8,8 @@ import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.
 import { AntigravityAcpError, openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
 import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
 import { QUALIFIED_ACPX_PROFILES } from "./qualified-profiles.js";
-import type { AcpxRuntimePortOpenOptions } from "./runtime-host.js";
+import { acpxProviderSessionIdentity } from "./recovery-identity.js";
+import { AcpxRuntimeHost, type AcpxRuntimePortOpenOptions } from "./runtime-host.js";
 import { withAcpxTurnCancellation } from "./turn-cancellation.js";
 
 const roots: string[] = [];
@@ -526,4 +527,73 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       await runtime.close({ reason: "cleanup" }).catch(() => undefined);
     }
   }, 15_000);
+
+  it("passes AcpxRuntimeHost admission and resume for ordinary turns without a provider mode", async () => {
+    const { root, cwd, logFile, openOptions } = await makeFixture("ok");
+    const runtimeDirectory = join(root, "runtime");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(runtimeDirectory, { recursive: true });
+    const baseCommand = openOptions().command;
+    const dependencies = {
+      verifyInstallation: async () => ({
+        commandDigest: QUALIFIED_ACPX_PROFILES.antigravity.commandDigest,
+        agentServerPackageJsonPath: null,
+        agentRuntimePackageJsonPath: null,
+        openCommand: async () => baseCommand,
+      }),
+      openRuntime: (opts: AcpxRuntimePortOpenOptions) =>
+        openAntigravityAcpRuntime(opts, { awaitProviderOwnership: async () => undefined }),
+      reportRetainedCleanupFailure: () => undefined,
+    };
+    const hostOptions = {
+      runtimeDirectory,
+      normalizedSessionId: "antigravity-ordinary-host-session",
+      workingDirectory: cwd,
+      agent: "antigravity" as const,
+      model: "gemini-4-argon-medium",
+      permissionMode: "approve-all" as const,
+      environment: { GEMINI_API_KEY: "test-antigravity-key" },
+    };
+
+    const first = await AcpxRuntimeHost.open(hostOptions, dependencies);
+    let expectedIdentity: ReturnType<typeof acpxProviderSessionIdentity>;
+    try {
+      expect(first.identity().mode).toBeUndefined();
+      expect(first.identity().backendSessionId).toBe("sess-ordinary-1");
+      expectedIdentity = acpxProviderSessionIdentity(first.identity(), first.binding());
+      expect(expectedIdentity.mode).toBeUndefined();
+    } finally {
+      await first.close({ reason: "first turn done" });
+    }
+
+    const resumed = await AcpxRuntimeHost.open(
+      { ...hostOptions, expectedIdentity },
+      dependencies,
+    );
+    try {
+      expect(resumed.identity().mode).toBeUndefined();
+      expect(resumed.identity().backendSessionId).toBe("sess-ordinary-1");
+    } finally {
+      await resumed.close({ reason: "resumed turn done" });
+    }
+
+    const rpcLog = (await readFile(logFile, "utf8"))
+      .trim()
+      .split("\n")
+      .map(line => JSON.parse(line) as { method?: string; params?: { sessionId?: string } });
+    expect(rpcLog.filter(entry => entry.method === "session/new")).toHaveLength(1);
+    expect(rpcLog.filter(entry => entry.method === "session/resume")).toEqual([
+      expect.objectContaining({
+        method: "session/resume",
+        params: expect.objectContaining({ sessionId: "sess-ordinary-1" }),
+      }),
+    ]);
+  });
+
+  it("rejects non-empty provider mode passed directly to openAntigravityAcpRuntime", async () => {
+    const { openOptions } = await makeFixture("ok");
+    await expect(
+      openAntigravityAcpRuntime(openOptions({ mode: "swarm" }), { awaitProviderOwnership: async () => undefined }),
+    ).rejects.toThrow(/provider mode|ordinary/i);
+  });
 });

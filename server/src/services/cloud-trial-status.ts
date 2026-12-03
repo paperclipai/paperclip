@@ -133,13 +133,20 @@ export interface EffectiveOnboardingConfig {
 export async function resolveEffectiveOnboardingConfig(
   db: Db,
   keyStore?: CloudTrialKeyStore,
-  options: { forceRefresh?: boolean } = {},
+  options: { forceRefresh?: boolean; allowRemoteFetch?: boolean } = {},
 ): Promise<EffectiveOnboardingConfig> {
+  const allowRemoteFetch = options.allowRemoteFetch !== false;
   const [experimental, remote] = await Promise.all([
     instanceSettingsService(db)
       .getExperimental()
       .catch(() => null),
-    keyStore ? keyStore.fetchOnboardingConfig(Boolean(options.forceRefresh)) : Promise.resolve(null),
+    keyStore
+      ? allowRemoteFetch
+        ? keyStore.fetchOnboardingConfig(Boolean(options.forceRefresh))
+        : Promise.resolve(
+            keyStore.getCachedOnboardingConfig() ?? keyStore.fallbackOnboardingConfig(),
+          )
+      : Promise.resolve(null),
   ]);
 
   const legacyFlagEnabled = experimental?.enableCloudTrialInference === true;

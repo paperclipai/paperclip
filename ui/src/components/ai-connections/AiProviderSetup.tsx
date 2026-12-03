@@ -267,6 +267,7 @@ export function AiProviderSetup({
   );
   const accessDefaults = !reconnect ? (
     <ConnectionAccessDefaults
+      flat={providerGrid}
       companyId={companyId}
       extra={advanced ? modelSettings : undefined}
       agents={agents.data ?? []}
@@ -289,7 +290,7 @@ export function AiProviderSetup({
   if (!reconnect && accountsView.kind === "error") return <QueryErrorState error={accounts.error} action="load connection permissions" onRetry={accountsView.retry} retrying={accountsView.isFetching} />;
   return (
     <div className="mx-auto w-full max-w-2xl space-y-6" onSubmit={(event) => event.stopPropagation()}>
-      {!(step === "provider" && hideProviderHeading) && (
+      {!(hideProviderHeading && (providerGrid || step === "provider")) && (
         <div className="space-y-2">
           <h2 className="text-xl font-semibold">
             {step === "provider"
@@ -318,7 +319,7 @@ export function AiProviderSetup({
         </>
       ) : !advanced ? (
         <AiConnectionCredentialStep
-          inlineOpenAiSubscription={providerGrid && nativeProvider === "openai"}
+          providerDialog={providerGrid}
           companyId={companyId}
           provider={nativeProvider}
           connectionId={reconnect?.id}
