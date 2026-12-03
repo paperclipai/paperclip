@@ -16,6 +16,8 @@ describe("tool app gallery URL matching", () => {
     expect(getAppDefinitionForUrl("https://app.withgauge.com/mcp")?.slug).toBe("gauge");
     expect(getAppDefinitionForUrl("https://circleback.ai/api/mcp")?.slug).toBe("circleback");
     expect(getAppDefinitionForUrl("https://app.circleback.ai/api/mcp")?.slug).toBe("circleback");
+    expect(getAppDefinitionForUrl("https://mcp.adkit.so")?.slug).toBe("adkit");
+    expect(getAppDefinitionForUrl("https://mcp.adkit.so/core")?.slug).toBe("adkit");
     expect(getAppDefinitionForUrl("https://api.dittowords.com/v2/mcp")?.slug).toBe("ditto");
     expect(getAppDefinitionForUrl("https://www.superagent.sh/mcp")?.slug).toBe("superagent");
   });

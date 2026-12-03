@@ -296,7 +296,7 @@ describe("AppDefinition catalog", () => {
         "google-workspace-search",
       ]),
     );
-    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(66);
+    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(67);
     expect(BLOCKED_MCP_PROVIDERS.map((entry) => entry.slug)).toEqual([
       "g2",
       "vercel",
@@ -503,15 +503,15 @@ describe("AppDefinition catalog", () => {
     expect(channel("slack")?.guidanceMd).toContain("reactions");
     expect(channel("slack")?.guidanceMd).toContain("direct messages");
   });
-  it("keeps a complete, unique, dated evidence ledger for all 70 researched MCP providers", () => {
+  it("keeps a complete, unique, dated evidence ledger for all 71 researched MCP providers", () => {
     // Ledger-wide date reflects the last full re-verification (2026-08-26);
     // later provider additions carry their own research evidence, but
     // bumping the shared date would overstate freshness for the other providers.
     expect(SELF_SERVE_MCP_RESEARCH.verifiedAt).toBe("2026-08-26");
-    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(70);
+    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(71);
     expect(
       new Set(SELF_SERVE_MCP_RESEARCH.entries.map((entry) => entry.slug)),
-    ).toHaveProperty("size", 70);
+    ).toHaveProperty("size", 71);
     for (const entry of SELF_SERVE_MCP_RESEARCH.entries) {
       expect(new URL(entry.docsUrl).protocol).toBe("https:");
       expect(new URL(entry.serverUrl).protocol).toBe("https:");
@@ -948,7 +948,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(91);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(92);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1413,6 +1413,45 @@ describe("AppDefinition catalog", () => {
       expect.stringContaining("A Circleback account"),
       expect.stringContaining("anyone with the link"),
     ]);
+  });
+  it("connects AdKit's hosted server with browser sign-in, its one scope and a reviewed tool list", () => {
+    const adkit = APP_DEFINITIONS.find((app) => app.slug === "adkit")!;
+    expect(adkit).toMatchObject({
+      name: "AdKit",
+      categories: ["analytics"],
+      urlPatterns: ["https://mcp.adkit.so/*"],
+      docsUrl: "https://adkit.so/features/ads-mcp",
+      branding: { logoUrl: "/brands/apps/adkit.svg", darkLogoUrl: "/brands/apps/adkit-dark.svg" },
+      redirectConstraints: "https-or-loopback-http",
+    });
+    expect(APP_STORE_DEFINITIONS.some((app) => app.slug === "adkit")).toBe(true);
+    expect(CONNECTABLE_APP_DEFINITIONS.some((app) => app.slug === "adkit")).toBe(true);
+    expect(adkit.methods).toHaveLength(1);
+    expect(adkit.methods[0]).toMatchObject({
+      key: "mcp-oauth",
+      label: "Sign in with AdKit",
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      riskTier: "S4",
+      defaults: { serverUrl: "https://mcp.adkit.so", scopesHint: ["mcp"] },
+      capabilityProfile: { key: "write", description: expect.stringContaining("Set the adkit_manage action to Ask first") },
+    });
+    expect(adkit.methods[0]!.tenantFields ?? []).toEqual([]);
+    expect(adkit.methods[0]!.credentialFields ?? []).toEqual([]);
+    expect(adkit.methods[0]!.capabilityProfile?.description).toContain("saves each change as a draft first");
+    expect(adkit.methods[0]!.warnings).toEqual([
+      expect.stringContaining("An AdKit account"),
+      expect.stringContaining("spend real ad budget"),
+      expect.stringContaining("Paperclip shows it as destructive"),
+    ]);
+    expect(adkit.reviewedTools).toMatchObject({
+      unlisted: "write",
+      quarantineNewEntries: false,
+      read: ["adkit_status", "adkit_setup", "adkit_help", "adkit_integrations"],
+      write: ["adkit_upload_file", "adkit_feedback", "adkit_checkin"],
+      destructive: ["adkit_manage", "adkit_projects", "adkit_library", "adkit_studio"],
+    });
   });
   it("connects Gauge's hosted server with browser sign-in or an organization API key", () => {
     const gauge = APP_DEFINITIONS.find((app) => app.slug === "gauge")!;

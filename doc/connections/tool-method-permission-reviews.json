@@ -63,6 +63,28 @@
       "liveProof": "not-run"
     },
     {
+      "app": "adkit",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp"
+      ],
+      "capability": "write",
+      "supportedActions": "List, create and update AdKit projects; read connected ad platforms and assigned ad accounts; get a link that a person opens to connect an ad platform; read campaigns, ad groups, ads and results (spend, impressions, clicks, conversions) on Meta, Google, TikTok, LinkedIn, Reddit, Microsoft and X; create and change campaigns, ad groups and ads, which AdKit saves as drafts first, and publish drafts when the access level of the connection permits it; upload images and videos to an ad account; browse an ad library and keep advertiser watchlists and boards; generate ad images; read connected GA4, Search Console and Merchant Center data; read reference documentation; send feedback to AdKit. AdKit has one scope, mcp. The access level that the user chooses on the AdKit approval screen (Read-only, Draft only, or Draft + Publish) and the user's workspace role limit what the connection can do.",
+      "evidence": [
+        "https://adkit.so/features/ads-mcp",
+        "https://adkit.so/docs/agents/access-levels",
+        "https://adkit.so/docs/platforms",
+        "https://github.com/adkit/ads-mcp#tools",
+        "https://mcp.adkit.so/.well-known/oauth-protected-resource",
+        "https://mcp.adkit.so/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-03",
+      "liveProof": "not-run",
+      "evidenceLimit": "Public metadata, the provider's documentation and the provider's server source only. 2026-12-03: the protected-resource document names one authorization server and the scope mcp; the authorization-server document advertises the authorization_code and refresh_token grants, PKCE S256, public clients and a registration endpoint. Registration probes returned HTTP 200 for a localhost callback, a Paperclip Cloud HTTPS callback and a self-hosted HTTPS callback. No Paperclip account connection, sign-in, discovery, governed call, token refresh or revocation was run."
+    },
+    {
       "app": "airtable",
       "method": "mcp-oauth",
       "auth": "oauth",

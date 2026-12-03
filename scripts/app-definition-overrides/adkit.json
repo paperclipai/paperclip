@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "slug": "adkit",
+  "name": "AdKit",
+  "description": "Create, change and report on ad campaigns on Meta, Google, TikTok, LinkedIn, Reddit, Microsoft and X. AdKit saves each change as a draft first.",
+  "categories": [
+    "analytics"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/adkit.svg",
+    "darkLogoUrl": "/brands/apps/adkit-dark.svg"
+  },
+  "urlPatterns": [
+    "https://mcp.adkit.so/*"
+  ],
+  "docsUrl": "https://adkit.so/features/ads-mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-03",
+    "sourceUrl": "https://github.com/adkit/ads-mcp#tools",
+    "read": [
+      "adkit_status",
+      "adkit_setup",
+      "adkit_help",
+      "adkit_integrations"
+    ],
+    "write": [
+      "adkit_upload_file",
+      "adkit_feedback",
+      "adkit_checkin"
+    ],
+    "destructive": [
+      "adkit_manage",
+      "adkit_projects",
+      "adkit_library",
+      "adkit_studio"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": false
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with AdKit",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Read campaigns, results and competitor ads, and create and change campaigns, ad groups and ads. AdKit saves each change as a draft first. The access level that you choose on the AdKit approval screen decides if agents can publish. A published campaign spends real ad budget. Set the adkit_manage action to Ask first before agents run unattended."
+      },
+      "whenToUse": "Use browser sign-in for AdKit's hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.adkit.so",
+        "scopesHint": [
+          "mcp"
+        ]
+      },
+      "guidanceMd": "Sign in to AdKit and approve access. The AdKit approval screen shows the access level of the connection. Click Change to choose Read-only, Draft only, or Draft + Publish. No developer app registration is needed. Review the adkit_manage action on Permissions after connecting.",
+      "consoleLinks": {
+        "docs": "https://adkit.so/docs/agents/access-levels"
+      },
+      "warnings": [
+        "An AdKit account with at least one ad platform connected. The connection acts as the AdKit user who signs in and reaches the projects and ad accounts that user can reach.",
+        "AdKit can publish campaigns that spend real ad budget. AdKit saves each change as a draft first. The access level of the connection decides if agents can publish: Read-only, Draft only, or Draft + Publish. Choose Draft only on the AdKit approval screen, or set the adkit_manage action to Ask first, before agents run unattended.",
+        "The adkit_manage action reads results and also creates, changes and publishes campaigns. Paperclip shows it as destructive."
+      ],
+      "riskTier": "S4"
+    }
+  ]
+}

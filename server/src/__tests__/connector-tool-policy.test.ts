@@ -56,6 +56,25 @@ describe("reviewed connector risk dispatch", () => {
     expect(connectorToolPolicy("circleback").quarantineNewEntries).toBe(false);
   });
 
+  it("classifies AdKit's campaign tool as destructive and keeps unreviewed AdKit tools as writes", () => {
+    expect(classifyRisk({ name: "adkit_manage" }, "custom")).toBe("read");
+    for (const name of ["adkit_manage", "adkit_projects", "adkit_library", "adkit_studio"]) {
+      expect(classifyRisk({ name }, "adkit")).toBe("destructive");
+      expect(classifyRisk({ name, annotations: { readOnlyHint: false, destructiveHint: true } }, "adkit")).toBe("destructive");
+    }
+    for (const name of ["adkit_upload_file", "adkit_feedback", "adkit_checkin"]) {
+      expect(classifyRisk({ name }, "adkit")).toBe("write");
+      expect(classifyRisk({ name, annotations: { readOnlyHint: false, destructiveHint: false } }, "adkit")).toBe("write");
+    }
+    for (const name of ["adkit_status", "adkit_setup", "adkit_help", "adkit_integrations"]) {
+      expect(classifyRisk({ name, annotations: { readOnlyHint: true, destructiveHint: false } }, "adkit")).toBe("read");
+    }
+    expect(classifyRisk({ name: "adkit_reports", annotations: { readOnlyHint: true } }, "adkit")).toBe("write");
+    expect(classifyRisk({ name: "adkit_status", annotations: { readOnlyHint: false } }, "adkit")).toBe("write");
+    expect(classifyRisk({ name: "adkit_status", annotations: { destructiveHint: true } }, "adkit")).toBe("destructive");
+    expect(connectorToolPolicy("adkit").quarantineNewEntries).toBe(false);
+  });
+
   it("retains generic risk behavior when the connector has no reviewed override", () => {
     expect(classifyRisk({ name: "get_object" }, "custom")).toBe("read");
     expect(classifyRisk({ name: "new_tool", annotations: { readOnlyHint: true } }, "custom")).toBe("read");
