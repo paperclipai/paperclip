@@ -82,7 +82,6 @@ import {
   agentSkillSyncSchema,
   agentMineInboxQuerySchema,
   ADAPTER_AGNOSTIC_KEYS,
-  AGENT_DEFAULT_MAX_CONCURRENT_RUNS,
   createAgentKeySchema,
   createAgentHireSchema,
   createAgentSchema,
@@ -228,7 +227,7 @@ import {
   SetupTokenSessionError,
   assessConfidentialStartup,
   evaluateConfidentialTransport,
-  isTerminalSessionState,
+  SETUP_TOKEN_ACTIVE_STATES,
   SETUP_TOKEN_START_FAILED,
   SETUP_TOKEN_SESSION_NOT_FOUND,
   SETUP_TOKEN_PROVIDER_UNSUPPORTED,
@@ -724,7 +723,7 @@ export function agentRoutes(
           row.companyId === key.companyId &&
           row.ownerUserId === key.ownerUserId &&
           row.adapterType === key.adapterType &&
-          !isTerminalSessionState(row.state) &&
+          SETUP_TOKEN_ACTIVE_STATES.includes(row.state) &&
           row.deadline > now
         ) {
           return { ...row };
@@ -2242,9 +2241,6 @@ export function agentRoutes(
 
     if (parseBooleanLike(heartbeat.enabled) == null) {
       heartbeat.enabled = false;
-    }
-    if (parseNumberLike(heartbeat.maxConcurrentRuns) == null) {
-      heartbeat.maxConcurrentRuns = AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
     }
 
     normalizedRuntimeConfig.heartbeat = heartbeat;
@@ -4848,7 +4844,7 @@ export function agentRoutes(
           ) ?? {};
         const requestedRuntimeConfig =
           redactEventPayload(
-            (normalizedHireInput.runtimeConfig ?? agent.runtimeConfig) as Record<string, unknown>,
+            (agent.runtimeConfig ?? normalizedHireInput.runtimeConfig) as Record<string, unknown>,
           ) ?? {};
         const requestedMetadata =
           redactEventPayload(

@@ -54,6 +54,10 @@ start execution. This preference does not change the org chart or permissions.
 
 ### Agent Execution
 
+New agents, including the first agent hired during onboarding, default to no
+timer heartbeat. On-demand wakes remain enabled. Reconnecting an existing agent
+through onboarding preserves its saved heartbeat policy.
+
 Agents have an **Advanced** tab for editing their settings across all configuration tabs
 as a versioned YAML document. Instructions, skills, tools, channels, trust,
 secret operations, API keys, and revision restore use their existing domain APIs.
@@ -97,6 +101,13 @@ I am researching the Facebook ads Granola uses (current task)
 Tasks have parentage. Every task exists in service of a parent task, all the way up to the company goal. This is what keeps autonomous agents aligned — they can always answer "why am I doing this?"
 
 The current issue model includes stable issue identifiers, parent/sub-issues, blockers, a single assignee, comments, issue documents, attachments and work products, and review/approval handoffs. That structure keeps work inspectable by both the board and agents while still allowing agents to decompose work into smaller tasks.
+
+Task lists load additional pages as you scroll, with a **Load more tasks** button
+available as well. This applies to personal views, including Mine, Recent, Unread,
+Everything, and Blocked, and to organization views and their board layouts.
+Recent has no fixed 100-task cutoff. Needs attention loads task details in pages
+from its attention index. With search or task filters active, use the button to
+include older tasks. A failed page keeps loaded tasks visible and offers a retry.
 
 Canceling a task with active subtasks opens a modal headed “Cancel N active subtasks?”
 The modal lists each readable active descendant's status icon and title, without task IDs or links.

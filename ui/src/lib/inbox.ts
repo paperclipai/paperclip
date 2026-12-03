@@ -14,7 +14,6 @@ import {
 } from "./issue-filters";
 import { formatAssigneeUserLabel } from "./assignees";
 
-export const RECENT_ISSUES_LIMIT = 100;
 export const ACTIONABLE_APPROVAL_STATUSES = new Set(["pending", "revision_requested"]);
 export const DISMISSED_KEY = "paperclip:inbox:dismissed";
 export const READ_ITEMS_KEY = "paperclip:inbox:read-items";
@@ -749,7 +748,7 @@ export function sortIssuesByMostRecentActivity(a: Issue, b: Issue): number {
 }
 
 export function getRecentTouchedIssues(issues: Issue[]): Issue[] {
-  return [...issues].sort(sortIssuesByMostRecentActivity).slice(0, RECENT_ISSUES_LIMIT);
+  return [...issues].sort(sortIssuesByMostRecentActivity);
 }
 
 export function getUnreadTouchedIssues(issues: Issue[]): Issue[] {

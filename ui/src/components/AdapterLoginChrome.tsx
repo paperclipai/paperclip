@@ -533,13 +533,17 @@ export function ProviderSubscriptionCard({
       </OnboardingLoginCard>
     );
   }
-  if (mark && (mode === "submitted_code" || mode === "displayed_code")) {
+  if (mark) {
+    const nextInstruction = mode === "submitted_code" ? "Return to this window and enter the authorization code."
+      : mode === "displayed_code" ? "Enter the code below in the sign-in window."
+      : mode === "hosted_redirect" ? "Return here and paste the authorization code or callback URL."
+      : "Finish signing in and return to this window.";
     const signInInstruction = `Sign into your ${providerName} account`;
     return (
       <OnboardingLoginCard revealTogether loading={loading} instruction={
         <span className="grid gap-1">
           <span>1. {signInInstruction}{mode === "submitted_code" && " and copy the authorization code"}.</span>
-          <span>2. {mode === "submitted_code" ? "Return to this window and enter the authorization code." : "Enter the code below in the sign-in window."}</span>
+          <span>2. {nextInstruction}</span>
         </span>
       }>
         <div className="flex flex-col gap-2">
