@@ -784,7 +784,7 @@ describe("parseSetupTokenCredential", () => {
     expect(parseSetupTokenCredential(text)).toBeNull();
   });
 
-  it.each(["365 days", "11 months", "1 year"])("reads the token when the before-anchor says it is valid for %s", (validity) => {
+  it.each(["less than a day", "1 day", "364 days", "365 days", "366 days", "11 months", "1 year"])("reads the token when the before-anchor says it is valid for %s", (validity) => {
     const text = [`Your OAuth token (valid for ${validity}):`, "", FULL_TOKEN, "", SETUP_TOKEN_AFTER_ANCHOR].join("\n");
     expect(parseSetupTokenCredential(text)).toBe(FULL_TOKEN);
   });
