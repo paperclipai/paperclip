@@ -118,7 +118,8 @@ describe("Connect account dialog", () => {
       flushSync(() => button("Sign in")!.click());
       expect(open).toHaveBeenCalledOnce();
       expect(button(waiting)?.disabled).toBe(true);
-      expect(button("Next")?.disabled).toBe(true);
+      expect(button("Next")).toBeUndefined();
+      expect(button("Back")).toBeUndefined();
       expect(host.querySelector("a")).toBeNull();
     } finally {
       open.mockRestore();
