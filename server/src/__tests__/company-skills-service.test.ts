@@ -22,7 +22,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { companySkillService } from "../services/company-skills.ts";
+import { backfillLegacySkillVersions, companySkillService } from "../services/company-skills.ts";
 import { removeRuntimeSkillCache } from "../services/runtime-skill-cache.js";
 import { folderService } from "../services/folders.js";
 
@@ -3570,6 +3570,73 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(pinned).toMatchObject({ key: skill.key, versionId: before!.versionId, runtimeName: before!.runtimeName });
     expect(await fs.readFile(path.join(pinned!.source, "SKILL.md"), "utf8")).toBe(skill.markdown);
     expect(renamed.skill.currentVersionId).not.toBe(before!.versionId);
+  });
+
+  it("backfills legacy unversioned skills whose stored content is present while leaving missing-source skills unconverted", async () => {
+    const companyId = randomUUID();
+    await seedCompany(companyId);
+    const urlSkillId = randomUUID();
+    const missingBundledId = randomUUID();
+    await db.insert(companySkills).values([
+      {
+        id: urlSkillId,
+        companyId,
+        key: `company/${companyId}/legacy-url`,
+        slug: "legacy-url",
+        name: "Legacy URL Skill",
+        markdown: "---\nname: Legacy URL Skill\n---\n\nStored body.\n",
+        sourceType: "url",
+        sourceLocator: "https://example.com/legacy-url/SKILL.md",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+        currentVersionId: null,
+      },
+      {
+        id: missingBundledId,
+        companyId,
+        key: "paperclipai/paperclip/paperclip-dev",
+        slug: "paperclip-dev",
+        name: "Paperclip Dev",
+        markdown: "---\nname: Paperclip Dev\n---\n",
+        sourceType: "local_path",
+        sourceLocator: path.join(os.tmpdir(), `missing-skill-dir-${randomUUID()}`),
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+        metadata: { sourceKind: "paperclip_bundled" },
+        currentVersionId: null,
+      },
+    ]);
+
+    const beforeEntries = await svc.listRuntimeSkillEntries(companyId);
+    expect(beforeEntries.find((entry) => entry.key === `company/${companyId}/legacy-url`)).toMatchObject({
+      sourceStatus: "missing",
+      missingDetail: "This installation has no committed version. Complete legacy conversion before execution.",
+    });
+
+    const result = await backfillLegacySkillVersions(db);
+    expect(result.converted).toBe(1);
+    expect(result.failed).toEqual([
+      expect.objectContaining({
+        companyId,
+        skillId: missingBundledId,
+        key: "paperclipai/paperclip/paperclip-dev",
+      }),
+    ]);
+
+    const versions = await svc.listVersions(companyId, urlSkillId);
+    expect(versions).toHaveLength(1);
+    expect(versions[0]).toMatchObject({ revisionNumber: 1, label: "Legacy conversion" });
+    const afterEntries = await svc.listRuntimeSkillEntries(companyId);
+    expect(afterEntries.find((entry) => entry.key === `company/${companyId}/legacy-url`)).toMatchObject({
+      sourceStatus: "available",
+      versionId: versions[0]!.id,
+    });
+    expect(afterEntries.find((entry) => entry.key === "paperclipai/paperclip/paperclip-dev")).toMatchObject({
+      sourceStatus: "missing",
+      currentVersionId: null,
+    });
   });
 
 });

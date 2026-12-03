@@ -297,6 +297,7 @@ type ParsedSkillImportSource = {
 };
 
 const EXTERNAL_SKILL_SOURCE_TYPES = new Set<CompanySkillSourceType>(["github", "skills_sh", "url"]);
+const REMOTE_SKILL_FETCH_TIMEOUT_MS = 15_000;
 
 function isPinnedCommitRef(value: string | null | undefined) {
   return Boolean(value && /^[0-9a-f]{40}$/i.test(value.trim()));
@@ -3868,6 +3869,17 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           and ${companySkills.companyId} = ${companyId}
         for update
       `);
+      if (input.expectedVersionId !== undefined) {
+        const [lockedSkill] = await tx
+          .select({ currentVersionId: companySkills.currentVersionId })
+          .from(companySkills)
+          .where(and(eq(companySkills.id, skillId), eq(companySkills.companyId, companyId)))
+          .limit(1);
+        if (!lockedSkill) throw notFound("Skill not found");
+        if ((lockedSkill.currentVersionId ?? null) !== input.expectedVersionId) {
+          throw conflict("Skill version changed. Read the current version before retrying.");
+        }
+      }
       if (options.release) {
         const [existing] = await tx.select().from(companySkillVersions).where(and(
           eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.companySkillId, skillId),
@@ -6576,7 +6588,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     return out;
   }
 
-  async function snapshotRemoteImports(imported: ImportedSkill[]) {
+  async function snapshotRemoteImports(imported: ImportedSkill[], signal?: AbortSignal) {
     const snapshots = new Map<string, CompanySkillVersionFileInventoryEntry[]>();
     for (const skill of imported) {
       assertImportedSkillSourceAllowed(skill);
@@ -6595,7 +6607,9 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         if (!owner || !repo || !isPinnedCommitRef(skill.sourceRef)) throw unprocessable("Repository revision is not pinned.");
         const dir = typeof metadata.repoSkillDir === "string" ? normalizeGitHubSkillDirectory(metadata.repoSkillDir, "") : skill.slug;
         const url = resolveRawGitHubUrl(asString(metadata.hostname) ?? "github.com", owner, repo, skill.sourceRef!, path.posix.join(dir, entry.path));
-        const response = await ghFetch(url);
+        const timeoutSignal = AbortSignal.timeout(REMOTE_SKILL_FETCH_TIMEOUT_MS);
+        const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+        const response = await ghFetch(url, { signal: requestSignal });
         if (response.status === 404 || response.status === 410) throw new RemoteSkillSourceUnavailableError(`Installed file ${entry.path} no longer exists at its source: ${response.status}`);
         if (!response.ok) throw unprocessable(`Could not acquire installed file ${entry.path}: ${response.status}`);
         if (!response.body) throw unprocessable("Installed file response has no body.");
@@ -6617,8 +6631,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     return snapshots;
   }
 
-  async function captureLegacyInstallation(companyId: string, skillId: string) {
-    const skill = await getById(companyId, skillId);
+  async function captureLegacyInstallation(
+    companyId: string,
+    skillId: string,
+    options?: { skill?: CompanySkill; signal?: AbortSignal },
+  ) {
+    const skill = options?.skill ?? await getById(companyId, skillId);
     if (!skill) throw notFound("Skill not found");
     if (skill.sourceType !== "github" && skill.sourceType !== "skills_sh" && skill.sourceType !== "url") {
       throw unprocessable("Legacy installation has no exact remote source.");
@@ -6626,7 +6644,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (skill.sourceType !== "url" && !isPinnedCommitRef(skill.sourceRef)) {
       throw unprocessable("Legacy repository revision is not pinned.");
     }
-    return (await snapshotRemoteImports([skill])).get(skill.key)!;
+    return (await snapshotRemoteImports([skill], options?.signal)).get(skill.key)!;
   }
 
   async function importFromSource(companyId: string, source: string): Promise<CompanySkillImportResult> {
@@ -7649,4 +7667,75 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     listRuntimeSkillEntries,
     withRuntimeSkillEntries,
   };
+}
+
+export type LegacySkillVersionBackfillFailure = {
+  companyId: string;
+  skillId: string;
+  key: string;
+  reason: string;
+};
+
+export type LegacySkillVersionBackfillResult = {
+  scanned: number;
+  converted: number;
+  failed: LegacySkillVersionBackfillFailure[];
+};
+
+function needsLegacyVersionConversion(skill: Pick<CompanySkill, "sourceType" | "metadata">): boolean {
+  if (skill.sourceType !== "local_path") return true;
+  const sourceKind = asString(skill.metadata?.sourceKind);
+  return sourceKind === "paperclip_bundled" || sourceKind === "managed_local";
+}
+
+export async function backfillLegacySkillVersions(
+  db: Db,
+  options?: {
+    convertSkill?: (skill: CompanySkill) => Promise<void>;
+    service?: Pick<ReturnType<typeof companySkillService>, "captureLegacyInstallation" | "createVersion">;
+    signal?: AbortSignal;
+  },
+): Promise<LegacySkillVersionBackfillResult> {
+  const rows = await db
+    .select(selectCompanySkillColumns())
+    .from(companySkills)
+    .where(isNull(companySkills.currentVersionId));
+  const eligible = rows.map(toCompanySkill).filter(needsLegacyVersionConversion);
+  if (eligible.length === 0) {
+    return { scanned: 0, converted: 0, failed: [] };
+  }
+  const svc = options?.convertSkill ? null : (options?.service ?? companySkillService(db));
+  let converted = 0;
+  const failed: LegacySkillVersionBackfillFailure[] = [];
+  for (const skill of eligible) {
+    if (options?.signal?.aborted) break;
+    try {
+      if (options?.convertSkill) {
+        await options.convertSkill(skill);
+      } else {
+        const fileInventory = EXTERNAL_SKILL_SOURCE_TYPES.has(skill.sourceType)
+          ? await svc!.captureLegacyInstallation(skill.companyId, skill.id, {
+              skill,
+              signal: options?.signal,
+            })
+          : undefined;
+        await svc!.createVersion(
+          skill.companyId,
+          skill.id,
+          { expectedVersionId: null, label: "Legacy conversion" },
+          { type: "system" },
+          { skipInventoryRefresh: true, skill, ...(fileInventory ? { fileInventory } : {}) },
+        );
+      }
+      converted += 1;
+    } catch (error) {
+      failed.push({
+        companyId: skill.companyId,
+        skillId: skill.id,
+        key: skill.key,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return { scanned: eligible.length, converted, failed };
 }
