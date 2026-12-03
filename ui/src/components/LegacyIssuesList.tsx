@@ -72,6 +72,7 @@ import {
 } from "./IssueColumns";
 import { StatusIcon } from "./StatusIcon";
 import { EmptyState } from "./EmptyState";
+import { TaskListPagination } from "./TaskListPagination";
 import { Identity } from "./Identity";
 import { IssueGroupHeader } from "./IssueGroupHeader";
 import { IssueFiltersPopover } from "./IssueFiltersPopover";
@@ -489,6 +490,8 @@ interface IssuesListProps {
   mutedIssueIds?: Set<string>;
   issueBadgeById?: Map<string, string>;
   onLoadMoreIssues?: () => void;
+  loadMoreIssuesError?: unknown;
+  onRetryLoadMoreIssues?: () => void;
   onSearchChange?: (search: string) => void;
   onUpdateIssue: (id: string, data: Record<string, unknown>) => void;
 }
@@ -712,6 +715,8 @@ export function IssuesList({
   mutedIssueIds,
   issueBadgeById,
   onLoadMoreIssues,
+  loadMoreIssuesError,
+  onRetryLoadMoreIssues,
   onSearchChange,
   onUpdateIssue,
 }: IssuesListProps) {
@@ -1610,6 +1615,15 @@ export function IssuesList({
     && !isLoading
     && (hasMoreRenderedRows || (hasMoreHierarchyRows && !hierarchy.isFetching) || (hasMoreIssues && !isLoadingMoreIssues));
 
+  const pagination = <TaskListPagination
+    hasMore={hasMoreIssues || (viewState.viewMode === "list" && (hasMoreRenderedRows || hasMoreHierarchyRows))}
+    isLoadingMore={isLoadingMoreIssues || (hierarchyEnabled && hierarchy.isFetching)} error={loadMoreIssuesError}
+    loadMore={() => {
+      if (loadMoreIssuesError) (onRetryLoadMoreIssues ?? onLoadMoreIssues)?.();
+      else if (viewState.viewMode === "board") onLoadMoreIssues?.();
+      else loadMoreIssueRows();
+    }} autoLoad={false} />;
+
   useEffect(() => {
     if (!canLoadMoreIssues) return;
     let animationFrameId: number | null = null;
@@ -2448,19 +2462,17 @@ export function IssuesList({
           </Collapsible>
           );
           })}
-          {(remainingIssueRowCount > 0 || hasMoreHierarchyRows || hasMoreIssues || isLoadingMoreIssues) && (
+          {(remainingIssueRowCount > 0 || hasMoreHierarchyRows || hasMoreIssues || isLoadingMoreIssues || Boolean(loadMoreIssuesError)) && (
             <div className="py-2" data-testid="issues-load-more-sentinel">
-              <p className="text-xs text-muted-foreground">
-                {isLoadingMoreIssues || (hierarchyEnabled && hierarchy.isFetching)
-                  ? "Loading more tasks..."
-                  : remainingIssueRowCount > 0
-                    ? `Rendering ${Math.min(renderedIssueRowLimit, visibleListRowCount)} of ${visibleListRowCount} tasks`
-                    : "Scroll to load more tasks"}
-              </p>
+              {remainingIssueRowCount > 0 && <p className="text-xs text-muted-foreground">
+                {`Rendering ${Math.min(renderedIssueRowLimit, visibleListRowCount)} of ${visibleListRowCount} tasks`}
+              </p>}
+              {pagination}
             </div>
           )}
         </>
       ))}
+      {viewState.viewMode === "board" && (hasMoreIssues || isLoadingMoreIssues || loadMoreIssuesError) ? pagination : null}
     </div>
   );
 }

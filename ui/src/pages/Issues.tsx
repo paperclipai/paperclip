@@ -20,7 +20,6 @@ import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSha
 import { queryKeys } from "../lib/queryKeys";
 import { createIssueDetailLocationState } from "../lib/issueDetailBreadcrumb";
 import { EmptyState } from "../components/EmptyState";
-import { TaskListPagination } from "../components/TaskListPagination";
 import { IssuesList } from "../components/IssuesList";
 import { readIssueSortParams, type IssueSort } from "../lib/issue-sort";
 import { readIssueUpdatedParams, writeIssueUpdatedParams, type IssueUpdatedFilter } from "../lib/issue-filters";
@@ -384,7 +383,7 @@ function OrganizationIssues({
   if (issuesView.kind === "error") return <QueryErrorState size="page" error={issuesView.error} action="load tasks" onRetry={issuesView.retry} retrying={issuesView.isFetching} />;
 
   return (
-    <><IssuesList
+    <IssuesList
       key={archiveView === "archived" ? "archived" : undefined}
       issues={issues ?? []}
       getArchiveAction={getArchiveAction}
@@ -415,14 +414,13 @@ function OrganizationIssues({
       onUpdatedFilterChange={handleUpdatedFilterChange}
       hasMoreIssues={hasMoreServerIssues && !issuesQuery.isFetchNextPageError}
       onLoadMoreIssues={issuesQuery.isFetchNextPageError ? undefined : loadMoreServerIssues}
+      loadMoreIssuesError={issuesQuery.isFetchNextPageError ? issuesQuery.error : null}
+      onRetryLoadMoreIssues={loadMoreServerIssues}
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
       searchFilters={participantAgentId || workspaceIdFilter || originKind || includeBlockedBy || inboxArchive || updatedBefore ? {
         participantAgentId, workspaceId: workspaceIdFilter, originKind, inboxArchive, updatedBefore,
         ...(includeBlockedBy ? { includeBlockedBy: true } : {}),
       } : undefined}
     />
-    {hasMoreServerIssues && <TaskListPagination hasMore={hasMoreServerIssues} isLoadingMore={isFetchingNextPage}
-      error={issuesQuery.isFetchNextPageError ? issuesQuery.error : null} loadMore={loadMoreServerIssues} autoLoad={false} />}
-    </>
   );
 }
