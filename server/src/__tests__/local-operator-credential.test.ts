@@ -42,6 +42,8 @@ function startServer(operator: LocalOperatorCredential): Promise<{ server: Serve
   app.post("/api/whoami", whoami);
   app.get("/api/attachments/:id/content", whoami);
   app.get("/api/issues/:id/file-resources/content", whoami);
+  app.get("/api/agents/:id/instructions-bundle/file", whoami);
+  app.put("/api/agents/:id/instructions-bundle/file", whoami);
   app.get("/api/assets/:id/content", whoami);
   app.get("/api/heartbeat-runs/:id/provider-trace/download", whoami);
   app.get("/api/companies/:id/audit/agent-actions.csv", whoami);
@@ -184,6 +186,8 @@ describe.skipIf(!supported)("operator browser sign-in", () => {
     }
     const change = await fetch(`${base}/api/attachments/a1/content`, { method: "POST", headers: { cookie } });
     expect(await change.json()).toEqual({ type: "none", source: "none" });
+    const write = await fetch(`${base}/api/agents/a1/instructions-bundle/file`, { method: "PUT", headers: { cookie } });
+    expect(await write.json()).toEqual({ type: "none", source: "none" });
   });
 
   it("lets the browser load a file it was shown with the cookie alone", async () => {
@@ -192,6 +196,7 @@ describe.skipIf(!supported)("operator browser sign-in", () => {
       "/api/attachments/a1/content",
       "/api/assets/s1/content",
       "/api/issues/i1/file-resources/content?path=a.txt",
+      "/api/agents/a1/instructions-bundle/file?path=AGENTS.md",
       "/api/plugins/p1/bridge/stream/updates?companyId=c1",
     ]) {
       const response = await fetch(`${base}${file}`, { headers: { cookie } });

@@ -62,11 +62,15 @@ export function resolveConfigDeploymentMode(configPath: string): DeploymentMode 
  * config: `--config`, else `--instance`, else the environment and working
  * directory. The key sits next to that config file.
  */
+export function resolveLocalBoardConfigPath(opts: Pick<OpenOptions, "config" | "instance"> = {}): string {
+  if (opts.config?.trim()) return path.resolve(opts.config);
+  if (opts.instance?.trim()) return resolveDefaultConfigPath(resolvePaperclipInstanceId(opts.instance));
+  return resolveConfigPath();
+}
+
 export function resolveLocalBoardTarget(opts: Pick<OpenOptions, "config" | "instance"> = {}): LocalBoardTarget {
   const instanceOverride = opts.instance?.trim() ? resolvePaperclipInstanceId(opts.instance) : null;
-  const configPath = opts.config?.trim()
-    ? path.resolve(opts.config)
-    : instanceOverride ? resolveDefaultConfigPath(instanceOverride) : resolveConfigPath();
+  const configPath = resolveLocalBoardConfigPath(opts);
   const instanceId = instanceOverride ?? instanceIdForConfigPath(configPath) ?? resolvePaperclipInstanceId();
   return {
     configPath,

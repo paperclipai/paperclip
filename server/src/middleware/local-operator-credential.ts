@@ -36,6 +36,7 @@ export const DIRECT_BROWSER_READ_PATHS = [
   /^\/api\/attachments\/[^/]+\/content$/,
   /^\/api\/assets\/[^/]+\/content$/,
   /^\/api\/issues\/[^/]+\/file-resources\/content$/,
+  /^\/api\/agents\/[^/]+\/instructions-bundle\/file$/,
   /^\/api\/plugins\/[^/]+\/bridge\/stream\/[^/]+$/,
 ];
 

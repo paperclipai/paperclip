@@ -114,6 +114,18 @@ describe("paperclipai open", () => {
     expect(resolveRunInstanceId({ config: "/elsewhere/config.json" })).toBe("default");
   });
 
+  it("loads the selected instance's .env, not another instance's, before choosing the mode", async () => {
+    const { loadPaperclipEnvFile } = await import("../config/env.js");
+    const { resolveLocalBoardConfigPath } = await import("../commands/open.js");
+    writeInstanceConfig("default", "local_trusted");
+    writeFileSync(path.join(home, "instances", "default", ".env"), "PAPERCLIP_DEPLOYMENT_MODE=authenticated\n");
+    const fooConfig = writeInstanceConfig("foo", "local_trusted");
+    expect(resolveLocalBoardConfigPath({ instance: "foo" })).toBe(fooConfig);
+    loadPaperclipEnvFile(resolveLocalBoardConfigPath({ instance: "foo" }));
+    expect(process.env.PAPERCLIP_DEPLOYMENT_MODE).toBeUndefined();
+    expect(resolveLocalBoardTarget({ instance: "foo" }).deploymentMode).toBe("local_trusted");
+  });
+
   it("follows the server's deployment mode override from the environment", () => {
     writeInstanceConfig("default", "local_trusted");
     process.env.PAPERCLIP_DEPLOYMENT_MODE = "authenticated";
