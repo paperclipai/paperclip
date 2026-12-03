@@ -104,7 +104,8 @@ import { SwipeToArchive } from "../components/SwipeToArchive";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { Inbox as LegacyInbox } from "./LegacyInbox";
 import { useInboxTouchedIssues } from "../hooks/useInboxTouchedIssues";
-import { InboxTaskPagination } from "../components/InboxTaskPagination";
+import { useInboxMineIssues } from "../hooks/useInboxMineIssues";
+import { TaskListPagination } from "../components/TaskListPagination";
 
 import { StatusIcon } from "../components/StatusIcon";
 import { cn } from "../lib/utils";
@@ -140,7 +141,7 @@ import {
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { PageTabBar } from "../components/PageTabBar";
-import type { Approval, HeartbeatRun, InboxMineSnapshot, Issue, JoinRequest } from "@paperclipai/shared";
+import type { Approval, HeartbeatRun, Issue, JoinRequest } from "@paperclipai/shared";
 import {
   ACTIONABLE_APPROVAL_STATUSES,
   DEFAULT_INBOX_ISSUE_COLUMNS,
@@ -210,7 +211,6 @@ import {
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 const INBOX_HEARTBEAT_RUN_LIMIT = 200;
-const INBOX_ISSUE_LIST_LIMIT = 100;
 const INBOX_HOT_PATH_STALE_MS = 30_000;
 // Stable fallback so memos over unloaded or disabled issue reads do not rerun on every render.
 const NO_ISSUES: Issue[] = [];
@@ -926,8 +926,8 @@ function StreamlinedInbox({
   });
   const currentUserId = session?.user.id ?? session?.session.userId ?? null;
   const canArchiveTaskFromTab = canArchiveFromTab || (isTasksUnread && !!currentUserId);
-  const mineContextQueryKey = [...queryKeys.issues.list(selectedCompanyId!), "mine-context", currentUserId] as const;
-  const { data: mineSnapshot } = useQuery<InboxMineSnapshot>({ queryKey: mineContextQueryKey, enabled: false });
+  const minePages = useInboxMineIssues({ companyId: selectedCompanyId, userId: currentUserId, enabled: tab === "mine" });
+  const { snapshot: mineSnapshot } = minePages;
   // On a returning visit the saved query cache restores Mine's snapshot and the
   // approvals, join requests and dismissals it showed. Those stand in until the
   // reads answer, so rows show without waiting on the network.
@@ -1069,43 +1069,18 @@ function StreamlinedInbox({
   });
   usePublishSharedQueryData(sharedDashboard, dashboard, dashboardUpdatedAt);
 
-  const mineIssuesQuery = useQuery({
-    queryKey: [...queryKeys.issues.listMineByMe(selectedCompanyId!), "index", "with-routine-executions", "live-descendant-summary", INBOX_ISSUE_LIST_LIMIT, currentUserId] as const,
-    queryFn: async ({ signal }) => {
-      const snapshot = await issuesApi.inboxMine(selectedCompanyId!, { signal });
-      if (snapshot.userId !== currentUserId) {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
-        throw new ApiError("Your account changed. Refresh the inbox.", 409, { error: "account_changed" });
-      }
-      queryClient.setQueryData(mineContextQueryKey, snapshot);
-      return snapshot.issues as Issue[];
-    },
-    enabled: !!selectedCompanyId && !!currentUserId && tab === "mine",
-    refetchOnMount: mineSnapshot ? undefined : "always",
-    refetchOnWindowFocus: false,
-    staleTime: mineSnapshot ? INBOX_HOT_PATH_STALE_MS : 0,
-    // A successful aggregate can still omit a failed source. React Query's
-    // error retries do not run for that 200 response, so retry those sources.
-    refetchInterval: () => {
-      const snapshot = queryClient.getQueryData<InboxMineSnapshot>(mineContextQueryKey);
-      return [snapshot?.failureError, snapshot?.contextError].some(error =>
-        error && isTransientError(new ApiError(error.message, error.status, null))) ? 5_000 : false;
-    },
-  });
-  const { data: mineIssuesRaw = NO_ISSUES, isLoading: isMineIssuesLoading, error: mineIssuesError } = mineIssuesQuery;
+  const { issues: mineIssuesRaw, query: mineIssuesQuery, queryKey: mineIssuesQueryKey } = minePages;
+  const { isLoading: isMineIssuesLoading, error: mineIssuesError } = mineIssuesQuery;
   const mineIssuesView = useQueryView(mineIssuesQuery);
-  const mineIssuesQueryKey = [...queryKeys.issues.listMineByMe(selectedCompanyId!), "index", "with-routine-executions", "live-descendant-summary", INBOX_ISSUE_LIST_LIMIT, currentUserId] as const;
-  // Mine owns one coherent response: broadcasting only its task array would
-  // refresh that array while another tab retained stale parent/failure context.
-  // Each tab uses the authenticated aggregate read; the server coalesces it.
 
   const touchedPages = useInboxTouchedIssues({
     companyId: selectedCompanyId,
     userId: currentUserId,
     hideArchived: isTasksUnread,
     enabled: !!selectedCompanyId && (tab !== "mine" && tab !== "blocked" || normalizedSearchQuery.length > 0),
-    paginate: tab === "all",
+    unreadOnly: tab === "unread",
   });
+  const taskPages = tab === "mine" ? minePages : touchedPages;
   const { issues: touchedIssuesRaw } = touchedPages;
   const { isLoading: isTouchedIssuesLoading, error: touchedIssuesError } = touchedPages.query;
   const touchedIssuesView = useQueryView(touchedPages.query);
@@ -1249,8 +1224,8 @@ function StreamlinedInbox({
     [locallyArchivedIssueIds, mineIssuesRaw],
   );
   const touchedIssues = useMemo(
-    () => getRecentTouchedIssues(touchedIssuesRaw, tab === "all" ? Number.POSITIVE_INFINITY : undefined).filter((issue) => !locallyArchivedIssueIds.has(issue.id)),
-    [locallyArchivedIssueIds, touchedIssuesRaw, tab],
+    () => getRecentTouchedIssues(touchedIssuesRaw).filter((issue) => !locallyArchivedIssueIds.has(issue.id)),
+    [locallyArchivedIssueIds, touchedIssuesRaw],
   );
   const sourceSearchIds = useMemo(() => [...new Set([...mineIssuesRaw, ...touchedIssuesRaw].map((issue) => issue.id))].sort(), [mineIssuesRaw, touchedIssuesRaw]);
   const sourceSearchQuery = useQuery<Issue[]>({
@@ -3641,9 +3616,9 @@ function StreamlinedInbox({
         </>
       )}
 
-      {tab === "all" && allLoaded && !listError && showTouchedCategory && (
-        <InboxTaskPagination hasMore={touchedPages.hasMore} isLoadingMore={touchedPages.isLoadingMore}
-          error={touchedPages.loadMoreError} loadMore={touchedPages.loadMore}
+      {tab !== "blocked" && allLoaded && !listError && (tab !== "all" || showTouchedCategory) && (
+        <TaskListPagination hasMore={taskPages.hasMore} isLoadingMore={taskPages.isLoadingMore}
+          error={taskPages.loadMoreError} loadMore={taskPages.loadMore}
           autoLoad={!normalizedSearchQuery && activeIssueFilterCount === 0} />
       )}
 

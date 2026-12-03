@@ -20,6 +20,7 @@ import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSha
 import { queryKeys } from "../lib/queryKeys";
 import { createIssueDetailLocationState } from "../lib/issueDetailBreadcrumb";
 import { EmptyState } from "../components/EmptyState";
+import { TaskListPagination } from "../components/TaskListPagination";
 import { IssuesList } from "../components/IssuesList";
 import { readIssueSortParams, type IssueSort } from "../lib/issue-sort";
 import { readIssueUpdatedParams, writeIssueUpdatedParams, type IssueUpdatedFilter } from "../lib/issue-filters";
@@ -314,6 +315,7 @@ function OrganizationIssues({
       includeAgentCreatedTasks,
       originKind,
       "infinite",
+      syncedSearch.trim(),
       issuePageSize,
       serverSortField,
       serverSortDir,
@@ -324,6 +326,7 @@ function OrganizationIssues({
     ],
     queryFn: ({ pageParam, signal }) => issuesApi.listCompact(selectedCompanyId!, {
       projection: streamlinedUiEnabled ? "index" : undefined,
+      q: syncedSearch.trim() || undefined,
       participantAgentId,
       inboxArchive,
       workspaceId: workspaceIdFilter,
@@ -346,13 +349,12 @@ function OrganizationIssues({
   });
 
   const { data: issuePages, isFetchingNextPage, hasNextPage, fetchNextPage } = issuesQuery;
-  const issuesView = useQueryView(issuesQuery);
+  const issuesView = useQueryView({ ...issuesQuery, ...(issuesQuery.isFetchNextPageError ? { error: null, status: "success" as const } : {}) });
   // The task list is loaded once its first page of rows has rendered.
   usePageContentReady(!selectedCompanyId || (issuesView.kind !== "loading" && issuesView.kind !== "reconnecting"));
   const issues = useMemo(() => mergeIssuePagesStable(issuePages?.pages ?? []) as Issue[], [issuePages]);
   const liveIssueIds = useMemo(() => collectLiveIssueIds(liveRuns, issues), [issues, liveRuns]);
-  const hasMoreServerIssues = syncedSearch.trim().length === 0
-    && hasNextPage === true;
+  const hasMoreServerIssues = hasNextPage === true;
   const loadMoreServerIssues = useCallback(() => {
     if (!hasNextPage || isFetchingNextPage || fetchNextPageInFlightRef.current) return;
     fetchNextPageInFlightRef.current = true;
@@ -382,11 +384,12 @@ function OrganizationIssues({
   if (issuesView.kind === "error") return <QueryErrorState size="page" error={issuesView.error} action="load tasks" onRetry={issuesView.retry} retrying={issuesView.isFetching} />;
 
   return (
-    <IssuesList
+    <><IssuesList
       key={archiveView === "archived" ? "archived" : undefined}
       issues={issues ?? []}
       getArchiveAction={getArchiveAction}
       preloadTaskChats
+      pagedIssuesProvided
       isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting"}
       isLoadingMoreIssues={isFetchingNextPage}
       agents={agents}
@@ -418,5 +421,8 @@ function OrganizationIssues({
         ...(includeBlockedBy ? { includeBlockedBy: true } : {}),
       } : undefined}
     />
+    {hasMoreServerIssues && <TaskListPagination hasMore={hasMoreServerIssues} isLoadingMore={isFetchingNextPage}
+      error={issuesQuery.isFetchNextPageError ? issuesQuery.error : null} loadMore={loadMoreServerIssues} autoLoad={false} />}
+    </>
   );
 }

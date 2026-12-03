@@ -4,13 +4,14 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Issue } from "@paperclipai/shared";
-import { InboxTaskPagination } from "@/components/InboxTaskPagination";
+import { TaskListPagination } from "@/components/TaskListPagination";
 import { getRecentTouchedIssues } from "@/lib/inbox";
 import { queryKeys } from "@/lib/queryKeys";
 import { removeIssueFromInboxCaches, restoreIssueToInboxCaches, snapshotInboxIssueCaches } from "@/lib/inboxArchiveCache";
 import { useInboxTouchedIssues } from "./useInboxTouchedIssues";
+import { useInboxMineIssues } from "./useInboxMineIssues";
 
-const api = vi.hoisted(() => ({ listCompact: vi.fn(), publish: vi.fn() }));
+const api = vi.hoisted(() => ({ listCompact: vi.fn(), inboxMine: vi.fn(), publish: vi.fn() }));
 vi.mock("@/api/issues", () => ({ issuesApi: api }));
 vi.mock("./useSharedPolling", () => ({
   useSharedPollingQuery: () => ({}),
@@ -24,6 +25,7 @@ let client: QueryClient;
 let current: ReturnType<typeof useInboxTouchedIssues>;
 let options: Parameters<typeof useInboxTouchedIssues>[0];
 let autoLoad: boolean;
+let mineMode: boolean;
 
 const issue = (index: number) => ({
   id: `task-${index}`, title: `Task ${index}`, companyId: "company-1",
@@ -31,11 +33,13 @@ const issue = (index: number) => ({
 } as Issue);
 
 function Harness() {
-  current = useInboxTouchedIssues(options);
-  const visible = getRecentTouchedIssues(current.issues, options.paginate ? Number.POSITIVE_INFINITY : undefined);
+  const touched = useInboxTouchedIssues({ ...options, enabled: options.enabled && !mineMode });
+  const mine = useInboxMineIssues({ ...options, enabled: options.enabled && mineMode });
+  current = mineMode ? mine : touched;
+  const visible = getRecentTouchedIssues(current.issues);
   return <>
     <div data-testid="tasks">{visible.map(task => <span key={task.id}>{task.title}</span>)}</div>
-    <InboxTaskPagination hasMore={current.hasMore} isLoadingMore={current.isLoadingMore}
+    <TaskListPagination hasMore={current.hasMore} isLoadingMore={current.isLoadingMore}
       error={current.loadMoreError} loadMore={current.loadMore} autoLoad={autoLoad} />
   </>;
 }
@@ -58,8 +62,9 @@ beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   container = document.createElement("div");
   root = createRoot(container);
-  options = { companyId: "company-1", userId: "user-1", hideArchived: false, enabled: true, paginate: true };
+  options = { companyId: "company-1", userId: "user-1", hideArchived: false, unreadOnly: false, enabled: true };
   autoLoad = true;
+  mineMode = false;
 });
 
 afterEach(async () => {
@@ -166,7 +171,7 @@ it("keeps each page compatible with archive rollback and live invalidation", asy
   await vi.waitFor(() => expect(visibleIds()).toHaveLength(100));
   await clickMore();
   await vi.waitFor(() => expect(visibleIds()).toHaveLength(105));
-  const snapshot = snapshotInboxIssueCaches(client, "company-1");
+  const snapshot = snapshotInboxIssueCaches(client, "company-1").filter(([, data]) => data !== undefined);
   expect(snapshot).toHaveLength(2);
   expect(snapshot.every(([, data]) => Array.isArray(data))).toBe(true);
   await act(async () => removeIssueFromInboxCaches(client, "company-1", "task-103"));
@@ -193,7 +198,7 @@ it("lets filtered views and browsers without IntersectionObserver load older tas
   await vi.waitFor(() => expect(visibleIds()).toHaveLength(101));
 });
 
-it("resets history for another account, company, or bounded view", async () => {
+it("resets history for another account, company, or unread view", async () => {
   api.listCompact.mockImplementation(async (companyId, filters) =>
     Array.from({ length: 100 }, (_, index) => ({ ...issue(filters.offset + index), title: `${companyId} task ${filters.offset + index}` })));
   await render();
@@ -208,8 +213,40 @@ it("resets history for another account, company, or bounded view", async () => {
   await vi.waitFor(() => expect(visibleIds()[0]).toBe("company-2 task 0"));
   expect(visibleIds()).toHaveLength(100);
   expect(api.listCompact.mock.calls.slice(-2).map(([, filters]) => filters.offset)).toEqual([0, 0]);
-  options = { ...options, paginate: false };
+  options = { ...options, unreadOnly: true, hideArchived: true };
   await render();
+  await vi.waitFor(() => expect(current.issues).toHaveLength(100));
+  expect(current.hasMore).toBe(true);
+  expect(api.listCompact.mock.lastCall?.[1]).toMatchObject({ unreadForUserId: "me", inboxArchivedByUserId: "me", offset: 0 });
+});
+
+it.each(["Recent", "Unread"])("paginates %s past 100 tasks", async view => {
+  options = { ...options, unreadOnly: view === "Unread", hideArchived: view === "Unread" };
+  api.listCompact.mockImplementation(async (_company, filters) =>
+    Array.from({ length: filters.offset ? 15 : 100 }, (_, index) => issue(filters.offset + index)));
+  await render();
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(100));
+  await clickMore();
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(115));
   expect(current.hasMore).toBe(false);
-  expect(container.querySelector("button")).toBeNull();
+  expect(api.listCompact.mock.lastCall?.[1]).toMatchObject({ offset: 100, limit: 100,
+    unreadForUserId: view === "Unread" ? "me" : undefined });
+});
+
+it("paginates Mine while preserving its coherent first-page snapshot", async () => {
+  mineMode = true;
+  const snapshot = { userId: "user-1", issues: Array.from({ length: 100 }, (_, index) => issue(index)),
+    contextIssues: [issue(500)], failureRuns: [], failureIssueIds: [] };
+  api.inboxMine.mockResolvedValue(snapshot);
+  api.listCompact.mockResolvedValue(Array.from({ length: 15 }, (_, index) => issue(100 + index)));
+  await render();
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(100));
+  expect(api.listCompact).not.toHaveBeenCalled();
+  await clickMore();
+  await vi.waitFor(() => expect(visibleIds()).toHaveLength(115));
+  expect(api.inboxMine).toHaveBeenCalledTimes(1);
+  expect(api.listCompact.mock.lastCall?.[1]).toMatchObject({ offset: 100, limit: 100,
+    touchedByUserId: "me", inboxArchivedByUserId: "me", projection: "index" });
+  expect(client.getQueryData([...queryKeys.issues.list("company-1"), "mine-context", "user-1"])).toEqual(snapshot);
+  expect(current.hasMore).toBe(false);
 });
