@@ -3087,7 +3087,8 @@ describe("TaskChatComposer", () => {
       expect(container.textContent).not.toContain("Write instead");
     });
 
-    it("collapses the takeover to its header and expands it again without losing the question", () => {
+    it("collapses the takeover to its header and expands it again without losing the draft answer", async () => {
+      const onSubmit = vi.fn();
       renderComposer({
         onAdd: vi.fn(),
         workMode: "standard",
@@ -3107,11 +3108,14 @@ describe("TaskChatComposer", () => {
                       prompt: "Which approach?",
                       required: true,
                       answerMode: "single_select",
-                      options: [{ id: "a", label: "Option one" }],
+                      options: [
+                        { id: "a", label: "Option one" },
+                        { id: "b", label: "Option two" },
+                      ],
                     },
                   ],
                 }}
-                onSubmit={vi.fn()}
+                onSubmit={onSubmit}
               />
             ),
             onDismiss: vi.fn(),
@@ -3121,7 +3125,14 @@ describe("TaskChatComposer", () => {
 
       const body = () => container.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-body"]');
       const header = () => container.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-header"]');
+      const optionTwo = () =>
+        Array.from(container.querySelectorAll<HTMLElement>('[role="radio"]')).find((el) =>
+          el.textContent?.includes("Option two"),
+        );
       expect(body()?.classList.contains("hidden")).toBe(false);
+      flushSync(() => optionTwo()?.click());
+      await flushAsync();
+      expect(optionTwo()?.getAttribute("aria-checked")).toBe("true");
 
       const collapse = header()?.querySelector<HTMLButtonElement>('button[aria-label="Collapse Questions"]');
       expect(collapse?.getAttribute("aria-expanded")).toBe("true");
@@ -3135,7 +3146,10 @@ describe("TaskChatComposer", () => {
       expect(header()?.querySelector('button[aria-label="Dismiss Questions"]')).not.toBeNull();
 
       flushSync(() => expand?.click());
+      await flushAsync();
       expect(body()?.classList.contains("hidden")).toBe(false);
+      expect(optionTwo()?.getAttribute("aria-checked")).toBe("true");
+      expect(onSubmit).not.toHaveBeenCalled();
     });
 
     it("keeps title, pending count, pagination, and dismiss on one header row", () => {
