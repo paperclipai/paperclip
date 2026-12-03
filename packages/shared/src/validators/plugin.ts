@@ -169,6 +169,7 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
   skillKeys: z.array(z.string().min(1).max(100)).max(100).optional(),
   requiresAgent: z.boolean().optional(),
   supportsTasks: z.boolean().optional(),
+  defaultMaxConcurrentRuns: z.number().int().min(1).max(50).optional(),
   supportedAdapters: z.array(z.string().regex(/^[a-z0-9][a-z0-9_:-]{0,63}$/)).max(64).optional(),
   freshWorkspaceVersion: z.literal(1).optional(),
   creationOperationVersion: z.literal(1).optional(),

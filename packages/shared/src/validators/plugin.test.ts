@@ -352,6 +352,16 @@ describe("plugin UI slot validators", () => {
 });
 
 describe("sandbox provider capability declaration validators", () => {
+  it("bounds an optional per-agent concurrency default", () => {
+    for (const value of [1, 2, 50]) {
+      const parsed = pluginManifestV1Schema.parse(buildSandboxProviderManifest({ defaultMaxConcurrentRuns: value }));
+      expect(parsed.environmentDrivers?.[0]?.defaultMaxConcurrentRuns).toBe(value);
+    }
+    for (const value of [0, 51, 1.5, "2"]) {
+      expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ defaultMaxConcurrentRuns: value })).success).toBe(false);
+    }
+  });
+
   it("preserves a declared acquisition budget and keeps it optional", () => {
     const parsed = pluginManifestV1Schema.parse(
       buildSandboxProviderManifest({ defaultAcquireTimeoutMs: 300_000 }),
