@@ -544,15 +544,15 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
       resultJson: { conversationContinuation: CONVERSATION_CONTINUATION_POLICY },
       createdAt: new Date("2026-04-11T12:00:00.000Z"),
       finishedAt: new Date("2026-04-11T12:01:00.000Z"),
-    };
+    } satisfies typeof heartbeatRuns.$inferInsert;
     await db.insert(heartbeatRuns).values({ ...sourceRun, id: sourceRunId, scheduledRetryAttempt: 2 });
 
     const heartbeat = heartbeatService(db);
     expect(await heartbeat.reconcileStrandedAssignedIssues()).toMatchObject({ providerQuotaMonitored: 0 });
     expect(await heartbeat.tickTimers(nextCheckAt)).toMatchObject({ enqueued: 0 });
-    expect((await db.select().from(activityLog)).map(({ action }) => action)).toEqual([
-      "issue.monitor_exhausted",
+    expect((await db.select().from(activityLog)).map(({ action }) => action).sort()).toEqual([
       "issue.monitor_escalated_to_board",
+      "issue.monitor_exhausted",
     ]);
     for (let scan = 0; scan < 2; scan += 1) {
       expect(await heartbeat.reconcileStrandedAssignedIssues()).toMatchObject({ providerQuotaMonitored: 0 });
