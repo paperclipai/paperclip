@@ -1356,6 +1356,7 @@ type IssueDetailChatTabProps = {
   onDeleteComment?: (commentId: string) => Promise<void> | void;
   onPauseWorkRun?: (runId: string, feedback?: "composer") => Promise<void>;
   onStopResponse?: (runId: string) => Promise<void>;
+  onStopStartingResponse?: () => Promise<void>;
   stopResponsePending?: boolean;
   pauseWorkPending?: boolean;
   pauseWorkScope?: "leaf" | "subtree";
@@ -1492,6 +1493,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onDeleteComment,
   onPauseWorkRun,
   onStopResponse,
+  onStopStartingResponse,
   stopResponsePending,
   pauseWorkPending,
   pauseWorkScope,
@@ -2893,9 +2895,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onWorkModeChange={onWorkModeChange}
             stopPending={grokWork ? stopGrokWork.isPending : stopResponsePending}
             onCancelRun={
-              grokWork && interruptibleIssueRun ? () => stopGrokWork.mutateAsync(interruptibleIssueRun).then(() => undefined) : interruptibleIssueRun && onStopResponse
-                ? () => onStopResponse(interruptibleIssueRun.id)
-                : undefined
+              grokWork && interruptibleIssueRun
+                ? () => stopGrokWork.mutateAsync(interruptibleIssueRun).then(() => undefined)
+                : interruptibleIssueRun && onStopResponse
+                  ? () => onStopResponse(interruptibleIssueRun.id)
+                  : onStopStartingResponse
             }
             onImageClick={onImageClick}
             onRefreshLatestComments={onRefreshLatestComments}
@@ -4940,11 +4944,53 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       const stoppedRun = await heartbeatsApi.cancel(runId);
       await waitForStoppedRuns([runId], { initialRuns: [stoppedRun] });
     },
-    onSettled: () => Promise.all([
-      queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(issueId!) }),
-      queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(issueId!) }),
-    ]),
+    onSettled: () => Promise.all(
+      issueCacheRefs.flatMap((ref) => [
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) }),
+      ]),
+    ),
   });
+  const pendingCommentSubmissionRef = useRef<Promise<unknown> | null>(null);
+  const pendingCommentIssueIdRef = useRef<string | null>(null);
+  const stopStartingResponse = useCallback(async () => {
+    const pendingSubmission = pendingCommentSubmissionRef.current;
+    if (pendingSubmission) {
+      await pendingSubmission.catch(() => undefined);
+    }
+    const targetIssueId = issue?.id ?? issueId ?? pendingCommentIssueIdRef.current;
+    if (!targetIssueId) return;
+    const findLiveRun = async () => {
+      for (const ref of new Set([targetIssueId, ...issueCacheRefs])) {
+        const cached = readIssueRunStateFromCache(queryClient, ref, issue).interruptibleIssueRun;
+        if (cached) return cached;
+      }
+      const live = await heartbeatsApi.liveRunsForIssue(targetIssueId);
+      const liveMatch = resolveInterruptibleIssueRun(null, live);
+      if (liveMatch) return liveMatch;
+      const active = await heartbeatsApi.activeRunForIssue(targetIssueId);
+      return resolveInterruptibleIssueRun(active, live);
+    };
+    let targetRun = await findLiveRun();
+    const deadline = Date.now() + 5_000;
+    while (!targetRun && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      targetRun = await findLiveRun();
+    }
+    if (!targetRun) {
+      invalidateIssueRunState();
+      return;
+    }
+    const targetAgent = agentMap.get(targetRun.agentId);
+    if (targetAgent?.adapterType === "paperclip_runner" && targetAgent.adapterConfig.provider === "grok_bot") {
+      await grokBotApi.stop(targetAgent.companyId, targetRun.agentId, targetRun.id);
+      invalidateIssueRunState();
+      return;
+    }
+    await stopResponse.mutateAsync(targetRun.id);
+  }, [agentMap, invalidateIssueRunState, issue, issueCacheRefs, issueId, queryClient, stopResponse]);
   const cancelTask = useTaskCancellation();
   const stopAndFinalizeRun = useMutation({
     mutationFn: async ({
@@ -5202,6 +5248,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     }, { assertCurrentAccount }) => {
       if (issue?.conversationAgentId) clearLegacyChatMessageRequests(`${issue.companyId}:${currentUserId}:${issue.conversationAgentId}`);
       const writableIssueId = await resolveWritableIssueId();
+      pendingCommentIssueIdRef.current = writableIssueId;
       assertCurrentAccount();
       // Conversation messages use the ordered, idempotent comments endpoint.
       // Save the conversation's run preferences before admitting the next message.
@@ -5353,6 +5400,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         resolveMutationActivityTarget(comment.issueId, context?.targetIssue),
         new Date(comment.createdAt).getTime(),
       );
+      for (const ref of new Set([...issueCacheRefs, comment.issueId])) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) });
+      }
     },
     onError: (err, _variables, context) => {
       if (context?.optimisticCommentId) {
@@ -5808,6 +5859,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             (entry) => entry.clientId !== context.optimisticCommentId,
           ),
         );
+      }
+      for (const ref of new Set([...issueCacheRefs, nextIssue.id])) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) });
       }
     },
     onError: (err, _variables, context) => {
@@ -7140,22 +7195,26 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       nativeCommand?: "swarm",
     ) => {
       // A swarm request always uses the comments endpoint, which checks it.
-      if (nativeCommand) {
-        await addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, nativeCommand });
-        return;
+      const submission = nativeCommand
+        ? addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, nativeCommand })
+        : !issue?.conversationAgentId && (reassignment || runSettings)
+          ? addCommentAndReassign.mutateAsync({
+              body,
+              reopen,
+              reassignment,
+              attachmentIds,
+              clientRequestId,
+              runSettings,
+            })
+          : addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, runSettings });
+      pendingCommentSubmissionRef.current = submission;
+      try {
+        await submission;
+      } finally {
+        if (pendingCommentSubmissionRef.current === submission) {
+          pendingCommentSubmissionRef.current = null;
+        }
       }
-      if (!issue?.conversationAgentId && (reassignment || runSettings)) {
-        await addCommentAndReassign.mutateAsync({
-          body,
-          reopen,
-          reassignment,
-          attachmentIds,
-          clientRequestId,
-          runSettings,
-        });
-        return;
-      }
-      await addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, runSettings });
     },
     [addComment, addCommentAndReassign, issue?.conversationAgentId],
   );
@@ -9016,6 +9075,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   }
                   onStopResponse={canManageTreeControl
                     ? (runId) => stopResponse.mutateAsync(runId)
+                    : undefined}
+                  onStopStartingResponse={canManageTreeControl
+                    ? stopStartingResponse
                     : undefined}
                   stopResponsePending={stopResponse.isPending}
                   pauseWorkPending={

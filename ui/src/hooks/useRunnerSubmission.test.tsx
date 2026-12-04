@@ -64,3 +64,26 @@ it("ends reopened startup on a later completion, but keeps a normal terminal not
     await act(async () => root.unmount()); container.remove();
   }
 });
+
+it("clears pending optimistic startup immediately when cancelled", async () => {
+  const container = document.createElement("div"); document.body.append(container);
+  const root = createRoot(container);
+  function View() {
+    const submission = useRunnerSubmission({ issueId: "task", agentId: "agent", agent: { status: "idle" },
+      issueStatus: "todo", runId: null, comments: [] });
+    return <>
+      <button onClick={() => submission.begin("message")}>Send</button>
+      <button onClick={() => submission.cancel()}>Stop</button>
+      {submission.pending && <span>Starting response</span>}
+    </>;
+  }
+  try {
+    await act(async () => root.render(<View />));
+    await act(async () => container.querySelectorAll("button")[0].click());
+    expect(container.textContent).toContain("Starting response");
+    await act(async () => container.querySelectorAll("button")[1].click());
+    expect(container.textContent).not.toContain("Starting response");
+  } finally {
+    await act(async () => root.unmount()); container.remove();
+  }
+});

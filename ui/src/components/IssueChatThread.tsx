@@ -5128,12 +5128,14 @@ const IssueChatComposer = forwardRef<
     [],
   );
 
+  const canShowStop = Boolean(onStop || stopControl.stopping);
   const showStop =
     !submitting &&
     !attaching &&
     body.trim().length === 0 &&
     composerAttachments.length === 0 &&
-    Boolean(onStop || stopControl.stopping);
+    canShowStop;
+  const showSecondaryStop = canShowStop && !showStop;
 
   async function handleSubmit() {
     if (composerPause) return;
@@ -5852,13 +5854,31 @@ const IssueChatComposer = forwardRef<
             )}
           </Button>
         ) : (
-          <Button
-            size="sm"
-            disabled={!canSubmit}
-            onClick={() => void handleSubmit()}
-          >
-            {submitting ? "Posting..." : "Send"}
-          </Button>
+          <>
+            {showSecondaryStop ? (
+              <Button
+                variant="outline"
+                size="icon-sm"
+                disabled={stopControl.stopping}
+                onClick={() => void stopControl.stop()}
+                aria-label={stopControl.stopping ? "Stopping…" : "Stop"}
+                title="Stop response"
+              >
+                {stopControl.stopping ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                ) : (
+                  <Square className="h-3.5 w-3.5 fill-current" aria-hidden />
+                )}
+              </Button>
+            ) : null}
+            <Button
+              size="sm"
+              disabled={!canSubmit}
+              onClick={() => void handleSubmit()}
+            >
+              {submitting ? "Posting..." : "Send"}
+            </Button>
+          </>
         )}
       </div>
 
@@ -6259,6 +6279,7 @@ export function IssueChatThread({
     takingLonger: submissionTakingLonger,
     begin: beginSubmission,
     reject: rejectSubmission,
+    cancel: cancelSubmission,
     blocked: startupBlocked,
   } = useRunnerSubmission({
     issueId,
@@ -6973,9 +6994,16 @@ export function IssueChatThread({
                 mentions={mentions}
                 agentMap={agentMap}
                 hasActiveRun={!!hasActiveRun}
-                // A run still waiting in line is stoppable too: Stop takes the
-                // task out of the agent's queue before it ever starts.
-                onStop={activeRunIds.size > 0 ? onCancelRun : undefined}
+                // A run still waiting in line or starting after submission is
+                // stoppable too: Stop cancels it before the environment boots.
+                onStop={
+                  (activeRunIds.size > 0 || (submissionPending && !startupBlocked)) && onCancelRun
+                    ? async () => {
+                        await onCancelRun();
+                        cancelSubmission();
+                      }
+                    : undefined
+                }
                 stopPending={stopPending}
                 stopScope={stopScope}
                 currentUserId={currentUserId}

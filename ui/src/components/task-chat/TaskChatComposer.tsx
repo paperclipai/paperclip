@@ -852,12 +852,17 @@ export function TaskChatComposer({
   // Sending mid-upload would silently drop the pending file from the comment;
   // sending past a failed chip would discard the file the user selected and
   // clear its error state, so both hold submission until resolved or removed.
-  const showStop =
+  const canShowStop =
     !queuedEdit &&
-    !submitting &&
-    body.trim().length === 0 &&
-    attachments.length === 0 &&
     Boolean(onStop || stopControl.stopping);
+  const hasDraftContent =
+    body.trim().length > 0 || attachments.length > 0;
+  const showStop =
+    canShowStop &&
+    !submitting &&
+    !hasDraftContent;
+  const showSecondaryStop =
+    canShowStop && !showStop;
   const uploadPending = attachments.some((item) => item.status === "uploading");
   const uploadFailed = attachments.some((item) => item.status === "error");
   const takeoverVisible = Boolean(takeover && !pause);
@@ -1711,6 +1716,24 @@ export function TaskChatComposer({
                 className="h-8 shrink-0 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
               >
                 Cancel
+              </button>
+            ) : null}
+            {showSecondaryStop ? (
+              <button
+                type="button"
+                onClick={() => void stopControl.stop()}
+                disabled={disabled || stopControl.stopping}
+                title={stopControl.stopping ? "Stopping…" : "Stop response"}
+                aria-label={stopControl.stopping ? "Stopping…" : "Stop"}
+                className="flex size-8 min-h-8 min-w-8 shrink-0 aspect-square items-center justify-center rounded-full border border-border bg-secondary text-secondary-foreground transition-transform hover:scale-105 hover:bg-accent disabled:scale-100 disabled:opacity-50"
+                data-testid="task-chat-composer-stop"
+                data-slot="icon-button"
+              >
+                {stopControl.stopping ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                ) : (
+                  <Square className="h-3.5 w-3.5 fill-current" aria-hidden />
+                )}
               </button>
             ) : null}
             <button

@@ -70,6 +70,7 @@ import {
   hasConversationContinuationPolicy,
 } from "../conversation-continuation.js";
 import {
+  abortRunPreparation,
   adapterExecutionControls,
   captureAdapterStopOwnership,
   reportAdapterStopIfUnsettled,
@@ -1481,6 +1482,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         }
         await acknowledgeBudgetCancellation(run, terminationProof);
       }
+      if (run.status === "cancelled") {
+        abortRunPreparation(run.id, reason);
+      }
       if (run.status === "cancelled" && readNativeStartupCleanup(run)?.state === "complete" && await settleStartupCleanup(run)) {
         await releaseStartupCleanup(run, reason);
       }
@@ -1790,6 +1794,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         }
       })();
       const cancelled = cancellation.run;
+      if (cancelled?.status === "cancelled") {
+        abortRunPreparation(run.id, reason);
+      }
 
       if (cancellation.updated && cancelled) {
         if (readNativeStartupCleanup(cancelled)) await settleStartupCleanup(cancelled);
