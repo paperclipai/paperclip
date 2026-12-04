@@ -2862,19 +2862,17 @@ describe("TaskChatComposer", () => {
       expect(onAdd).toHaveBeenLastCalledWith("Continue the conversation", undefined, undefined, undefined,
         expect.any(String), { model: null, effort: "high", fast: false });
 
+      paint("other", { assignee: otherAgent });
+      await waitForEffort();
+      expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("Claude Sonnet 4.5");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: null, effort: "high", fast: false });
+
       resetCatalog();
       let finishDiscovery!: (models: typeof availableModels) => void;
       catalog.mockImplementation(() => new Promise((resolve) => { finishDiscovery = resolve; }));
       paint("second");
       expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("claude-sonnet-4-6");
-      await act(async () => sendButton().click());
-      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: "claude-sonnet-4-6", effort: "high", fast: false });
-
-      paint("other", { assignee: otherAgent });
-      await act(async () => sendButton().click());
-      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", null);
-
-      paint("back-to-first-agent");
       await act(async () => sendButton().click());
       expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: "claude-sonnet-4-6", effort: "high", fast: false });
 
@@ -2896,6 +2894,12 @@ describe("TaskChatComposer", () => {
         await flushAsync();
         expect(document.querySelector('[data-testid="selected-effort"]')?.textContent).toBe("High");
       });
+
+      resetCatalog();
+      catalog.mockImplementation(() => new Promise(() => {}));
+      paint("reload-before-discovery");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: null, effort: "high", fast: false });
 
       resetCatalog();
       catalog.mockResolvedValue(availableModels);

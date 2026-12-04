@@ -7,7 +7,7 @@ import {
   trackRecentAssigneeUser,
 } from "./recent-assignees";
 import { getLastProjectId, getRecentProjectIds, trackRecentProject } from "./recent-projects";
-import { getLastComposerEffort, readRecentTaskRunSettings, rememberComposerEffort, rememberTaskRunSettings } from "./recent-composer-effort";
+import { confirmTaskEffortModel, getLastComposerEffort, readRecentTaskRunSettings, rememberComposerEffort, rememberTaskRunSettings } from "./recent-composer-effort";
 import { orderItemsBySelectedAndRecent } from "./recent-selections";
 
 describe("recent selection ordering", () => {
@@ -104,6 +104,18 @@ describe("recent selection ordering", () => {
     expect(readRecentTaskRunSettings(scope)).toBeUndefined();
     localStorage.setItem(key, "broken json");
     expect(readRecentTaskRunSettings(scope)).toBeUndefined();
+  });
+
+  it("records late effort validation without replacing a newer choice", () => {
+    const scope = "company-1:agent-1";
+    rememberTaskRunSettings(scope, "new-model", "high", "previous-model");
+    const pending = readRecentTaskRunSettings(scope)!;
+    confirmTaskEffortModel(scope, pending, "new-model");
+    expect(readRecentTaskRunSettings(scope)).toEqual({ model: "new-model", effort: "high", effortModel: "new-model" });
+
+    rememberTaskRunSettings(scope, "new-model", null, "new-model");
+    confirmTaskEffortModel(scope, pending, "new-model");
+    expect(readRecentTaskRunSettings(scope)?.effort).toBeNull();
   });
 
   it("tracks recent user and agent assignee selections with prefixed ids", () => {

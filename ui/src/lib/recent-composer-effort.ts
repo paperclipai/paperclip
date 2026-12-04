@@ -40,3 +40,12 @@ export function readRecentTaskRunSettings(scope: string): RememberedTaskRunSetti
 export function rememberTaskRunSettings(scope: string, model: string | null, effort: string | null, effortModel: string): void {
   writePreference(`paperclip:task-run-settings:${scope}`, { model, effort, effortModel });
 }
+
+export function confirmTaskEffortModel(scope: string, remembered: RememberedTaskRunSettings, effortModel: string): void {
+  if (remembered.effortModel === effortModel) return;
+  const current = readRecentTaskRunSettings(scope);
+  // Discovery can finish after another composer has saved a newer choice.
+  if (current?.model === remembered.model && current.effort === remembered.effort && current.effortModel === remembered.effortModel) {
+    rememberTaskRunSettings(scope, current.model, current.effort, effortModel);
+  }
+}

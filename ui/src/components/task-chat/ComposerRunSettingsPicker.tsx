@@ -9,7 +9,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "@/lib/native-model-catalog";
 import { cn } from "@/lib/utils";
 import { useMobileEntityPickerViewportStyle } from "@/hooks/useMobileEntityPickerViewportStyle";
-import { getLastComposerEffort, readRecentTaskRunSettings, rememberComposerEffort, rememberTaskRunSettings } from "@/lib/recent-composer-effort";
+import { confirmTaskEffortModel, getLastComposerEffort, readRecentTaskRunSettings, rememberComposerEffort, rememberTaskRunSettings } from "@/lib/recent-composer-effort";
 import type { InlineEntityOption } from "@/components/InlineEntitySelector";
 import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -172,25 +172,26 @@ export function ComposerRunSettingsPicker({
   const fastAvailable = composerFastAvailable(agent, model);
   const preferredEffort = hasTaskOverrides ? undefined : remembered ? remembered.effort : getLastComposerEffort(companyId);
   const restoredEffort = preferredEffort && choices.includes(preferredEffort) ? preferredEffort : null;
-  // Finish restoring effort after discovery only if the draft still has the
-  // same settings. A later explicit edit takes precedence.
-  const awaitingEffortForSettings = useRef<ComposerRunSettings | null>(null);
+  // A delayed result may fill in effort for the draft settings we supplied.
+  // Replacing those settings with a user edit or recovered draft cancels it.
+  const pendingEffort = useRef<{ scope: string; settings: ComposerRunSettings } | null>(null);
   useEffect(() => {
     if (!modelSupported || hasTaskOverrides) return;
-    if (settings !== null) {
-      if (settings === awaitingEffortForSettings.current && restoredEffort) {
-        awaitingEffortForSettings.current = null;
-        onSettingsChange({ ...settings, effort: restoredEffort });
-      }
+    if (settings) {
+      const pending = pendingEffort.current;
+      if (!restoredEffort || pending?.settings !== settings || pending.scope !== preferenceScope) return;
+    } else if (base.effort || (!rememberedModel && !restoredEffort)) {
       return;
     }
-    if (base.effort) return;
-    if (rememberedModel || restoredEffort) {
-      const next = { model: rememberedModel ?? base.model, effort: restoredEffort, fast: base.fast };
-      awaitingEffortForSettings.current = catalogPending && preferredEffort && !restoredEffort ? next : null;
-      onSettingsChange(next);
+    if (preferenceScope && remembered && restoredEffort) {
+      confirmTaskEffortModel(preferenceScope, remembered, model);
     }
-  }, [settings, modelSupported, hasTaskOverrides, base.model, base.effort, base.fast, rememberedModel, restoredEffort, catalogPending, preferredEffort, onSettingsChange]);
+    const next = { model: selected.model, effort: restoredEffort, fast: selected.fast };
+    pendingEffort.current = preferenceScope && catalogPending && preferredEffort && !restoredEffort
+      ? { scope: preferenceScope, settings: next }
+      : null;
+    onSettingsChange(next);
+  }, [settings, modelSupported, hasTaskOverrides, base.effort, rememberedModel, restoredEffort, catalogPending, preferredEffort, preferenceScope, remembered, model, selected.model, selected.fast, onSettingsChange]);
   const changed = Boolean(selected.model || selected.effort || selected.fast);
   const assigneeOptions = [{ id: "", label: "No assignee", searchText: "Unassigned" }, ...options.filter((item) => item.id !== "")];
   const filteredAgents = assigneeOptions.filter((item) => {
@@ -236,7 +237,7 @@ export function ComposerRunSettingsPicker({
     const next = { model: value, effort: preferred && nextChoices.includes(preferred) ? preferred : null, fast: false };
     if (preferenceScope && catalogPending && preferred && !nextChoices.length) {
       const validatedEffortModel = choices.includes(preferred) ? model : remembered?.effortModel ?? "";
-      awaitingEffortForSettings.current = next;
+      pendingEffort.current = { scope: preferenceScope, settings: next };
       saveSelection(next, validatedEffortModel, preferred);
     } else {
       saveSelection(next, effortModel);
