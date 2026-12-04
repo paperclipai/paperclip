@@ -7,7 +7,7 @@ import { authUsers, companyMemberships, instanceUserRoles, issues, projects } fr
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";
-import { AUTHORIZATION_READ_MAX_AGE_MS, authorizationReadScope, readOncePerRequest } from "../services/authorization-read-scope.js";
+import { AUTHORIZATION_READ_MAX_AGE_MS, authorizationReadScope, readOncePerAuthorizationCheck, readOncePerRequest, withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { readInstanceAdmin } from "../services/authorization.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
@@ -177,6 +177,21 @@ describeEmbeddedPostgres("authorization reads per request", () => {
 
 describe("authorization read scope boundaries", () => {
   afterEach(() => { vi.useRealTimers(); });
+
+  it("shares facts only within one authorization check and refreshes before its continuation", async () => {
+    let reads = 0;
+    const read = () => readOncePerAuthorizationCheck("grant:company:user:reader:tools:manage_connections", async () => ++reads);
+    await withFreshAuthorizationReads(async () => {
+      expect(await read()).toBe(1);
+      expect(await read()).toBe(1);
+      await withFreshAuthorizationReads(async () => { expect(await read()).toBe(2); });
+      expect(await read()).toBe(1);
+    });
+    expect(await read()).toBe(3);
+    await withFreshAuthorizationReads(async () => { expect(await read()).toBe(4); });
+    await expect(withFreshAuthorizationReads(async () => { await read(); throw new Error("denied"); })).rejects.toThrow("denied");
+    expect(await read()).toBe(6);
+  });
 
   function countingApp(actor: Express.Request["actor"] = { type: "board", source: "session", userId: "user-1", isInstanceAdmin: false }) {
     let reads = 0;
