@@ -11,6 +11,10 @@ import { isUniqueViolation } from "../db-errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import type { ImportIssueDocumentRow } from "./import-write-types.js";
 import { emitPlanCreatedAfterCommit } from "./product-telemetry.js";
+import {
+  resolveDocumentRestoreSourceTrust,
+  resolveDocumentWriteSourceTrust,
+} from "./document-source-trust.js";
 
 // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
 export const ISSUE_DOCUMENT_BATCH_MAX_BYTES = 8 * 1024 * 1024;
@@ -266,8 +270,14 @@ export function documentService(db: Db) {
     }, options: { initialTaskCreation?: boolean } = {}) => {
       const key = normalizeDocumentKey(input.key);
       const issue = await db
-        .select({ id: issues.id, companyId: issues.companyId, createdByUserId: issues.createdByUserId,
-          responsibleUserId: issues.responsibleUserId })
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          projectId: issues.projectId,
+          executionPolicy: issues.executionPolicy,
+          createdByUserId: issues.createdByUserId,
+          responsibleUserId: issues.responsibleUserId,
+        })
         .from(issues)
         .where(eq(issues.id, input.issueId))
         .then((rows) => rows[0] ?? null);
@@ -316,6 +326,14 @@ export function documentService(db: Db) {
             ], lock: true,
           });
 
+          const { createdByRunId, sourceTrust: resolvedSourceTrust } = await resolveDocumentWriteSourceTrust({
+            db: tx as unknown as Db,
+            issue,
+            createdByAgentId: input.createdByAgentId,
+            createdByRunId: input.createdByRunId,
+            explicitSourceTrust: input.sourceTrust,
+          });
+
           if (existing) {
             if (existing.lockedAt) {
               if (input.lockedDocumentStrategy === "create_new_document") {
@@ -342,7 +360,7 @@ export function documentService(db: Db) {
                     lockedAt: null,
                     lockedByAgentId: null,
                     lockedByUserId: null,
-                    sourceTrust: input.sourceTrust ?? null,
+                    sourceTrust: resolvedSourceTrust ?? null,
                     createdAt: now,
                     updatedAt: now,
                   })
@@ -360,7 +378,7 @@ export function documentService(db: Db) {
                     changeSummary: input.changeSummary ?? null,
                     createdByAgentId: input.createdByAgentId ?? null,
                     createdByUserId: input.createdByUserId ?? null,
-                    createdByRunId: input.createdByRunId ?? null,
+                    createdByRunId,
                     createdAt: now,
                   })
                   .returning();
@@ -441,7 +459,7 @@ export function documentService(db: Db) {
                 changeSummary: input.changeSummary ?? null,
                 createdByAgentId: input.createdByAgentId ?? null,
                 createdByUserId: input.createdByUserId ?? null,
-                createdByRunId: input.createdByRunId ?? null,
+                createdByRunId,
                 createdAt: now,
               })
               .returning();
@@ -456,7 +474,7 @@ export function documentService(db: Db) {
                 latestRevisionNumber: nextRevisionNumber,
                 updatedByAgentId: input.createdByAgentId ?? null,
                 updatedByUserId: input.createdByUserId ?? null,
-                sourceTrust: input.sourceTrust ?? null,
+                sourceTrust: resolvedSourceTrust ?? null,
                 updatedAt: now,
               })
               .where(eq(documents.id, existing.id));
@@ -481,7 +499,7 @@ export function documentService(db: Db) {
                 lockedAt: existing.lockedAt,
                 lockedByAgentId: existing.lockedByAgentId,
                 lockedByUserId: existing.lockedByUserId,
-                sourceTrust: input.sourceTrust ?? null,
+                sourceTrust: resolvedSourceTrust ?? null,
                 updatedAt: now,
               },
             };
@@ -508,7 +526,7 @@ export function documentService(db: Db) {
               lockedAt: null,
               lockedByAgentId: null,
               lockedByUserId: null,
-              sourceTrust: input.sourceTrust ?? null,
+              sourceTrust: resolvedSourceTrust ?? null,
               createdAt: now,
               updatedAt: now,
             })
@@ -526,7 +544,7 @@ export function documentService(db: Db) {
               changeSummary: input.changeSummary ?? null,
               createdByAgentId: input.createdByAgentId ?? null,
               createdByUserId: input.createdByUserId ?? null,
-              createdByRunId: input.createdByRunId ?? null,
+              createdByRunId,
               createdAt: now,
             })
             .returning();
@@ -671,17 +689,30 @@ export function documentService(db: Db) {
       revisionId: string;
       createdByAgentId?: string | null;
       createdByUserId?: string | null;
+      createdByRunId?: string | null;
     }) => {
       const key = normalizeDocumentKey(input.key);
       return db.transaction(async (tx) => {
-        const existing = await tx
-          .select(issueDocumentSelect)
-          .from(issueDocuments)
-          .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
-          .where(and(eq(issueDocuments.issueId, input.issueId), eq(issueDocuments.key, key)))
-          .then((rows) => rows[0] ?? null);
+        const [existing, issue] = await Promise.all([
+          tx
+            .select(issueDocumentSelect)
+            .from(issueDocuments)
+            .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
+            .where(and(eq(issueDocuments.issueId, input.issueId), eq(issueDocuments.key, key)))
+            .then((rows) => rows[0] ?? null),
+          tx
+            .select({
+              id: issues.id,
+              companyId: issues.companyId,
+              projectId: issues.projectId,
+              executionPolicy: issues.executionPolicy,
+            })
+            .from(issues)
+            .where(eq(issues.id, input.issueId))
+            .then((rows) => rows[0] ?? null),
+        ]);
 
-        if (!existing) throw notFound("Document not found");
+        if (!existing || !issue) throw notFound("Document not found");
         if (existing.lockedAt) {
           throw conflict("Document is locked", {
             key: existing.key,
@@ -699,6 +730,8 @@ export function documentService(db: Db) {
             title: documentRevisions.title,
             format: documentRevisions.format,
             body: documentRevisions.body,
+            createdByAgentId: documentRevisions.createdByAgentId,
+            createdByRunId: documentRevisions.createdByRunId,
           })
           .from(documentRevisions)
           .where(and(eq(documentRevisions.id, input.revisionId), eq(documentRevisions.documentId, existing.id)))
@@ -715,6 +748,16 @@ export function documentService(db: Db) {
           });
         }
 
+        const restoreTrust = await resolveDocumentRestoreSourceTrust({
+          db: tx as unknown as Db,
+          issue,
+          restoringAgentId: input.createdByAgentId,
+          restoringUserId: input.createdByUserId,
+          restoringRunId: input.createdByRunId,
+          originalRevisionAgentId: revision.createdByAgentId,
+          originalRevisionRunId: revision.createdByRunId,
+        });
+
         await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
         const now = new Date();
         const nextRevisionNumber = existing.latestRevisionNumber + 1;
@@ -728,8 +771,9 @@ export function documentService(db: Db) {
             format: revision.format,
             body: revision.body,
             changeSummary: `Restored from revision ${revision.revisionNumber}`,
-            createdByAgentId: input.createdByAgentId ?? null,
-            createdByUserId: input.createdByUserId ?? null,
+            createdByAgentId: restoreTrust.revisionCreatedByAgentId,
+            createdByUserId: restoreTrust.revisionCreatedByUserId,
+            createdByRunId: restoreTrust.revisionCreatedByRunId,
             createdAt: now,
           })
           .returning();
@@ -745,6 +789,7 @@ export function documentService(db: Db) {
             latestRevisionNumber: nextRevisionNumber,
             updatedByAgentId: input.createdByAgentId ?? null,
             updatedByUserId: input.createdByUserId ?? null,
+            sourceTrust: restoreTrust.sourceTrust,
             updatedAt: now,
           })
           .where(eq(documents.id, existing.id));
@@ -767,6 +812,7 @@ export function documentService(db: Db) {
             latestRevisionNumber: nextRevisionNumber,
             updatedByAgentId: input.createdByAgentId ?? null,
             updatedByUserId: input.createdByUserId ?? null,
+            sourceTrust: restoreTrust.sourceTrust,
             updatedAt: now,
           },
         };
