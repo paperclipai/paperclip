@@ -90,7 +90,7 @@ export type MuseConnectionState = {
   ready: boolean;
   finishing?: boolean;
   testing?: boolean;
-  problem?: "no_recent_response" | "prompt_unavailable" | "offline" | "agent_unavailable" | "disconnected" | "disabled" | "connection_expired";
+  problem?: "no_recent_response" | "prompt_unavailable" | "offline" | "agent_unavailable" | "disconnected" | "disabled" | "connection_expired" | "receiver_stale";
 };
 
 /** Receiver contact is separate from an authenticated, independent worker reply. */
@@ -108,6 +108,7 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
     : state.problem === "prompt_unavailable" ? "This setup prompt was replaced or expired. Create a fresh prompt to continue."
     : state.problem === "agent_unavailable" ? "Connection checks passed. Resolve this agent’s setup or approval blocker before assigning tasks."
     : state.problem === "no_recent_response" ? "No recent response. Open Muse to check the current conversation and hostname permission, then test again. Silence does not identify a permission problem."
+    : state.problem === "receiver_stale" ? "Receiver hasn't checked in recently. The last recorded check-in is over two minutes old."
     : state.testing ? "Waiting for Muse to reply to the current background test."
     : checksPassed && state.ready ? "Muse is ready for tasks. All connection checks and agent setup passed."
     : checksPassed ? "All connection checks passed. Paperclip is finishing agent setup."
