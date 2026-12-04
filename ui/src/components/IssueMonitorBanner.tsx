@@ -61,6 +61,8 @@ export interface MonitorSurfaceCopy {
   bannerMeta: string[];
   /** Muted detail line for the composer strip. */
   stripMeta: string[];
+  /** Optional state-specific hint rendered beneath the strip metadata inside the left column. */
+  stripHint?: string | null;
   /** `warning` (amber) once overdue, `info` (blue) while still on schedule. */
   tone: "info" | "warning";
   workspaceWait?: boolean;
@@ -113,6 +115,7 @@ export function buildMonitorSurfaceCopy(
       stripTitle: "Waiting for the sandbox provider",
       bannerMeta: ["The sandbox provider is unavailable. Work continues automatically when it is back."],
       stripMeta: ["Work continues automatically when the sandbox provider is back."],
+      stripHint: "You can keep sending instructions while the agent waits.",
       tone: "info",
       workspaceWait: true,
     };
@@ -124,6 +127,7 @@ export function buildMonitorSurfaceCopy(
       stripTitle: "Waiting for workspace",
       bannerMeta: ["Another task is using this workspace. Work starts automatically when it is available."],
       stripMeta: ["Work starts automatically when the workspace is available."],
+      stripHint: "You can keep sending instructions while the agent waits.",
       tone: "info",
       workspaceWait: true,
     };
@@ -139,6 +143,9 @@ export function buildMonitorSurfaceCopy(
       stripTitle: "Monitor waits for current run",
       bannerMeta: [hint, `Scheduled for ${absolute} (your time)`],
       stripMeta: [hint, `Scheduled for ${absolute}`],
+      stripHint: awaitingPullRequestReview
+        ? "Review on GitHub while the current run finishes saving its work."
+        : "You can keep sending instructions while the agent waits.",
       tone: "info",
       executionWait: true,
       checkUnavailable: true,
@@ -151,6 +158,7 @@ export function buildMonitorSurfaceCopy(
       stripTitle: "Pull request review requested",
       bannerMeta: [`Next check ${eta} · ${absolute} (your time)`],
       stripMeta: [`Next check ${eta} · ${absolute}`],
+      stripHint: "Review on GitHub, then check status to have the agent verify the result.",
       tone: derived.state === "overdue" ? "warning" : "info",
       pullRequestReview: true,
     };
@@ -161,6 +169,7 @@ export function buildMonitorSurfaceCopy(
       stripTitle: "Pool exhausted",
       bannerMeta: [`Usage recheck ${eta} · ${absolute} (your time)`, "Tasks with a selected account keep it while waiting. Work resumes when usage permits or the agent uses a different account."],
       stripMeta: [`Usage recheck ${eta} · ${absolute}`, "Tasks with a selected account keep it while waiting."],
+      stripHint: "Sending a reply checks usage again now. The agent starts as soon as usage is available.",
       tone: "info",
       usageWait: true,
     };
@@ -351,18 +360,6 @@ export function IssueMonitorComposerStrip({
   const copy = useMonitorSurfaceCopy(issue, reviews.length, hasActiveRun);
   if (!copy) return null;
 
-  const stripHint = copy.automaticChecksPaused
-    ? null
-    : copy.pullRequestReview && copy.executionWait
-    ? "Review on GitHub while the current run finishes saving its work."
-    : copy.pullRequestReview
-    ? "Review on GitHub, then check status to have the agent verify the result."
-    : copy.workspaceWait || copy.executionWait
-    ? "You can keep sending instructions while the agent waits."
-    : copy.usageWait
-    ? "Sending a reply checks usage again now. The agent starts as soon as usage is available."
-    : null;
-
   return (
     <div
       role="note"
@@ -379,7 +376,7 @@ export function IssueMonitorComposerStrip({
               <div className="text-xs text-muted-foreground">{copy.stripMeta.join(" · ")}</div>
             </div>
           </div>
-          {stripHint ? <p className="text-xs text-muted-foreground">{stripHint}</p> : null}
+          {copy.stripHint ? <p className="text-xs text-muted-foreground">{copy.stripHint}</p> : null}
         </div>
         {onCheckNow && !copy.workspaceWait && !copy.checkUnavailable ? <CheckNowButton onCheckNow={onCheckNow} checkingNow={checkingNow} reviewRequested={copy.pullRequestReview} /> : null}
       </div>
