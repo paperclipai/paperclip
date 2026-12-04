@@ -2,6 +2,10 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { agentRuntimeState, agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import {
+  PROVIDER_LIMIT_ADMISSION_PROBE_KEY,
+  PROVIDER_LIMIT_EVIDENCE_AFTER_KEY,
+} from "@paperclipai/shared";
 import { markAgentProviderLimitAccountChange, providerLimitAccountChangeState } from "../services/agent-provider-rate-limits.js";
 import { createProviderLimitWait } from "../services/heartbeat/provider-limit-wait.js";
 import { agentHasProviderLimitEvidence, agentProviderLimitCooldown } from "../services/native-runtime/native-startup-retry.js";
@@ -87,7 +91,32 @@ describePostgres("provider limit admission", () => {
     expect(await agentProviderLimitCooldown(db, { companyId, agentId, credential: HOST, now, evidenceAfter: cutoff })).not.toBeNull();
   });
 
-  async function defer(f: { companyId: string; agentId: string; issueId: string }) {
+  async function setAdmissionProbeHold(agentId: string, companyId: string, cutoff: Date, grantId: string) {
+    const checkedAt = new Date(Date.now() - 5 * 60_000).toISOString();
+    const stateJson = {
+      [PROVIDER_LIMIT_EVIDENCE_AFTER_KEY]: cutoff.toISOString(),
+      [PROVIDER_LIMIT_ADMISSION_PROBE_KEY]: {
+        evidenceAfter: cutoff.toISOString(),
+        checkedAt,
+        limited: true,
+        resetsAt: "2099-11-05T18:00:00.000Z",
+        grantId,
+        quotaScope: null,
+      },
+    };
+    await db.insert(agentRuntimeState).values({
+      agentId, companyId, adapterType: "codex_local", stateJson,
+    }).onConflictDoUpdate({
+      target: agentRuntimeState.agentId,
+      set: { stateJson, updatedAt: cutoff },
+    });
+    return checkedAt;
+  }
+
+  async function defer(
+    f: { companyId: string; agentId: string; issueId: string },
+    opts?: { sshAuthentication?: "host" | "managed" | null },
+  ) {
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
     const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running",
@@ -103,8 +132,12 @@ describePostgres("provider limit admission", () => {
       finalizeAgentStatus: vi.fn(async () => undefined),
     };
     const deferred = await createProviderLimitWait(db, deps as never)
-      .deferRunForProviderLimit(run, agent, { resumingAdmittedRun: false, conversation: false });
-    return { deferred, deps };
+      .deferRunForProviderLimit(run, agent, {
+        resumingAdmittedRun: false,
+        conversation: false,
+        sshAuthentication: opts?.sshAuthentication,
+      });
+    return { deferred, deps, run };
   }
 
   it("lets host work run after a harness switch despite older failures", async () => {
@@ -165,7 +198,7 @@ describePostgres("provider limit admission", () => {
     selectAi.mockClear();
     expect((await defer({ companyId, agentId, issueId })).deferred).toBe(true);
     expect(probeUsage).not.toHaveBeenCalled();
-    expect(selectAi).not.toHaveBeenCalled();
+    expect(selectAi).toHaveBeenCalledTimes(1);
   });
 
   it("probes again when responsible_user selects a different grant", async () => {
@@ -231,5 +264,77 @@ describePostgres("provider limit admission", () => {
     expect((await defer({ companyId, agentId, issueId })).deferred).toBe(false);
     const row = await db.select().from(agentRuntimeState).where(eq(agentRuntimeState.agentId, agentId)).then((rows) => rows[0]!);
     expect(row.stateJson.providerLimitAdmissionProbe).toMatchObject({ limited: false });
+  });
+
+  it("does not apply a grant probe hold when the run uses host ssh sign-in", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), userId = `user-${companyId}`;
+    const connectionId = randomUUID(), grantId = randomUUID();
+    const cutoff = new Date();
+    await db.insert(companies).values({ id: companyId, name: "Host ssh", issuePrefix: `S${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Shared host", adapterType: "codex_local", status: "idle",
+      runtimeConfig: { aiConnection: { mode: "shared", provider: "openai", method: "subscription", connectionId, grantId } },
+      adapterConfig: {},
+    });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Host", status: "todo", assigneeAgentId: agentId, responsibleUserId: userId, issueNumber: 1 });
+    await setAdmissionProbeHold(agentId, companyId, cutoff, grantId);
+    expect((await defer({ companyId, agentId, issueId }, { sshAuthentication: "host" })).deferred).toBe(false);
+    expect(selectAi).not.toHaveBeenCalled();
+    expect(probeUsage).not.toHaveBeenCalled();
+  });
+
+  it("starts automatic work after a succeeded run clears a saved probe hold", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), userId = `user-${companyId}`;
+    const connectionId = randomUUID(), grantId = randomUUID();
+    const cutoff = new Date(Date.now() - 60 * 60_000);
+    await db.insert(companies).values({ id: companyId, name: "Probe cleared", issuePrefix: `C${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Managed", adapterType: "codex_local", status: "idle",
+      runtimeConfig: { aiConnection: { mode: "shared", provider: "openai", method: "subscription", connectionId, grantId } },
+      adapterConfig: {},
+    });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Clear", status: "todo", assigneeAgentId: agentId, responsibleUserId: userId, issueNumber: 1 });
+    const checkedAt = await setAdmissionProbeHold(agentId, companyId, cutoff, grantId);
+    const successAt = new Date(Date.parse(checkedAt) + 60_000);
+    await db.insert(heartbeatRuns).values({
+      companyId, agentId, status: "succeeded", invocationSource: "on_demand", triggerDetail: "manual",
+      startedAt: successAt, finishedAt: successAt,
+      contextSnapshot: { aiConnection: { grantId } },
+    });
+    selectAi.mockResolvedValue({ connection: { id: connectionId }, grant: { id: grantId } });
+    expect((await defer({ companyId, agentId, issueId })).deferred).toBe(false);
+    expect(probeUsage).not.toHaveBeenCalled();
+  });
+
+  it("keeps holding after a provider_limit_wait cancellation does not count as evidence", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), userId = `user-${companyId}`;
+    const connectionId = randomUUID(), grantId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Wait cancel", issuePrefix: `W${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Managed", adapterType: "codex_local", status: "idle",
+      runtimeConfig: { aiConnection: { mode: "shared", provider: "openai", method: "subscription", connectionId, grantId } },
+      adapterConfig: {},
+    });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Wait", status: "todo", assigneeAgentId: agentId, responsibleUserId: userId, issueNumber: 1 });
+    const cutoff = new Date();
+    await setEvidenceAfter(agentId, companyId, cutoff);
+    selectAi.mockResolvedValue({ connection: { id: connectionId }, grant: { id: grantId } });
+    probeUsage.mockResolvedValue({
+      status: "ok",
+      limits: [{ id: "five_hour", label: "5-hour", scope: null, windowDurationSeconds: 14_400, resetsAt: "2099-11-05T18:00:00.000Z", usedPercent: 100, remainingPercent: 0, used: null, limit: null, remaining: null, unit: null, limitReached: true, allowed: null }],
+      overage: null,
+    });
+    const first = await defer({ companyId, agentId, issueId });
+    expect(first.deferred).toBe(true);
+    await db.insert(heartbeatRuns).values({
+      companyId, agentId, status: "cancelled", errorCode: "provider_limit_wait",
+      invocationSource: "automation", triggerDetail: "system",
+      startedAt: new Date(), finishedAt: new Date(),
+    });
+    probeUsage.mockClear();
+    selectAi.mockClear();
+    expect((await defer({ companyId, agentId, issueId })).deferred).toBe(true);
+    expect(probeUsage).not.toHaveBeenCalled();
+    expect(selectAi).toHaveBeenCalledTimes(1);
   });
 });

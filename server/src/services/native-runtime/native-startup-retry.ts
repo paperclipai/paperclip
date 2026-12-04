@@ -240,6 +240,27 @@ export async function agentProviderLimitCooldown(db: Db, input: {
   };
 }
 
+/** True when a succeeded run on this credential and quota finished after `after`. */
+export async function providerLimitHoldClearedBySuccess(db: Db, input: {
+  companyId: string;
+  agentId: string;
+  credential: ProviderLimitCredential;
+  quotaScope: string | null;
+  after: Date;
+  evidenceAfter?: Date | null;
+}): Promise<boolean> {
+  const [row] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId),
+    eq(heartbeatRuns.status, "succeeded"),
+    sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt}) > ${input.after.toISOString()}::timestamptz`,
+    ...evidenceStartedAfterFilter(input.evidenceAfter),
+    ...credentialEvidenceFilter(input.credential),
+    quotaScopeEvidenceFilter(input.quotaScope),
+  )).limit(1);
+  return Boolean(row);
+}
+
 /**
  * Schedules a same-run bootstrap retry after a failure that provably came
  * before provider work. The attempt budget stays with the coordinator; this

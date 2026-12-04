@@ -2,7 +2,7 @@ import { and, eq, gt, inArray, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { agents, heartbeatRuns } from "@paperclipai/db";
-import type { AiConnectionBinding, AiConnectionUsage, AiConnectionUsageLimit, ProviderLimitAdmissionProbe } from "@paperclipai/shared";
+import type { AiConnectionUsage, AiConnectionUsageLimit, ProviderLimitAdmissionProbe, ProviderLimitAdmissionProbeIdentity } from "@paperclipai/shared";
 import {
   providerLimitAdmissionProbeMatches,
   readProviderLimitAdmissionProbe,
@@ -12,7 +12,12 @@ import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
 import {
-  agentHasProviderLimitEvidence, agentProviderLimitCooldown, runProviderLimitCredential, runProviderQuotaScope, type ProviderLimitCredential,
+  agentHasProviderLimitEvidence,
+  agentProviderLimitCooldown,
+  providerLimitHoldClearedBySuccess,
+  runProviderLimitCredential,
+  runProviderQuotaScope,
+  type ProviderLimitCredential,
 } from "../native-runtime/native-startup-retry.js";
 
 /** Plain words for the work a scoped quota serves. */
@@ -67,8 +72,17 @@ function usageLimitBlocksAdmission(limit: AiConnectionUsageLimit): boolean {
   return limit.limitReached === true || limit.allowed === false;
 }
 
-function fixedBindingGrantId(binding: AiConnectionBinding): string | null {
-  return binding.mode === "shared" || binding.mode === "delegated" ? binding.grantId : null;
+function admissionProbeIdentity(
+  credential: ProviderLimitCredential,
+  evidenceAfter: string,
+  quotaScope: string | null,
+): ProviderLimitAdmissionProbeIdentity | null {
+  if (credential.kind === "unresolved") return null;
+  return {
+    evidenceAfter,
+    grantId: credential.kind === "host" ? null : credential.grantIds[0] ?? null,
+    quotaScope,
+  };
 }
 
 function cooldownFromStoredProbe(
@@ -144,9 +158,6 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     const quotaScope = deps.providerQuotaScope ? await deps.providerQuotaScope(agent, run)
       : runProviderQuotaScope(run.contextSnapshot, run.runnerProfileJson);
     const bindingParsed = aiRuntimeConnectionBindingSchema.safeParse(parseObject(parseObject(agent.runtimeConfig).aiConnection));
-    const fixedGrantId = bindingParsed.success && bindingParsed.data.mode !== "router"
-      ? fixedBindingGrantId(bindingParsed.data)
-      : null;
     const hasEvidence = await agentHasProviderLimitEvidence(db, {
       companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
       evidenceAfter: evidenceEpoch?.at ?? null,
@@ -159,6 +170,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     if (!evidenceEpoch && !hasEvidence) return false;
 
     let cooldown: Awaited<ReturnType<typeof agentProviderLimitCooldown>> = null;
+    let admissionCredential: ProviderLimitCredential | null = null;
     if (hasEvidence) {
       const credential = await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh).catch(() => null);
       if (credential) {
@@ -171,16 +183,16 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         });
       }
     } else if (evidenceEpoch) {
-      let probeGrantId: string | null = fixedGrantId;
-      if (bindingParsed.success && bindingParsed.data.mode === "responsible_user") {
-        const credential = await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh).catch(() => null);
-        probeGrantId = credential?.kind === "grants" ? credential.grantIds[0] ?? null : null;
-      }
-      if (probeGrantId !== null) {
-        const identity = { evidenceAfter: evidenceEpoch.iso, grantId: probeGrantId, quotaScope };
-        if (providerLimitAdmissionProbeMatches(evidenceEpoch.stateJson, identity)) {
-          const probe = readProviderLimitAdmissionProbe(evidenceEpoch.stateJson)!;
-          if (!probe.limited) return false;
+      admissionCredential = await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh).catch(() => null);
+      const identity = admissionCredential ? admissionProbeIdentity(admissionCredential, evidenceEpoch.iso, quotaScope) : null;
+      if (identity && providerLimitAdmissionProbeMatches(evidenceEpoch.stateJson, identity)) {
+        const probe = readProviderLimitAdmissionProbe(evidenceEpoch.stateJson)!;
+        if (!probe.limited) return false;
+        const cleared = admissionCredential && await providerLimitHoldClearedBySuccess(db, {
+          companyId: run.companyId, agentId: run.agentId, credential: admissionCredential, quotaScope,
+          after: new Date(probe.checkedAt), evidenceAfter: evidenceEpoch.at,
+        }).catch(() => false);
+        if (!cleared) {
           const saved = cooldownFromStoredProbe(probe, now);
           if (!saved) return false;
           cooldown = {
@@ -194,19 +206,13 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
 
     if (!cooldown && evidenceEpoch) {
       const userId = run.responsibleUserId;
-      let probeGrantId: string | null = fixedGrantId;
-      if (bindingParsed.success && bindingParsed.data.mode === "responsible_user") {
-        const credential = await agentProviderLimitCredential(db, agent, userId, ssh).catch(() => null);
-        probeGrantId = credential?.kind === "grants" ? credential.grantIds[0] ?? null : null;
-      }
-      const identity = probeGrantId !== null
-        ? { evidenceAfter: evidenceEpoch.iso, grantId: probeGrantId, quotaScope }
-        : null;
+      admissionCredential ??= await agentProviderLimitCredential(db, agent, userId, ssh).catch(() => null);
+      const identity = admissionCredential ? admissionProbeIdentity(admissionCredential, evidenceEpoch.iso, quotaScope) : null;
       const skipProbe = identity !== null && providerLimitAdmissionProbeMatches(evidenceEpoch.stateJson, identity);
       if (!skipProbe && userId) {
-        const credential = await agentProviderLimitCredential(db, agent, userId, ssh).catch(() => null);
+        const credential = admissionCredential;
         let hold: { resetAt: Date; resetReported: boolean } | null = null;
-        let recordedGrantId: string | null = probeGrantId;
+        let recordedGrantId: string | null = identity?.grantId ?? null;
         try {
           if (credential?.kind === "grants" && bindingParsed.success && bindingParsed.data.mode !== "router") {
             const config = parseObject(agent.adapterConfig);
