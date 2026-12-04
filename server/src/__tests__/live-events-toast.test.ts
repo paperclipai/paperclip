@@ -337,7 +337,7 @@ describe("authenticated activity notifications", () => {
       } });
       await third;
       expect(messages[2].payload.taskIdentityChanged).toBe(true);
-      expect(messages[2].payload.notificationDetails).toEqual({ titleChanged: true });
+      expect(messages[2].payload.notificationDetails).toEqual({});
       if (deploymentMode === "authenticated") expect(JSON.stringify(messages[2].payload)).not.toContain("Secret new title");
     } finally {
       socket.terminate();
