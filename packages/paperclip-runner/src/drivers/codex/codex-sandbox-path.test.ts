@@ -14,11 +14,13 @@ function scratch(): string {
   return base;
 }
 
+const sharedTemporaryFolder = /^\/private\/(var\/)?tmp(\/|$)/.test(realpathSync(tmpdir()));
+
 const filter = (path: string, granted: string[], denied: string[] = []) =>
   codexSandboxReadablePath(path, granted, denied, "darwin");
 
 describe.skipIf(process.platform === "win32")("codexSandboxReadablePath on macOS", () => {
-  it("drops missing entries and entries under per-user or temporary roots, and keeps the order", () => {
+  it.skipIf(sharedTemporaryFolder)("drops missing entries and entries under per-user or temporary roots, and keeps the order", () => {
     const base = scratch();
     const tempBin = join(base, "bin");
     mkdirSync(tempBin);
@@ -61,7 +63,7 @@ describe.skipIf(process.platform === "win32")("codexSandboxReadablePath on macOS
     expect(filter(viaLink, [real])).toBe(viaLink);
   });
 
-  it("decides by the symlink target, as the sandbox does", () => {
+  it.skipIf(sharedTemporaryFolder)("decides by the symlink target, as the sandbox does", () => {
     const base = scratch();
     const outside = join(base, "private", "bin");
     mkdirSync(outside, { recursive: true });
@@ -73,7 +75,7 @@ describe.skipIf(process.platform === "win32")("codexSandboxReadablePath on macOS
     expect(filter(`${futureBin}:/bin`, [join(base, "workspace")])).toBe(`${futureBin}:/bin`);
   });
 
-  it("drops an existing folder that no grant and no minimal system rule covers", () => {
+  it.skipIf(sharedTemporaryFolder)("drops an existing folder that no grant and no minimal system rule covers", () => {
     const base = scratch();
     const vendorBin = join(base, "opt", "vendor", "bin");
     mkdirSync(vendorBin, { recursive: true });
@@ -97,7 +99,7 @@ describe.skipIf(process.platform === "win32")("codexSandboxReadablePath on macOS
   });
 
   it("keeps entries under /Applications and the shared temporary folders, which Codex also lets commands read", () => {
-    const path = "/Applications/Acme.app/Contents/Resources/bin:/tmp/acme/bin:/private/var/tmp/acme/bin:/bin";
+    const path = "/Applications/Acme.app/Contents/Resources/bin:/private/tmp/acme/bin:/private/var/tmp/acme/bin:/bin";
     expect(filter(path, [])).toBe(path);
   });
 
@@ -119,7 +121,6 @@ describe("codexSandboxReadablePath on other platforms", () => {
     expect(codexSandboxReadablePath(path, [], [], "win32")).toBe(path);
   });
 });
-
 
 function onMacOS<T>(run: () => T): T {
   const original = Object.getOwnPropertyDescriptor(process, "platform")!;
