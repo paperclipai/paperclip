@@ -169,7 +169,8 @@ describe("textarea list editing", () => {
     }
 
     // Dedenting an empty nested ordered parent across a digit-width decrease ("10." -> "2.")
-    // shrinks descendant indentation by the same marker-width delta.
+    // shrinks descendant indentation by the same marker-width delta without pulling
+    // same-indent following siblings below the new parent's content column.
     const dedentOrderedDigitShrink = applyTextareaListKeyDown(
       { value: "1. root\n   10. \n       - child", selectionStart: 15, selectionEnd: 15 },
       keyEvent("Enter", { shiftKey: true }),
@@ -177,6 +178,39 @@ describe("textarea list editing", () => {
     );
     expect(dedentOrderedDigitShrink).toEqual({
       value: "1. root\n2. \n   - child",
+      selectionStart: 11,
+      selectionEnd: 11,
+    });
+
+    const dedentOrderedShrinkWithSibling = applyTextareaListKeyDown(
+      { value: "1. root\n   10. \n   11. sibling", selectionStart: 15, selectionEnd: 15 },
+      keyEvent("Enter", { shiftKey: true }),
+      { submitKey: "enter" },
+    );
+    expect(dedentOrderedShrinkWithSibling).toEqual({
+      value: "1. root\n2. \n   1. sibling",
+      selectionStart: 11,
+      selectionEnd: 11,
+    });
+    const shrinkSiblingAst = fromMarkdown(dedentOrderedShrinkWithSibling!.value);
+    expect(shrinkSiblingAst.children).toHaveLength(1);
+    if (shrinkSiblingAst.children[0]?.type === "list") {
+      expect(shrinkSiblingAst.children[0].children).toHaveLength(2);
+      const secondItem = shrinkSiblingAst.children[0].children[1]!;
+      expect(secondItem.children.some((child) => child.type === "list")).toBe(true);
+    }
+
+    const dedentOrderedShrinkWithChildAndSibling = applyTextareaListKeyDown(
+      {
+        value: "1. root\n   10. \n       - child\n   11. sibling\n      - siblingChild",
+        selectionStart: 15,
+        selectionEnd: 15,
+      },
+      keyEvent("Enter", { shiftKey: true }),
+      { submitKey: "enter" },
+    );
+    expect(dedentOrderedShrinkWithChildAndSibling).toEqual({
+      value: "1. root\n2. \n   - child\n   1. sibling\n      - siblingChild",
       selectionStart: 11,
       selectionEnd: 11,
     });
