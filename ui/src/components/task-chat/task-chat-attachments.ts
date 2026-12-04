@@ -275,3 +275,10 @@ export function extractAttachmentRefs(body: string): ExtractedAttachmentRefs {
     .trim();
   return { refs, text };
 }
+
+export function stripHistoryAttachments(body: string): string {
+  const nativeImage = /^\/api\/(?:attachments|assets)\/[^/?#]+\/content(?:\?[^#]*)?$/;
+  const withoutAttachments = body.replace(ATTACHMENT_LINK_RE, "")
+    .replace(IMAGE_EMBED_RE, (full, _name, url: string) => nativeImage.test(url) ? "" : full);
+  return withoutAttachments.trim();
+}

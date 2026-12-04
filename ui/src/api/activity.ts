@@ -95,12 +95,12 @@ export const activityApi = {
     return api.get<ActivityEvent[]>(`/companies/${companyId}/activity${qs ? `?${qs}` : ""}`, options);
   },
   recentForIssue: (issueId: string) => api.get<ActivityEvent[]>(`/issues/${issueId}/activity?view=recent`),
-  inputFactsForIssue: async (issueId: string, commentIds: string[]) => {
+  inputFactsForIssue: async (issueId: string, commentIds: string[], options?: RequestOptions) => {
     const batches: Promise<ActivityEvent[]>[] = [];
     for (let start = 0; start < commentIds.length; start += 100) {
       const params = new URLSearchParams({ view: "comment-inputs", commentIds: commentIds.slice(start, start + 100).join(",") });
       // A steer can replace an in-flight batch. The new query must read the committed receipt.
-      batches.push(api.get<ActivityEvent[]>(`/issues/${issueId}/activity?${params}`, { fresh: true }));
+      batches.push(api.get<ActivityEvent[]>(`/issues/${issueId}/activity?${params}`, { ...options, fresh: true }));
     }
     return (await Promise.all(batches)).flat();
   },

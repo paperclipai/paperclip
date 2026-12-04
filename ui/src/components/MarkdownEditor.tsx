@@ -1,3 +1,4 @@
+import { inputHistoryDirection, isAtInputHistoryEdge, type InputHistoryDirection } from "./markdown-input-history";
 import { FILE_DROP_TARGET_ATTRIBUTE } from "../lib/file-drop-target";
 import { AgentAvatar } from "./AgentAvatar";
 import {
@@ -112,6 +113,7 @@ interface MarkdownEditorProps {
   actionCommands?: SlashCommandOption[];
   /** Called on the configured submit shortcut. */
   onSubmit?: () => void;
+  onInputHistory?: (direction: InputHistoryDirection, atEdge: () => boolean) => boolean;
   /** Task composers use Enter; document editors retain Cmd/Ctrl+Enter by default. */
   submitKey?: "enter" | "mod-enter";
   /** Render the rich editor without allowing edits. */
@@ -783,6 +785,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   mentions,
   actionCommands = [],
   onSubmit,
+  onInputHistory,
   submitKey = "mod-enter",
   readOnly = false,
 }: MarkdownEditorProps, forwardedRef) {
@@ -1431,7 +1434,17 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             autoSizeFallbackTextarea(event.target);
           }}
           onBlur={() => onBlur?.()}
+          onCompositionStart={() => onInputHistory?.("compose", () => true)}
           onKeyDown={(event) => {
+            const direction = inputHistoryDirection(event);
+            const { selectionStart, selectionEnd } = event.currentTarget;
+            if (!readOnly && direction && selectionStart === selectionEnd &&
+              onInputHistory?.(direction, () =>
+                direction === "older" ? selectionStart === 0 : selectionEnd === value.length)) {
+              event.preventDefault();
+              event.stopPropagation();
+              return;
+            }
             if (onSubmit && isSubmitShortcut(event)) {
               event.preventDefault();
               event.stopPropagation();
@@ -1498,6 +1511,10 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
           // must not be mistaken for its programmatic empty mount reset.
           initialChildOnChangeRef.current = false;
         }
+      }}
+      onCompositionStartCapture={(event) => {
+        if (event.target instanceof HTMLElement && event.target.closest('[contenteditable="true"]'))
+          onInputHistory?.("compose", () => true);
       }}
       onKeyDownCapture={(e) => {
         if (readOnly || e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -1571,6 +1588,19 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
               selectMention(filteredMentions[mentionIndex]);
               return;
             }
+          }
+        }
+
+        if (onInputHistory && !mentionActive && e.target instanceof HTMLElement) {
+          const direction = inputHistoryDirection(e);
+          const editor = e.target.closest<HTMLElement>('[contenteditable="true"]');
+          const selection = editor?.ownerDocument.getSelection();
+          if (direction && editor && selection?.isCollapsed && selection.rangeCount &&
+            editor.contains(selection.anchorNode) &&
+            onInputHistory(direction, () => isAtInputHistoryEdge(editor, selection, direction))) {
+            e.preventDefault();
+            e.stopPropagation();
+            return;
           }
         }
 
