@@ -2568,6 +2568,16 @@ describe("TaskChatComposer", () => {
       ]);
 
       idReads = 0;
+      const current = rows().find((row) => row.getAttribute("aria-selected") === "true")!;
+      await act(async () => current.click());
+      expect(getRecentAssigneeSelectionIds(companyId)[0]).toBe("agent:delta");
+      if (creation) expect(creation.onRunSettingsChange).not.toHaveBeenCalled();
+
+      idReads = 0;
+      await act(async () => trigger.click());
+      expect(order()[0]).toBe("agent:delta");
+
+      idReads = 0;
       const search = document.querySelector<HTMLInputElement>('[aria-label="Search assignees"]')!;
       await act(async () => {
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "Lee");
@@ -2580,7 +2590,7 @@ describe("TaskChatComposer", () => {
       expect(getRecentAssigneeSelectionIds(companyId)[0]).toBe("user:lee");
       idReads = 0;
       await act(async () => trigger.click());
-      expect(order().slice(0, 7)).toEqual(["user:lee", "user:me", "agent:gamma", "agent:beta", "user:sam", "agent:alpha", "agent:delta"]);
+      expect(order().slice(0, 6)).toEqual(["user:lee", "agent:delta", "user:me", "agent:gamma", "agent:beta", "agent:alpha"]);
     } finally {
       render(<></>);
       client.clear();

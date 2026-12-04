@@ -10,7 +10,7 @@ import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOpti
 import { cn } from "@/lib/utils";
 import { useMobileEntityPickerViewportStyle } from "@/hooks/useMobileEntityPickerViewportStyle";
 import { getLastComposerEffort, rememberComposerEffort } from "@/lib/recent-composer-effort";
-import { getCompanyRecentAssigneeSelectionIds } from "@/lib/recent-assignees";
+import { getCompanyRecentAssigneeSelectionIds, trackRecentAssigneeSelection } from "@/lib/recent-assignees";
 import { orderItemsBySelectedAndRecent } from "@/lib/recent-selections";
 import type { InlineEntityOption } from "@/components/InlineEntitySelector";
 import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -213,6 +213,7 @@ export function ComposerRunSettingsPicker({
   }, [agentId]);
 
   const chooseAssignee = (value: string) => {
+    if (value) trackRecentAssigneeSelection(value, companyId);
     if (value !== assigneeValue) {
       onAssigneeChange(value);
       onSettingsChange(null);

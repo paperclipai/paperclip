@@ -196,7 +196,6 @@ import {
   shouldPreserveComposerViewport,
 } from "../lib/issue-chat-scroll";
 import { formatAssigneeUserLabel } from "../lib/assignees";
-import { trackRecentAssigneeSelection } from "../lib/recent-assignees";
 import type { CompanyUserProfile } from "../lib/company-members";
 import { timeAgo } from "../lib/timeAgo";
 import {
@@ -4898,7 +4897,6 @@ const IssueChatComposer = forwardRef<
   const manualAssigneeRef = useRef(false);
   const assigneeDraftKeyRef = useRef(draftKey);
   const selectAssignee = (value: string) => {
-    if (value && companyId) trackRecentAssigneeSelection(value, companyId);
     manualAssigneeRef.current = true;
     setReassignTarget(value);
   };
