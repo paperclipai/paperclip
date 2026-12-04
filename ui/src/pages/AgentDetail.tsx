@@ -10,6 +10,7 @@ import { readProviderFailure, runFailureMessage } from "@paperclipai/shared";
 import { AgentConnectionInstructions } from "@/features/connections/ConnectionInstructions";
 import type { AgentInstructionCandidate, AgentInstructionsBundle } from "@paperclipai/shared";
 import { InstructionHistory } from "../components/InstructionHistory";
+import { SleepingZs } from "../components/onboarding/SleepingZs";
 import { AgentCharacter } from "../components/AgentCharacter";
 import { characterStateForAgent, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT } from "@paperclipai/shared";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
@@ -801,6 +802,8 @@ export function AgentDetail() {
   const agentJoinLeavePending = agentMembershipPending && membershipMutation.variables?.starred === undefined;
 
   const pauseState = previewPause ? previewPhase : currentAgent.lifecycleState ?? currentAgent.status;
+  const sleeping = pauseState === "paused";
+  const characterState = sleeping ? "sleepy" : characterStateForAgent(currentAgent.status);
   const showPausePill = (previewPause || !currentAgent.lifecycleError)
     && (pauseState === "pausing" || pauseState === "paused" || pauseState === "resuming");
 
@@ -872,8 +875,9 @@ export function AgentDetail() {
       ) : null}
       {/* Header */}
       <header className="agent-character-header flex items-center gap-2">
-        <div role="img" aria-label={`${agent.name} avatar`} className="shrink-0">
-          <AgentCharacter agent={agent} state={characterStateForAgent(currentAgent.status) === "rest" ? "idle" : characterStateForAgent(currentAgent.status)} size={128} className="agent-header-character" trackingScope="page" followCursor />
+        <div role="img" aria-label={`${agent.name} avatar`} className="relative shrink-0">
+          <AgentCharacter agent={agent} state={characterState === "rest" ? "idle" : characterState} size={128} className="agent-header-character" trackingScope="page" followCursor />
+          {sleeping && !agent.appearance?.customAvatarAssetId && <SleepingZs />}
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-2">
