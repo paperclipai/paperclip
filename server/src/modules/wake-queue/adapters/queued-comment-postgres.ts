@@ -9,9 +9,9 @@ import { notifyCancelledWorkspacePreservation } from "../../../services/cancelle
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
 import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, connectionIntentDeliveries, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import {
   buildQueuedCommentQueueSnapshot,
@@ -22,7 +22,7 @@ import {
 } from "../../../services/issue-queued-comment-queue.js";
 import { logActivity as persistActivityLogRow, type ActivityPublication } from "../../../services/activity-log.js";
 import { decideQueuedCommentWakeLookup } from "../domain/policy.js";
-import { queuedInteractionId, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { firstTurnClaimedCommentIds, firstTurnQueuedCommentIds, firstTurnWakeColumns } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
@@ -118,6 +118,12 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
       return row ? (row as IssueComment) : null;
     },
 
+    async settleSavedResponseDelivery({ interactionId, now }) {
+      await tx.update(connectionIntentDeliveries).set({ deliveredAt: now }).where(and(
+        eq(connectionIntentDeliveries.interactionId, interactionId),
+        eq(connectionIntentDeliveries.companyId, companyId), isNull(connectionIntentDeliveries.deliveredAt)));
+    },
+
     async cancelWake({ wakeId, reason, now }) {
       if (heldByFirstTurn.length > 0) {
         const [held] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
@@ -163,7 +169,6 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
     },
 
     async buildQueueSnapshot({ issue, actor, wake, state, queueRun, activeRun }): Promise<IssueQueuedCommentQueue> {
-      // A saved card response is read the same way the board read path does.
       const response = wake && queuedInteractionId(wake.payload)
         ? await readQueuedInteractionResponse(tx, companyId, issue.id, wake.payload)
         : null;
@@ -185,8 +190,9 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
               )
           : [];
       const byId = new Map(rows.map((row) => [row.id, row]));
-      const comments = wake && queuedInteractionId(wake.payload)
-        ? response && !response.toolActionOutcome ? [response.comment] : []
+      const receiptEntry = response ? queuedInteractionEntry(response, actor) : null;
+      const comments: Array<IssueComment | (typeof rows)[number]> = wake && queuedInteractionId(wake.payload)
+        ? receiptEntry ? [receiptEntry.comment] : []
         : commentIds.flatMap((id) => {
             const row = byId.get(id);
             return row && !row.deletedAt ? [row] : [];
@@ -227,10 +233,7 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         actorId: actor.actorId,
       });
       if (wake && queuedInteractionId(wake.payload)) {
-        queue.entries = comments.length > 0 && response ? [{
-          comment: response.comment, source: response.source, position: 0, canEdit: false,
-          canDiscard: actor.actorType === "user" && Boolean(response.discardableByUserId) && actor.actorId === response.discardableByUserId,
-        }] : [];
+        queue.entries = receiptEntry ? [receiptEntry] : [];
         return queue;
       }
       // Same view as the read path: what the starting run's first turn takes is sent.

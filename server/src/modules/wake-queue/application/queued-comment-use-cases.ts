@@ -133,7 +133,6 @@ export type EditQueuedCommentResult = {
   activityPublication: QueuedCommentActivityPublication;
 };
 
-/** A saved card response is never edited or reordered; only a discardable one can be dropped. */
 function requireEditableQueue(queue: { entries: Array<{ source?: { kind: string } }> }) {
   if (queue.entries.some((entry) => entry.source?.kind === "interaction")) {
     throw new QueuedCommentMutationError("queued_comment_not_pending", "The queued message is no longer pending");
@@ -325,9 +324,6 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
           authorAgentId: entry.comment.authorAgentId,
           authorUserId: entry.comment.authorUserId,
         });
-        // A saved card response has no comment row. Only a response the queue
-        // marks discardable (a declined connection, for the person who
-        // declined it) can be dropped; the card keeps its recorded outcome.
         const savedResponse = entry.source?.kind === "interaction";
         if (savedResponse && !(input.actor.actorType === "user" && entry.canDiscard)) {
           throw new QueuedCommentMutationError("queued_comment_not_pending", "The queued message is no longer pending");
@@ -339,6 +335,7 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
         let deleted: IssueComment;
         if (savedResponse) {
           deleted = entry.comment;
+          await tx.settleSavedResponseDelivery({ interactionId: entry.source!.interactionId, now: input.now });
         } else {
           const row = await tx.deleteComment({ issueId: input.issue.id, commentId: input.commentId });
           if (!row) {

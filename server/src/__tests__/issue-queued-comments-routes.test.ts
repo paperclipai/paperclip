@@ -15,6 +15,7 @@ import {
   companyMemberships,
   companySkills,
   completionContracts,
+  connectionIntentDeliveries,
   createDb,
   environmentLeases,
   heartbeatRuns,
@@ -693,7 +694,6 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     expect(queue.body.entries).toHaveLength(1);
     expect(queue.body.entries[0]).toMatchObject({
       source: { kind: "interaction", interactionId: seeded.interactionId, interactionKind: c.kind, summary: c.label },
-      // Only a declined connection's notice can be discarded, and only by the person who declined it.
       canEdit: false, canDiscard: c.kind === "connection_intent" && c.status === "rejected",
     });
   });
@@ -702,7 +702,6 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     const declined = deliveredReceiptCases.find(c => c.kind === "connection_intent" && c.status === "rejected")!;
     const seeded = await seedDeliveredReceipt(declined, null);
     const path = `/api/issues/${seeded.issueId}/queued-comments`;
-    // Another member sees the notice but cannot discard it.
     const viewer = app(seeded.companyId, "other-operator");
     const seen = await request(viewer).get(path).expect(200);
     expect(seen.body.entries[0]).toMatchObject({ canDiscard: false });
@@ -716,14 +715,26 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     const discarded = await request(client).delete(`${path}/${seeded.interactionId}`)
       .send({ queueId: queue.body.queueId, revision: queue.body.revision }).expect(200);
     expect(discarded.body.entries).toEqual([]);
-    // It does not come back on the next read.
     expect((await request(client).get(path).expect(200)).body.entries).toEqual([]);
     expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.staleWakeId)))[0].status)
       .toBe("cancelled");
     expect(await hasQueuedInteractionResponse(db, seeded.companyId, seeded.issueId, seeded.agentId)).toBe(false);
-    // The card keeps its recorded outcome.
     expect((await db.select().from(issueThreadInteractions)
       .where(eq(issueThreadInteractions.id, seeded.interactionId)))[0].status).toBe("rejected");
+  });
+
+  it("settles an unfinished delivery so a discarded declined notice is not sent again", async () => {
+    const declined = deliveredReceiptCases.find(c => c.kind === "connection_intent" && c.status === "rejected")!;
+    const seeded = await seedDeliveredReceipt(declined, null);
+    await db.insert(connectionIntentDeliveries).values({ interactionId: seeded.interactionId, companyId: seeded.companyId });
+    const client = app(seeded.companyId);
+    const path = `/api/issues/${seeded.issueId}/queued-comments`;
+    const queue = await request(client).get(path).expect(200);
+    await request(client).delete(`${path}/${seeded.interactionId}`)
+      .send({ queueId: queue.body.queueId, revision: queue.body.revision }).expect(200);
+    const [delivery] = await db.select().from(connectionIntentDeliveries)
+      .where(eq(connectionIntentDeliveries.interactionId, seeded.interactionId));
+    expect(delivery.deliveredAt).not.toBeNull();
   });
 
   it("discards a declined connection notice that was waiting behind the person's own messages", async () => {
@@ -750,7 +761,6 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     const path = `/api/issues/${seeded.issueId}/queued-comments`;
     const labels = (body: { entries: Array<{ comment: { body: string }; source?: { summary?: string } }> }) =>
       body.entries.map(entry => entry.source?.summary ?? entry.comment.body);
-    // Trash every row the composer shows until the queue is empty.
     const shown: string[][] = [];
     for (let attempt = 0; attempt < 5; attempt++) {
       const queue = await request(client).get(path).expect(200);
