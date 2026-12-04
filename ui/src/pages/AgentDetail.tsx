@@ -876,7 +876,7 @@ export function AgentDetail() {
       {/* Header */}
       <header className="agent-character-header flex items-center gap-2">
         <div role="img" aria-label={`${agent.name} avatar`} className="relative shrink-0">
-          <AgentCharacter agent={agent} state={characterState === "rest" ? "idle" : characterState} size={128} className="agent-header-character" trackingScope="page" followCursor />
+          <AgentCharacter agent={agent} state={characterState === "rest" ? "idle" : characterState} size={128} className="agent-header-character" transitionStates trackingScope="page" followCursor />
           {sleeping && !agent.appearance?.customAvatarAssetId && <SleepingZs />}
         </div>
         <div className="min-w-0 flex-1">
