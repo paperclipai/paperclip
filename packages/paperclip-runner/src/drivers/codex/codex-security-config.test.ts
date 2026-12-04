@@ -412,12 +412,15 @@ describe("Codex security configuration", () => {
       Object.defineProperty(process, "platform", { ...original, value: platform });
       try { return run(); } finally { Object.defineProperty(process, "platform", original); }
     };
-    const isolated = { HOME: "/host/home", CODEX_HOME: "/host/codex", PATH: "/usr/bin" };
+    const codexHome = mkdtempSync(join(tmpdir(), "paperclip-login-shell-home-"));
+    const isolated = { HOME: codexHome, CODEX_HOME: codexHome, PATH: "/usr/bin" };
     expect(onPlatform("darwin", () => loginShellSetting(isolated))).toBe(true);
+    expect(onPlatform("darwin", () => loginShellSetting({ HOME: "/remote/codex-home", CODEX_HOME: "/remote/codex-home", PATH: "/usr/bin" }))).toBe(false);
     expect(onPlatform("darwin", () => loginShellSetting({ HOME: "/users/executor", CODEX_HOME: "/users/executor/.codex", PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" }))).toBe(false);
     expect(onPlatform("darwin", () => loginShellSetting({ ...isolated, PAPERCLIP_RUNNER_EXTERNAL_SANDBOX: "1" }))).toBe(false);
     expect(onPlatform("linux", () => loginShellSetting(isolated))).toBe(false);
     expect(onPlatform("win32", () => loginShellSetting(isolated))).toBe(false);
+    rmSync(codexHome, { recursive: true, force: true });
   });
 
   it("the pinned Codex binary knows the non-login shell setting", () => {

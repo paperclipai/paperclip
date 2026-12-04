@@ -3408,8 +3408,8 @@ impl CodexCommandExecutor {
     }
 
     // Only the authenticated controller can rebind these run-scoped launch
-    // settings: per-run filesystem and shell-environment entries, and Codex
-    // feature toggles (`--enable`/`--disable`). The controller recomputes the
+    // settings: per-run filesystem and shell-environment entries, the login
+    // shell setting, and Codex feature toggles (`--enable`/`--disable`). The controller recomputes the
     // toggles from Paperclip policy for every launch, so a saved thread must
     // follow a release that turns a feature on or off rather than become
     // impossible to resume. Executable, model, instructions, approval mode,
@@ -3439,6 +3439,7 @@ impl CodexCommandExecutor {
                         | "shell_environment_policy.ignore_default_excludes"
                         | "shell_environment_policy.include_only"
                         | "shell_environment_policy.set"
+                        | "allow_login_shell"
                 ) {
                     index += 2;
                     continue;
@@ -6926,6 +6927,25 @@ mod tests {
         assert_ne!(
             CodexCommandExecutor::stable_launch_args(&before),
             CodexCommandExecutor::stable_launch_args(&unsafe_args)
+        );
+    }
+
+    #[test]
+    fn login_shell_setting_carries_saved_launches_forward() {
+        let launch = |extra: &[&str]| -> Vec<String> {
+            let mut args = vec![
+                "-c",
+                "default_permissions=\"paperclip-runner-workspace-only\"",
+            ];
+            args.extend_from_slice(extra);
+            args.push("app-server");
+            args.into_iter().map(str::to_owned).collect()
+        };
+        let saved = launch(&[]);
+        let current = launch(&["-c", "allow_login_shell=false"]);
+        assert_eq!(
+            CodexCommandExecutor::stable_launch_args(&saved),
+            CodexCommandExecutor::stable_launch_args(&current)
         );
     }
 
