@@ -1538,7 +1538,7 @@ describe("startServer feedback export wiring", () => {
       expect(intervalCallback).toBeNull();
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(heartbeatServiceMock.sweepStaleIssueLocks).not.toHaveBeenCalled();
-      expect(heartbeatServiceMock.reapOrphanedRuns).toHaveBeenCalledOnce();
+      expect(heartbeatServiceMock.reapOrphanedRuns).toHaveBeenCalledExactlyOnceWith({ startupFencingOnly: true });
       expect(heartbeatServiceMock.scanSilentActiveRuns).not.toHaveBeenCalled();
       expect(heartbeatServiceMock.reconcileCostAccounting).toHaveBeenCalledTimes(1);
       expect(heartbeatServiceMock.promoteDueScheduledRetries).not.toHaveBeenCalled();
@@ -2010,7 +2010,7 @@ describe("startServer feedback export wiring", () => {
     await startServer();
 
     expect(heartbeatServiceMock.reconcileHotRestartAdoption).toHaveBeenCalledTimes(1);
-    expect(heartbeatServiceMock.reapOrphanedRuns).toHaveBeenCalledOnce();
+    expect(heartbeatServiceMock.reapOrphanedRuns).toHaveBeenCalledExactlyOnceWith({ startupFencingOnly: true });
     expect(heartbeatServiceMock.registerResidualRecoveryWork).toHaveBeenCalledTimes(1);
     expect(heartbeatServiceMock.registerActiveRunSilenceWork).toHaveBeenCalledTimes(1);
   });
@@ -2026,17 +2026,38 @@ describe("startServer feedback export wiring", () => {
     });
 
     const starting = startServer();
-    await vi.waitFor(() => expect(heartbeatServiceMock.reapOrphanedRuns).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(heartbeatServiceMock.reapOrphanedRuns).toHaveBeenCalledExactlyOnceWith({ startupFencingOnly: true }));
     expect(getStartupRecoveryState().phase).toBe("recovering");
     expect(heartbeatServiceMock.registerResidualRecoveryWork).not.toHaveBeenCalled();
 
     release.resolve();
     await expect(starting).resolves.toBeDefined();
     expect(getStartupRecoveryState().phase).toBe("ready");
-    expect(heartbeatServiceMock.reapOrphanedRuns).toHaveBeenCalledOnce();
+    expect(getStartupRecoveryState().orphanRecovery).toEqual({ status: "complete" });
+    expect(heartbeatServiceMock.reapOrphanedRuns).toHaveBeenCalledExactlyOnceWith({ startupFencingOnly: true });
     expect(logger.info).toHaveBeenCalledWith(
       { reaped: 1, runIds: [orphanedRunId] },
       "startup reap of orphaned heartbeat runs complete",
+    );
+  });
+
+  it("preserves scheduler-disabled worktree suppression and reports its reason", async () => {
+    loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: false }));
+    resolveHeartbeatSchedulingSuppressionMock.mockReturnValueOnce({
+      suppressed: true,
+      reason: "worktree_instance",
+    });
+
+    await expect(startServer()).resolves.toBeDefined();
+
+    expect(heartbeatServiceMock.reapOrphanedRuns).not.toHaveBeenCalled();
+    expect(getStartupRecoveryState()).toMatchObject({
+      phase: "ready",
+      orphanRecovery: { status: "suppressed", reason: "worktree_instance" },
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      { reason: "worktree_instance" },
+      "startup orphan recovery suppressed for this runtime instance",
     );
   });
 

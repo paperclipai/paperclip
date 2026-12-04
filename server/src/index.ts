@@ -148,7 +148,7 @@ import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
-import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
+import { setStartupOrphanRecoveryState, setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
 import {
   StartupRefusalError,
@@ -1664,11 +1664,14 @@ async function startServerWithDatabaseTeardown(
     let lastError: unknown;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
-        const result = await timeStartupRecovery("orphan_reaping", () => recoveryHeartbeat.reapOrphanedRuns());
+        const result = await timeStartupRecovery("orphan_reaping", () => recoveryHeartbeat.reapOrphanedRuns({
+          startupFencingOnly: true,
+        }));
         logger.info(
           { reaped: result.reaped, runIds: result.runIds },
           "startup reap of orphaned heartbeat runs complete",
         );
+        setStartupOrphanRecoveryState({ status: "complete" });
         return;
       } catch (err) {
         lastError = err;
@@ -1680,8 +1683,15 @@ async function startServerWithDatabaseTeardown(
   };
 
   if (!heartbeat) {
-    await startupTimeline.precondition("plugin_workers", () => timeStartupRecovery("plugin_workers", () => app.locals.bundledPluginsStartup));
-    await startupTimeline.precondition("orphan_reaping", () => reapStartupOrphanedRuns(accountingHeartbeat));
+    const heartbeatSchedulingSuppression = await startupTimeline.precondition("scheduling_suppression", () => accountingHeartbeat.resolveSchedulingSuppression());
+    if (heartbeatSchedulingSuppression.suppressed) {
+      const reason = heartbeatSchedulingSuppression.reason ?? "unknown";
+      setStartupOrphanRecoveryState({ status: "suppressed", reason });
+      logger.warn({ reason }, "startup orphan recovery suppressed for this runtime instance");
+    } else {
+      await startupTimeline.precondition("plugin_workers", () => timeStartupRecovery("plugin_workers", () => app.locals.bundledPluginsStartup));
+      await startupTimeline.precondition("orphan_reaping", () => reapStartupOrphanedRuns(accountingHeartbeat));
+    }
   }
 
   if (heartbeat) {
@@ -1828,6 +1838,7 @@ async function startServerWithDatabaseTeardown(
     // Reap orphaned runs before timer ticks start so wakeups cannot coalesce
     // into a dead "running" row during startup recovery.
     if (heartbeatSchedulingSuppression.suppressed) {
+      setStartupOrphanRecoveryState({ status: "suppressed", reason: heartbeatSchedulingSuppression.reason ?? "unknown" });
       logger.warn(
         { reason: heartbeatSchedulingSuppression.reason },
         "heartbeat scheduling suppressed for this runtime instance",
