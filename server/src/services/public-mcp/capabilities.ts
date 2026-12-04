@@ -4,7 +4,11 @@ import { inject } from "light-my-request";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { type Db, mcpMutationReceipts } from "@paperclipai/db";
-import { ISSUE_STATUSES } from "@paperclipai/shared";
+import {
+  ISSUE_STATUSES,
+  addIssueCommentSchema,
+  updateIssueSchema,
+} from "@paperclipai/shared";
 import { errorHandler } from "../../middleware/error-handler.js";
 import { DEFAULT_JSON_BODY_LIMIT } from "../../http/body-limits.js";
 import { logActivity } from "../activity-log.js";
@@ -90,12 +94,14 @@ export const publicMcpCapabilities: Capability[] = [
   },
   {
     name: "paperclip_search_tasks", description: "Find durable tasks by title or human-readable identifier and read their current status, including work delegated in earlier conversations. Use each returned task's id as taskId in subsequent tools. Search here when the user names a task; do not guess a UUID or ask the user for one before searching.",
-    schema: z.object({ ...company, query: z.string().max(300).optional(), status: z.enum(ISSUE_STATUSES).optional(), assigneeAgentId: z.uuid().optional(), limit: boundedLimit, offset: z.number().int().min(0).default(0) }).strict(),
+    schema: z.object({ ...company, query: z.string().max(300).optional(), status: z.enum(ISSUE_STATUSES).optional(), assigneeAgentId: z.uuid().optional(), channel: z.string().max(140).optional(), kvLabel: z.string().max(256).optional(), limit: boundedLimit, offset: z.number().int().min(0).default(0) }).strict(),
     run: async (p, a, api) => {
       const query = new URLSearchParams({ limit: String(a.limit), offset: String(a.offset) });
       if (a.query) query.set("q", String(a.query));
       if (a.status) query.set("status", String(a.status));
       if (a.assigneeAgentId) query.set("assigneeAgentId", String(a.assigneeAgentId));
+      if (a.channel) query.set("channel", String(a.channel));
+      if (a.kvLabel) query.set("kvLabel", String(a.kvLabel));
       return { tasks: rows(await api(p, "GET", `/companies/${a.companyId}/issues?${query}`)).map((v) => pick(v, taskFields)), limit: a.limit, offset: a.offset };
     },
   },
@@ -118,14 +124,23 @@ export const publicMcpCapabilities: Capability[] = [
     schema: z.object({ ...company, requestId, title: z.string().trim().min(1).max(200), description: z.string().max(50000),
       assigneeAgentId: z.uuid().optional().describe("Agent to assign. May start an agent run that consumes budget. Omit when assigning a person or no one."),
       assigneeUserId: z.string().trim().min(1).max(200).optional().describe("Person to assign, as the userId from paperclip_list_people. Does not start an agent run. Omit when assigning an agent or no one."),
-      projectId: z.uuid().optional() }).strict()
+      projectId: z.uuid().optional(),
+      channel: updateIssueSchema.shape.channel,
+      kvLabels: addIssueCommentSchema.shape.kvLabels,
+      resultSchemaRef: updateIssueSchema.shape.resultSchemaRef,
+      schemaBlocks: addIssueCommentSchema.shape.schemaBlocks }).strict()
       .refine((a) => !(a.assigneeAgentId && a.assigneeUserId), { message: "Assign either assigneeAgentId or assigneeUserId, not both. Omit both to leave the task unassigned.", path: ["assigneeUserId"] }),
     run: async (p, a, api, origin) => {
       const result = await api(p, "POST", `/companies/${a.companyId}/issues`, {
         title: a.title, description: a.description,
         ...(a.assigneeAgentId ? { assigneeAgentId: a.assigneeAgentId } : {}),
         ...(a.assigneeUserId ? { assigneeUserId: a.assigneeUserId } : {}),
-        ...(a.projectId ? { projectId: a.projectId } : {}), status: "todo",
+        ...(a.projectId ? { projectId: a.projectId } : {}),
+        ...(a.channel !== undefined ? { channel: a.channel } : {}),
+        ...(a.kvLabels !== undefined ? { kvLabels: a.kvLabels } : {}),
+        ...(a.resultSchemaRef !== undefined ? { resultSchemaRef: a.resultSchemaRef } : {}),
+        ...(a.schemaBlocks !== undefined ? { schemaBlocks: a.schemaBlocks } : {}),
+        status: "todo",
         idempotencyKey: `mcp:${hashMcpSecret(p.grant.companyId + ":" + p.grant.userId)}:${a.requestId}`,
       });
       return { task: pick(result, taskFields), url: origin + "/" + pathId(p.company.issuePrefix) + "/issues/" + pathId(object(result).identifier ?? object(result).id),
@@ -136,8 +151,18 @@ export const publicMcpCapabilities: Capability[] = [
   {
     name: "paperclip_add_comment", write: true,
     description: "Add feedback as the connected person. Resolve a user-provided task title or identifier with paperclip_search_tasks first and use the returned id. Comments may wake the assigned agent or queue feedback for a running task, consuming configured execution budget. Does not change identity, decide approvals, or explicitly reopen tasks. Reuse requestId on retries.",
-    schema: z.object({ ...task, requestId, body: z.string().trim().min(1).max(50000) }).strict(),
-    run: async (p, a, api) => ({ comment: pick(await api(p, "POST", `/issues/${pathId(a.taskId)}/comments`, { body: a.body, clientRequestId: a.requestId }), commentFields) }),
+    schema: z.object({ ...task, requestId, body: z.string().trim().min(1).max(50000), kvLabels: addIssueCommentSchema.shape.kvLabels, schemaBlocks: addIssueCommentSchema.shape.schemaBlocks }).strict(),
+    run: async (p, a, api) => ({
+      comment: pick(
+        await api(p, "POST", `/issues/${pathId(a.taskId)}/comments`, {
+          body: a.body,
+          clientRequestId: a.requestId,
+          ...(a.kvLabels !== undefined ? { kvLabels: a.kvLabels } : {}),
+          ...(a.schemaBlocks !== undefined ? { schemaBlocks: a.schemaBlocks } : {}),
+        }),
+        commentFields,
+      ),
+    }),
   },
   {
     name: "paperclip_list_deliverables", description: "Retrieve task documents, uploaded attachments and deliverable references, including completed work from earlier conversations. Download attachments with paperclip_get_download_url or through the task page; this tool does not fetch arbitrary URLs.",

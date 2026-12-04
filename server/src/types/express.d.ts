@@ -1,6 +1,6 @@
 export {};
 
-import type { AgentApiKeyScope } from "@paperclipai/shared";
+import type { AgentApiKeyScope, ClientScopes } from "@paperclipai/shared";
 
 declare global {
   namespace Express {
@@ -25,9 +25,13 @@ declare global {
           status?: string;
         }>;
         isInstanceAdmin?: boolean;
+        ignoreInstanceAdmin?: boolean;
         canManageExperimentalSettings?: boolean;
         keyId?: string;
         keyScope?: AgentApiKeyScope;
+        keyCompanyId?: string | null;
+        keyLockedProfile?: string | null;
+        keyScopes?: ClientScopes | null;
         runId?: string;
         onBehalfOfUserId?: string | null;
         authorizingUserId?: string;

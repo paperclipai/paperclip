@@ -4,7 +4,8 @@ AI accounts use the existing Apps/Connections substrate. Manage them at
 `/:company/apps`; select their use beside an agent's harness/model settings.
 Onboarding, new-agent setup, account creation/reconnect, and inline task requests
 reuse `AdapterLoginPanel`, its existing login controllers, and `AdapterLoginChrome`.
-For Codex and Claude subscriptions on an agent computer, Connections selects an
+For a subscription on an agent computer (Claude, Codex or Grok, when the
+computer's driver supports that adapter), Connections selects an
 eligible computer in the chosen company and sign-in environment when the user
 starts sign-in. The session keeps that computer until it ends. Connection
 ownership and permissions still come from the account setup.
@@ -56,7 +57,8 @@ aborted read hides the session ID, a separate owner lookup releases the attempt
 before a replacement can start. Cleanup checks the abandoned environment and
 account intent, so a conflicting settings sign-in stays active.
 Selecting a subscription again starts a fresh attempt. Reloading the page can
-still resume a sign-in that was not cancelled.
+resume a sign-in that is still in progress. After Claude stores the credential,
+you can immediately start sign-in for another account.
 
 Storybook's simulated controllers and page annotations do not run in the app.
 
@@ -713,7 +715,7 @@ Claude, Codex, and Grok check only their connection-specific login home. The
 health response selects whether a self-hosted user may sign in.
 
 Leaving and returning to a local sign-in screen resumes its active attempt. Navigation
-does not delete its credential home. **Start sign-in again**
+does not delete its credential home. **Restart sign-in**
 explicitly cancels the old attempt; abandoned attempts expire after 30 minutes.
 Completed and expired attempts are cleaned up through the existing lifecycle.
 

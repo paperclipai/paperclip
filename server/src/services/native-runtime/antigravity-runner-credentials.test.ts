@@ -7,7 +7,7 @@ import { antigravityAccountDigest, antigravityCredentialTurn, antigravitySwarmCh
 import { sanitizeAntigravityCredential } from "../../vendor/paperclip-runner/index.js";
 import { completeManagedNativeCredentialTurn } from "./managed-native-credentials.js";
 import type { NativeSession, createRunnerdCodexTransport } from "../../vendor/paperclip-runner/index.js";
-import { bindRetainedGoogleCredentialHome } from "../retained-google-credential-cleanup.js";
+import { bindRetainedGoogleCredentialHome, reconcileRetainedGoogleCleanup } from "../retained-google-credential-cleanup.js";
 import { AntigravityConnectionConfigurationError, antigravityConnectionRefusal } from "./antigravity-connection-policy.js";
 import { NATIVE_PROVIDER_STARTUP_REJECTED, nativeSessionFailureDisposition, nativeSessionFailureSourceCode } from "./native-session-executor.js";
 
@@ -272,6 +272,28 @@ describe("Antigravity managed Runner credentials", () => {
     expect(close).toHaveBeenCalledOnce();
     expect(await readFile(destination, "utf8")).toBe(credential("fixture-refreshed"));
     await expect(access(source)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+  it("retries a failed final Google save through the retained account cleanup", async () => {
+    const managedHome = await home(), runtimeHome = await home();
+    const scope = { companyId: "company", accountKey: managedHome };
+    const release = bindRetainedGoogleCredentialHome(managedHome, scope);
+    const persist = vi.fn().mockRejectedValueOnce(new Error("save failed")).mockResolvedValue(undefined);
+    const runtimeStore = { read: vi.fn(), remove: vi.fn() };
+    const close = vi.fn(async () => {});
+    const session = bindAntigravityCredentialTurn({ close } as unknown as NativeSession, {
+      managedHome, runtimeHome, credential: credential("fixture-original"), runtimeStore,
+      saveRotation: async () => { await reconcileRetainedGoogleCleanup(scope); await persist(); },
+    });
+    try {
+      await expect(session.close({ reason: "final save" })).rejects.toThrow("save failed");
+      expect(runtimeStore.remove).not.toHaveBeenCalled();
+    } finally { release(); }
+    const retry = () => session.close({ reason: "retry final save" });
+    await Promise.all([retry(), retry()]);
+    await reconcileRetainedGoogleCleanup(scope);
+    expect(persist).toHaveBeenCalledTimes(2);
+    expect(runtimeStore.remove).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
   });
   it("settles the retained runtime refresh before reusing its original home", async () => {
     const managedHome = await home(), runtimeHome = await home();

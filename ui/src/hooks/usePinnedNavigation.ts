@@ -6,9 +6,10 @@ export function projectPinKey(project: { companyId: string; id: string }) {
 
 const UPDATED = "paperclip:pinned-navigation-updated";
 const EMPTY = "[]";
+const DEFAULT_PINS = JSON.stringify(["/apps"]);
 
 function read(key: string | null) {
-  try { return key ? localStorage.getItem(key) ?? EMPTY : EMPTY; }
+  try { return key ? localStorage.getItem(key) ?? DEFAULT_PINS : EMPTY; }
   catch { return EMPTY; }
 }
 

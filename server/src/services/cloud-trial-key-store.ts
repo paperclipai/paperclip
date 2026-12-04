@@ -2,19 +2,35 @@ import { createPrivateKey, sign } from "node:crypto";
 import {
   CLOUD_TRIAL_DEFAULT_LIMIT_USD_CENTS,
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
+  CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
+  DEFAULT_ONBOARDING_VARIANT,
+  FAST_RESPONSE_DEFAULT_MODEL,
+  FREE_INFERENCE_ONBOARDING_VARIANT,
+  isFreeInferenceOnboardingVariant,
+  normalizeOnboardingVariant,
   parseCloudTrialMigrationTargetsEnv,
   resolveCloudTrialModel,
+  type CloudTrialGateReason,
+  type CloudTrialHeldIssueSummary,
   type CloudTrialInferenceState,
   type CloudTrialMigrationTargetOverrides,
+  type OnboardingVariant,
 } from "@paperclipai/shared";
 import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { getCloudStackContext, type CloudInstanceEnv } from "./cloud-instance.js";
+import { onCloudRuntimeIdentityChange } from "./cloud-runtime-identity.js";
+import {
+  setResolvedCloudTrialInferenceEnabled,
+  setResolvedOnboardingVariant,
+} from "./cloud-posthog-cohort.js";
+import { resolveOnboardingVariant } from "./cloud-posthog-config.js";
 import { publishLiveEvent } from "./live-events.js";
 import { trackCloudPostHogEvent } from "../telemetry.js";
 
 const DEFAULT_OPENROUTER_UPSTREAM_BASE = "https://openrouter.ai/api/v1";
 const USAGE_PROBE_MIN_INTERVAL_MS = 15_000;
+const ONBOARDING_CONFIG_TTL_MS = 60_000;
 
 export class CloudTrialExhaustedError extends HttpError {
   constructor(
@@ -23,9 +39,24 @@ export class CloudTrialExhaustedError extends HttpError {
   ) {
     super(402, message, {
       code: CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
+      gateReason: "exhausted",
       ...details,
     });
     this.name = "CloudTrialExhaustedError";
+  }
+}
+
+export class CloudTrialWorkRequiresModelError extends HttpError {
+  constructor(
+    message = "Connect a model provider to run tasks and continue chatting.",
+    details: Record<string, unknown> = {},
+  ) {
+    super(402, message, {
+      code: CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
+      gateReason: "work_requires_model",
+      ...details,
+    });
+    this.name = "CloudTrialWorkRequiresModelError";
   }
 }
 
@@ -36,6 +67,30 @@ export function isCloudTrialExhaustedError(error: unknown): error is CloudTrialE
     return details?.code === CLOUD_TRIAL_EXHAUSTED_ERROR_CODE;
   }
   return false;
+}
+
+export function isCloudTrialWorkRequiresModelError(
+  error: unknown,
+): error is CloudTrialWorkRequiresModelError {
+  if (error instanceof CloudTrialWorkRequiresModelError) return true;
+  if (error instanceof HttpError) {
+    const details = error.details as { code?: unknown } | undefined;
+    return details?.code === CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE;
+  }
+  return false;
+}
+
+export function isCloudTrialGateError(
+  error: unknown,
+): error is CloudTrialExhaustedError | CloudTrialWorkRequiresModelError {
+  return isCloudTrialExhaustedError(error) || isCloudTrialWorkRequiresModelError(error);
+}
+
+export interface CachedOnboardingConfig {
+  onboardingVariant: OnboardingVariant;
+  trialInferenceEnabled: boolean;
+  source: "cloud" | "env" | "managed_config" | "default";
+  fetchedAtMs: number;
 }
 
 export interface CachedCloudKeyState {
@@ -113,6 +168,176 @@ export function createCloudTrialKeyStore(opts: CloudTrialKeyStoreOptions = {}) {
 
   let cached: CachedCloudKeyState | null = null;
   let inflightFetch: Promise<CachedCloudKeyState> | null = null;
+  let cachedOnboardingConfig: CachedOnboardingConfig | null = null;
+  let inflightOnboardingConfigFetch: Promise<CachedOnboardingConfig> | null = null;
+  const heldIssuesByCompany = new Map<string, Map<string, CloudTrialHeldIssueSummary>>();
+
+  // Warm-pool stacks may boot before signup/claim time. Invalidate cached
+  // onboarding config when runtime identity changes so the next read fetches
+  // the stack's claim-time assigned variant from Cloud control plane.
+  if (env === process.env) {
+    onCloudRuntimeIdentityChange(() => {
+      cachedOnboardingConfig = null;
+    });
+  }
+
+  function syncResolvedCohort(onboardingVariant: OnboardingVariant, trialInferenceEnabled: boolean) {
+    if (env !== process.env) return;
+    setResolvedOnboardingVariant(onboardingVariant);
+    setResolvedCloudTrialInferenceEnabled(trialInferenceEnabled);
+  }
+
+  function fallbackOnboardingConfig(): CachedOnboardingConfig {
+    const envVariant = env.PAPERCLIP_ONBOARDING_VARIANT?.trim();
+    if (envVariant) {
+      const normalized = normalizeOnboardingVariant(envVariant);
+      const trialInferenceEnabled = isFreeInferenceOnboardingVariant(normalized);
+      return {
+        onboardingVariant: normalized,
+        trialInferenceEnabled,
+        source: "env",
+        fetchedAtMs: now(),
+      };
+    }
+    const managedRaw = env.PAPERCLIP_MANAGED_CONFIG?.trim();
+    if (managedRaw) {
+      const resolved = resolveOnboardingVariant(env);
+      const trialInferenceEnabled = isFreeInferenceOnboardingVariant(resolved);
+      if (resolved !== DEFAULT_ONBOARDING_VARIANT) {
+        return {
+          onboardingVariant: resolved,
+          trialInferenceEnabled,
+          source: "managed_config",
+          fetchedAtMs: now(),
+        };
+      }
+    }
+    return {
+      onboardingVariant: DEFAULT_ONBOARDING_VARIANT,
+      trialInferenceEnabled: false,
+      source: "default",
+      fetchedAtMs: now(),
+    };
+  }
+
+  async function fetchOnboardingConfig(forceRefresh = false): Promise<CachedOnboardingConfig> {
+    if (
+      !forceRefresh &&
+      cachedOnboardingConfig &&
+      now() - cachedOnboardingConfig.fetchedAtMs < ONBOARDING_CONFIG_TTL_MS
+    ) {
+      return cachedOnboardingConfig;
+    }
+
+    const context = getCloudStackContext(env);
+    const hasSigningKey = Boolean(env.PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY?.trim());
+    if (!context?.cloudOrigin || !context.stackId || !hasSigningKey) {
+      const fallback = fallbackOnboardingConfig();
+      cachedOnboardingConfig = fallback;
+      syncResolvedCohort(fallback.onboardingVariant, fallback.trialInferenceEnabled);
+      return fallback;
+    }
+
+    if (inflightOnboardingConfigFetch) return inflightOnboardingConfigFetch;
+    inflightOnboardingConfigFetch = (async () => {
+      try {
+        const pathname = "/v1/tenant/onboarding-config";
+        const url = new URL(pathname, context.cloudOrigin!);
+        const response = await fetchImpl(url, {
+          method: "GET",
+          headers: buildCloudStackAuthHeaders(env, "GET", pathname, context.stackId!),
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!response.ok) {
+          logger.warn(
+            { status: response.status, stackId: context.stackId },
+            "Cloud onboarding config request returned non-OK status; falling back",
+          );
+          const fallback = fallbackOnboardingConfig();
+          cachedOnboardingConfig = fallback;
+          syncResolvedCohort(fallback.onboardingVariant, fallback.trialInferenceEnabled);
+          return fallback;
+        }
+        const payload = readJsonRecord(await response.json());
+        const onboardingVariant = normalizeOnboardingVariant(
+          typeof payload.onboardingVariant === "string" ? payload.onboardingVariant : undefined,
+        );
+        const trialInferenceEnabled =
+          payload.trialInferenceEnabled === true ||
+          isFreeInferenceOnboardingVariant(onboardingVariant);
+        cachedOnboardingConfig = {
+          onboardingVariant,
+          trialInferenceEnabled,
+          source: "cloud",
+          fetchedAtMs: now(),
+        };
+        syncResolvedCohort(onboardingVariant, trialInferenceEnabled);
+        return cachedOnboardingConfig;
+      } catch (err) {
+        logger.debug({ err }, "Failed to fetch Cloud onboarding config; falling back");
+        const fallback = fallbackOnboardingConfig();
+        cachedOnboardingConfig = fallback;
+        syncResolvedCohort(fallback.onboardingVariant, fallback.trialInferenceEnabled);
+        return fallback;
+      }
+    })().finally(() => {
+      inflightOnboardingConfigFetch = null;
+    });
+    return inflightOnboardingConfigFetch;
+  }
+
+  function getHeldIssues(companyId: string): CloudTrialHeldIssueSummary[] {
+    const map = heldIssuesByCompany.get(companyId);
+    return map ? Array.from(map.values()) : [];
+  }
+
+  function holdIssue(
+    companyId: string,
+    issue: {
+      id: string;
+      identifier: string | null;
+      title: string;
+      assigneeAgentId: string | null;
+    },
+  ): { heldIssues: CloudTrialHeldIssueSummary[]; newlyHeld: boolean } {
+    let map = heldIssuesByCompany.get(companyId);
+    if (!map) {
+      map = new Map();
+      heldIssuesByCompany.set(companyId, map);
+    }
+    const newlyHeld = !map.has(issue.id);
+    if (newlyHeld) {
+      map.set(issue.id, {
+        id: issue.id,
+        identifier: issue.identifier,
+        title: issue.title,
+        assigneeAgentId: issue.assigneeAgentId,
+        heldAt: new Date(now()).toISOString(),
+      });
+    }
+    return { heldIssues: Array.from(map.values()), newlyHeld };
+  }
+
+  function clearHeldIssues(companyId: string): CloudTrialHeldIssueSummary[] {
+    const existing = getHeldIssues(companyId);
+    heldIssuesByCompany.delete(companyId);
+    return existing;
+  }
+
+  function removeHeldIssue(companyId: string, issueId: string): void {
+    const map = heldIssuesByCompany.get(companyId);
+    if (!map) return;
+    map.delete(issueId);
+    if (map.size === 0) {
+      heldIssuesByCompany.delete(companyId);
+    }
+  }
+
+  function getGateReason(companyId: string): CloudTrialGateReason | null {
+    if (cached?.status === "exhausted") return "exhausted";
+    if (getHeldIssues(companyId).length > 0) return "work_requires_model";
+    return null;
+  }
 
   // Best-effort PostHog funnel counters for this process (Cloud-only).
   let keyIssuedTracked = false;
@@ -140,6 +365,11 @@ export function createCloudTrialKeyStore(opts: CloudTrialKeyStoreOptions = {}) {
 
   function configuredDefaultModel(): string {
     return resolveCloudTrialModel(env.PAPERCLIP_CLOUD_TRIAL_MODEL);
+  }
+
+  function configuredFastResponseModel(): string {
+    const raw = env.PAPERCLIP_CLOUD_TRIAL_FAST_RESPONSE_MODEL?.trim();
+    return raw ? stripOpenRouterPrefix(raw) : FAST_RESPONSE_DEFAULT_MODEL;
   }
 
   function configuredMigrationTargets(): CloudTrialMigrationTargetOverrides {
@@ -233,6 +463,18 @@ export function createCloudTrialKeyStore(opts: CloudTrialKeyStoreOptions = {}) {
       const apiKey = status === "active" && typeof payload.apiKey === "string" && payload.apiKey.trim()
         ? payload.apiKey.trim()
         : null;
+      if (typeof payload.onboardingVariant === "string" && payload.onboardingVariant.trim()) {
+        const variant = normalizeOnboardingVariant(payload.onboardingVariant);
+        const trialEnabled =
+          isFreeInferenceOnboardingVariant(variant) || status === "active" || status === "exhausted";
+        cachedOnboardingConfig = {
+          onboardingVariant: variant,
+          trialInferenceEnabled: trialEnabled,
+          source: "cloud",
+          fetchedAtMs: now(),
+        };
+        syncResolvedCohort(variant, trialEnabled);
+      }
       cached = {
         status,
         reason: typeof payload.reason === "string" ? payload.reason : undefined,
@@ -318,16 +560,18 @@ export function createCloudTrialKeyStore(opts: CloudTrialKeyStoreOptions = {}) {
     await reportExhaustedToCloud(spentUsdCents, input.reason ?? "budget_exhausted");
 
     if (input.companyId) {
+      const heldIssues = getHeldIssues(input.companyId);
       publishLiveEvent({
         companyId: input.companyId,
         type: "cloud_trial.status.updated",
         payload: {
           status: "exhausted",
+          gateReason: "exhausted",
+          llmBlocked: true,
+          heldIssueCount: heldIssues.length,
           limitUsdCents,
           spentUsdCents,
           remainingUsdCents: 0,
-          agentId: input.agentId ?? null,
-          runId: input.runId ?? null,
           reason: input.reason ?? "budget_exhausted",
         },
       });
@@ -395,13 +639,25 @@ export function createCloudTrialKeyStore(opts: CloudTrialKeyStoreOptions = {}) {
     },
     upstreamBaseUrl,
     configuredDefaultModel,
+    configuredFastResponseModel,
     configuredMigrationTargets,
     fetchKeyFromCloudOrLocal,
+    fetchOnboardingConfig,
+    fallbackOnboardingConfig,
+    getCachedOnboardingConfig: () => cachedOnboardingConfig,
+    getHeldIssues,
+    holdIssue,
+    clearHeldIssues,
+    removeHeldIssue,
+    getGateReason,
     markExhausted,
     probeOpenRouterUsage,
     _resetForTests: () => {
       cached = null;
       inflightFetch = null;
+      cachedOnboardingConfig = null;
+      inflightOnboardingConfigFetch = null;
+      heldIssuesByCompany.clear();
       keyIssuedTracked = false;
       keyIssuedAtMs = null;
       trialRunsCount = 0;

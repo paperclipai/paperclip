@@ -38,20 +38,30 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
         const companyHolds = company?.status === "paused" ? ["company_paused"] : company?.status === "archived" ? ["company_archived"] : [];
         const holds = [...(status === "paused" ? [pauseReason ?? "manual"] : []), ...companyHolds];
         const prepareSetup = options?.setupOnly && !companyHolds.length && await effects.setupRequiresPreparation(txDb, companyId, prepared.defaultEnvironmentId, prepared);
+        const keepsPreparation = setup !== undefined && status !== "pending_approval" && status !== "terminated" && !holds.length
+          && (setup.lifecycleState === "preparing" || setup.lifecycleState === "verifying")
+          && !await effects.environmentChangeRequiresSetup(txDb, setup.defaultEnvironmentId,
+            prepared.defaultEnvironmentId === undefined ? setup.defaultEnvironmentId : prepared.defaultEnvironmentId, setup.lifecycleRequiredPluginIds);
+        const joinsPreparation = keepsPreparation && setup.lifecycleState === "preparing" && setup.lifecycleOperation !== null;
         const lifecycleState = status === "pending_approval" ? "pending_approval" : status === "terminated" ? "terminated"
-          : prepareSetup ? "preparing" : status === "paused" ? "paused" : companyHolds.length ? "pausing" : "preparing";
-        if (lifecycleState === "preparing" || lifecycleState === "pausing") await effects.notifyWork(tx);
+          : prepareSetup ? "preparing" : status === "paused" ? "paused" : companyHolds.length ? "pausing"
+            : keepsPreparation && setup.lifecycleState === "verifying" ? "verifying" : "preparing";
+        if (lifecycleState === "preparing" || lifecycleState === "verifying" || lifecycleState === "pausing") await effects.notifyWork(tx);
         const createdStatus=status === "pending_approval" ? "pending_approval" : status === "terminated" ? "terminated" : "paused";
+        const responsibleUserId = options?.responsibleUserId ?? options?.createdByUserId;
         const values: typeof agents.$inferInsert = {
           ...prepared,
           ...(setup ? { permissions: preserveAgentInteractionPermissions(setup.permissions, prepared.permissions) } : {}),
           createdByUserId: setup?.createdByUserId ?? options?.createdByUserId ?? null,
           lifecycleState,
-          lifecycleVersion: setup ? setup.lifecycleVersion + 1 : 1,
+          lifecycleVersion: !setup ? 1 : joinsPreparation ? setup.lifecycleVersion : setup.lifecycleVersion + 1,
           lifecycleHolds: holds,
+          lifecycleError: null,
           pauseReason: holds[0] ?? null,
           pausedAt: holds.length ? new Date() : null,
-          lifecycleOperation: { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0, resumeState: "preparing" as const, responsibleUserId: options?.responsibleUserId ?? options?.createdByUserId },
+          lifecycleOperation: joinsPreparation
+            ? { ...setup.lifecycleOperation!, retryAt: undefined, responsibleUserId }
+            : { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0, resumeState: "preparing" as const, responsibleUserId },
           status: createdStatus,
           companyId,
         };

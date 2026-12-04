@@ -1,66 +1,71 @@
-import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import type { CloudTrialInferenceStatus } from "@paperclipai/shared";
-import { cloudInferenceApi } from "@/api/cloud-inference";
-import { instanceSettingsApi } from "@/api/instanceSettings";
+import { useEffect, useRef, useState } from "react";
 import { CloudTrialExhaustedModal } from "@/components/CloudTrialExhaustedModal";
 import { useCompany } from "@/context/CompanyContext";
-import { queryKeys } from "@/lib/queryKeys";
+import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
+import {
+  subscribeCloudTrialConnectModal,
+  type CloudTrialInferenceStatusCompat,
+} from "@/lib/cloud-trial-gate";
 
 /**
  * Global shell controller that watches the selected company's Cloud starter
- * inference status and requires connecting a model provider when needed.
+ * inference status and surfaces the connect-a-model modal whenever a trial
+ * gate activates (`exhausted` or `work_requires_model`) or the user clicks a
+ * "Connect a model" CTA after dismissing it.
  */
 export function CloudTrialGate() {
   const { selectedCompanyId } = useCompany();
-  const [dismissedAfterMigration, setDismissedAfterMigration] = useState(false);
-  // Keep the modal mounted on its "Subscription connected" confirmation screen
-  // after migration flips `status` to "migrated" and empties `trialAgentIds`,
-  // until the user explicitly clicks "Continue to workspace".
+  // Dismissible modal: users may close it, leaving LLM actions blocked until
+  // they connect a model provider. Clicking "Connect a model" or triggering a
+  // new gate condition (e.g., creating another held task) re-opens it.
+  const [modalOpen, setModalOpen] = useState(false);
+  // Keep the modal mounted on its confirmation screen after migration flips
+  // `status` to "migrated" and empties `trialAgentIds`, until the user clicks
+  // "Continue to workspace".
   const [holdingMigrationSuccess, setHoldingMigrationSuccess] = useState(false);
-  const [migrationComplete, setMigrationComplete] = useState(false);
-  const [lastExhaustedStatus, setLastExhaustedStatus] = useState<CloudTrialInferenceStatus | null>(null);
+  const [lastGatedStatus, setLastGatedStatus] = useState<CloudTrialInferenceStatusCompat | null>(null);
+  const lastTriggerKeyRef = useRef<string | null>(null);
 
-  const experimental = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: instanceSettingsApi.getExperimental,
-  });
+  const { status, gateReason, heldIssueIds, llmBlocked } = useCloudTrialStatus(selectedCompanyId);
 
-  const enabled = experimental.data?.enableCloudTrialInference === true;
-
-  const statusQuery = useQuery({
-    queryKey: queryKeys.cloudInference.status(selectedCompanyId ?? "__none__"),
-    queryFn: () => cloudInferenceApi.getStatus(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId) && enabled,
-    staleTime: 15_000,
-  });
-
-  const status = statusQuery.data;
-  const isExhaustedWithTrialAgents =
-    Boolean(selectedCompanyId) &&
-    enabled &&
-    status?.status === "exhausted" &&
-    status.trialAgentIds.length > 0;
+  const isGated = Boolean(selectedCompanyId) && llmBlocked && Boolean(status);
+  const triggerKey = isGated
+    ? `${gateReason ?? "exhausted"}:${heldIssueIds.join(",")}:${status?.blockedRun?.runId ?? ""}`
+    : null;
 
   useEffect(() => {
-    if (isExhaustedWithTrialAgents && status) {
-      setLastExhaustedStatus(status);
+    if (isGated && status) {
+      setLastGatedStatus(status);
+      if (triggerKey && triggerKey !== lastTriggerKeyRef.current) {
+        lastTriggerKeyRef.current = triggerKey;
+        setModalOpen(true);
+      }
+    } else if (!holdingMigrationSuccess) {
+      lastTriggerKeyRef.current = null;
+      setModalOpen(false);
     }
-  }, [isExhaustedWithTrialAgents, status]);
+  }, [isGated, status, triggerKey, holdingMigrationSuccess]);
 
   useEffect(() => {
-    setDismissedAfterMigration(false);
+    return subscribeCloudTrialConnectModal(() => {
+      if (status || lastGatedStatus) {
+        setModalOpen(true);
+      }
+    });
+  }, [status, lastGatedStatus]);
+
+  useEffect(() => {
+    setModalOpen(false);
     setHoldingMigrationSuccess(false);
-    setMigrationComplete(false);
-    setLastExhaustedStatus(null);
+    setLastGatedStatus(null);
+    lastTriggerKeyRef.current = null;
   }, [selectedCompanyId]);
 
-  const modalStatus = isExhaustedWithTrialAgents ? status : lastExhaustedStatus;
+  const modalStatus = isGated ? status : lastGatedStatus ?? status;
   const shouldShowModal =
     Boolean(selectedCompanyId) &&
     Boolean(modalStatus) &&
-    !dismissedAfterMigration &&
-    (isExhaustedWithTrialAgents || holdingMigrationSuccess);
+    (modalOpen || holdingMigrationSuccess);
 
   if (!selectedCompanyId || !modalStatus || !shouldShowModal) {
     return null;
@@ -71,12 +76,11 @@ export function CloudTrialGate() {
       open={shouldShowModal}
       companyId={selectedCompanyId}
       status={modalStatus}
-      required={!migrationComplete && modalStatus.canMigrate !== false}
+      required={false}
       onOpenChange={(open) => {
         if (!open) {
           setHoldingMigrationSuccess(false);
-          setMigrationComplete(false);
-          setDismissedAfterMigration(true);
+          setModalOpen(false);
         }
       }}
       onMigrationStart={() => {
@@ -87,7 +91,6 @@ export function CloudTrialGate() {
       }}
       onMigrated={() => {
         setHoldingMigrationSuccess(true);
-        setMigrationComplete(true);
       }}
     />
   );

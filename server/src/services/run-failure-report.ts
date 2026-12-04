@@ -19,11 +19,13 @@ import { readRunFailureReportingMode, type RunFailureReportingMode } from "../se
 import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "./workspace-source-restriction.js";
 import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED } from "./plugin-runner-ai-connection.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "./project-storage-environment-reason.js";
+import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "./remote-workspace-environment-reason.js";
 import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE } from "./native-runtime/native-tool-receipt-limit.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnostics.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-error.js";
+import { WORKSPACE_STORAGE_PENDING_CODE } from "./workspace-provider-failure.js";
 import { readProviderFailure } from "@paperclipai/shared";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -179,8 +181,12 @@ function isPluginRunnerAiConnectionRequiredBlocker(run: HeartbeatRun, options: R
     recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
 }
 
+const WORKSPACE_STORAGE_ENVIRONMENT_REASONS: ReadonlySet<unknown> = new Set([
+  PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE, REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE,
+]);
+
 /** The source project's storage cannot serve the agent's environment, refused before dispatch; the task notice names the owner action. */
-function isProjectStorageEnvironmentBlocker(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+function isWorkspaceStorageEnvironmentBlocker(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
   if (
     run.status !== "failed" || run.errorCode !== "configuration_incomplete" ||
     run.executionStage !== "preparing" || options.phase !== "setup" ||
@@ -188,7 +194,7 @@ function isProjectStorageEnvironmentBlocker(run: HeartbeatRun, options: RunFailu
   ) return false;
   const configuration = asRecord(run.resultJson?.configurationIncomplete);
   const recovery = asRecord(run.resultJson?.executionRecovery);
-  return configuration?.reason === PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE &&
+  return WORKSPACE_STORAGE_ENVIRONMENT_REASONS.has(configuration?.reason) &&
     recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
 }
 
@@ -359,6 +365,16 @@ function isScheduledSandboxResumeRetry(run: HeartbeatRun, options: RunFailureRep
     options.sandboxResumeRetry === "scheduled";
 }
 
+/**
+ * The workspace provider reported project storage still pending before any
+ * workspace effect, and the setup path scheduled the bounded retry of the same
+ * workspace. The retry owns recovery; an exhausted or unscheduled retry stays reportable.
+ */
+function isScheduledWorkspaceStoragePendingRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+  return run.status === "failed" && run.errorCode === WORKSPACE_STORAGE_PENDING_CODE &&
+    options.workspaceStoragePendingRetry === "scheduled";
+}
+
 const providerAuthErrorCodes = new Set(["claude_auth_required", "acpx_auth_required"]);
 
 /**
@@ -413,14 +429,15 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
   // The terminal write that ends the retry reports instead (`isNewTerminalRunFailure`).
   if (isPendingNativeRetry(run)) return Promise.resolve();
   // The setup path reports this run again once it has decided the retry.
-  if (options.reviewedChatRetry === "pending" || options.sandboxResumeRetry === "pending") return Promise.resolve();
+  if (options.reviewedChatRetry === "pending" || options.sandboxResumeRetry === "pending"
+    || options.workspaceStoragePendingRetry === "pending") return Promise.resolve();
   if (mode === "unexpected" && (
     isMissingSecretConfigurationBlocker(run, options) ||
     isAiConnectionSelectionBlocker(run, options) ||
     isLocalPathWorkspaceConfigurationBlocker(run, options) ||
     isRestrictedWorkspaceSourceBlocker(run, options) ||
     isPluginRunnerAiConnectionRequiredBlocker(run, options) ||
-    isProjectStorageEnvironmentBlocker(run, options) ||
+    isWorkspaceStorageEnvironmentBlocker(run, options) ||
     isProjectAccessDenialBlocker(run, options) ||
     isGitConnectionFailure(run, options) ||
     isProviderQuotaFailure(run, options) ||
@@ -429,6 +446,7 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
     isAcpProviderAccessFailure(run, options) ||
     isScheduledReviewedChatRetry(run, options) ||
     isScheduledSandboxResumeRetry(run, options) ||
+    isScheduledWorkspaceStoragePendingRetry(run, options) ||
     isRestartInterruptedSetup(run)
   )) return Promise.resolve();
   const runStatus = run.status;

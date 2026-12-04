@@ -6,6 +6,13 @@ import {
   type TelemetryEvent,
 } from "@paperclipai/shared/telemetry";
 import {
+  DEFAULT_ONBOARDING_VARIANT,
+  FREE_INFERENCE_ONBOARDING_VARIANT,
+  ONBOARDING_FLOW_FLAG_KEY,
+  normalizeOnboardingVariant,
+  type OnboardingVariant,
+} from "@paperclipai/shared";
+import {
   CLOUD_TRIAL_INFERENCE_FLAG_KEY,
   cloudTrialInferenceCohort,
   type CloudPostHogConfig,
@@ -55,15 +62,44 @@ export type PostHogDirectBatchMeta = {
 
 type IdentityConfig = Pick<CloudPostHogConfig, "stackId" | "environment"> & {
   cloudTrialInferenceEnabled?: boolean;
+  onboardingVariant?: OnboardingVariant;
 };
+
+export function resolveEventOnboardingVariant(config: IdentityConfig): OnboardingVariant | undefined {
+  if (typeof config.onboardingVariant === "string" && config.onboardingVariant.trim()) {
+    return normalizeOnboardingVariant(config.onboardingVariant);
+  }
+  if (typeof config.cloudTrialInferenceEnabled === "boolean") {
+    return config.cloudTrialInferenceEnabled
+      ? FREE_INFERENCE_ONBOARDING_VARIANT
+      : DEFAULT_ONBOARDING_VARIANT;
+  }
+  return undefined;
+}
 
 export function cloudExperimentProperties(
   cloudTrialInferenceEnabled: boolean | undefined,
+  onboardingVariant?: OnboardingVariant,
 ): Record<string, unknown> {
-  if (typeof cloudTrialInferenceEnabled !== "boolean") return {};
+  const variant =
+    typeof onboardingVariant === "string" && onboardingVariant.trim()
+      ? normalizeOnboardingVariant(onboardingVariant)
+      : typeof cloudTrialInferenceEnabled === "boolean"
+        ? (cloudTrialInferenceEnabled ? FREE_INFERENCE_ONBOARDING_VARIANT : DEFAULT_ONBOARDING_VARIANT)
+        : undefined;
   return {
-    cloud_trial_inference_enabled: cloudTrialInferenceEnabled,
-    [`$feature/${CLOUD_TRIAL_INFERENCE_FLAG_KEY}`]: cloudTrialInferenceCohort(cloudTrialInferenceEnabled),
+    ...(typeof cloudTrialInferenceEnabled === "boolean"
+      ? {
+          cloud_trial_inference_enabled: cloudTrialInferenceEnabled,
+          [`$feature/${CLOUD_TRIAL_INFERENCE_FLAG_KEY}`]: cloudTrialInferenceCohort(cloudTrialInferenceEnabled),
+        }
+      : {}),
+    ...(variant
+      ? {
+          onboarding_variant: variant,
+          [`$feature/${ONBOARDING_FLOW_FLAG_KEY}`]: variant,
+        }
+      : {}),
   };
 }
 
@@ -173,6 +209,7 @@ export function buildPostHogDirectEvent(
   });
   const distinctId = resolveDistinctId(config, context);
   const hasPerson = Boolean(context?.userId);
+  const resolvedVariant = resolveEventOnboardingVariant(config);
   return {
     event: event.name,
     distinct_id: distinctId,
@@ -197,11 +234,14 @@ export function buildPostHogDirectEvent(
       ...(context?.userId ? { user_id: context.userId } : {}),
       attributed_via: context?.userId ? (context.attributedVia ?? "request") : "none",
       ...(config.environment ? { environment: config.environment } : {}),
-      ...cloudExperimentProperties(config.cloudTrialInferenceEnabled),
+      ...cloudExperimentProperties(config.cloudTrialInferenceEnabled, config.onboardingVariant),
       ...(context?.sessionId ? { $session_id: context.sessionId } : {}),
       ...(context?.windowId ? { $window_id: context.windowId } : {}),
       $groups: { [POSTHOG_WORKSPACE_GROUP_TYPE]: config.stackId },
       distinct_id: distinctId,
+      ...(hasPerson && resolvedVariant
+        ? { $set_once: { initial_onboarding_variant: resolvedVariant } }
+        : {}),
       // A workspace id must never become a person profile.
       ...(hasPerson ? {} : { $process_person_profile: false }),
     },
@@ -244,7 +284,7 @@ export function buildWorkspaceStartedEvent(
       install_hash: input.installHash,
       attributed_via: "none",
       ...(config.environment ? { environment: config.environment } : {}),
-      ...cloudExperimentProperties(config.cloudTrialInferenceEnabled),
+      ...cloudExperimentProperties(config.cloudTrialInferenceEnabled, config.onboardingVariant),
       $groups: { [POSTHOG_WORKSPACE_GROUP_TYPE]: config.stackId },
       distinct_id: distinctId,
       $process_person_profile: false,
@@ -269,10 +309,12 @@ export function buildCloudDirectEvent(
 ): PostHogDirectEvent {
   const distinctId = resolveDistinctId(config, context);
   const hasPerson = Boolean(context?.userId);
+  const resolvedVariant = resolveEventOnboardingVariant(config);
   const setOnce: Record<string, unknown> = {
     ...(typeof config.cloudTrialInferenceEnabled === "boolean"
       ? { cloud_trial_inference_cohort: cloudTrialInferenceCohort(config.cloudTrialInferenceEnabled) }
       : {}),
+    ...(resolvedVariant ? { initial_onboarding_variant: resolvedVariant } : {}),
     ...(input.setOncePersonProperties ?? {}),
   };
   return {
@@ -288,7 +330,7 @@ export function buildCloudDirectEvent(
       ...(context?.companyId ? { company_id: context.companyId } : {}),
       ...(context?.userId ? { user_id: context.userId } : {}),
       ...(config.environment ? { environment: config.environment } : {}),
-      ...cloudExperimentProperties(config.cloudTrialInferenceEnabled),
+      ...cloudExperimentProperties(config.cloudTrialInferenceEnabled, config.onboardingVariant),
       ...(input.properties ?? {}),
       ...(context?.sessionId ? { $session_id: context.sessionId } : {}),
       ...(context?.windowId ? { $window_id: context.windowId } : {}),
