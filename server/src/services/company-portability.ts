@@ -2856,7 +2856,12 @@ function parseYamlBlock(
     const remainder = line.content.slice(separatorIndex + 1).trim();
     index += 1;
     if (!remainder) {
-      const nested = parseYamlBlock(lines, index, indentLevel + 2);
+      const childIndent = lines[index]?.indent;
+      if (childIndent === undefined || childIndent <= indentLevel) {
+        record[key] = {};
+        continue;
+      }
+      const nested = parseYamlBlock(lines, index, childIndent);
       record[key] = nested.value;
       index = nested.nextIndex;
       continue;

@@ -1849,6 +1849,28 @@ describe("company portability", () => {
     expect(agentSvc.create).not.toHaveBeenCalled();
   });
 
+  it("reads agent metadata from a four-space-indented extension for an existing company", async () => {
+    const portability = companyPortabilityService({} as any);
+    const exported = await exportCompanyAndAgents(portability);
+    const preview = await portability.previewImport({
+      source: {
+        type: "inline",
+        rootPath: exported.rootPath,
+        files: {
+          ...exported.files,
+          ".paperclip.yaml": "agents:\n    claudecoder:\n        role: engineer\n        capabilities: Writes tests\n",
+        },
+      },
+      include: { company: false, agents: true, projects: false, issues: false },
+      target: { mode: "existing_company", companyId: "company-1" },
+      agents: ["claudecoder"],
+      collisionStrategy: "rename",
+    });
+    expect(preview.manifest.agents).toContainEqual(expect.objectContaining({
+      slug: "claudecoder", role: "engineer", capabilities: "Writes tests",
+    }));
+  });
+
   it("removes an existing hiring grant when an update import restores a CEO's denial", async () => {
     const denial = { actorType: "user", actorId: "source-board-user", at: "2026-11-08T00:00:00.000Z" };
     const [fixture] = await agentSvc.list();
