@@ -80,7 +80,7 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
     const connectionString = await createTempDatabase();
     const backupDir = createTempDir("checkpoint-pg-dump-");
     const executable = path.join(backupDir, "pg-dump-fixture");
-    fs.writeFileSync(executable, "#!/bin/sh\nprintf 'SELECT 1;\\n'\n", { mode: 0o700 });
+    fs.writeFileSync(executable, "#!/bin/sh\nprintf '%b' '-- Paperclip database backup\\nCREATE TABLE fixture (id int);\\nCOMMIT;\\n'\n", { mode: 0o700 });
     const history = path.join(backupDir, "paperclip-history.sql.gz");
     const historyBytes = gzipSync("SELECT 'history';");
     fs.writeFileSync(history, historyBytes);
@@ -95,7 +95,7 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
         retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
         verifyBeforePrune: async archive => {
           verified++;
-          expect(gunzipSync(fs.readFileSync(archive)).toString()).toBe("SELECT 1;\n");
+          expect(gunzipSync(fs.readFileSync(archive)).toString()).toBe("-- Paperclip database backup\nCREATE TABLE fixture (id int);\nCOMMIT;\n");
           throw failure;
         },
       })).rejects.toBe(failure);
