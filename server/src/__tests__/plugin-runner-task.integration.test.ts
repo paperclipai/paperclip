@@ -491,6 +491,39 @@ databaseSuite("Core plugin Runner task lifecycle", () => {
     expect(settled).toMatchObject({ status: "released", cleanupStatus: "success", metadata: { remoteExecutionTermination: { state: "stopped" } } });
   });
 
+  it("keeps a pending_cleanup lease retryable when teardown returns no bound termination receipt", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID(), oldLeaseId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Unbound receipt", issuePrefix: `U${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Fixture", adapterType: "paperclip_runner" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running" });
+    await db.insert(environments).values({ id: environmentId, name: `Unbound ${environmentId}`, driver: "plugin", status: "active", config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} } });
+    await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "fixture-unbound-receipt", version: "1.0.0", status: "ready", manifestJson: {
+      capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }],
+    } as never });
+    await db.insert(environmentLeases).values({
+      id: oldLeaseId, companyId, environmentId, heartbeatRunId: runId, status: "pending_cleanup", cleanupStatus: "failed",
+      releasedAt: new Date(), provider: null, providerLeaseId: "old-task",
+      metadata: { driver: "plugin", pluginId, pluginKey: pluginId, driverKey: "tasks", agentId, runnerTaskLease: true, runnerTaskDispatched: false },
+    });
+    const operations: string[] = [];
+    const workers = {
+      isRunning: () => true,
+      getWorker: () => ({ supportedMethods: ["environmentTask", "environmentReleaseLease", "environmentAcquireLease"] }),
+      call: async (_id: string, method: string) => {
+        operations.push(method);
+        return undefined;
+      },
+    } as unknown as PluginWorkerManager;
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers });
+    await expect(environmentRunOrchestrator(db, { environmentRuntime: runtime }).acquireForRun({
+      companyId, selectedEnvironmentId: environmentId, localEnvironmentId: randomUUID(), adapterType: "paperclip_runner", agentId,
+      issueId: null, heartbeatRunId: runId, persistedExecutionWorkspace: null, executionWorkspaceSettings: null, recoverPluginTask: true,
+    })).rejects.toThrow("native_plugin_recovery_termination_unconfirmed");
+    expect(operations).toEqual(["environmentReleaseLease"]);
+    const [stillPending] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, oldLeaseId));
+    expect(stillPending).toMatchObject({ status: "pending_cleanup", cleanupStatus: "failed", metadata: { pendingCleanupInFlight: false } });
+  });
+
   it.each([true, false])("re-admits createOwnedSandbox when prior lease stops between createdSandboxStopped and getLeaseById (proven=%s)", async provenStopped => {
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID(), oldLeaseId = randomUUID(), opId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "TOCTOU ownership", issuePrefix: `T${companyId.slice(0, 7)}` });
