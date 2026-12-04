@@ -66,12 +66,6 @@ export function formatTaskChatCommentTimestamp(
   return formatTaskChatTimestamp(comment.createdAt);
 }
 
-/**
- * Only `/new` boundary comments (stamped with generation >= 1 on normal
- * comments) mark a new conversation session. Fast-response acknowledgements
- * also record `conversationSessionGeneration` (including `0`) to track which
- * session they belong to, and must render as ordinary fast-response bubbles.
- */
 export function isConversationSessionStartComment(
   comment: Pick<IssueChatComment, "conversationSessionGeneration" | "origin">,
 ): boolean {
