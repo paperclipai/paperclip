@@ -113,6 +113,14 @@ describe("SSH command-managed argv", () => {
     expect(result.stdout).toBe(token + "\nprovider input\n");
     expect(vi.mocked(spawn).mock.calls.at(-1)?.[1]?.join(" ")).not.toContain(token);
   });
+  it.skipIf(process.platform !== "linux")("supervises identity-bound commands without changing shell arguments or stdin", async () => {
+    const result = await (await runner()).execute({ command: "sh", args: ["-c", 'printf "%s\\n" "$0" "$1"; cat', "probe", "two words"],
+      env: { PAPERCLIP_RUN_ID: "fixture-run", PAPERCLIP_COMPANY_ID: "fixture-company", PAPERCLIP_AGENT_ID: "fixture-agent" },
+      stdin: "provider input\n", timeoutMs: 5000 });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("probe\ntwo words\nprovider input\n");
+  });
+
   it("rejects environment keys that could be interpreted as env options", async () => {
     await expect((await runner()).execute({ command: "true", env: { "-u": "PATH" } }))
       .rejects.toThrow("Invalid SSH environment variable key");
