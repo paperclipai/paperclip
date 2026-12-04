@@ -96,12 +96,12 @@ export async function validateExecutionReconciliation(input: ExecutionReconcilia
   if (input.controllerContainment) {
     // Validation and contained-owner settlement must roll back together even
     // when a caller is not already inside the board route's transaction.
-    return input.db.transaction(tx => validateExecutionReconciliationInScope({ ...input, db: tx as unknown as Db }));
+    return input.db.transaction(tx => validateExecutionReconciliationInScope({ ...input, db: tx as unknown as Db }, input.db));
   }
-  return validateExecutionReconciliationInScope(input);
+  return validateExecutionReconciliationInScope(input, input.db);
 }
 
-async function validateExecutionReconciliationInScope(input: ExecutionReconciliationInput) {
+async function validateExecutionReconciliationInScope(input: ExecutionReconciliationInput, telemetryDb: Db) {
   const { db, companyId, issueId, agentId, decision } = input;
   if (!decision || decision.runId !== input.sourceRunId || (!agentId && !input.workspaceRepairOnly)) {
     throw conflict(
@@ -116,6 +116,7 @@ async function validateExecutionReconciliationInScope(input: ExecutionReconcilia
       companyId, issueId, runId: decision.runId, actionId: input.controllerContainment.actionId,
       actorId: input.controllerContainment.actorId, authorityDigest: decision.controllerAuthorityDigest,
       actionOutcome: decision.actionOutcome, outcomeEvidence: decision.outcomeEvidence,
+      telemetryDb,
     });
     if (!operatorContained) throw conflict("The recorded controller authority changed, is still leased, or its cleanup is unsettled. Refresh before recording containment.",
       { code: "native_controller_containment_stale" });

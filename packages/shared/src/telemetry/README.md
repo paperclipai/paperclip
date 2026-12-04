@@ -118,6 +118,10 @@ for their exact dimensions and optionality.
 `agent.task_run` records one terminal state for one agent run: `succeeded`,
 `interrupted`, `failed`, `cancelled`, or `timed_out`. Emit it once per run, at
 the run's terminal transition. Do not emit it for a run that is still active.
+Every path that writes a run into a terminal state — including legacy heartbeat
+finalization, native session failure settlement, native restart recovery,
+execution-control reconciliation, and operator-contained native owner release —
+must emit `agent.task_run` once after commit without blocking run settlement.
 
 The event's `task_id` dimension is optional and privacy-protected. Never emit
 the raw task id. Pass the raw id to `trackAgentTaskRun()` in `events.ts`. The
@@ -149,17 +153,19 @@ harness is missing from the contract. Add it to the telemetry-backend schema
 first, then copy the regenerated contract here.
 
 `agent.task_completed` records one task completion when an agent moves a task
-from a non-`done` status into `done`. Both the REST issue update route and the
-native status decision committer (`commitNativeStatusDecision` via
-`emitAgentTaskCompleted`) emit this event once per committed transition into
-`done`. Native completion starts the emit after the transaction commits without
-awaiting it, so telemetry lookups never block or fail run finalization. A
-rolled-back transaction, a replayed native decision (`replayed: true`), or a
-commit on a task that is already `done` (for example, already closed by the
-issue route) emits nothing. Native completion sends the same dimensions as the
-issue route, including `telemetryAdapterType()` for Paperclip runner harnesses
-and `withTelemetryActor()` / `resolveTelemetryPerson()` for Cloud company and
-person attribution.
+from a non-`done` status into `done`. The REST issue update route, the native
+status decision committer (`commitNativeStatusDecision` via
+`emitAgentTaskCompleted`), and agent-accepted `native_completion_review`
+interaction approvals (`issue-thread-interactions.ts`) emit this event once per
+committed transition into `done`. Native and interaction completion paths start
+the emit after the transaction commits without awaiting it, so telemetry lookups
+never block or fail run finalization. A rolled-back transaction, a replayed
+native decision (`replayed: true`), or a commit on a task that is already `done`
+(for example, already closed by the issue route) emits nothing. Native and
+interaction completion paths send the same dimensions as the issue route,
+including `telemetryAdapterType()` for Paperclip runner harnesses and
+`withTelemetryActor()` / `resolveTelemetryPerson()` for Cloud company and person
+attribution.
 
 ## Product Lifecycle Events
 
