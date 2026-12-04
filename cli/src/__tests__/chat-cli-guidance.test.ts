@@ -75,6 +75,6 @@ describe("chat CLI guidance", () => {
     expect(resolve(program, "context select <name>").error).toMatch(/unknown subcommand select/);
     expect(resolve(program, "issue document:get <task> and more").error).toMatch(/missing arguments/);
     expect(resolve(program, "context set --profile --use").error).toMatch(/missing value for --profile/);
-    expect(resolve(program, "issue create --project-id <projectId> creates").error).toMatch(/missing required --company-id/);
+    expect(resolve(program, "issue create --company-id <companyId> --project-id <projectId> creates").error).toMatch(/missing required --title/);
   });
 });
