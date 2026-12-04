@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { chatExecutionDefaultsSchema, updateChatEndpointSchema, replaceChatEndpointResourcesSchema } from "@paperclipai/shared";
-import { resolveChatExecutionDefaults } from "../services/chat-execution-defaults.js";
+import {
+  normalizeChatExecutionDefaultsForProvider,
+  resolveChatExecutionDefaults,
+} from "../services/chat-execution-defaults.js";
 
 const projectId = "11f01381-578d-4bb7-9de4-57e6d9678313";
 const workspaceId = "13f01381-578d-4bb7-9de4-57e6d9678313";
@@ -28,5 +31,37 @@ describe("channel execution defaults", () => {
     expect(updateChatEndpointSchema.parse({ executionDefaults: { projectId } })).toEqual({ executionDefaults: { projectId } });
     expect(replaceChatEndpointResourcesSchema.parse({ resources: [{ id: workspaceId, enabled: true, executionDefaults: { workspace: null } }] }).resources[0].executionDefaults)
       .toEqual({ workspace: null });
+  });
+  it("strips workspace overrides for GitHub while preserving project defaults and non-GitHub workspaces", () => {
+    expect(
+      resolveChatExecutionDefaults(
+        { projectId, workspace: { kind: "existing", workspaceId } },
+        { workspace: { kind: "task_directory" } },
+        { provider: "github" },
+      ),
+    ).toEqual({ projectId });
+    expect(
+      resolveChatExecutionDefaults(
+        { projectId, workspace: { kind: "existing", workspaceId } },
+        null,
+        { provider: "slack" },
+      ),
+    ).toEqual({ projectId, workspace: { kind: "existing", workspaceId } });
+    expect(
+      normalizeChatExecutionDefaultsForProvider("github", {
+        projectId,
+        workspace: { kind: "existing", workspaceId },
+      }),
+    ).toEqual({ projectId });
+    expect(
+      normalizeChatExecutionDefaultsForProvider("github", {
+        workspace: { kind: "task_directory" },
+      }),
+    ).toBeNull();
+    expect(
+      normalizeChatExecutionDefaultsForProvider("slack", {
+        workspace: { kind: "task_directory" },
+      }),
+    ).toEqual({ workspace: { kind: "task_directory" } });
   });
 });
