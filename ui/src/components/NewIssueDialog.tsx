@@ -284,7 +284,7 @@ export async function addStagedFilesToIssue(input: {
           baseRevisionId: null,
         });
       } else {
-        await issuesApi.uploadAttachment(companyId, issueId, stagedFile.file);
+        await issuesApi.uploadAttachment(companyId, issueId, stagedFile.file, null, { issueLevel: true });
       }
       if (identity && idempotencyKey) {
         receipts.add(identity);
