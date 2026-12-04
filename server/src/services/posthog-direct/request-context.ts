@@ -27,7 +27,7 @@ export type PostHogEventContext = {
   userId?: string;
   attributedVia?: PostHogAttribution;
   companyId?: string;
-  // The task a lifecycle event is about. Cloud-only: never part of the
+  // The task an event is about. Cloud-only: never part of the
   // telemetry contract or the self-hosted collector payload.
   taskId?: string;
   sessionId?: string;

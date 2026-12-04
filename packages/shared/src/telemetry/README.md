@@ -299,13 +299,13 @@ exposes the `TelemetryTransport` seam on `TelemetryClient`:
   `run_owner`, or `none`. The collector path never reads this scope, so the
   self-hosted envelope does not change.
 - `task_id` is a Cloud-only direct property, like `stack_id`. It is not in the
-  generated contract and is never a dimension. The lifecycle emit sites for
+  generated contract and is never a dimension. The emit sites for
   `task.completed`, `task.blocked`, `plan.created`, `artifact.created`, and
   `interaction.created` put the task's id in the same scope
   (`withTelemetryActor({ companyId, person, taskId }, fn)`, through
   `emitAfterCommit` in `server/src/services/product-telemetry.ts`).
-  `buildPostHogDirectEvent` adds it as the raw `task_id`, so a lifecycle email
-  can link to the task. The collector path never reads it, so self-hosted
+  `buildPostHogDirectEvent` adds it as the raw `task_id`, so a Cloud event can
+  be linked to its task. The collector path never reads it, so self-hosted
   installs send no `task_id`, not even a hash.
 
 Cloud is Paperclip's own service under the Cloud terms, so its events carry
