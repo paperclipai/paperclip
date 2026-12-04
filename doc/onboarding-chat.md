@@ -30,3 +30,26 @@ Pasting a Claude authorization code submits it automatically and shows a finishi
 state; a rejected code offers a fresh sign-in immediately. Switching providers
 clears the previous provider's model so subscription verification uses a
 compatible model.
+
+
+Automatic subscription setup uses `PAPERCLIP_ONBOARDING_MODELS`, when configured,
+as a JSON object mapping harness IDs to up to three ordered model IDs. Core has
+no deployment-specific preference list. Without the variable, the adapter's
+normal default remains in use. The authenticated health response exposes valid
+preferences as `onboardingModels`.
+
+For a new Claude or Codex subscription agent, onboarding verifies each preferred
+model against the chosen saved account and environment. Only a structured model
+refusal permits the next preference. Authentication, quota, permission, runtime
+and cleanup failures stop the attempt. The existing shared connection deadline
+bounds the complete operation; changing subscriptions or providers discards late
+results. A passing model is saved in the configuration used to finish setup.
+API/gateway selections and existing configured agents retain their explicit
+model. The check consumes a small amount of the connected account's allowance.
+
+Failed setup keeps the existing error display, buttons and retry/sign-in flow.
+When the provider reports a known cause, that display explains it: missing model
+access, a failed sign-in, insufficient permission, exhausted usage, rate limiting,
+a provider outage or a timeout. Unknown failures keep a generic error message.
+No account chooser, connection-removal control or additional recovery action is
+introduced during onboarding.

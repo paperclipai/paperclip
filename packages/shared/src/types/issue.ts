@@ -915,6 +915,11 @@ export type IssueSummary = Pick<
   parentId?: string | null;
   /** Viewer participates under the Mine rule, regardless of inbox archive state. Navigation only. */
   isParticipantForMe?: boolean;
+  /**
+   * Viewer participates, opened the task, or started the manual routine run
+   * that created it. Gates Recents without adding the task to Mine. Navigation only.
+   */
+  isRecentEligibleForMe?: boolean;
   isArchivedForMe?: boolean;
   isUnreadForMe?: boolean;
   subtaskCount?: number;

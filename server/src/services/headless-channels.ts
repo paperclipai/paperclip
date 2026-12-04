@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   and,
   asc,
@@ -7,80 +7,65 @@ import {
   gt,
   inArray,
   isNull,
-  like,
-  ne,
   or,
-  sql,
   type SQL,
 } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import {
-  agents,
   boardEvents,
-  channelAccessMembers,
   channels,
-  companies,
-  companyMemberships,
   issueComments,
-  issueLabels,
   issues,
-  labels,
-  projects,
 } from "@paperclipai/db";
 import {
-  channelQueueConfigSchema,
-  CHANNEL_VISIBILITIES,
-  deriveAgentUrlKey,
   ISSUE_PRIORITIES,
   isUuidLike,
-  matchesLabelFilter,
-  normalizeChannelPath,
   parseEventCursor,
   parseLabelFilterExpr,
   parseSchemaRef,
   SCHEMA_REF_REGEX,
   schemaBlockSchema,
   splitMessageIntoTitleAndDescription,
-  writableKvLabelsRecordSchema,
-  type BoardEventView,
   type ChannelPage,
   type ChannelQueueConfig,
   type ChannelView,
-  type ChannelVisibility,
   type CommentView,
-  type CreateChannelInput,
   type HeadlessIssueView,
-  type IssuePriority,
-  type IssueScope,
   type IssueStatus,
   type SchemaBlock,
 } from "@paperclipai/shared";
-import { badRequest, conflict, forbidden, notFound } from "../errors.js";
+import { badRequest, conflict } from "../errors.js";
 import {
-  logActivity,
-  publishActivity,
-  type ActivityPublication,
-} from "./activity-log.js";
+  assertChannelPathWritePreconditions,
+  attachTagLabels,
+  collectChannelAndAncestorPaths,
+  ensureChannel,
+  ensureCompanyTagLabels,
+  normalizeChannelPathOrThrow,
+  resolveAssigneeAgent,
+  validateChannelPathWriteFromMap,
+  validateWritableKvLabelsOrThrow,
+  type EnsureChannelInput,
+} from "./headless-channel-write-helpers.js";
 import {
-  appendBoardEvent,
   assertChannelAccess,
-  assertProjectReadAccess,
   buildSqlIssueLabelFilterCondition,
   canAccessChannel,
-  channelDescendantsCondition,
   channelSubtreeCondition,
   enforceHeadlessScopes,
   getLatestCompanyEventCursor,
   loadHeadlessIssueView,
   loadHeadlessIssueViews,
-  publishCommittedBoardEvent,
   resolveIssueByIdOrIdentifier,
-  resolveProjectReference,
   serializeCommentView,
   type DbOrTx,
   type HeadlessActorContext,
 } from "./headless-common.js";
+import {
+  executeCoalescedChannelPost,
+  executeImmediateChannelPost,
+} from "./headless-post-group-commit.js";
 import {
   assertSchemaExists,
   formatBlocksAsFencedJson,
@@ -88,7 +73,18 @@ import {
 } from "./headless-schemas.js";
 import { listIssueDependencyReadinessMap } from "./issues.js";
 
-const DEFAULT_TAG_LABEL_COLOR = "#64748b";
+export {
+  assertChannelPathWritePreconditions,
+  attachTagLabels,
+  collectChannelAndAncestorPaths,
+  ensureChannel,
+  ensureCompanyTagLabels,
+  normalizeChannelPathOrThrow,
+  resolveAssigneeAgent,
+  validateChannelPathWriteFromMap,
+  validateWritableKvLabelsOrThrow,
+  type EnsureChannelInput,
+};
 
 function isChannelAllowedByScopes(
   actor: Pick<HeadlessActorContext, "scopes">,
@@ -100,509 +96,6 @@ function isChannelAllowedByScopes(
   } catch {
     return false;
   }
-}
-
-export function normalizeChannelPathOrThrow(
-  rawPath: string,
-  opts?: { allowSubtreePrefix?: boolean },
-) {
-  try {
-    return normalizeChannelPath(rawPath, opts);
-  } catch (err) {
-    throw badRequest(
-      err instanceof Error ? err.message : `Invalid channel path "${rawPath}"`,
-      {
-        error: "invalid_channel_path",
-        code: "invalid_channel_path",
-      },
-    );
-  }
-}
-
-export function validateWritableKvLabelsOrThrow(
-  rawLabels: Record<string, unknown>,
-): Record<string, string> {
-  for (const key of Object.keys(rawLabels)) {
-    if (key.startsWith("paperclip.")) {
-      throw badRequest(
-        "Label keys starting with 'paperclip.' are reserved",
-        {
-          error: "reserved_label",
-          code: "reserved_label",
-          key,
-        },
-      );
-    }
-  }
-  const parsed = writableKvLabelsRecordSchema.safeParse(rawLabels);
-  if (!parsed.success) {
-    throw badRequest(
-      parsed.error.issues
-        .map((issue) => `${issue.path.join(".") || "$"}: ${issue.message}`)
-        .join("; "),
-      {
-        error: "validation_error",
-        code: "validation_error",
-        issues: parsed.error.issues,
-      },
-    );
-  }
-  return parsed.data;
-}
-
-export async function resolveAssigneeAgent(
-  dbOrTx: DbOrTx,
-  companyId: string,
-  opts: { assigneeAgentId?: string | null; for?: string },
-): Promise<string | null> {
-  if (opts.assigneeAgentId !== undefined) {
-    if (opts.assigneeAgentId === null) return null;
-    const [agent] = await dbOrTx
-      .select({ id: agents.id })
-      .from(agents)
-      .where(
-        and(
-          eq(agents.id, opts.assigneeAgentId),
-          eq(agents.companyId, companyId),
-          ne(agents.status, "terminated"),
-        ),
-      )
-      .limit(1);
-    if (!agent) {
-      throw notFound(`Agent '${opts.assigneeAgentId}' not found`, {
-        error: "agent_not_found",
-        code: "agent_not_found",
-      });
-    }
-    return agent.id;
-  }
-
-  if (opts.for !== undefined && opts.for.trim().length > 0) {
-    const target = opts.for.trim().replace(/^@+/, "").toLowerCase();
-    if (isUuidLike(target)) {
-      const [agent] = await dbOrTx
-        .select({ id: agents.id })
-        .from(agents)
-        .where(
-          and(
-            eq(agents.id, target),
-            eq(agents.companyId, companyId),
-            ne(agents.status, "terminated"),
-          ),
-        )
-        .limit(1);
-      if (!agent) {
-        throw notFound(`Agent '@${target}' not found`, {
-          error: "agent_not_found",
-          code: "agent_not_found",
-        });
-      }
-      return agent.id;
-    }
-
-    const companyAgents = await dbOrTx
-      .select({ id: agents.id, name: agents.name })
-      .from(agents)
-      .where(and(eq(agents.companyId, companyId), ne(agents.status, "terminated")));
-
-    const match = companyAgents.find(
-      (a) =>
-        a.name.trim().toLowerCase() === target ||
-        deriveAgentUrlKey(a.name, a.id).toLowerCase() === target,
-    );
-    if (!match) {
-      throw notFound(`Agent '@${target}' not found`, {
-        error: "agent_not_found",
-        code: "agent_not_found",
-      });
-    }
-    return match.id;
-  }
-
-  return null;
-}
-
-export async function attachTagLabels(
-  tx: DbOrTx,
-  companyId: string,
-  issueId: string,
-  tagNames: string[],
-): Promise<void> {
-  const uniqueNames = Array.from(
-    new Set(tagNames.map((t) => t.trim()).filter((t) => t.length > 0)),
-  );
-  if (uniqueNames.length === 0) return;
-
-  await tx
-    .insert(labels)
-    .values(
-      uniqueNames.map((name) => ({
-        companyId,
-        name,
-        color: DEFAULT_TAG_LABEL_COLOR,
-      })),
-    )
-    .onConflictDoNothing({
-      target: [labels.companyId, labels.name],
-    });
-
-  const labelRows = await tx
-    .select({ id: labels.id })
-    .from(labels)
-    .where(and(eq(labels.companyId, companyId), inArray(labels.name, uniqueNames)));
-
-  if (labelRows.length === 0) return;
-
-  await tx
-    .insert(issueLabels)
-    .values(
-      labelRows.map((l) => ({
-        issueId,
-        labelId: l.id,
-        companyId,
-      })),
-    )
-    .onConflictDoNothing({
-      target: [issueLabels.issueId, issueLabels.labelId],
-    });
-}
-
-async function addChannelCreatorMembership(
-  dbOrTx: DbOrTx,
-  companyId: string,
-  channelId: string,
-  actor: HeadlessActorContext,
-): Promise<void> {
-  const member = actor.agentId
-    ? { subjectType: "agent", subjectId: actor.agentId }
-    : actor.userId
-      ? { subjectType: "user", subjectId: actor.userId }
-      : null;
-
-  if (!member) return;
-
-  await dbOrTx
-    .insert(channelAccessMembers)
-    .values({
-      companyId,
-      channelId,
-      subjectType: member.subjectType,
-      subjectId: member.subjectId,
-    })
-    .onConflictDoNothing({
-      target: [
-        channelAccessMembers.channelId,
-        channelAccessMembers.subjectType,
-        channelAccessMembers.subjectId,
-      ],
-    });
-}
-
-export interface EnsureChannelInput {
-  path: string;
-  description?: string | null;
-  visibility?: ChannelVisibility;
-  defaultProjectId?: string | null;
-  queueConfig?: ChannelQueueConfig;
-}
-
-export async function ensureChannel(
-  dbOrTx: DbOrTx,
-  companyId: string,
-  actor: HeadlessActorContext,
-  input: EnsureChannelInput | CreateChannelInput,
-  opts: { allowUpdateExisting?: boolean; publications?: ActivityPublication[] } = {},
-): Promise<typeof channels.$inferSelect> {
-  const normalized = normalizeChannelPathOrThrow(input.path, {
-    allowSubtreePrefix: false,
-  });
-  enforceHeadlessScopes(actor, { channelPath: normalized.path });
-
-  let resolvedDefaultProjectId: string | null | undefined;
-  if (input.defaultProjectId !== undefined) {
-    resolvedDefaultProjectId =
-      input.defaultProjectId === null
-        ? null
-        : await resolveProjectReference(dbOrTx, companyId, input.defaultProjectId, actor);
-  }
-
-  let validatedQueueConfig: ChannelQueueConfig | undefined;
-  if (input.queueConfig !== undefined) {
-    const parsedQc = channelQueueConfigSchema.safeParse(input.queueConfig);
-    if (!parsedQc.success) {
-      throw badRequest(
-        parsedQc.error.issues
-          .map((i) => `${i.path.join(".") || "$"}: ${i.message}`)
-          .join("; "),
-        {
-          error: "validation_error",
-          code: "validation_error",
-          issues: parsedQc.error.issues,
-        },
-      );
-    }
-    validatedQueueConfig = parsedQc.data;
-  }
-
-  let visibility: ChannelVisibility | undefined = input.visibility;
-  if (visibility !== undefined && !CHANNEL_VISIBILITIES.includes(visibility)) {
-    throw badRequest(`Invalid channel visibility '${visibility}'`, {
-      error: "validation_error",
-      code: "validation_error",
-    });
-  }
-
-  // Always check ancestor privacy and access so private parents cannot spawn open children
-  let hasPrivateAncestor = false;
-  const parts = normalized.path.split("/");
-  if (parts.length > 1) {
-    const ancestorPaths: string[] = [];
-    for (let i = 1; i < parts.length; i += 1) {
-      ancestorPaths.push(parts.slice(0, i).join("/"));
-    }
-    const ancestors = await dbOrTx
-      .select()
-      .from(channels)
-      .where(
-        and(
-          eq(channels.companyId, companyId),
-          inArray(channels.path, ancestorPaths),
-          isNull(channels.archivedAt),
-        ),
-      );
-    for (const anc of ancestors) {
-      if (anc.visibility === "private") {
-        await assertChannelAccess(dbOrTx, anc, actor);
-        hasPrivateAncestor = true;
-      }
-    }
-  }
-  if (hasPrivateAncestor) {
-    if (visibility === "open") {
-      throw forbidden("Cannot create or expose an open channel under a private ancestor", {
-        code: "private_ancestor_required",
-      });
-    }
-    visibility = "private";
-  }
-
-  const now = new Date();
-  const [inserted] = await dbOrTx
-    .insert(channels)
-    .values({
-      companyId,
-      path: normalized.path,
-      description: input.description ?? null,
-      visibility: visibility ?? "open",
-      defaultProjectId: resolvedDefaultProjectId ?? null,
-      queueConfig: validatedQueueConfig ?? {},
-      createdByAgentId: actor.agentId,
-      createdByUserId: actor.agentId ? null : actor.userId,
-      createdByProfile: actor.actorProfile,
-      lastActivityAt: now,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .onConflictDoNothing({
-      target: [channels.companyId, channels.path],
-    })
-    .returning();
-
-  if (inserted) {
-    if (inserted.visibility === "private") {
-      await addChannelCreatorMembership(dbOrTx, companyId, inserted.id, actor);
-    }
-    if (opts.publications) {
-      await logActivity(
-        dbOrTx as unknown as Db,
-        {
-          companyId,
-          actorType: actor.principalType === "agent" ? "agent" : "user",
-          actorId:
-            actor.principalType === "agent"
-              ? actor.agentId!
-              : (actor.userId ?? "local-board"),
-          agentId: actor.agentId,
-          responsibleUserIdOverride: actor.responsibleUserId,
-          action: "channel.created",
-          entityType: "channel",
-          entityId: inserted.id,
-          details: {
-            path: inserted.path,
-            visibility: inserted.visibility,
-          },
-        },
-        opts.publications,
-      );
-    }
-    return inserted;
-  }
-
-  const [existing] = await dbOrTx
-    .select()
-    .from(channels)
-    .where(and(eq(channels.companyId, companyId), eq(channels.path, normalized.path)))
-    .limit(1);
-
-  if (!existing) {
-    throw notFound(`Channel '${normalized.path}' not found`);
-  }
-
-  if (existing.visibility === "private") {
-    await assertChannelAccess(dbOrTx, existing, actor);
-  }
-
-  if (!opts.allowUpdateExisting) {
-    return existing;
-  }
-
-  const updates: Partial<typeof channels.$inferInsert> = {};
-  if (input.description !== undefined && input.description !== existing.description) {
-    updates.description = input.description;
-  }
-  if (input.visibility !== undefined && input.visibility !== existing.visibility) {
-    updates.visibility = input.visibility;
-  }
-  if (
-    resolvedDefaultProjectId !== undefined &&
-    resolvedDefaultProjectId !== existing.defaultProjectId
-  ) {
-    updates.defaultProjectId = resolvedDefaultProjectId;
-  }
-  if (
-    validatedQueueConfig !== undefined &&
-    JSON.stringify(validatedQueueConfig) !== JSON.stringify(existing.queueConfig ?? {})
-  ) {
-    updates.queueConfig = validatedQueueConfig;
-  }
-
-  if (Object.keys(updates).length > 0) {
-    enforceHeadlessScopes(actor, {
-      action: "channels.manage",
-      channelPath: existing.path,
-    });
-    const isOwnerOrCreator =
-      actor.isInstanceAdmin ||
-      actor.principalType === "local_trusted" ||
-      (Boolean(actor.userId) && existing.createdByUserId === actor.userId) ||
-      (Boolean(actor.agentId) && existing.createdByAgentId === actor.agentId);
-    let canManage = isOwnerOrCreator;
-    if (!canManage && actor.userId && actor.principalType === "user") {
-      const [membership] = await dbOrTx
-        .select({ role: companyMemberships.membershipRole })
-        .from(companyMemberships)
-        .where(
-          and(
-            eq(companyMemberships.companyId, companyId),
-            eq(companyMemberships.principalType, "user"),
-            eq(companyMemberships.principalId, actor.userId),
-            eq(companyMemberships.status, "active"),
-            inArray(companyMemberships.membershipRole, ["owner", "admin"]),
-          ),
-        )
-        .limit(1);
-      canManage = Boolean(membership);
-    }
-    if (!canManage) {
-      throw forbidden("Only the channel creator or a company admin can update channel settings");
-    }
-
-    updates.updatedAt = new Date();
-    const privatizingTree =
-      updates.visibility === "private" && existing.visibility !== "private";
-
-    let childChannels: Array<{ id: string; visibility: string }> = [];
-    let affectedChannelIds: string[] = [];
-    if (privatizingTree) {
-      childChannels = await dbOrTx
-        .select({ id: channels.id, visibility: channels.visibility })
-        .from(channels)
-        .where(
-          and(
-            eq(channels.companyId, companyId),
-            isNull(channels.archivedAt),
-            channelDescendantsCondition(existing.path),
-          ),
-        );
-      affectedChannelIds = [existing.id, ...childChannels.map((c) => c.id)].sort();
-
-      // Lock issues BEFORE locking channels so all transactions share issues -> channels -> board_events lock order.
-      await dbOrTx.execute(
-        sql`SELECT id FROM issues WHERE company_id = ${companyId} AND channel_id IN (${sql.join(
-          affectedChannelIds.map((id) => sql`${id}`),
-          sql`, `,
-        )}) AND visibility <> 'private' ORDER BY id FOR UPDATE`,
-      );
-      await dbOrTx.execute(
-        sql`SELECT id FROM channels WHERE company_id = ${companyId} AND id IN (${sql.join(
-          affectedChannelIds.map((id) => sql`${id}`),
-          sql`, `,
-        )}) ORDER BY id FOR UPDATE`,
-      );
-    }
-
-    const [updated] = await dbOrTx
-      .update(channels)
-      .set(updates)
-      .where(eq(channels.id, existing.id))
-      .returning();
-    if (updated?.visibility === "private" && existing.visibility !== "private") {
-      await addChannelCreatorMembership(dbOrTx, companyId, updated.id, actor);
-      const newlyPrivatizedChildIds = childChannels
-        .filter((c) => c.visibility !== "private")
-        .map((c) => c.id)
-        .sort();
-      if (newlyPrivatizedChildIds.length > 0) {
-        await dbOrTx
-          .update(channels)
-          .set({ visibility: "private", updatedAt: updates.updatedAt })
-          .where(inArray(channels.id, newlyPrivatizedChildIds));
-        for (const childId of newlyPrivatizedChildIds) {
-          await addChannelCreatorMembership(dbOrTx, companyId, childId, actor);
-        }
-      }
-      await dbOrTx
-        .update(issues)
-        .set({
-          visibility: "private",
-          privacyRootIssueId: sql`coalesce(${issues.privacyRootIssueId}, ${issues.id})`,
-          updatedAt: updates.updatedAt,
-        })
-        .where(
-          and(
-            eq(issues.companyId, companyId),
-            inArray(issues.channelId, affectedChannelIds),
-            ne(issues.visibility, "private"),
-          ),
-        );
-    }
-    if (updated && opts.publications) {
-      await logActivity(
-        dbOrTx as unknown as Db,
-        {
-          companyId,
-          actorType: actor.principalType === "agent" ? "agent" : "user",
-          actorId:
-            actor.principalType === "agent"
-              ? actor.agentId!
-              : (actor.userId ?? "local-board"),
-          agentId: actor.agentId,
-          responsibleUserIdOverride: actor.responsibleUserId,
-          action: "channel.updated",
-          entityType: "channel",
-          entityId: updated.id,
-          details: {
-            path: updated.path,
-            visibility: updated.visibility,
-          },
-        },
-        opts.publications,
-      );
-    }
-    return updated ?? existing;
-  }
-
-  return existing;
 }
 
 export async function buildChannelViews(
@@ -829,7 +322,10 @@ export async function createChannelPost(
       data: input.schema.data,
     });
   }
-  const validatedBlocks = await validateSchemaBlocks(db, companyId, combinedBlocks);
+  const validatedBlocks =
+    combinedBlocks.length > 0
+      ? await validateSchemaBlocks(db, companyId, combinedBlocks)
+      : [];
 
   const resolvedResultSchemaRef = input.resultSchema
     ? await assertSchemaExists(db, companyId, input.resultSchema)
@@ -928,224 +424,29 @@ export async function createChannelPost(
     }
   }
 
-  const publications: ActivityPublication[] = [];
-  const committedEvents: BoardEventView[] = [];
+  const postPayload = {
+    actor,
+    channelPath: normalizedChannel.path,
+    requestedStatus,
+    resolvedTitle,
+    resolvedDescription,
+    projectIdInput: input.projectId,
+    board: Boolean(input.board),
+    priority: input.priority ?? "medium",
+    forInput: input.for,
+    assigneeAgentIdInput: input.assigneeAgentId,
+    mergedKvLabels,
+    tagLabelsInput: input.tagLabels ?? [],
+    validatedBlocks,
+    resolvedResultSchemaRef,
+    originId,
+    requestHash,
+  };
 
-  const txResult = await db.transaction(async (tx) => {
-    if (originId) {
-      await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtext(${companyId}), hashtext(${"post:" + originId}))`,
-      );
-      const [existingInTx] = await tx
-        .select()
-        .from(issues)
-        .where(
-          and(
-            eq(issues.companyId, companyId),
-            eq(issues.originKind, "manual"),
-            eq(issues.originId, originId),
-          ),
-        )
-        .limit(1);
-      if (existingInTx) {
-        if (existingInTx.channelId) {
-          const [ch] = await tx
-            .select()
-            .from(channels)
-            .where(eq(channels.id, existingInTx.channelId))
-            .limit(1);
-          if (ch) await assertChannelAccess(tx, ch, actor);
-        }
-        if (
-          existingInTx.originFingerprint &&
-          existingInTx.originFingerprint !== requestHash
-        ) {
-          throw conflict(
-            "Idempotency key has already been used for a different payload",
-            {
-              error: "idempotency_conflict",
-              code: "idempotency_conflict",
-            },
-          );
-        }
-        const view = await loadHeadlessIssueView(tx, existingInTx.id);
-        return { issue: view, created: false };
-      }
-    }
-
-    const channel = await ensureChannel(tx, companyId, actor, {
-      path: normalizedChannel.path,
-    });
-    const now = new Date();
-
-    let projectId: string | null = channel.defaultProjectId ?? null;
-    if (input.projectId !== undefined) {
-      projectId =
-        input.projectId === null
-          ? null
-          : await resolveProjectReference(tx, companyId, input.projectId, actor);
-    } else if (projectId) {
-      await assertProjectReadAccess(tx, companyId, projectId, actor);
-    }
-
-    const assigneeAgentId = await resolveAssigneeAgent(tx, companyId, {
-      assigneeAgentId: input.assigneeAgentId,
-      for: input.for,
-    });
-
-    const [maxRow] = await tx
-      .select({
-        maxNum: sql<number>`coalesce(max(${issues.issueNumber}), 0)`,
-      })
-      .from(issues)
-      .where(eq(issues.companyId, companyId));
-    const currentMax = Number(maxRow?.maxNum ?? 0);
-
-    const [companyRow] = await tx
-      .update(companies)
-      .set({
-        issueCounter: sql`greatest(${companies.issueCounter}, ${currentMax}) + 1`,
-        updatedAt: now,
-      })
-      .where(eq(companies.id, companyId))
-      .returning({
-        issueCounter: companies.issueCounter,
-        issuePrefix: companies.issuePrefix,
-      });
-
-    const issueNumber = companyRow!.issueCounter;
-    const identifier = `${companyRow!.issuePrefix}-${issueNumber}`;
-    const scope: IssueScope = input.board ? "board" : "channel";
-    const priority: IssuePriority = input.priority ?? "medium";
-    let issueVisibility: "open" | "private" =
-      channel.visibility === "private" ? "private" : "open";
-    if (projectId && issueVisibility !== "private") {
-      const [projRow] = await tx
-        .select({ visibility: projects.visibility })
-        .from(projects)
-        .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)))
-        .limit(1);
-      if (projRow?.visibility === "private") {
-        issueVisibility = "private";
-      }
-    }
-    const newIssueId = randomUUID();
-    const privacyRootIssueId = issueVisibility === "private" ? newIssueId : null;
-
-    const [inserted] = await tx
-      .insert(issues)
-      .values({
-        id: newIssueId,
-        companyId,
-        projectId,
-        channelId: channel.id,
-        visibility: issueVisibility,
-        privacyRootIssueId,
-        title: resolvedTitle,
-        description: resolvedDescription,
-        status: requestedStatus,
-        scope,
-        priority,
-        assigneeAgentId,
-        createdByAgentId: actor.agentId,
-        createdByUserId: actor.agentId ? null : actor.userId,
-        createdByProfile: actor.actorProfile,
-        responsibleUserId: actor.responsibleUserId,
-        kvLabels: mergedKvLabels,
-        schemaBlocks: validatedBlocks,
-        resultSchemaRef: resolvedResultSchemaRef,
-        issueNumber,
-        identifier,
-        originKind: "manual",
-        originId,
-        originFingerprint: requestHash ?? "default",
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning();
-
-    await tx
-      .update(channels)
-      .set({ lastActivityAt: now, updatedAt: now })
-      .where(eq(channels.id, channel.id));
-
-    if (input.tagLabels && input.tagLabels.length > 0) {
-      await attachTagLabels(tx, companyId, inserted!.id, input.tagLabels);
-    }
-
-    await logActivity(
-      tx as unknown as Db,
-      {
-        companyId,
-        actorType: actor.principalType === "agent" ? "agent" : "user",
-        actorId:
-          actor.principalType === "agent"
-            ? actor.agentId!
-            : (actor.userId ?? "local-board"),
-        agentId: actor.agentId,
-        issueId: inserted!.id,
-        responsibleUserIdOverride: actor.responsibleUserId,
-        action:
-          requestedStatus === "todo" ? "issue.created" : "channel.post_created",
-        entityType: "issue",
-        entityId: inserted!.id,
-        details: {
-          identifier,
-          channel: channel.path,
-          status: requestedStatus,
-          scope,
-        },
-      },
-      publications,
-    );
-
-    const isReadyTask = requestedStatus === "todo" && assigneeAgentId === null;
-    const primaryEvent = await appendBoardEvent(tx, {
-      companyId,
-      type: requestedStatus === "todo" ? "task.created" : "thread.posted",
-      channelId: channel.id,
-      channelPath: channel.path,
-      issueId: inserted!.id,
-      identifier,
-      actor,
-      payload: {
-        title: resolvedTitle,
-        ...(resolvedDescription ? { description: resolvedDescription.slice(0, 4000) } : {}),
-        blocks: validatedBlocks,
-        labels: mergedKvLabels,
-        ...(isReadyTask ? { ready: true } : {}),
-      },
-    });
-    committedEvents.push(primaryEvent);
-
-    let lastCursor = primaryEvent.cursor;
-    if (isReadyTask) {
-      const readyEvent = await appendBoardEvent(tx, {
-        companyId,
-        type: "task.ready",
-        channelId: channel.id,
-        channelPath: channel.path,
-        issueId: inserted!.id,
-        identifier,
-        actor,
-        payload: {},
-      });
-      committedEvents.push(readyEvent);
-      lastCursor = readyEvent.cursor;
-    }
-
-    const view = await loadHeadlessIssueView(tx, inserted!.id, lastCursor);
-    return { issue: view, created: true };
-  });
-
-  for (const pub of publications) {
-    publishActivity(pub);
+  if (!originId) {
+    return executeCoalescedChannelPost(db, companyId, postPayload);
   }
-  for (const evt of committedEvents) {
-    publishCommittedBoardEvent(evt);
-  }
-
-  return txResult;
+  return executeImmediateChannelPost(db, companyId, postPayload);
 }
 
 export interface ListChannelThreadsQuery {
@@ -1287,7 +588,23 @@ export async function listChannelThreads(
         afterTrimmed,
         companyId,
       );
-      issueConditions.push(gt(issues.createdAt, refIssue.createdAt));
+      issueConditions.push(
+        refIssue.issueNumber !== null
+          ? (or(
+              gt(issues.createdAt, refIssue.createdAt),
+              and(
+                eq(issues.createdAt, refIssue.createdAt),
+                gt(issues.issueNumber, refIssue.issueNumber),
+              ),
+            ) as SQL<boolean>)
+          : (or(
+              gt(issues.createdAt, refIssue.createdAt),
+              and(
+                eq(issues.createdAt, refIssue.createdAt),
+                gt(issues.id, refIssue.id),
+              ),
+            ) as SQL<boolean>),
+      );
     } else {
       const parsedDate = Date.parse(afterTrimmed);
       if (!Number.isFinite(parsedDate)) {
@@ -1306,7 +623,7 @@ export async function listChannelThreads(
     .select()
     .from(issues)
     .where(and(...issueConditions))
-    .orderBy(desc(issues.createdAt), desc(issues.id))
+    .orderBy(desc(issues.createdAt), desc(issues.issueNumber), desc(issues.id))
     .limit(limit);
 
   const pageViews = await loadHeadlessIssueViews(db, candidateRows);

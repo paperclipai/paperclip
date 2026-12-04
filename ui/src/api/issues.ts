@@ -799,11 +799,15 @@ export const issuesApi = {
     issueId: string,
     file: File,
     issueCommentId?: string | null,
+    // Marks a file attached to the task itself, not a comment-composer upload.
+    options?: { issueLevel?: boolean },
   ) => {
     const form = new FormData();
     form.append("file", file);
     if (issueCommentId) {
       form.append("issueCommentId", issueCommentId);
+    } else if (options?.issueLevel) {
+      form.append("issueLevel", "true");
     }
     return api.postForm<IssueAttachment>(
       `/companies/${companyId}/issues/${issueId}/attachments`,

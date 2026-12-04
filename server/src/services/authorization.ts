@@ -364,7 +364,7 @@ type IssueAuthorizationRow = {
   originId: string | null;
 };
 
-function evaluateAuthorizationPolicyForAssignment(
+export function evaluateAuthorizationPolicyForAssignment(
   policy: Record<string, unknown> | null | undefined,
   label: string,
 ): AssignmentPolicyEffect {
@@ -1520,7 +1520,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       return lowTrustDeny("Issue is outside this low-trust boundary.");
     }
 
-    if (input.action === "tasks:assign" || input.action === "project:write_workspace") {
+    if (input.action === "project:write_workspace") {
+      return lowTrustDeny("Low-trust agents cannot modify project workspaces.");
+    }
+
+    if (input.action === "tasks:assign") {
       if (input.resource.type !== "issue") {
         return lowTrustDeny("Low-trust task assignment is missing an issue resource.");
       }

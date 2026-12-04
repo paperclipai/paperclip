@@ -2,6 +2,7 @@ import type { IssueCommentMetadata, IssueCommentPresentation } from "@paperclipa
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
+import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
 import {
   workspaceProviderFailureMessage,
   type WorkspaceProviderFailureSummary,
@@ -145,6 +146,7 @@ export function buildWorkspaceValidationRecoveryNoticeSeed(): StrandedRecoveryNo
 }
 
 export const SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON = "sandbox_provider_plugin_not_ready";
+export const REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION = "Assign the task to an agent whose environment can use this saved workspace, or change this agent's environment, then press Retry.";
 export const PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION = "Assign the task to an agent whose environment can use this project's workspace storage, or choose a workspace from a project for this agent's environment, then press Retry.";
 
 function readNonEmptyStringField(payload: Record<string, unknown> | null | undefined, key: string): string | null {
@@ -256,6 +258,15 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
       title: "Workspace storage unavailable",
       body: "The agent did not start because the project that stores this task's files uses workspace storage that the agent's environment cannot use.",
       nextAction: PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION,
+      tone: "danger",
+    };
+  }
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE) {
+    return {
+      title: "Saved workspace needs a compatible environment",
+      body: "The agent did not start because this task's saved workspace is kept in remote workspace storage, "
+        + "and the agent's environment cannot use it. Only a Paperclip Runner agent in a sandbox environment, or a supported agent in an SSH environment, can continue this workspace.",
+      nextAction: REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION,
       tone: "danger",
     };
   }

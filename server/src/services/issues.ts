@@ -55,7 +55,7 @@ import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackConversation } from "./slack-conversation-state.js";
 import { documentService } from "./documents.js";
-import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit } from "./product-telemetry.js";
+import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { createdFromIssueCondition } from "./issue-creation-origin.js";
@@ -113,6 +113,7 @@ import {
   authUsers,
   approvals,
   assets,
+  channels,
   companies,
   companyMemberships,
   documentRevisions,
@@ -163,7 +164,9 @@ import type {
   IssueRelationIssueSummary,
   IssueScope,
   IssueWatchdogSummary,
+  LabelFilterExpr,
   LowTrustBoundary,
+  SchemaBlock,
   SuccessfulRunHandoffState,
 } from "@paperclipai/shared";
 import {
@@ -269,6 +272,8 @@ import {
   type IssueLivenessFinding,
 } from "./recovery/issue-graph-liveness.js";
 import {
+  issueKvLabelFilterCondition,
+  mergeIssueKvLabelsOrThrow,
   nonChatAndChannelIssueCondition,
   nonChatAndPassiveChannelCondition,
   parseScopeFilter,
@@ -1937,6 +1942,8 @@ export interface IssueFilters {
   descendantOf?: string;
   createdFromIssueId?: string;
   labelId?: string;
+  channelIds?: string[];
+  kvLabelFilters?: readonly LabelFilterExpr[];
   originKind?: string;
   originKindPrefix?: string;
   originId?: string;
@@ -3815,7 +3822,8 @@ async function attachOwnedDraftImages(tx: DbTransaction, issue: typeof issues.$i
     actor.userId ? eq(assets.createdByUserId, actor.userId) : eq(assets.createdByAgentId, actor.agentId!)));
   for (const asset of owned) {
     if (!asset.objectKey.startsWith(`${issue.companyId}/assets/issues/drafts/`)) continue;
-    await tx.insert(issueAttachments).values({ companyId: issue.companyId, issueId: issue.id, assetId: asset.id }).onConflictDoNothing();
+    await tx.insert(issueAttachments).values({ companyId: issue.companyId, issueId: issue.id, assetId: asset.id, issueLevel: true })
+      .onConflictDoNothing();
   }
 }
 
@@ -8655,6 +8663,19 @@ export function issueService(db: Db) {
         if (filters.parentIds.length === 0) return [];
         conditions.push(inArray(issues.parentId, filters.parentIds));
       }
+      if (filters?.channelIds !== undefined) {
+        if (filters.channelIds.length === 0) return [];
+        conditions.push(
+          filters.channelIds.length === 1
+            ? eq(issues.channelId, filters.channelIds[0]!)
+            : inArray(issues.channelId, filters.channelIds),
+        );
+      }
+      if (filters?.kvLabelFilters?.length) {
+        for (const expr of filters.kvLabelFilters) {
+          conditions.push(issueKvLabelFilterCondition(expr));
+        }
+      }
       const inboxArchive = filters?.inboxArchive;
       const archivedCondition = inboxArchive
         ? sql<boolean>`NOT (${inboxVisibleForUserCondition(companyId, inboxArchive.userId)})`
@@ -8664,7 +8685,7 @@ export function issueService(db: Db) {
       if (scopeCondition) conditions.push(scopeCondition);
       // Explicit child navigation includes waiting chat tasks, just like
       // readable-child counts. Ambient lists still omit idle conversations.
-      if (!filters?.q?.trim() && !filters?.issueIds && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.descendantOf && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId && inboxArchive?.mode !== "archived") {
+      if (!filters?.q?.trim() && !filters?.issueIds && filters?.channelIds === undefined && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.descendantOf && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId && inboxArchive?.mode !== "archived") {
         conditions.push(nonIdleSlackIssueCondition());
       }
       if (filters?.afterId) conditions.push(gt(issues.id, filters.afterId));
@@ -9065,12 +9086,25 @@ export function issueService(db: Db) {
       }
 
       const conditions = [eq(issues.companyId, companyId), visibleIssueCondition()];
+      if (filters?.channelIds !== undefined) {
+        if (filters.channelIds.length === 0) return 0;
+        conditions.push(
+          filters.channelIds.length === 1
+            ? eq(issues.channelId, filters.channelIds[0]!)
+            : inArray(issues.channelId, filters.channelIds),
+        );
+      }
+      if (filters?.kvLabelFilters?.length) {
+        for (const expr of filters.kvLabelFilters) {
+          conditions.push(issueKvLabelFilterCondition(expr));
+        }
+      }
       if (filters?.readCondition) conditions.push(filters.readCondition);
       const creationCondition = creationVisibilityCondition(companyId, filters);
       if (creationCondition) conditions.push(creationCondition);
       const { scopes, condition: scopeCondition } = surfaceScopeCondition({ ...filters, companyId });
       if (scopeCondition) conditions.push(scopeCondition);
-      if (!filters?.q?.trim() && !filters?.issueIds && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
+      if (!filters?.q?.trim() && !filters?.issueIds && filters?.channelIds === undefined && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
         conditions.push(nonIdleSlackIssueCondition());
       }
       const displayStatuses = parseStatusFilter(filters?.displayStatus);
@@ -11188,8 +11222,13 @@ export function issueService(db: Db) {
           const [source] = await tx.select().from(issues)
             .where(and(eq(issues.id, privacyParentIssueId), eq(issues.companyId, companyId)));
           if (!source) privacyParentIssueId = null;
-          else if (source.visibility === "private" || (source.projectId && await tx.select({ id: projects.id }).from(projects)
-            .where(and(eq(projects.id, source.projectId), eq(projects.visibility, "private"))).limit(1).then(rows => rows.length > 0))) {
+          else if (
+            source.visibility === "private" ||
+            (source.projectId && await tx.select({ id: projects.id }).from(projects)
+              .where(and(eq(projects.id, source.projectId), eq(projects.visibility, "private"))).limit(1).then(rows => rows.length > 0)) ||
+            (source.channelId && await tx.select({ id: channels.id }).from(channels)
+              .where(and(eq(channels.id, source.channelId), eq(channels.companyId, companyId), eq(channels.visibility, "private"))).limit(1).then(rows => rows.length > 0))
+          ) {
             visibility = "private";
             privacyRootIssueId = source.privacyRootIssueId ?? source.id;
             inheritedPrivateSubtree = true;
@@ -11216,7 +11255,25 @@ export function issueService(db: Db) {
           }
         }
 
-        if (visibility === "private" && !issueData.projectId && !inheritedPrivateSubtree) {
+        let inPrivateChannel = false;
+        if (issueData.channelId) {
+          const selectedChannel = await tx
+            .select({ visibility: channels.visibility })
+            .from(channels)
+            .where(and(eq(channels.id, issueData.channelId), eq(channels.companyId, companyId)))
+            .then((rows) => rows[0] ?? null);
+          if (!selectedChannel) throw notFound("Channel not found");
+          if (selectedChannel.visibility === "private") {
+            inPrivateChannel = true;
+            visibility = "private";
+            if (!privacyRootIssueId) {
+              issueData.id ??= randomUUID();
+              privacyRootIssueId = issueData.id;
+            }
+          }
+        }
+
+        if (visibility === "private" && !issueData.projectId && !inheritedPrivateSubtree && !inPrivateChannel) {
           if (!responsibleUserId) {
             throw unprocessable("Private tasks require a responsible user");
           }
@@ -11255,7 +11312,7 @@ export function issueService(db: Db) {
         const derivedScope = deriveDefaultIssueScope({
           scope: issueData.scope ?? null,
           conversationAgentId: issueData.conversationAgentId ?? null,
-          channelId: null,
+          channelId: issueData.channelId ?? null,
           createdByAgentId: issueData.createdByAgentId ?? null,
           createdByUserId: issueData.createdByUserId ?? null,
           originKind: issueData.originKind ?? "manual",
@@ -11751,6 +11808,12 @@ export function issueService(db: Db) {
       id: string,
       data: Partial<typeof issues.$inferInsert> & {
         labelIds?: string[];
+        kvLabelsPatch?: Record<string, string | null>;
+        beforeLockedUpdate?: (
+          tx: any,
+          lockedIssue: typeof issues.$inferSelect,
+          lockedPatch: Partial<typeof issues.$inferInsert>,
+        ) => Promise<void>;
         blockedByIssueIds?: string[];
         actorAgentId?: string | null;
         actorRunId?: string | null;
@@ -11856,6 +11919,8 @@ export function issueService(db: Db) {
 
       const {
         labelIds: nextLabelIds,
+        kvLabelsPatch,
+        beforeLockedUpdate,
         blockedByIssueIds,
         actorAgentId,
         actorRunId,
@@ -11875,7 +11940,7 @@ export function issueService(db: Db) {
       } = data;
       if (expectedStatusVersion !== undefined && (
         issueData.status !== "todo" || Object.keys(issueData).some(key => key !== "status") ||
-        nextLabelIds !== undefined || blockedByIssueIds !== undefined || expectedExecutionPolicy !== undefined
+        nextLabelIds !== undefined || kvLabelsPatch !== undefined || blockedByIssueIds !== undefined || expectedExecutionPolicy !== undefined
       )) {
         throw unprocessable("expectedStatusVersion requires a status-only backlog-to-todo promotion");
       }
@@ -12119,7 +12184,7 @@ export function issueService(db: Db) {
       }
 
       const runUpdate = async (tx: any) => {
-        const changesPrivacy = issueData.visibility !== undefined || issueData.parentId !== undefined || issueData.projectId !== undefined;
+        const changesPrivacy = issueData.visibility !== undefined || issueData.parentId !== undefined || issueData.projectId !== undefined || issueData.channelId !== undefined;
         if (changesPrivacy) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${existing.companyId}`}, 0))`);
         if (issueData.parentId) await assertParentInCompany(tx, existing.companyId, issueData.parentId);
         if (lockedParentPlan && issueData.parentId !== undefined) {
@@ -12183,6 +12248,15 @@ export function issueService(db: Db) {
           throw conflict("The task's execution changed while this status change was checked. Read the task again and retry.", {
             code: "issue_execution_lock_changed",
           });
+        }
+        if (kvLabelsPatch !== undefined) {
+          patch.kvLabels = mergeIssueKvLabelsOrThrow(
+            receiptExisting.kvLabels ?? {},
+            kvLabelsPatch,
+          );
+        }
+        if (beforeLockedUpdate) {
+          await beforeLockedUpdate(tx, receiptExisting, patch);
         }
         if (issueData.executionPolicy !== undefined) assertQualityReviewPolicyMutation({ previousPolicy: receiptExisting.executionPolicy, nextPolicy: issueData.executionPolicy, actorAgentId, actorUserId });
         if ((patch.status ?? receiptExisting.status) === "done" &&
@@ -12250,17 +12324,50 @@ export function issueService(db: Db) {
               patch.privacyRootIssueId = receiptExisting.privacyRootIssueId ?? receiptExisting.id;
             }
           }
+          const nextChannelId = issueData.channelId !== undefined ? issueData.channelId : receiptExisting.channelId;
+          const [privacyChannel] = nextChannelId ? await tx.select({ visibility: channels.visibility }).from(channels)
+            .where(and(eq(channels.id, nextChannelId), eq(channels.companyId, existing.companyId))) : [];
+          if (issueData.channelId && !privacyChannel) throw notFound("Channel not found");
+          if (privacyChannel?.visibility === "private") {
+            if (issueData.visibility === "open") {
+              throw unprocessable("Move this task out of its private channel before making it public");
+            }
+            patch.visibility = "private";
+            patch.privacyRootIssueId = receiptExisting.privacyRootIssueId ?? receiptExisting.id;
+          }
           const privacyParentId = privacySourceParentId
             ?? (issueData.parentId !== undefined ? issueData.parentId : receiptExisting.privacyParentIssueId);
           const [privacyParent] = privacyParentId ? await tx.select().from(issues)
             .where(and(eq(issues.id, privacyParentId), eq(issues.companyId, existing.companyId))) : [];
           patch.privacyParentIssueId = privacyParent?.id ?? null;
-          if (privacyParent && (privacyParent.visibility === "private" || (privacyParent.projectId && await tx.select({ id: projects.id }).from(projects)
-            .where(and(eq(projects.id, privacyParent.projectId), eq(projects.visibility, "private"))).limit(1).then((rows: Array<{ id: string }>) => rows.length > 0)))) {
+          if (
+            privacyParent &&
+            (privacyParent.visibility === "private" ||
+              (privacyParent.projectId &&
+                await tx
+                  .select({ id: projects.id })
+                  .from(projects)
+                  .where(and(eq(projects.id, privacyParent.projectId), eq(projects.visibility, "private")))
+                  .limit(1)
+                  .then((rows: Array<{ id: string }>) => rows.length > 0)) ||
+              (privacyParent.channelId &&
+                await tx
+                  .select({ id: channels.id })
+                  .from(channels)
+                  .where(
+                    and(
+                      eq(channels.id, privacyParent.channelId),
+                      eq(channels.companyId, existing.companyId),
+                      eq(channels.visibility, "private"),
+                    ),
+                  )
+                  .limit(1)
+                  .then((rows: Array<{ id: string }>) => rows.length > 0)))
+          ) {
             if (issueData.visibility === "open") throw unprocessable("A task cannot be made public while it inherits private access");
             patch.visibility = "private";
             patch.privacyRootIssueId = privacyParent.privacyRootIssueId ?? privacyParent.id;
-          } else if (issueData.visibility === "private") {
+          } else if (issueData.visibility === "private" && !patch.privacyRootIssueId) {
             patch.privacyRootIssueId = receiptExisting.id;
           }
         }
@@ -13833,6 +13940,8 @@ export function issueService(db: Db) {
         presentation?: IssueCommentPresentation | null;
         metadata?: IssueCommentMetadata | null;
         attachmentIds?: string[];
+        kvLabels?: Record<string, string>;
+        schemaBlocks?: SchemaBlock[];
         authorizationReason?: string | null;
         /** Server-only final assistant response, never a tool/progress comment. */
         completionReply?: boolean;
@@ -14187,6 +14296,7 @@ export function issueService(db: Db) {
               : existing;
         }
       }
+      const insertedNewComment = !comment;
       if (!comment) {
         [comment] = await measureRunPhase("response.write", () => insertIssueComment(dbOrTx, {
           companyId: issue.companyId,
@@ -14200,6 +14310,8 @@ export function issueService(db: Db) {
           clientRequestId: options?.clientRequestId ?? null,
           presentation,
           metadata,
+          ...(options?.kvLabels !== undefined ? { kvLabels: options.kvLabels } : {}),
+          ...(options?.schemaBlocks !== undefined ? { schemaBlocks: options.schemaBlocks } : {}),
           sourceTrust: options?.sourceTrust ?? null,
           createdAt: validCreatedAt ?? currentInsertTimestamp!,
           ...(currentInsertTimestamp
@@ -14208,6 +14320,9 @@ export function issueService(db: Db) {
         }));
       }
       if (!comment) throw new Error("Failed to create issue comment");
+      if (insertedNewComment && authorType === "user" && issue.conversationAgentId) {
+        await emitChatStartedIfFirstOwnerTurn(dbOrTx, { issueId, actor, commentIds: [comment.id] });
+      }
       if (options?.completionReply && actor.agentId && createdByRunId) await acknowledgeChatCompletionReply(dbOrTx, createdByRunId, comment.id);
 
       const boundAttachments: Array<{
@@ -14553,6 +14668,7 @@ export function issueService(db: Db) {
     createAttachment: async (input: {
       issueId: string;
       issueCommentId?: string | null;
+      issueLevel?: boolean;
       provider: string;
       objectKey: string;
       contentType: string;
@@ -14707,6 +14823,7 @@ export function issueService(db: Db) {
             issueId: issue.id,
             assetId: asset.id,
             issueCommentId: input.issueCommentId ?? null,
+            issueLevel: input.issueLevel === true && !input.issueCommentId,
             originatingRunId: registeredRunId,
           })
           .returning();

@@ -54,6 +54,10 @@ start execution. This preference does not change the org chart or permissions.
 
 ### Agent Execution
 
+New agents, including the first agent hired during onboarding, default to no
+timer heartbeat. On-demand wakes remain enabled. Reconnecting an existing agent
+through onboarding preserves its saved heartbeat policy.
+
 Agents have an **Advanced** tab for editing their settings across all configuration tabs
 as a versioned YAML document. Instructions, skills, tools, channels, trust,
 secret operations, API keys, and revision restore use their existing domain APIs.
@@ -98,6 +102,13 @@ Tasks have parentage. Every task exists in service of a parent task, all the way
 
 The current issue model includes stable issue identifiers, parent/sub-issues, blockers, a single assignee, comments, issue documents, attachments and work products, and review/approval handoffs. That structure keeps work inspectable by both the board and agents while still allowing agents to decompose work into smaller tasks.
 
+Task lists load additional pages as you scroll, with a **Load more tasks** button
+available as well. This applies to personal views, including Mine, Recent, Unread,
+Everything, and Blocked, and to organization views and their board layouts.
+Recent has no fixed 100-task cutoff. Needs attention loads task details in pages
+from its attention index. With search or task filters active, use the button to
+include older tasks. A failed page keeps loaded tasks visible and offers a retry.
+
 Canceling a task with active subtasks opens a modal headed “Cancel N active subtasks?”
 The modal lists each readable active descendant's status icon and title, without task IDs or links.
 Done and canceled tasks are excluded. The person can cancel only the parent,
@@ -113,9 +124,14 @@ recent activity as a flat list ordered by most recent activity. A subtask has
 its own row and its own unread marker. Tasks archived from the viewer’s inbox
 leave Recents. Canceled and completed tasks remain eligible. Clicking or opening
 an existing item in Recents does not move it to the top; items re-sort only
-when new activity occurs.
+when new activity occurs. Any task a person opens is eligible for their Recents,
+including routine, channel, and agent-created tasks. When a person runs a
+routine manually, the task that run creates goes to the top of their Recents at
+once, before they open it. Neither of these adds the task to Mine.
 
 Standard Recents also shows recent chats and projects.
+The Coordinator sidebar pins **Plugins** above **More** by default. Users can
+unpin it there and pin it again from **More**. The browser remembers their choice.
 Coordinator Recents lets you pin tasks, agent chats, and projects above More.
 The pin button appears on the current row or when a row is hovered or focused
 with the keyboard. Shortcuts share the saved order with pinned pages and stay
@@ -583,9 +599,12 @@ order per person and company. Old `/inbox/*` links redirect to their Tasks view.
 
 Archive is personal. Use it from Mine, Unread, or a task-table row to
 remove a task from your Mine and Unread views. All tasks and its status views
-still include archived tasks. Use Undo after archiving, or open **Archived**
-from the Views menu and restore a task. New replies from other people, mentions,
-and other inbox activity such as a new decision request can bring a task back.
+still include archived tasks. If you archive a task directly from Mine or
+Unread, press **U** there to undo the most recent archive. To restore a task
+archived from any view, open **Archived** from the Views menu and select
+**Restore**.
+New replies from other people, mentions, and other inbox activity such as a new
+decision request can bring a task back.
 
 ### Combined Inbox + Task List
 

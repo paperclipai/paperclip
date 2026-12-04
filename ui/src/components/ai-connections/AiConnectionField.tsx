@@ -294,15 +294,11 @@ export function AiConnectionField({
           </div> :
           <AiConnectionCredentialStep
             defaultAccountDialog
-            onOtherModels={reconnecting ? undefined : () => showSetup(true)}
+            onOtherModels={() => { setReconnecting(undefined); showSetup(true); }}
             defaults={!reconnecting && <label className="flex items-center gap-2 text-sm">
             <Checkbox checked={allAgents} disabled={!accounts.data?.canManageConnections} onCheckedChange={(checked) => setAllAgents(checked === true)} />
             Allow all agents in this company to use this account for my tasks
           </label>}
-            advancedProviders={!reconnecting && provider !== "anthropic" && provider !== "openai" && <details>
-              <summary className="cursor-pointer text-sm text-muted-foreground">Advanced providers</summary>
-              <Button type="button" variant="ghost" onClick={() => showSetup(true)}>Choose another provider or gateway</Button>
-            </details>}
             companyId={companyId}
             provider={provider}
             initialMethod={reconnecting?.method ?? method}
