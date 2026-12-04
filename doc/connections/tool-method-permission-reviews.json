@@ -3011,6 +3011,26 @@
       "reviewedAt": "2026-11-18",
       "liveProof": "2026-11-18 spike in the Paperclip dev AWS account (doc/plans/2026-11-17-aws-connector-and-minted-credentials.md, Spike findings): a Paperclip-signed connection token assumed its role, another connection's token was denied, the bearer exchange and tools/list passed, and run_script read and wrote. A read-only session read and AWS refused its write. Both access-key paths obtained a bearer. The production connector path itself is not yet live-tested.",
       "keyPermissions": "Use a dedicated IAM user for this connection. It needs AWSMCPSignInOAuthAccessPolicy, sts:GetFederationToken, and the permissions agents should have; Paperclip cannot raise them."
+    },
+    {
+      "app": "postsyncer",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp:use"
+      ],
+      "capability": "write",
+      "supportedActions": "Read workspaces, connected social accounts, posts, media, post and account analytics, comments, Google reviews, labels, campaigns and team members; write posts and save them as drafts, schedule them or publish them now; upload media; reply to and hide comments; reply to Google reviews; manage labels, campaigns, saved snippets, webhooks and notification channels. Delete tools (posts, media, comments, review replies, connected accounts and others) are permanent. Every tool declares readOnlyHint or destructiveHint. mcp:use is the only scope the server offers; every action stays limited to the workspaces the signed-in user belongs to and to that user's role in each.",
+      "evidence": [
+        "https://postsyncer.com/docs/mcp/overview",
+        "https://postsyncer.com/docs/mcp/tools-reference",
+        "https://postsyncer.com/.well-known/oauth-protected-resource/mcp",
+        "https://postsyncer.com/.well-known/oauth-authorization-server/mcp"
+      ],
+      "reviewedAt": "2026-12-04",
+      "liveProof": "not-run: public discovery only (POST /mcp without a token returns 401 with WWW-Authenticate and resource_metadata; protected-resource and authorization-server metadata fetched). No DCR, consent, catalog or tool call was run.",
+      "evidenceLimit": "Public metadata and provider documentation only. The protected-resource metadata advertises exactly mcp:use; the authorization server advertises DCR, PKCE S256 and the authorization_code and refresh_token grants. Account grant, authenticated catalog, safe read and governed write remain unverified."
     }
   ]
 }
