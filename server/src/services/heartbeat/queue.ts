@@ -1134,11 +1134,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       ? evaluateAgentInvokability(toAgentOrgRow(agent), companyAgents)
       : await getAgentInvokability(agent);
     if (!invokability.invokable) {
-      await cancelRunInternal(
-        run.id,
-        `Cancelled because the agent is not invokable: ${invokability.reason}`,
-      );
-      return null;
+      // A person's own wake still runs on an errored agent: retry and
+      // connection recovery are how the error clears. Automatic starts stay
+      // refused, which is what stops a stuck agent looping on new runs.
+      const personRequested = invokability.reason === "error" && run.wakeupRequestId
+        ? (await db.select({ actor: agentWakeupRequests.requestedByActorType }).from(agentWakeupRequests)
+          .where(eq(agentWakeupRequests.id, run.wakeupRequestId)).then(rows => rows[0]?.actor ?? null)) === "user"
+        : false;
+      if (!personRequested) {
+        await cancelRunInternal(
+          run.id,
+          `Cancelled because the agent is not invokable: ${invokability.reason}`,
+        );
+        return null;
+      }
     }
     if (!run.startedAt && !await canStartNewExternalBotWork(agent)) return null;
 
@@ -2568,7 +2577,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const agent = await getAgent(agentId);
       if (!agent) return [];
       const invokability = await getAgentInvokability(agent);
-      if (!invokability.invokable) {
+      // An errored agent still claims the runs a person asked for (retry and
+      // connection recovery); automatic queued work stays parked.
+      const personRecoveryClaimsOnly = !invokability.invokable && invokability.reason === "error";
+      if (!invokability.invokable && !personRecoveryClaimsOnly) {
         if (attachSetupRequest) await attachQueuedSetupRequest(agent);
         if (shouldCancelRunsForNonInvokableAgent(invokability)) {
           cancellationReason = `Cancelled because the agent is not invokable: ${invokability.reason}`;
@@ -2580,7 +2592,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
       if (availableSlots <= 0) return [];
 
-      const queuedRuns = await listQueuedRunCandidates(agentId, cutoff);
+      let queuedRuns = await listQueuedRunCandidates(agentId, cutoff);
+      if (personRecoveryClaimsOnly) {
+        const requestIds = [...new Set(queuedRuns.flatMap(run => run.wakeupRequestId ? [run.wakeupRequestId] : []))];
+        const personRequestIds = requestIds.length
+          ? new Set((await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+            eq(agentWakeupRequests.companyId, agent.companyId), inArray(agentWakeupRequests.id, requestIds),
+            eq(agentWakeupRequests.requestedByActorType, "user")))).map(row => row.id))
+          : new Set<string>();
+        queuedRuns = queuedRuns.filter(run => Boolean(run.wakeupRequestId && personRequestIds.has(run.wakeupRequestId)));
+      }
       forgetSettledClaimBackoffs(agentId, queuedRuns);
       if (queuedRuns.length === 0) return [];
       if (queuedRuns.every(run => !run.startedAt) && !await canStartNewExternalBotWork(agent)) return [];
@@ -3361,7 +3382,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     // Setup delays execution, but must not discard work accepted by a caller.
     const invokability = await getAgentInvokability(isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent);
-    if (!invokability.invokable) {
+    // A person's own wake still reaches an errored agent: retry and
+    // connection recovery are how the error clears. Automatic wakes stay
+    // refused, which is what stops a stuck agent looping on new runs.
+    if (!invokability.invokable && !(invokability.reason === "error" && opts.requestedByActorType === "user")) {
       // Only a pause defers through the release drain (wake-queue policy); a
       // pending approval still fails a promoted wake, so it is not saved here.
       if (invokability.reason === "paused" && (await canSaveDeferredMessage()))
