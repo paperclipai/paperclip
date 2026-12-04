@@ -879,73 +879,108 @@ export function githubChatWizardService(
         };
       }
     }
-    if (
+    const needsInitialInstall =
       !bot.providerAccountId ||
-      bot.setup.github?.stage === "install" ||
-      bot.setup.github?.initialSetupPending
-    ) {
+      bot.setup.github?.stage === "install";
+    const pendingInitialRepositoryImport =
+      bot.status !== "active" &&
+      bot.setup.github?.initialRepositoryImportPending === true &&
+      !bot.setup.github?.repositorySelectionSaved;
+    const needsInitialImport =
+      bot.status !== "active" &&
+      (!bot.setup.github?.initialRepositoriesImported ||
+        pendingInitialRepositoryImport);
+    let shouldRefreshRepositories =
+      needsInitialInstall ||
+      needsInitialImport ||
+      bot.setup.github?.initialSetupPending === true;
+    if (!shouldRefreshRepositories && bot.status !== "active") {
+      const existingResources = await options.resources(id);
+      shouldRefreshRepositories = !existingResources.some(
+        (resource) => resource.enabled && resource.availability === "available",
+      );
+    }
+    if (shouldRefreshRepositories) {
       try {
         await options.refreshRepositories(id, userId, managementContext);
       } catch (error) {
-        return {
-          endpointId: id,
-          state: "install",
-          installationUrl: bot.setup.github?.installationUrl,
-          message:
-            error instanceof Error
-              ? error.message
-              : "Waiting for installation or administrator approval on GitHub.",
-        };
+        if (needsInitialInstall || bot.status !== "verifying") {
+          return {
+            endpointId: id,
+            state: "install",
+            installationUrl: bot.setup.github?.installationUrl,
+            message:
+              error instanceof Error
+                ? error.message
+                : "Waiting for installation or administrator approval on GitHub.",
+          };
+        }
+        // An already-configured App whose installation was suspended or lost
+        // permissions falls through to verification so the user sees the
+        // specific check failure and GitHub App installation link.
       }
     }
     bot = await endpoint(id, userId);
     const saved = await management.configuration(id, userId);
-    if (!bot.setup.github?.initialRepositoriesImported) {
+    const importPendingAfterRefresh =
+      bot.status !== "active" &&
+      bot.setup.github?.initialRepositoryImportPending === true &&
+      !bot.setup.github?.repositorySelectionSaved;
+    if (
+      !bot.setup.github?.initialRepositoriesImported ||
+      importPendingAfterRefresh
+    ) {
       const resources = await options.resources(id);
+      const availableResources = resources.filter(
+        (resource) => resource.availability === "available",
+      );
       // Fresh manifest and manual Apps import GitHub's initial choices. Saved
-      // selections and configuration still belong to the user on recovery.
+      // repository selections and review configuration still belong to the user
+      // on recovery, while pre-saved review configuration before App install
+      // must not block importing the App installation's repositories.
       const initializeApp =
-        !!session || bot.setup.github?.initialSetupPending === true;
-      if (
+        !!session ||
+        bot.setup.github?.initialSetupPending === true ||
+        importPendingAfterRefresh;
+      const awaitingInitialRepositories =
         initializeApp &&
-        bot.status !== "active" &&
-        saved.revision === 0 &&
-        bot.setup.github?.initialRepositoryImportPending === true &&
-        !bot.setup.github?.repositorySelectionSaved &&
-        !resources.some((resource) => resource.enabled)
-      ) {
+        importPendingAfterRefresh &&
+        !resources.some((resource) => resource.enabled);
+      if (awaitingInitialRepositories && availableResources.length > 0) {
         await options.replaceResources(
           id,
-          resources
-            .filter((resource) => resource.availability === "available")
-            .map((resource) => ({ id: resource.id, enabled: true })),
+          availableResources.map((resource) => ({ id: resource.id, enabled: true })),
           userId,
           { initialGitHubImport: true, managementContext },
         );
       }
-      if (initializeApp && saved.revision === 0 && bot.status !== "active")
-        await management.saveConfiguration(
-          id,
-          {
-            expectedRevision: 0,
-            configuration: {
-              ...saved.configuration,
-              toolsEnabled: true,
-              defaults: {
-                ...saved.configuration.defaults,
-                invocation: "mentions_only",
-                events: [],
+      // Keep initial import pending when GitHub returns zero repositories so
+      // granting a repository on GitHub and retrying still imports it cleanly.
+      if (!awaitingInitialRepositories || availableResources.length > 0) {
+        if (initializeApp && saved.revision === 0 && bot.status !== "active")
+          await management.saveConfiguration(
+            id,
+            {
+              expectedRevision: 0,
+              configuration: {
+                ...saved.configuration,
+                toolsEnabled: true,
+                defaults: {
+                  ...saved.configuration.defaults,
+                  invocation: "mentions_only",
+                  events: [],
+                },
               },
             },
-          },
-          userId,
-          managementContext,
-        );
-      await managementContext?.reauthorize();
-      await setup(bot, {
-        initialRepositoriesImported: true,
-        initialSetupPending: false,
-      });
+            userId,
+            managementContext,
+          );
+        await managementContext?.reauthorize();
+        await setup(bot, {
+          initialRepositoriesImported: true,
+          initialSetupPending: false,
+        });
+      }
     }
     // Installation callbacks can precede the separately delivered signed ping.
     // Keep the same vaulted App in the wizard instead of throwing JSON from
@@ -959,6 +994,12 @@ export function githubChatWizardService(
       return {
         endpointId: id,
         state: "verify",
+        ...(bot.setup.github?.installationUrl
+          ? { installationUrl: bot.setup.github.installationUrl }
+          : {}),
+        ...(bot.setup.github?.managementUrl
+          ? { managementUrl: bot.setup.github.managementUrl }
+          : {}),
         message: "Waiting for GitHub to verify webhook delivery…",
         verification: {
           ready: false,
@@ -967,6 +1008,7 @@ export function githubChatWizardService(
               key: "webhook",
               label: "Signed webhook delivery",
               ok: false,
+              code: "webhook_pending",
               detail: "Keep this page open. Setup will continue automatically when GitHub’s signed ping arrives.",
             },
           ],
@@ -1034,10 +1076,16 @@ export function githubChatWizardService(
     const connectionReady = connectionChecks.every((check) => check.ok);
     if (connectionReady && bot.status !== "active")
       await options.finish(id, userId, ...(managementContext ? [managementContext] : []));
+    const managementUrl =
+      verification.managementUrl ?? bot.setup.github?.managementUrl;
     return {
       endpointId: id,
       state: connectionReady ? "connected" : "verify",
       identityLinked: true,
+      ...(bot.setup.github?.installationUrl
+        ? { installationUrl: bot.setup.github.installationUrl }
+        : {}),
+      ...(managementUrl ? { managementUrl } : {}),
       verification: { ready: connectionReady, checks: connectionChecks },
       runtimeChecks,
     };

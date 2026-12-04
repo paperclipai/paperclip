@@ -153,3 +153,179 @@ describe("GitHub external contributor lookup", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("GitHub verification check diagnostics and installation links", () => {
+  beforeEach(() => {
+    vi.mocked(githubBotCredentials).mockReset();
+    vi.mocked(githubBotCredentials).mockResolvedValue({
+      ...credentials,
+      endpoint: {
+        ...endpoint,
+        botExternalId: "777",
+        assignedAgentId: "agent-1",
+        connectionId: "conn-1",
+        setup: {
+          webhookVerifiedAt: "2026-10-10T00:00:00Z",
+          github: {
+            installationUrl: "https://github.com/apps/maya-reviews/installations/new",
+            managementUrl: "https://github.com/organizations/acme/settings/installations/12345",
+          },
+        },
+      },
+      connection: { enabled: true, status: "active", applicationId: "app-1" },
+    } as never);
+  });
+
+  function verificationFixture(options: {
+    resources: Array<{
+      id: string;
+      type: string;
+      enabled: boolean;
+      availability: string;
+      label: string | null;
+      providerResourceId: string;
+      metadata: Record<string, unknown> | null;
+    }>;
+    installation?: {
+      permissions?: Record<string, string>;
+      suspended_at?: string | null;
+      html_url?: string;
+    };
+    tokenStatus?: number;
+  }) {
+    const endpointRow = {
+      ...endpoint,
+      botExternalId: "777",
+      assignedAgentId: "agent-1",
+      connectionId: "conn-1",
+      setup: {
+        webhookVerifiedAt: "2026-10-10T00:00:00Z",
+        github: {
+          installationUrl: "https://github.com/apps/maya-reviews/installations/new",
+          managementUrl: "https://github.com/organizations/acme/settings/installations/12345",
+        },
+      },
+    };
+    const selectResults = [
+      [endpointRow],
+      options.resources,
+      [{ id: "agent-1", adapterType: "paperclip_runner", permissions: {} }],
+      [],
+      [],
+    ];
+    let selectIndex = 0;
+    const db = {
+      select: vi.fn(() => ({
+        from: vi.fn(() => ({
+          where: vi.fn(() => Promise.resolve(selectResults[selectIndex++] ?? [])),
+        })),
+      })),
+    } as unknown as Db;
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url === "https://api.github.com/app") {
+        return Response.json({
+          id: 777,
+          permissions: { contents: "read", pull_requests: "write", checks: "write" },
+          events: ["pull_request"],
+        });
+      }
+      if (url === "https://api.github.com/app/installations/12345") {
+        return Response.json(
+          options.installation ?? {
+            permissions: { contents: "read", pull_requests: "write", checks: "write" },
+            suspended_at: null,
+            html_url: "https://github.com/organizations/acme/settings/installations/12345",
+          },
+        );
+      }
+      if (url === "https://api.github.com/app/installations/12345/access_tokens") {
+        if ((options.tokenStatus ?? 201) >= 400) {
+          return Response.json({ message: "Forbidden" }, { status: options.tokenStatus });
+        }
+        return Response.json({ token: "scoped-token" }, { status: 201 });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    return { service: githubChatManagementService(db, fetchImpl) };
+  }
+
+  it("reports no_installation_repositories and returns the GitHub installation URL when GitHub has zero repositories", async () => {
+    const { service } = verificationFixture({ resources: [] });
+    const result = await service.verification(endpoint.id);
+    const repoCheck = result.checks.find((check) => check.key === "repositories");
+    expect(repoCheck).toMatchObject({
+      ok: false,
+      code: "no_installation_repositories",
+    });
+    expect(repoCheck?.detail).toContain("Grant access to at least one repository on GitHub");
+    expect(result.managementUrl).toBe("https://github.com/organizations/acme/settings/installations/12345");
+  });
+
+  it("reports no_enabled_repositories when GitHub granted repositories but none are enabled in Paperclip", async () => {
+    const { service } = verificationFixture({
+      resources: [
+        {
+          id: "repo-1",
+          type: "repository",
+          enabled: false,
+          availability: "available",
+          label: "acme/web",
+          providerResourceId: "acme/web",
+          metadata: { providerRepositoryId: "101" },
+        },
+      ],
+    });
+    const result = await service.verification(endpoint.id);
+    const repoCheck = result.checks.find((check) => check.key === "repositories");
+    expect(repoCheck).toMatchObject({
+      ok: false,
+      code: "no_enabled_repositories",
+    });
+    expect(repoCheck?.detail).toContain("1 repository");
+    expect(repoCheck?.detail).toContain("Access settings");
+  });
+
+  it("reports installation_suspended and avoids mislabeling repositories as missing access", async () => {
+    const { service } = verificationFixture({
+      resources: [
+        {
+          id: "repo-1",
+          type: "repository",
+          enabled: true,
+          availability: "available",
+          label: "acme/web",
+          providerResourceId: "acme/web",
+          metadata: { providerRepositoryId: "101" },
+        },
+      ],
+      installation: {
+        permissions: { contents: "read", pull_requests: "write", checks: "write" },
+        suspended_at: "2026-10-10T01:00:00Z",
+        html_url: "https://github.com/organizations/acme/settings/installations/12345",
+      },
+    });
+    const result = await service.verification(endpoint.id);
+    expect(result.checks.find((check) => check.key === "permissions")).toMatchObject({
+      ok: false,
+      code: "installation_suspended",
+    });
+    expect(result.checks.find((check) => check.key === "repositories")).toMatchObject({
+      ok: false,
+      code: "permissions_required",
+    });
+  });
+
+  it("ignores unsafe installation html_url values from GitHub and falls back to saved managementUrl", async () => {
+    const { service } = verificationFixture({
+      resources: [],
+      installation: {
+        permissions: { contents: "read", pull_requests: "write", checks: "write" },
+        suspended_at: null,
+        html_url: "https://evil.example/settings/installations/12345",
+      },
+    });
+    const result = await service.verification(endpoint.id);
+    expect(result.managementUrl).toBe("https://github.com/organizations/acme/settings/installations/12345");
+  });
+});
