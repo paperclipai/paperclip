@@ -11,6 +11,7 @@ import {
   pruneRecentTasks,
   readRecentTasks,
   recordRecentTask,
+  settleRecentTaskVisit,
   updateRecentTaskSnapshots,
   writeRecentTasks,
 } from "./recent-tasks";
@@ -200,6 +201,42 @@ describe("recent task persistence", () => {
       now.mockReturnValue(1_000_000 + AWAITING_READ_TTL_MS);
       pruneRecentTasks(storageKey, "company-1", new Set(["1"]));
       expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("keeps passive awaitingRead visits in chronological order without bumping existing entries", () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    try {
+      recordRecentTask(issue("older"), "user-1", 100);
+      recordRecentTask(issue("newer"), "user-1", 200);
+      const storageKey = getRecentTasksStorageKey("company-1", "user-1");
+
+      // Revisiting an existing task with awaitingRead must not bump it above newer items.
+      recordRecentTask(issue("older"), "user-1", undefined, { awaitingRead: true });
+      // Opening an unseen task with awaitingRead seeds chronologically and resists pruning until settled.
+      recordRecentTask({ ...issue("unseen"), updatedAt: new Date(150) }, "user-1", undefined, { awaitingRead: true });
+
+      expect(readRecentTasks(storageKey, "company-1").map(entry => [entry.id, entry.recordedAt])).toEqual([
+        ["newer", 200],
+        ["unseen", 150],
+        ["older", 100],
+      ]);
+
+      pruneRecentTasks(storageKey, "company-1", new Set(["older", "unseen"]));
+      expect(readRecentTasks(storageKey, "company-1").map(entry => entry.id)).toEqual([
+        "newer",
+        "unseen",
+        "older",
+      ]);
+
+      settleRecentTaskVisit("company-1", "unseen", "user-1");
+      pruneRecentTasks(storageKey, "company-1", new Set(["unseen"]));
+      expect(readRecentTasks(storageKey, "company-1").map(entry => entry.id)).toEqual([
+        "newer",
+        "older",
+      ]);
     } finally {
       now.mockRestore();
     }
