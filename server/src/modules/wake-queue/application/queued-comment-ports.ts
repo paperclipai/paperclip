@@ -79,6 +79,7 @@ export type LockedQueuedCommentState = {
   queueRun: QueuedCommentRunRow | null;
   activeRun: QueuedCommentRunRow | null;
   queue: QueuedCommentQueueSnapshot;
+  savedResponse?: boolean;
 };
 
 /**

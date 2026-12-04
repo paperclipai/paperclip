@@ -385,7 +385,8 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
           activeRun,
         });
 
-        const locked: LockedQueuedCommentState = { wake, state, queueRun, activeRun, queue };
+        const locked: LockedQueuedCommentState = { wake, state, queueRun, activeRun, queue,
+          savedResponse: Boolean(queuedInteractionId(wakeRow.payload)) };
         await assertAgentInteraction(tx, { companyId, actorAgentId: input.actor.actorType === "agent" ? input.actor.actorId : null,
           operation: "comment", issueId: input.issue.id, lock: true });
         return fn(locked, transaction);

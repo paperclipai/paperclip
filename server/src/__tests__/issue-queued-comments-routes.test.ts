@@ -34,6 +34,8 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
+import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
+import { queuedCommentQueueRevision } from "../services/issue-queued-comment-queue.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 import { initializeRunIdentity, reconcileSteeredIdentity } from "../services/run-identity.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
@@ -735,6 +737,42 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     const [delivery] = await db.select().from(connectionIntentDeliveries)
       .where(eq(connectionIntentDeliveries.interactionId, seeded.interactionId));
     expect(delivery.deliveredAt).not.toBeNull();
+  });
+
+  it("does not let a delivery retry already in flight send a discarded declined notice again", async () => {
+    const declined = deliveredReceiptCases.find(c => c.kind === "connection_intent" && c.status === "rejected")!;
+    const seeded = await seedDeliveredReceipt(declined, null);
+    await db.update(issueThreadInteractions).set({ addresseeUserId: "queue-owner",
+      payload: { ...declined.payload, requestingAgentId: seeded.agentId } as never })
+      .where(eq(issueThreadInteractions.id, seeded.interactionId));
+    await db.update(agentWakeupRequests).set({ idempotencyKey: `connection-intent:${seeded.interactionId}:rejected` })
+      .where(eq(agentWakeupRequests.id, seeded.staleWakeId));
+    await db.insert(connectionIntentDeliveries).values({ interactionId: seeded.interactionId, companyId: seeded.companyId });
+    const client = app(seeded.companyId);
+    const path = `/api/issues/${seeded.issueId}/queued-comments`;
+    const queue = await request(client).get(path).expect(200);
+    await request(client).delete(`${path}/${seeded.interactionId}`)
+      .send({ queueId: queue.body.queueId, revision: queue.body.revision }).expect(200);
+    await db.update(connectionIntentDeliveries).set({ deliveredAt: null, nextAttemptAt: new Date(0) })
+      .where(eq(connectionIntentDeliveries.interactionId, seeded.interactionId));
+    const wakeup = vi.fn(async () => null);
+    await connectionIntentDeliveryService(db, { wakeup } as never).deliver(seeded.interactionId);
+    expect(wakeup).not.toHaveBeenCalled();
+    expect((await request(client).get(path).expect(200)).body.entries).toEqual([]);
+  });
+
+  it("refuses to reorder a hidden tool action outcome", async () => {
+    const toolActionCase = {
+      kind: "request_confirmation", status: "accepted", title: "Approve tool action", label: "accepted",
+      payload: { version: 1, prompt: "Create the page?", toolAction: { toolName: "notebook_create_page", actionRequestId: randomUUID() } },
+      result: { version: 1, outcome: "accepted", toolAction: { executionStatus: "executed" } },
+    } as unknown as (typeof deliveredReceiptCases)[number];
+    const seeded = await seedDeliveredReceipt(toolActionCase, null);
+    const revision = queuedCommentQueueRevision({ queueId: seeded.staleWakeId, comments: [] });
+    const result = await request(app(seeded.companyId)).put(`/api/issues/${seeded.issueId}/queued-comments/order`)
+      .send({ queueId: seeded.staleWakeId, revision, orderedCommentIds: [] });
+    expect(result.status).toBe(409);
+    expect(result.body.code).toBe("queued_comment_not_pending");
   });
 
   it("discards a declined connection notice that was waiting behind the person's own messages", async () => {

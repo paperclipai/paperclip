@@ -3,11 +3,13 @@ import {
   decideQueuedCommentActorOwnsEntry,
   decideQueuedCommentReorder,
 } from "../domain/policy.js";
+import { QUEUED_MESSAGE_DISCARD_REASON } from "../domain/values.js";
 import type {
   QueuedCommentActivityPublication,
   QueuedCommentActor,
   QueuedCommentIssueContext,
   QueuedCommentIssueLockWriter,
+  LockedQueuedCommentState,
   QueuedCommentQueueSnapshot,
   QueuedCommentQueueTransaction,
   QueuedCommentRunRow,
@@ -133,8 +135,8 @@ export type EditQueuedCommentResult = {
   activityPublication: QueuedCommentActivityPublication;
 };
 
-function requireEditableQueue(queue: { entries: Array<{ source?: { kind: string } }> }) {
-  if (queue.entries.some((entry) => entry.source?.kind === "interaction")) {
+function requireEditableQueue(locked: Pick<LockedQueuedCommentState, "queue" | "savedResponse">) {
+  if (locked.savedResponse || locked.queue.entries.some((entry) => entry.source?.kind === "interaction")) {
     throw new QueuedCommentMutationError("queued_comment_not_pending", "The queued message is no longer pending");
   }
 }
@@ -145,7 +147,7 @@ export function createEditQueuedComment(deps: { issueLock: QueuedCommentIssueLoc
       { issue: input.issue, actor: input.actor, queueId: input.queueId },
       async (locked, tx) => {
         requireQueuedCommentMutationTarget(locked.queue, input.queueId, input.revision);
-        requireEditableQueue(locked.queue);
+        requireEditableQueue(locked);
         const entry = locked.queue.entries.find((candidate) => candidate.comment.id === input.commentId);
         if (!entry) {
           throw new QueuedCommentMutationError("queued_comment_not_pending", "The queued message is no longer pending");
@@ -224,7 +226,7 @@ export function createReorderQueuedComments(deps: { issueLock: QueuedCommentIssu
       { issue: input.issue, actor: input.actor, queueId: input.queueId },
       async (locked, tx) => {
         requireQueuedCommentMutationTarget(locked.queue, input.queueId, input.revision);
-        requireEditableQueue(locked.queue);
+        requireEditableQueue(locked);
 
         const currentIds = locked.queue.entries.map((entry) => entry.comment.id);
         const reorderDecision = decideQueuedCommentReorder({ currentIds, orderedIds: input.orderedCommentIds });
@@ -356,13 +358,13 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
         if (queueBecomesEmpty) {
           await tx.cancelWake({
             wakeId: locked.wake.id,
-            reason: "Queued message discarded before dispatch",
+            reason: QUEUED_MESSAGE_DISCARD_REASON,
             now: input.now,
           });
           if (locked.queueRun) {
             const cancelled = await tx.cancelQueueRun({
               queueRunId: locked.queueRun.id,
-              reason: "Queued message discarded before dispatch",
+              reason: QUEUED_MESSAGE_DISCARD_REASON,
               now: input.now,
             });
             if (!cancelled) {

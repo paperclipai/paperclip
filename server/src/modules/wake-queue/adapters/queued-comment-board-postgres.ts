@@ -150,7 +150,7 @@ async function queueCommentsForWake(
   wake: Pick<IssueQueueWake, "companyId" | "payload"> | null,
   response: QueuedInteractionResponse | null,
 ) {
-  if (wake && queuedInteractionId(wake.payload)) return response ? [response.comment] : [];
+  if (wake && queuedInteractionId(wake.payload)) return response && !response.toolActionOutcome ? [response.comment] : [];
   const ids = queuedCommentIdsFromWakePayload(wake?.payload);
   if (ids.length === 0) return [];
   const rows = await executor
