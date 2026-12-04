@@ -26,6 +26,30 @@ describe("reportsToPickerRows", () => {
     ]);
   });
 
+  it("sorts a large agent directory with n log n name reads", () => {
+    const size = 1000;
+    const limit = 2 * size * Math.ceil(Math.log2(size)) + size;
+    let nameReads = 0;
+    const agents = Array.from({ length: size }, (_, index) => {
+      const name = `Agent ${(index * 7919) % size}`;
+      const row = { id: String(index), status: "idle" } as Agent;
+      Object.defineProperty(row, "name", {
+        get() {
+          nameReads += 1;
+          if (nameReads > limit) throw new Error(`name read more than ${limit} times`);
+          return name;
+        },
+      });
+      return row;
+    });
+
+    const rows = reportsToPickerRows(agents);
+
+    expect(rows).toHaveLength(size);
+    expect(rows[0]!.name).toBe("Agent 0");
+    expect(rows[size - 1]!.name).toBe(`Agent ${size - 1}`);
+  });
+
   it("drops terminated and excluded agents without mutating the input", () => {
     const agents = [agent("1", "Zed"), agent("2", "Gone", "terminated"), agent("3", "Self"), agent("4", "Amy")];
     const rows = reportsToPickerRows(agents, ["3"]);
