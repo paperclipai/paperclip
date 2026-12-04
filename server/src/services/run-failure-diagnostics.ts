@@ -56,6 +56,11 @@ export interface RunFailureReportOptions {
    * storage still pending before any workspace effect, with the same handshake.
    */
   workspaceStoragePendingRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The bounded retry decision for a workspace provider that reported an
+   * incomplete remote storage/runtime call before provider dispatch, with the same handshake.
+   */
+  workspaceStorageIncompleteRetry?: "pending" | "scheduled" | "not_scheduled";
 }
 
 export interface RunFailureException {

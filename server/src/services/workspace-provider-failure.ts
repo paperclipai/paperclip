@@ -114,10 +114,25 @@ export function findWorkspaceProviderFailure(error: unknown): WorkspaceProviderF
  */
 export const WORKSPACE_STORAGE_PENDING_CODE = "workspace_storage_pending";
 
+/**
+ * Setup failure code for a workspace provider that reported an incomplete
+ * remote storage or runtime call before any provider work started. Preparation
+ * calls carry a deterministic `operationId` and `remote_incomplete` is marked
+ * retryable for the same workspace, so setup retries within the bounded
+ * bootstrap budget instead of blocking the task on the first transient blip.
+ */
+export const WORKSPACE_STORAGE_INCOMPLETE_CODE = "workspace_storage_incomplete";
+
 /** Find a provider's pending-storage answer through setup's error wrappers. */
 export function findWorkspaceStoragePendingFailure(error: unknown): WorkspaceProviderFailureError | null {
   const failure = findWorkspaceProviderFailure(error);
   return failure?.kind === "provider" && failure.reason === "storage_pending" ? failure : null;
+}
+
+/** Find a provider's retryable remote-incomplete answer through setup's error wrappers. */
+export function findWorkspaceStorageIncompleteFailure(error: unknown): WorkspaceProviderFailureError | null {
+  const failure = findWorkspaceProviderFailure(error);
+  return failure?.kind === "provider" && failure.reason === "remote_incomplete" ? failure : null;
 }
 
 export type WorkspaceProviderFailureSummary = {

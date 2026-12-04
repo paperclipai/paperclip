@@ -15,7 +15,7 @@ vi.mock("../../sentry.js", () => ({
 import { environmentResumeErrorData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, PluginWorkspaceOperationError, workspaceOperationErrorData } from "@paperclipai/plugin-sdk";
 import { reportRunFailure } from "../run-failure-report.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE, ReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
-import { WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
+import { WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
 
 const testDatabaseUrl = process.env.PAPERCLIP_TEST_DATABASE_URL;
 const embeddedPostgresSupport = testDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -176,6 +176,55 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
     const run = storagePendingRun(overrides);
     await reportRunFailure(db, run, { phase: "setup", error: storagePending(),
       ...(workspaceStoragePendingRetry ? { workspaceStoragePendingRetry } : {}) });
+    expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
+    expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
+    expect(JSON.stringify(mockCaptureRunFailure.mock.calls[0]![0])).not.toContain("private provider text");
+  });
+
+  const storageIncomplete = () => workspaceProviderCallFailure(new JsonRpcCallError({
+    code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+    message: "private provider text",
+    data: workspaceOperationErrorData(new PluginWorkspaceOperationError("remote_incomplete")),
+  }));
+
+  function storageIncompleteRun(overrides: Partial<typeof heartbeatRuns.$inferSelect> = {}): typeof heartbeatRuns.$inferSelect {
+    return {
+      id: randomUUID(),
+      companyId,
+      agentId,
+      status: "failed",
+      error: "Workspace storage operation is incomplete; retry the same workspace",
+      errorCode: WORKSPACE_STORAGE_INCOMPLETE_CODE,
+      runtimeMode: "legacy",
+      executionStage: "preparing",
+      nativeIssueId: null,
+      contextSnapshot: null,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        workspaceProviderFailure: { kind: "provider", reason: "remote_incomplete", retryable: true } },
+      ...overrides,
+    } as unknown as typeof heartbeatRuns.$inferSelect;
+  }
+
+  it("keeps incomplete workspace storage local until its retry decision, and after a scheduled retry", async () => {
+    const run = storageIncompleteRun();
+    const error = storageIncomplete();
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageIncompleteRetry: "pending" });
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageIncompleteRetry: "scheduled" });
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "all");
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageIncompleteRetry: "pending" });
+    expect(mockCaptureRunFailure).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no retry was scheduled", {}, "not_scheduled", "unexpected"],
+    ["the decision is unknown", {}, undefined, "unexpected"],
+    ["every run failure is reported", {}, "scheduled", "all"],
+    ["the run failed for another reason", { errorCode: "setup_failed" }, "scheduled", "unexpected"],
+  ] as const)("reports incomplete workspace storage when %s", async (_label, overrides, workspaceStorageIncompleteRetry, mode) => {
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", mode);
+    const run = storageIncompleteRun(overrides);
+    await reportRunFailure(db, run, { phase: "setup", error: storageIncomplete(),
+      ...(workspaceStorageIncompleteRetry ? { workspaceStorageIncompleteRetry } : {}) });
     expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
     expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
     expect(JSON.stringify(mockCaptureRunFailure.mock.calls[0]![0])).not.toContain("private provider text");
