@@ -132,6 +132,12 @@ export {
   type UpsertSidebarOrderPreference,
 } from "./sidebar-preferences.js";
 export {
+  importRecentTasksSchema,
+  recordRecentTaskSchema,
+  type ImportRecentTasks,
+  type RecordRecentTask,
+} from "./recent-tasks.js";
+export {
   resourceMembershipStateSchema,
   updateDocumentResourceMembershipSchema,
   updateResourceMembershipSchema,

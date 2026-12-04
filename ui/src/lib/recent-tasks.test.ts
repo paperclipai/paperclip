@@ -4,16 +4,25 @@ import type { Issue } from "@paperclipai/shared";
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  AWAITING_READ_TTL_MS,
   RECENT_TASKS_UPDATED_EVENT,
+  applyServerRecentTasks,
+  beginRecentTasksFetch,
   getRecentTasksStorageKey,
-  migrateRecentTasks,
-  pruneRecentTasks,
   readRecentTasks,
   recordRecentTask,
+  recordStartedRoutineRunTask,
+  removeRecentTask,
+  resetRecentTasksForTests,
   updateRecentTaskSnapshots,
-  writeRecentTasks,
 } from "./recent-tasks";
+
+const api = vi.hoisted(() => ({
+  list: vi.fn(),
+  record: vi.fn(),
+  importEntries: vi.fn(),
+  remove: vi.fn(),
+}));
+vi.mock("@/api/recentTasks", () => ({ recentTasksApi: api }));
 
 const issue = (id: string, companyId = "company-1") => ({
   id,
@@ -23,11 +32,73 @@ const issue = (id: string, companyId = "company-1") => ({
   status: "todo" as const,
   updatedAt: new Date(0),
 });
-// Support both jsdom Storage (Node 24) and the setup's storage shim (newer Node).
-const storageMethods = window.localStorage instanceof window.Storage ? window.Storage.prototype : window.localStorage;
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-describe("recent task persistence", () => {
-  beforeEach(() => window.localStorage.clear());
+describe("recent task client mirror", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    resetRecentTasksForTests();
+    api.record.mockReset().mockResolvedValue({ entry: null });
+    api.remove.mockReset().mockResolvedValue(undefined);
+  });
+
+  it("sends explicit visits as touches and only seeds new passive visits", () => {
+    recordRecentTask(issue("1"), "user-1", 10);
+    recordRecentTask(issue("2"), "user-1");
+    recordRecentTask(issue("2"), "user-1");
+    recordRecentTask({ ...issue("3"), conversationAgentId: "agent-1" } as never, "user-1", 20);
+    expect(api.record.mock.calls).toEqual([
+      ["company-1", { issueId: "1", touch: true }],
+      ["company-1", { issueId: "2", touch: false }],
+    ]);
+  });
+
+  it("adopts the server time so every client orders the list the same way", async () => {
+    api.record.mockResolvedValueOnce({ entry: { issueId: "1", recordedAt: new Date(5_000).toISOString() } });
+    recordRecentTask(issue("1"), "user-1", 10);
+    await flush();
+    expect(readRecentTasks(getRecentTasksStorageKey("company-1", "user-1"), "company-1")[0]?.recordedAt).toBe(5_000);
+  });
+
+  it("replaces the mirror with the server list, keeping snapshots and in-flight records", () => {
+    const storageKey = getRecentTasksStorageKey("company-1", "user-1");
+    api.record.mockReturnValue(new Promise(() => {}));
+    recordRecentTask({ ...issue("known"), title: "Known" }, "user-1", 10);
+    recordStartedRoutineRunTask("company-1", "in-flight", "user-1", 50);
+    applyServerRecentTasks(storageKey, "company-1", [
+      { issueId: "other-device", recordedAt: new Date(40).toISOString() },
+      { issueId: "known", recordedAt: new Date(30).toISOString() },
+    ]);
+    expect(readRecentTasks(storageKey, "company-1").map(({ id, title, recordedAt }) => [id, title, recordedAt])).toEqual([
+      ["in-flight", "", 50],
+      ["other-device", "", 40],
+      ["known", "Known", 30],
+    ]);
+  });
+
+  it("keeps a record that the server saved after an older list was requested", async () => {
+    const storageKey = getRecentTasksStorageKey("company-1", "user-1");
+    const olderList = beginRecentTasksFetch(storageKey);
+    api.record.mockResolvedValueOnce({ entry: { issueId: "new", recordedAt: new Date(2_000).toISOString() } });
+    recordRecentTask(issue("new"), "user-1", 10);
+    await flush();
+    // The list requested before the record lacks it; the record stays.
+    applyServerRecentTasks(storageKey, "company-1", [], olderList);
+    expect(readRecentTasks(storageKey, "company-1").map(entry => entry.id)).toEqual(["new"]);
+    // A list requested after the save is authoritative (for example a removal elsewhere).
+    applyServerRecentTasks(storageKey, "company-1", [], beginRecentTasksFetch(storageKey));
+    expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
+  });
+
+  it("removes a task everywhere and does not let a stale list bring it back", () => {
+    const storageKey = getRecentTasksStorageKey("company-1", "user-1");
+    api.remove.mockReturnValue(new Promise(() => {}));
+    recordRecentTask(issue("1"), "user-1", 10);
+    removeRecentTask("company-1", "1", "user-1");
+    expect(api.remove).toHaveBeenCalledWith("company-1", "1");
+    applyServerRecentTasks(storageKey, "company-1", [{ issueId: "1", recordedAt: new Date(10).toISOString() }]);
+    expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
+  });
 
   it("is account and company scoped", () => {
     expect(getRecentTasksStorageKey("company-1", "user-1")).not.toBe(
@@ -67,16 +138,6 @@ describe("recent task persistence", () => {
     expect(readRecentTasks(storageKey, "company-1")[1]).toMatchObject({
       title: "Agent finished", status: "done", recordedAt: 10, snapshotUpdatedAt: 100,
     });
-  });
-
-  it("migrates v2 history once without accepting old-tab machine promotions", () => {
-    const key = getRecentTasksStorageKey("company-1", "user-1");
-    const oldKey = "paperclip.recentTasks.v2:company-1:user-1";
-    localStorage.setItem(oldKey, JSON.stringify([{ ...issue("1"), recordedAt: 10 }]));
-    migrateRecentTasks(key, "company-1");
-    localStorage.setItem(oldKey, JSON.stringify([{ ...issue("2"), recordedAt: 100 }]));
-    migrateRecentTasks(key, "company-1");
-    expect(readRecentTasks(key, "company-1").map(entry => entry.id)).toEqual(["1"]);
   });
 
   it("seeds passive visits below existing history independently of machine update times", () => {
@@ -159,48 +220,6 @@ describe("recent task persistence", () => {
     expect(readRecentTasks(storageKey, "company-1")[0]?.displayStatus).toBe("in_progress");
   });
 
-  it("keeps a visit waiting for its read, but prunes it once the wait is abandoned", () => {
-    const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
-    try {
-      recordRecentTask(issue("1"), "user-1", 100, { awaitingRead: true });
-      const storageKey = getRecentTasksStorageKey("company-1", "user-1");
-
-      now.mockReturnValue(1_000_000 + AWAITING_READ_TTL_MS - 1);
-      pruneRecentTasks(storageKey, "company-1", new Set(["1"]));
-      expect(readRecentTasks(storageKey, "company-1").map(entry => entry.id)).toEqual(["1"]);
-
-      // The tab closed before the read settled, so nothing clears the wait.
-      now.mockReturnValue(1_000_000 + AWAITING_READ_TTL_MS);
-      pruneRecentTasks(storageKey, "company-1", new Set(["1"]));
-      expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
-    } finally {
-      now.mockRestore();
-    }
-  });
-
-  it("prunes unavailable tasks and refreshes stored snapshots", () => {
-    recordRecentTask(issue("1"), "user-1", 1);
-    recordRecentTask(issue("2"), "user-1", 2);
-    const storageKey = getRecentTasksStorageKey("company-1", "user-1");
-
-    updateRecentTaskSnapshots(storageKey, "company-1", [{
-      ...issue("2"),
-      title: "Updated task",
-      status: "in_progress",
-      updatedAt: new Date(3),
-    }]);
-    pruneRecentTasks(storageKey, "company-1", new Set(["1"]));
-
-    expect(readRecentTasks(storageKey, "company-1")).toEqual([
-      expect.objectContaining({
-        id: "2",
-        title: "Updated task",
-        status: "in_progress",
-        recordedAt: 2,
-      }),
-    ]);
-  });
-
   it("does not demote recent comment activity when older task details arrive", () => {
     const storageKey = getRecentTasksStorageKey("company-1", "user-1");
     recordRecentTask({ ...issue("1"), updatedAt: new Date(50) }, "user-1", 100);
@@ -231,42 +250,6 @@ describe("recent task persistence", () => {
     });
   });
 
-  it("ignores malformed and cross-company entries", () => {
-    const storageKey = getRecentTasksStorageKey("company-1", "user-1");
-    window.localStorage.setItem(storageKey, JSON.stringify([
-      issue("other", "company-2"),
-      { nonsense: true },
-      { ...issue("invalid-version"), recordedAt: 1, snapshotUpdatedAt: "invalid" },
-    ]));
-    expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
-  });
-
-  it("settles conflicting tab snapshots without further writes or notifications", () => {
-    const storageKey = getRecentTasksStorageKey("company-1", "user-1");
-    const older = { ...issue("1"), title: "Old title", updatedAt: new Date(10) };
-    const newer = { ...issue("1"), title: "New title", status: "done" as const, updatedAt: new Date(20) };
-    recordRecentTask(older, "user-1", 10);
-    updateRecentTaskSnapshots(storageKey, "company-1", [newer]);
-    const setItem = vi.spyOn(storageMethods, "setItem");
-    const listener = vi.fn();
-    window.addEventListener(RECENT_TASKS_UPDATED_EVENT, listener);
-    try {
-      for (let index = 0; index < 20; index += 1) {
-        updateRecentTaskSnapshots(storageKey, "company-1", [older]);
-        recordRecentTask(older, "user-1");
-        updateRecentTaskSnapshots(storageKey, "company-1", [newer]);
-      }
-      expect(readRecentTasks(storageKey, "company-1")[0]).toMatchObject({
-        title: "New title", status: "done", snapshotUpdatedAt: 20, recordedAt: 10,
-      });
-      expect(setItem).not.toHaveBeenCalled();
-      expect(listener).not.toHaveBeenCalled();
-    } finally {
-      setItem.mockRestore();
-      window.removeEventListener(RECENT_TASKS_UPDATED_EVENT, listener);
-    }
-  });
-
   it("promotes a new comment without overwriting newer task details", () => {
     const storageKey = getRecentTasksStorageKey("company-1", "user-1");
     recordRecentTask({ ...issue("1"), title: "Done", status: "done", updatedAt: new Date(20) }, "user-1");
@@ -285,51 +268,4 @@ describe("recent task persistence", () => {
     expect(readRecentTasks(storageKey, "company-1")[0]).toMatchObject({ title: "Task 1", snapshotUpdatedAt: 0 });
   });
 
-  it("does not write or publish an unchanged normalized list", () => {
-    const storageKey = getRecentTasksStorageKey("company-1", "user-1");
-    recordRecentTask(issue("1"), "user-1", 1);
-    recordRecentTask(issue("2"), "user-1", 2);
-    const entries = readRecentTasks(storageKey, "company-1");
-    const setItem = vi.spyOn(storageMethods, "setItem");
-    const listener = vi.fn();
-    window.addEventListener(RECENT_TASKS_UPDATED_EVENT, listener);
-    try {
-      writeRecentTasks(storageKey, [...entries].reverse());
-      expect(setItem).not.toHaveBeenCalled();
-      expect(listener).not.toHaveBeenCalled();
-    } finally {
-      setItem.mockRestore();
-      window.removeEventListener(RECENT_TASKS_UPDATED_EVENT, listener);
-    }
-  });
-
-  it("migrates legacy tasks once and isolates subsequent old-tab writes", () => {
-    const legacyKey = "paperclip.recentTasks:company-1:user-1";
-    const storageKey = getRecentTasksStorageKey("company-1", "user-1");
-    const legacy = [{ ...issue("1"), recordedAt: 100 }];
-    window.localStorage.setItem(legacyKey, JSON.stringify(legacy));
-    expect(readRecentTasks(storageKey, "company-1")[0]?.id).toBe("1");
-    expect(window.localStorage.getItem(storageKey)).toBeNull();
-    migrateRecentTasks(storageKey, "company-1");
-    expect(window.localStorage.getItem(legacyKey)).toBe(JSON.stringify(legacy));
-    // The first versioned refresh can update legacy metadata, even after a comment.
-    updateRecentTaskSnapshots(storageKey, "company-1", [{ ...issue("1"), title: "Fresh", updatedAt: new Date(20) }]);
-    expect(readRecentTasks(storageKey, "company-1")[0]).toMatchObject({
-      title: "Fresh", snapshotUpdatedAt: 20, recordedAt: 100,
-    });
-    window.localStorage.setItem(legacyKey, JSON.stringify([{ ...issue("old-tab"), recordedAt: 200 }]));
-    migrateRecentTasks(storageKey, "company-1");
-    expect(readRecentTasks(storageKey, "company-1")[0]?.title).toBe("Fresh");
-    pruneRecentTasks(storageKey, "company-1", new Set(["1"]));
-    migrateRecentTasks(storageKey, "company-1");
-    expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
-  });
-
-  it("does not import legacy tasks that appear after an empty migration", () => {
-    const storageKey = getRecentTasksStorageKey("company-1", "user-1");
-    migrateRecentTasks(storageKey, "company-1");
-    window.localStorage.setItem("paperclip.recentTasks:company-1:user-1", JSON.stringify([{ ...issue("1"), recordedAt: 1 }]));
-    migrateRecentTasks(storageKey, "company-1");
-    expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
-  });
 });

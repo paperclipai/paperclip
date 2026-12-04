@@ -1,0 +1,147 @@
+import { randomUUID } from "node:crypto";
+import request from "supertest";
+import { and, eq } from "drizzle-orm";
+import { expect, it } from "vitest";
+import { activityLog, companyMemberships, issues, userRecentTasks } from "@paperclipai/db";
+import { RECENT_TASKS_MAX_ENTRIES } from "@paperclipai/shared";
+import { recentTaskRoutes } from "../routes/recent-tasks.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
+import {
+  describeEmbeddedPostgres,
+  routeApp,
+  seedCompanyWithBoardAccess,
+  useEmbeddedPostgres,
+  type BoardActor,
+} from "./helpers/route-test-harness.js";
+
+describeEmbeddedPostgres("server-side Recents", () => {
+  const ctx = useEmbeddedPostgres("paperclip-recent-tasks-");
+
+  async function fixture() {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Recents");
+    const rows = await ctx.db.insert(issues).values(
+      ["One", "Two", "Three"].map((title) => ({ companyId: company.companyId, title, status: "todo" })),
+    ).returning();
+    return { ...company, rows };
+  }
+  const url = (companyId: string) => `/api/companies/${companyId}/recent-tasks/me`;
+  const app = (actor: BoardActor) => routeApp(ctx.db, actor, recentTaskRoutes);
+
+  it("shares one list across clients of the same person, newest first", async () => {
+    const f = await fixture();
+    const [one, two] = f.rows;
+    // Two separate clients of the same account.
+    const laptop = app(f.actor);
+    const phone = app(f.actor);
+
+    expect((await request(laptop).post(url(f.companyId)).send({ issueId: one!.id })).status).toBe(200);
+    expect((await request(phone).post(url(f.companyId)).send({ issueId: two!.id })).status).toBe(200);
+
+    const fromLaptop = await request(laptop).get(url(f.companyId));
+    const fromPhone = await request(phone).get(url(f.companyId));
+    expect(fromLaptop.status).toBe(200);
+    expect(fromLaptop.body.entries.map((entry: { issueId: string }) => entry.issueId)).toEqual([two!.id, one!.id]);
+    expect(fromPhone.body).toEqual(fromLaptop.body);
+
+    // Touching an older task on one client moves it to the top on every client.
+    await request(phone).post(url(f.companyId)).send({ issueId: one!.id, touch: true });
+    const after = await request(laptop).get(url(f.companyId));
+    expect(after.body.entries.map((entry: { issueId: string }) => entry.issueId)).toEqual([one!.id, two!.id]);
+  });
+
+  it("adds a passive task below history and never moves an existing one", async () => {
+    const f = await fixture();
+    const [one, two, three] = f.rows;
+    const client = app(f.actor);
+    await request(client).post(url(f.companyId)).send({ issueId: one!.id });
+    await request(client).post(url(f.companyId)).send({ issueId: two!.id });
+
+    const seeded = await request(client).post(url(f.companyId)).send({ issueId: three!.id, touch: false });
+    expect(seeded.body.entry.issueId).toBe(three!.id);
+    const repeated = await request(client).post(url(f.companyId)).send({ issueId: one!.id, touch: false });
+    expect(repeated.body.entry).toBeNull();
+
+    const list = await request(client).get(url(f.companyId));
+    expect(list.body.entries.map((entry: { issueId: string }) => entry.issueId)).toEqual([two!.id, one!.id, three!.id]);
+  });
+
+  it("keeps Recents personal and company-scoped", async () => {
+    const f = await fixture();
+    const other = await fixture();
+    const [one] = f.rows;
+    await request(app(f.actor)).post(url(f.companyId)).send({ issueId: one!.id });
+
+    // Another member of the same company has their own list.
+    const teammateId = `user-${randomUUID()}`;
+    await ctx.db.insert(companyMemberships).values({
+      companyId: f.companyId, principalType: "user", principalId: teammateId, status: "active", membershipRole: "owner", updatedAt: new Date(),
+    });
+    const teammate: BoardActor = { ...f.actor, userId: teammateId };
+    expect((await request(app(teammate)).get(url(f.companyId))).body.entries).toEqual([]);
+
+    // A task from another company cannot be recorded, and the other company is not readable.
+    const foreign = await request(app(f.actor)).post(url(f.companyId)).send({ issueId: other.rows[0]!.id });
+    expect(foreign.status).toBe(404);
+    expect((await request(app(f.actor)).get(url(other.companyId))).status).toBe(403);
+
+    // Agents have no personal Recents.
+    const agentApp = routeApp(ctx.db, { type: "agent", agentId: randomUUID(), companyId: f.companyId } as never, recentTaskRoutes);
+    expect((await request(agentApp).get(url(f.companyId))).status).toBe(403);
+  });
+
+  it("removes a task, logs each change, and tells only the owner's clients to refresh", async () => {
+    const f = await fixture();
+    const [one] = f.rows;
+    const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(f.companyId, (event) => events.push(event as never));
+    try {
+      await request(app(f.actor)).post(url(f.companyId)).send({ issueId: one!.id });
+      const removed = await request(app(f.actor)).delete(`${url(f.companyId)}/${one!.id}`);
+      expect(removed.status).toBe(204);
+      expect((await request(app(f.actor)).get(url(f.companyId))).body.entries).toEqual([]);
+      // Removing again changes nothing and logs nothing.
+      expect((await request(app(f.actor)).delete(`${url(f.companyId)}/${one!.id}`)).status).toBe(204);
+      expect((await request(app(f.actor)).delete(`${url(f.companyId)}/not-a-uuid`)).status).toBe(400);
+    } finally {
+      unsubscribe();
+    }
+    const logged = await ctx.db.select({ action: activityLog.action, entityType: activityLog.entityType, details: activityLog.details })
+      .from(activityLog).where(eq(activityLog.companyId, f.companyId));
+    expect(logged.map((row) => row.action).sort()).toEqual(["recent_tasks.recorded", "recent_tasks.removed"]);
+    expect(logged.every((row) => row.entityType === "company" && (row.details as { userId?: string }).userId === f.userId)).toBe(true);
+    const published = events.filter((event) => event.type === "activity.logged").map((event) => event.payload.action);
+    expect(published).toEqual(["recent_tasks.recorded", "recent_tasks.removed"]);
+  });
+
+  it("imports a browser list once, keeps later times, and caps the list", async () => {
+    const f = await fixture();
+    const [one, two] = f.rows;
+    const client = app(f.actor);
+    await request(client).post(url(f.companyId)).send({ issueId: one!.id });
+
+    const imported = await request(client).post(`${url(f.companyId)}/import`).send({
+      entries: [
+        { issueId: one!.id, recordedAt: new Date(1_000).toISOString() },
+        { issueId: two!.id, recordedAt: new Date(2_000).toISOString() },
+        { issueId: randomUUID(), recordedAt: new Date(3_000).toISOString() },
+      ],
+    });
+    expect(imported.status).toBe(200);
+    // The later server time for `one` wins; the unknown task is ignored.
+    expect(imported.body.entries.map((entry: { issueId: string }) => entry.issueId)).toEqual([one!.id, two!.id]);
+
+    const many = await ctx.db.insert(issues).values(Array.from({ length: RECENT_TASKS_MAX_ENTRIES }, (_, index) => ({
+      companyId: f.companyId, title: `Bulk ${index}`, status: "todo",
+    }))).returning({ id: issues.id });
+    await request(client).post(`${url(f.companyId)}/import`).send({
+      entries: many.map((row, index) => ({ issueId: row.id, recordedAt: new Date(10_000 + index).toISOString() })),
+    });
+    const stored = await ctx.db.select({ issueId: userRecentTasks.issueId }).from(userRecentTasks)
+      .where(and(eq(userRecentTasks.companyId, f.companyId), eq(userRecentTasks.userId, f.userId)));
+    expect(stored).toHaveLength(RECENT_TASKS_MAX_ENTRIES);
+    // The newest (server-time) entry survives the cap; the oldest import does not.
+    const ids = new Set(stored.map((row) => row.issueId));
+    expect(ids.has(one!.id)).toBe(true);
+    expect(ids.has(two!.id)).toBe(false);
+  });
+});

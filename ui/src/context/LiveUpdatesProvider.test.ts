@@ -913,6 +913,27 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     }
   });
 
+  it("refreshes server-side Recents only on the owner's clients", () => {
+    const client = new QueryClient();
+    const recentsKey = queryKeys.recentTasks.list("company-1", "user-1");
+    const badgesKey = queryKeys.sidebarBadges("company-1");
+    client.setQueryData(recentsKey, { entries: [] });
+    client.setQueryData(badgesKey, {});
+    const event = (userId: string) => ({
+      entityType: "company", entityId: "company-1", action: "recent_tasks.recorded",
+      actorType: "user", actorId: userId, details: { userId, issueId: "issue-1" },
+    });
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", event("user-2"), { userId: "user-1", agentId: null });
+    expect(client.getQueryState(recentsKey)?.isInvalidated).toBe(false);
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", event("user-1"), { userId: "user-1", agentId: null });
+    expect(client.getQueryState(recentsKey)?.isInvalidated).toBe(true);
+    // Personal navigation receipts do not refresh shared company views.
+    expect(client.getQueryState(badgesKey)?.isInvalidated).toBe(false);
+    client.clear();
+  });
+
   it.each(["issue.comment_added", "issue.read_marked"])("does not refresh case work for %s", (action) => {
     const client = new QueryClient();
     const detailKey = queryKeys.cases.detail("case-1");
