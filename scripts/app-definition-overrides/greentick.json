@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "slug": "greentick",
+  "name": "GreenTick",
+  "description": "Read WhatsApp chats, send approved templates, and schedule broadcasts.",
+  "categories": [
+    "communication"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/greentick.svg"
+  },
+  "urlPatterns": [
+    "https://api.greentick.ai/*",
+    "https://dashboard.greentick.ai/*",
+    "https://greentick.ai/*"
+  ],
+  "docsUrl": "https://docs.greentick.ai/mcp-server",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with GreenTick",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for the hosted GreenTick MCP server. The connection acts as the GreenTick owner who signs in.",
+      "defaults": {
+        "serverUrl": "https://api.greentick.ai/mcp",
+        "scopesHint": [
+          "mcp",
+          "offline_access"
+        ]
+      },
+      "guidanceMd": "Sign in as a Starter, Standard, or Premium owner and choose the default WhatsApp Business account. Use a public HTTPS Paperclip origin. A loopback origin cannot complete sign-in. A send runs only after you ask, and a scheduled message is not delivered until its time.",
+      "warnings": [
+        "Sign-in requires a public HTTPS Paperclip origin. A loopback Paperclip cannot complete this OAuth flow, and a gt_live_ API key cannot connect.",
+        "A send, schedule, enroll, or publish messages a WhatsApp customer. Those actions are destructive and start as Ask first."
+      ],
+      "consoleLinks": {
+        "docs": "https://docs.greentick.ai/mcp-server"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Read WhatsApp chats, templates, contacts, and plan usage, and send messages, file templates, schedule broadcasts, and publish automations in the signed-in owner's account. A send, schedule, enroll, or publish messages a WhatsApp customer and starts as Ask first."
+      }
+    }
+  ]
+}

@@ -31,6 +31,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "shopify",
   "composio",
   "gmail",
+  "greentick",
   "google-drive",
   "google-docs",
   "google-slides",
@@ -305,6 +306,14 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
     return {
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],
+    };
+  }
+  // GreenTick customer-messaging tools are classified destructive. Ask first
+  // so a new connection does not send, schedule, enroll, or publish as Allowed.
+  if (app.slug === "greentick") {
+    return {
+      access: "all_agents",
+      askFirstRiskLevels: ["destructive"],
     };
   }
   return {

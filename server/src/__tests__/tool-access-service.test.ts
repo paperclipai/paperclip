@@ -21671,6 +21671,22 @@ describeEmbeddedPostgres("tool access service", () => {
 });
 
 describe("classifyRisk", () => {
+  it("classifies GreenTick customer-messaging tools as destructive", () => {
+    for (const name of [
+      "send_message",
+      "schedule_broadcast",
+      "enroll_automation",
+      "publish_workflow",
+      "set_workflow_active",
+      "enable_ai_bot",
+      "publish_flow",
+    ]) {
+      expect(classifyRisk({ name }, "greentick")).toBe("destructive");
+    }
+    expect(classifyRisk({ name: "list_wabas" }, "greentick")).toBe("read");
+    expect(classifyRisk({ name: "create_template" }, "greentick")).toBe("write");
+    expect(classifyRisk({ name: "send_message", annotations: { readOnlyHint: true } }, "greentick")).toBe("destructive");
+  });
   it("classifies Fireflies reads and mutations without changing action defaults", () => {
     for (const name of ["fireflies_get_transcripts", "fireflies_get_transcript", "fireflies_get_summary"])
       expect(classifyRisk({ name }, "fireflies")).toBe("read");
