@@ -3409,12 +3409,12 @@ impl CodexCommandExecutor {
 
     // Only the authenticated controller can rebind these run-scoped launch
     // settings: per-run filesystem and shell-environment entries, the login
-    // shell setting, and Codex feature toggles (`--enable`/`--disable`). The controller recomputes the
-    // toggles from Paperclip policy for every launch, so a saved thread must
-    // follow a release that turns a feature on or off rather than become
-    // impossible to resume. Executable, model, instructions, approval mode,
-    // sandbox, permission profile, subcommand, and all other flags remain part
-    // of the immutable durable provider profile.
+    // shell setting, and Codex feature toggles (`--enable`/`--disable`). The
+    // controller recomputes them for every launch, so a saved thread must
+    // follow a release that changes them rather than become impossible to
+    // resume. Executable, model, instructions, approval mode, sandbox,
+    // permission profile, subcommand, and all other flags remain part of the
+    // immutable durable provider profile.
     fn stable_launch_args(args: &[String]) -> Vec<String> {
         let mut stable = Vec::new();
         let mut index = 0;
@@ -6941,12 +6941,32 @@ mod tests {
             args.push("app-server");
             args.into_iter().map(str::to_owned).collect()
         };
-        let saved = launch(&[]);
         let current = launch(&["-c", "allow_login_shell=false"]);
-        assert_eq!(
-            CodexCommandExecutor::stable_launch_args(&saved),
-            CodexCommandExecutor::stable_launch_args(&current)
-        );
+        let mut saved = opencode_result_state();
+        saved.config.provider = "codex".to_owned();
+        saved.config.driver = "codex_app_server".to_owned();
+        saved.config.command = PathBuf::from("must-not-start-during-attachment");
+        saved.config.model = None;
+        saved.config.args = launch(&[]);
+        saved.active_provider_turn_id = None;
+        saved.provider_process_generation = 1;
+        saved.lifecycle = "prepared".to_owned();
+        let directory = std::env::temp_dir().join(format!(
+            "paperclip-provider-login-shell-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let mut executor = CodexCommandExecutor::new(&directory);
+        executor.state = Some(saved.clone());
+        let attached = executor.attach_run(&json!({
+            "provider": saved.config.clone(),
+            "runtimeLaunchArgs": current.clone(),
+        }));
+        fs::remove_dir_all(directory).unwrap();
+        attached.expect("a thread saved before the login shell setting must resume");
+        let rebound = executor.state.as_ref().unwrap();
+        assert_eq!(rebound.config.args, current);
+        assert_eq!(rebound.thread_id.as_deref(), Some("thread-1"));
     }
 
     #[test]
