@@ -39,11 +39,14 @@ describe("native task-description attachment staging", () => {
   const descriptionBody = Buffer.from("description screenshot bytes", "utf8");
   const commentBody = Buffer.from("wake comment bytes", "utf8");
   let descriptionAttachmentId: string;
+  let draftAttachmentId: string;
   let commentId: string;
   let commentAttachmentId: string;
   const binding = { companyId, agentId, issueId, runId };
 
-  async function attach(input: { body: Buffer; filename: string; contentType: string; issueCommentId?: string }) {
+  async function attach(input: {
+    body: Buffer; filename: string; contentType: string; issueCommentId?: string; issueLevel?: boolean;
+  }) {
     const stored = await storage.putFile({
       companyId,
       namespace: `issues/${issueId}`,
@@ -54,6 +57,7 @@ describe("native task-description attachment staging", () => {
     return issueService(db).createAttachment({
       issueId,
       issueCommentId: input.issueCommentId ?? null,
+      issueLevel: input.issueLevel,
       provider: stored.provider,
       objectKey: stored.objectKey,
       contentType: stored.contentType,
@@ -128,7 +132,11 @@ describe("native task-description attachment staging", () => {
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
 
     descriptionAttachmentId = (await attach({
-      body: descriptionBody, filename: "list.png", contentType: "image/png",
+      body: descriptionBody, filename: "list.png", contentType: "image/png", issueLevel: true,
+    })).id;
+    // A comment-composer upload that the person removed before sending.
+    draftAttachmentId = (await attach({
+      body: Buffer.from("removed draft screenshot"), filename: "removed.png", contentType: "image/png",
     })).id;
     commentId = (await issueService(db).addComment(issueId, "Here is another one", { userId })).id;
     commentAttachmentId = (await attach({
@@ -150,14 +158,24 @@ describe("native task-description attachment staging", () => {
           filename: "list.png",
           contentType: "image/png",
           unavailableReason: null,
-          taskDescription: true,
+          taskAttachment: true,
         }),
       ]);
       const relativePath = staged.attachments[0]!.workspaceRelativePath!;
       await expect(readFile(path.join(workspaceRoot, relativePath))).resolves.toEqual(descriptionBody);
       const prompt = renderNativeRunnerStagedAttachmentPrompt(staged.attachments);
       expect(prompt).toContain(`"id":"${descriptionAttachmentId}"`);
-      expect(prompt).toContain(`"taskDescription":true`);
+      expect(prompt).toContain(`"taskAttachment":true`);
+    } finally {
+      await staged.cleanup();
+    }
+  });
+
+  it("does not stage unsent comment-composer uploads", async () => {
+    await setWakeComments([]);
+    const staged = await stage();
+    try {
+      expect(staged.attachments.map((attachment) => attachment.id)).not.toContain(draftAttachmentId);
     } finally {
       await staged.cleanup();
     }
@@ -167,12 +185,12 @@ describe("native task-description attachment staging", () => {
     await setWakeComments([{ id: commentId, attachmentIds: [commentAttachmentId] }]);
     const staged = await stage();
     try {
-      expect(staged.attachments.map((attachment) => [attachment.id, attachment.taskDescription])).toEqual([
+      expect(staged.attachments.map((attachment) => [attachment.id, attachment.taskAttachment])).toEqual([
         [commentAttachmentId, undefined],
         [descriptionAttachmentId, true],
       ]);
       expect(renderNativeRunnerStagedAttachmentPrompt(staged.attachments.slice(0, 1)))
-        .not.toContain("taskDescription");
+        .not.toContain("taskAttachment");
     } finally {
       await staged.cleanup();
     }
@@ -190,7 +208,7 @@ describe("native task-description attachment staging", () => {
     const staged = await stage();
     try {
       expect(staged.attachments).toHaveLength(20);
-      expect(staged.attachments.some((attachment) => attachment.taskDescription)).toBe(false);
+      expect(staged.attachments.some((attachment) => attachment.taskAttachment)).toBe(false);
     } finally {
       await staged.cleanup();
     }
@@ -238,6 +256,14 @@ describe("native task-description attachment staging", () => {
       byteSize: commentBody.length,
       sha256: createHash("sha256").update(commentBody).digest("hex"),
     }).expect(404);
+    // An unsent composer upload is not a task file.
+    const draftBody = Buffer.from("removed draft screenshot");
+    await download({
+      ...description,
+      attachmentId: draftAttachmentId,
+      byteSize: draftBody.length,
+      sha256: createHash("sha256").update(draftBody).digest("hex"),
+    }).expect(404);
     // Historical chat reads always name their source comment.
     expect(() => createRunnerAttachmentGrant(binding, { ...description, kind: "history" }, "turn", url, env))
       .toThrow();
@@ -253,7 +279,7 @@ describe("native task-description attachment staging", () => {
       expect.objectContaining({
         id: descriptionAttachmentId,
         runnerLocalPath: "/run/attachment-downloads/list.png",
-        taskDescription: true,
+        taskAttachment: true,
       }),
     ]);
     await local.cleanup();

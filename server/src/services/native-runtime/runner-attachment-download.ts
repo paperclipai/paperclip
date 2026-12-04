@@ -107,7 +107,7 @@ async function authorizedSource(db: Db, claims: z.infer<typeof claimsSchema>) {
     eq(issueAttachments.companyId, claims.companyId), eq(issueAttachments.issueId, claims.issueId),
     eq(issueAttachments.id, claims.attachmentId),
     claims.sourceCommentId === null
-      ? isNull(issueAttachments.issueCommentId)
+      ? and(isNull(issueAttachments.issueCommentId), eq(issueAttachments.issueLevel, true))
       : eq(issueAttachments.issueCommentId, claims.sourceCommentId),
   )).limit(1);
   return attachment ?? null;

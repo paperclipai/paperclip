@@ -92,7 +92,7 @@ export interface NativeRunnerStagedAttachment {
   readonly runnerLocalPath?: string;
   readonly unavailableReason: string | null;
   /** Attached to the task itself rather than to a wake comment. */
-  readonly taskDescription?: true;
+  readonly taskAttachment?: true;
 }
 
 export interface NativeRunnerAttachmentStage {
@@ -487,8 +487,8 @@ function wakeAttachmentSelections(value: unknown): Array<{
   return selected;
 }
 
-function taskDescriptionMarker(row: { issueCommentId: string | null }) {
-  return row.issueCommentId === null ? { taskDescription: true as const } : {};
+function taskAttachmentMarker(row: { issueCommentId: string | null }) {
+  return row.issueCommentId === null ? { taskAttachment: true as const } : {};
 }
 
 async function ensurePrivateStagingDirectory(
@@ -901,9 +901,11 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   if (selections.length > MAX_NATIVE_STAGED_ATTACHMENTS) {
     throw new Error("paperclip_runner_attachment_staging_count_denied");
   }
-  // Files attached to the task itself (usually description screenshots) are
-  // part of every turn's assignment, but no wake comment carries them. Stage
-  // them after the current wake's files, within the same per-run limit.
+  // Files a person attached to the task itself (usually description
+  // screenshots) are part of every turn's assignment, but no wake comment
+  // carries them. Stage them after the current wake's files, within the same
+  // per-run limit. Unbound comment-composer uploads and system files also have
+  // no comment, so only rows marked issue-level qualify.
   const remaining = MAX_NATIVE_STAGED_ATTACHMENTS - selections.length;
   if (remaining > 0 && !isLowTrustQuarantined(run.issueSourceTrust)) {
     const taskAttachments = await input.db
@@ -914,6 +916,7 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
           eq(issueAttachments.companyId, input.binding.companyId),
           eq(issueAttachments.issueId, input.binding.issueId),
           isNull(issueAttachments.issueCommentId),
+          eq(issueAttachments.issueLevel, true),
         ),
       )
       .orderBy(asc(issueAttachments.createdAt), asc(issueAttachments.id))
@@ -1044,7 +1047,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
           byteSize: row?.byteSize ?? 0,
           workspaceRelativePath: null,
           unavailableReason: "remote_workspace_staging_unsupported",
-          ...taskDescriptionMarker({ issueCommentId: selection.commentId }),
+          ...taskAttachmentMarker({ issueCommentId: selection.commentId }),
         };
       }),
       cleanup: async () => undefined,
@@ -1068,7 +1071,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
           byteSize: 0,
           workspaceRelativePath: null,
           unavailableReason: "attachment_binding_unavailable",
-          ...taskDescriptionMarker({ issueCommentId: selection.commentId }),
+          ...taskAttachmentMarker({ issueCommentId: selection.commentId }),
         });
         continue;
       }
@@ -1086,7 +1089,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
             id: row.id, filename: row.filename?.trim() || "attachment",
             contentType: row.contentType, byteSize: row.byteSize,
             workspaceRelativePath: null, runnerLocalPath, unavailableReason: null,
-            ...taskDescriptionMarker(row),
+            ...taskAttachmentMarker(row),
           });
           continue;
         }
@@ -1109,7 +1112,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
           byteSize: row.byteSize,
           workspaceRelativePath: written.relativePath,
           unavailableReason: null,
-          ...taskDescriptionMarker(row),
+          ...taskAttachmentMarker(row),
         });
       } catch {
         staged.push({
@@ -1119,7 +1122,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
           byteSize: row.byteSize,
           workspaceRelativePath: null,
           unavailableReason: "attachment_staging_failed",
-          ...taskDescriptionMarker(row),
+          ...taskAttachmentMarker(row),
         });
       }
     }
@@ -1166,7 +1169,7 @@ export function renderNativeRunnerStagedAttachmentPrompt(
         workspaceRelativePath: attachment.workspaceRelativePath,
         runnerLocalPath: attachment.runnerLocalPath,
         unavailableReason: attachment.unavailableReason,
-        taskDescription: attachment.taskDescription,
+        taskAttachment: attachment.taskAttachment,
       })}`,
     );
   }
