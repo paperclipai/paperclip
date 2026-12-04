@@ -670,6 +670,20 @@ describe("assigned MCP runner tools", () => {
     expect(f.executeTool).toHaveBeenCalledOnce();
   });
 
+  it.each(["planning", "ask"] as const)("withholds plugin tools with a name-inferred read risk in %s mode", async workMode => {
+    const plugin: ToolGatewayDescriptor = { ...descriptor("wiki:wiki_append_log"), providerType: "paperclip_plugin" };
+    const f = fixture([descriptor("read"), plugin]);
+    const standard = await createAssignedMcpTools(f);
+    const restricted = await createAssignedMcpTools({ ...f, workMode });
+    expect(restricted.definitions()).toEqual([standard.definitions()[0]]);
+    const call = { tool: standard.definitions()[1]!.name as string, arguments: {} };
+    await expect(restricted.execute(call)).rejects.toThrow("paperclip_runner_tool_mode_denied");
+    await expect(standard.execute(call, workMode)).rejects.toThrow("paperclip_runner_tool_mode_denied");
+    expect(f.executeTool).not.toHaveBeenCalled();
+    await standard.execute(call);
+    expect(f.executeTool).toHaveBeenCalledOnce();
+  });
+
   it("uses the gateway for write and destructive tools under standard mode without approval overrides", async () => {
     const f = fixture([descriptor("remember", "write"), descriptor("forget", "destructive")]);
     const assigned = await createAssignedMcpTools(f);
@@ -836,6 +850,25 @@ describe("shared assigned tool catalogs", () => {
     setFlagsFromString("--expose-gc");
     return runInNewContext("gc") as () => void;
   }
+
+  it("keeps plugin tools out of read-only shared catalogs with otherwise identical descriptors", async () => {
+    const company = `company-${randomUUID()}`;
+    const connected = descriptor("shared:read");
+    const plugin = { ...connected, providerType: "paperclip_plugin" as const };
+    const connectedSession = await session(() => [connected], company, "ask");
+    const pluginSession = await session(() => [plugin], company, "ask");
+    try {
+      expect(connectedSession.definitions()).toHaveLength(1);
+      expect(pluginSession.definitions()).toEqual([]);
+      expect(await pluginSession.execute({ tool: searchName, arguments: { query: "" } }))
+        .toEqual({ tools: [], nextOffset: null });
+      await expect(pluginSession.execute({ tool: connectedSession.definitions()[0]!.name as string, arguments: {} }))
+        .rejects.toThrow("paperclip_runner_tool_mode_denied");
+    } finally {
+      connectedSession.close();
+      pluginSession.close();
+    }
+  });
 
   it("keeps one catalog in memory for many sessions of the same company and admitted tools", async () => {
     const gc = collectGarbage();
