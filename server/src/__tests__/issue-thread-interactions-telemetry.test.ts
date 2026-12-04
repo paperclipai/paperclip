@@ -19,7 +19,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { emitInteractionCreatedTelemetry, issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { scopedTelemetryCompanyId, scopedTelemetryPerson } from "../telemetry-company-scope.js";
 
 const telemetryMocks = vi.hoisted(() => ({
@@ -209,6 +209,22 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
         scope: { companyId: unowned.companyId, person: null },
       },
     ]);
+  });
+
+  it("keeps the caller's transaction usable when the task owner read fails", async () => {
+    const { issueId } = await seedIssue("Owner read failure task");
+    await db.transaction(async (tx) => {
+      await tx.update(issues).set({ title: "Renamed in transaction" }).where(eq(issues.id, issueId));
+      // An invalid uuid makes Postgres reject the owner read inside the open transaction.
+      await emitInteractionCreatedTelemetry(tx, {
+        issue: { id: issueId, companyId: "not-a-uuid" },
+        interactionKind: "request_confirmation",
+        usedDeprecatedResolverPolicyAlias: false,
+      });
+      await tx.update(issues).set({ updatedAt: new Date() }).where(eq(issues.id, issueId));
+    });
+    const [row] = await db.select({ title: issues.title }).from(issues).where(eq(issues.id, issueId));
+    expect(row?.title).toBe("Renamed in transaction");
   });
 
   it("emits skipped resolution telemetry for composer Skip", async () => {

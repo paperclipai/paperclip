@@ -1838,8 +1838,8 @@ async function emitInteractionResolvedTelemetry(
   }
 }
 
-async function emitInteractionCreatedTelemetry(
-  db: Pick<Db, "select">,
+export async function emitInteractionCreatedTelemetry(
+  db: Pick<Db, "transaction">,
   { issue, ...args }: {
     issue: { id: string; companyId: string };
     interactionKind: IssueThreadInteractionKind;
@@ -1847,11 +1847,15 @@ async function emitInteractionCreatedTelemetry(
   },
 ) {
   if (!getTelemetryClient()) return;
+  // Callers may hand us an open transaction. Run this best-effort read in its
+  // own (nested => savepoint) transaction so a failed telemetry read can never
+  // abort the caller's transaction and roll back the interaction.
   const task = await db
-    .select({ createdByUserId: issues.createdByUserId, responsibleUserId: issues.responsibleUserId })
-    .from(issues)
-    .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
-    .then((rows) => rows[0] ?? null)
+    .transaction(async (read) => (await read
+      .select({ createdByUserId: issues.createdByUserId, responsibleUserId: issues.responsibleUserId })
+      .from(issues)
+      .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
+      .limit(1))[0] ?? null)
     .catch((err: unknown) => {
       logger.warn({ err, issueId: issue.id }, "failed to read task owner for interaction telemetry");
       return null;

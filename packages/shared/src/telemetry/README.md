@@ -97,6 +97,15 @@ request used a deprecated resolver-policy alias. It does not record the prompt,
 title, options, questions, target identifier, creator identifier, or resolver
 identifier.
 
+`interaction.created` also carries an optional, privacy-protected `task_id`
+for the task the interaction is on (see "Task references" below). On Cloud
+direct delivery it is attributed to the task's person: the task creator, else
+its responsible user. The server reads those two user ids with a primary-key
+lookup in a nested transaction (a savepoint when the caller is already in a
+transaction), so a failed read only drops the person and never rolls back the
+interaction. The event is sent after the writing transaction commits. If the
+card names an explicit addressee, the event still goes to the task's person.
+
 `interaction.resolved` records the low-cardinality interaction outcome defined
 in the generated contract. Its `legacy_inherited_restriction` dimension is
 `true` only when stored migration provenance preserves a legacy resolver-policy
@@ -165,9 +174,10 @@ person attribution.
 
 `model.connected`, `task.created`, `task.completed`, `task.blocked`,
 `plan.created`, `plan.approved`, and `artifact.created` describe the main
-product path. Their dimensions are enums, booleans, and counts only. They never
-contain a task title, a document body, a plan step, a connection or account
-name, an email, a URL, a repository name, or an endpoint address.
+product path. Their dimensions are enums, booleans, and counts, plus the
+optional private task reference described below. They never contain a task
+title, a document body, a plan step, a connection or account name, an email,
+a URL, a repository name, or an endpoint address.
 
 The server emits these events through
 `server/src/services/product-telemetry.ts`. Each emit site runs inside the
@@ -204,6 +214,18 @@ These rules keep one event per real change:
 - `artifact.created` is sent for a new task work product. A work product
   provider outside `paperclip`, `github`, `vercel`, and `s3` is sent as
   `custom`, so a private service name never leaves the installation.
+
+### Task references
+
+`task.completed`, `task.blocked`, `plan.created`, `artifact.created`, and
+`interaction.created` carry an optional `task_id`, so a lifecycle email can
+link to the task. The helpers in `events.ts` emit it with `emitPrivateRef()`,
+like `agent.task_completed`. Cloud direct delivery sends the raw task id to the
+Paperclip-operated PostHog project for that Cloud workspace. The self-hosted
+collector path sends only the salted hash from `hashPrivateRef()`; the raw id
+never leaves a self-hosted installation. The telemetry-backend schema limits the
+collector value to 16 lowercase hex characters, so a raw id sent there is
+quarantined.
 
 The actor kind is `agent` when an agent acts, `user` when a person acts, and
 `system` when neither does.
