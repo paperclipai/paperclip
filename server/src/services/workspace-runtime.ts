@@ -1,3 +1,4 @@
+import { assertLocalWorkspaceCapacity } from "./local-workspace-capacity.js";
 import { formatCommandForDisplay } from "./workspace-command-display.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
@@ -3745,6 +3746,8 @@ export async function realizeExecutionWorkspace(input: {
     throw new Error(`Registered worktree for branch "${branchName}" at "${registeredBranchWorktree}" is not reusable${reason}.`);
   }
 
+  await assertLocalWorkspaceCapacity(path.dirname(worktreePath));
+
   if (requestedExistingBranch) {
     try {
       await recordGitOperation(input.recorder, {
@@ -4167,6 +4170,7 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
 
   await persistContentsRestoredAt(null);
   await fs.mkdir(path.dirname(worktreePath), { recursive: true });
+  await assertLocalWorkspaceCapacity(path.dirname(worktreePath));
   await runGit(["worktree", "prune"], repoRoot).catch(() => {});
   if (savedCommit) {
     if (restoration?.restorePoint && input.workspace.id) {
