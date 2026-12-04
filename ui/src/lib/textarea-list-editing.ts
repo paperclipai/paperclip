@@ -413,14 +413,14 @@ function shiftFollowingDescendants(
   parentIndex: number,
   parentIndentWidth: number,
   deltaCols: number,
+  affectedIndents?: Set<number>,
 ): void {
   if (deltaCols === 0) return;
   for (let j = parentIndex + 1; j < lines.length; j += 1) {
     const text = lines[j]!;
     if (text.trim() === "") continue;
-    const indentWidth = codeFlags[j]
-      ? measureLineIndentWidth(text)
-      : (parseListLine(text)?.indentWidth ?? measureLineIndentWidth(text));
+    const parsed = codeFlags[j] ? null : parseListLine(text);
+    const indentWidth = parsed ? parsed.indentWidth : measureLineIndentWidth(text);
     if (indentWidth <= parentIndentWidth) break;
     if (deltaCols > 0) {
       lines[j] = `${" ".repeat(deltaCols)}${text}`;
@@ -428,6 +428,9 @@ function shiftFollowingDescendants(
       const leadingWs = text.match(/^[ \t]*/)?.[0] ?? "";
       const { removedChars } = removeIndentColumns(leadingWs, -deltaCols);
       lines[j] = text.slice(removedChars);
+    }
+    if (affectedIndents && parsed?.kind === "ordered" && affectedIndents.has(indentWidth)) {
+      affectedIndents.add(measureLineIndentWidth(lines[j]!));
     }
   }
 }
@@ -476,7 +479,8 @@ function renumberOrderedListFrom(
   affectedIndents: ReadonlySet<number>,
 ): void {
   if (affectedIndents.size === 0) return;
-  const minAffectedIndent = Math.min(...affectedIndents);
+  const activeIndents = new Set(affectedIndents);
+  const minAffectedIndent = Math.min(...activeIndents);
   for (let i = startLine; i < lines.length; i += 1) {
     const text = lines[i]!;
     if (text.trim() === "") {
@@ -497,13 +501,20 @@ function renumberOrderedListFrom(
     }
     if (i > endLine && parsed.indentWidth < minAffectedIndent) break;
     if (parsed.kind !== "ordered") continue;
-    if (!affectedIndents.has(parsed.indentWidth)) continue;
+    if (!activeIndents.has(parsed.indentWidth)) continue;
     const expected = findNextOrderedNumberInLines(lines, codeFlags, i, parsed.indentWidth) ?? 1;
     if (parsed.number !== expected) {
       const markerDelta = String(expected).length - String(parsed.number).length;
       lines[i] = `${parsed.indent}${expected}.${parsed.space}${parsed.content}`;
       if (markerDelta !== 0) {
-        shiftFollowingDescendants(lines, codeFlags, i, parsed.indentWidth, markerDelta);
+        shiftFollowingDescendants(
+          lines,
+          codeFlags,
+          i,
+          parsed.indentWidth,
+          markerDelta,
+          activeIndents,
+        );
       }
     }
   }
@@ -610,15 +621,12 @@ export function applyTextareaListKeyDown(
       if (parsed.indent.length > 0) {
         const { nextIndent, removedCols } = dedentToAncestorLevel(spans, codeFlags, startLineIdx, parsed);
         const nextIndentWidth = measureIndentWidth(nextIndent);
-        const nextNumber =
-          parsed.kind === "ordered"
-            ? (findNextOrderedNumberInLines(lines, codeFlags, startLineIdx, nextIndentWidth) ??
-              parsed.number)
-            : 0;
+        // Keep `parsed.number` here so `renumberOrderedListFrom` computes the
+        // marker-width delta (e.g. `1.` -> `10.`) and shifts descendants to match.
         const replacement =
           parsed.kind === "unordered"
             ? `${nextIndent}${parsed.marker}${parsed.checkbox ?? ""}${parsed.space}`
-            : `${nextIndent}${nextNumber}.${parsed.space}`;
+            : `${nextIndent}${parsed.number}.${parsed.space}`;
         lines[startLineIdx] = replacement;
         if (parsed.kind === "ordered") {
           affectedOrderedIndents.add(parsed.indentWidth);

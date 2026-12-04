@@ -147,6 +147,58 @@ describe("textarea list editing", () => {
       selectionStart: 0,
       selectionEnd: 0,
     });
+
+    // Dedenting an empty nested ordered parent across a digit-width increase ("1." -> "10.")
+    // shifts its descendants to match the wider parent marker so CommonMark keeps them nested.
+    const dedentOrderedDigitGrowth = applyTextareaListKeyDown(
+      { value: "9. root\n   1. \n      - child", selectionStart: 14, selectionEnd: 14 },
+      keyEvent("Enter", { shiftKey: true }),
+      { submitKey: "enter" },
+    );
+    expect(dedentOrderedDigitGrowth).toEqual({
+      value: "9. root\n10. \n    - child",
+      selectionStart: 12,
+      selectionEnd: 12,
+    });
+    const growthAst = fromMarkdown(dedentOrderedDigitGrowth!.value);
+    expect(growthAst.children).toHaveLength(1);
+    if (growthAst.children[0]?.type === "list") {
+      expect(growthAst.children[0].children).toHaveLength(2);
+      const tenthItem = growthAst.children[0].children[1]!;
+      expect(tenthItem.children.some((child) => child.type === "list")).toBe(true);
+    }
+
+    // Dedenting an empty nested ordered parent across a digit-width decrease ("10." -> "2.")
+    // shrinks descendant indentation by the same marker-width delta.
+    const dedentOrderedDigitShrink = applyTextareaListKeyDown(
+      { value: "1. root\n   10. \n       - child", selectionStart: 15, selectionEnd: 15 },
+      keyEvent("Enter", { shiftKey: true }),
+      { submitKey: "enter" },
+    );
+    expect(dedentOrderedDigitShrink).toEqual({
+      value: "1. root\n2. \n   - child",
+      selectionStart: 11,
+      selectionEnd: 11,
+    });
+
+    // Following nested ordered siblings shifted by a wider parent marker also renumber from 1.
+    const dedentOrderedWithSibling = applyTextareaListKeyDown(
+      { value: "9. root\n   1. \n   2. sibling", selectionStart: 14, selectionEnd: 14 },
+      keyEvent("Enter", { shiftKey: true }),
+      { submitKey: "enter" },
+    );
+    expect(dedentOrderedWithSibling).toEqual({
+      value: "9. root\n10. \n    1. sibling",
+      selectionStart: 12,
+      selectionEnd: 12,
+    });
+    const siblingAst = fromMarkdown(dedentOrderedWithSibling!.value);
+    expect(siblingAst.children).toHaveLength(1);
+    if (siblingAst.children[0]?.type === "list") {
+      expect(siblingAst.children[0].children).toHaveLength(2);
+      const tenthItem = siblingAst.children[0].children[1]!;
+      expect(tenthItem.children.some((child) => child.type === "list")).toBe(true);
+    }
   });
 
   it("uses plain Enter for list continuation in mod-enter mode", () => {
