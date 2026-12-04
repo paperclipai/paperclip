@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "slug": "postsyncer",
+  "name": "PostSyncer",
+  "description": "Write, schedule and publish social media posts on 14 networks, read their analytics, and answer comments and Google reviews.",
+  "categories": [
+    "content"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/postsyncer.svg"
+  },
+  "urlPatterns": [
+    "https://postsyncer.com/mcp*"
+  ],
+  "docsUrl": "https://postsyncer.com/docs/mcp/overview",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with PostSyncer",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Connect to the provider-hosted PostSyncer MCP server with browser sign-in.",
+      "defaults": {
+        "serverUrl": "https://postsyncer.com/mcp",
+        "scopesHint": [
+          "mcp:use"
+        ]
+      },
+      "guidanceMd": "Sign in with the PostSyncer account whose workspaces agents should use. Agents can write posts and save them as drafts, schedule or publish them on the social accounts connected in PostSyncer (X, Instagram, Facebook, LinkedIn, TikTok, YouTube, Threads, Bluesky, Mastodon, Pinterest, Telegram, Google Business Profile, Slack and Discord), manage the media library, read post and account analytics, and answer comments and Google reviews. A free PostSyncer account works.",
+      "riskTier": "S4",
+      "consoleLinks": {
+        "docs": "https://postsyncer.com/docs/mcp/overview"
+      },
+      "warnings": [
+        "Publishing or scheduling a post, replying to a comment and replying to a Google review make public posts from the business's own social accounts. Keep these actions on Ask first until reviewed.",
+        "Delete actions are permanent: a deleted post, media file, comment or connected social account cannot be restored.",
+        "The free PostSyncer plan has 2 connected social accounts and 30 posts a month. Labels, campaigns and repeating posts need a paid plan."
+      ]
+    }
+  ]
+}
