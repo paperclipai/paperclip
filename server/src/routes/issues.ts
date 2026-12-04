@@ -1,3 +1,4 @@
+import { readWorkProfile, WORK_PROFILE_CHAT } from "../services/work-interview.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -20054,6 +20055,9 @@ export function issueRoutes(
         return;
       }
       const issue = await svc.create(companyId, {
+        ...(await readWorkProfile(db, companyId, req.actor.userId) ? {
+          visibility: "private" as const, originKind: WORK_PROFILE_CHAT, originId: req.actor.userId,
+        } : {}),
         title: `Chat with ${agent.name}`, generateConversationTitle: true, assigneeAgentId: agent.id,
         conversationAgentId: agent.id, conversationUserId: req.actor.userId,
         conversationState: "waiting", status: "in_review", createdByUserId: req.actor.userId,

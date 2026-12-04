@@ -25,6 +25,16 @@ describe("heartbeat task markdown rendering", () => {
       expect(buildPaperclipTaskMarkdown({ issue: { ...issue, workMode }, routineSuggestionsEnabled: true })).not.toContain("Routine offer:");
     }
   });
+  it("routes onboarding questions through cards across paths and resumed interview turns", () => {
+    const chat = { issue: { ...issue, conversationAgentId: "agent" }, includeDescription: false };
+    const cardRule = "When you need an answer, create one question card";
+    for (const onboardingStartingPoint of ["interview", "do_task", "show_capabilities"] as const) {
+      expect(buildPaperclipTaskMarkdown({ ...chat, onboardingChat: true, onboardingStartingPoint })).toContain(cardRule);
+    }
+    expect(buildPaperclipTaskMarkdown({ ...chat, workInterviewChat: true })).toContain(cardRule);
+    expect(buildPaperclipTaskMarkdown({ ...chat, onboardingChat: true, onboardingGreeting: true })).not.toContain(cardRule);
+    expect(buildPaperclipTaskMarkdown(chat)).not.toContain(cardRule);
+  });
 
   it("carries signup context and proposal boundaries into every onboarding chat turn, including legacy greeting runs", () => {
     const input = { issue: { ...issue, conversationAgentId: "agent", description: '{"initialIdea":"Launch a newsletter"}' },

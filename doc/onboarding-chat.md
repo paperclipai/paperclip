@@ -20,6 +20,9 @@ editing projects and tasks. Existing seed task references are preserved.
 
 Subsequent chat turns gather a goal and clear exit criteria. The agent offers an
 interview and starts one only when requested; ordinary conversation works too.
+For clarification, the agent uses a question card with one or two related inputs,
+including free text for open answers and corrections. A person can ask to
+answer in plain chat.
 It proposes scoped work through `suggest_tasks`. Recorded acceptance creates the
 selected tasks through the existing atomic handoff. An explicit task-creation
 request can create work directly. Project selection, budgets and hiring gates

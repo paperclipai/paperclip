@@ -20,6 +20,17 @@ Open the `/onboarding` route in the local instance. If the local instance has no
 
 To inspect timing, open DevTools → Network and filter for `onboarding/greeting`. The first POST should happen on Review, before you click **Get started**. A second POST after chat paints is an idempotent retry.
 
+## Live work interview
+
+Use a signed-in test account with a work email and a real model. Enable Areas & Responsibilities on the test instance to exercise dashboard writes. The credential-free fixture below has scripted replies.
+
+1. Select **Interview me about my goals**. On the next card choose **Look up my work**. The named provider receives the signed-in account's email and name only after this selection. Check that the agent gives a source you can open and asks whether it found you.
+2. Confirm the match or supply a correction. Explain one goal, responsibility, app, and recurring task. Select the responsibilities you want on your dashboard. Edit the work profile before choosing **Save profile**. Check the dashboard, then accept the first task and inspect its deliverable and exit criteria.
+3. Open a fresh chat with a different agent in the same company. Ask for a next task and check whether it uses your correction. Ask to change the profile again, or clear its editable text and save to remove it.
+4. Repeat the interview using **I’ll tell you about my work**, or reject a suggested identity. The agent should continue from your own answers. In the same welcome chat, type “Tell me what Paperclip can do for me” and then try “Help me accomplish a task” with a concrete request. Compare the optional next steps to those from the interview. They should reflect the information available on that path.
+
+The built-in one-time lookup uses the Exa public-search method from the app catalog. A deployment can set `PAPERCLIP_INTERVIEW_SEARCH_MCP_URL` to an HTTPS MCP endpoint and `PAPERCLIP_INTERVIEW_SEARCH_TOOL` to a search tool accepting a `query` string. The host appears on the consent card. Setting the URL to `agent` routes an opted-in lookup to the agent's available search tools. With an unavailable provider the manual interview can continue. Research results remain unconfirmed in the personal chat. The submitted profile is scoped to the person and company.
+
 ## Credential-free interactive fixture
 
 Run from the repository root.

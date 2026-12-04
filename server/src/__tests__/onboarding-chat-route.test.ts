@@ -1,7 +1,11 @@
 import request from "supertest";
 import { eq } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyOnboardingSeeds, goals, heartbeatRuns, issueComments, issueThreadInteractions, issues, projects } from "@paperclipai/db";
+import * as interviewSearch from "../services/work-interview-search.js";
+import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
+import { readWorkProfile } from "../services/work-interview.js";
+import { dashboardConversationReadable } from "../services/responsibility-privacy.js";
 import { onboardingChatRoutes } from "../routes/onboarding-chat.js";
 import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -151,6 +155,48 @@ describeEmbeddedPostgres("onboarding chat", () => {
     const answers = [choice, details("Draft a launch checklist")];
     const saved = await svc.answerQuestions(chat, card.id, { answers }, { userId });
     expect(saved).toMatchObject({ status: "answered", result: { answers } });
+  });
+
+  it("runs the opted-in lookup with signup details and saves only the owner’s submitted correction", async () => {
+    const { app, path, companyId, agent, userId } = await setup();
+    const search = vi.spyOn(interviewSearch, "searchPublicWork").mockResolvedValue("Candidate at Example — https://example.test/team");
+    try {
+      const chat = (await request(app).post(path).expect(200)).body;
+      expect(chat).toMatchObject({ visibility: "private", projectId: null });
+      expect(dashboardConversationReadable({ type: "board", userId: "another-user" }, chat)).toBe(false);
+      const svc = issueThreadInteractionService(ctx.db);
+      const card = (key: string, draft = "") => svc.create(chat, { kind: "ask_user_questions", idempotencyKey: key,
+        payload: { version: 1, questions: [{ id: "q", prompt: "Draft", helpText: draft,
+          selectionMode: "single", options: [{ id: "ok", label: "OK" }] }] } }, { agentId: agent.id });
+      const first = await card("work-lookup:first");
+      const choose = (id: string) => ({ answers: [{ questionId: "work_lookup", optionIds: [id] }] });
+      await expect(svc.answerQuestions(chat, first.id, choose("lookup"), { userId: "another-user" })).rejects.toThrow();
+      await svc.answerQuestions(chat, first.id, choose("manual"), { userId });
+      const delivery = questionResponseDeliveryService(ctx.db, { heartbeat: { wakeup: vi.fn().mockResolvedValue(null) } as never });
+      await delivery.deliver(first.id);
+      expect(search).not.toHaveBeenCalled();
+      const second = await card("work-lookup:retry");
+      await svc.answerQuestions(chat, second.id, choose("lookup"), { userId });
+      expect(search).not.toHaveBeenCalled();
+      await delivery.deliver(second.id);
+      const lookup = (await svc.listForIssue(chat.id)).find(row => row.id === second.id);
+      expect(search).toHaveBeenCalledExactlyOnceWith({ name: "Owner", email: `${userId}@example.test` }, expect.objectContaining({ name: "Exa" }));
+      expect(lookup).toMatchObject({ result: { workLookup: { kind: "sources" } } });
+      expect(await readWorkProfile(ctx.db, companyId, userId)).toBeNull();
+      await expect(svc.answerQuestions(chat, second.id, choose("lookup"), { userId })).rejects.toThrow();
+      expect(search).toHaveBeenCalledTimes(1);
+      const draft = await card("work-profile:initial", "Marketing lead at Example");
+      expect(draft.payload).toMatchObject({ questionSet: { questions: [{ initialText: "Marketing lead at Example" }] } });
+      const save = (id: string, otherText: string) => svc.answerQuestions(chat, id,
+        { answers: [{ questionId: "work_profile", optionIds: [], otherText }] }, { userId });
+      await save(draft.id, "Engineering lead. I own release reliability and use GitHub.");
+      expect(await readWorkProfile(ctx.db, companyId, userId)).toBe("Engineering lead. I own release reliability and use GitHub.");
+      expect(await readWorkProfile(ctx.db, companyId, "another-user")).toBeNull();
+      await save((await card("work-profile:clear")).id, "");
+      expect(await readWorkProfile(ctx.db, companyId, userId)).toBeNull();
+    } finally {
+      search.mockRestore();
+    }
   });
 
   it("keeps a suggestion as chat context until acceptance creates its standalone task once", async () => {

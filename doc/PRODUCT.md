@@ -481,13 +481,19 @@ the sending agent's name, wakes the chat's agent, and that agent answers in its
 own chat. It never carries the person's authority, and agent comment permissions
 still apply.
 
-Coordinator is the standard workspace for everyone. Settings → Experimental offers a personal **Classic workspace** opt-in, off by default. Historical Coordinator experiment settings do not enable Classic. Agent Chat is available to everyone on new and existing instances. The retired `enableAgentChat` key remains accepted for compatibility; stored and managed off values are ignored. Each person has one persistent task-backed conversation per agent and company, with ordinary company task visibility. The shared task composer, transcript, tools, files, and document panel remain the interaction surface. Agents clarify goals and hand substantial execution to linked, assigned tasks; a reply ends a turn without completing the conversation. `/new` starts fresh provider context in the same conversation while preserving visible history and artifacts. Healthy idle conversations wait for a message and do not count as unfinished execution work. See `doc/plans/2026-09-10-agent-chat.md` for the implementation contract.
+Coordinator is the standard workspace for everyone. Settings → Experimental offers a personal **Classic workspace** opt-in, off by default. Historical Coordinator experiment settings do not enable Classic. Agent Chat is available to everyone on new and existing instances. The retired `enableAgentChat` key remains accepted for compatibility; stored and managed off values are ignored. Each person has one persistent task-backed conversation per agent and company, with ordinary company task visibility unless the conversation is personal. The shared task composer, transcript, tools, files, and document panel remain the interaction surface. Agents clarify goals and hand substantial execution to linked, assigned tasks; a reply ends a turn without completing the conversation. `/new` starts fresh provider context in the same conversation while preserving visible history and artifacts. Healthy idle conversations wait for a message and do not count as unfinished execution work. See `doc/plans/2026-09-10-agent-chat.md` for the implementation contract.
 
 Document links labeled to open in the sidebar keep the conversation on screen
 and show the requested document revision. **Open source task** in the sidebar
 takes the reader to the owning task's detail page with its task breadcrumb.
 The breadcrumb uses the short UUID for conversation-backed tasks without a
 task number.
+
+### Personal onboarding interview
+
+The first agent offers an interview, a short overview, or help with a task. The interview can also start when a person asks for it in their agent chat. The person can describe their work directly or authorize a public lookup using their signup email and name. The lookup card names the search provider. The agent checks the identity of a plausible match with the person before asking about responsibilities. A declined, ambiguous, or unavailable match leads back to the manual interview.
+
+The person can edit a proposed work profile before saving it for this company. An empty submitted profile clears it. The welcome chat, chats that collect the profile, and new personal agent chats opened with a saved profile have private access. The agent can file confirmed areas and responsibilities on the person's dashboard when enabled. It uses confirmed context to define a deliverable and its exit criteria, then offers up to two related next steps. Task acceptance, connector setup, scheduling, and hiring use their existing controls.
 
 ### Slack task progress
 
