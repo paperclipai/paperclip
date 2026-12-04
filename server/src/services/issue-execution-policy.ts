@@ -731,8 +731,6 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       throw unprocessable(`No eligible ${activeStage.type} participant is configured for this issue`);
     }
 
-    // Metadata-only writes must not rewrite review status or assignment; stage
-    // repairs ride along only with a requested transition.
     const previousPolicy = input.previousPolicy ?? normalizeIssueExecutionPolicy(input.issue.executionPolicy ?? null);
     const transitionRequested =
       requestedStatus !== undefined ||
