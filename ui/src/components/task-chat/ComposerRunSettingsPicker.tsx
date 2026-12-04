@@ -10,8 +10,7 @@ import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOpti
 import { cn } from "@/lib/utils";
 import { useMobileEntityPickerViewportStyle } from "@/hooks/useMobileEntityPickerViewportStyle";
 import { getLastComposerEffort, rememberComposerEffort } from "@/lib/recent-composer-effort";
-import { parseAssigneeValue } from "@/lib/assignees";
-import { getCompanyRecentAssigneeSelectionIds, trackRecentAssignee, trackRecentAssigneeUser } from "@/lib/recent-assignees";
+import { getCompanyRecentAssigneeSelectionIds } from "@/lib/recent-assignees";
 import { orderItemsBySelectedAndRecent } from "@/lib/recent-selections";
 import type { InlineEntityOption } from "@/components/InlineEntitySelector";
 import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -173,9 +172,16 @@ export function ComposerRunSettingsPicker({
   const changed = Boolean(selected.model || selected.effort || selected.fast);
   const assigneeOptions = useMemo(() => {
     if (!open || view !== "agents") return [];
-    const agentOptions = options.filter((item) => item.id.startsWith("agent:"));
-    const peopleOptions = options.filter((item) => item.id && !item.id.startsWith("agent:"));
-    const available = new Set(options.filter((item) => item.id).map((item) => item.id));
+    const agentOptions: InlineEntityOption[] = [];
+    const peopleOptions: InlineEntityOption[] = [];
+    const available = new Set<string>();
+    for (const item of options) {
+      const { id } = item;
+      if (!id) continue;
+      available.add(id);
+      if (id.startsWith("agent:")) agentOptions.push(item);
+      else peopleOptions.push(item);
+    }
     const recentIds = [...new Set(getCompanyRecentAssigneeSelectionIds(companyId))]
       .filter((id) => available.has(id));
     return orderItemsBySelectedAndRecent(
@@ -183,7 +189,7 @@ export function ComposerRunSettingsPicker({
     );
   }, [open, view, options, companyId]);
   const assigneeQuery = assigneeSearch.trim().toLowerCase();
-  const filteredAssignees = assigneeOptions.filter((item) => {
+  const filteredAssignees = !assigneeQuery ? assigneeOptions : assigneeOptions.filter((item) => {
     const optionAgent = agents.get(item.id.startsWith("agent:") ? item.id.slice(6) : "");
     return `${item.label} ${item.searchText ?? ""} ${optionAgent?.role ?? ""} ${harnessLabel(optionAgent)}`
       .toLowerCase().includes(assigneeQuery);
@@ -207,11 +213,6 @@ export function ComposerRunSettingsPicker({
   }, [agentId]);
 
   const chooseAssignee = (value: string) => {
-    const { assigneeAgentId, assigneeUserId } = parseAssigneeValue(value);
-    try {
-      if (assigneeAgentId) trackRecentAssignee(assigneeAgentId, companyId);
-      if (assigneeUserId) trackRecentAssigneeUser(assigneeUserId, companyId);
-    } catch {}
     if (value !== assigneeValue) {
       onAssigneeChange(value);
       onSettingsChange(null);

@@ -1,3 +1,4 @@
+import { parseAssigneeValue } from "./assignees";
 import {
   RECENT_SELECTION_DISPLAY_LIMIT,
   readRecentSelectionIds,
@@ -49,6 +50,12 @@ export function trackRecentAssignee(agentId: string, companyId?: string): void {
 export function trackRecentAssigneeUser(userId: string, companyId?: string): void {
   trackRecentSelectionId(STORAGE_KEY, userSelectionId(userId));
   if (companyId) trackRecentSelectionId(`${STORAGE_KEY}:${companyId}`, userSelectionId(userId));
+}
+
+export function trackRecentAssigneeSelection(value: string, companyId: string): void {
+  const { assigneeAgentId, assigneeUserId } = parseAssigneeValue(value);
+  if (assigneeAgentId) trackRecentAssignee(assigneeAgentId, companyId);
+  if (assigneeUserId) trackRecentAssigneeUser(assigneeUserId, companyId);
 }
 
 export function sortAgentsByRecency<T extends { id: string; name: string }>(
