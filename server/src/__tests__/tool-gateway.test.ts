@@ -6420,9 +6420,6 @@ rl.on("line", (line) => {
         pluginId: "demo-plugin",
       }],
       getTool: () => null,
-      // The gateway starts its deadline timer right after this call returns.
-      // Fake timers from here on control that deadline without a real wait;
-      // every database call before the dispatch ran on real timers.
       executeTool: () => {
         vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
         return new Promise<ToolResult>((finish) => dispatches.shift()?.(finish));
@@ -6460,19 +6457,16 @@ rl.on("line", (line) => {
     );
 
     try {
-      // Still running one millisecond before the sixty-second default.
       const beforeDeadlineDispatch = nextDispatch();
       const beforeDeadline = call();
       (await advanceAfterDispatch(beforeDeadlineDispatch, 59_999))(toolResult);
       await expect(beforeDeadline).resolves.toMatchObject({ status: "completed" });
 
-      // Times out at the sixty-second default.
       const atDeadlineDispatch = nextDispatch();
       const atDeadline = expectTimeout(call());
       await advanceAfterDispatch(atDeadlineDispatch, 60_000);
       await atDeadline;
 
-      // An explicit caller deadline still applies.
       const explicitDispatch = nextDispatch();
       const explicit = expectTimeout(call(50));
       await advanceAfterDispatch(explicitDispatch, 50);
