@@ -7,9 +7,24 @@ import { RUNNER_PRP_PROTOCOL_MIN, RUNNER_PRP_PROTOCOL_MAX, runnerLaunchPreparati
   type DurablePrpControlPlane, type RunnerExecutionDriver, type RunnerReleaseResumeOutcome, type RunnerLaunchPreparer, type DurableRecoveryIdentity, type PrpEvent,
 } from "../../vendor/paperclip-runner/index.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
+import { redactSensitiveText } from "../../redaction.js";
 import type { NativeExecutionContext } from "./native-execution-context.js";
+import {
+  RemoteRunnerRecoveryError,
+  describeExitedRemoteRunner,
+  describeExitedRemoteRunnerReason,
+  type RemoteRunnerRecoveryDiagnostic,
+} from "./remote-runner-recovery-diagnostics.js";
 
 const RELAUNCH_TICKET_TTL_MS = 60_000;
+
+function pluginRunnerStateMatchesIdentity(
+  state: Record<string, unknown>,
+  identity: Record<string, unknown>,
+): boolean {
+  return state.schema === "paperclip.runner.durable.state.v1"
+    && Object.entries(identity).every(([key, value]) => state[key] === value);
+}
 
 export async function verifyPluginRunnerTaskReattachment(
   task: (operation: unknown) => Promise<unknown>, identity: unknown,
@@ -17,12 +32,35 @@ export async function verifyPluginRunnerTaskReattachment(
   const operation = environmentTaskOperationSchema.parse({ kind: "read_state", identity });
   if (operation.kind !== "read_state") throw new Error("Plugin Runner recovery identity unavailable");
   const status = environmentTaskResultSchema.parse(await task({ kind: "status" }));
-  if (status.kind !== "status" || status.executionStopped || status.phase !== "running") {
-    throw new Error("Plugin Runner is not running");
+  if (status.kind !== "status") {
+    throw new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "probe_failed" });
+  }
+  if (status.executionStopped === true) {
+    let exitedDiagnostics: Partial<RemoteRunnerRecoveryDiagnostic> = {};
+    if (status.sessionStateAvailable === true) {
+      try {
+        const result = environmentTaskResultSchema.parse(await task(operation));
+        if (result.kind === "state" && pluginRunnerStateMatchesIdentity(result.state, operation.identity)) {
+          exitedDiagnostics = {
+            ...describeExitedRemoteRunner(result.state),
+            ...describeExitedRemoteRunnerReason(result.state, redactSensitiveText),
+          };
+        }
+      } catch {
+        // Best-effort diagnostics: keep process_not_running even if state read fails.
+      }
+    }
+    throw new RemoteRunnerRecoveryError({
+      stage: "process_verification",
+      reason: "process_not_running",
+      ...exitedDiagnostics,
+    });
+  }
+  if (status.phase !== "running") {
+    throw new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "probe_failed" });
   }
   const result = environmentTaskResultSchema.parse(await task(operation));
-  if (result.kind !== "state" || result.state.schema !== "paperclip.runner.durable.state.v1"
-    || Object.entries(operation.identity).some(([key, value]) => result.state[key] !== value)) {
+  if (result.kind !== "state" || !pluginRunnerStateMatchesIdentity(result.state, operation.identity)) {
     throw new Error("Plugin Runner adoption identity mismatch");
   }
 }

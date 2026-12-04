@@ -6695,8 +6695,12 @@ async function migrateRunnerdStateRoot(input: {
           throw new Error("native_plugin_recovery_lease_mismatch");
         }
         const taskId = await assertPluginTaskReattachmentBinding(input, target, identity);
-        await verifyPluginRunnerTaskReattachment(operation => target.runnerTask!(operation,
-          taskId ? { expectedTaskId: taskId } : undefined), identity);
+        try {
+          await verifyPluginRunnerTaskReattachment(operation => target.runnerTask!(operation,
+            taskId ? { expectedTaskId: taskId } : undefined), identity);
+        } catch (error) {
+          throw withRemoteRunnerTurnProof(error, scoped);
+        }
         return;
       }
       try {

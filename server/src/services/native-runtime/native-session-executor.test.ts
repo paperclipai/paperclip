@@ -20515,6 +20515,95 @@ describe("runnerd provider runtime wiring", () => {
     } finally { portable?.mockRestore(); }
   });
 
+  it("classifies a stopped plugin_task on reattach_remote_runner with turn proof and emits native.remote_runner_recovery_failed", async () => {
+    const current = scopedNativeExecution("plugin-stopped-reattach");
+    const identity = { runId: current.binding.runId, normalizedSessionId: current.session.normalizedSessionId!,
+      runnerInstanceId: "plugin-runner", environmentLeaseId: "same-task-lease", turnId: "admitted-turn", itemId: "admitted-item" };
+    const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane/control-plane-state.json"), JSON.stringify({
+      schema: "paperclip.runner.durable.control-plane-state.v2",
+      identity,
+      connectionCount: 1,
+      commands: [{ type: "run.prepare", status: "completed" }, { type: "session.open", status: "completed" }],
+      committedEvents: [{ sourceSeq: 1, eventType: "session.started" }],
+      ackedSourceSeq: 1,
+    }));
+    const task = vi.fn(async (operation: any) => {
+      environmentTaskOperationSchema.parse(operation);
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "same-task", phase: "completed", executionStopped: true, sessionStateAvailable: true };
+      }
+      if (operation.kind === "read_state") {
+        return {
+          kind: "state",
+          taskId: "same-task",
+          state: {
+            ...durableRunnerState(identity, "recoverable_failure"),
+            recoverableFailure: "transport_reconnect_grace_exceeded",
+            outbox: [],
+          },
+        };
+      }
+      throw new Error(`unexpected operation: ${operation.kind}`);
+    });
+    const onEvent = vi.fn(async () => undefined);
+    const db = leaseDb(current, {
+      leaseOwner: "controller",
+      leaseExpiresAt: new Date(Date.now() + 60_000),
+      controllerBootId: "successor",
+      controllerPid: process.pid,
+      controllerGeneration: 2,
+      attempt: 1,
+      recoveryState: "awaiting_runner_reattach",
+      recoveryHistory: [{ disposition: "reattach_remote_runner", controllerGeneration: 2, providerAttempt: 1 }],
+    });
+
+    const caught = await executePaperclipNativeSession({
+      db,
+      execution: current,
+      runnerInstanceId: identity.runnerInstanceId,
+      useRunnerd: true,
+      runnerIngressAuthorized: true,
+      onEvent,
+      runnerExecutionTarget: {
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: ".",
+        leaseId: identity.environmentLeaseId,
+        runnerTask: task,
+      },
+      leaseOwner: "controller",
+      restartRecovery: {
+        kind: "reattach_remote_runner",
+        runId: current.binding.runId,
+        leaseOwner: "controller",
+        controllerGeneration: 2,
+        providerAttempt: 1,
+        restartKind: "hard",
+        recoveryRequestId: null,
+        remote: { kind: "plugin_task", leaseId: identity.environmentLeaseId },
+      },
+    }).catch(error => error);
+
+    const expectedDiagnostic = {
+      stage: "process_verification",
+      reason: "process_not_running",
+      providerTurnIssued: false,
+      runnerLifecycle: "recoverable_failure",
+      runnerSettled: true,
+      runnerRecoverableFailure: "transport_reconnect_grace_exceeded",
+    };
+    expect(caught).toBeInstanceOf(RemoteRunnerRecoveryError);
+    expect(readRemoteRunnerRecoveryError(caught)).toEqual(expectedDiagnostic);
+    expect(onEvent).toHaveBeenCalledWith({
+      eventType: "native.remote_runner_recovery_failed",
+      level: "error",
+      message: "Could not verify the existing remote runner.",
+      payload: { remoteRunnerRecovery: expectedDiagnostic },
+    });
+  });
+
   it.each([true, false])("routes OpenCode credential events with live writeback capability %s", async enabled => {
     const current = scopedNativeExecution("credential-capability");
     const run: NativeExecutionInput = { ...current, provider: { kind: "opencode", model: "openai/test" } };
