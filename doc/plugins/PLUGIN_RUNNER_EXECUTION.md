@@ -532,9 +532,11 @@ ambiguous transitions remain fenced by the existing durable recovery checks.
 Changes to account, credential generation, workspace, runtime or process policy
 retire the old owner before recovery. A new authority epoch archives the stopped
 checkpoint under its stable archive key and preserves provider session files.
-Warm status monitoring relies on PRP after startup and does not poll an idle
-Launcher. ACPX uses this task-provider contract; other execution transports retain
-their provider-specific lifecycle policies.
+Live per-turn and warm status monitoring rely on PRP after startup and do not
+poll Launcher while a task is running or idle; Core checks `status` only on PRP
+reconnect, close quiescence, or stop settlement. ACPX uses this task-provider
+contract; other execution transports retain their provider-specific lifecycle
+policies.
 
 ### Operation-time GitHub credentials
 

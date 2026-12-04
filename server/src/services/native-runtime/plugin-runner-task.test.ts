@@ -25,7 +25,9 @@ const requirements: RunnerProviderLaunchRequirements = {
   includeCollaborationModeInstructions: false,
 };
 function launchRequirements(harness: string): RunnerProviderLaunchRequirements {
-  return harness === "claude" ? { ...requirements, provider: "acpx", settings: { acpxAgent: "claude" } } : requirements;
+  return harness === "claude" || harness === "antigravity"
+    ? { ...requirements, provider: "acpx", settings: { acpxAgent: harness } }
+    : requirements;
 }
 async function prepare(owner: ReturnType<typeof createPluginRunnerTaskOwner>, current = requirements) {
   await owner.driver.prepareLaunch!(current);
@@ -358,10 +360,10 @@ describe("plugin native Runner ownership", () => {
     expect(task.mock.calls.some(([op]) => op.kind === "complete")).toBe(false);
   });
 
-  it.each([false, true])("records retained sessions after status failures (retry exhausted: %s)", async exhausted => {
+  it.each([false, true])("records retained sessions after startup status failures (retry exhausted: %s)", async exhausted => {
     const { task } = provider();
     const perform = task.getMockImplementation()!;
-    let failStatus = false;
+    let failStatus = true;
     let clock = Date.now();
     const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
     task.mockImplementation(async operation => {
@@ -382,11 +384,15 @@ describe("plugin native Runner ownership", () => {
     const handle = owner.launcher(launchSpec());
     const completed = vi.fn(); void handle.completion.then(completed);
     try {
-      registration.activate(); await registration.ready();
+      registration.activate();
+      if (exhausted) {
+        await expect(registration.ready()).rejects.toThrow("status unavailable");
+        await expect(registration.failure).rejects.toThrow("reconcile the saved task");
+      } else {
+        await registration.ready();
+        expect(failStatus).toBe(false);
+      }
       expect(handle.restart).toBeNull();
-      failStatus = true;
-      if (exhausted) await expect(registration.failure).rejects.toThrow("reconcile the saved task");
-      else await vi.waitFor(() => expect(failStatus).toBe(false));
       expect(completed).not.toHaveBeenCalled();
       await registration.release(); await registration.checkpoint("settled");
       await expect(handle.completion).resolves.toMatchObject({ code: 1 });
@@ -394,6 +400,117 @@ describe("plugin native Runner ownership", () => {
       expect(task.mock.calls.filter(([op]) => op.kind === "submit")).toHaveLength(1);
       expect(task.mock.calls.filter(([op]) => op.kind === "complete")).toHaveLength(1);
     } finally { now.mockRestore(); handle.child.kill(); }
+  });
+
+  it("does not poll Launcher status or fail an active per-turn task during a mid-turn status outage", async () => {
+    const { task } = provider();
+    const perform = task.getMockImplementation()!;
+    let failStatus = false;
+    let naturalExit = false;
+    let clock = Date.now();
+    const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    task.mockImplementation(async operation => {
+      if (operation.kind === "status") {
+        if (failStatus) {
+          clock += 16_000;
+          throw new Error("status connection lost during Launcher rollout");
+        }
+        if (naturalExit) {
+          return { kind: "status", taskId: "task", phase: "completed", exitCode: 0, executionStopped: true, sessionStateAvailable: true };
+        }
+      }
+      return perform(operation);
+    });
+    const quiesce = vi.fn();
+    const close = vi.fn(async () => {});
+    ingress.connect.mockReset().mockReturnValue({ ready: Promise.resolve(), failure: new Promise<never>(() => {}), quiesce, close });
+    const checkpoint = vi.fn(async () => {});
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectAuthCheckVersion: 1,
+      task,
+      projectIds: [],
+      harness: "antigravity",
+      onSessionRetained: checkpoint,
+      pollMs: 1,
+    });
+    await prepare(owner, launchRequirements("antigravity"));
+    const registration = await owner.registration({} as never, "run");
+    let unexpectedFailure: unknown = null;
+    void registration.failure.catch(error => { unexpectedFailure = error; });
+    const handle = owner.launcher(launchSpec());
+    try {
+      registration.activate();
+      await registration.ready();
+      const statusCallsAtReady = task.mock.calls.filter(([op]) => op.kind === "status").length;
+      failStatus = true;
+      await new Promise(resolve => setTimeout(resolve, 15));
+      expect(unexpectedFailure).toBeNull();
+      expect(task.mock.calls.filter(([op]) => op.kind === "status")).toHaveLength(statusCallsAtReady);
+
+      // Launcher recovers before the per-turn Runner commits its close suspend and exits.
+      failStatus = false;
+      naturalExit = true;
+      registration.quiesce();
+      expect(quiesce).toHaveBeenCalledOnce();
+      await expect(handle.completion).resolves.toMatchObject({ code: 0 });
+      await registration.release();
+      await registration.checkpoint("settled");
+      expect(unexpectedFailure).toBeNull();
+      expect(checkpoint).toHaveBeenCalledOnce();
+      expect(task.mock.calls.filter(([op]) => op.kind === "complete")).toHaveLength(1);
+    } finally {
+      now.mockRestore();
+      handle.child.kill();
+    }
+  });
+
+  it("confirms process exit on PRP reconnect when the sandbox Runner crashed mid-turn without failing on transient status errors", async () => {
+    const { task } = provider();
+    const perform = task.getMockImplementation()!;
+    let mode: "transient-error" | "crashed" = "transient-error";
+    task.mockImplementation(async operation => {
+      if (operation.kind === "status" && mode === "transient-error" && ready) {
+        throw new Error("Launcher restarting");
+      }
+      if (operation.kind === "status" && mode === "crashed") {
+        return { kind: "status", taskId: "task", phase: "failed", exitCode: 137, executionStopped: true, sessionStateAvailable: false };
+      }
+      return perform(operation);
+    });
+    let onStateChange: ((state: "connecting" | "authenticated" | "reconnecting" | "failed" | "closed") => void) | undefined;
+    let ready = false;
+    ingress.connect.mockReset().mockImplementation((options: any) => {
+      onStateChange = options.onStateChange;
+      return { ready: Promise.resolve(), failure: new Promise<never>(() => {}), quiesce: vi.fn(), close: async () => {} };
+    });
+    const owner = createPluginRunnerTaskOwner({ taskId: "task", projectAuthCheckVersion: 1, task, projectIds: [], harness: "antigravity", pollMs: 1 });
+    await prepare(owner, launchRequirements("antigravity"));
+    const registration = await owner.registration({} as never, "run");
+    let unexpectedFailure: unknown = null;
+    void registration.failure.catch(error => { unexpectedFailure = error; });
+    const handle = owner.launcher(launchSpec());
+    registration.activate();
+    await registration.ready();
+    ready = true;
+    const statusCallsAtReady = task.mock.calls.filter(([op]) => op.kind === "status").length;
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(task.mock.calls.filter(([op]) => op.kind === "status")).toHaveLength(statusCallsAtReady);
+    const completed = vi.fn();
+    void handle.completion.then(completed);
+
+    onStateChange?.("reconnecting");
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(task.mock.calls.filter(([op]) => op.kind === "status")).toHaveLength(statusCallsAtReady + 1);
+    expect(unexpectedFailure).toBeNull();
+    expect(completed).not.toHaveBeenCalled();
+
+    mode = "crashed";
+    onStateChange?.("reconnecting");
+    await expect(handle.completion).resolves.toMatchObject({ code: 137 });
+    expect(unexpectedFailure).toBeNull();
+    await registration.release();
+    await registration.checkpoint("unsettled");
   });
   it("exposes connection failure before activation and forwards late recovery exhaustion", async () => {
     const { task } = provider();
