@@ -8,7 +8,7 @@ import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
-import { agents, companies, createDb, heartbeatRuns, issueAttachments, issues } from "@paperclipai/db";
+import { agents, assets, companies, createDb, heartbeatRuns, issueAttachments, issues } from "@paperclipai/db";
 
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
@@ -192,6 +192,39 @@ describe("native task-description attachment staging", () => {
       await db.update(issues).set({ description: "This list should be sorted alphabetically" })
         .where(eq(issues.id, issueId));
       await db.delete(issueAttachments).where(eq(issueAttachments.id, legacy.id));
+    }
+  });
+
+  it("does not stage an agent upload that is marked or linked as a task file", async () => {
+    await setWakeComments([]);
+    // An agent, for example a low-trust one, can mark its own upload as
+    // issue-level and link it from the description. It is not a person's file.
+    const stored = await storage.putFile({
+      companyId, namespace: `issues/${issueId}`, originalFilename: "agent.png", contentType: "image/png",
+      body: Buffer.from("agent-written bytes"),
+    });
+    const [asset] = await db.insert(assets).values({
+      companyId, provider: stored.provider, objectKey: stored.objectKey, contentType: stored.contentType,
+      byteSize: stored.byteSize, sha256: stored.sha256, originalFilename: stored.originalFilename,
+      createdByAgentId: agentId,
+    }).returning();
+    const [agentFile] = await db.insert(issueAttachments).values({
+      companyId, issueId, assetId: asset!.id, issueLevel: true,
+    }).returning();
+    await db.update(issues).set({
+      description: `Sort this list\n\n![agent.png](/api/attachments/${agentFile!.id}/content)`,
+    }).where(eq(issues.id, issueId));
+    try {
+      const staged = await stage();
+      try {
+        expect(staged.attachments.map((attachment) => attachment.id)).toEqual([descriptionAttachmentId]);
+      } finally {
+        await staged.cleanup();
+      }
+    } finally {
+      await db.update(issues).set({ description: "This list should be sorted alphabetically" })
+        .where(eq(issues.id, issueId));
+      await db.delete(issueAttachments).where(eq(issueAttachments.id, agentFile!.id));
     }
   });
 

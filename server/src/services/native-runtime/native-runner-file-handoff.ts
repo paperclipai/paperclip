@@ -14,7 +14,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 
-import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 
 import type { Db } from "@paperclipai/db";
 import {
@@ -907,6 +907,8 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   // per-run limit. Unbound comment-composer uploads and system files also have
   // no comment, so a row qualifies only when it is marked issue-level or the
   // saved description links to it (files saved before the marker existed).
+  // Only files a person uploaded qualify: an agent, including a low-trust one,
+  // can mark or link its own upload, and agent files carry no per-file trust.
   const remaining = MAX_NATIVE_STAGED_ATTACHMENTS - selections.length;
   if (remaining > 0 && !isLowTrustQuarantined(run.issueSourceTrust)) {
     const taskAttachments = await input.db
@@ -916,11 +918,17 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
         issues,
         and(eq(issues.id, issueAttachments.issueId), eq(issues.companyId, issueAttachments.companyId)),
       )
+      .innerJoin(
+        assets,
+        and(eq(assets.id, issueAttachments.assetId), eq(assets.companyId, issueAttachments.companyId)),
+      )
       .where(
         and(
           eq(issueAttachments.companyId, input.binding.companyId),
           eq(issueAttachments.issueId, input.binding.issueId),
           isNull(issueAttachments.issueCommentId),
+          isNotNull(assets.createdByUserId),
+          isNull(assets.createdByAgentId),
           or(
             eq(issueAttachments.issueLevel, true),
             sql`strpos(coalesce(${issues.description}, ''), '/api/attachments/' || ${issueAttachments.id}::text || '/content') > 0`,
