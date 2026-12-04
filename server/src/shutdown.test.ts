@@ -816,6 +816,30 @@ describe("coordinateHeartbeatSchedulerShutdown", () => {
     }
   });
 
+  it("leaves the whole prepare budget for the snapshot when the scheduler hangs", async () => {
+    vi.useFakeTimers();
+    try {
+      // The quiesce and the snapshot used to draw on one deadline, so a hanging
+      // scheduler could spend all of it and leave the snapshot with none, which
+      // is the same lost-run outcome by another route. The coordinator must
+      // bound its own wait and hand preparation a full budget.
+      const prepareHotRestartShutdown = vi.fn(async () => ({ mode: "prepared" as const, skipDrain: false }));
+      const shutdown = coordinateHeartbeatSchedulerShutdown({
+        signal: "SIGTERM",
+        prepareHotRestartShutdown,
+        waitForHeartbeatSchedulerIdle: () => new Promise<void>(() => {}),
+      });
+
+      // Give up on the scheduler exactly at its own bound, not later.
+      await vi.advanceTimersByTimeAsync(SCHEDULER_IDLE_SHUTDOWN_TIMEOUT_MS);
+      await expect(shutdown).resolves.toMatchObject({ waitedForSchedulerIdle: false });
+      expect(prepareHotRestartShutdown).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("leaves no pending timer when the scheduler is already idle", async () => {
     vi.useFakeTimers();
     try {

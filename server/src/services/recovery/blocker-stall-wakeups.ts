@@ -62,8 +62,17 @@ const MAX_FAILED_STALL_DELIVERIES = 3;
  * A skipped wake is not a delivery, so it never ends the stall. When it did not
  * count against anything either, the stall was re-dispatched at the flat
  * refused-wake interval forever: one stall collected 76 skipped wakes.
+ *
+ * Only a skip that cannot clear on its own counts. A wake refused because the
+ * agent is paused or the budget is blocked is retried once that gate lifts, so
+ * charging it here would silence the stall permanently after a temporary pause.
  */
 const MAX_SKIPPED_STALL_DELIVERIES = 3;
+/**
+ * A skip with one of these reasons is not retried: the same gate will refuse
+ * the next wake too, so re-dispatching only repeats the refusal.
+ */
+const NON_RECOVERABLE_SKIP_REASONS = ["execution_reconciliation_required"] as const;
 /**
  * A run that timed out made no progress, exactly like a failed one. Counting
  * only `failed` left a stall whose runs always time out with a budget it could
@@ -347,10 +356,12 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         // (the keyed wake's run, or a resource-wait retry that keeps its context)
         // are retried after a doubling wait, and not after
         // MAX_FAILED_STALL_DELIVERIES. A wake the queue skipped spends
-        // MAX_SKIPPED_STALL_DELIVERIES, because a skip ends nothing.
+        // MAX_SKIPPED_STALL_DELIVERIES, because a skip ends nothing. Only a skip
+        // whose gate cannot clear counts; a pause or budget block is retried once
+        // it lifts.
         const [prior] = await db.select({
           delivered: sql<boolean>`coalesce(bool_or(${inArray(agentWakeupRequests.status, DELIVERED_OR_PENDING_WAKE_STATUSES)}), false)`,
-          skipped: sql<number>`count(*) filter (where ${agentWakeupRequests.status} = 'skipped')::int`,
+          skipped: sql<number>`count(*) filter (where ${agentWakeupRequests.status} = 'skipped' and ${inArray(agentWakeupRequests.reason, NON_RECOVERABLE_SKIP_REASONS)})::int`,
           lastRequestedAt: sql<string | null>`max(${agentWakeupRequests.requestedAt})`,
         }).from(agentWakeupRequests)
           .where(and(eq(agentWakeupRequests.companyId, stall.companyId),

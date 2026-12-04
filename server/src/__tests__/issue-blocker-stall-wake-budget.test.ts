@@ -136,4 +136,34 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(calls).toHaveLength(3);
     expect(muchLater.retryAt).toBeNull();
   });
+
+  it("still delivers a stall once a temporary pause or budget block clears", async () => {
+    const f = await fixture();
+    const { calls, enqueueWakeup } = wakeRecorder();
+    // A pause and a budget block are gates that lift. Counting them against the
+    // non-recoverable budget would silence the stall for good after a pause,
+    // even though nothing is wrong with the stall itself.
+    const skipAs = async (reason: string, minutesAgo: number) => {
+      const at = new Date(Date.now() - minutesAgo * 60_000);
+      await db.update(agentWakeupRequests)
+        .set({ status: "skipped", reason, requestedAt: at })
+        .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "queued")));
+      await db.update(agentWakeupRequests).set({ requestedAt: at })
+        .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "skipped")));
+    };
+    await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(1);
+    // Three temporary refusals, which is as many as the non-recoverable budget
+    // would allow before it stopped retrying.
+    for (const [index, reason] of ["agent.not_invokable", "budget.blocked", "agent.not_invokable"].entries()) {
+      await skipAs(reason, 11);
+      await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+      expect(calls).toHaveLength(index + 2);
+    }
+    // The gate clears: the stall is still retryable, so it is delivered again.
+    await skipAs("agent.not_invokable", 24 * 60);
+    const resumed = await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(5);
+    expect(resumed.retryAt).toBeNull();
+  });
 });

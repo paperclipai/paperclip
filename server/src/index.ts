@@ -2325,7 +2325,10 @@ async function startServerWithDatabaseTeardown(
         }
         : null,
       waitForHeartbeatSchedulerIdle: async () => {
-        await preDrain.run("scheduler_idle", waitForHeartbeatSchedulerIdle);
+        // Bounded by the coordinator itself, and deliberately outside the
+        // pre-drain budget: the snapshot below must still be written even when
+        // this wait gives up, so it must not be able to consume that budget.
+        await waitForHeartbeatSchedulerIdle();
       },
       log: logger,
     });
