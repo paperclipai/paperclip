@@ -3,7 +3,7 @@ import type { ReactElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it } from "vitest";
-import type { Issue } from "@paperclipai/shared";
+import type { Issue, IssueWorkProduct } from "@paperclipai/shared";
 import { IssueMonitorBanner, IssueMonitorComposerStrip } from "./IssueMonitorBanner";
 
 const mounted: Array<{ root: Root; container: HTMLDivElement }> = [];
@@ -25,10 +25,14 @@ function render(element: ReactElement): HTMLDivElement {
   return container;
 }
 
-function findCheckNowButton(container: HTMLElement): HTMLButtonElement | undefined {
+function findButton(container: HTMLElement, label: string): HTMLButtonElement | undefined {
   return Array.from(container.querySelectorAll("button")).find(
-    (button) => button.textContent?.trim() === "Check now",
+    (button) => button.textContent?.trim() === label,
   );
+}
+
+function findCheckNowButton(container: HTMLElement): HTMLButtonElement | undefined {
+  return findButton(container, "Check now");
 }
 
 function waitingIssue(scheduledRetryReason: string) {
@@ -44,7 +48,7 @@ function waitingIssue(scheduledRetryReason: string) {
   } as unknown as Issue;
 }
 
-function monitoredIssue() {
+function monitoredIssue(serviceName = "github_pr_checks") {
   return {
     id: "issue-2",
     status: "in_progress",
@@ -53,10 +57,23 @@ function monitoredIssue() {
         status: "scheduled",
         nextCheckAt: new Date(Date.now() + 3 * 60_000).toISOString(),
         attemptCount: 1,
-        serviceName: "github_pr_checks",
+        serviceName,
       },
     },
   } as unknown as Issue;
+}
+
+function pendingPullRequestWorkProduct(): IssueWorkProduct {
+  return {
+    id: "wp-pr-1",
+    type: "pull_request",
+    title: "PR #23763",
+    status: "open",
+    reviewState: "needs_board_review",
+    url: "https://github.com/paperclipai/paperclip/pull/23763",
+    isPrimary: true,
+    updatedAt: new Date().toISOString(),
+  } as unknown as IssueWorkProduct;
 }
 
 it("tells a user that a reply rechecks usage and keeps Check now vertically centered alongside the hint", () => {
@@ -128,4 +145,53 @@ it("omits the reply wake copy and centers Check now for a scheduled monitor", ()
   expect(banner!.classList.contains("sm:items-start")).toBe(false);
   expect(bannerButton).toBeDefined();
   expect(bannerButton!.parentElement?.parentElement).toBe(banner);
+});
+
+it("renders the relocated pullRequestReview and active-run strip hints inside the centered row", () => {
+  const workProducts = [pendingPullRequestWorkProduct()];
+
+  const reviewContainer = render(
+    <IssueMonitorComposerStrip
+      issue={monitoredIssue("github")}
+      workProducts={workProducts}
+      onCheckNow={() => {}}
+    />,
+  );
+  const reviewHint = Array.from(reviewContainer.querySelectorAll("p")).find((node) =>
+    node.textContent?.includes("Review on GitHub, then check status to have the agent verify the result."),
+  );
+  const checkStatusButton = findButton(reviewContainer, "Check status");
+  expect(reviewHint).toBeDefined();
+  expect(checkStatusButton).toBeDefined();
+  const reviewRow = checkStatusButton!.parentElement;
+  const reviewLeftColumn = reviewHint!.parentElement;
+  expect(reviewRow?.classList.contains("sm:flex-row")).toBe(true);
+  expect(reviewRow?.classList.contains("sm:items-center")).toBe(true);
+  expect(reviewLeftColumn?.parentElement).toBe(reviewRow);
+  expect(reviewLeftColumn?.contains(checkStatusButton!)).toBe(false);
+
+  const activeReviewContainer = render(
+    <IssueMonitorComposerStrip
+      issue={monitoredIssue("github")}
+      workProducts={workProducts}
+      hasActiveRun
+      onCheckNow={() => {}}
+    />,
+  );
+  expect(activeReviewContainer.textContent).toContain(
+    "Review on GitHub while the current run finishes saving its work.",
+  );
+  expect(findButton(activeReviewContainer, "Check status")).toBeUndefined();
+
+  const activeRunContainer = render(
+    <IssueMonitorComposerStrip
+      issue={monitoredIssue()}
+      hasActiveRun
+      onCheckNow={() => {}}
+    />,
+  );
+  expect(activeRunContainer.textContent).toContain(
+    "You can keep sending instructions while the agent waits.",
+  );
+  expect(findCheckNowButton(activeRunContainer)).toBeUndefined();
 });

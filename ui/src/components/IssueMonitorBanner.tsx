@@ -62,16 +62,12 @@ export interface MonitorSurfaceCopy {
   /** Muted detail line for the composer strip. */
   stripMeta: string[];
   /** Optional state-specific hint rendered beneath the strip metadata inside the left column. */
-  stripHint?: string | null;
+  stripHint?: string;
   /** `warning` (amber) once overdue, `info` (blue) while still on schedule. */
   tone: "info" | "warning";
   workspaceWait?: boolean;
   pullRequestReview?: boolean;
-  automaticChecksPaused?: boolean;
   checkUnavailable?: boolean;
-  executionWait?: boolean;
-  /** Waiting for AI account usage; a reply rechecks usage instead of starting work outright. */
-  usageWait?: boolean;
 }
 
 function capitalize(value: string): string {
@@ -104,7 +100,6 @@ export function buildMonitorSurfaceCopy(
       bannerMeta: [hint],
       stripMeta: [hint],
       tone: "info",
-      automaticChecksPaused: true,
       checkUnavailable: !canCheckNow,
     };
   }
@@ -147,7 +142,6 @@ export function buildMonitorSurfaceCopy(
         ? "Review on GitHub while the current run finishes saving its work."
         : "You can keep sending instructions while the agent waits.",
       tone: "info",
-      executionWait: true,
       checkUnavailable: true,
       pullRequestReview: awaitingPullRequestReview,
     };
@@ -171,7 +165,6 @@ export function buildMonitorSurfaceCopy(
       stripMeta: [`Usage recheck ${eta} · ${absolute}`, "Tasks with a selected account keep it while waiting."],
       stripHint: "Sending a reply checks usage again now. The agent starts as soon as usage is available.",
       tone: "info",
-      usageWait: true,
     };
   }
 
