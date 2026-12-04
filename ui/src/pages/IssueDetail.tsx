@@ -3461,10 +3461,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // chat history saved, so it opens like a cold one.
   const bootstrapCompanyId = companies.find((company) => company.issuePrefix === companyPrefix?.toUpperCase())?.id ?? selectedCompanyId;
   const coreIssueKey = issueId ? [...queryKeys.issues.detail(issueId), "core"] : null;
-  if (issueId && coreIssueKey && !conversation
+  if (issueId && coreIssueKey
     && (queryClient.getQueryData(coreIssueKey) === undefined || isRestoredSavedRead(queryClient, coreIssueKey))) {
     const restoredIssue = queryClient.getQueryData<Issue>(coreIssueKey);
-    startIssueChatBootstrap(queryClient, bootstrapCompanyId, issueId, [restoredIssue?.id, restoredIssue?.identifier]);
+    startIssueChatBootstrap(queryClient, bootstrapCompanyId, issueId, [
+      restoredIssue?.id ?? conversation?.issue?.id,
+      restoredIssue?.identifier ?? conversation?.issue?.identifier,
+    ]);
   }
   // The core issue keeps its own small, fast read so the header never waits
   // for the larger chat bootstrap; a preloaded task already has it cached.
