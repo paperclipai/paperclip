@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, decisionRetention, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, databaseStatementCount, decisionRetention, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
 import type { AttentionSourceKind } from "@paperclipai/shared";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { attentionService } from "../services/attention.js";
 import { decisionRetentionService } from "../services/decision-retention.js";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { issueService } from "../services/issues.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -41,6 +43,56 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const feed = await attentionService(db).list(companyId, { all: true, allowUnscopedAll: true, userId, excludeSources: ["approval", "join_request"] });
     return feed.items.some(item => item.sourceKind === sourceKind && item.subject.id === sourceId);
   }
+
+  it("syncs changed cards in bounded batches and preserves source identity and user retention choices", async () => {
+    const service = decisionRetentionService(db);
+    const activityAt = "2020-01-01T00:00:00.000Z";
+    const items = Array.from({ length: 501 }, () => ({
+      sourceKind: "review" as const, subject: { id: randomUUID() }, activityAt,
+    }));
+    const shared = { ...items[0]!, sourceKind: "blocker_attention" as const };
+    const sources = [...items, shared];
+    const initial = await service.syncItems(companyId, sources);
+    const archivedAt = new Date("2020-01-02T00:00:00.000Z");
+    await db.update(decisionRetention).set({ keep: true, archivedAt, archivedByType: "system", archiveVersion: 3 })
+      .where(eq(decisionRetention.id, initial.get(`review:${items[0]!.subject.id}`)!.id));
+    const [other] = await db.insert(companies).values({ name: "Other company", issuePrefix: `O${companyId.slice(0, 6)}` }).returning();
+    await service.syncItems(other!.id, [items[0]!]);
+    const nextActivityAt = "2020-01-03T00:00:00.000Z";
+    const changed = items.map(item => ({ ...item, activityAt: nextActivityAt }));
+    const before = databaseStatementCount();
+    const hints = new Set<string>();
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.attentionRetention, (event, values) => {
+      if (event === "settled") for (const value of values ?? []) hints.add(value);
+    });
+    let updated: Awaited<ReturnType<typeof service.syncItems>>;
+    try { updated = await service.syncItems(companyId, [...changed, changed[0]!, shared]); }
+    finally { unsubscribe(); }
+    const statements = databaseStatementCount() - before;
+    expect(statements).toBeLessThanOrEqual(8);
+    expect(hints).toEqual(new Set(changed.map(item => JSON.stringify({ companyId, sourceKind: item.sourceKind, sourceId: item.subject.id }))));
+    for (const item of changed) {
+      expect(updated.get(`review:${item.subject.id}`)).toMatchObject({ sourceActivityAt: new Date(nextActivityAt), version: 2 });
+    }
+    expect(updated.get(`review:${items[0]!.subject.id}`)).toMatchObject({ keep: true, archivedAt, archiveVersion: 3 });
+    expect(updated.get(`blocker_attention:${shared.subject.id}`)).toMatchObject({ sourceActivityAt: new Date(activityAt), version: 1 });
+    expect(await service.getState(other!.id, "review", items[0]!.subject.id)).toMatchObject({ sourceActivityAt: new Date(activityAt), version: 1 });
+    const steadyBefore = databaseStatementCount();
+    await service.syncItems(companyId, [...changed, shared]);
+    expect(databaseStatementCount() - steadyBefore).toBe(1);
+  });
+
+  it("increments each changed source once when two feeds synchronize the same activity", async () => {
+    const service = decisionRetentionService(db);
+    const items = Array.from({ length: 12 }, () => ({
+      sourceKind: "review" as const, subject: { id: randomUUID() }, activityAt: "2020-01-01T00:00:00.000Z",
+    }));
+    await service.syncItems(companyId, items);
+    const changed = items.map(item => ({ ...item, activityAt: "2020-01-02T00:00:00.000Z" }));
+    await Promise.all([service.syncItems(companyId, changed), service.syncItems(companyId, changed)]);
+    const saved = await service.syncItems(companyId, changed);
+    expect([...saved.values()].map(row => row.version)).toEqual(items.map(() => 2));
+  });
 
   it("cannot pre-archive an unseen agent recovery before ordinary retry exhaustion asks the board for help", async () => {
     const row = await issue();

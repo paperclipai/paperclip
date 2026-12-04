@@ -7,7 +7,7 @@ import { notifyRetentionWork } from "./retention-work-notifications.js";
 import { decisionArchiveDeliveryService, type ArchiveNotificationBatch } from "./decision-archive-delivery.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { createHash } from "node:crypto";
-import { and, eq, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -170,14 +170,24 @@ export function decisionRetentionService(
         rows = await select();
       }
       const byKey = new Map(rows.map(row => [sourceKey(row.sourceKind, row.sourceId), row]));
-      for (const item of unique) {
-        const key = itemSourceKey(item), row = byKey.get(key), activityAt = new Date(item.activityAt);
-        if (!row || row.sourceActivityAt.getTime() === activityAt.getTime()) continue;
-        await notifyRetentionWork(tx, item.sourceKind, { companyId, sourceId: item.subject.id });
-        const [updated] = await tx.update(decisionRetention).set({
-          sourceActivityAt: activityAt, version: sql`${decisionRetention.version} + 1`, updatedAt: new Date(),
-        }).where(and(eq(decisionRetention.id, row.id), ne(decisionRetention.sourceActivityAt, activityAt))).returning();
-        if (updated) byKey.set(key, updated);
+      const changed = unique.flatMap(item => {
+        const row = byKey.get(itemSourceKey(item));
+        const activityAt = new Date(item.activityAt);
+        return row && row.sourceActivityAt.getTime() !== activityAt.getTime() ? [{ item, row, activityAt }] : [];
+      });
+      for (let offset = 0; offset < changed.length; offset += 500) {
+        const batch = changed.slice(offset, offset + 500);
+        for (const { item } of batch) await notifyRetentionWork(tx, item.sourceKind, { companyId, sourceId: item.subject.id });
+        const activity = sql`(values ${sql.join(batch.map(({ row, activityAt }) =>
+          sql`(${row.id}::uuid, ${activityAt.toISOString()}::timestamptz)`), sql`, `)}) as activity(id, at)`;
+        const updated = await tx.update(decisionRetention).set({
+          sourceActivityAt: sql`activity.at`, version: sql`${decisionRetention.version} + 1`, updatedAt: new Date(),
+        }).from(activity).where(and(
+          eq(decisionRetention.companyId, companyId),
+          eq(decisionRetention.id, sql`activity.id`),
+          ne(decisionRetention.sourceActivityAt, sql`activity.at`),
+        )).returning(getTableColumns(decisionRetention));
+        for (const row of updated) byKey.set(sourceKey(row.sourceKind, row.sourceId), row);
       }
       return byKey;
     });

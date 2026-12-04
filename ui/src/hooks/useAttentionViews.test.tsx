@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AttentionItem } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
-import { useAttentionCloseActions, useClaimAttentionItem, type AttentionWithdrawAllResult } from "./useAttentionViews";
+import { useAttentionBadge, useAttentionCloseActions, useAttentionViewFeed, useClaimAttentionItem, type AttentionWithdrawAllResult } from "./useAttentionViews";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -14,11 +14,13 @@ const fixture = vi.hoisted(() => ({
   claim: vi.fn(),
   transfer: vi.fn(),
   pushToast: vi.fn(),
+  list: vi.fn(),
+  userId: "scott",
 }));
-vi.mock("@/api/attention", () => ({ attentionApi: { close: fixture.close, claim: fixture.claim, transfer: fixture.transfer } }));
+vi.mock("@/api/attention", () => ({ attentionApi: { close: fixture.close, claim: fixture.claim, transfer: fixture.transfer, list: fixture.list } }));
 vi.mock("@/api/inboxDismissals", () => ({ inboxDismissalsApi: { restore: vi.fn() } }));
 vi.mock("@/context/ToastContext", () => ({ useOptionalToastActions: () => ({ pushToast: fixture.pushToast }) }));
-vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => ({ userId: "scott" }) }));
+vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => ({ userId: fixture.userId }) }));
 
 const item = (id: string) => ({ id, sourceKind: "issue_thread_interaction", subject: { id, title: id }, dismissalKey: `attention:${id}` }) as unknown as AttentionItem;
 const alreadyClosed = Object.assign(new Error("Already answered"), {
@@ -38,6 +40,8 @@ function Harness() {
   return null;
 }
 beforeEach(async () => {
+  fixture.list.mockReset();
+  fixture.userId = "scott";
   fixture.close.mockReset();
   fixture.claim.mockReset();
   fixture.transfer.mockReset();
@@ -52,6 +56,51 @@ beforeEach(async () => {
 afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
+  client.clear();
+});
+
+describe("shared Decisions feed", () => {
+  function FeedHarness(bounds: { activitySince?: string; activityUntil?: string }) {
+    const feed = useAttentionViewFeed("company", "mine", bounds);
+    const badge = useAttentionBadge("company");
+    return <output>{JSON.stringify({ title: feed.data?.items[0]?.subject.title, count: badge.count })}</output>;
+  }
+
+  it("shares one feed request between the unfiltered page and its badge", async () => {
+    fixture.list.mockResolvedValue({ items: [item("All cards")], deskBadgeCount: 4 });
+    await act(async () => root.render(<QueryClientProvider client={client}><FeedHarness /></QueryClientProvider>));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(fixture.list).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(container.textContent!)).toEqual({ title: "All cards", count: 4 });
+  });
+
+  it.each([
+    { activitySince: "2020-01-01T00:00:00.000Z" },
+    { activityUntil: "2020-01-02T00:00:00.000Z" },
+    { activitySince: "2020-01-01T00:00:00.000Z", activityUntil: "2020-01-02T00:00:00.000Z" },
+  ])("keeps date-filtered cards separate from the complete badge feed: %j", async bounds => {
+    fixture.list.mockImplementation(async (_companyId, options) => ({
+      items: [item(options.activitySince || options.activityUntil ? "Recent cards" : "All cards")],
+      deskBadgeCount: options.activitySince || options.activityUntil ? 1 : 4,
+    }));
+    await act(async () => root.render(<QueryClientProvider client={client}><FeedHarness {...bounds} /></QueryClientProvider>));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(fixture.list).toHaveBeenCalledTimes(2);
+    expect(fixture.list).toHaveBeenCalledWith("company", expect.objectContaining(bounds));
+    expect(JSON.parse(container.textContent!)).toEqual({ title: "Recent cards", count: 4 });
+  });
+
+  it("does not reuse another person's cards or badge during an account switch", async () => {
+    fixture.list.mockResolvedValueOnce({ items: [item("Private card")], deskBadgeCount: 4 });
+    await act(async () => root.render(<QueryClientProvider client={client}><FeedHarness /></QueryClientProvider>));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(JSON.parse(container.textContent!)).toEqual({ title: "Private card", count: 4 });
+    fixture.list.mockReturnValue(new Promise(() => {}));
+    fixture.userId = "other-user";
+    await act(async () => root.render(<QueryClientProvider client={client}><FeedHarness /></QueryClientProvider>));
+    expect(fixture.list).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(container.textContent!)).toEqual({ count: 0 });
+  });
 });
 
 describe("useAttentionCloseActions (PAP-749 task 2c)", () => {

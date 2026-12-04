@@ -15,6 +15,8 @@ import { queryKeys } from "@/lib/queryKeys";
 interface AttentionViewFeedOptions {
   enabled?: boolean;
   refetchInterval?: number;
+  activitySince?: string;
+  activityUntil?: string;
 }
 
 /**
@@ -28,9 +30,11 @@ export function useAttentionViewFeed(
   options: AttentionViewFeedOptions = {},
 ) {
   const { userId } = useCoordinatorWorkspaceEnabled();
+  const key = coordinatorAttentionQueryKey(companyId ?? "", userId, view);
+  const { activitySince, activityUntil } = options;
   return useQuery({
-    queryKey: coordinatorAttentionQueryKey(companyId ?? "", userId, view),
-    queryFn: () => attentionApi.list(companyId!, { all: true, view }),
+    queryKey: activitySince || activityUntil ? [...key, "activity", activitySince ?? null, activityUntil ?? null] : key,
+    queryFn: () => attentionApi.list(companyId!, { all: true, view, activitySince, activityUntil }),
     enabled: !!companyId && !!userId && (options.enabled ?? true),
     refetchOnWindowFocus: true,
     refetchInterval: options.refetchInterval,

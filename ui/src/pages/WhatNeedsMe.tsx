@@ -6,12 +6,11 @@ import { CheckCircle2, History, Inbox } from "lucide-react";
 import type { Agent, AttentionItem, AttentionPersonalView, AttentionSubject } from "@paperclipai/shared";
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { accessApi } from "../api/access";
-import { attentionApi } from "../api/attention";
 import { agentsApi } from "../api/agents";
 import { decisionsApi } from "../api/decisions";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
-import { useAttentionBadge, useAttentionCloseActions, useAttentionEveryoneView, useClaimAttentionItem, useDismissAttentionReceipt } from "../hooks/useAttentionViews";
+import { useAttentionBadge, useAttentionCloseActions, useAttentionEveryoneView, useAttentionViewFeed, useClaimAttentionItem, useDismissAttentionReceipt } from "../hooks/useAttentionViews";
 import { ATTENTION_VIEW_PARAM, parseAttentionView } from "../lib/attention-views";
 import { buildCompanyUserLabelMap } from "../lib/company-members";
 import { AttentionReceiptList, AttentionUnassignedBanner, AttentionViewSwitch } from "../components/AttentionViews";
@@ -180,26 +179,7 @@ function ClassicWhatNeedsMe() {
     setCollapsedGroupKeys(loadCollapsedAttentionGroupKeys(selectedCompanyId));
   }, [selectedCompanyId]);
 
-  const feedQuery = useQuery({
-    // Distinct from the sidebar badge's `queryKeys.attention` so dismissed rows
-    // (needed for the curtains) never inflate the badge count. Invalidating the
-    // `["attention", companyId]` prefix still cascades to this query.
-    queryKey: [
-      ...queryKeys.attention(selectedCompanyId!),
-      currentUserId,
-      view,
-      "classic",
-      activityBounds.activitySince ?? null,
-      activityBounds.activityUntil ?? null,
-    ],
-    queryFn: () => attentionApi.list(selectedCompanyId!, {
-      all: true,
-      view,
-      ...activityBounds,
-    }),
-    enabled: !!selectedCompanyId && !!currentUserId,
-    refetchOnWindowFocus: true,
-  });
+  const feedQuery = useAttentionViewFeed(selectedCompanyId, view, activityBounds);
   const { data: feed, isLoading } = feedQuery;
   const feedView = useQueryView(feedQuery);
 
