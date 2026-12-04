@@ -66,6 +66,22 @@ export function formatTaskChatCommentTimestamp(
   return formatTaskChatTimestamp(comment.createdAt);
 }
 
+/**
+ * Only `/new` boundary comments (stamped with generation >= 1 on normal
+ * comments) mark a new conversation session. Fast-response acknowledgements
+ * also record `conversationSessionGeneration` (including `0`) to track which
+ * session they belong to, and must render as ordinary fast-response bubbles.
+ */
+export function isConversationSessionStartComment(
+  comment: Pick<IssueChatComment, "conversationSessionGeneration" | "origin">,
+): boolean {
+  return (
+    comment.origin !== "fast_response" &&
+    typeof comment.conversationSessionGeneration === "number" &&
+    comment.conversationSessionGeneration > 0
+  );
+}
+
 export function commentsToTaskChatItems(
   comments: IssueChatComment[],
   ctx: TaskChatAdapterContext = {},
@@ -73,7 +89,7 @@ export function commentsToTaskChatItems(
   const items: TaskChatItem[] = [];
   for (const comment of comments) {
     if (comment.deletedAt) continue;
-    if (comment.conversationSessionGeneration != null) {
+    if (isConversationSessionStartComment(comment)) {
       items.push({ id: comment.id, kind: "marker", variant: "session_start", label: "New session",
         detail: "Earlier messages and files are still available.", createdAtIso: new Date(comment.createdAt).toISOString() });
       continue;
