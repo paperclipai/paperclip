@@ -401,6 +401,39 @@ describe("Codex security configuration", () => {
     expect(outside).not.toContain('"/var/lib/codex-home"=');
   });
 
+  it("runs sandboxed commands in a non-login shell so the configured PATH stays first", () => {
+    const loginShellSetting = (source: NodeJS.ProcessEnv) => {
+      const args = createIsolatedCodexAppServerArgs(source);
+      const index = args.indexOf("allow_login_shell=false");
+      return index > 0 && args[index - 1] === "-c";
+    };
+    const onPlatform = <T>(platform: NodeJS.Platform, run: () => T): T => {
+      const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+      Object.defineProperty(process, "platform", { ...original, value: platform });
+      try { return run(); } finally { Object.defineProperty(process, "platform", original); }
+    };
+    const isolated = { HOME: "/host/home", CODEX_HOME: "/host/codex", PATH: "/usr/bin" };
+    expect(onPlatform("darwin", () => loginShellSetting(isolated))).toBe(true);
+    expect(onPlatform("darwin", () => loginShellSetting({ HOME: "/users/executor", CODEX_HOME: "/users/executor/.codex", PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" }))).toBe(false);
+    expect(onPlatform("darwin", () => loginShellSetting({ ...isolated, PAPERCLIP_RUNNER_EXTERNAL_SANDBOX: "1" }))).toBe(false);
+    expect(onPlatform("linux", () => loginShellSetting(isolated))).toBe(false);
+    expect(onPlatform("win32", () => loginShellSetting(isolated))).toBe(false);
+  });
+
+  it("the pinned Codex binary knows the non-login shell setting", () => {
+    const codexHome = mkdtempSync(join(tmpdir(), "paperclip-login-shell-codex-home-"));
+    const run = (setting: string) => execFileSync(resolvePinnedCodexCommand(), ["-c", setting, "features", "list"], {
+      env: { PATH: process.env.PATH, HOME: codexHome, CODEX_HOME: codexHome },
+      encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      expect(() => run("allow_login_shell=false")).not.toThrow();
+      expect(() => run('allow_login_shell="no"')).toThrow(/allow_login_shell/);
+    } finally {
+      rmSync(codexHome, { recursive: true, force: true });
+    }
+  });
+
   it("N-12: the pinned Codex binary keeps built-in image generation enabled under the isolated launch", () => {
     const codexHome = mkdtempSync(join(tmpdir(), "paperclip-n12-codex-home-"));
     try {
