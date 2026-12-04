@@ -14,7 +14,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 
 import type { Db } from "@paperclipai/db";
 import {
@@ -36,6 +36,7 @@ import { getStorageService } from "../../storage/index.js";
 import type { StorageService } from "../../storage/types.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { issueService } from "../issues.js";
+import { isLowTrustQuarantined } from "../source-trust.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 
 export type RemoteWorkspaceFileReader = (input: Pick<NativeRunnerFileHandoffInput, "contentRef" | "byteSize" | "sha256">) => Promise<Buffer>;
@@ -90,6 +91,8 @@ export interface NativeRunnerStagedAttachment {
   readonly workspaceRelativePath: string | null;
   readonly runnerLocalPath?: string;
   readonly unavailableReason: string | null;
+  /** Attached to the task itself rather than to a wake comment. */
+  readonly taskDescription?: true;
 }
 
 export interface NativeRunnerAttachmentStage {
@@ -104,7 +107,8 @@ export type NativeRunnerAttachmentStager = (input: { body: Buffer; contentType?:
 
 export type NativeRunnerAttachmentSource = {
   attachmentId: string;
-  sourceCommentId: string;
+  /** Null only for a wake-staged attachment on the task description. */
+  sourceCommentId: string | null;
   kind: "wake" | "history";
   contentType: string;
   byteSize: number;
@@ -483,6 +487,10 @@ function wakeAttachmentSelections(value: unknown): Array<{
   return selected;
 }
 
+function taskDescriptionMarker(row: { issueCommentId: string | null }) {
+  return row.issueCommentId === null ? { taskDescription: true as const } : {};
+}
+
 async function ensurePrivateStagingDirectory(
   workspaceRoot: string,
   processDirectoryName: string,
@@ -835,6 +843,7 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
       contextSnapshot: heartbeatRuns.contextSnapshot,
       agentStatus: agents.status,
       assigneeAgentId: issues.assigneeAgentId,
+      issueSourceTrust: issues.sourceTrust,
     })
     .from(heartbeatRuns)
     .innerJoin(
@@ -887,9 +896,31 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   if (run.assigneeAgentId !== input.binding.agentId && !nativeReview) {
     throw new Error("paperclip_runner_attachment_staging_not_authorized");
   }
-  const selections = wakeAttachmentSelections(run.contextSnapshot);
+  const selections: Array<{ readonly id: string; readonly commentId: string | null }> =
+    wakeAttachmentSelections(run.contextSnapshot);
   if (selections.length > MAX_NATIVE_STAGED_ATTACHMENTS) {
     throw new Error("paperclip_runner_attachment_staging_count_denied");
+  }
+  // Files attached to the task itself (usually description screenshots) are
+  // part of every turn's assignment, but no wake comment carries them. Stage
+  // them after the current wake's files, within the same per-run limit.
+  const remaining = MAX_NATIVE_STAGED_ATTACHMENTS - selections.length;
+  if (remaining > 0 && !isLowTrustQuarantined(run.issueSourceTrust)) {
+    const taskAttachments = await input.db
+      .select({ id: issueAttachments.id })
+      .from(issueAttachments)
+      .where(
+        and(
+          eq(issueAttachments.companyId, input.binding.companyId),
+          eq(issueAttachments.issueId, input.binding.issueId),
+          isNull(issueAttachments.issueCommentId),
+        ),
+      )
+      .orderBy(asc(issueAttachments.createdAt), asc(issueAttachments.id))
+      .limit(remaining);
+    for (const attachment of taskAttachments) {
+      selections.push({ id: attachment.id, commentId: null });
+    }
   }
   return selections;
 }
@@ -1013,6 +1044,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
           byteSize: row?.byteSize ?? 0,
           workspaceRelativePath: null,
           unavailableReason: "remote_workspace_staging_unsupported",
+          ...taskDescriptionMarker({ issueCommentId: selection.commentId }),
         };
       }),
       cleanup: async () => undefined,
@@ -1036,6 +1068,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
           byteSize: 0,
           workspaceRelativePath: null,
           unavailableReason: "attachment_binding_unavailable",
+          ...taskDescriptionMarker({ issueCommentId: selection.commentId }),
         });
         continue;
       }
@@ -1053,6 +1086,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
             id: row.id, filename: row.filename?.trim() || "attachment",
             contentType: row.contentType, byteSize: row.byteSize,
             workspaceRelativePath: null, runnerLocalPath, unavailableReason: null,
+            ...taskDescriptionMarker(row),
           });
           continue;
         }
@@ -1075,6 +1109,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
           byteSize: row.byteSize,
           workspaceRelativePath: written.relativePath,
           unavailableReason: null,
+          ...taskDescriptionMarker(row),
         });
       } catch {
         staged.push({
@@ -1084,6 +1119,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
           byteSize: row.byteSize,
           workspaceRelativePath: null,
           unavailableReason: "attachment_staging_failed",
+          ...taskDescriptionMarker(row),
         });
       }
     }
@@ -1130,6 +1166,7 @@ export function renderNativeRunnerStagedAttachmentPrompt(
         workspaceRelativePath: attachment.workspaceRelativePath,
         runnerLocalPath: attachment.runnerLocalPath,
         unavailableReason: attachment.unavailableReason,
+        taskDescription: attachment.taskDescription,
       })}`,
     );
   }
