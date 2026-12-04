@@ -288,5 +288,81 @@ describe("LinkedIn REST connector", () => {
       details: { code: "linkedin_output_limit" },
     });
     expect(oversizeCancel).toHaveBeenCalledTimes(1);
+
+    // 6. POST and DELETE returning 408 -> 502 linkedin_outcome_unknown, 1 write attempt each
+    let post408Attempts = 0;
+    const requestPost408 = vi.fn(async (url: string) => {
+      if (url.endsWith("/v2/userinfo")) return jsonResponse({ sub: "member42", name: "Alex" });
+      post408Attempts++;
+      return new Response("Request Timeout", { status: 408 });
+    });
+    await expect(
+      linkedInClient({ Authorization: "Bearer tok-408" }, requestPost408).invoke("linkedin_create_post", {
+        text: "Hello",
+      }),
+    ).rejects.toMatchObject({
+      status: 502,
+      details: { code: "linkedin_outcome_unknown" },
+      message: expect.stringMatching(/inspect LinkedIn before retrying/),
+    });
+    expect(post408Attempts).toBe(1);
+
+    let delete408Attempts = 0;
+    const requestDel408 = vi.fn(async () => {
+      delete408Attempts++;
+      return new Response("Request Timeout", { status: 408 });
+    });
+    await expect(
+      linkedInClient({ Authorization: "Bearer tok-del408" }, requestDel408).invoke("linkedin_delete_post", {
+        postUrn: "urn:li:share:12345",
+      }),
+    ).rejects.toMatchObject({
+      status: 502,
+      details: { code: "linkedin_outcome_unknown" },
+      message: expect.stringMatching(/inspect LinkedIn before retrying/),
+    });
+    expect(delete408Attempts).toBe(1);
+
+    // 7. Successful 2xx write with unparseable JSON body -> 502 linkedin_outcome_unknown (reads still fail as linkedin_invalid_response)
+    let postBadJsonAttempts = 0;
+    const requestPostBadJson = vi.fn(async (url: string) => {
+      if (url.endsWith("/v2/userinfo")) return jsonResponse({ sub: "member42", name: "Alex" });
+      postBadJsonAttempts++;
+      return new Response("not-valid-json", { status: 201, headers: { "Content-Type": "application/json" } });
+    });
+    await expect(
+      linkedInClient({ Authorization: "Bearer tok-badjson" }, requestPostBadJson).invoke("linkedin_create_post", {
+        text: "Hello",
+      }),
+    ).rejects.toMatchObject({
+      status: 502,
+      details: { code: "linkedin_outcome_unknown" },
+      message: expect.stringMatching(/inspect LinkedIn before retrying/i),
+    });
+    expect(postBadJsonAttempts).toBe(1);
+
+    let deleteBadJsonAttempts = 0;
+    const requestDelBadJson = vi.fn(async () => {
+      deleteBadJsonAttempts++;
+      return new Response("not-valid-json", { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    await expect(
+      linkedInClient({ Authorization: "Bearer tok-delbadjson" }, requestDelBadJson).invoke("linkedin_delete_post", {
+        postUrn: "urn:li:share:12345",
+      }),
+    ).rejects.toMatchObject({
+      status: 502,
+      details: { code: "linkedin_outcome_unknown" },
+      message: expect.stringMatching(/inspect LinkedIn before retrying/i),
+    });
+    expect(deleteBadJsonAttempts).toBe(1);
+
+    const requestReadBadJson = vi.fn(async () => new Response("not-valid-json", { status: 200 }));
+    await expect(
+      linkedInClient({ Authorization: "Bearer tok-readbadjson" }, requestReadBadJson).probe(),
+    ).rejects.toMatchObject({
+      status: 502,
+      details: { code: "linkedin_invalid_response" },
+    });
   });
 });

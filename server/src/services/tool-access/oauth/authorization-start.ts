@@ -1,6 +1,6 @@
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import { vercelConnectHttpError, vercelCredentialFor, vercelConnectResourcesFor } from "../vercel-credentials.js";
-import { credentialScope, managedConnectorProfile } from "./client-settings.js";
+import { credentialScope, managedConnectorIssuer, managedConnectorProfile } from "./client-settings.js";
 import { assertOAuthClientBindingUnchanged, createOAuthClientRegistration } from "./client-registration.js";
 import type { ActorInfo } from "../types.js";
 import { createOAuthEndpointPolicy } from "./endpoint-policy.js";
@@ -469,14 +469,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
         authorizationUrl: session.authorizationUrl,
         expiresAt: expiresAt.toISOString(),
         ...(session.handoff ? { handoff: session.handoff } : {}),
-        issuer:
-          managedProfile.provider === "github"
-            ? "https://github.com"
-            : managedProfile.provider === "asana"
-              ? "https://app.asana.com"
-              : managedProfile.provider === "linkedin"
-                ? "https://www.linkedin.com/oauth"
-                : "https://accounts.google.com",
+        issuer: managedConnectorIssuer(managedProfile.provider),
         resource: galleryMethod.defaults?.serverUrl ?? null,
         registrationSource: null,
       };

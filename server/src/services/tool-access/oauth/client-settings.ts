@@ -206,9 +206,22 @@ export function managedConnectorConsentSubject(
   return typeof consentSubject === "string" && consentSubject ? consentSubject : managedConnectorSubject(grant, oauth);
 }
 
+export type ManagedConnectorProvider = "google" | "github" | "asana" | "linkedin";
+
+const MANAGED_CONNECTOR_ISSUERS: Record<ManagedConnectorProvider, string> = {
+  google: "https://accounts.google.com",
+  github: "https://github.com",
+  asana: "https://app.asana.com",
+  linkedin: "https://www.linkedin.com/oauth",
+};
+
+export function managedConnectorIssuer(provider: ManagedConnectorProvider): string {
+  return MANAGED_CONNECTOR_ISSUERS[provider];
+}
+
 export function managedConnectorProfile(value: string | undefined): {
   id: ManagedConnectorProfileId;
-  provider: "google" | "github" | "asana" | "linkedin";
+  provider: ManagedConnectorProvider;
   scopes: readonly string[];
 } | null {
   if (value && isAsanaConnectorProfileId(value)) {
