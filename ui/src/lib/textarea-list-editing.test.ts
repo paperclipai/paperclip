@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import {
   applyTextareaListKeyDown,
   isTextareaSelectionInList,
@@ -77,14 +78,14 @@ describe("textarea list editing", () => {
     });
 
     const dedentedOrdered = applyTextareaListKeyDown(
-      { value: "1. one\n2. two\n  1. child\n  2. ", selectionStart: 30, selectionEnd: 30 },
+      { value: "1. one\n2. two\n   1. child\n   2. ", selectionStart: 32, selectionEnd: 32 },
       keyEvent("Enter", { shiftKey: true }),
       { submitKey: "enter" },
     );
     expect(dedentedOrdered).toEqual({
-      value: "1. one\n2. two\n  1. child\n3. ",
-      selectionStart: 28,
-      selectionEnd: 28,
+      value: "1. one\n2. two\n   1. child\n3. ",
+      selectionStart: 29,
+      selectionEnd: 29,
     });
   });
 
@@ -142,17 +143,30 @@ describe("textarea list editing", () => {
       selectionEnd: 9,
     });
 
-    // Multi-line Tab indent and Shift+Tab dedent
+    // Multi-line Tab indent under an ordered parent uses the parent's content column (3 spaces)
+    // and resets nested numbering to `1.` so CommonMark parses it as a nested list.
     const multiIndent = applyTextareaListKeyDown(
       { value: "1. one\n2. two\n3. three", selectionStart: 9, selectionEnd: 20 },
       keyEvent("Tab"),
       { submitKey: "enter" },
     );
     expect(multiIndent).toEqual({
-      value: "1. one\n  2. two\n  3. three",
-      selectionStart: 11,
-      selectionEnd: 24,
+      value: "1. one\n   1. two\n   2. three",
+      selectionStart: 12,
+      selectionEnd: 26,
     });
+
+    // Confirm CommonMark actually parses the indented ordered items as a nested list.
+    const ast = fromMarkdown(multiIndent!.value);
+    expect(ast.children).toHaveLength(1);
+    const outerList = ast.children[0]!;
+    expect(outerList.type).toBe("list");
+    if (outerList.type === "list") {
+      expect(outerList.ordered).toBe(true);
+      expect(outerList.children).toHaveLength(1);
+      const firstItem = outerList.children[0]!;
+      expect(firstItem.children.some((child) => child.type === "list")).toBe(true);
+    }
 
     const multiDedent = applyTextareaListKeyDown(
       multiIndent!,
@@ -164,6 +178,120 @@ describe("textarea list editing", () => {
       selectionStart: 9,
       selectionEnd: 20,
     });
+
+    // Multi-digit ordered markers (e.g. "10. ") indent children to 4 spaces and reset to "1. ".
+    const twoDigit = applyTextareaListKeyDown(
+      { value: "10. ten\n11. eleven", selectionStart: 12, selectionEnd: 12 },
+      keyEvent("Tab"),
+      { submitKey: "enter" },
+    );
+    expect(twoDigit).toEqual({
+      value: "10. ten\n    1. eleven",
+      selectionStart: 15,
+      selectionEnd: 15,
+    });
+    const twoDigitAst = fromMarkdown(twoDigit!.value);
+    expect(twoDigitAst.children).toHaveLength(1);
+    if (twoDigitAst.children[0]?.type === "list") {
+      expect(twoDigitAst.children[0].children).toHaveLength(1);
+      expect(twoDigitAst.children[0].children[0]!.children.some((c) => c.type === "list")).toBe(true);
+    }
+
+    // Shift+Tab on the nested item restores sequential numbering under "10. ten".
+    const twoDigitDedent = applyTextareaListKeyDown(
+      twoDigit!,
+      keyEvent("Tab", { shiftKey: true }),
+      { submitKey: "enter" },
+    );
+    expect(twoDigitDedent).toEqual({
+      value: "10. ten\n11. eleven",
+      selectionStart: 12,
+      selectionEnd: 12,
+    });
+  });
+
+  it("moves descendant list lines along with their parent on Tab and Shift+Tab without double-moving selected children", () => {
+    // Tab on "parent" also indents its child so child remains nested under parent.
+    const indentParentOnly = applyTextareaListKeyDown(
+      { value: "- root\n- parent\n  - child", selectionStart: 10, selectionEnd: 10 },
+      keyEvent("Tab"),
+      { submitKey: "enter" },
+    );
+    expect(indentParentOnly).toEqual({
+      value: "- root\n  - parent\n    - child",
+      selectionStart: 12,
+      selectionEnd: 12,
+    });
+
+    // Selecting both "parent" and "child" moves each once (no double indent on child).
+    const indentParentAndChild = applyTextareaListKeyDown(
+      { value: "- root\n- parent\n  - child", selectionStart: 9, selectionEnd: 25 },
+      keyEvent("Tab"),
+      { submitKey: "enter" },
+    );
+    expect(indentParentAndChild).toEqual({
+      value: "- root\n  - parent\n    - child",
+      selectionStart: 11,
+      selectionEnd: 29,
+    });
+
+    // Shift+Tab on "parent" brings its child back left by one level too.
+    const dedentParentOnly = applyTextareaListKeyDown(
+      indentParentOnly!,
+      keyEvent("Tab", { shiftKey: true }),
+      { submitKey: "enter" },
+    );
+    expect(dedentParentOnly).toEqual({
+      value: "- root\n- parent\n  - child",
+      selectionStart: 10,
+      selectionEnd: 10,
+    });
+  });
+
+  it("skips list shortcuts inside fenced and indented code blocks", () => {
+    const fencedYaml = "```yaml\n- flag\n```";
+    expect(isTextareaSelectionInList(fencedYaml, 14, 14)).toBe(false);
+    expect(
+      applyTextareaListKeyDown(
+        { value: fencedYaml, selectionStart: 14, selectionEnd: 14 },
+        keyEvent("Enter", { shiftKey: true }),
+        { submitKey: "enter" },
+      ),
+    ).toBeNull();
+    expect(
+      applyTextareaListKeyDown(
+        { value: fencedYaml, selectionStart: 10, selectionEnd: 10 },
+        keyEvent("Tab", { shiftKey: true }),
+        { submitKey: "enter" },
+      ),
+    ).toBeNull();
+    expect(
+      applyTextareaListKeyDown(
+        { value: fencedYaml, selectionStart: 10, selectionEnd: 10 },
+        keyEvent("Backspace"),
+        { submitKey: "enter" },
+      ),
+    ).toBeNull();
+
+    const tildeFence = "~~~\n1. code\n~~~";
+    expect(isTextareaSelectionInList(tildeFence, 11, 11)).toBe(false);
+    expect(
+      applyTextareaListKeyDown(
+        { value: tildeFence, selectionStart: 11, selectionEnd: 11 },
+        keyEvent("Enter", { shiftKey: true }),
+        { submitKey: "enter" },
+      ),
+    ).toBeNull();
+
+    const indentedCode = "Example:\n\n    - not a list";
+    expect(isTextareaSelectionInList(indentedCode, indentedCode.length, indentedCode.length)).toBe(false);
+    expect(
+      applyTextareaListKeyDown(
+        { value: indentedCode, selectionStart: indentedCode.length, selectionEnd: indentedCode.length },
+        keyEvent("Enter", { shiftKey: true }),
+        { submitKey: "enter" },
+      ),
+    ).toBeNull();
   });
 
   it("removes or dedents list markers cleanly on Backspace right after the marker", () => {

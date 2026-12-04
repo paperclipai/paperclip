@@ -19,39 +19,66 @@ export interface TextareaListOptions {
   singleLine?: boolean;
 }
 
-interface ParsedUnorderedListLine {
-  kind: "unordered";
+interface ParsedListLineBase {
   indent: string;
-  marker: string;
-  checkbox: string | null;
-  space: string;
+  indentWidth: number;
+  /** Width of the CommonMark list marker + following space (content column offset from indent). */
+  markerWidth: number;
+  /** Column where list item content begins (`indentWidth + markerWidth`). */
+  contentIndentWidth: number;
   prefixLength: number;
   content: string;
 }
 
-interface ParsedOrderedListLine {
+interface ParsedUnorderedListLine extends ParsedListLineBase {
+  kind: "unordered";
+  marker: string;
+  checkbox: string | null;
+  space: string;
+}
+
+interface ParsedOrderedListLine extends ParsedListLineBase {
   kind: "ordered";
-  indent: string;
   number: number;
   space: string;
-  prefixLength: number;
-  content: string;
 }
 
 type ParsedListLine = ParsedUnorderedListLine | ParsedOrderedListLine;
 
 const UNORDERED_LIST_LINE_RE = /^([ \t]*)([-*+])([ \t]+\[[ xX]\])?([ \t]+)(.*)$/;
 const ORDERED_LIST_LINE_RE = /^([ \t]*)(\d+)\.([ \t]+)(.*)$/;
+const FENCE_OPEN_RE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
 const INDENT_STEP = "  ";
+const TAB_WIDTH = 4;
+
+function measureIndentWidth(indent: string): number {
+  let width = 0;
+  for (const ch of indent) {
+    if (ch === "\t") {
+      width += TAB_WIDTH - (width % TAB_WIDTH);
+    } else {
+      width += 1;
+    }
+  }
+  return width;
+}
 
 function parseListLine(line: string): ParsedListLine | null {
   const unordered = UNORDERED_LIST_LINE_RE.exec(line);
   if (unordered) {
     const [, indent, marker, checkbox, space, content] = unordered;
+    const indentWidth = measureIndentWidth(indent);
+    const spaceAfterMarker = checkbox
+      ? (checkbox.match(/^[ \t]+/)?.[0] ?? " ")
+      : space;
+    const markerWidth = marker.length + measureIndentWidth(spaceAfterMarker);
     const prefixLength = indent.length + marker.length + (checkbox?.length ?? 0) + space.length;
     return {
       kind: "unordered",
       indent,
+      indentWidth,
+      markerWidth,
+      contentIndentWidth: indentWidth + markerWidth,
       marker,
       checkbox: checkbox ?? null,
       space,
@@ -63,10 +90,15 @@ function parseListLine(line: string): ParsedListLine | null {
   const ordered = ORDERED_LIST_LINE_RE.exec(line);
   if (ordered) {
     const [, indent, numberText, space, content] = ordered;
+    const indentWidth = measureIndentWidth(indent);
+    const markerWidth = numberText.length + 1 + measureIndentWidth(space);
     const prefixLength = indent.length + numberText.length + 1 + space.length;
     return {
       kind: "ordered",
       indent,
+      indentWidth,
+      markerWidth,
+      contentIndentWidth: indentWidth + markerWidth,
       number: Number.parseInt(numberText, 10),
       space,
       prefixLength,
@@ -122,31 +154,236 @@ function getSelectedLineRange(
   return { startLine, endLine };
 }
 
-function removeOneIndentLevel(indent: string): { nextIndent: string; removed: number } {
-  if (indent.startsWith("\t")) {
-    return { nextIndent: indent.slice(1), removed: 1 };
+/**
+ * Identify lines that belong to fenced code blocks (``` / ~~~) or CommonMark
+ * indented code blocks (4+ columns beyond the active list content column).
+ */
+function getCodeBlockLineFlags(spans: readonly LineSpan[]): boolean[] {
+  const flags = new Array<boolean>(spans.length).fill(false);
+  let openFence: { char: "`" | "~"; length: number } | null = null;
+  const listContentColumns: number[] = [];
+  let prevWasBlankOrStart = true;
+  let prevWasIndentedCode = false;
+
+  for (let i = 0; i < spans.length; i += 1) {
+    const line = spans[i]!.text;
+
+    if (openFence) {
+      flags[i] = true;
+      const trimmed = line.replace(/^[ \t]*/, "");
+      const closeRe = new RegExp(`^${openFence.char}{${openFence.length},}[ \\t]*$`);
+      if (closeRe.test(trimmed)) {
+        openFence = null;
+        prevWasBlankOrStart = false;
+        prevWasIndentedCode = false;
+      }
+      continue;
+    }
+
+    if (line.trim() === "") {
+      prevWasBlankOrStart = true;
+      prevWasIndentedCode = false;
+      continue;
+    }
+
+    const leadingWs = line.match(/^[ \t]*/)?.[0] ?? "";
+    const indentWidth = measureIndentWidth(leadingWs);
+
+    while (
+      listContentColumns.length > 0 &&
+      listContentColumns[listContentColumns.length - 1]! > indentWidth
+    ) {
+      listContentColumns.pop();
+    }
+
+    const activeListBaseCol = listContentColumns[listContentColumns.length - 1] ?? 0;
+    const isIndentedCodeCandidate =
+      indentWidth >= activeListBaseCol + TAB_WIDTH &&
+      (prevWasBlankOrStart || prevWasIndentedCode);
+
+    if (isIndentedCodeCandidate) {
+      flags[i] = true;
+      prevWasBlankOrStart = false;
+      prevWasIndentedCode = true;
+      continue;
+    }
+
+    const fenceMatch = FENCE_OPEN_RE.exec(line);
+    if (fenceMatch) {
+      const [, fenceIndent, fenceMarker, info] = fenceMatch;
+      const fenceIndentWidth = measureIndentWidth(fenceIndent);
+      const fenceChar = fenceMarker[0] as "`" | "~";
+      const validBacktickInfo = fenceChar !== "`" || !info.includes("`");
+      if (fenceIndentWidth < activeListBaseCol + TAB_WIDTH && validBacktickInfo) {
+        flags[i] = true;
+        openFence = { char: fenceChar, length: fenceMarker.length };
+        prevWasBlankOrStart = false;
+        prevWasIndentedCode = false;
+        continue;
+      }
+    }
+
+    const parsed = parseListLine(line);
+    if (parsed) {
+      if (parsed.indentWidth >= activeListBaseCol + TAB_WIDTH) {
+        flags[i] = true;
+        prevWasBlankOrStart = false;
+        prevWasIndentedCode = true;
+        continue;
+      }
+      listContentColumns.push(parsed.contentIndentWidth);
+    } else if (indentWidth < activeListBaseCol) {
+      listContentColumns.length = 0;
+    }
+
+    prevWasBlankOrStart = false;
+    prevWasIndentedCode = false;
   }
-  if (indent.startsWith(INDENT_STEP)) {
-    return { nextIndent: indent.slice(INDENT_STEP.length), removed: INDENT_STEP.length };
-  }
-  if (indent.startsWith(" ")) {
-    return { nextIndent: indent.slice(1), removed: 1 };
-  }
-  return { nextIndent: indent, removed: 0 };
+
+  return flags;
 }
 
-/** Find the next sequential number for an ordered list item at `indent` above `lineIndex`. */
-function findNextOrderedNumberAtIndent(
-  lines: readonly string[],
+function parseNonCodeListLine(
+  spans: readonly LineSpan[],
+  codeFlags: readonly boolean[],
   lineIndex: number,
+): ParsedListLine | null {
+  if (lineIndex < 0 || lineIndex >= spans.length) return null;
+  if (codeFlags[lineIndex]) return null;
+  return parseListLine(spans[lineIndex]!.text);
+}
+
+/**
+ * Find the nearest preceding sibling list item at `targetIndentWidth` that a
+ * list item at `lineIndex` can nest under when indented.
+ */
+function findPrecedingSiblingToNestUnder(
+  spans: readonly LineSpan[],
+  codeFlags: readonly boolean[],
+  lineIndex: number,
+  targetIndentWidth: number,
+): ParsedListLine | null {
+  for (let i = lineIndex - 1; i >= 0; i -= 1) {
+    if (codeFlags[i]) return null;
+    const text = spans[i]!.text;
+    if (text.trim() === "") return null;
+    const parsed = parseListLine(text);
+    if (!parsed) return null;
+    if (parsed.indentWidth < targetIndentWidth) return null;
+    if (parsed.indentWidth === targetIndentWidth) return parsed;
+  }
+  return null;
+}
+
+/**
+ * Find the nearest enclosing ancestor list item whose indent width is strictly
+ * less than `currentIndentWidth`.
+ */
+function findParentListItem(
+  spans: readonly LineSpan[],
+  codeFlags: readonly boolean[],
+  lineIndex: number,
+  currentIndentWidth: number,
+): ParsedListLine | null {
+  for (let i = lineIndex - 1; i >= 0; i -= 1) {
+    if (codeFlags[i]) return null;
+    const text = spans[i]!.text;
+    if (text.trim() === "") continue;
+    const parsed = parseListLine(text);
+    if (!parsed) return null;
+    if (parsed.indentWidth < currentIndentWidth) return parsed;
+  }
+  return null;
+}
+
+function removeIndentColumns(
   indent: string,
+  columnsToRemove: number,
+): { nextIndent: string; removedChars: number } {
+  if (columnsToRemove <= 0 || indent.length === 0) {
+    return { nextIndent: indent, removedChars: 0 };
+  }
+  let removedCols = 0;
+  let removedChars = 0;
+  for (const ch of indent) {
+    if (removedCols >= columnsToRemove) break;
+    const colWidth = ch === "\t" ? TAB_WIDTH - (removedCols % TAB_WIDTH) : 1;
+    removedCols += colWidth;
+    removedChars += 1;
+  }
+  return {
+    nextIndent: indent.slice(removedChars),
+    removedChars,
+  };
+}
+
+function dedentToAncestorLevel(
+  spans: readonly LineSpan[],
+  codeFlags: readonly boolean[],
+  lineIndex: number,
+  parsed: ParsedListLine,
+): { nextIndent: string; removedChars: number; removedCols: number } {
+  const parent = findParentListItem(spans, codeFlags, lineIndex, parsed.indentWidth);
+  if (parent) {
+    const targetDelta = parsed.indentWidth - parent.indentWidth;
+    const { nextIndent, removedChars } = removeIndentColumns(parsed.indent, targetDelta);
+    return {
+      nextIndent,
+      removedChars,
+      removedCols: parsed.indentWidth - measureIndentWidth(nextIndent),
+    };
+  }
+  if (parsed.indent.startsWith("\t")) {
+    const nextIndent = parsed.indent.slice(1);
+    return {
+      nextIndent,
+      removedChars: 1,
+      removedCols: parsed.indentWidth - measureIndentWidth(nextIndent),
+    };
+  }
+  const fallbackCols = Math.min(parsed.indentWidth, INDENT_STEP.length);
+  const { nextIndent, removedChars } = removeIndentColumns(parsed.indent, fallbackCols);
+  return {
+    nextIndent,
+    removedChars,
+    removedCols: parsed.indentWidth - measureIndentWidth(nextIndent),
+  };
+}
+
+/**
+ * Find the last contiguous descendant list line strictly following `afterLine`
+ * whose indent width is greater than `parentIndentWidth`.
+ */
+function findLastDescendantLine(
+  spans: readonly LineSpan[],
+  codeFlags: readonly boolean[],
+  afterLine: number,
+  parentIndentWidth: number,
+): number {
+  let lastDescendant = afterLine;
+  for (let i = afterLine + 1; i < spans.length; i += 1) {
+    const parsed = parseNonCodeListLine(spans, codeFlags, i);
+    if (!parsed) break;
+    if (parsed.indentWidth <= parentIndentWidth) break;
+    lastDescendant = i;
+  }
+  return lastDescendant;
+}
+
+/** Find the next sequential number for an ordered list item at `indentWidth` above `lineIndex`. */
+function findNextOrderedNumberInLines(
+  lines: readonly string[],
+  codeFlags: readonly boolean[],
+  lineIndex: number,
+  indentWidth: number,
 ): number | null {
   for (let i = lineIndex - 1; i >= 0; i -= 1) {
+    if (codeFlags[i]) return null;
     const parsed = parseListLine(lines[i]!);
     if (!parsed) return null;
-    if (parsed.indent.length < indent.length) return null;
-    if (parsed.indent.length > indent.length) continue;
-    if (parsed.kind === "ordered" && parsed.indent === indent) {
+    if (parsed.indentWidth < indentWidth) return null;
+    if (parsed.indentWidth > indentWidth) continue;
+    if (parsed.kind === "ordered" && parsed.indentWidth === indentWidth) {
       return parsed.number + 1;
     }
     return null;
@@ -154,35 +391,70 @@ function findNextOrderedNumberAtIndent(
   return null;
 }
 
-/** Renumber contiguous ordered list siblings starting from `startIndex` at `indent`. */
+/**
+ * Recompute ordered list numbers starting at `startLine` for lines whose indent
+ * changed (and any following ordered siblings at the affected indent levels) so
+ * nested ordered lists start at `1.` (required by CommonMark to interrupt a
+ * parent item's paragraph) and sibling numbering stays contiguous.
+ */
+function renumberOrderedListFrom(
+  lines: string[],
+  codeFlags: readonly boolean[],
+  startLine: number,
+  endLine: number,
+  affectedIndents: ReadonlySet<number>,
+): void {
+  if (affectedIndents.size === 0) return;
+  const minAffectedIndent = Math.min(...affectedIndents);
+  for (let i = startLine; i < lines.length; i += 1) {
+    if (codeFlags[i]) break;
+    const parsed = parseListLine(lines[i]!);
+    if (!parsed) {
+      if (i > endLine) break;
+      continue;
+    }
+    if (i > endLine && parsed.indentWidth < minAffectedIndent) break;
+    if (parsed.kind !== "ordered") continue;
+    if (!affectedIndents.has(parsed.indentWidth)) continue;
+    const expected = findNextOrderedNumberInLines(lines, codeFlags, i, parsed.indentWidth) ?? 1;
+    if (parsed.number !== expected) {
+      lines[i] = `${parsed.indent}${expected}.${parsed.space}${parsed.content}`;
+    }
+  }
+}
+
+/** Renumber contiguous ordered list siblings starting from `startIndex` at `indentWidth`. */
 function renumberFollowingOrderedSiblings(
   lines: string[],
+  codeFlags: readonly boolean[],
   startIndex: number,
-  indent: string,
+  indentWidth: number,
   firstNumber: number,
 ): void {
   let nextNumber = firstNumber;
   for (let i = startIndex; i < lines.length; i += 1) {
+    if (codeFlags[i]) break;
     const parsed = parseListLine(lines[i]!);
     if (!parsed) break;
-    if (parsed.indent.length < indent.length) break;
-    if (parsed.indent.length > indent.length) continue;
-    if (parsed.kind !== "ordered" || parsed.indent !== indent) break;
+    if (parsed.indentWidth < indentWidth) break;
+    if (parsed.indentWidth > indentWidth) continue;
+    if (parsed.kind !== "ordered" || parsed.indentWidth !== indentWidth) break;
     lines[i] = `${parsed.indent}${nextNumber}.${parsed.space}${parsed.content}`;
     nextNumber += 1;
   }
 }
 
-/** Returns true when every line touched by the selection is a markdown list item. */
+/** Returns true when every line touched by the selection is a non-code markdown list item. */
 export function isTextareaSelectionInList(
   value: string,
   selectionStart: number,
   selectionEnd: number,
 ): boolean {
   const spans = getLineSpans(value);
+  const codeFlags = getCodeBlockLineFlags(spans);
   const { startLine, endLine } = getSelectedLineRange(spans, selectionStart, selectionEnd);
   for (let i = startLine; i <= endLine; i += 1) {
-    if (!parseListLine(spans[i]!.text)) return false;
+    if (!parseNonCodeListLine(spans, codeFlags, i)) return false;
   }
   return startLine <= endLine;
 }
@@ -213,12 +485,13 @@ export function applyTextareaListKeyDown(
     if (!isNewlineShortcut) return null;
 
     const spans = getLineSpans(value);
+    const codeFlags = getCodeBlockLineFlags(spans);
     const startLineIdx = findLineIndexForOffset(spans, selectionStart);
     const endLineIdx = findLineIndexForOffset(spans, selectionEnd);
     if (startLineIdx !== endLineIdx) return null;
 
     const lineSpan = spans[startLineIdx]!;
-    const parsed = parseListLine(lineSpan.text);
+    const parsed = parseNonCodeListLine(spans, codeFlags, startLineIdx);
     if (!parsed) return null;
 
     const startColumn = selectionStart - lineSpan.start;
@@ -228,10 +501,12 @@ export function applyTextareaListKeyDown(
     if (selectionStart === selectionEnd && parsed.content.trim() === "") {
       const lines = spans.map((span) => span.text);
       if (parsed.indent.length > 0) {
-        const { nextIndent } = removeOneIndentLevel(parsed.indent);
+        const { nextIndent } = dedentToAncestorLevel(spans, codeFlags, startLineIdx, parsed);
+        const nextIndentWidth = measureIndentWidth(nextIndent);
         const nextNumber =
           parsed.kind === "ordered"
-            ? (findNextOrderedNumberAtIndent(lines, startLineIdx, nextIndent) ?? parsed.number)
+            ? (findNextOrderedNumberInLines(lines, codeFlags, startLineIdx, nextIndentWidth) ??
+              parsed.number)
             : 0;
         const replacement =
           parsed.kind === "unordered"
@@ -263,13 +538,16 @@ export function applyTextareaListKeyDown(
         : `${parsed.indent}${parsed.number + 1}.${parsed.space}`;
 
     const lines = spans.map((span) => span.text);
+    const updatedCodeFlags = [...codeFlags];
     lines.splice(startLineIdx, 1, beforeCaret, `${nextPrefix}${afterCaret}`);
+    updatedCodeFlags.splice(startLineIdx + 1, 0, false);
 
     if (parsed.kind === "ordered") {
       renumberFollowingOrderedSiblings(
         lines,
+        updatedCodeFlags,
         startLineIdx + 2,
-        parsed.indent,
+        parsed.indentWidth,
         parsed.number + 2,
       );
     }
@@ -285,82 +563,152 @@ export function applyTextareaListKeyDown(
   // 2. Tab / Shift+Tab on list line(s)
   if (event.key === "Tab") {
     const spans = getLineSpans(value);
+    const codeFlags = getCodeBlockLineFlags(spans);
     const { startLine, endLine } = getSelectedLineRange(spans, selectionStart, selectionEnd);
     const parsedLines: ParsedListLine[] = [];
     for (let i = startLine; i <= endLine; i += 1) {
-      const parsed = parseListLine(spans[i]!.text);
+      const parsed = parseNonCodeListLine(spans, codeFlags, i);
       if (!parsed) return null;
       parsedLines.push(parsed);
     }
 
     const lines = spans.map((span) => span.text);
-    let nextStart = selectionStart;
-    let nextEnd = selectionEnd;
+    const affectedOrderedIndents = new Set<number>();
 
     if (!event.shiftKey) {
-      // Indent each selected list line by 2 spaces.
-      let cumulativeDelta = 0;
-      for (let i = startLine; i <= endLine; i += 1) {
-        const span = spans[i]!;
-        lines[i] = `${INDENT_STEP}${span.text}`;
-        if (i === startLine) {
-          nextStart += INDENT_STEP.length;
-        }
-        cumulativeDelta += INDENT_STEP.length;
+      const firstParsed = parsedLines[0]!;
+      const parentToNestUnder = findPrecedingSiblingToNestUnder(
+        spans,
+        codeFlags,
+        startLine,
+        firstParsed.indentWidth,
+      );
+      if (!parentToNestUnder) {
+        // Cannot nest without a preceding sibling item; keep focus in the editor.
+        return { value, selectionStart, selectionEnd };
       }
-      nextEnd += cumulativeDelta;
+
+      const deltaSpaces = Math.max(
+        INDENT_STEP.length,
+        parentToNestUnder.contentIndentWidth - firstParsed.indentWidth,
+      );
+      const indentPrefix = " ".repeat(deltaSpaces);
+      const lastSelectedParsed = parsedLines[parsedLines.length - 1]!;
+      const expandedEndLine = findLastDescendantLine(
+        spans,
+        codeFlags,
+        endLine,
+        lastSelectedParsed.indentWidth,
+      );
+
+      for (let i = startLine; i <= expandedEndLine; i += 1) {
+        const span = spans[i]!;
+        const oldParsed = parseNonCodeListLine(spans, codeFlags, i);
+        lines[i] = `${indentPrefix}${span.text}`;
+        if (oldParsed?.kind === "ordered") {
+          affectedOrderedIndents.add(oldParsed.indentWidth);
+          affectedOrderedIndents.add(oldParsed.indentWidth + deltaSpaces);
+        }
+      }
+      renumberOrderedListFrom(lines, codeFlags, startLine, expandedEndLine, affectedOrderedIndents);
     } else {
-      // Dedent each selected list line; top-level list lines convert to plain text.
-      let cumulativeDelta = 0;
+      const lastSelectedParsed = parsedLines[parsedLines.length - 1]!;
+      const expandedEndLine = findLastDescendantLine(
+        spans,
+        codeFlags,
+        endLine,
+        lastSelectedParsed.indentWidth,
+      );
+
+      let trailingChildDedentCols = 0;
       for (let i = startLine; i <= endLine; i += 1) {
         const span = spans[i]!;
         const parsed = parsedLines[i - startLine]!;
         let removed = 0;
+        let removedCols = 0;
         if (parsed.indent.length > 0) {
-          const dedented = removeOneIndentLevel(parsed.indent);
-          removed = dedented.removed;
+          const dedented = dedentToAncestorLevel(spans, codeFlags, i, parsed);
+          removed = dedented.removedChars;
+          removedCols = dedented.removedCols;
           lines[i] = span.text.slice(removed);
+          if (parsed.kind === "ordered") {
+            affectedOrderedIndents.add(parsed.indentWidth);
+            affectedOrderedIndents.add(Math.max(0, parsed.indentWidth - removedCols));
+          }
         } else {
           removed = parsed.prefixLength;
+          removedCols = parsed.markerWidth;
           lines[i] = span.text.slice(removed);
         }
 
-        if (i === startLine) {
-          const startCol = selectionStart - span.start;
-          nextStart -= Math.min(startCol, removed);
-        }
         if (i === endLine) {
-          const endCol = selectionEnd - span.start;
-          nextEnd -= cumulativeDelta + Math.min(endCol, removed);
-        } else {
-          cumulativeDelta += removed;
+          trailingChildDedentCols = removedCols;
         }
       }
+
+      // Move un-selected descendants along with the dedented/un-listed parent
+      // so child relationships are preserved and no orphan indentation remains.
+      for (let i = endLine + 1; i <= expandedEndLine; i += 1) {
+        const span = spans[i]!;
+        const parsed = parseNonCodeListLine(spans, codeFlags, i);
+        if (!parsed) break;
+        const { removedChars } = removeIndentColumns(parsed.indent, trailingChildDedentCols);
+        lines[i] = span.text.slice(removedChars);
+        if (parsed.kind === "ordered") {
+          affectedOrderedIndents.add(parsed.indentWidth);
+          affectedOrderedIndents.add(Math.max(0, parsed.indentWidth - trailingChildDedentCols));
+        }
+      }
+      renumberOrderedListFrom(lines, codeFlags, startLine, expandedEndLine, affectedOrderedIndents);
     }
 
+    // Recompute exact selection offsets from per-line length deltas.
+    const nextValue = lines.join("\n");
+    const nextSpans = getLineSpans(nextValue);
+    const startDelta = nextSpans[startLine]!.text.length - spans[startLine]!.text.length;
+    const endDelta = nextSpans[endLine]!.text.length - spans[endLine]!.text.length;
+    const startCol = selectionStart - spans[startLine]!.start;
+    const endCol = selectionEnd - spans[endLine]!.start;
+    const nextStartCol = Math.max(0, Math.min(startCol + startDelta, nextSpans[startLine]!.text.length));
+    const nextEndCol = Math.max(0, Math.min(endCol + endDelta, nextSpans[endLine]!.text.length));
+
     return {
-      value: lines.join("\n"),
-      selectionStart: Math.max(0, nextStart),
-      selectionEnd: Math.max(0, nextEnd),
+      value: nextValue,
+      selectionStart: nextSpans[startLine]!.start + nextStartCol,
+      selectionEnd: nextSpans[endLine]!.start + nextEndCol,
     };
   }
 
   // 3. Backspace right after a list marker: dedent if nested, or remove the marker cleanly.
   if (event.key === "Backspace" && !event.shiftKey && selectionStart === selectionEnd) {
     const spans = getLineSpans(value);
+    const codeFlags = getCodeBlockLineFlags(spans);
     const lineIdx = findLineIndexForOffset(spans, selectionStart);
     const lineSpan = spans[lineIdx]!;
-    const parsed = parseListLine(lineSpan.text);
+    const parsed = parseNonCodeListLine(spans, codeFlags, lineIdx);
     if (!parsed) return null;
 
     const column = selectionStart - lineSpan.start;
     if (column !== parsed.prefixLength) return null;
 
     const lines = spans.map((span) => span.text);
+    const expandedEndLine = findLastDescendantLine(
+      spans,
+      codeFlags,
+      lineIdx,
+      parsed.indentWidth,
+    );
+
     if (parsed.indent.length > 0) {
-      const { removed } = removeOneIndentLevel(parsed.indent);
-      lines[lineIdx] = lineSpan.text.slice(removed);
-      const nextCursor = selectionStart - removed;
+      const { removedChars, removedCols } = dedentToAncestorLevel(spans, codeFlags, lineIdx, parsed);
+      lines[lineIdx] = lineSpan.text.slice(removedChars);
+      for (let i = lineIdx + 1; i <= expandedEndLine; i += 1) {
+        const child = parseNonCodeListLine(spans, codeFlags, i);
+        if (!child) break;
+        const childDedented = removeIndentColumns(child.indent, removedCols);
+        lines[i] = spans[i]!.text.slice(childDedented.removedChars);
+      }
+      const nextCursor = selectionStart - removedChars;
       return {
         value: lines.join("\n"),
         selectionStart: nextCursor,
@@ -369,6 +717,12 @@ export function applyTextareaListKeyDown(
     }
 
     lines[lineIdx] = lineSpan.text.slice(parsed.prefixLength);
+    for (let i = lineIdx + 1; i <= expandedEndLine; i += 1) {
+      const child = parseNonCodeListLine(spans, codeFlags, i);
+      if (!child) break;
+      const childDedented = removeIndentColumns(child.indent, parsed.markerWidth);
+      lines[i] = spans[i]!.text.slice(childDedented.removedChars);
+    }
     return {
       value: lines.join("\n"),
       selectionStart: lineSpan.start,

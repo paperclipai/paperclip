@@ -408,7 +408,7 @@ describe("MarkdownEditor", () => {
     await act(() => {
       textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
     });
-    expect(currentValue).toBe("1. first\n  2. ");
+    expect(currentValue).toBe("1. first\n   1. ");
 
     textarea.setSelectionRange(currentValue.length, currentValue.length);
     await act(() => {

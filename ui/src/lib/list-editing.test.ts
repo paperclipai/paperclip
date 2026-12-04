@@ -672,6 +672,120 @@ describe("list editing plugin (real Lexical)", () => {
       harness.cleanup();
     }
   });
+
+  it("preserves mixed child list types when removing or outdenting a parent item", () => {
+    const harness = createRichListEditor("enter");
+    try {
+      // Build:
+      // - parent (bullet)
+      //   1. step one (number)
+      //   2. step two (number)
+      // - trailing (bullet)
+      harness.editor.update(
+        () => {
+          const root = $getRoot();
+          root.clear();
+          const outer = lexicalList.$createListNode("bullet");
+          const parentItem = lexicalList.$createListItemNode();
+          const parentText = $createTextNode("parent");
+          parentItem.append(parentText);
+
+          const nestedWrapper = lexicalList.$createListItemNode();
+          const innerOrdered = lexicalList.$createListNode("number");
+          const stepOne = lexicalList.$createListItemNode();
+          stepOne.append($createTextNode("step one"));
+          const stepTwo = lexicalList.$createListItemNode();
+          stepTwo.append($createTextNode("step two"));
+          innerOrdered.append(stepOne, stepTwo);
+          nestedWrapper.append(innerOrdered);
+
+          const trailing = lexicalList.$createListItemNode();
+          trailing.append($createTextNode("trailing"));
+
+          outer.append(parentItem, nestedWrapper, trailing);
+          root.append(outer);
+          parentText.select(0, 0);
+        },
+        { discrete: true },
+      );
+
+      // Backspace at start of "parent" lifts "parent" to a paragraph while keeping
+      // the promoted child list numbered and the trailing sibling bulleted.
+      harness.pressBackspace();
+      expect(serializeTree(harness.editor)).toEqual([
+        { type: "paragraph", text: "parent" },
+        {
+          type: "list",
+          listType: "number",
+          items: [
+            { text: "step one", value: 1, indent: 0 },
+            { text: "step two", value: 2, indent: 0 },
+          ],
+        },
+        {
+          type: "list",
+          listType: "bullet",
+          items: [{ text: "trailing", value: 1, indent: 0 }],
+        },
+      ]);
+
+      // Also verify nested mixed-type promotion when outdenting a bullet child
+      // that owns a numbered grandchild list:
+      // - root (bullet, 0)
+      //   - mid (bullet, 1)
+      //     1. sub (number, 2)
+      harness.editor.update(
+        () => {
+          const root = $getRoot();
+          root.clear();
+          const outer = lexicalList.$createListNode("bullet");
+          const rootItem = lexicalList.$createListItemNode();
+          rootItem.append($createTextNode("root"));
+
+          const wrapper1 = lexicalList.$createListItemNode();
+          const midList = lexicalList.$createListNode("bullet");
+          const midItem = lexicalList.$createListItemNode();
+          const midText = $createTextNode("mid");
+          midItem.append(midText);
+
+          const wrapper2 = lexicalList.$createListItemNode();
+          const subOrdered = lexicalList.$createListNode("number");
+          const subItem = lexicalList.$createListItemNode();
+          subItem.append($createTextNode("sub"));
+          subOrdered.append(subItem);
+          wrapper2.append(subOrdered);
+
+          midList.append(midItem, wrapper2);
+          wrapper1.append(midList);
+          outer.append(rootItem, wrapper1);
+          root.append(outer);
+          midText.select(0, 0);
+        },
+        { discrete: true },
+      );
+
+      harness.pressShiftTab();
+      expect(serializeTree(harness.editor)).toEqual([
+        {
+          type: "list",
+          listType: "bullet",
+          items: [
+            { text: "root", value: 1, indent: 0 },
+            { text: "mid", value: 2, indent: 0 },
+            {
+              nested: {
+                type: "list",
+                listType: "number",
+                items: [{ text: "sub", value: 1, indent: 1 }],
+              },
+            },
+          ],
+        },
+      ]);
+    } finally {
+      harness.cleanup();
+    }
+  });
 });
 
 describe("isSelectionInsideList", () => {

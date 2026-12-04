@@ -82,20 +82,56 @@ function getSelectedListItems(selection: RangeSelection): ElementNode[] {
   return items;
 }
 
+function getListType(node: ElementNode): string | null {
+  const candidate = node as unknown as { getListType?: () => string };
+  return typeof candidate.getListType === "function" ? candidate.getListType() : null;
+}
+
 /**
  * Promote any leading nested-list wrapper items up one level so a list never
- * begins with an orphaned nested list (which Markdown cannot represent).
+ * begins with an orphaned nested list (which Markdown cannot represent), while
+ * preserving the inner list's type when a mixed-type child list is promoted.
  */
 function unwrapLeadingNestedLists(listNode: ElementNode): void {
-  while (true) {
+  const outerListType = getListType(listNode);
+  while (listNode.isAttached()) {
     const firstChild = listNode.getFirstChild();
     if (!isNestedListWrapper(firstChild)) return;
     const innerList = firstChild.getFirstChild();
     if (!isListNode(innerList)) return;
-    for (const innerChild of innerList.getChildren()) {
-      firstChild.insertBefore(innerChild);
+
+    const innerListType = getListType(innerList);
+    if (innerListType === outerListType) {
+      for (const innerChild of innerList.getChildren()) {
+        firstChild.insertBefore(innerChild);
+      }
+      firstChild.remove();
+      continue;
     }
-    firstChild.remove();
+
+    // Mixed list types (e.g., numbered child inside bulleted parent): promote
+    // `innerList` intact so its list type is preserved.
+    const parentWrapper = listNode.getParent();
+    if (isListItemNode(parentWrapper)) {
+      if (listNode.getChildrenSize() === 1) {
+        listNode.replace(innerList);
+        unwrapLeadingNestedLists(innerList);
+        return;
+      }
+      const promotedWrapper = $copyNode(parentWrapper);
+      promotedWrapper.append(innerList);
+      parentWrapper.insertBefore(promotedWrapper);
+      firstChild.remove();
+      unwrapLeadingNestedLists(innerList);
+    } else {
+      listNode.insertBefore(innerList);
+      firstChild.remove();
+      unwrapLeadingNestedLists(innerList);
+      if (listNode.isAttached() && listNode.getChildrenSize() === 0) {
+        listNode.remove();
+        return;
+      }
+    }
   }
 }
 
