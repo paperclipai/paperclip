@@ -33,6 +33,8 @@ it("captures one plugin request after the issue is saved, with the submitted fla
     await act(async () => form.querySelector<HTMLButtonElement>('[type="submit"]')!.click());
     expect(createIssue).toHaveBeenCalledTimes(1);
     expect(createIssue).toHaveBeenCalledWith("local-qa", expect.objectContaining({
+      allowDuplicate: true,
+      idempotencyKey: expect.any(String),
       description: "Website: https://example.com\n\nEmail me when available: qa@example.com",
     }));
     expect(capture).not.toHaveBeenCalled();

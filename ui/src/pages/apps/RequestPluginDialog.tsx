@@ -5,6 +5,8 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, Di
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { createUuid } from "@/lib/uuid";
+import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
 import { useCompany } from "@/context/CompanyContext";
 import { queryKeys } from "@/lib/queryKeys";
@@ -12,6 +14,7 @@ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { captureProductAnalyticsEvent } from "@/lib/analytics/product-analytics";
 
 interface PluginRequestSubmission {
+  idempotencyKey: string;
   companyId: string;
   title: string;
   description: string;
@@ -23,8 +26,8 @@ export function RequestPluginDialog({ searchedName }: { searchedName: string }) 
   const { selectedCompanyId } = useCompany();
   const queryClient = useQueryClient();
   const submission = useMutation({
-    mutationFn: ({ companyId, title, description }: PluginRequestSubmission) =>
-      issuesApi.create(companyId, { title, description, status: "backlog" }),
+    mutationFn: ({ companyId, title, description, idempotencyKey }: PluginRequestSubmission) =>
+      issuesApi.create(companyId, { title, description, status: "backlog", allowDuplicate: true, idempotencyKey }),
     onSuccess: (_, { companyId, hasWebsite, notificationOptIn }) => {
       captureProductAnalyticsEvent("plugin_request_submitted", {
         source: "plugins_empty_search",
@@ -69,9 +72,15 @@ export function RequestPluginDialog({ searchedName }: { searchedName: string }) 
             url && `Website: ${url}`,
             notify && `Email me when available: ${data.get("email")}`,
           ].filter(Boolean).join("\n\n");
+          const title = name ? `Request plugin/tool: ${name}` : "Request plugin/tool";
+          const previous = submission.variables;
+          const idempotencyKey = previous?.companyId === selectedCompanyId
+            && previous.title === title && previous.description === description
+            ? previous.idempotencyKey : createUuid();
           submission.mutate({
+            idempotencyKey,
             companyId: selectedCompanyId,
-            title: name ? `Request plugin/tool: ${name}` : "Request plugin/tool",
+            title,
             description,
             hasWebsite: Boolean(url),
             notificationOptIn: notify,
@@ -93,8 +102,8 @@ export function RequestPluginDialog({ searchedName }: { searchedName: string }) 
             <Label htmlFor="requested-plugin-email">Notification email</Label>
             <Input id="requested-plugin-email" name="email" type="email" autoComplete="email" required />
           </div>}
-          {submission.isError && <p role="alert" className="text-sm text-destructive">
-            Couldn’t submit your request. {submission.error.message}
+          {submission.error && <p role="alert" className="text-sm text-destructive">
+            Couldn’t submit your request. {describeError(submission.error).body}
           </p>}
           <DialogFooter className="flex-row items-center justify-between sm:justify-between">
             <DialogClose asChild><Button type="button" variant="ghost" disabled={submission.isPending}>Cancel</Button></DialogClose>
