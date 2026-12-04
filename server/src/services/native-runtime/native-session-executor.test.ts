@@ -13741,6 +13741,12 @@ describe("native warm session supervision", () => {
           runnerEnvironment: runnerEnvironment("token-b"),
         });
         const successorBackend = state.createBackend.mock.calls.at(-1)![1];
+        predecessorTools.execute.mockClear();
+        successorTools.execute.mockClear();
+        await expect(predecessorBackend.dynamicToolHandler!(call)).resolves.toEqual({ content: [{ type: "text", text: "token-b" }] });
+        expect(predecessorTools.execute).not.toHaveBeenCalled();
+        expect(successorTools.execute).toHaveBeenCalledOnce();
+        successorTools.execute.mockClear();
         await expect(successorBackend.dynamicToolHandler!(call)).resolves.toEqual({ content: [{ type: "text", text: "token-b" }] });
         expect(predecessorTools.execute).not.toHaveBeenCalled();
         expect(successorTools.execute).toHaveBeenCalledOnce();
