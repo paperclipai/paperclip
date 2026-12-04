@@ -20,6 +20,7 @@ import { instanceSettingsApi } from "@/api/instanceSettings";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { DRAFT_DEBOUNCE_MS } from "../../lib/composer-draft";
+import { getRecentAssigneeSelectionIds, trackRecentAssignee, trackRecentAssigneeUser } from "../../lib/recent-assignees";
 import {
   loadDraftAttachments,
   loadDraftSubmission,
@@ -151,7 +152,7 @@ vi.mock("@mdxeditor/editor", async () => {
     listsPlugin: () => ({}),
     markdownShortcutPlugin: () => ({}),
     quotePlugin: () => ({}),
-    realmPlugin: (plugin: unknown) => plugin,
+    realmPlugin: (plugin: unknown) => () => plugin,
     tablePlugin: () => ({}),
     thematicBreakPlugin: () => ({}),
   };
@@ -1434,6 +1435,45 @@ describe("TaskChatComposer", () => {
       .toBe("ask");
   });
 
+  it("does not hijack Shift+Tab for work mode cycling when the caret is inside a list item", () => {
+    const onWorkModeChange = vi.fn().mockResolvedValue(undefined);
+    renderComposer({
+      onAdd: vi.fn(),
+      workMode: "standard",
+      onWorkModeChange,
+    });
+
+    const editEl = editable();
+    const list = document.createElement("ul");
+    const item = document.createElement("li");
+    item.textContent = "nested bullet";
+    list.appendChild(item);
+    editEl.appendChild(list);
+
+    const selection = window.getSelection()!;
+    const range = document.createRange();
+    range.setStart(item.firstChild!, 4);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    const shiftTab = new KeyboardEvent("keydown", {
+      key: "Tab",
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    flushSync(() => {
+      item.dispatchEvent(shiftTab);
+    });
+
+    // Wrapper must let Shift+Tab pass through to the editor's list dedent handler
+    // instead of toggling Plan mode.
+    expect(shiftTab.defaultPrevented).toBe(false);
+    expect(container.querySelector('[data-testid="task-chat-composer-mode"]')).toBeNull();
+    selection.removeAllRanges();
+  });
+
   it("cycles Auto, Plan, and Ask modes with Cmd+Period while focused", () => {
     const onWorkModeChange = vi.fn().mockResolvedValue(undefined);
     renderComposer({
@@ -2506,6 +2546,97 @@ describe("TaskChatComposer", () => {
     await flushAsync();
     flushSync(() => root!.render(view("agent:a1")));
     expect(trigger().textContent).toContain("Me");
+  });
+
+  it.each(["reply", "creation"])("keeps recent assignees first on a large roster in %s mode", async (mode) => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const companyId = "company-1";
+    trackRecentAssigneeUser("older", companyId);
+    trackRecentAssignee("alpha", companyId);
+    trackRecentAssigneeUser("sam", companyId);
+    trackRecentAssignee("beta", companyId);
+    trackRecentAssignee("gamma", companyId);
+    trackRecentAssigneeUser("me", companyId);
+    trackRecentAssignee("removed", companyId);
+    trackRecentAssigneeUser("lee", "company-2");
+
+    const otherAgents = Array.from({ length: 200 }, (_, index) => ({ id: `agent:team-${index}`, label: `Team agent ${index}` }));
+    const otherPeople = Array.from({ length: 60 }, (_, index) => ({ id: `user:team-${index}`, label: `Team member ${index}` }));
+    const roster = [
+      { id: "user:me", label: "Me" },
+      { id: "user:lee", label: "Lee" },
+      { id: "user:older", label: "Pat" },
+      { id: "user:sam", label: "Sam" },
+      { id: "agent:alpha", label: "Alpha" },
+      { id: "agent:beta", label: "Beta" },
+      { id: "agent:delta", label: "Delta" },
+      { id: "agent:gamma", label: "Gamma" },
+      ...otherPeople,
+      ...otherAgents,
+    ];
+    const readBudget = 20 * roster.length;
+    let idReads = 0;
+    const options = roster.map(({ id, label }) => ({
+      label,
+      get id() {
+        if (++idReads > readBudget) throw new Error("Assignee picker exceeded its linear roster read budget");
+        return id;
+      },
+    }));
+    const creation = mode === "creation" ? {
+      value: "", onChange: vi.fn(), onSubmit: vi.fn(), submitLabel: "Create task",
+      onSelectFiles: vi.fn(), runSettings: null, onRunSettingsChange: vi.fn(),
+    } : undefined;
+    const modelAgents = new Map<string, Agent>();
+    function Composer() {
+      const [assignee, setAssignee] = useState("agent:delta");
+      return <TaskChatComposer onAdd={vi.fn()} workMode="standard" enableReassign companyId={companyId}
+        creation={creation} currentAssigneeValue={assignee} reassignOptions={options} modelAgents={modelAgents}
+        onPendingAssigneeChange={creation ? (value) => setAssignee(value ?? "") : undefined} />;
+    }
+    try {
+      render(<QueryClientProvider client={client}><Composer /></QueryClientProvider>);
+      const trigger = container.querySelector<HTMLButtonElement>('[aria-label="Select assignee"]')!;
+      const rows = () => Array.from(document.querySelectorAll<HTMLButtonElement>('[aria-label="Assignees"] [role="option"]'));
+      const order = () => rows().map((row) => row.querySelector<HTMLElement>("[data-assignee-identity]")?.dataset.assigneeIdentity ?? row.textContent);
+
+      idReads = 0;
+      await act(async () => trigger.click());
+      expect(order()).toEqual([
+        "user:me", "agent:gamma", "agent:beta", "user:sam", "agent:alpha", "agent:delta",
+        ...otherAgents.map(({ id }) => id), "user:lee", "user:older", ...otherPeople.map(({ id }) => id), "No assignee",
+      ]);
+
+      idReads = 0;
+      const current = rows().find((row) => row.getAttribute("aria-selected") === "true")!;
+      await act(async () => current.click());
+      expect(getRecentAssigneeSelectionIds(companyId)[0]).toBe("agent:delta");
+      if (creation) expect(creation.onRunSettingsChange).not.toHaveBeenCalled();
+
+      idReads = 0;
+      await act(async () => trigger.click());
+      expect(order()[0]).toBe("agent:delta");
+
+      idReads = 0;
+      const search = document.querySelector<HTMLInputElement>('[aria-label="Search assignees"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "Lee");
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(order()).toEqual(["user:lee"]);
+
+      idReads = 0;
+      await act(async () => rows()[0]!.click());
+      expect(getRecentAssigneeSelectionIds(companyId)[0]).toBe("user:lee");
+      idReads = 0;
+      await act(async () => trigger.click());
+      expect(order().slice(0, 6)).toEqual(["user:lee", "agent:delta", "user:me", "agent:gamma", "agent:beta", "agent:alpha"]);
+    } finally {
+      render(<></>);
+      client.clear();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("shows human avatars in assignee options and after selection", async () => {

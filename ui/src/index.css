@@ -2339,18 +2339,46 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   padding-left: 1.6em;
 }
 
+.paperclip-mdxeditor-content li > ul,
+.paperclip-mdxeditor-content li > ol {
+  margin: 0.25em 0;
+}
+
 .paperclip-mdxeditor-content ul {
   list-style: disc;
+}
+
+.paperclip-mdxeditor-content ul ul {
+  list-style-type: circle;
+}
+
+.paperclip-mdxeditor-content ul ul ul {
+  list-style-type: square;
 }
 
 .paperclip-mdxeditor-content ol {
   list-style: decimal;
 }
 
+.paperclip-mdxeditor-content ol ol {
+  list-style-type: lower-alpha;
+}
+
+.paperclip-mdxeditor-content ol ol ol {
+  list-style-type: lower-roman;
+}
+
 .paperclip-mdxeditor-content li {
   display: list-item;
   margin: 0.3em 0;
   line-height: inherit;
+}
+
+.paperclip-mdxeditor-content li[class*="_nestedListItem_"],
+.paperclip-mdxeditor-content li:has(> ul:only-child),
+.paperclip-mdxeditor-content li:has(> ol:only-child) {
+  list-style-type: none;
+  margin: 0;
 }
 
 .paperclip-mdxeditor-content li::marker {

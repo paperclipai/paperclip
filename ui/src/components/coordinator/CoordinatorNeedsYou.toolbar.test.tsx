@@ -361,12 +361,15 @@ describe("Needs You keeps its toolbar between visits", () => {
     await vi.waitFor(() => expect(assignee().value).toBe("me"));
     await choose("Filter decisions by assignee", "Dotta");
     await vi.waitFor(() => expect(cards()).toEqual(["dottas"]));
+    const folderDescription = () => container.querySelector("[data-inbox-folders] p")?.textContent ?? null;
+    expect(folderDescription()).toBeNull();
     await choose("Filter decisions by agent", "Chief of Staff");
     await choose("Filter decisions by project", "Website");
 
     const waitingTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')].find((button) => button.textContent?.startsWith("Waiting"))!;
     await act(async () => waitingTab.click()); await flush();
     await vi.waitFor(() => expect(cards()).toEqual(["waiting-1"]));
+    expect(folderDescription()).toContain("snoozed");
 
     const needsTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')].find((button) => button.textContent === "Needs you")!;
     await act(async () => needsTab.click()); await flush();

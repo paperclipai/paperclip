@@ -766,6 +766,25 @@ const storedRequestConfirmationPayloadSchema = requestConfirmationPayloadSchema.
   ]).nullable().optional(),
 });
 
+function hydrateInteractionForIssue(
+  row: IssueThreadInteractionRow,
+  issue?: { status: string },
+): IssueThreadInteraction {
+  return hydrateInteraction(
+    issue &&
+      isTerminalIssueStatus(issue.status) &&
+      row.status === "pending" &&
+      !staysOpenOnTerminalIssue(row, issue.status)
+      ? {
+          ...row,
+          status: "expired",
+          result: buildAdministrativeOutcomeResult(row, "issue_closed"),
+          resolvedAt: row.updatedAt,
+        }
+      : row,
+  );
+}
+
 function hydrateInteraction(
   row: IssueThreadInteractionRow,
 ): IssueThreadInteraction {
@@ -4827,21 +4846,9 @@ export function issueThreadInteractionService(
           .then((issueRows) => issueRows[0]),
       ]);
 
-      const interactions = rows.filter((row) => !isHeldRoutineSuggestion(row, issue?.status)).map((row) =>
-        hydrateInteraction(
-          issue &&
-            isTerminalIssueStatus(issue.status) &&
-            row.status === "pending" &&
-            !staysOpenOnTerminalIssue(row, issue.status)
-            ? {
-                ...row,
-                status: "expired",
-                result: buildAdministrativeOutcomeResult(row, "issue_closed"),
-                resolvedAt: row.updatedAt,
-              }
-            : row,
-        ),
-      );
+      const interactions = rows
+        .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
+        .map((row) => hydrateInteractionForIssue(row, issue));
       return withAcceptanceReadiness(interactions, issue);
     },
 
@@ -4853,6 +4860,51 @@ export function issueThreadInteractionService(
         .then((rows) => rows[0] ?? null);
 
       return row ? (await withAcceptanceReadiness([hydrateInteraction(row)]))[0] : null;
+    },
+
+    listByIds: async (companyId: string, interactionIds: readonly string[]) => {
+      const uniqueIds = [...new Set(interactionIds.filter(Boolean))];
+      if (uniqueIds.length === 0) return new Map<string, IssueThreadInteraction>();
+      const rows = await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(and(
+          eq(issueThreadInteractions.companyId, companyId),
+          inArray(issueThreadInteractions.id, uniqueIds),
+        ));
+      if (rows.length === 0) return new Map<string, IssueThreadInteraction>();
+      const issueIds = [...new Set(rows.map((row) => row.issueId))];
+      const issueRows = await db
+        .select({
+          id: issues.id,
+          status: issues.status,
+          companyId: issues.companyId,
+          executionWorkspaceId: issues.executionWorkspaceId,
+        })
+        .from(issues)
+        .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
+      const issueById = new Map(issueRows.map((row) => [row.id, row]));
+      const hydratedByIssue = new Map<string, IssueThreadInteraction[]>();
+      for (const row of rows) {
+        const issue = issueById.get(row.issueId);
+        if (isHeldRoutineSuggestion(row, issue?.status)) continue;
+        try {
+          const item = hydrateInteractionForIssue(row, issue);
+          const group = hydratedByIssue.get(row.issueId);
+          if (group) group.push(item);
+          else hydratedByIssue.set(row.issueId, [item]);
+        } catch (error) {
+          if (!(error instanceof z.ZodError)) throw error;
+          // Skip unparseable legacy rows rather than failing the whole batch;
+          // callers fall back to per-issue reads when an inline interaction is absent.
+        }
+      }
+      const readyGroups = await Promise.all(
+        [...hydratedByIssue.entries()].map(([issueId, group]) =>
+          withAcceptanceReadiness(group, issueById.get(issueId)),
+        ),
+      );
+      return new Map(readyGroups.flat().map((item) => [item.id, item]));
     },
 
     recordSecretProposalExecutionResult: async (

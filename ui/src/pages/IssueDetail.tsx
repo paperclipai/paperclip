@@ -32,6 +32,7 @@ import { AgentIdentity } from "@/components/AgentIdentity";
 import { clearLegacyChatMessageRequests } from "@/lib/chat-message-request";
 import { isOnboardingWelcomeChoice, OnboardingWelcomeContext, type WelcomeAnimation } from "@/lib/onboarding-chat";
 import { agentChatDraft } from "@/lib/agent-chat-draft";
+import { AgentChatDraftTasksPanel } from "@/components/chat/AgentWorkPanels";
 import { useOnboardingReplyDisplay } from "@/hooks/useOnboardingReplyDisplay";
 import { captureAgentChatMessageSent } from "@/lib/analytics/onboarding-analytics";
 import { trackRecentProject } from "@/lib/recent-projects";
@@ -182,7 +183,6 @@ import {
   beginLocalInboxArchive,
   boundLocalInboxArchive,
   cancelInboxIssueQueries,
-  clearLocalInboxArchive,
   confirmLocalInboxArchive,
   invalidateInboxIssueQueries,
   getIssuePresenceInActiveInboxCaches,
@@ -220,7 +220,11 @@ import {
   upsertInterruptedRun,
 } from "../lib/optimistic-issue-runs";
 import { useProjectOrder } from "../hooks/useProjectOrder";
-import { recordRecentTask } from "../lib/recent-tasks";
+import {
+  isEligibleRecentTask,
+  recordRecentTask,
+  settleRecentTaskVisit,
+} from "../lib/recent-tasks";
 import { modelStillUnavailableToast } from "../lib/model-retry-refusal";
 import {
   relativeTime,
@@ -3457,10 +3461,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // chat history saved, so it opens like a cold one.
   const bootstrapCompanyId = companies.find((company) => company.issuePrefix === companyPrefix?.toUpperCase())?.id ?? selectedCompanyId;
   const coreIssueKey = issueId ? [...queryKeys.issues.detail(issueId), "core"] : null;
-  if (issueId && coreIssueKey && !conversation
+  if (issueId && coreIssueKey
     && (queryClient.getQueryData(coreIssueKey) === undefined || isRestoredSavedRead(queryClient, coreIssueKey))) {
     const restoredIssue = queryClient.getQueryData<Issue>(coreIssueKey);
-    startIssueChatBootstrap(queryClient, bootstrapCompanyId, issueId, [restoredIssue?.id, restoredIssue?.identifier]);
+    startIssueChatBootstrap(queryClient, bootstrapCompanyId, issueId, [
+      restoredIssue?.id ?? conversation?.issue?.id,
+      restoredIssue?.identifier ?? conversation?.issue?.identifier,
+    ]);
   }
   // The core issue keeps its own small, fast read so the header never waits
   // for the larger chat bootstrap; a preloaded task already has it cached.
@@ -3898,13 +3905,40 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
   const recentTaskVisit = useRef<string | null>(null);
+  const canTrackRecents =
+    (streamlinedUiEnabled || coordinatorWorkspaceEnabled)
+    && sessionResolved
+    && !conversation;
+  const recordLocalTaskActivity = useCallback(
+    (target: Issue | null | undefined, activityAt = Date.now()) => {
+      if (!canTrackRecents || !target) return;
+      recordRecentTask(target, currentUserId, activityAt);
+    },
+    [canTrackRecents, currentUserId],
+  );
+  const resolveMutationActivityTarget = (
+    expectedIssueId: string,
+    capturedIssue: Issue | null | undefined,
+  ): Issue | null =>
+    capturedIssue?.id === expectedIssueId
+      ? capturedIssue
+      : issue?.id === expectedIssueId
+        ? issue
+        : null;
   useEffect(() => {
-    if (!(streamlinedUiEnabled || coordinatorWorkspaceEnabled) || !loadedIssue || !sessionResolved
-      || conversation || loadedIssue.conversationAgentId || loadedIssue.hiddenAt) return;
+    if (!canTrackRecents || !loadedIssue || !isEligibleRecentTask(loadedIssue)) return;
     const visit = `${loadedIssue.companyId}:${currentUserId}:${loadedIssue.id}`;
-    recordRecentTask(loadedIssue, currentUserId, recentTaskVisit.current === visit ? undefined : Date.now());
+    const freshVisit = recentTaskVisit.current !== visit;
+    // A fresh visit waits for its read unless that read is already confirmed.
+    const readConfirmed = readReceiptRef.current?.issueId === loadedIssue.id && readReceiptRef.current.confirmed;
+    recordRecentTask(
+      loadedIssue,
+      currentUserId,
+      undefined,
+      freshVisit && !readConfirmed ? { awaitingRead: true } : undefined,
+    );
     recentTaskVisit.current = visit;
-  }, [loadedIssue, currentUserId, sessionResolved, streamlinedUiEnabled, coordinatorWorkspaceEnabled, conversation]);
+  }, [canTrackRecents, loadedIssue, currentUserId]);
   const { data: boardAccess } = useQuery({
     queryKey: queryKeys.access.currentBoardAccess,
     queryFn: () => accessApi.getCurrentBoardAccess(),
@@ -4596,43 +4630,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       });
     }
   }, [queryClient, selectedCompanyId]);
-  const undoInboxArchive = useCallback(
-    async (
-      id: string,
-      companyId: string | undefined,
-      previousData: InboxIssueCacheSnapshot,
-    ) => {
-      if (companyId) {
-        await cancelInboxIssueQueries(queryClient, companyId);
-        clearLocalInboxArchive(companyId, id);
-        restoreIssueToInboxCaches(queryClient, previousData, id);
-      }
-
-      try {
-        await issuesApi.unarchiveFromInbox(id);
-        pushToast({ title: "Task restored to inbox", tone: "success" });
-      } catch (error) {
-        if (companyId) {
-          beginLocalInboxArchive(companyId, id);
-          removeIssueFromInboxCaches(queryClient, companyId, id);
-          boundLocalInboxArchive(companyId, id);
-        }
-        pushToast({
-          title: "Undo failed",
-          body:
-            error instanceof Error
-              ? error.message
-              : "Unable to restore this task to the inbox",
-          tone: "error",
-        });
-      } finally {
-        if (companyId) {
-          await invalidateInboxIssueQueries(queryClient, companyId);
-        }
-      }
-    },
-    [pushToast, queryClient],
-  );
   const upsertInteractionInCache = useCallback(
     (interaction: IssueThreadInteraction) => {
       invalidateInteractionRecordViews(queryClient, interaction.companyId, interaction);
@@ -4686,6 +4683,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
     onSuccess: (_data, receipt) => {
       receipt.confirmed = true;
+      // Settle before the refresh below so the new summary judges this visit.
+      settleRecentTaskVisit(receipt.companyId, receipt.issueId, currentUserId);
       // A late receipt belongs to its original company, even after navigation.
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.summaries(receipt.companyId) });
       if (selectedCompanyId) {
@@ -4705,6 +4704,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
     onFinished: (receipt) => {
       pendingReadReceiptsRef.current.delete(receipt.issueId);
+      // The saved read makes an opened automatic task eligible for Recents.
+      // Until now Recents kept the visit without judging it; after a failed
+      // read, the next summary prunes it unless the person qualifies otherwise.
+      settleRecentTaskVisit(receipt.companyId, receipt.issueId, currentUserId);
       // An older read can settle after navigation has changed the mutation observer.
       if (readReceiptRef.current === receipt) setReadReceiptRevision(revision => revision + 1);
     },
@@ -4724,9 +4727,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       const issueRefs = new Set<string>([issueId!, nextIssue.id]);
       if (nextIssue.identifier) issueRefs.add(nextIssue.identifier);
       mergeIssueResponseIntoCaches(issueRefs, nextIssue);
-      if (streamlinedUiEnabled && sessionResolved) {
-        recordRecentTask(nextIssue, currentUserId, Date.now());
-      }
+      recordLocalTaskActivity(nextIssue);
       queryClient.invalidateQueries({
         queryKey: queryKeys.issues.activity(issueId!),
       });
@@ -5158,8 +5159,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
     onMutate: ({ approvalId, action }) => {
       setPendingApprovalAction({ approvalId, action });
+      return { targetIssue: loadedIssue };
     },
-    onSuccess: (_approval, variables) => {
+    onSuccess: (_approval, variables, context) => {
+      recordLocalTaskActivity(context?.targetIssue);
       invalidateIssueDetail();
       queryClient.invalidateQueries({
         queryKey: queryKeys.issues.approvals(issueId!),
@@ -5268,6 +5271,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         optimisticCommentId: optimisticComment?.clientId ?? null,
         queuedCommentTargetRunId: queuedComment?.id ?? null,
         previousIssue,
+        targetIssue: loadedIssue ?? previousIssue ?? null,
       };
     },
     onSuccess: async (comment, _variables, context) => {
@@ -5348,13 +5352,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           ),
         );
       }
-      if (streamlinedUiEnabled && issue && sessionResolved) {
-        recordRecentTask(
-          issue,
-          currentUserId,
-          new Date(comment.createdAt).getTime(),
-        );
-      }
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(comment.issueId, context?.targetIssue),
+        new Date(comment.createdAt).getTime(),
+      );
     },
     onError: (err, _variables, context) => {
       if (context?.optimisticCommentId) {
@@ -5422,8 +5423,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         selectedOptionIds,
         rememberAction,
       }),
-    onSuccess: (interaction) => {
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, _variables, context) => {
       upsertInteractionInCache(interaction);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
       if (
         interaction.kind === "suggest_tasks" &&
         resolvedCompanyId &&
@@ -5473,8 +5478,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       interaction: ActionableIssueThreadInteraction;
       reason?: string;
     }) => issuesApi.rejectInteraction(issueId!, interaction.id, reason),
-    onSuccess: (interaction) => {
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, _variables, context) => {
       upsertInteractionInCache(interaction);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
       invalidateIssueDetail();
       invalidateIssueCollections();
       pushToast({
@@ -5503,7 +5512,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       interaction: IssueThreadInteraction;
       answers: AskUserQuestionsAnswer[];
     }) => issuesApi.respondToInteraction(issueId!, interaction.id, { answers }),
-    onSuccess: (interaction) => {
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, _variables, context) => {
       if (issue?.originKind === "onboarding_chat" && issue.id === interaction.issueId
         && currentUserId && issue.conversationUserId === currentUserId && interaction.resolvedByUserId === currentUserId
         && interaction.status === "answered" && isOnboardingWelcomeChoice(interaction)) {
@@ -5512,6 +5522,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         });
       }
       upsertInteractionInCache(interaction);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
       invalidateIssueDetail();
       invalidateIssueCollections();
       pushToast({
@@ -5541,8 +5554,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       }[];
     }) =>
       issuesApi.submitInteractionVerdicts(issueId!, interaction.id, verdicts),
-    onSuccess: (interaction, variables) => {
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, variables, context) => {
       upsertInteractionInCache(interaction);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
       invalidateIssueDetail();
       invalidateIssueCollections();
       const applied = variables.verdicts.length;
@@ -5573,8 +5590,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     }: {
       interaction: AskUserQuestionsInteraction;
     }) => issuesApi.cancelInteraction(issueId!, interaction.id),
-    onSuccess: (interaction) => {
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, _variables, context) => {
       upsertInteractionInCache(interaction);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
       invalidateIssueDetail();
       invalidateIssueCollections();
       pushToast({
@@ -5782,9 +5803,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         if (!historyExpanded) {
           await queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId!), exact: true, refetchType: "none" });
         }
-        if (streamlinedUiEnabled && sessionResolved) {
-          recordRecentTask(nextIssue, currentUserId, new Date(comment.createdAt).getTime());
-        }
+        recordLocalTaskActivity(nextIssue, new Date(comment.createdAt).getTime());
       }
       if (context?.optimisticCommentId) {
         setOptimisticComments((current) =>
@@ -6102,7 +6121,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       removeIssueFromInboxCaches(queryClient, selectedCompanyId, id);
       return { companyId: selectedCompanyId, previousData, account, release };
     },
-    onSuccess: (_data, id, context) => {
+    onSuccess: (_data, id) => {
       if (selectedCompanyId) {
         removeIssueFromInboxCaches(queryClient, selectedCompanyId, id);
       }
@@ -6113,20 +6132,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           : "/inbox",
         { replace: true },
       );
-      pushToast({
-        title: "Task archived from inbox",
-        tone: "success",
-        action: {
-          label: "Undo",
-          onClick: () => {
-            void undoInboxArchive(
-              id,
-              context?.companyId,
-              context?.previousData ?? [],
-            );
-          },
-        },
-      });
     },
     onError: (err, id, context) => {
       context?.release?.();
@@ -6466,6 +6471,17 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     externalObjectsState.markdownReferences, uploadAttachment.mutateAsync, feedbackVoteMutation.mutateAsync, agentMap, userProfileMap]);
 
   useLayoutEffect(() => {
+    // An unsaved chat has no issue to edit, so its panel lists tasks only.
+    if (taskInterfaceSettingsLoaded && conversation && !conversation.issue && taskChatShellEnabled && !isMobile) {
+      openPanel(
+        <AgentChatDraftTasksPanel
+          companyId={conversation.agent.companyId}
+          agentId={conversation.agent.id}
+          conversationScoped={coordinatorWorkspaceEnabled}
+        />,
+      );
+      return () => closePanel();
+    }
     if (!taskInterfaceSettingsLoaded || !panelIssue || suppressPanelUntilPlan || (conversation && !conversation.issue) || (taskChatShellEnabled && isMobile)) {
       closePanel();
       return;
@@ -6578,6 +6594,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     artifactsOpenRequest,
     handleArtifactsOpened,
     isMobile,
+    conversation?.issue,
+    conversation?.agent.companyId,
+    conversation?.agent.id,
   ]);
 
   const goToInboxShortcutArmedRef = useRef(false);
@@ -7406,6 +7425,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       });
     },
     onSuccess: (created) => {
+      recordLocalTaskActivity(created);
       invalidateIssueCollections();
       pushToast({
         title: "Isolated re-issue created",

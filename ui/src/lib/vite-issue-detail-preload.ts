@@ -10,22 +10,34 @@ export function preloadIssueDetail(): Plugin {
         chunk.type === "chunk" && chunk.moduleIds.some((id) => id.endsWith("/src/pages/IssueDetail.tsx")),
       );
       if (!issueDetail) return [];
+      const agentChat = Object.values(bundle ?? {}).find((chunk) =>
+        chunk.type === "chunk" && chunk.moduleIds.some((id) => id.endsWith("/src/pages/AgentChat.tsx")),
+      );
       const chunks = new Map(Object.values(bundle ?? {}).filter(chunk => chunk.type === "chunk").map(chunk => [chunk.fileName, chunk]));
-      const dependencies = new Set<string>();
-      const visit = (fileName: string) => {
-        if (!chunks.has(fileName) || dependencies.has(fileName)) return;
-        dependencies.add(fileName);
-        for (const imported of chunks.get(fileName)?.imports ?? []) visit(imported);
+      const collectDependencies = (rootFileName: string) => {
+        const deps = new Set<string>();
+        const visit = (fileName: string) => {
+          if (!chunks.has(fileName) || deps.has(fileName)) return;
+          deps.add(fileName);
+          for (const imported of chunks.get(fileName)?.imports ?? []) visit(imported);
+        };
+        visit(rootFileName);
+        return [...deps].map(fileName => `/${fileName}`);
       };
-      visit(issueDetail.fileName);
+      const issueDependencies = collectDependencies(issueDetail.fileName);
+      const chatDependencies = agentChat
+        ? [...new Set([...collectDependencies(agentChat.fileName), ...issueDependencies])]
+        : issueDependencies;
       return [{
         tag: "script",
         injectTo: "head-prepend",
         children: `(() => {
-          const isDetail = pathname => {
+          const detailRoute = pathname => {
             const parts = pathname.split("/").filter(Boolean);
             const route = parts.length === 3 ? parts[1] : parts.length === 2 ? parts[0] : null;
-            return route === "chats" || (route === "issues" && !["all", "active", "backlog", "done", "recent"].includes(parts[parts.length - 1]));
+            if (route === "chats") return "chats";
+            if (route === "issues" && !["all", "active", "backlog", "done", "recent"].includes(parts[parts.length - 1])) return "issues";
+            return null;
           };
           const append = href => {
             const link = document.createElement("link");
@@ -35,7 +47,7 @@ export function preloadIssueDetail(): Plugin {
             document.head.appendChild(link);
           };
           let requested = false;
-          const preload = (speculative = false) => {
+          const preload = (speculative = false, kind = "issues") => {
             if (requested) return;
             requested = true;
             if (speculative) {
@@ -45,10 +57,11 @@ export function preloadIssueDetail(): Plugin {
               }).catch(() => {});
               return;
             }
-            for (const href of ${JSON.stringify([...dependencies].map(fileName => `/${fileName}`))}) append(href);
+            for (const href of kind === "chats" ? ${JSON.stringify(chatDependencies)} : ${JSON.stringify(issueDependencies)}) append(href);
           };
-          if (isDetail(location.pathname)) {
-            preload();
+          const currentRoute = detailRoute(location.pathname);
+          if (currentRoute) {
+            preload(false, currentRoute);
             // A hard load of a task starts the chat's first-frame data now, in
             // parallel with the app's JavaScript; the page adopts this answer.
             const parts = location.pathname.split("/").filter(Boolean);
@@ -66,7 +79,7 @@ export function preloadIssueDetail(): Plugin {
           window.addEventListener(${JSON.stringify(TASK_COLLECTION_PAINTED_EVENT)}, () => preload(true), { once: true });
           const onIntent = event => {
             const link = event.target.closest?.("a[href]");
-            if (link?.origin === location.origin && isDetail(link.pathname)) preload(true);
+            if (link?.origin === location.origin && detailRoute(link.pathname)) preload(true);
           };
           document.addEventListener("pointerover", onIntent, { passive: true });
           document.addEventListener("pointerdown", onIntent, { passive: true });

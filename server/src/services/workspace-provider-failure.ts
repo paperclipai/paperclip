@@ -114,10 +114,30 @@ export function findWorkspaceProviderFailure(error: unknown): WorkspaceProviderF
  */
 export const WORKSPACE_STORAGE_PENDING_CODE = "workspace_storage_pending";
 
-/** Find a provider's pending-storage answer through setup's error wrappers. */
-export function findWorkspaceStoragePendingFailure(error: unknown): WorkspaceProviderFailureError | null {
+/**
+ * Setup failure code for a workspace provider that reported an incomplete
+ * remote storage or runtime call before any provider work started. Preparation
+ * calls carry a deterministic `operationId` and `remote_incomplete` is marked
+ * retryable for the same workspace, so setup retries within the bounded
+ * bootstrap budget instead of blocking the task on the first transient blip.
+ */
+export const WORKSPACE_STORAGE_INCOMPLETE_CODE = "workspace_storage_incomplete";
+
+export const WORKSPACE_STORAGE_RETRY_CODES = new Set<string>([
+  WORKSPACE_STORAGE_PENDING_CODE,
+  WORKSPACE_STORAGE_INCOMPLETE_CODE,
+]);
+
+const RETRYABLE_PROVIDER_REASON_TO_SETUP_CODE: Partial<Record<PluginWorkspaceOperationFailureReason, string>> = {
+  storage_pending: WORKSPACE_STORAGE_PENDING_CODE,
+  remote_incomplete: WORKSPACE_STORAGE_INCOMPLETE_CODE,
+};
+
+/** Classify a retryable pre-dispatch workspace provider reason to its transient setup code. */
+export function findRetryableWorkspaceStorageSetupCode(error: unknown): string | null {
   const failure = findWorkspaceProviderFailure(error);
-  return failure?.kind === "provider" && failure.reason === "storage_pending" ? failure : null;
+  if (failure?.kind !== "provider" || !failure.reason) return null;
+  return RETRYABLE_PROVIDER_REASON_TO_SETUP_CODE[failure.reason] ?? null;
 }
 
 export type WorkspaceProviderFailureSummary = {

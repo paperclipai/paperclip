@@ -15,7 +15,8 @@ import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { LEGACY_WORKSPACE_RECOVERY_KEY } from "../workspace-restore-recovery-state.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
-import { currentNativeControllerIdentity, isCurrentNativeControllerProcess, settledNativeControllerNamespaceAttention, surfaceNativeControllerNamespaceAttention, recordLegacyHostFallbackProof } from "./native-restart-recovery.js";
+import { currentNativeControllerIdentity, isCurrentNativeControllerProcess, NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS, settledNativeControllerNamespaceAttention, surfaceNativeControllerNamespaceAttention, recordLegacyHostFallbackProof } from "./native-restart-recovery.js";
+import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { nativeControllerOwnerStamp, runProcessOwnerStamp } from "./native-owner-stamps.js";
 
 /**
@@ -97,6 +98,31 @@ async function localOwnerSpaceCondition() {
   )!;
 }
 
+const newerRunOfTask = sql`select newer.id from ${heartbeatRuns} newer
+  where newer.company_id = ${heartbeatRuns.companyId} and newer.id <> ${heartbeatRuns.id}
+    and (newer.native_issue_id = ${nativeRunFinalizations.issueId} or newer.issue_id = ${nativeRunFinalizations.issueId}
+      or newer.context_snapshot->>'issueId' = ${nativeRunFinalizations.issueId}::text)
+    and (newer.created_at, newer.id) > (${heartbeatRuns.createdAt}, ${heartbeatRuns.id})
+  order by newer.created_at, newer.id limit 1`;
+
+const supersededForeignOwner = (now: Date) => sql`${heartbeatRuns.nativeIssueId} = ${nativeRunFinalizations.issueId}
+  and ${heartbeatRuns.processPid} is null and ${heartbeatRuns.processGroupId} is null
+  and (${heartbeatRuns.controllerLeaseExpiresAt} is null or ${heartbeatRuns.controllerLeaseExpiresAt} <= ${now.toISOString()}::timestamptz)
+  and ${nativeRunFinalizations.leaseOwner} not like 'native-finalizer:%'
+  and ${nativeRunFinalizations.leaseOwner} not like 'native-cleanup:%'
+  and exists (select 1 from ${issues} source_task where source_task.company_id = ${nativeRunFinalizations.companyId}
+    and source_task.id = ${nativeRunFinalizations.issueId} and source_task.execution_run_id is distinct from ${heartbeatRuns.id})
+  and exists (${newerRunOfTask})`;
+
+async function supersedingRunId(tx: Db, runId: string, now: Date): Promise<string | null> {
+  const [row] = await tx.select({ id: sql<string | null>`(${newerRunOfTask})` }).from(nativeRunFinalizations)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
+      eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
+    .where(and(eq(nativeRunFinalizations.runId, runId), supersededForeignOwner(now),
+      lte(nativeRunFinalizations.leaseExpiresAt, new Date(now.getTime() - NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS)))).limit(1);
+  return row?.id ?? null;
+}
+
 export async function nextAbandonedNativeOwnerReleaseAt(db: Db): Promise<Date | null> {
   // A finite remaining inspection page is work; a surfaced foreign owner is not
   // a timer. The existing cursor is cleared after the last lookahead page.
@@ -122,9 +148,15 @@ export async function nextAbandonedNativeOwnerReleaseAt(db: Db): Promise<Date | 
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
     .where(and(abandonedOwnerCondition(), sql`coalesce(${local}, false)`))
     .orderBy(asc(nativeRunFinalizations.leaseExpiresAt)).limit(1);
-  if (!unattended?.at) return row?.at ?? null;
-  if (!row?.at) return unattended.at;
-  return unattended.at < row.at ? unattended.at : row.at;
+  const [superseded] = await db.select({ at: nativeRunFinalizations.leaseExpiresAt }).from(nativeRunFinalizations)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
+      eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
+    .where(and(abandonedOwnerCondition(), sql`not coalesce(${local}, false)`, sql`not ${quietNamespaceOwner()}`,
+      supersededForeignOwner(new Date()))).orderBy(asc(nativeRunFinalizations.leaseExpiresAt)).limit(1);
+  const dates = [unattended?.at, row?.at,
+    superseded?.at ? new Date(superseded.at.getTime() + NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS) : null]
+    .filter((at): at is Date => at instanceof Date);
+  return dates.length ? new Date(Math.min(...dates.map(at => at.getTime()))) : null;
 }
 
 /** A proof that used the one-release fallback for a row saved before its PID
@@ -188,6 +220,7 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
       || coordinator.resultId !== null
       || coordinator.leaseOwner !== release.leaseOwner || coordinator.attempt !== release.attempt) return false;
     let containedExpiryEpoch: string | null = null;
+    let supersededBy: string | null = null;
     if (release.kind === "operator_containment") {
       const [action] = await tx.select().from(issueRecoveryActions).where(and(
         eq(issueRecoveryActions.companyId, release.companyId), eq(issueRecoveryActions.sourceIssueId, release.issueId),
@@ -252,7 +285,13 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
       // same known kernel/PID space before either recorded-process probe.
       if (!isCurrentNativeControllerProcess(coordinator)) {
         const current = currentProcessSpaceHash();
-        if (current === "unknown" || coordinator.controllerHostHash !== current) {
+        const nonExecutionOwner = coordinator.leaseOwner?.startsWith("native-finalizer:")
+          || coordinator.leaseOwner?.startsWith("native-cleanup:");
+        if ((current === "unknown" || coordinator.controllerHostHash !== current) && !nonExecutionOwner && task
+          && !["done", "cancelled"].includes(task.status)) {
+          supersededBy = await supersedingRunId(tx, run.id, now);
+        }
+        if ((current === "unknown" || coordinator.controllerHostHash !== current) && !supersededBy) {
           if (!coordinator.leaseOwner?.startsWith("native-finalizer:") && !coordinator.leaseOwner?.startsWith("native-cleanup:")
             && task && !["done", "cancelled"].includes(task.status)) {
             const [expiry] = await tx.select({ epoch: sql<string | null>`extract(epoch from ${nativeRunFinalizations.leaseExpiresAt})::numeric::text` })
@@ -266,7 +305,7 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
       const [heldElsewhere] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.id, run.id), or(unsettledRunEnvironmentLease, pendingNativeStop))).limit(1);
       if (heldElsewhere || await runProcessMayBeLive(run, now, fallbacks)
-        || await controllerMayBeLive(coordinator, fallbacks)) return false;
+        || (!supersededBy && await controllerMayBeLive(coordinator, fallbacks))) return false;
     } else if (await runProcessMayBeLive(run, now, fallbacks)) {
       // The claim never reached the executor, but the run may still own a local process.
       return false;
@@ -302,7 +341,9 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
               actorId: release.actorId, recordedAt: now.toISOString(), controllerStopped: true, providerStopped: true,
               actionOutcome: release.actionOutcome, outcomeEvidence: release.outcomeEvidence,
               priorProcess: { pid: run.processPid, groupId: run.processGroupId, startedAt: run.processStartedAt?.toISOString() ?? null } }
-          : { reason: release.kind, leaseOwner: release.leaseOwner, attempt: release.attempt },
+          : { reason: release.kind, leaseOwner: release.leaseOwner, attempt: release.attempt,
+              ...(supersededBy ? { supersededByRunId: supersededBy, executorStopEvidence: "unverified" } : {}) },
+        ...(supersededBy ? { successorRunId: supersededBy } : {}),
         recoveryOwner: { kind: "board" },
         nextAction: NEXT_ACTION,
       },
@@ -341,12 +382,25 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
     for (const use of fallbacks) {
       await recordLegacyHostFallbackProof(tx, run, { allowed: true, reason: use.reason, legacyHostFallback: true }, use.source);
     }
+    if (supersededBy) {
+      const holds = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, coordinator.issueId),
+        inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        eq(issueRecoveryActions.cause, "native_restart_recovery_blocked"),
+        sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
+        sql`starts_with(${issueRecoveryActions.fingerprint}, ${`native-controller-space:${run.id}:`})`));
+      for (const hold of holds) {
+        await issueRecoveryActionService(tx).resolveActiveForIssue({ companyId: run.companyId, sourceIssueId: coordinator.issueId,
+          actionId: hold.id, status: "resolved", outcome: "cancelled",
+          resolutionNote: "This run had already ended and a newer run took over the task. Its expired claim was released." }, tx);
+      }
+    }
     await logActivity(tx, {
       companyId: run.companyId, actorType: "system", actorId: ACTOR_ID,
       action: "native.failed_run_owner_released", entityType: "heartbeat_run", entityId: run.id,
       agentId: run.agentId, runId: run.id, issueId: coordinator.issueId,
       details: { reason: release.kind, runStatus: run.status, failureCode, attempt: release.attempt,
-        controllerGeneration: coordinator.controllerGeneration },
+        controllerGeneration: coordinator.controllerGeneration, ...(supersededBy ? { supersededByRunId: supersededBy } : {}) },
     }, publications);
     return true;
   });
