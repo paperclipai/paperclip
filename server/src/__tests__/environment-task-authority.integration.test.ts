@@ -641,6 +641,11 @@ databaseSuite("environment task lease authority", () => {
     const [rejectedLease2] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease2Id));
     expect(rejectedLease2?.metadata?.runnerTaskIdentity).toBeUndefined();
     expect(rejectedLease2?.metadata?.runnerTaskResumeFrom).toBeUndefined();
+    expect(rejectedLease2?.metadata?.runnerTaskAdmissionRejection).toEqual({
+      taskId: "task-2",
+      reason: "session_state_unavailable",
+      resumeFrom: "task-1",
+    });
 
     // Mark lease2 released with a stop receipt so lease3 can retry resuming from lease1.
     await db.update(environmentLeases).set({
