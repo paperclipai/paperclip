@@ -26,6 +26,11 @@ const NO_PINNED_TASKS: readonly IssueSummary[] = [];
 /** Summary chunks in flight at once for a history longer than one request. */
 export const RECENT_TASK_SUMMARY_CONCURRENCY = 3;
 
+/** Recents admits participation, tasks the viewer opened, and manual routine runs they started. */
+function recentEligibility(issue: IssueSummary) {
+  return issue.isRecentEligibleForMe ?? issue.isParticipantForMe;
+}
+
 export function useRecentTasks({
   companyId,
   userId,
@@ -136,11 +141,13 @@ export function useRecentTasks({
     const issue = confirmed.get(id);
     return issue ? [issue] : [];
   }), [confirmed, denied, pinnedTaskIds]);
-  // A visit is only a candidate. Neither imported provenance nor a persisted
-  // browser snapshot proves personal participation for the current account.
+  // A local entry is only a candidate. Neither imported provenance nor a
+  // persisted browser snapshot proves activity for the current account; the
+  // server confirms it (participation, a read state from opening it, or a
+  // manual routine run the viewer started).
   const refreshedEntries = useMemo(() => entries.flatMap((entry) => {
     const issue = confirmed.get(entry.id);
-    if (issue?.isParticipantForMe !== true || issue.isArchivedForMe) return [];
+    if (!issue || recentEligibility(issue) !== true || issue.isArchivedForMe) return [];
     return [{ ...mergeRecentTaskSnapshot(entry, issue), isUnreadForMe: issue.isUnreadForMe }];
   }), [entries, confirmed]);
   const processed = useRef<{ visit: typeof batchVisit; revision: number } | null>(null);
@@ -151,7 +158,7 @@ export function useRecentTasks({
     processed.current = { visit: batchVisit, revision: updateCount };
     // Older cached summaries without the new projection cannot prove either
     // eligibility or ineligibility. Keep those candidates until a current read.
-    const returnedIds = new Set(summaries.filter((issue) => issue.companyId === companyId && issue.isParticipantForMe !== false && !issue.isArchivedForMe).map((issue) => issue.id));
+    const returnedIds = new Set(summaries.filter((issue) => issue.companyId === companyId && recentEligibility(issue) !== false && !issue.isArchivedForMe).map((issue) => issue.id));
     updateRecentTaskSnapshots(storageKey, companyId, summaries);
     const omittedIds = new Set(recentIds.filter((id) => !returnedIds.has(id)));
     if (omittedIds.size && updateCount <= batchVisit.initialUpdateCount) {
@@ -167,7 +174,7 @@ export function useRecentTasks({
   useEffect(() => {
     if (!storageKey || !companyId || !summaries) return;
     const summaryById = new Map(summaries.filter((issue) => issue.companyId === companyId).map((issue) => [issue.id, issue]));
-    const authorizedIds = new Set([...summaryById.values()].filter(issue => issue.isParticipantForMe === true).map(issue => issue.id));
+    const authorizedIds = new Set([...summaryById.values()].filter(issue => recentEligibility(issue) === true).map(issue => issue.id));
     const mergeCached = (value: unknown) => {
       if (!value || typeof value !== "object") return;
       const issue = value as Issue;

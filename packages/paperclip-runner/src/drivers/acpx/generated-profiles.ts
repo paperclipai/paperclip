@@ -9,12 +9,12 @@ export const QUALIFIED_ACPX_PROFILE_DATA = {
     "protocolVersion": 1,
     "acpxVersion": "0.22.0",
     "agent": "antigravity",
-    "agentProfileVersion": 2,
-    "agentServerPackage": "native:antigravity-acp",
-    "agentServerVersion": "1.5.2",
-    "agentRuntimePackage": "native:antigravity-localharness",
-    "agentRuntimeVersion": "1.5.2",
-    "commandDigest": "sha256:61ac14bf03ce4bbf8afe1f5a263b854517ec588d8407fe2d8f17c9fc0c037c4b",
+    "agentProfileVersion": 3,
+    "agentServerPackage": "native:antigravity-cli",
+    "agentServerVersion": "1.5.19",
+    "agentRuntimePackage": null,
+    "agentRuntimeVersion": null,
+    "commandDigest": "sha256:7dd51fb0646187701141c5e1a2ddd6296518e5799117e59b5ad2227e64e8394d",
     "permissionPolicy": "interactive"
   },
   "grok": {
@@ -128,26 +128,35 @@ export const CURSOR_DISTRIBUTION_PINS = {
   }
 } as const;
 
-export const ANTIGRAVITY_RUNTIME_VERSION = "1.5.2" as const;
+export const ANTIGRAVITY_RUNTIME_VERSION = "1.5.19" as const;
 
 export const ANTIGRAVITY_DISTRIBUTION_PINS = {
   "darwin-arm64": {
-    "closureSha256": "ab9df40a64806a8e1812234ce5331e04d1c6b5f8c7e5bdbb456cd645e58c5aad",
-    "executable": "agy_acp_server.par",
-    "args": []
+    "closureSha256": "83d5143264b2f6e944eae9dda9dbdb489e2a7805b2c5246990bf4756e0f6502c",
+    "executable": "agy",
+    "args": [
+      "acp"
+    ]
+  },
+  "darwin-x64": {
+    "closureSha256": "4d9bca68a74eefbea4aa2545eb50b36afbd5c5b81d9f1278388611f89ec0a0ca",
+    "executable": "agy",
+    "args": [
+      "acp"
+    ]
   },
   "linux-x64": {
-    "closureSha256": "be35d65a32667550b5474588d705e6987a813e2fa619cf5db7d82d141c3c05fb",
-    "executable": "agy_acp_server.par",
+    "closureSha256": "8af424d013ce999900951e707888199ad63f4681ef8c5a5cd4ccae43ba60bfe6",
+    "executable": "agy",
     "args": [
-      "--uid="
+      "acp"
     ]
   },
   "linux-arm64": {
-    "closureSha256": "46c36293779283c1f933eb438a143d116421a331f614601c754f1b94d9dc171a",
-    "executable": "agy_acp_server.par",
+    "closureSha256": "abbc84893dde911e12878bb611f9e068796686259efcaf9a2bd2e312a4626c8e",
+    "executable": "agy",
     "args": [
-      "--uid="
+      "acp"
     ]
   }
 } as const;

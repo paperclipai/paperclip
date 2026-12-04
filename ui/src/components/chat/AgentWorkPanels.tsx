@@ -334,3 +334,30 @@ export function AgentArtifactsPanel({ companyId, agentId }: { companyId: string;
     </section>
   );
 }
+
+/**
+ * The side panel for an agent chat that has no saved conversation yet. The
+ * chat's own task panel needs a saved issue, so this shows the same task list
+ * read-only: the agent's tasks, or, in the coordinator workspace, the empty
+ * list of tasks created from this conversation.
+ */
+export function AgentChatDraftTasksPanel({
+  companyId,
+  agentId,
+  conversationScoped,
+}: {
+  companyId: string;
+  agentId: string;
+  conversationScoped: boolean;
+}) {
+  return (
+    <div className="flex flex-col gap-3">
+      <h2 className="text-sm font-medium">Tasks</h2>
+      {conversationScoped ? (
+        <PanelMessage>Tasks created from this conversation will appear here.</PanelMessage>
+      ) : (
+        <AgentTasksPanel companyId={companyId} agentId={agentId} />
+      )}
+    </div>
+  );
+}

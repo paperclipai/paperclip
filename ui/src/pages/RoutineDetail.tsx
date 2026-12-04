@@ -49,6 +49,7 @@ import { createIssueDetailLocationState } from "@/lib/issueDetailBreadcrumb";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
 import { queryKeys } from "@/lib/queryKeys";
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from "@/lib/router";
+import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecents";
 
 /** Tasks shown per History page; "Load more" fetches the next page. */
 export const ROUTINE_HISTORY_PAGE_SIZE = 20;
@@ -205,6 +206,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     onError: (error) => toastError("Couldn’t change the routine", error, "change the routine"),
   });
 
+  const recordRoutineRunInRecents = useRecordRoutineRunInRecents();
   const runRoutine = useMutation({
     mutationFn: (data?: RoutineRunDialogSubmitData) =>
       routinesApi.run(routineId, {
@@ -215,7 +217,8 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
         ...(data?.executionWorkspacePreference !== undefined ? { executionWorkspacePreference: data.executionWorkspacePreference } : {}),
         ...(data?.executionWorkspaceSettings !== undefined ? { executionWorkspaceSettings: data.executionWorkspaceSettings } : {}),
       }),
-    onSuccess: async () => {
+    onSuccess: async (run) => {
+      recordRoutineRunInRecents(run);
       pushToast({ title: "Routine run started", tone: "success" });
       setRunOpen(false);
       await Promise.all([
