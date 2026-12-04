@@ -60,6 +60,7 @@ import {
 } from "../lib/optimistic-issue-runs";
 import { useConnectivityStore } from "../lib/connectivity";
 import { queryKeys } from "../lib/queryKeys";
+import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
 import { isReplayWorkContentSourceChange, replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
 import { useLocation } from "../lib/router";
@@ -1860,7 +1861,14 @@ function invalidateActivityQueries(
             ? { refetchType: "inactive" as const }
             : undefined;
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref), ...invalidationOptions });
-        queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref), ...invalidationOptions });
+        if (invalidationOptions) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref), exact: true, refetchType: "none" });
+          for (const queryKey of [recentIssueActivityQueryKey(ref), issueCommentInputFactsQueryKey(ref)]) {
+            queryClient.invalidateQueries({ queryKey, ...invalidationOptions });
+          }
+        } else {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref) });
+        }
         const isBoardCommentAction =
           !!action && BOARD_COMMENT_PRODUCING_ACTIONS.has(action);
         if (
