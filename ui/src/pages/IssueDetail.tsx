@@ -219,7 +219,7 @@ import {
   upsertInterruptedRun,
 } from "../lib/optimistic-issue-runs";
 import { useProjectOrder } from "../hooks/useProjectOrder";
-import { recordRecentTask } from "../lib/recent-tasks";
+import { recordRecentTask, settleRecentTaskVisit } from "../lib/recent-tasks";
 import { modelStillUnavailableToast } from "../lib/model-retry-refusal";
 import {
   relativeTime,
@@ -3901,7 +3901,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     if (!(streamlinedUiEnabled || coordinatorWorkspaceEnabled) || !loadedIssue || !sessionResolved
       || conversation || loadedIssue.conversationAgentId || loadedIssue.hiddenAt) return;
     const visit = `${loadedIssue.companyId}:${currentUserId}:${loadedIssue.id}`;
-    recordRecentTask(loadedIssue, currentUserId, recentTaskVisit.current === visit ? undefined : Date.now());
+    const freshVisit = recentTaskVisit.current !== visit;
+    // A fresh visit waits for its read unless that read is already confirmed.
+    const readConfirmed = readReceiptRef.current?.issueId === loadedIssue.id && readReceiptRef.current.confirmed;
+    recordRecentTask(loadedIssue, currentUserId, freshVisit ? Date.now() : undefined,
+      freshVisit && !readConfirmed ? { awaitingRead: true } : undefined);
     recentTaskVisit.current = visit;
   }, [loadedIssue, currentUserId, sessionResolved, streamlinedUiEnabled, coordinatorWorkspaceEnabled, conversation]);
   const { data: boardAccess } = useQuery({
@@ -4648,6 +4652,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
     onSuccess: (_data, receipt) => {
       receipt.confirmed = true;
+      // Settle before the refresh below so the new summary judges this visit.
+      settleRecentTaskVisit(receipt.companyId, receipt.issueId, currentUserId);
       // A late receipt belongs to its original company, even after navigation.
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.summaries(receipt.companyId) });
       if (selectedCompanyId) {
@@ -4667,6 +4673,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
     onFinished: (receipt) => {
       pendingReadReceiptsRef.current.delete(receipt.issueId);
+      // The saved read makes an opened automatic task eligible for Recents.
+      // Until now Recents kept the visit without judging it; after a failed
+      // read, the next summary prunes it unless the person qualifies otherwise.
+      settleRecentTaskVisit(receipt.companyId, receipt.issueId, currentUserId);
       // An older read can settle after navigation has changed the mutation observer.
       if (readReceiptRef.current === receipt) setReadReceiptRevision(revision => revision + 1);
     },
