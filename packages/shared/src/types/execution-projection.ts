@@ -108,6 +108,8 @@ export interface ExecutionReconciliation {
   /** Only the exact namespace-unverified Native ownership hold accepts these. */
   controllerStopped?: true;
   controllerAuthorityDigest?: string;
+  /** Board record-only reconciliation of a stopped legacy run: never authorize a continuation. */
+  continuation?: "none";
   actionOutcome: "completed" | "not_performed" | "mixed";
   outcomeEvidence: string;
   /** Operator evidence bound to this failed run; required after workspace restore failure. */

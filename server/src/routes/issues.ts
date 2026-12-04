@@ -10579,6 +10579,8 @@ export function issueRoutes(
       if (outcome === "false_positive" || outcome === "cancelled") {
         assertBoard(req);
       }
+      const legacyRecordOnly = executionReconciliation?.continuation === "none";
+      if (legacyRecordOnly) assertBoard(req);
 
       if (workspaceBaseRef) {
         assertBoard(req);
@@ -10624,6 +10626,7 @@ export function issueRoutes(
           if (outcome !== "restored" || sourceIssueStatus !== lockedIssue.status) {
             throw conflict("Record workspace repair without changing the current task status or requesting a retry.");
           }
+          if (legacyRecordOnly) throw conflict("Record repair of the retained workspace with workspaceRepairEvidence instead.");
           await validateExecutionReconciliation({ db: tx as unknown as Db,
             companyId: lockedIssue.companyId, issueId: lockedIssue.id, agentId: lockedIssue.assigneeAgentId,
             sourceRunId: workspaceRepairAction.evidence.runId, decision: executionReconciliation,
@@ -10679,7 +10682,7 @@ export function issueRoutes(
               assertBoard(req);
               if (
                 activeRecoveryAction ||
-                sourceIssueStatus !== "todo" ||
+                sourceIssueStatus !== (legacyRecordOnly ? lockedIssue.status : "todo") ||
                 outcome !== "restored"
               ) {
                 throw conflict(
@@ -10864,6 +10867,15 @@ export function issueRoutes(
             issueId: lockedIssue.id, agentId: lockedIssue.assigneeAgentId,
             sourceRunId: activeRecoveryAction.evidence.runId, decision: executionReconciliation,
             controllerContainment: { actionId, actorId: actor.actorId } });
+        } else if (legacyRecordOnly) {
+          if (outcome !== "restored" || sourceIssueStatus !== lockedIssue.status || !actionId
+            || activeRecoveryAction.id !== actionId || workspaceBaseRef || workspaceRetry
+            || activeRecoveryAction.cause !== "legacy_execution_requires_reconciliation")
+            throw conflict("Recording a completed legacy execution keeps the task unchanged and targets its exact recovery action.");
+          await validateExecutionReconciliation({ db: tx as unknown as Db, companyId: lockedIssue.companyId,
+            issueId: lockedIssue.id, agentId: lockedIssue.assigneeAgentId,
+            sourceRunId: activeRecoveryAction.evidence.runId, decision: executionReconciliation,
+            legacyRecordOnly: true });
         } else if (
           sourceIssueStatus === "todo" &&
           requiresExecutionReconciliation(activeRecoveryAction.cause)
@@ -10886,7 +10898,7 @@ export function issueRoutes(
         }
 
         let chatRetry: { actionId: string; issueId: string } | null = null;
-        if (!controllerContainment && outcome === "restored" && sourceIssueStatus === "todo") {
+        if (!controllerContainment && !legacyRecordOnly && outcome === "restored" && sourceIssueStatus === "todo") {
           const [chatBinding] = await tx
             .select({ id: chatConversations.id })
             .from(chatConversations)
@@ -10941,7 +10953,8 @@ export function issueRoutes(
             chatRetry
               ? { kind: "chat_failed_run_retry", actionId: chatRetry.actionId }
               : undefined,
-            controllerContainment ? { controllerContainmentOnly: true } : undefined,
+            controllerContainment ? { controllerContainmentOnly: true }
+              : legacyRecordOnly ? { legacyRecordOnly: true } : undefined,
           );
         }
         let issue = lockedIssue;
@@ -11097,7 +11110,7 @@ export function issueRoutes(
           issue = updatedIssue;
         }
 
-        const recordedOutcome = controllerContainment ? "restored" :
+        const recordedOutcome = controllerContainment || legacyRecordOnly ? "restored" :
           outcome === "restored" &&
           issue.status === "todo" &&
           activeRecoveryAction.returnOwnerAgentId != null &&
