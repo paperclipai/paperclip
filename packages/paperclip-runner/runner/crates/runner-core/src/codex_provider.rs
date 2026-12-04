@@ -1613,18 +1613,36 @@ impl CodexProvider {
             // notifications for the already-settled turn may be discarded: a new
             // turn, provider request, process exit, or mismatched turn remains a
             // fail-closed attachment error.
-            let deadline = std::time::Instant::now() + WARM_ATTACHMENT_DRAIN_DEADLINE;
+            let mut deadline = std::time::Instant::now() + WARM_ATTACHMENT_DRAIN_DEADLINE;
+            // `quiet_since` marks the start of the current quiet period. It is
+            // `None` while the provider is still producing output. Only frames
+            // the provider produced *now* end a quiet period: frames that were
+            // already buffered before this drain began are backlog, and
+            // consuming backlog is work, not new output. The settled turn's own
+            // accounting history is not new work either.
             let mut quiet_since: Option<std::time::Instant> = None;
             let mut drained = 0usize;
             loop {
-                if std::time::Instant::now() >= deadline {
+                let now = std::time::Instant::now();
+                // Quiescence is a property of the provider's output, so it can
+                // only be observed once every buffered frame has been consumed.
+                if self.pending_messages.is_empty() {
+                    if let Some(quiet_start) = quiet_since {
+                        if now.duration_since(quiet_start) >= WARM_ATTACHMENT_QUIET_WINDOW {
+                            return Ok(());
+                        }
+                    }
+                }
+                if now >= deadline {
                     return Err(LocalRunnerError::invalid(
                         "Codex warm run attachment tail did not become quiescent",
                     ));
                 }
+                // `poll` takes one buffered frame before it reads the provider
+                // again, so a non-empty backlog means the next frame is backlog.
+                let backlog_frame = !self.pending_messages.is_empty();
                 match self.poll()? {
                     Some(CodexProviderEvent::Notification { method, params }) => {
-                        quiet_since = None;
                         drained = drained.saturating_add(1);
                         if drained > WARM_ATTACHMENT_TAIL_DRAIN_LIMIT {
                             return Err(LocalRunnerError::invalid(
@@ -1649,8 +1667,23 @@ impl CodexProvider {
                                 | "thread/goal/updated"
                                 | "thread/goal/cleared"
                         ) {
+                            // The settled turn's own accounting history is
+                            // retained for its owner. It is not live work, so it
+                            // must not hold the attachment open.
                             accounting.push((method, params));
+                            quiet_since.get_or_insert(now);
+                            if backlog_frame {
+                                // Buffered history is progress. It must not
+                                // consume the wait the provider needs to go
+                                // quiet.
+                                deadline = now + WARM_ATTACHMENT_DRAIN_DEADLINE;
+                            }
                             continue;
+                        }
+                        if !backlog_frame {
+                            // A frame the provider produced right now is live
+                            // output. The quiet period restarts.
+                            quiet_since = None;
                         }
                         if let Some(frame_id) = self.take_provider_trace_frame_id() {
                             self.record_provider_trace_interpretation(
@@ -5382,6 +5415,61 @@ done
     }
 
     #[cfg(unix)]
+    fn completion_tail_provider_with_usage_replay() -> CodexProvider {
+        // The app-server replays the settled turn's usage after its terminal
+        // frame. The replay is history for the settled turn, not live work.
+        let script = r#"
+turn=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+    *'"method":"thread/start"'*) printf '%s\n' '{"id":2,"result":{"thread":{"id":"reader-tail-thread"}}}' ;;
+    *'"method":"turn/start"'*)
+      turn=$((turn + 1))
+      if [ "$turn" = 1 ]; then
+        perl -e '$|=1; for my $i (1..60) { print "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"reader-tail-thread\",\"turnId\":\"reader-tail-1\",\"tokenUsage\":{\"total\":{\"inputTokens\":120,\"outputTokens\":12}}}}\n"; select(undef, undef, undef, 0.005); }' &
+        sleep 0.05
+        printf '%s\n' '{"id":3,"result":{"turn":{"id":"reader-tail-1"}}}'
+        printf '%s\n' '{"method":"turn/completed","params":{"turn":{"id":"reader-tail-1","status":"completed"}}}'
+      else
+        printf '%s\n' '{"id":4,"error":{}}'
+      fi ;;
+  esac
+done
+"#;
+        let config = CodexProviderConfig {
+            provider: "codex".to_owned(),
+            driver: "codex_app_server".to_owned(),
+            provider_version: "reader-tail-fixture".to_owned(),
+            command: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            cwd: std::env::current_dir()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            model: None,
+            provider_session_id: None,
+            instructions: "Test only.".to_owned(),
+            approval_policy: "never".to_owned(),
+            externally_sandboxed: false,
+            read_only: false,
+            include_skill_instructions: None,
+            conversation_mode: None,
+        };
+        let mut provider = CodexProvider::start(&config, None).unwrap();
+        provider.start_turn("First turn", &config.cwd).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(std::time::Instant::now() < deadline);
+            if matches!(provider.poll().unwrap(), Some(CodexProviderEvent::Notification { method, .. }) if method == "turn/completed")
+            {
+                break;
+            }
+        }
+        provider
+    }
+
+    #[cfg(unix)]
     #[test]
     fn fenced_tool_rejection_keeps_identity_and_real_delivery_strict() {
         let mut provider = completion_tail_provider();
@@ -5627,6 +5715,30 @@ done
         result.expect("historical usage must remain available to its owner");
         assert_eq!(accounting.len(), 1);
         assert_eq!(accounting[0].1["total"]["inputTokens"], 120);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_attachment_quiesces_while_the_settled_turn_replays_its_own_usage() {
+        // The app-server keeps replaying the settled turn's usage after its
+        // terminal frame. That replay is history for the settled turn, so it
+        // must not hold the warm attachment open until the drain deadline
+        // expires and fail a run whose turn already completed.
+        let mut provider = completion_tail_provider_with_usage_replay();
+        provider
+            .restore_completed_turn_authority(true, Some(1), Some("reader-tail-1"))
+            .unwrap();
+        provider.active_provider_turn_id = None;
+        let started = std::time::Instant::now();
+        let (accounting, result) = provider.drain_completed_turn_tail_for_warm_attachment();
+        let elapsed = started.elapsed();
+        // Let the replay finish so the provider can shut down cleanly.
+        std::thread::sleep(Duration::from_millis(350));
+        provider.shutdown().unwrap();
+        result.expect("a settled turn's usage replay is not live work");
+        assert!(!accounting.is_empty());
+        assert_eq!(accounting[0].1["total"]["inputTokens"], 120);
+        assert!(elapsed < Duration::from_secs(5));
     }
 
     #[cfg(unix)]
