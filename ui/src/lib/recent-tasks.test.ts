@@ -4,6 +4,7 @@ import type { Issue } from "@paperclipai/shared";
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  AWAITING_READ_TTL_MS,
   RECENT_TASKS_UPDATED_EVENT,
   getRecentTasksStorageKey,
   migrateRecentTasks,
@@ -156,6 +157,25 @@ describe("recent task persistence", () => {
     recordRecentTask({ ...task, displayStatus: "in_progress" }, "user-1");
     const storageKey = getRecentTasksStorageKey("company-1", "user-1");
     expect(readRecentTasks(storageKey, "company-1")[0]?.displayStatus).toBe("in_progress");
+  });
+
+  it("keeps a visit waiting for its read, but prunes it once the wait is abandoned", () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    try {
+      recordRecentTask(issue("1"), "user-1", 100, { awaitingRead: true });
+      const storageKey = getRecentTasksStorageKey("company-1", "user-1");
+
+      now.mockReturnValue(1_000_000 + AWAITING_READ_TTL_MS - 1);
+      pruneRecentTasks(storageKey, "company-1", new Set(["1"]));
+      expect(readRecentTasks(storageKey, "company-1").map(entry => entry.id)).toEqual(["1"]);
+
+      // The tab closed before the read settled, so nothing clears the wait.
+      now.mockReturnValue(1_000_000 + AWAITING_READ_TTL_MS);
+      pruneRecentTasks(storageKey, "company-1", new Set(["1"]));
+      expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it("prunes unavailable tasks and refreshes stored snapshots", () => {

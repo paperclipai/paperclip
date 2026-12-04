@@ -22,9 +22,20 @@ export interface RecentTaskEntry {
   /**
    * A fresh visit whose read is not saved yet. The read state is what makes an
    * opened automatic task eligible, so the entry is kept (but not shown) until
-   * the read finishes. Stored so every tab honors it.
+   * the read finishes. Holds when the wait started, stored so every tab honors
+   * it. A wait older than AWAITING_READ_TTL_MS is abandoned (e.g. the tab
+   * closed before the read settled) and no longer protects the entry.
    */
-  awaitingRead?: boolean;
+  awaitingRead?: number;
+}
+
+/** Longest time a fresh visit may wait for its read before pruning can remove it. */
+export const AWAITING_READ_TTL_MS = 2 * 60 * 1000;
+
+function isAwaitingRead(entry: RecentTaskEntry, now: number) {
+  return typeof entry.awaitingRead === "number"
+    && Number.isFinite(entry.awaitingRead)
+    && now - entry.awaitingRead < AWAITING_READ_TTL_MS;
 }
 
 interface RecentTasksUpdatedDetail {
@@ -177,7 +188,7 @@ export function recordRecentTask(
     ...snapshot,
     // A comment can promote activity even when its task details are stale.
     recordedAt: Math.max(activityAt, snapshot.recordedAt),
-    ...(options?.awaitingRead ? { awaitingRead: true } : {}),
+    ...(options?.awaitingRead ? { awaitingRead: Date.now() } : {}),
   };
   if (
     existing
@@ -230,7 +241,9 @@ export function pruneRecentTasks(
   if (removeIds.size === 0) return;
   const current = readRecentTasks(storageKey, companyId);
   // A visit waiting for its read cannot be judged yet; the read decides it.
-  const next = current.filter((entry) => entry.awaitingRead || !removeIds.has(entry.id));
+  // An abandoned wait expires so a deleted or inaccessible task is not kept.
+  const now = Date.now();
+  const next = current.filter((entry) => isAwaitingRead(entry, now) || !removeIds.has(entry.id));
   if (next.length !== current.length) writeRecentTasks(storageKey, next);
 }
 
@@ -241,7 +254,7 @@ export function pruneRecentTasks(
 export function settleRecentTaskVisit(companyId: string, issueId: string, userId: string | null | undefined) {
   const storageKey = getRecentTasksStorageKey(companyId, userId);
   const current = readRecentTasks(storageKey, companyId);
-  if (!current.some((entry) => entry.id === issueId && entry.awaitingRead)) return;
+  if (!current.some((entry) => entry.id === issueId && entry.awaitingRead !== undefined)) return;
   writeRecentTasks(storageKey, current.map((entry) => {
     if (entry.id !== issueId) return entry;
     const { awaitingRead: _awaitingRead, ...settled } = entry;
