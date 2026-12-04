@@ -158,11 +158,11 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
   it("keeps pending project storage local until its retry decision, and after a scheduled retry", async () => {
     const run = storagePendingRun();
     const error = storagePending();
-    await reportRunFailure(db, run, { phase: "setup", error, workspaceStoragePendingRetry: "pending" });
-    await reportRunFailure(db, run, { phase: "setup", error, workspaceStoragePendingRetry: "scheduled" });
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "pending" });
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "scheduled" });
     // The setup path reports once more with its decision, so a pending write stays local in every mode.
     vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "all");
-    await reportRunFailure(db, run, { phase: "setup", error, workspaceStoragePendingRetry: "pending" });
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "pending" });
     expect(mockCaptureRunFailure).not.toHaveBeenCalled();
   });
 
@@ -171,11 +171,11 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
     ["the decision is unknown", {}, undefined, "unexpected"],
     ["every run failure is reported", {}, "scheduled", "all"],
     ["the run failed for another reason", { errorCode: "setup_failed" }, "scheduled", "unexpected"],
-  ] as const)("reports pending project storage when %s", async (_label, overrides, workspaceStoragePendingRetry, mode) => {
+  ] as const)("reports pending project storage when %s", async (_label, overrides, workspaceStorageRetry, mode) => {
     vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", mode);
     const run = storagePendingRun(overrides);
     await reportRunFailure(db, run, { phase: "setup", error: storagePending(),
-      ...(workspaceStoragePendingRetry ? { workspaceStoragePendingRetry } : {}) });
+      ...(workspaceStorageRetry ? { workspaceStorageRetry } : {}) });
     expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
     expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
     expect(JSON.stringify(mockCaptureRunFailure.mock.calls[0]![0])).not.toContain("private provider text");
@@ -208,10 +208,10 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
   it("keeps incomplete workspace storage local until its retry decision, and after a scheduled retry", async () => {
     const run = storageIncompleteRun();
     const error = storageIncomplete();
-    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageIncompleteRetry: "pending" });
-    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageIncompleteRetry: "scheduled" });
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "pending" });
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "scheduled" });
     vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "all");
-    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageIncompleteRetry: "pending" });
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "pending" });
     expect(mockCaptureRunFailure).not.toHaveBeenCalled();
   });
 
@@ -220,11 +220,11 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
     ["the decision is unknown", {}, undefined, "unexpected"],
     ["every run failure is reported", {}, "scheduled", "all"],
     ["the run failed for another reason", { errorCode: "setup_failed" }, "scheduled", "unexpected"],
-  ] as const)("reports incomplete workspace storage when %s", async (_label, overrides, workspaceStorageIncompleteRetry, mode) => {
+  ] as const)("reports incomplete workspace storage when %s", async (_label, overrides, workspaceStorageRetry, mode) => {
     vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", mode);
     const run = storageIncompleteRun(overrides);
     await reportRunFailure(db, run, { phase: "setup", error: storageIncomplete(),
-      ...(workspaceStorageIncompleteRetry ? { workspaceStorageIncompleteRetry } : {}) });
+      ...(workspaceStorageRetry ? { workspaceStorageRetry } : {}) });
     expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
     expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
     expect(JSON.stringify(mockCaptureRunFailure.mock.calls[0]![0])).not.toContain("private provider text");

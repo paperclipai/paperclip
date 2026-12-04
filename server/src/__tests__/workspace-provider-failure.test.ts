@@ -177,12 +177,22 @@ describe("workspace provider call failures", () => {
   });
 
   it("names incomplete workspace storage without claiming a retry that recovery did not schedule", () => {
+    const saved = readWorkspaceProviderFailure({
+      workspaceProviderFailure: { kind: "provider", reason: "remote_incomplete", retryable: true },
+    });
     const notice = buildStrandedRecoveryEscalationNotice({
+      seed: buildNoRunningExecutionNoticeSeed({ status: "in_progress", workspaceProviderFailure: saved }),
       recoveryActionId: id(14),
       recoveryOwner: null,
-      sourceRun: { id: id(15), status: "failed", errorCode: "workspace_storage_incomplete" },
+      sourceRun: {
+        id: id(15),
+        status: "failed",
+        errorCode: "workspace_storage_incomplete",
+        errorSummary: workspaceProviderFailureMessage(saved),
+      },
     });
     expect(JSON.stringify(notice.presentation)).toContain("Workspace storage operation did not finish");
+    expect(JSON.stringify(notice.metadata)).toContain("Workspace storage operation is incomplete");
     expect(notice.body).toContain("no agent work started");
     expect(notice.body).not.toMatch(/retried automatically|tries again automatically/);
   });

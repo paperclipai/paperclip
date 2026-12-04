@@ -25,7 +25,7 @@ import { NATIVE_TOOL_RECEIPT_LIMIT_CODE } from "./native-runtime/native-tool-rec
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnostics.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-error.js";
-import { WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "./workspace-provider-failure.js";
+import { WORKSPACE_STORAGE_RETRY_CODES } from "./workspace-provider-failure.js";
 import { readProviderFailure } from "@paperclipai/shared";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -366,18 +366,15 @@ function isScheduledSandboxResumeRetry(run: HeartbeatRun, options: RunFailureRep
 }
 
 /**
- * The workspace provider reported project storage still pending before any
- * workspace effect, and the setup path scheduled the bounded retry of the same
- * workspace. The retry owns recovery; an exhausted or unscheduled retry stays reportable.
+ * The workspace provider reported a retryable pre-dispatch storage failure
+ * (`workspace_storage_pending` or `workspace_storage_incomplete`), and setup
+ * scheduled the bounded retry of the same workspace. The retry owns recovery;
+ * an exhausted or unscheduled retry stays reportable.
  */
-function isScheduledWorkspaceStoragePendingRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
-  return run.status === "failed" && run.errorCode === WORKSPACE_STORAGE_PENDING_CODE &&
-    options.workspaceStoragePendingRetry === "scheduled";
-}
-
-function isScheduledWorkspaceStorageIncompleteRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
-  return run.status === "failed" && run.errorCode === WORKSPACE_STORAGE_INCOMPLETE_CODE &&
-    options.workspaceStorageIncompleteRetry === "scheduled";
+function isScheduledWorkspaceStorageRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+  return run.status === "failed" && typeof run.errorCode === "string"
+    && WORKSPACE_STORAGE_RETRY_CODES.has(run.errorCode)
+    && options.workspaceStorageRetry === "scheduled";
 }
 
 const providerAuthErrorCodes = new Set(["claude_auth_required", "acpx_auth_required"]);
@@ -435,8 +432,7 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
   if (isPendingNativeRetry(run)) return Promise.resolve();
   // The setup path reports this run again once it has decided the retry.
   if (options.reviewedChatRetry === "pending" || options.sandboxResumeRetry === "pending"
-    || options.workspaceStoragePendingRetry === "pending"
-    || options.workspaceStorageIncompleteRetry === "pending") return Promise.resolve();
+    || options.workspaceStorageRetry === "pending") return Promise.resolve();
   if (mode === "unexpected" && (
     isMissingSecretConfigurationBlocker(run, options) ||
     isAiConnectionSelectionBlocker(run, options) ||
@@ -452,8 +448,7 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
     isAcpProviderAccessFailure(run, options) ||
     isScheduledReviewedChatRetry(run, options) ||
     isScheduledSandboxResumeRetry(run, options) ||
-    isScheduledWorkspaceStoragePendingRetry(run, options) ||
-    isScheduledWorkspaceStorageIncompleteRetry(run, options) ||
+    isScheduledWorkspaceStorageRetry(run, options) ||
     isRestartInterruptedSetup(run)
   )) return Promise.resolve();
   const runStatus = run.status;
