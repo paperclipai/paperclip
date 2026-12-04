@@ -246,7 +246,6 @@ function toDeferredWakeCandidate(row: typeof agentWakeupRequests.$inferSelect): 
   };
 }
 
-/** A host port that also takes the reader its database reads must use. */
 type HostPortWithReader<K extends keyof WakeQueueHost> = (
   input: Parameters<WakeQueueHost[K]>[0],
   reader: Pick<Db, "select">,
@@ -258,10 +257,6 @@ export type WakeQueuePostgresAdapterDeps = {
   resolveSessionBeforeForWakeup: HostPortWithReader<"resolveSessionBeforeForWakeup">;
 };
 
-// The host ports run while the release transaction holds a pool connection.
-// They read on that transaction: a pool read would wait for a second
-// connection, and enough concurrent releases empty the pool and deadlock
-// inside Node, where Postgres sees no lock wait.
 function buildHost(tx: Db, deps: WakeQueuePostgresAdapterDeps): WakeQueueHost {
   return {
     resolveResponsibleUserId: (input) => deps.resolveResponsibleUserId(input, tx),

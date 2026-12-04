@@ -1552,9 +1552,6 @@ export function createHeartbeatRunState(db: Db) {
     explicitResumeSession: Awaited<
       ReturnType<typeof resolveExplicitResumeSessionOverride>
     > | null;
-    // Inside a wake transaction, pass the transaction. A pool read there waits
-    // for a free connection while holding one; enough concurrent wakes empty
-    // the pool and deadlock inside Node, where Postgres cannot see it.
     reader?: Pick<Db, "select">;
   }) {
     if (

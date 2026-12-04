@@ -32,9 +32,7 @@ export type ReleaseTransactionResult = {
 };
 
 /**
- * The three host callbacks the release use case needs. The Postgres adapter
- * binds them to the module's own transaction, so their reads never wait for
- * a second pool connection while the release holds one. Two of them take the
+ * The three host callbacks the release use case needs. Two of them take the
  * transaction-scoped issue snapshot instead of an issue id.
  */
 export interface WakeQueueHost {

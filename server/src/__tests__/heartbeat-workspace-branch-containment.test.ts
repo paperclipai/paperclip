@@ -1263,16 +1263,11 @@ describeEmbeddedPostgres("heartbeat workspace branch containment", () => {
   });
 
   it("admits an issue wake when every pool connection is held by a wake transaction", async () => {
-    // Live 2026-12-04: ten concurrent wakes each held a pool connection inside
-    // the admission transaction and then read the task session on the pool, so
-    // all ten waited on each other inside Node. A one-connection pool is the
-    // single-wake version of that deadlock.
     const { issueId, agentId } = await seedProjectlessWorktreeIssue();
     const narrowDb = createDb(externalTestDatabaseUrl ?? tempDb!.connectionString, { maxConnections: 1 });
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const outcome = await Promise.race([
-        // issue_assigned starts a fresh session and skips the task-session read.
         heartbeatService(narrowDb).wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
           payload: { issueId }, contextSnapshot: { issueId, wakeReason: "issue_commented" } }).then(run => ({ run })),
         new Promise<"deadlocked">(resolve => { timer = setTimeout(() => resolve("deadlocked"), 15_000); }),
@@ -1287,8 +1282,6 @@ describeEmbeddedPostgres("heartbeat workspace branch containment", () => {
   }, 30_000);
 
   it("resolves a comment wake's responsible user on the wake transaction", async () => {
-    // Same deadlock, one step later: a fresh issue run resolves its responsible
-    // user from the wake comment's author inside the admission transaction.
     const { issueId, agentId, companyId } = await seedProjectlessWorktreeIssue();
     await db.update(issues).set({ executionWorkspaceSettings: null, responsibleUserId: null }).where(eq(issues.id, issueId));
     const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user",

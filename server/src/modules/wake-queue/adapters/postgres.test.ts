@@ -769,10 +769,6 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
   });
 
   it("runs the host ports on the release transaction, so a one-connection pool still promotes", async () => {
-    // Live 2026-12-04: wake transactions that read on the pool while holding a
-    // pool connection emptied the pool and waited on each other inside Node.
-    // The host ports read through the reader they are given; on a
-    // one-connection pool any read that is not the release transaction hangs.
     const companyId = await seedCompany(), agentId = await seedAgent({ companyId });
     const issueId = await seedIssue({ companyId, status: "in_progress", assigneeAgentId: agentId });
     const runId = await seedRun({ companyId, agentId, status: "succeeded", contextSnapshot: { issueId } });

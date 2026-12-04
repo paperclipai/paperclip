@@ -3396,7 +3396,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const isolatedWorkspacesEnabled =
       experimentalSettings?.enableIsolatedWorkspaces === true;
     let operatorResponsibleUserId: string | null = opts.manualUserWake ? opts.requestedByActorId! : null;
-    // Both callers hold a wake transaction; `reader` is that transaction.
     const resolveQueuedResponsibleUserId = async (
       issueContext: IssueAttributionSnapshot | null,
       reader: Pick<Db, "select">,
