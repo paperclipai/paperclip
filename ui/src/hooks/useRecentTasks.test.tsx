@@ -12,7 +12,7 @@ import {
   readRecentTasks,
   recordRecentTask,
   recordStartedRoutineRunTask,
-  restoreRecentTaskVisit,
+  settleRecentTaskVisit,
   RECENT_TASKS_UPDATED_EVENT,
 } from "@/lib/recent-tasks";
 import { RECENT_TASK_SUMMARY_CONCURRENCY, useRecentTasks } from "./useRecentTasks";
@@ -386,22 +386,40 @@ describe("recent task synchronization", () => {
       .toEqual([["older", "Older", 200], ["existing", "Existing", 60]]);
   });
 
-  it("restores an opened automatic task when its read is saved after a summary pruned it", async () => {
+  it("keeps an opened automatic task until its read is saved, then shows it", async () => {
     const opened = { ...task(10, "Routine result"), id: "opened", isParticipantForMe: false };
-    recordRecentTask(opened, "user-1", 100);
+    recordRecentTask(opened, "user-1", 100, { awaitingRead: true });
+    // The summary read races ahead of the read state that makes it eligible.
     summaries.mockResolvedValue([{ ...opened, isRecentEligibleForMe: false }]);
     const cache = client();
     await act(async () => root.render(<QueryClientProvider client={cache}><RecentTasks name="race" /></QueryClientProvider>));
     await flush();
-    expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
+    expect(container.textContent).toBe("");
+    expect(readRecentTasks(storageKey, "company-1").map(entry => entry.id)).toEqual(["opened"]);
     summaries.mockResolvedValue([{ ...opened, isRecentEligibleForMe: true }]);
-    await act(async () => { restoreRecentTaskVisit("company-1", "opened", "user-1"); });
+    await act(async () => {
+      settleRecentTaskVisit("company-1", "opened", "user-1");
+      await cache.invalidateQueries({ queryKey: queryKeys.issues.summaries("company-1") });
+    });
     await flush();
     expect(container.textContent).toBe("Routine result:todo");
-    expect(readRecentTasks(storageKey, "company-1")[0]?.recordedAt).toBe(100);
-    // A restore applies once; an unrelated later read does not resurrect it.
-    await act(async () => { restoreRecentTaskVisit("company-1", "opened", "user-1"); });
-    expect(readRecentTasks(storageKey, "company-1")).toHaveLength(1);
+    expect(readRecentTasks(storageKey, "company-1")[0]).toMatchObject({ recordedAt: 100 });
+    expect(readRecentTasks(storageKey, "company-1")[0]).not.toHaveProperty("awaitingRead");
+  });
+
+  it("prunes an opened task after its read settles without making it eligible", async () => {
+    const opened = { ...task(10, "Failed read"), id: "opened", isParticipantForMe: false };
+    recordRecentTask(opened, "user-1", 100, { awaitingRead: true });
+    summaries.mockResolvedValue([{ ...opened, isRecentEligibleForMe: false }]);
+    const cache = client();
+    await act(async () => root.render(<QueryClientProvider client={cache}><RecentTasks name="failed" /></QueryClientProvider>));
+    await flush();
+    await act(async () => {
+      settleRecentTaskVisit("company-1", "opened", "user-1");
+      await cache.invalidateQueries({ queryKey: queryKeys.issues.summaries("company-1") });
+    });
+    await flush();
+    expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
   });
 
   it("fetches a 25-task history in one request", async () => {

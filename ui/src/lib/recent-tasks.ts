@@ -19,6 +19,12 @@ export interface RecentTaskEntry {
   // Server version of the title/status snapshot, independent of comment activity.
   // Legacy entries have no version until a detail query refreshes them.
   snapshotUpdatedAt?: number;
+  /**
+   * A fresh visit whose read is not saved yet. The read state is what makes an
+   * opened automatic task eligible, so the entry is kept (but not shown) until
+   * the read finishes. Stored so every tab honors it.
+   */
+  awaitingRead?: boolean;
 }
 
 interface RecentTasksUpdatedDetail {
@@ -142,6 +148,7 @@ export function recordRecentTask(
   issue: Pick<Issue, "id" | "companyId" | "title" | "identifier" | "status" | "displayStatus" | "externalConversationState" | "blockerAttention" | "updatedAt" | "conversationAgentId" | "archivedAt">,
   userId: string | null | undefined,
   recordedAt?: number,
+  options?: { awaitingRead?: boolean },
 ) {
   if (issue.conversationAgentId || issue.archivedAt) return;
   const storageKey = getRecentTasksStorageKey(issue.companyId, userId);
@@ -170,6 +177,7 @@ export function recordRecentTask(
     ...snapshot,
     // A comment can promote activity even when its task details are stale.
     recordedAt: Math.max(activityAt, snapshot.recordedAt),
+    ...(options?.awaitingRead ? { awaitingRead: true } : {}),
   };
   if (
     existing
@@ -181,6 +189,7 @@ export function recordRecentTask(
     && sameBlockerAttention(existing.blockerAttention, entry.blockerAttention)
     && existing.recordedAt === entry.recordedAt
     && existing.snapshotUpdatedAt === entry.snapshotUpdatedAt
+    && existing.awaitingRead === entry.awaitingRead
   ) return;
 
   writeRecentTasks(
@@ -213,12 +222,6 @@ export function recordStartedRoutineRunTask(
   writeRecentTasks(storageKey, [entry, ...current.filter((candidate) => candidate.id !== issueId)]);
 }
 
-// Entries pruned in this tab, kept so a read that confirms a visit later can
-// restore them. Opening a task records the visit before its read is saved, so
-// a summary read can race ahead of the read state that makes it eligible.
-const prunedThisSession = new Map<string, RecentTaskEntry>();
-const prunedKey = (storageKey: string, issueId: string) => `${storageKey}\n${issueId}`;
-
 export function pruneRecentTasks(
   storageKey: string,
   companyId: string,
@@ -226,27 +229,24 @@ export function pruneRecentTasks(
 ) {
   if (removeIds.size === 0) return;
   const current = readRecentTasks(storageKey, companyId);
-  const next = current.filter((entry) => !removeIds.has(entry.id));
-  if (next.length === current.length) return;
-  for (const entry of current) {
-    if (removeIds.has(entry.id)) prunedThisSession.set(prunedKey(storageKey, entry.id), entry);
-  }
-  writeRecentTasks(storageKey, next);
+  // A visit waiting for its read cannot be judged yet; the read decides it.
+  const next = current.filter((entry) => entry.awaitingRead || !removeIds.has(entry.id));
+  if (next.length !== current.length) writeRecentTasks(storageKey, next);
 }
 
 /**
- * Restores a visit that was pruned before its read state was saved. The next
- * navigation summary still decides whether the entry is shown or pruned again.
+ * Ends the wait that a fresh visit started. Call it when the visit's read
+ * settles; the next navigation summary then shows or prunes the entry.
  */
-export function restoreRecentTaskVisit(companyId: string, issueId: string, userId: string | null | undefined) {
+export function settleRecentTaskVisit(companyId: string, issueId: string, userId: string | null | undefined) {
   const storageKey = getRecentTasksStorageKey(companyId, userId);
-  const key = prunedKey(storageKey, issueId);
-  const pruned = prunedThisSession.get(key);
-  if (!pruned) return;
-  prunedThisSession.delete(key);
   const current = readRecentTasks(storageKey, companyId);
-  if (current.some((entry) => entry.id === issueId)) return;
-  writeRecentTasks(storageKey, [pruned, ...current]);
+  if (!current.some((entry) => entry.id === issueId && entry.awaitingRead)) return;
+  writeRecentTasks(storageKey, current.map((entry) => {
+    if (entry.id !== issueId) return entry;
+    const { awaitingRead: _awaitingRead, ...settled } = entry;
+    return settled;
+  }));
 }
 
 export function updateRecentTaskSnapshots(
