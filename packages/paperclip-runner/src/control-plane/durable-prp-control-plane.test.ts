@@ -6027,6 +6027,56 @@ describe("DurablePrpControlPlane", () => {
     }
   });
 
+  it("still journals the commands that retire a Runner once work has filled the journal", () => {
+    // A warm Runner carries its journal across runs. Once ordinary work
+    // fills it, the next run must still be able to stop, drain and suspend
+    // the old Runner, or the sandbox can never be handed on.
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-prp-full-journal-retire-"));
+    const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+    const controlPlane = new DurablePrpControlPlane(options);
+    try {
+      for (let index = 0; index < 500; index += 1) {
+        controlPlane.queueCommand("turn.start", { prompt: `work ${index}` }, `work-${index}`);
+      }
+      expect(() => controlPlane.queueCommand("turn.start", { prompt: "one more" }, "work-over"))
+        .toThrow("Durable PRP command journal bound exceeded: command_journal_full.");
+      expect(() => controlPlane.queueCommand("session.snapshot", {}, "snapshot-over"))
+        .toThrow("command_journal_full");
+
+      const retirement = [
+        controlPlane.queueCommand("turn.stop", { reason: "transport closing after durable run terminal" }, "retire-stop"),
+        controlPlane.queueCommand("runner.drain", {}, "retire-drain"),
+        controlPlane.queueCommand("runner.suspend", {}, "retire-suspend"),
+        controlPlane.queueCommand("runner.shutdown", {}, "retire-shutdown"),
+      ];
+      expect(retirement.map((command) => command.controllerSeq)).toEqual([501, 502, 503, 504]);
+      // Retirement headroom is not more room for work.
+      expect(() => controlPlane.queueCommand("turn.start", { prompt: "after retirement" }, "work-after"))
+        .toThrow("command_journal_full");
+
+      // The over-bound journal stays restorable by the next controller.
+      const restored = new DurablePrpControlPlane(options);
+      expect(restored.store.state.commands).toHaveLength(504);
+      expect(restored.getCommand("retire-suspend")?.type).toBe("runner.suspend");
+
+      // The headroom is bounded too: a retirement that keeps failing cannot
+      // grow the journal without limit.
+      let reserveFull: unknown = null;
+      for (let index = 0; index < 1_000 && reserveFull === null; index += 1) {
+        try {
+          restored.queueCommand("runner.suspend", {}, `retire-suspend-again-${index}`);
+        } catch (error) {
+          reserveFull = error;
+        }
+      }
+      expect(String(reserveFull)).toContain("command_journal_full");
+      expect(restored.store.state.commands.length).toBeLessThan(600);
+      expect(new DurablePrpControlPlane(options).store.state.commands).toHaveLength(restored.store.state.commands.length);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("acknowledges an indeterminate suspension in the Runner's journal status and keeps its fence", async () => {
     // A runnerd killed inside runner.suspend journals it as indeterminate. The
     // next runnerd replays it from the welcome as `failed` with

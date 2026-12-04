@@ -67,6 +67,16 @@ const maxFrameBytes = 1024 * 1024;
 const maxCommandBytes = Math.floor((maxFrameBytes - 4 * 1024) / 2);
 const RUN_ATTACH_ENVELOPE_BYTES = 32 * 1024;
 const maxCommands = 500;
+// A warm Runner carries its journal from run to run. When ordinary work has
+// filled it, the next owner must still be able to stop, drain, close and
+// suspend that Runner: otherwise the sandbox can never be handed on. These
+// commands get a small bounded reserve past the work bound, which work can
+// never use, and restored journals accept that reserve.
+const retirementCommandTypes: ReadonlySet<string> = new Set([
+  "turn.stop", "runner.drain", "session.close", "runner.suspend", "runner.shutdown",
+]);
+const retirementCommandReserve = 32;
+const maxStoredCommands = maxCommands + retirementCommandReserve;
 const maxCommandsAtAttach = 32;
 const maxEventsPerAck = 64;
 class CommandJournalLimitError extends Error {
@@ -608,7 +618,7 @@ function checkpointState(records: ReadonlyMap<string, string>) {
     .sort((a, b) => Number(a.slice(prefix.length)) - Number(b.slice(prefix.length)));
   const commandKeys = v2 ? keys("command:") : header.commands;
   const eventKeys = v2 ? keys("event:") : header.events;
-  if (!Array.isArray(commandKeys) || commandKeys.length > maxCommands
+  if (!Array.isArray(commandKeys) || commandKeys.length > maxStoredCommands
     || !Array.isArray(eventKeys) || eventKeys.length > maxCommittedEventWindow
     || commandKeys.some(key => typeof key !== "string" || !/^command:\d+$/.test(key))
     || eventKeys.some(key => typeof key !== "string" || !/^event:\d+$/.test(key))
@@ -1209,7 +1219,7 @@ function isStoredCoreState(
     !isRecord(value.tickets) ||
     !isRecord(value.leases) ||
     !Array.isArray(commands) ||
-    commands.length > maxCommands ||
+    commands.length > maxStoredCommands ||
     !Array.isArray(events) ||
     events.length > maxCommittedEventWindow ||
     !Number.isSafeInteger(value.ackedSourceSeq) ||
@@ -3160,7 +3170,7 @@ export class DurablePrpControlPlane {
       status: "pending",
       result: null,
     };
-    if (this.#store.state.commands.length >= maxCommands)
+    if (this.#store.state.commands.length >= (retirementCommandTypes.has(type) ? maxStoredCommands : maxCommands))
       throw new CommandJournalLimitError("command_journal_full");
     if (Buffer.byteLength(JSON.stringify(command)) > maxCommandBytes)
       throw new CommandJournalLimitError("command_payload_too_large");
