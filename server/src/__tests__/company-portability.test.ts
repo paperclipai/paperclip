@@ -3622,7 +3622,7 @@ describe("company portability", () => {
     });
   });
 
-  it("disables timer heartbeats and strips raw provider tracing on created imports", async () => {
+  it("preserves the saved concurrency limit, disables timers, and strips raw tracing on imported agents", async () => {
     const portability = companyPortabilityService({} as any);
 
     companySvc.create.mockResolvedValue({
@@ -3641,6 +3641,7 @@ describe("company portability", () => {
       ...agent,
       runtimeConfig: {
         ...((agent.runtimeConfig ?? {}) as Record<string, unknown>),
+        heartbeat: { enabled: true, maxConcurrentRuns: 20 },
         debug: { providerTrace: "raw", retainedDebugSetting: true },
       },
     })));
@@ -3753,7 +3754,6 @@ describe("company portability", () => {
       runtimeConfig: {
         heartbeat: {
           enabled: false,
-          maxConcurrentRuns: 20,
         },
       },
     }), { createdByUserId: "user-1" });

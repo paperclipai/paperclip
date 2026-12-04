@@ -63,6 +63,14 @@ function createApp(
 }
 
 describe("GET /health", () => {
+  it("exposes only valid deployment model preferences to the onboarding client", async () => {
+    const app = createApp(undefined, testServerInfo, undefined, {
+      PAPERCLIP_ONBOARDING_MODELS: '{"example_local":["preferred","compatible"]}',
+    });
+    const res = await request(app).get("/health");
+    expect(res.body.onboardingModels).toEqual({ example_local: ["preferred", "compatible"] });
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     mockReadPersistedDevServerStatus.mockReturnValue(undefined);
@@ -114,6 +122,20 @@ describe("GET /health", () => {
       stackSlug: "acme",
       cloudBaseUrl: "https://app.paperclip.app",
     });
+  });
+
+  it("publishes deployment harness policy and reflects configuration updates", async () => {
+    const env = {
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
+      PAPERCLIP_PRIMARY_HOST: "example.paperclip.app",
+      PAPERCLIP_AVAILABLE_HARNESSES: '["gemini_local","plugin:example"]',
+    };
+    const app = createApp(undefined, testServerInfo, undefined, env);
+    expect((await request(app).get("/health")).body.cloud.availableHarnesses).toEqual(["gemini_local", "plugin:example"]);
+    env.PAPERCLIP_AVAILABLE_HARNESSES = "[]";
+    expect((await request(app).get("/health")).body.cloud.availableHarnesses).toEqual([]);
+    env.PAPERCLIP_AVAILABLE_HARNESSES = "invalid";
+    expect((await request(app).get("/health")).body.cloud.availableHarnesses).toEqual([]);
   });
 
   it("lists operator-hidden settings and drops unknown keys", async () => {
@@ -383,6 +405,7 @@ describe("GET /health", () => {
       deploymentMode: "authenticated",
       deploymentExposure: "public",
       localAiLoginSupported: false,
+      hostedGoogleAiLoginSupported: true,
       commit: testServerInfo.git.fullSha,
       bootstrapStatus: "ready",
       bootstrapInviteActive: false,
@@ -441,6 +464,7 @@ describe("GET /health", () => {
       deploymentMode: "authenticated",
       deploymentExposure: "public",
       localAiLoginSupported: false,
+      hostedGoogleAiLoginSupported: true,
       commit: testServerInfo.git.fullSha,
       bootstrapStatus: "ready",
       bootstrapInviteActive: false,
@@ -480,6 +504,7 @@ describe("GET /health", () => {
       deploymentMode: "authenticated",
       deploymentExposure: "public",
       localAiLoginSupported: false,
+      hostedGoogleAiLoginSupported: true,
       commit: testServerInfo.git.fullSha,
       bootstrapStatus: "ready",
       bootstrapInviteActive: false,

@@ -4,6 +4,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   __resetPageDiagnostics,
   buildBrowserErrorContext,
+  buildQueryErrorContext,
+  classifyThrownValue,
+  queryKindFor,
   readPageLifecycle,
   sanitizeComponentStack,
   startPageDiagnostics,
@@ -15,6 +18,34 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   document.documentElement.className = "";
+});
+
+describe("query error context", () => {
+  it("keeps only a static query key name", () => {
+    expect(queryKindFor(["issues", "company-uuid", "detail", "PAP-1"])).toBe("issues");
+    expect(queryKindFor(["agent-commentary", "company-uuid"])).toBe("agent-commentary");
+    expect(queryKindFor(["266ff1d0-6be9-47cb-b2ed-300fce5fbcd3"])).toBe("other");
+    expect(queryKindFor(["abcdefab-abcd-4bcd-abcd-abcdefabcdef"])).toBe("other");
+    expect(queryKindFor(["PAP-1"])).toBe("other");
+    expect(queryKindFor(["person@example.com"])).toBe("other");
+    expect(queryKindFor(["a".repeat(65)])).toBe("other");
+    expect(queryKindFor([{ companyId: "company-uuid" }])).toBe("other");
+    expect(queryKindFor([])).toBe("other");
+  });
+
+  it("fingerprints an HTTP failure by status and query name", () => {
+    const error = Object.assign(new Error("Internal server error"), { status: 500 });
+    expect(buildQueryErrorContext(error, ["issues", "company-uuid"])).toEqual({
+      tags: { query_kind: "issues", api_status: "500" },
+      fingerprint: ["api-error", "500", "issues"],
+    });
+  });
+
+  it("keeps default stack grouping for an error without an HTTP status", () => {
+    expect(buildQueryErrorContext(new TypeError("x is undefined"), ["issues"])).toEqual({
+      tags: { query_kind: "issues" },
+    });
+  });
 });
 
 describe("browser error context", () => {
@@ -58,7 +89,7 @@ unrecognized private content`;
     const result = buildBrowserErrorContext({ boundary: "app" });
     document.documentElement.classList.add("translated-ltr");
     expect(result.contexts.browser_state).toEqual({
-      ready_state: "interactive", visibility_state: "hidden", translation_marker: false,
+      ready_state: "interactive", visibility_state: "hidden", translation_marker: false, automation: false,
     });
   });
 
@@ -69,10 +100,46 @@ unrecognized private content`;
       tags: { react_error_boundary: "app" },
       contexts: {
         react: { componentStack: "\n    at TaskDetail" },
-        browser_state: { visibility_state: document.visibilityState },
+        browser_state: { visibility_state: document.visibilityState, automation: false },
         page_lifecycle: expect.objectContaining({ pagehide_seen: false }),
       },
     });
+  });
+
+  function withWebdriver(get: () => unknown, run: () => void) {
+    Object.defineProperty(navigator, "webdriver", { configurable: true, get });
+    try {
+      run();
+    } finally {
+      delete (navigator as unknown as Record<string, unknown>).webdriver;
+    }
+  }
+
+  it("records whether a WebDriver session controls the browser", () => {
+    withWebdriver(() => true, () => {
+      expect(buildBrowserErrorContext({ boundary: "app" }).contexts.browser_state).toHaveProperty("automation", true);
+    });
+  });
+
+  it("keeps other browser state when the automation flag cannot be read", () => {
+    withWebdriver(() => { throw new Error("unavailable"); }, () => {
+      const state = buildBrowserErrorContext({ boundary: "app" }).contexts.browser_state;
+      expect(state).not.toHaveProperty("automation");
+      expect(state).toHaveProperty("translation_marker", false);
+    });
+  });
+
+  it("classifies a thrown value by its kind and whether its stack has frames", () => {
+    const withStack = (stack: string) => Object.assign(new Error("failure"), { stack });
+    expect(classifyThrownValue("844g8")).toBe("string");
+    expect(classifyThrownValue(null)).toBe("null");
+    expect(classifyThrownValue(undefined)).toBe("undefined");
+    expect(classifyThrownValue(withStack("Error: failure\n    at handler (https://tenant.example/a.js:1:2)"))).toBe("error");
+    expect(classifyThrownValue(withStack("handler@https://tenant.example/a.js:1:2"))).toBe("error");
+    expect(classifyThrownValue(withStack("global code@https://tenant.example/a.js:3:4\n"))).toBe("error");
+    expect(classifyThrownValue(withStack("Error: failure"))).toBe("error_stackless");
+    expect(classifyThrownValue(withStack("Error: failed at 12:34:56"))).toBe("error_stackless");
+    expect(classifyThrownValue(withStack(""))).toBe("error_stackless");
   });
 
   it("does not require a browser document", () => {
