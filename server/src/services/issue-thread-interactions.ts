@@ -62,6 +62,7 @@ import {
   toolOauthStates,
 } from "@paperclipai/db";
 import {
+  trackInteractionCreated,
   trackInteractionResolved,
 } from "@paperclipai/shared/telemetry";
 import type {
@@ -1838,6 +1839,14 @@ async function emitInteractionResolvedTelemetry(
   }
 }
 
+function telemetryInteractionKind(kind: IssueThreadInteractionKind) {
+  return kind === "connection_intent" || kind === "suggest_routine"
+    || kind === "propose_responsibility_bar" || kind === "propose_automation"
+    || kind === "propose_dashboard_changes"
+    ? "other"
+    : kind;
+}
+
 export async function emitInteractionCreatedTelemetry(
   db: Pick<Db, "transaction">,
   { issue, ...args }: {
@@ -1846,10 +1855,31 @@ export async function emitInteractionCreatedTelemetry(
     usedDeprecatedResolverPolicyAlias: boolean;
   },
 ) {
-  if (!getTelemetryClient()) return;
-  // Callers may hand us an open transaction. Run this best-effort read in its
-  // own (nested => savepoint) transaction so a failed telemetry read can never
-  // abort the caller's transaction and roll back the interaction.
+  const telemetryClient = getTelemetryClient();
+  if (!telemetryClient) return;
+  const interactionKind = telemetryInteractionKind(args.interactionKind);
+
+  if (telemetryClient.privateRefsHashed !== false) {
+    // Self-hosted/collector delivery: unchanged event. No owner read, no
+    // person, no task reference.
+    try {
+      withTelemetryCompany(issue.companyId, () => trackInteractionCreated(telemetryClient, {
+        interactionKind,
+        usedDeprecatedResolverPolicyAlias: args.usedDeprecatedResolverPolicyAlias,
+      }));
+    } catch (error) {
+      console.error(
+        "[paperclip] Failed to emit interaction.created telemetry",
+        error,
+      );
+    }
+    return;
+  }
+
+  // Cloud direct delivery: attribute the event to the task's person and send
+  // the raw task id. Callers may hand us an open transaction, so run this
+  // best-effort read in its own (nested => savepoint) transaction; a failed
+  // telemetry read can never abort the caller's transaction.
   const task = await db
     .transaction(async (read) => (await read
       .select({ createdByUserId: issues.createdByUserId, responsibleUserId: issues.responsibleUserId })
@@ -1865,12 +1895,7 @@ export async function emitInteractionCreatedTelemetry(
     taskId: issue.id,
     task,
     usedDeprecatedResolverPolicyAlias: args.usedDeprecatedResolverPolicyAlias,
-    interactionKind:
-      args.interactionKind === "connection_intent" || args.interactionKind === "suggest_routine"
-        || args.interactionKind === "propose_responsibility_bar" || args.interactionKind === "propose_automation"
-        || args.interactionKind === "propose_dashboard_changes"
-        ? "other"
-        : args.interactionKind,
+    interactionKind,
   });
 }
 

@@ -519,7 +519,7 @@ describe("server telemetry sender selection", () => {
     trackInteractionCreated(client, { interactionKind: "ask_user_questions", usedDeprecatedResolverPolicyAlias: false, taskId: NUDGE_TASK_ID });
   }
 
-  it("self-hosted: nudge events send only the hashed task id to the collector", async () => {
+  it("self-hosted: nudge events send no task id at all to the collector", async () => {
     const client = initTelemetry({ enabled: true }, { env: {} })!;
     const person = resolveTelemetryPerson({ taskCreatedByUserId: "user-creator" });
     withTelemetryActor({ companyId: "company-bg", person }, () => emitNudgeEvents(client));
@@ -529,10 +529,10 @@ describe("server telemetry sender selection", () => {
     const body = String((fetchMock.mock.calls[0]![1] as RequestInit).body);
     const events = JSON.parse(body).events.filter((event: { name: string }) => event.name !== "server.started");
     expect(events.map((event: { name: string }) => event.name)).toEqual(NUDGE_EVENTS);
-    expect(hashed).toMatch(/^[0-9a-f]{16}$/);
     for (const event of events as Array<{ dimensions: Record<string, unknown> }>) {
-      expect(event.dimensions.task_id).toBe(hashed);
+      expect(event.dimensions).not.toHaveProperty("task_id");
     }
+    expect(body).not.toContain(hashed);
     expect(body).not.toContain(NUDGE_TASK_ID);
     expect(body).not.toContain("user-creator");
   });

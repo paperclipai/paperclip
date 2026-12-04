@@ -16,6 +16,16 @@ function emitPrivateRef(client: TelemetryClient, value: string): string {
   return client.privateRefsHashed === false ? value : client.hashPrivateRef(value);
 }
 
+/**
+ * Cloud-only task reference for lifecycle events. Cloud direct delivery
+ * (`privateRefsHashed === false`) gets the raw task id so lifecycle emails can
+ * deep-link to the task. Self-hosted/collector delivery gets no field at all —
+ * not even a hash — so OSS installs send exactly what they sent before.
+ */
+function cloudOnlyTaskRef(client: TelemetryClient, taskId: string | undefined): { task_id?: string } {
+  return taskId && client.privateRefsHashed === false ? { task_id: taskId } : {};
+}
+
 export function trackInstallStarted(client: TelemetryClient): void {
   client.track("install.started", {});
 }
@@ -209,7 +219,7 @@ export function trackTaskCompleted(
   client.track("task.completed", {
     completed_by_kind: asEventDimension(dims.completedByKind),
     is_subtask: dims.isSubtask,
-    ...(dims.taskId ? { task_id: emitPrivateRef(client, dims.taskId) } : {}),
+    ...cloudOnlyTaskRef(client, dims.taskId),
   });
 }
 
@@ -224,7 +234,7 @@ export function trackTaskBlocked(
   client.track("task.blocked", {
     blocked_reason: asEventDimension(dims.blockedReason),
     blocked_by_kind: asEventDimension(dims.blockedByKind),
-    ...(dims.taskId ? { task_id: emitPrivateRef(client, dims.taskId) } : {}),
+    ...cloudOnlyTaskRef(client, dims.taskId),
   });
 }
 
@@ -239,7 +249,7 @@ export function trackPlanCreated(
   client.track("plan.created", {
     created_by_kind: asEventDimension(dims.createdByKind),
     at_task_creation: dims.atTaskCreation,
-    ...(dims.taskId ? { task_id: emitPrivateRef(client, dims.taskId) } : {}),
+    ...cloudOnlyTaskRef(client, dims.taskId),
   });
 }
 
@@ -269,7 +279,7 @@ export function trackArtifactCreated(
     artifact_type: asEventDimension(dims.artifactType),
     provider: asEventDimension(dims.provider),
     creation_flow: asEventDimension(dims.creationFlow),
-    ...(dims.taskId ? { task_id: emitPrivateRef(client, dims.taskId) } : {}),
+    ...cloudOnlyTaskRef(client, dims.taskId),
   });
 }
 
@@ -392,7 +402,7 @@ export function trackInteractionCreated(
   client.track("interaction.created", {
     interaction_kind: asEventDimension(dims.interactionKind),
     used_deprecated_resolver_policy_alias: dims.usedDeprecatedResolverPolicyAlias,
-    ...(dims.taskId ? { task_id: emitPrivateRef(client, dims.taskId) } : {}),
+    ...cloudOnlyTaskRef(client, dims.taskId),
   });
 }
 

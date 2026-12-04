@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TelemetryClient, type TelemetryTransport } from "./client.js";
 import {
+  trackAgentTaskCompleted,
   trackAgentTaskRun,
   trackArtifactCreated,
   trackInteractionCreated,
@@ -80,7 +81,7 @@ describe("product lifecycle telemetry helpers", () => {
     ]);
   });
 
-  it("emits task_id on the nudge events: hashed on the collector path, raw when the transport opts out of hashing", () => {
+  it("emits task_id on the nudge events only on Cloud direct delivery (raw), never on the collector path", () => {
     const taskId = "00000000-0000-4000-8000-0000000000a1";
     const emitNudges = (client: TelemetryClient) => {
       trackTaskCompleted(client, { completedByKind: "agent", isSubtask: false, taskId });
@@ -94,12 +95,13 @@ describe("product lifecycle telemetry helpers", () => {
     const collector = makeClient();
     const collectorTrack = vi.spyOn(collector, "track");
     emitNudges(collector);
-    const hashed = collector.hashPrivateRef(taskId);
-    expect(hashed).toMatch(/^[0-9a-f]{16}$/);
     expect(collectorTrack.mock.calls.map(([name]) => name)).toEqual(eventNames);
     for (const [, dimensions] of collectorTrack.mock.calls) {
-      expect((dimensions as Record<string, unknown>).task_id).toBe(hashed);
+      expect(dimensions).not.toHaveProperty("task_id");
     }
+    // agent.task_completed keeps its existing hashed private ref on the collector path.
+    trackAgentTaskCompleted(collector, { agentRole: "engineer", agentId: "agent-1", adapterType: "claude_local", taskId });
+    expect(collectorTrack.mock.calls.at(-1)?.[1]).toMatchObject({ task_id: collector.hashPrivateRef(taskId) });
 
     const transport: TelemetryTransport = {
       hashesPrivateRefs: false,
