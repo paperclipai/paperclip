@@ -15,7 +15,7 @@ vi.mock("../../sentry.js", () => ({
 import { environmentResumeErrorData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, PluginWorkspaceOperationError, workspaceOperationErrorData } from "@paperclipai/plugin-sdk";
 import { reportRunFailure } from "../run-failure-report.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE, ReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
-import { WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
+import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
 
 const testDatabaseUrl = process.env.PAPERCLIP_TEST_DATABASE_URL;
 const embeddedPostgresSupport = testDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -227,6 +227,22 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
       ...(workspaceStorageRetry ? { workspaceStorageRetry } : {}) });
     expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
     expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
+    expect(JSON.stringify(mockCaptureRunFailure.mock.calls[0]![0])).not.toContain("private provider text");
+  });
+
+  it("keeps an updating runtime local while its wait is scheduled and reports it once the wait ends", async () => {
+    const error = workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+      message: "private provider text", data: workspaceOperationErrorData(new PluginWorkspaceOperationError("runtime_updating")) }));
+    const run = storageIncompleteRun({ errorCode: WORKSPACE_RUNTIME_UPDATING_CODE,
+      error: "The selected runtime is updating; retry the same workspace after the update",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        workspaceProviderFailure: { kind: "provider", reason: "runtime_updating", retryable: true } } });
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "pending" });
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "scheduled" });
+    expect(mockCaptureRunFailure).not.toHaveBeenCalled();
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "not_scheduled" });
+    expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
+    expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: WORKSPACE_RUNTIME_UPDATING_CODE, runStatus: "failed" });
     expect(JSON.stringify(mockCaptureRunFailure.mock.calls[0]![0])).not.toContain("private provider text");
   });
 });
