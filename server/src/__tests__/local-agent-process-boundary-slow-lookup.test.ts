@@ -109,6 +109,32 @@ describe("macOS process lookups on a loaded host", () => {
     );
   });
 
+  it("refuses board access and logs the lookup when netstat does not answer in time", async () => {
+    const host = hostReply(10);
+    state.reply = (command, args) => command === "netstat" ? { delayMs: 120_000, stdout: netstat } : host(command, args);
+    expect(await classifyWithin(300_000)).toBe("agent_run");
+    expect(state.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ command: "netstat", timedOut: true }),
+      expect.stringContaining("process lookup"),
+    );
+    expect(state.calls.filter((call) => call.command === "netstat")).toHaveLength(1);
+  });
+
+  it("refuses board access when netstat fails on its retry too", async () => {
+    const host = hostReply(10);
+    state.reply = (command, args) => command === "netstat" ? { delayMs: 10, error: "EAGAIN" } : host(command, args);
+    expect(await classifyWithin(5_000)).toBe("agent_run");
+    expect(state.calls.filter((call) => call.command === "netstat")).toHaveLength(2);
+  });
+
+  it("still reports a netstat without a process:pid column as unsupported", async () => {
+    const host = hostReply(10);
+    state.reply = (command, args) =>
+      command === "netstat" ? { delayMs: 10, stdout: netstat.replace("process:pid", "pid") } : host(command, args);
+    expect(await classifyWithin(5_000)).toBe("unsupported");
+    expect(state.warn).not.toHaveBeenCalledWith(expect.anything(), expect.stringContaining("process lookup"));
+  });
+
   it("refuses board access when a failing lookup fails again on its retry", async () => {
     const host = hostReply(10);
     state.reply = (command, args) =>

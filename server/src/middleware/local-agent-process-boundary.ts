@@ -309,7 +309,7 @@ export function parseDarwinProcessEnvironmentLine(command: string): {
 const darwinInspector: LocalProcessInspector = {
   async findPeerPids(sockets) {
     const output = await runCommand("netstat", ["-anv", "-p", "tcp"]);
-    if (output === null) return "unsupported";
+    if (output === null) return sockets.map(() => null);
     return sockets.map((socket) => {
       const { peer, server } = endpoints(socket);
       return findPeerPidInDarwinNetstat(output, peer, server);
