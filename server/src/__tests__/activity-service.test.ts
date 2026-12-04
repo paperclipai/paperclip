@@ -947,4 +947,75 @@ describeEmbeddedPostgres("activity service", () => {
       await waitForLiveness(service, companyId, issueId, [runId]);
     });
   });
+
+  describe("forIssue", () => {
+    it("returns issue events plus source-issue project and skill creations with company scoping", async () => {
+      const companyId = randomUUID();
+      const otherCompanyId = randomUUID();
+      const issueId = randomUUID();
+      const projectId = randomUUID();
+      const skillId = randomUUID();
+      await db.insert(companies).values([
+        { id: companyId, name: "Activity Co", issuePrefix: `A${companyId.slice(0, 4).toUpperCase()}` },
+        { id: otherCompanyId, name: "Other Co", issuePrefix: `B${otherCompanyId.slice(0, 4).toUpperCase()}` },
+      ]);
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Activity test issue",
+      });
+      await db.insert(activityLog).values([
+        {
+          companyId,
+          actorType: "user",
+          actorId: "user-1",
+          action: "issue.updated",
+          entityType: "issue",
+          entityId: issueId,
+          details: { field: "title" },
+          createdAt: new Date("2026-12-04T10:00:00Z"),
+        },
+        {
+          companyId,
+          actorType: "agent",
+          actorId: randomUUID(),
+          action: "project.created",
+          entityType: "project",
+          entityId: projectId,
+          details: { sourceIssueId: issueId },
+          createdAt: new Date("2026-12-04T10:01:00Z"),
+        },
+        {
+          companyId,
+          actorType: "agent",
+          actorId: randomUUID(),
+          action: "company.skill_created",
+          entityType: "company_skill",
+          entityId: skillId,
+          details: { sourceIssueId: issueId },
+          createdAt: new Date("2026-12-04T10:02:00Z"),
+        },
+        {
+          companyId: otherCompanyId,
+          actorType: "agent",
+          actorId: randomUUID(),
+          action: "project.created",
+          entityType: "project",
+          entityId: randomUUID(),
+          details: { sourceIssueId: issueId },
+          createdAt: new Date("2026-12-04T10:03:00Z"),
+        },
+      ]);
+
+      const service = activityService(db);
+      const scoped = await service.forIssue(issueId, undefined, companyId);
+      const inferred = await service.forIssue(issueId);
+      expect(scoped.map((row) => row.action)).toEqual([
+        "company.skill_created",
+        "project.created",
+        "issue.updated",
+      ]);
+      expect(inferred.map((row) => row.id)).toEqual(scoped.map((row) => row.id));
+    });
+  });
 });
