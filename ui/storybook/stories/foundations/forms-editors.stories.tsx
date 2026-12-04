@@ -500,13 +500,13 @@ function ScheduleEditorGallery() {
     <Section eyebrow="ScheduleEditor" title="Cron picker with human-readable previews">
       <div className="grid gap-4 lg:grid-cols-3">
         <StatePanel label="Empty default" detail={describeSchedule(emptyCron)}>
-          <ScheduleEditor value={emptyCron} onChange={setEmptyCron} />
+          <ScheduleEditor value={emptyCron} timeZone="UTC" onChange={setEmptyCron} />
         </StatePanel>
         <StatePanel label="Weekly filled" detail={describeSchedule(weeklyCron)}>
-          <ScheduleEditor value={weeklyCron} onChange={setWeeklyCron} />
+          <ScheduleEditor value={weeklyCron} timeZone="UTC" onChange={setWeeklyCron} />
         </StatePanel>
         <StatePanel label="Custom disabled preview" detail={describeSchedule(customCron)} disabled>
-          <ScheduleEditor value={customCron} onChange={setCustomCron} />
+          <ScheduleEditor value={customCron} timeZone="UTC" onChange={setCustomCron} />
         </StatePanel>
       </div>
     </Section>

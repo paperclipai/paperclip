@@ -103,8 +103,8 @@ function assertBounds(value: number, spec: FieldSpec): void {
   }
 }
 
-function coversEntireField(values: number[], spec: FieldSpec): boolean {
-  return values.length === spec.max - spec.min + 1 && values[0] === spec.min && values.at(-1) === spec.max;
+function isDayWildcard(token: string): boolean {
+  return token.startsWith("*") || token.split(",").includes("?");
 }
 
 /** Parse a 5-field cron expression. Returns null when it can't be parsed. */
@@ -121,8 +121,8 @@ export function parseCronExpression(expression: string | null | undefined): Pars
       daysOfMonth,
       months: parseField(tokens[3]!, FIELD_SPECS[3]!),
       daysOfWeek,
-      daysOfMonthWildcard: coversEntireField(daysOfMonth, FIELD_SPECS[2]!),
-      daysOfWeekWildcard: coversEntireField(daysOfWeek, FIELD_SPECS[4]!),
+      daysOfMonthWildcard: isDayWildcard(tokens[2]!),
+      daysOfWeekWildcard: isDayWildcard(tokens[4]!),
     };
   } catch {
     return null;

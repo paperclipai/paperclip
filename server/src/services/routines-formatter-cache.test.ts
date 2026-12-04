@@ -2,6 +2,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { nextCronTickInTimeZone } from "./routines.js";
 import * as cron from "./cron.js";
 
+describe("nextCronTickInTimeZone day matching", () => {
+  it.each([
+    ["UTC", "2026-12-04T00:00:00Z", "2026-12-04T09:00:00.000Z"],
+    ["UTC", "2026-12-11T09:00:00Z", "2026-12-15T09:00:00.000Z"],
+    ["America/New_York", "2026-12-04T00:00:00Z", "2026-12-04T14:00:00.000Z"],
+    ["America/New_York", "2026-12-11T14:00:00Z", "2026-12-15T14:00:00.000Z"],
+  ])("matches either constrained day field in %s after %s", (timeZone, after, expected) => {
+    const next = nextCronTickInTimeZone("0 9 15 * 5", timeZone, new Date(after));
+    expect(next?.toISOString()).toBe(expected);
+  });
+});
+
 describe("nextCronTickInTimeZone formatter caching", () => {
   afterEach(() => {
     vi.restoreAllMocks();

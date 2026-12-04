@@ -49,6 +49,20 @@ describe("nextCronFires", () => {
     ]);
   });
 
+  it.each([
+    ["0 9 */2 * 5", "2026-12-04T00:00:00Z", "2026-12-11T09:00:00.000Z"],
+    ["0 9 1-31 * 5", "2026-12-04T09:00:00Z", "2026-12-05T09:00:00.000Z"],
+  ])("matches on the original day-field syntax in %s", (expression, after, expected) => {
+    const fires = nextCronFires(expression, 1, { after: new Date(after), timeZone: "UTC" });
+    expect(fires[0]?.toISOString()).toBe(expected);
+  });
+
+  it.each(["?,15", "15,?"])("keeps the preview-only ? alias unrestricted in %s", (dayOfMonth) => {
+    const after = new Date("2026-12-04T09:00:00Z");
+    const fires = nextCronFires(`0 9 ${dayOfMonth} * 5`, 1, { after, timeZone: "UTC" });
+    expect(fires[0]?.toISOString()).toBe("2026-12-11T09:00:00.000Z");
+  });
+
   it("interprets cron fields in the trigger timezone", () => {
     // 14:00 in New York (EDT, UTC-4 in June) is 18:00 UTC.
     const after = new Date("2026-06-09T10:00:00Z");
