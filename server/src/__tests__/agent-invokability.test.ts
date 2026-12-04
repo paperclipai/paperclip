@@ -67,8 +67,11 @@ describe("agent invokability", () => {
     });
   });
 
-  it("treats error as a directly non-invokable status", () => {
-    expect(DIRECT_NON_INVOKABLE_STATUSES.has("error")).toBe(true);
+  it("keeps error invokable at the direct execution-start gate", () => {
+    // The advisory evaluation blocks an errored agent from new automatic work,
+    // but the atomic execution-start gate must still let a person-requested
+    // recovery run promote it to running.
+    expect(DIRECT_NON_INVOKABLE_STATUSES.has("error")).toBe(false);
   });
 
   it("lists non-terminated descendants made invalid by a terminated root", () => {
