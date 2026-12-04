@@ -38,9 +38,38 @@ function isAwaitingRead(entry: RecentTaskEntry, now: number) {
     && now - entry.awaitingRead < AWAITING_READ_TTL_MS;
 }
 
+export type RecentTaskSource = Pick<
+  Issue,
+  | "id"
+  | "companyId"
+  | "title"
+  | "identifier"
+  | "status"
+  | "displayStatus"
+  | "externalConversationState"
+  | "blockerAttention"
+  | "updatedAt"
+  | "conversationAgentId"
+  | "archivedAt"
+> & Partial<Pick<Issue, "lastActivityAt" | "hiddenAt">>;
+
 interface RecentTasksUpdatedDetail {
   storageKey: string;
   entries: RecentTaskEntry[];
+}
+
+export function isEligibleRecentTask(
+  issue: Pick<RecentTaskSource, "conversationAgentId" | "archivedAt" | "hiddenAt">,
+): boolean {
+  return !issue.conversationAgentId && !issue.archivedAt && !issue.hiddenAt;
+}
+
+export function parseRecentActivityTimestamp(
+  value: Date | string | null | undefined,
+): number | null {
+  if (value === null || value === undefined) return null;
+  const timestamp = value instanceof Date ? value.getTime() : new Date(value).getTime();
+  return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : null;
 }
 
 export function getRecentTasksStorageKey(companyId: string, userId: string | null | undefined) {
@@ -156,22 +185,26 @@ export function mergeRecentTaskSnapshot(entry: RecentTaskEntry, issue: TaskSnaps
 }
 
 export function recordRecentTask(
-  issue: Pick<Issue, "id" | "companyId" | "title" | "identifier" | "status" | "displayStatus" | "externalConversationState" | "blockerAttention" | "updatedAt" | "conversationAgentId" | "archivedAt">,
+  issue: RecentTaskSource,
   userId: string | null | undefined,
   recordedAt?: number,
   options?: { awaitingRead?: boolean },
 ) {
-  if (issue.conversationAgentId || issue.archivedAt) return;
+  if (!isEligibleRecentTask(issue)) return;
   const storageKey = getRecentTasksStorageKey(issue.companyId, userId);
   const current = readRecentTasks(storageKey, issue.companyId);
   const existing = current.find((candidate) => candidate.id === issue.id);
   const snapshotUpdatedAt = new Date(issue.updatedAt).getTime();
-  // Passive reads can seed a candidate, but only explicit local human actions
-  // advance its recency. New passive candidates go below existing history;
-  // their server update times are not personal activity.
+  // Passive opens never re-sort an existing entry. When seeding an unseen task
+  // passively, place it chronologically by its latest activity timestamp (or
+  // below existing history when no valid timestamp is available). Only explicit
+  // local user actions advance recency via `recordedAt`.
   const activityAt = recordedAt !== undefined && Number.isFinite(recordedAt)
     ? recordedAt
-    : existing?.recordedAt ?? Math.min(0, (current.at(-1)?.recordedAt ?? 1) - 1);
+    : existing?.recordedAt
+      ?? parseRecentActivityTimestamp(issue.lastActivityAt)
+      ?? parseRecentActivityTimestamp(issue.updatedAt)
+      ?? Math.min(0, (current.at(-1)?.recordedAt ?? 1) - 1);
   const snapshot: RecentTaskEntry = existing ? mergeRecentTaskSnapshot(existing, issue) : {
     id: issue.id,
     companyId: issue.companyId,
