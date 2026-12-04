@@ -75,6 +75,14 @@ Mobile task conversations size their shell to the visible viewport, with one
 message scroller and a normal flex footer for the composer. Navigation stays at
 the layout viewport bottom, behind the keyboard.
 
+A task conversation is the one exception to stable page padding. Its message
+scroller drives the navigation, measured from the latest message. Reading back
+through the thread slides the composer and the navigation away together, and
+the thread takes the freed height. The chrome hides only after the reader is
+farther back than that freed height, so hiding never snaps the thread to the
+latest message. Moving back toward the latest message, or reaching it, brings
+both back. An open keyboard always keeps the composer on screen.
+
 Cold task opens reveal the instruction and recent conversation independently of
 recovery, related metadata, and historical run activity. Saved document cards,
 the saved plan, and the bounded latest turn arrive before first reveal so they

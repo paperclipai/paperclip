@@ -130,7 +130,7 @@ export const ReadingBack: Story = {
   name: "02 · Reading back hides composer and nav",
   play: async ({ canvasElement }) => {
     const element = await settleAtLatest(canvasElement);
-    await dragThread(element, -240);
+    await dragThread(element, -480);
     await waitFor(() => {
       const state = chromeState(canvasElement);
       expect(state.main).toBe("hidden");
@@ -145,7 +145,7 @@ export const HeadingBack: Story = {
   name: "03 · Heading back restores them",
   play: async ({ canvasElement }) => {
     const element = await settleAtLatest(canvasElement);
-    await dragThread(element, -240);
+    await dragThread(element, -480);
     await waitFor(() => expect(chromeState(canvasElement).main).toBe("hidden"));
     await dragThread(element, 40);
     await waitFor(() => {

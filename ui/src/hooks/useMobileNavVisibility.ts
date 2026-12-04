@@ -40,21 +40,32 @@ export function useMobileNavVisibility(enabled: boolean, pathname: string): bool
     let current = true;
     // A bottom-anchored thread is measured from its latest message, so the
     // tracker's resting zone is the bottom of the thread instead of the top.
-    // Tucking the composer away grows the thread viewport; measuring against
-    // the bottom edge it had while the chrome was visible keeps that growth
-    // from reading as a return to the latest message (which would flicker).
-    const restingBottoms = new WeakMap<HTMLElement, number>();
+    // Tucking the chrome away grows the thread viewport at its bottom edge by
+    // the composer dock plus the nav offset. Measuring against that expanded
+    // viewport in both states keeps the reported position continuous across
+    // the change: nothing hides until the reader is far enough back that the
+    // growth cannot clamp them to the latest message, and once hidden,
+    // reaching the real bottom of the thread brings the chrome back.
+    const collapseGrowth = (scroller: HTMLElement) => {
+      if (!current) return 0;
+      const dock = scroller
+        .closest<HTMLElement>('[data-testid="task-chat-thread"]')
+        ?.querySelector<HTMLElement>('[data-testid="task-chat-composer-dock"]');
+      const main = scroller.closest<HTMLElement>("#main-content");
+      const dockHeight = dock?.getBoundingClientRect().height ?? 0;
+      const padding = main ? Number.parseFloat(getComputedStyle(main).paddingBottom) || 0 : 0;
+      return dockHeight + padding;
+    };
     const threadBounds = (scroller: HTMLElement) => {
-      const bottom = scroller.getBoundingClientRect().bottom;
-      if (current || !restingBottoms.has(scroller)) restingBottoms.set(scroller, bottom);
-      const restingHeight = scroller.clientHeight - (bottom - restingBottoms.get(scroller)!);
-      const scrollTop = Math.max(0, Math.min(scroller.scrollTop, scroller.scrollHeight - scroller.clientHeight));
-      const max = Math.max(0, scroller.scrollHeight - restingHeight);
-      return { top: max - scrollTop, max };
+      const liveMax = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      const scrollTop = Math.max(0, Math.min(scroller.scrollTop, liveMax));
+      const growth = collapseGrowth(scroller);
+      const max = Math.max(0, liveMax - growth);
+      return { top: Math.max(0, liveMax - scrollTop - growth), max };
     };
     const initial = documentBounds();
     const documentTracker = new MobileNavScrollTracker(options, initial.top, initial.max);
-    const threadTrackers = new WeakMap<HTMLElement, MobileNavScrollTracker>();
+    let threadTrackers = new WeakMap<HTMLElement, MobileNavScrollTracker>();
     // Typing in the composer keeps it on screen; the keyboard resize is not a swipe.
     const keyboardOpen = () => document.querySelector('.paperclip-app-shell[data-keyboard-open="true"]') !== null;
 
@@ -99,12 +110,23 @@ export function useMobileNavVisibility(enabled: boolean, pathname: string): bool
       });
     };
 
+    // Opening the keyboard shows the chrome; re-baseline the trackers so
+    // closing it again does not tuck the composer away under the reader.
+    const keyboardObserver = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => {
+      if (!keyboardOpen()) return;
+      documentTracker.visible = true;
+      threadTrackers = new WeakMap();
+      apply(true);
+    });
+    keyboardObserver?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-keyboard-open"], subtree: true });
+
     window.addEventListener("scroll", onDocumentScroll, { passive: true });
     // Element scroll events do not bubble, so observe nested threads in capture.
     document.addEventListener("scroll", onNestedScroll, { passive: true, capture: true });
     return () => {
       window.removeEventListener("scroll", onDocumentScroll);
       document.removeEventListener("scroll", onNestedScroll, { capture: true });
+      keyboardObserver?.disconnect();
       if (documentFrame !== null) cancelAnimationFrame(documentFrame);
       if (threadFrame !== null) cancelAnimationFrame(threadFrame);
     };
