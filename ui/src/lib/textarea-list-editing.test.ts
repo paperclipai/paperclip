@@ -181,24 +181,46 @@ describe("textarea list editing", () => {
       selectionEnd: 11,
     });
 
-    // Following nested ordered siblings shifted by a wider parent marker also renumber from 1.
+    // Following nested ordered siblings shifted by a wider parent marker also renumber from 1,
+    // without renumbering untouched nested lists under later parent items.
     const dedentOrderedWithSibling = applyTextareaListKeyDown(
-      { value: "9. root\n   1. \n   2. sibling", selectionStart: 14, selectionEnd: 14 },
+      {
+        value: "9. root\n   1. \n   2. sibling\n11. later\n\n    42. answer",
+        selectionStart: 14,
+        selectionEnd: 14,
+      },
       keyEvent("Enter", { shiftKey: true }),
       { submitKey: "enter" },
     );
     expect(dedentOrderedWithSibling).toEqual({
-      value: "9. root\n10. \n    1. sibling",
+      value: "9. root\n10. \n    1. sibling\n11. later\n\n    42. answer",
       selectionStart: 12,
       selectionEnd: 12,
     });
     const siblingAst = fromMarkdown(dedentOrderedWithSibling!.value);
     expect(siblingAst.children).toHaveLength(1);
     if (siblingAst.children[0]?.type === "list") {
-      expect(siblingAst.children[0].children).toHaveLength(2);
+      expect(siblingAst.children[0].children).toHaveLength(3);
       const tenthItem = siblingAst.children[0].children[1]!;
       expect(tenthItem.children.some((child) => child.type === "list")).toBe(true);
     }
+
+    // When a later parent item itself crosses a digit boundary ("9." -> "10."),
+    // its untouched child list shifts indentation to stay nested without losing its start number.
+    const laterParentDigitGrowth = applyTextareaListKeyDown(
+      {
+        value: "8. root\n   1. \n   2. sibling\n9. later\n   42. answer",
+        selectionStart: 14,
+        selectionEnd: 14,
+      },
+      keyEvent("Enter", { shiftKey: true }),
+      { submitKey: "enter" },
+    );
+    expect(laterParentDigitGrowth).toEqual({
+      value: "8. root\n9. \n   1. sibling\n10. later\n    42. answer",
+      selectionStart: 11,
+      selectionEnd: 11,
+    });
   });
 
   it("uses plain Enter for list continuation in mod-enter mode", () => {

@@ -1,3 +1,5 @@
+import type { ComposerSubmitKey } from "./list-editing";
+
 export interface TextareaSelectionState {
   value: string;
   selectionStart: number;
@@ -15,7 +17,7 @@ export interface TextareaListKeyEvent {
 }
 
 export interface TextareaListOptions {
-  submitKey: "enter" | "mod-enter";
+  submitKey: ComposerSubmitKey;
   singleLine?: boolean;
 }
 
@@ -403,6 +405,44 @@ function findLastDescendantLine(
   return lastDescendant;
 }
 
+function formatListItemPrefix(
+  parsed: ParsedListLine,
+  options?: { indent?: string; number?: number; uncheckCheckbox?: boolean },
+): string {
+  const indent = options?.indent ?? parsed.indent;
+  if (parsed.kind === "unordered") {
+    const checkbox = options?.uncheckCheckbox
+      ? (parsed.checkbox ? " [ ]" : "")
+      : (parsed.checkbox ?? "");
+    return `${indent}${parsed.marker}${checkbox}${parsed.space}`;
+  }
+  const number = options?.number ?? parsed.number;
+  return `${indent}${number}.${parsed.space}`;
+}
+
+function dedentDescendantBlock(
+  lines: string[],
+  spans: readonly LineSpan[],
+  codeFlags: readonly boolean[],
+  startLine: number,
+  endLine: number,
+  removedCols: number,
+  affectedOrderedIndents: Set<number>,
+): void {
+  for (let i = startLine; i <= endLine; i += 1) {
+    const text = spans[i]!.text;
+    if (text.trim() === "") continue;
+    const childParsed = parseNonCodeListLine(spans, codeFlags, i);
+    const leadingWs = text.match(/^[ \t]*/)?.[0] ?? "";
+    const { removedChars } = removeIndentColumns(leadingWs, removedCols);
+    lines[i] = text.slice(removedChars);
+    if (childParsed?.kind === "ordered") {
+      affectedOrderedIndents.add(childParsed.indentWidth);
+      affectedOrderedIndents.add(measureLineIndentWidth(lines[i]!));
+    }
+  }
+}
+
 /**
  * Shift contiguous non-blank descendant lines under `parentIndex` by `deltaCols`
  * spaces when an ordered parent's marker width grows or shrinks during renumbering.
@@ -413,7 +453,8 @@ function shiftFollowingDescendants(
   parentIndex: number,
   parentIndentWidth: number,
   deltaCols: number,
-  affectedIndents?: Set<number>,
+  affectedIndents?: ReadonlySet<number>,
+  shiftedOrderedLines?: Set<number>,
 ): void {
   if (deltaCols === 0) return;
   for (let j = parentIndex + 1; j < lines.length; j += 1) {
@@ -429,8 +470,13 @@ function shiftFollowingDescendants(
       const { removedChars } = removeIndentColumns(leadingWs, -deltaCols);
       lines[j] = text.slice(removedChars);
     }
-    if (affectedIndents && parsed?.kind === "ordered" && affectedIndents.has(indentWidth)) {
-      affectedIndents.add(measureLineIndentWidth(lines[j]!));
+    if (
+      shiftedOrderedLines &&
+      affectedIndents &&
+      parsed?.kind === "ordered" &&
+      affectedIndents.has(indentWidth)
+    ) {
+      shiftedOrderedLines.add(j);
     }
   }
 }
@@ -480,28 +526,53 @@ function renumberOrderedListFrom(
 ): void {
   if (affectedIndents.size === 0) return;
   const activeIndents = new Set(affectedIndents);
-  const minAffectedIndent = Math.min(...activeIndents);
+  const shiftedOrderedLines = new Set<number>();
+  const pruneIndents = (threshold: number, inclusive: boolean) => {
+    for (const indent of activeIndents) {
+      if (inclusive ? indent >= threshold : indent > threshold) {
+        activeIndents.delete(indent);
+      }
+    }
+  };
+  const hasPendingTargets = (lineIdx: number) => {
+    if (activeIndents.size > 0) return true;
+    for (const shiftedLine of shiftedOrderedLines) {
+      if (shiftedLine >= lineIdx) return true;
+    }
+    return false;
+  };
   for (let i = startLine; i < lines.length; i += 1) {
     const text = lines[i]!;
     if (text.trim() === "") {
-      if (i > endLine) {
-        // Keep scanning across loose-list blank lines unless the next non-blank line exits.
-        continue;
-      }
       continue;
     }
     if (codeFlags[i]) {
-      if (i > endLine && measureLineIndentWidth(text) <= minAffectedIndent) break;
+      if (i > endLine) {
+        pruneIndents(measureLineIndentWidth(text), true);
+        if (!hasPendingTargets(i + 1)) break;
+      }
       continue;
     }
     const parsed = parseListLine(text);
     if (!parsed) {
-      if (i > endLine && measureLineIndentWidth(text) <= minAffectedIndent) break;
+      if (i > endLine) {
+        pruneIndents(measureLineIndentWidth(text), true);
+        if (!hasPendingTargets(i + 1)) break;
+      }
       continue;
     }
-    if (i > endLine && parsed.indentWidth < minAffectedIndent) break;
-    if (parsed.kind !== "ordered") continue;
-    if (!activeIndents.has(parsed.indentWidth)) continue;
+    if (parsed.kind !== "ordered") {
+      if (i > endLine) {
+        pruneIndents(parsed.indentWidth, true);
+        if (!hasPendingTargets(i + 1)) break;
+      }
+      continue;
+    }
+    if (i > endLine) {
+      pruneIndents(parsed.indentWidth, false);
+      if (!hasPendingTargets(i)) break;
+    }
+    if (!activeIndents.has(parsed.indentWidth) && !shiftedOrderedLines.has(i)) continue;
     const expected = findNextOrderedNumberInLines(lines, codeFlags, i, parsed.indentWidth) ?? 1;
     if (parsed.number !== expected) {
       const markerDelta = String(expected).length - String(parsed.number).length;
@@ -514,6 +585,7 @@ function renumberOrderedListFrom(
           parsed.indentWidth,
           markerDelta,
           activeIndents,
+          shiftedOrderedLines,
         );
       }
     }
@@ -623,27 +695,20 @@ export function applyTextareaListKeyDown(
         const nextIndentWidth = measureIndentWidth(nextIndent);
         // Keep `parsed.number` here so `renumberOrderedListFrom` computes the
         // marker-width delta (e.g. `1.` -> `10.`) and shifts descendants to match.
-        const replacement =
-          parsed.kind === "unordered"
-            ? `${nextIndent}${parsed.marker}${parsed.checkbox ?? ""}${parsed.space}`
-            : `${nextIndent}${parsed.number}.${parsed.space}`;
-        lines[startLineIdx] = replacement;
+        lines[startLineIdx] = formatListItemPrefix(parsed, { indent: nextIndent });
         if (parsed.kind === "ordered") {
           affectedOrderedIndents.add(parsed.indentWidth);
           affectedOrderedIndents.add(nextIndentWidth);
         }
-        for (let i = startLineIdx + 1; i <= expandedEndLine; i += 1) {
-          const text = spans[i]!.text;
-          if (text.trim() === "") continue;
-          const childParsed = parseNonCodeListLine(spans, codeFlags, i);
-          const leadingWs = text.match(/^[ \t]*/)?.[0] ?? "";
-          const { removedChars } = removeIndentColumns(leadingWs, removedCols);
-          lines[i] = text.slice(removedChars);
-          if (childParsed?.kind === "ordered") {
-            affectedOrderedIndents.add(childParsed.indentWidth);
-            affectedOrderedIndents.add(Math.max(0, childParsed.indentWidth - removedCols));
-          }
-        }
+        dedentDescendantBlock(
+          lines,
+          spans,
+          codeFlags,
+          startLineIdx + 1,
+          expandedEndLine,
+          removedCols,
+          affectedOrderedIndents,
+        );
         renumberOrderedListFrom(lines, codeFlags, startLineIdx, expandedEndLine, affectedOrderedIndents);
         const nextValue = lines.join("\n");
         const nextSpans = getLineSpans(nextValue);
@@ -656,18 +721,15 @@ export function applyTextareaListKeyDown(
       }
 
       lines[startLineIdx] = "";
-      for (let i = startLineIdx + 1; i <= expandedEndLine; i += 1) {
-        const text = spans[i]!.text;
-        if (text.trim() === "") continue;
-        const childParsed = parseNonCodeListLine(spans, codeFlags, i);
-        const leadingWs = text.match(/^[ \t]*/)?.[0] ?? "";
-        const { removedChars } = removeIndentColumns(leadingWs, parsed.markerWidth);
-        lines[i] = text.slice(removedChars);
-        if (childParsed?.kind === "ordered") {
-          affectedOrderedIndents.add(childParsed.indentWidth);
-          affectedOrderedIndents.add(Math.max(0, childParsed.indentWidth - parsed.markerWidth));
-        }
-      }
+      dedentDescendantBlock(
+        lines,
+        spans,
+        codeFlags,
+        startLineIdx + 1,
+        expandedEndLine,
+        parsed.markerWidth,
+        affectedOrderedIndents,
+      );
       renumberOrderedListFrom(lines, codeFlags, startLineIdx + 1, expandedEndLine, affectedOrderedIndents);
       return {
         value: lines.join("\n"),
@@ -681,14 +743,8 @@ export function applyTextareaListKeyDown(
     if (startColumn === parsed.prefixLength) {
       const endColumn = selectionEnd - lineSpan.start;
       const remainingContent = lineSpan.text.slice(endColumn);
-      const emptyPrefix =
-        parsed.kind === "unordered"
-          ? `${parsed.indent}${parsed.marker}${parsed.checkbox ? " [ ]" : ""}${parsed.space}`
-          : `${parsed.indent}${parsed.number}.${parsed.space}`;
-      const movedLine =
-        parsed.kind === "unordered"
-          ? `${parsed.indent}${parsed.marker}${parsed.checkbox ?? ""}${parsed.space}${remainingContent}`
-          : `${parsed.indent}${parsed.number}.${parsed.space}${remainingContent}`;
+      const emptyPrefix = formatListItemPrefix(parsed, { uncheckCheckbox: true });
+      const movedLine = `${formatListItemPrefix(parsed)}${remainingContent}`;
 
       const lines = spans.map((span) => span.text);
       const updatedCodeFlags = [...codeFlags];
@@ -721,10 +777,10 @@ export function applyTextareaListKeyDown(
     const beforeCaret = lineSpan.text.slice(0, startColumn);
     const endColumn = selectionEnd - lineSpan.start;
     const afterCaret = lineSpan.text.slice(endColumn);
-    const nextPrefix =
-      parsed.kind === "unordered"
-        ? `${parsed.indent}${parsed.marker}${parsed.checkbox ? " [ ]" : ""}${parsed.space}`
-        : `${parsed.indent}${parsed.number + 1}.${parsed.space}`;
+    const nextPrefix = formatListItemPrefix(parsed, {
+      number: parsed.kind === "ordered" ? parsed.number + 1 : undefined,
+      uncheckCheckbox: true,
+    });
 
     const insertAfterIdx = findLastDescendantLine(
       spans,
@@ -847,18 +903,15 @@ export function applyTextareaListKeyDown(
 
       // Move un-selected descendants along with the dedented/un-listed parent
       // so child relationships are preserved and no orphan indentation remains.
-      for (let i = endLine + 1; i <= expandedEndLine; i += 1) {
-        const span = spans[i]!;
-        if (span.text.trim() === "") continue;
-        const parsed = parseNonCodeListLine(spans, codeFlags, i);
-        const leadingWs = parsed ? parsed.indent : (span.text.match(/^[ \t]*/)?.[0] ?? "");
-        const { removedChars } = removeIndentColumns(leadingWs, trailingChildDedentCols);
-        lines[i] = span.text.slice(removedChars);
-        if (parsed?.kind === "ordered") {
-          affectedOrderedIndents.add(parsed.indentWidth);
-          affectedOrderedIndents.add(Math.max(0, parsed.indentWidth - trailingChildDedentCols));
-        }
-      }
+      dedentDescendantBlock(
+        lines,
+        spans,
+        codeFlags,
+        endLine + 1,
+        expandedEndLine,
+        trailingChildDedentCols,
+        affectedOrderedIndents,
+      );
       renumberOrderedListFrom(lines, codeFlags, startLine, expandedEndLine, affectedOrderedIndents);
     }
 
@@ -907,18 +960,15 @@ export function applyTextareaListKeyDown(
         affectedOrderedIndents.add(parsed.indentWidth);
         affectedOrderedIndents.add(Math.max(0, parsed.indentWidth - removedCols));
       }
-      for (let i = lineIdx + 1; i <= expandedEndLine; i += 1) {
-        const text = spans[i]!.text;
-        if (text.trim() === "") continue;
-        const childParsed = parseNonCodeListLine(spans, codeFlags, i);
-        const leadingWs = text.match(/^[ \t]*/)?.[0] ?? "";
-        const childDedented = removeIndentColumns(leadingWs, removedCols);
-        lines[i] = text.slice(childDedented.removedChars);
-        if (childParsed?.kind === "ordered") {
-          affectedOrderedIndents.add(childParsed.indentWidth);
-          affectedOrderedIndents.add(Math.max(0, childParsed.indentWidth - removedCols));
-        }
-      }
+      dedentDescendantBlock(
+        lines,
+        spans,
+        codeFlags,
+        lineIdx + 1,
+        expandedEndLine,
+        removedCols,
+        affectedOrderedIndents,
+      );
       renumberOrderedListFrom(lines, codeFlags, lineIdx, expandedEndLine, affectedOrderedIndents);
       const nextValue = lines.join("\n");
       const nextSpans = getLineSpans(nextValue);
@@ -935,18 +985,15 @@ export function applyTextareaListKeyDown(
     if (parsed.kind === "ordered") {
       affectedOrderedIndents.add(parsed.indentWidth);
     }
-    for (let i = lineIdx + 1; i <= expandedEndLine; i += 1) {
-      const text = spans[i]!.text;
-      if (text.trim() === "") continue;
-      const childParsed = parseNonCodeListLine(spans, codeFlags, i);
-      const leadingWs = text.match(/^[ \t]*/)?.[0] ?? "";
-      const childDedented = removeIndentColumns(leadingWs, parsed.markerWidth);
-      lines[i] = text.slice(childDedented.removedChars);
-      if (childParsed?.kind === "ordered") {
-        affectedOrderedIndents.add(childParsed.indentWidth);
-        affectedOrderedIndents.add(Math.max(0, childParsed.indentWidth - parsed.markerWidth));
-      }
-    }
+    dedentDescendantBlock(
+      lines,
+      spans,
+      codeFlags,
+      lineIdx + 1,
+      expandedEndLine,
+      parsed.markerWidth,
+      affectedOrderedIndents,
+    );
     renumberOrderedListFrom(lines, codeFlags, lineIdx, expandedEndLine, affectedOrderedIndents);
     const nextValue = lines.join("\n");
     const nextSpans = getLineSpans(nextValue);
