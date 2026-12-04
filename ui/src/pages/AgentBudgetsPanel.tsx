@@ -88,7 +88,8 @@ export function AgentBudgetsPanel({ agent, companyId }: { agent: BudgetAgent; co
           <BudgetIncidentCard
             incident={entry}
             policy={summary.policyId === entry.policyId ? summary : null}
-            isMutating={incident.isPending}
+            isMutating={incident.isPending || policy.isPending}
+            onAllowUnpricedUsage={() => policy.mutate({ unpricedUsagePolicy: "allow" })}
             onKeepPaused={() => incident.mutate({ incidentId: entry.id, action: "keep_paused" })}
             onRaiseAndResume={(amount) => incident.mutate({ incidentId: entry.id, action: "raise_budget_and_resume", amount })}
           />

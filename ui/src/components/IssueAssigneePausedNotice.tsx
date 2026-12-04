@@ -62,34 +62,25 @@ export function IssueAssigneePausedNotice({
   }
 
   const isBudgetPause = agent.pauseReason === "budget";
-  const pauseDetail =
-    agent.pauseReason === "import"
-      ? "It arrived paused from an organization import — imported agents stay parked until you resume them."
-      : agent.pauseReason === "system"
-        ? "It was paused by the system."
-        : agent.pauseReason === "manual"
-          ? "It was paused manually."
-          : "";
-  // Budget pauses clear when the budget stop is resolved and archive pauses
-  // clear when the company is restored; resuming directly from chat would fight
-  // either, so budget pauses link to the agent's budget page instead.
   const canResume = Boolean(onResume) && !isBudgetPause && agent.pauseReason !== "company_archived";
 
   const title = isBudgetPause ? (
     <>
-      <span className="font-medium">{agent.name}</span> is paused by a budget stop.
+      <span className="font-medium">{agent.name}</span> is paused (budget)
     </>
   ) : (
     <>
-      <span className="font-medium">{agent.name}</span> is paused.
+      <span className="font-medium">{agent.name}</span> is paused
     </>
   );
 
   const body = isBudgetPause
-    ? `Messages you send won’t get a reply until the budget stop is resolved and ${agent.name} is resumed.`
+    ? "Messages won’t get a reply until this is resolved."
     : agent.pauseReason === "company_archived"
-      ? "Messages you send won’t get a reply while this company is archived."
-      : `Messages you send won’t get a reply until ${agent.name} is resumed.${pauseDetail ? ` ${pauseDetail}` : ""}`;
+      ? "Messages won’t get a reply while this company is archived."
+      : agent.pauseReason === "import"
+        ? "Imported paused — resume to get replies."
+        : "Messages won’t get a reply until resumed.";
 
   const actions = isBudgetPause ? (
     <Button size="sm" variant="outline" asChild>

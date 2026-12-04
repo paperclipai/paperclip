@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { BudgetIncident, BudgetPolicySummary } from "@paperclipai/shared";
-import { AlertOctagon, AlertTriangle, ArrowUpRight, PauseCircle } from "lucide-react";
+import { AlertOctagon, AlertTriangle, ArrowUpRight } from "lucide-react";
 import { formatCents } from "../lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -29,12 +29,14 @@ export function BudgetIncidentCard({
   incident,
   policy,
   onRaiseAndResume,
+  onAllowUnpricedUsage,
   onKeepPaused,
   isMutating,
 }: {
   incident: BudgetIncident;
   policy?: BudgetPolicySummary | null;
   onRaiseAndResume: (amountCents: number) => void;
+  onAllowUnpricedUsage?: () => void;
   onKeepPaused: () => void;
   isMutating?: boolean;
 }) {
@@ -65,7 +67,7 @@ export function BudgetIncidentCard({
               <div className={isWarning
                 ? "text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-amber-700 dark:text-amber-200"
                 : "text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-red-700/90 dark:text-red-200/80"}>
-                {incident.scopeType} {isWarning ? "budget warning" : isIncompleteAccountingHardStop ? "incomplete accounting stop" : "hard stop"}
+                {incident.scopeType} {isWarning ? "budget warning" : "hard stop"}
               </div>
               <Badge variant={incident.status === "resolved" ? "outline" : "secondary"}>
                 {stateLabel}
@@ -74,8 +76,10 @@ export function BudgetIncidentCard({
             <CardTitle className={isWarning ? "mt-1 text-base" : "mt-1 text-base text-red-950 dark:text-red-50"}>{incident.scopeName}</CardTitle>
             <CardDescription className={isWarning ? "mt-1" : "mt-1 text-red-900/75 dark:text-red-100/70"}>
               {isIncompleteAccountingHardStop
-                ? `Known spend is ${formatCents(effectiveObserved)} of ${formatCents(effectiveLimit)}, but accounting is incomplete (unpriced or unaccounted usage) and this policy blocks incomplete accounting.`
-                : `Spending reached ${formatCents(effectiveObserved)} against a limit of ${formatCents(effectiveLimit)}.`}
+                ? `${formatCents(effectiveObserved)} of ${formatCents(effectiveLimit)} spent · paused on unpriced or pending usage.`
+                : isWarning
+                  ? `${formatCents(effectiveObserved)} of ${formatCents(effectiveLimit)} spent · work continues.`
+                  : `${formatCents(effectiveObserved)} of ${formatCents(effectiveLimit)} spent · paused.`}
             </CardDescription>
           </div>
           {isWarning ? (
@@ -90,33 +94,7 @@ export function BudgetIncidentCard({
         </div>
       </CardHeader>
       <CardContent className="space-y-4 px-5 pb-5 pt-0">
-        {isWarning ? (
-          <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-950/90 dark:text-amber-50/90">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-            <div>
-              Spending crossed the warning threshold. This warning does not pause work.
-            </div>
-          </div>
-        ) : (
-          <div className="flex items-start gap-2 rounded-xl border border-red-400/20 bg-red-500/10 px-3 py-2 text-sm text-red-950/90 dark:text-red-50/90">
-            <PauseCircle className="mt-0.5 h-4 w-4 shrink-0" />
-            <div>
-              {isIncompleteAccountingHardStop
-                ? incident.scopeType === "project"
-                  ? "Project execution is paused because this policy blocks unpriced or unaccounted usage. Update the policy to allow unpriced usage or wait for accounting to finish, then resume."
-                  : "This scope is paused because this policy blocks unpriced or unaccounted usage. Messages and new runs won’t start until unpriced usage is allowed in the policy (or accounting finishes) and this scope is resumed."
-                : incident.scopeType === "project"
-                  ? "Project execution is paused. New work in this project will not start until you raise the budget and resume."
-                  : "This scope is paused. Messages and new runs won’t start until you raise the budget and resume."}
-            </div>
-          </div>
-        )}
-
-        {isIncompleteAccountingHardStop ? (
-          <div className="rounded-xl border border-border/60 bg-background/60 p-3 text-sm text-muted-foreground">
-            Raising the dollar limit will not clear this stop while unpriced or unaccounted usage is blocked. Review this scope’s budget policy to allow unpriced usage or wait for pending accounting to settle, then resume.
-          </div>
-        ) : (
+        {isIncompleteAccountingHardStop ? null : (
           <div className="rounded-xl border border-border/60 bg-background/60 p-3">
             <label className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
               New budget (USD)
@@ -141,21 +119,31 @@ export function BudgetIncidentCard({
             </div>
             {parsed !== null && parsed <= effectiveObserved ? (
               <p className="mt-2 text-xs text-red-700 dark:text-red-200/80">
-                The new budget must exceed current observed spend.
+                Must exceed current spend.
               </p>
             ) : null}
           </div>
         )}
 
         <div className="flex flex-wrap items-center justify-between gap-2">
-          {!isWarning ? (
+          {isIncompleteAccountingHardStop && !onAllowUnpricedUsage ? (
             <p className="text-xs text-muted-foreground">
-              Keeping paused dismisses this alert without resuming work.
+              Allow unpriced usage in the budget policy to resume.
             </p>
-          ) : <span />}
-          <Button variant="ghost" className="text-muted-foreground" disabled={isMutating} onClick={onKeepPaused}>
-            {isWarning ? "Dismiss warning" : "Keep paused"}
-          </Button>
+          ) : (
+            <Button variant="ghost" size="sm" className="text-muted-foreground" disabled={isMutating} onClick={onKeepPaused}>
+              {isWarning ? "Dismiss warning" : "Keep paused"}
+            </Button>
+          )}
+          {isIncompleteAccountingHardStop && onAllowUnpricedUsage ? (
+            <Button size="sm" disabled={isMutating} onClick={onAllowUnpricedUsage}>
+              {isMutating ? "Applying..." : "Allow unpriced usage"}
+            </Button>
+          ) : isIncompleteAccountingHardStop ? (
+            <Button variant="ghost" size="sm" className="text-muted-foreground" disabled={isMutating} onClick={onKeepPaused}>
+              Keep paused
+            </Button>
+          ) : null}
         </div>
       </CardContent>
     </Card>

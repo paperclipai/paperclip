@@ -93,6 +93,10 @@ function PausedAgentChatSurface({
           <BudgetIncidentCard
             incident={{ ...unpricedIncident, status: incidentStatus }}
             onRaiseAndResume={() => undefined}
+            onAllowUnpricedUsage={() => {
+              setIncidentStatus("resolved");
+              setResumed(true);
+            }}
             onKeepPaused={() => setIncidentStatus("dismissed")}
           />
         </div>
@@ -125,8 +129,8 @@ export const BudgetPausedInChat: Story = {
   args: { pauseReason: "budget", showIncidentCard: false },
   play: async ({ canvasElement }) => {
     const c = within(canvasElement);
-    await expect(c.getByText(/is paused by a budget stop/i)).toBeInTheDocument();
-    await expect(c.getByText(/Messages you send won’t get a reply/i)).toBeInTheDocument();
+    await expect(c.getByText(/is paused \(budget\)/i)).toBeInTheDocument();
+    await expect(c.getByText(/Messages won’t get a reply/i)).toBeInTheDocument();
     await expect(c.getByRole("link", { name: "Review budget" })).toBeInTheDocument();
   },
 };
@@ -135,12 +139,9 @@ export const BudgetPausedWithUnpricedIncident: Story = {
   args: { pauseReason: "budget", showIncidentCard: true },
   play: async ({ canvasElement }) => {
     const c = within(canvasElement);
-    await expect(c.getByText(/incomplete accounting stop/i)).toBeInTheDocument();
-    await expect(c.getByText(/\$1\.67 of \$1,000\.00/)).toBeInTheDocument();
+    await expect(c.getByText(/\$1\.67 of \$1,000\.00 spent · paused on unpriced or pending usage\./)).toBeInTheDocument();
+    await expect(c.getByRole("button", { name: "Allow unpriced usage" })).toBeInTheDocument();
     await expect(c.queryByRole("button", { name: "Raise budget & resume" })).not.toBeInTheDocument();
-    await expect(
-      c.getByText(/Keeping paused dismisses this alert without resuming work\./),
-    ).toBeInTheDocument();
   },
 };
 

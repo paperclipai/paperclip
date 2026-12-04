@@ -892,12 +892,19 @@ export function Costs({
 
               {activeBudgetIncidents.length > 0 ? (
                 <div className="grid gap-4 xl:grid-cols-2">
-                  {activeBudgetIncidents.slice(0, 2).map((incident) => (
+                  {activeBudgetIncidents.slice(0, 2).map((incident) => {
+                    const matchedPolicy = budgetPolicyById.get(incident.policyId) ?? null;
+                    return (
                     <BudgetIncidentCard
                       key={incident.id}
                       incident={incident}
-                      policy={budgetPolicyById.get(incident.policyId) ?? null}
-                      isMutating={incidentMutation.isPending}
+                      policy={matchedPolicy}
+                      isMutating={incidentMutation.isPending || policyMutation.isPending}
+                      onAllowUnpricedUsage={matchedPolicy ? () =>
+                        policyMutation.mutate({
+                          summary: matchedPolicy,
+                          changes: { unpricedUsagePolicy: "allow" },
+                        }) : undefined}
                       onKeepPaused={() => incidentMutation.mutate({ incidentId: incident.id, action: "keep_paused" })}
                       onRaiseAndResume={(amount) =>
                         incidentMutation.mutate({
@@ -906,7 +913,8 @@ export function Costs({
                           amount,
                         })}
                     />
-                  ))}
+                    );
+                  })}
                 </div>
               ) : null}
 
@@ -977,12 +985,19 @@ export function Costs({
                     </p>
                   </div>
                   <div className="grid gap-4 xl:grid-cols-2">
-                    {activeBudgetIncidents.map((incident) => (
+                    {activeBudgetIncidents.map((incident) => {
+                      const matchedPolicy = budgetPolicyById.get(incident.policyId) ?? null;
+                      return (
                       <BudgetIncidentCard
                         key={incident.id}
                         incident={incident}
-                        policy={budgetPolicyById.get(incident.policyId) ?? null}
-                        isMutating={incidentMutation.isPending}
+                        policy={matchedPolicy}
+                        isMutating={incidentMutation.isPending || policyMutation.isPending}
+                        onAllowUnpricedUsage={matchedPolicy ? () =>
+                          policyMutation.mutate({
+                            summary: matchedPolicy,
+                            changes: { unpricedUsagePolicy: "allow" },
+                          }) : undefined}
                         onKeepPaused={() => incidentMutation.mutate({ incidentId: incident.id, action: "keep_paused" })}
                         onRaiseAndResume={(amount) =>
                           incidentMutation.mutate({
@@ -991,7 +1006,8 @@ export function Costs({
                             amount,
                           })}
                       />
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               ) : null}

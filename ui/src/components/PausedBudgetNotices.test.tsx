@@ -86,8 +86,8 @@ describe("IssueAssigneePausedNotice and BudgetIncidentCard", () => {
       );
     });
 
-    expect(container.textContent).toContain("Dorian is paused by a budget stop.");
-    expect(container.textContent).toContain("Messages you send won’t get a reply");
+    expect(container.textContent).toContain("Dorian is paused (budget)");
+    expect(container.textContent).toContain("Messages won’t get a reply");
     const budgetLink = container.querySelector<HTMLAnchorElement>('[data-testid="issue-assignee-paused-budget"]');
     expect(budgetLink).not.toBeNull();
     expect(budgetLink?.getAttribute("href")).toBe("/FIF/agents/dorian/budgets");
@@ -108,8 +108,8 @@ describe("IssueAssigneePausedNotice and BudgetIncidentCard", () => {
       );
     });
 
-    expect(container.textContent).toContain("Dorian is paused.");
-    expect(container.textContent).toContain("Messages you send won’t get a reply");
+    expect(container.textContent).toContain("Dorian is paused");
+    expect(container.textContent).toContain("Messages won’t get a reply");
     const resumeBtn = container.querySelector<HTMLButtonElement>('[data-testid="issue-assignee-paused-resume"]');
     expect(resumeBtn).not.toBeNull();
     act(() => {
@@ -118,23 +118,29 @@ describe("IssueAssigneePausedNotice and BudgetIncidentCard", () => {
     expect(onResume).toHaveBeenCalledTimes(1);
   });
 
-  it("distinguishes incomplete-accounting stops from spend-limit stops and omits the invalid raise-budget action", () => {
+  it("distinguishes incomplete-accounting stops from spend-limit stops and offers Allow unpriced usage", () => {
+    const onAllowUnpricedUsage = vi.fn();
     act(() => {
       root.render(
         <BudgetIncidentCard
           incident={makeIncident({ amountObserved: 167, amountLimit: 100000 })}
           onRaiseAndResume={vi.fn()}
+          onAllowUnpricedUsage={onAllowUnpricedUsage}
           onKeepPaused={vi.fn()}
         />,
       );
     });
 
-    expect(container.textContent).toContain("incomplete accounting stop");
-    expect(container.textContent).toContain("$1.67 of $1,000.00");
-    expect(container.textContent).toContain("unpriced or unaccounted usage");
-    expect(container.textContent).toContain("Raising the dollar limit will not clear this stop");
-    expect(container.textContent).toContain("Keeping paused dismisses this alert without resuming work.");
+    expect(container.textContent).toContain("$1.67 of $1,000.00 spent · paused on unpriced or pending usage.");
+    expect(container.textContent).toContain("Allow unpriced usage");
     expect(container.textContent).not.toContain("Raise budget & resume");
+    const allowBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Allow unpriced usage"),
+    );
+    act(() => {
+      allowBtn?.click();
+    });
+    expect(onAllowUnpricedUsage).toHaveBeenCalledTimes(1);
   });
 
   it("restores Raise budget & resume when live policy state shows usage settled above the limit", () => {
@@ -175,9 +181,9 @@ describe("IssueAssigneePausedNotice and BudgetIncidentCard", () => {
       );
     });
 
-    expect(container.textContent).toContain("Spending reached $1,200.00 against a limit of $1,000.00.");
+    expect(container.textContent).toContain("$1,200.00 of $1,000.00 spent · paused.");
     expect(container.textContent).toContain("Raise budget & resume");
-    expect(container.textContent).not.toContain("incomplete accounting stop");
+    expect(container.textContent).not.toContain("paused on unpriced or pending usage");
   });
 
   it("keeps incomplete-accounting guidance when server reports unpricedUsageBlocked even above the cap", () => {
@@ -219,7 +225,7 @@ describe("IssueAssigneePausedNotice and BudgetIncidentCard", () => {
       );
     });
 
-    expect(container.textContent).toContain("incomplete accounting stop");
+    expect(container.textContent).toContain("paused on unpriced or pending usage.");
     expect(container.textContent).not.toContain("Raise budget & resume");
   });
 });
