@@ -12,7 +12,6 @@ export const AGENT_RUN_ENVIRONMENT_MARKERS = [
 
 const RUNNER_DAEMON_EXECUTABLE = "paperclip-runnerd";
 const MAX_ANCESTRY_DEPTH = 64;
-// `ps` and `netstat` can take over 5 s on a heavily loaded host (load average 100+).
 const COMMAND_TIMEOUT_MS = 20_000;
 const COMMAND_ATTEMPTS = 2;
 
@@ -135,8 +134,6 @@ function execCommand(command: string, args: string[]): Promise<{ stdout: string 
   });
 }
 
-// A failed lookup refuses implicit board access, so every failure is logged. A failure that
-// was not a timeout (a spawn error under load) is retried once; a timeout already spent the budget.
 async function runCommand(command: string, args: string[]): Promise<string | null> {
   for (let attempt = 1; ; attempt += 1) {
     const started = Date.now();
