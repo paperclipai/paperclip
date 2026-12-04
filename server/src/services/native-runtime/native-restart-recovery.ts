@@ -53,7 +53,7 @@ import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { isNewTerminalRunFailure, reportRunFailure } from "../run-failure-report.js";
 import { nativeControllerAuthorityDigest, isNativeRunnerOwnershipHeld, readNativeRemoteExecutionOwnership } from "./native-runner-ownership.js";
 import { nativeRestartContinuationInFlight, nativeRestartInterruptedTurnId, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
-import { retireSupersededFailedNativeOwner, retireSupersededNativeRetry } from "./native-superseded-retry.js";
+import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 import { NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS } from "../fresh-continuation-fallback.js";
 import { requestNativeStartupCleanup, readNativeStartupContext, promoteNativeStartupCleanup } from "./native-startup-cleanup.js";
@@ -1370,20 +1370,6 @@ export async function claimNativeRestartRecoveries(input: {
       const handedOff = row.issueExecutionRunId === null && nativeRunHandedOffTask(row.run.resultJson, issue);
       if (row.issueExecutionRunId !== row.run.id && !(stopCleanup && row.issueExecutionRunId === null) && !releasedRemoteRetry
         && !admission.exhausted && !handedOff) {
-        // A failed run whose claim outlived it, after a newer run took over the
-        // task: the bounded wait below is never reached from here, so retire
-        // the claim (and the hold naming it) once that same bound has passed.
-        const reason = "native_superseded_owner_retired";
-        if (!stopCleanup && !input.liveRunExecutions?.has(row.run.id) && await retireSupersededFailedNativeOwner(tx as unknown as Db, {
-          run: row.run, coordinator: row.coordinator, issueExecutionRunId: row.issueExecutionRunId, now,
-          boundedWaitMs: NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS,
-          recoveryHistory: appendBoundedRecoveryHistory(historyEntry({
-            now, restartKind: input.restartKind, controller, generation: row.coordinator.controllerGeneration,
-            disposition: "blocked", reason, requestId: input.recoveryRequestId ?? null,
-            providerAttempt: row.coordinator.attempt, processPid: row.run.processPid, processStartedAt: row.run.processStartedAt,
-            hasCheckpoint: false, hasProviderEvidence: false, stderrTail: row.run.stderrExcerpt,
-          })),
-        })) return { kind: "blocked", runId: row.run.id, reason } as const;
         return {
           kind: "blocked",
           runId: row.run.id,
