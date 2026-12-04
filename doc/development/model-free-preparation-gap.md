@@ -1,5 +1,7 @@
 # Model-free heartbeat preparation gap
 
+**Configuration-first investigation:** an explicit external Codex home passes the existing early readiness predicate without reading auth; an empty managed home does not. A no-master-key, no-auth-mount, no-shared-auth, network-isolated configuration has not yet been qualified end to end. The proposed new stopping point is therefore not selected for implementation while that existing configuration route remains open. This issue and draft retain the guard reproducer, not a completed fix.
+
 ## Problem
 
 There is no preparation-only stopping point in the inspected heartbeat entry points before credential readiness and adapter/runner/provider dispatch. This prevents qualifying effective run inputs and run-bound tool access without executing a model or consuming provider credentials.
