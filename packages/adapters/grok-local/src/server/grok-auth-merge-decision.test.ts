@@ -128,6 +128,21 @@ describe("grok-auth-merge-decision predicate", () => {
     expect(await runDecision({ sourceAuth: multiKeySource, destinationAuth })).toBe(KEEP_DESTINATION);
   });
 
+  it("treats a cursor::session identity key as usable", async () => {
+    const now = Date.now();
+    const sourceAuth = usableAuthJson({
+      identityKey: "cursor::session",
+      marker: "src",
+      expiresAt: new Date(now + 2 * 60_000).toISOString(),
+    });
+    const destinationAuth = usableAuthJson({
+      identityKey: "cursor::session",
+      marker: "dst",
+      expiresAt: new Date(now + 60_000).toISOString(),
+    });
+    expect(await runDecision({ sourceAuth, destinationAuth })).toBe(USE_SOURCE);
+  });
+
   it("reads an ISO-8601 expiry, an epoch-seconds expiry, and an epoch-milliseconds expiry", async () => {
     const now = Date.now();
     const encodings: { name: string; source: unknown; destination: unknown }[] = [

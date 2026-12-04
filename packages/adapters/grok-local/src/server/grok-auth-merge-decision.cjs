@@ -5,10 +5,10 @@ const fs = require("fs");
 // packages/adapters/grok-local/src/server/grok-home.ts. If the auth format
 // changes (new shape, renamed field), update both sites together.
 
-// Matches the composite `<issuer>::<uuid>` top-level key. See grok-home.ts
+// Matches the composite `<issuer>::<suffix>` top-level key. See grok-home.ts
 // for the full rationale (the greedy `.+` backtracks to the last `::`).
 const GROK_IDENTITY_KEY_RE =
-  /^.+::[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+  /^.+::[0-9A-Za-z][0-9A-Za-z._-]*$/;
 
 // Parses one already-decoded JSON value into `{ kind: "unusable" }` or
 // `{ kind: "usable", identityKey, expiresAtRaw }`. `expiresAtRaw` is the raw,
