@@ -3367,4 +3367,392 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
       status: "draft",
     });
   });
+
+  it("recovers from an empty initial GitHub repository inventory on retry without prematurely closing initial import", async () => {
+    const fixture = await seedCompany();
+    const appRegistrationId = Number.parseInt(
+      fixture.companyId.replaceAll("-", "").slice(0, 8),
+      16,
+    );
+    const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 })
+      .privateKey.export({ type: "pkcs8", format: "pem" })
+      .toString();
+    const installationId = 45678;
+    let repositories: Array<{
+      id: number;
+      full_name: string;
+      html_url: string;
+      owner: { id: number; login: string };
+      private: boolean;
+    }> = [];
+    const providerFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === "https://api.github.com/app") {
+        return Response.json({
+          id: appRegistrationId,
+          slug: `maya-${fixture.companyId.slice(0, 8)}`,
+          name: "Maya Paperclip",
+          owner: { login: "paperclipai", type: "Organization" },
+          permissions: { contents: "read", checks: "write", issues: "write", metadata: "read", pull_requests: "write" },
+          events: ["pull_request", "github_app_authorization", "installation", "installation_repositories", "issue_comment", "pull_request_review_comment"],
+        });
+      }
+      if (url === "https://api.github.com/app/installations?per_page=100") {
+        return Response.json([{
+          id: installationId,
+          html_url: `https://github.com/organizations/paperclipai/settings/installations/${installationId}`,
+          account: { id: 1357, login: "paperclipai", type: "Organization" },
+          permissions: { contents: "read", checks: "write", issues: "write", metadata: "read", pull_requests: "write" },
+          suspended_at: null,
+        }]);
+      }
+      if (url === `https://api.github.com/app/installations/${installationId}`) {
+        return Response.json({
+          id: installationId,
+          html_url: `https://github.com/organizations/paperclipai/settings/installations/${installationId}`,
+          account: { id: 1357, login: "paperclipai", type: "Organization" },
+          permissions: { contents: "read", checks: "write", issues: "write", metadata: "read", pull_requests: "write" },
+          suspended_at: null,
+        });
+      }
+      if (url === `https://api.github.com/app/installations/${installationId}/access_tokens`) {
+        return Response.json({ token: "installation-token" }, { status: 201 });
+      }
+      if (url === "https://api.github.com/installation/repositories?per_page=100&page=1") {
+        return Response.json({ repositories });
+      }
+      if (url === "https://api.github.com/app/hook/deliveries?per_page=20") {
+        return Response.json([]);
+      }
+      throw new Error(`Unexpected provider request: ${url}`);
+    }) as typeof globalThis.fetch;
+
+    const { service } = createService(new FakeChatSdkRuntime(), providerFetch);
+    const endpoint = await service.create(
+      fixture.companyId,
+      { provider: "github", assignedAgentId: fixture.assignedAgentId, name: "Maya GitHub" },
+      "owner-user",
+    );
+    const { webhookSecret } = await service.generateSetupSecret(endpoint.id, "owner-user");
+    await service.storeGitHubApp(
+      endpoint.id,
+      "owner-user",
+      { appId: String(appRegistrationId), privateKey, webhookSecret },
+      "existing_app",
+    );
+    await recordGitHubWebhookVerification(service, endpoint.publicId, webhookSecret);
+    const management = (await import("../../services/chat-github-management.js")).githubChatManagementService(db, providerFetch);
+    await management.linkObservedIdentity(endpoint.id, "owner-user", {
+      githubUserId: "42",
+      login: "octocat",
+      avatarUrl: null,
+    });
+
+    // First advance: GitHub reports 0 repositories (e.g. none granted yet or propagation lag).
+    const first = await service.githubWizard.advance(endpoint.id, "owner-user");
+    expect(first.state).toBe("verify");
+    expect(first.managementUrl).toBe(`https://github.com/organizations/paperclipai/settings/installations/${installationId}`);
+    expect(first.verification?.checks.find((check) => check.key === "repositories")).toMatchObject({
+      ok: false,
+      code: "no_installation_repositories",
+    });
+    const afterFirst = await service.get(endpoint.id);
+    expect(afterFirst.setup.github?.initialRepositoryImportPending).toBe(true);
+    expect(afterFirst.setup.github?.repositorySelectionSaved).not.toBe(true);
+
+    // User grants one repository on GitHub and clicks Try again (advance).
+    repositories = [{
+      id: 97531,
+      full_name: "paperclipai/paperclip",
+      html_url: "https://github.com/paperclipai/paperclip",
+      owner: { id: 1357, login: "paperclipai" },
+      private: false,
+    }];
+    const second = await service.githubWizard.advance(endpoint.id, "owner-user");
+    expect(second.state).toBe("connected");
+    const resources = await service.listResources(endpoint.id);
+    expect(resources).toEqual([
+      expect.objectContaining({
+        providerResourceId: "paperclipai/paperclip",
+        enabled: true,
+        availability: "available",
+      }),
+    ]);
+
+    await service.shutdown();
+  });
+
+  it("keeps explicitly disabled repositories disabled on wizard retry and distinguishes Paperclip access from GitHub installation access", async () => {
+    const fixture = await seedCompany();
+    const configured = await configuredGitHubEndpoint(fixture, {}, true, false, true);
+    const { service, endpoint, providerFetch } = configured;
+    const management = (await import("../../services/chat-github-management.js")).githubChatManagementService(db, providerFetch);
+    await management.linkObservedIdentity(endpoint.id, "owner-user", {
+      githubUserId: "42",
+      login: "octocat",
+      avatarUrl: null,
+    });
+    // Explicitly save an all-disabled selection.
+    await service.toggleAllGitHubRepositories(endpoint.id, false, "owner-user");
+
+    const progress = await service.githubWizard.advance(endpoint.id, "owner-user");
+    expect(progress.state).toBe("verify");
+    expect(progress.managementUrl).toBe("https://github.com/organizations/paperclipai/settings/installations/2468");
+    expect(progress.verification?.checks.find((check) => check.key === "repositories")).toMatchObject({
+      ok: false,
+      code: "no_enabled_repositories",
+    });
+    const resources = await service.listResources(endpoint.id);
+    expect(resources.every((resource) => !resource.enabled)).toBe(true);
+
+    await service.shutdown();
+  });
+
+  it("imports GitHub App installation repositories even when review configuration was pre-saved before installation, and preserves that configuration", async () => {
+    const fixture = await seedCompany();
+    const appRegistrationId = Number.parseInt(
+      fixture.companyId.replaceAll("-", "").slice(0, 8),
+      16,
+    );
+    const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 })
+      .privateKey.export({ type: "pkcs8", format: "pem" })
+      .toString();
+    const installationId = 56789;
+    const providerFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === "https://api.github.com/app") {
+        return Response.json({
+          id: appRegistrationId,
+          slug: `storie-${fixture.companyId.slice(0, 8)}`,
+          name: "Storie Visual Review",
+          owner: { login: "paperclipai", type: "Organization" },
+          permissions: { contents: "read", checks: "write", issues: "write", metadata: "read", pull_requests: "write" },
+          events: ["pull_request", "github_app_authorization", "installation", "installation_repositories", "issue_comment", "pull_request_review_comment"],
+        });
+      }
+      if (url === "https://api.github.com/app/installations?per_page=100") {
+        return Response.json([{
+          id: installationId,
+          html_url: `https://github.com/organizations/paperclipai/settings/installations/${installationId}`,
+          account: { id: 1357, login: "paperclipai", type: "Organization" },
+          permissions: { contents: "read", checks: "write", issues: "write", metadata: "read", pull_requests: "write" },
+          suspended_at: null,
+        }]);
+      }
+      if (url === `https://api.github.com/app/installations/${installationId}`) {
+        return Response.json({
+          id: installationId,
+          html_url: `https://github.com/organizations/paperclipai/settings/installations/${installationId}`,
+          account: { id: 1357, login: "paperclipai", type: "Organization" },
+          permissions: { contents: "read", checks: "write", issues: "write", metadata: "read", pull_requests: "write" },
+          suspended_at: null,
+        });
+      }
+      if (url === `https://api.github.com/app/installations/${installationId}/access_tokens`) {
+        return Response.json({ token: "installation-token" }, { status: 201 });
+      }
+      if (url === "https://api.github.com/installation/repositories?per_page=100&page=1") {
+        return Response.json({
+          repositories: [{
+            id: 97531,
+            full_name: "paperclipai/paperclip",
+            html_url: "https://github.com/paperclipai/paperclip",
+            owner: { id: 1357, login: "paperclipai" },
+            private: false,
+          }],
+        });
+      }
+      if (url === "https://api.github.com/app/hook/deliveries?per_page=20") {
+        return Response.json([]);
+      }
+      throw new Error(`Unexpected provider request: ${url}`);
+    }) as typeof globalThis.fetch;
+
+    const { service } = createService(new FakeChatSdkRuntime(), providerFetch);
+    const endpoint = await service.create(
+      fixture.companyId,
+      { provider: "github", assignedAgentId: fixture.assignedAgentId, name: "Storie Visual Review" },
+      "owner-user",
+    );
+    const management = (await import("../../services/chat-github-management.js")).githubChatManagementService(db, providerFetch);
+    // Pre-save custom review configuration (revision becomes 1) BEFORE the GitHub App is installed.
+    const initialConfig = await management.configuration(endpoint.id, "owner-user");
+    const customInstructions = "Check every PR for visual regressions and deploy a Storybook preview.";
+    await management.saveConfiguration(
+      endpoint.id,
+      {
+        expectedRevision: initialConfig.revision,
+        configuration: {
+          ...initialConfig.configuration,
+          toolsEnabled: true,
+          defaults: {
+            ...initialConfig.configuration.defaults,
+            invocation: "linked_authors",
+            events: ["opened", "synchronize"],
+            instructions: customInstructions,
+          },
+        },
+      },
+      "owner-user",
+    );
+
+    const { webhookSecret } = await service.generateSetupSecret(endpoint.id, "owner-user");
+    await service.storeGitHubApp(
+      endpoint.id,
+      "owner-user",
+      { appId: String(appRegistrationId), privateKey, webhookSecret },
+      "existing_app",
+    );
+    await recordGitHubWebhookVerification(service, endpoint.publicId, webhookSecret);
+    await management.linkObservedIdentity(endpoint.id, "owner-user", {
+      githubUserId: "42",
+      login: "octocat",
+      avatarUrl: null,
+    });
+
+    const result = await service.githubWizard.advance(endpoint.id, "owner-user");
+    expect(result.state).toBe("connected");
+    const resources = await service.listResources(endpoint.id);
+    expect(resources).toEqual([
+      expect.objectContaining({
+        providerResourceId: "paperclipai/paperclip",
+        enabled: true,
+        availability: "available",
+      }),
+    ]);
+    const finalConfig = await management.configuration(endpoint.id, "owner-user");
+    expect(finalConfig.revision).toBe(1);
+    expect(finalConfig.configuration.defaults.instructions).toBe(customInstructions);
+    expect(finalConfig.configuration.defaults.invocation).toBe("linked_authors");
+    expect(finalConfig.configuration.defaults.events).toEqual(["opened", "synchronize"]);
+    const updatedEndpoint = await service.get(endpoint.id);
+    expect(updatedEndpoint.setup.github?.repositorySelectionSaved).toBe(true);
+    expect(updatedEndpoint.setup.github?.initialRepositoryImportPending).toBe(false);
+
+    await service.shutdown();
+  });
+
+  it("recovers a verifying endpoint whose initialRepositoriesImported was marked true while initialRepositoryImportPending remained true", async () => {
+    const fixture = await seedCompany();
+    const appRegistrationId = Number.parseInt(
+      fixture.companyId.replaceAll("-", "").slice(0, 8),
+      16,
+    );
+    const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 })
+      .privateKey.export({ type: "pkcs8", format: "pem" })
+      .toString();
+    const installationId = 67890;
+    const providerFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === "https://api.github.com/app") {
+        return Response.json({
+          id: appRegistrationId,
+          slug: `storie-rec-${fixture.companyId.slice(0, 8)}`,
+          name: "Storie Visual Review",
+          owner: { login: "paperclipai", type: "Organization" },
+          permissions: { contents: "read", checks: "write", issues: "write", metadata: "read", pull_requests: "write" },
+          events: ["pull_request", "github_app_authorization", "installation", "installation_repositories", "issue_comment", "pull_request_review_comment"],
+        });
+      }
+      if (url === "https://api.github.com/app/installations?per_page=100") {
+        return Response.json([{
+          id: installationId,
+          html_url: `https://github.com/organizations/paperclipai/settings/installations/${installationId}`,
+          account: { id: 1357, login: "paperclipai", type: "Organization" },
+          permissions: { contents: "read", checks: "write", issues: "write", metadata: "read", pull_requests: "write" },
+          suspended_at: null,
+        }]);
+      }
+      if (url === `https://api.github.com/app/installations/${installationId}`) {
+        return Response.json({
+          id: installationId,
+          html_url: `https://github.com/organizations/paperclipai/settings/installations/${installationId}`,
+          account: { id: 1357, login: "paperclipai", type: "Organization" },
+          permissions: { contents: "read", checks: "write", issues: "write", metadata: "read", pull_requests: "write" },
+          suspended_at: null,
+        });
+      }
+      if (url === `https://api.github.com/app/installations/${installationId}/access_tokens`) {
+        return Response.json({ token: "installation-token" }, { status: 201 });
+      }
+      if (url === "https://api.github.com/installation/repositories?per_page=100&page=1") {
+        return Response.json({
+          repositories: [{
+            id: 97531,
+            full_name: "paperclipai/paperclip",
+            html_url: "https://github.com/paperclipai/paperclip",
+            owner: { id: 1357, login: "paperclipai" },
+            private: false,
+          }],
+        });
+      }
+      if (url === "https://api.github.com/app/hook/deliveries?per_page=20") {
+        return Response.json([]);
+      }
+      throw new Error(`Unexpected provider request: ${url}`);
+    }) as typeof globalThis.fetch;
+
+    const { service } = createService(new FakeChatSdkRuntime(), providerFetch);
+    const endpoint = await service.create(
+      fixture.companyId,
+      { provider: "github", assignedAgentId: fixture.assignedAgentId, name: "Storie Visual Review" },
+      "owner-user",
+    );
+    const management = (await import("../../services/chat-github-management.js")).githubChatManagementService(db, providerFetch);
+    const initialConfig = await management.configuration(endpoint.id, "owner-user");
+    await management.saveConfiguration(
+      endpoint.id,
+      {
+        expectedRevision: initialConfig.revision,
+        configuration: {
+          ...initialConfig.configuration,
+          toolsEnabled: true,
+          defaults: {
+            ...initialConfig.configuration.defaults,
+            invocation: "linked_authors",
+            events: ["opened"],
+          },
+        },
+      },
+      "owner-user",
+    );
+    const { webhookSecret } = await service.generateSetupSecret(endpoint.id, "owner-user");
+    await service.storeGitHubApp(
+      endpoint.id,
+      "owner-user",
+      { appId: String(appRegistrationId), privateKey, webhookSecret },
+      "existing_app",
+    );
+    await recordGitHubWebhookVerification(service, endpoint.publicId, webhookSecret);
+    await management.linkObservedIdentity(endpoint.id, "owner-user", {
+      githubUserId: "42",
+      login: "octocat",
+      avatarUrl: null,
+    });
+    // Simulate the exact half-state left behind by the old bug before this fix:
+    // repositories were discovered (enabled: false), status became verifying,
+    // initialRepositoriesImported was set to true while initialRepositoryImportPending
+    // stayed true and repositorySelectionSaved was never set.
+    await service.refreshGitHubRepositories(endpoint.id, "owner-user");
+    await db
+      .update(chatEndpoints)
+      .set({
+        status: "verifying",
+        setup: sql`jsonb_set(${chatEndpoints.setup}, '{github}', coalesce(${chatEndpoints.setup}->'github', '{}'::jsonb) || '{"initialRepositoriesImported":true,"initialRepositoryImportPending":true,"initialSetupPending":false}'::jsonb)`,
+      })
+      .where(eq(chatEndpoints.id, endpoint.id));
+
+    const result = await service.githubWizard.advance(endpoint.id, "owner-user");
+    expect(result.state).toBe("connected");
+    const resources = await service.listResources(endpoint.id);
+    expect(resources).toEqual([
+      expect.objectContaining({
+        providerResourceId: "paperclipai/paperclip",
+        enabled: true,
+        availability: "available",
+      }),
+    ]);
+
+    await service.shutdown();
+  });
 });

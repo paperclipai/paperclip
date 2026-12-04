@@ -2,8 +2,8 @@ import { useAuthorizationWindow } from "@/hooks/useAuthorizationWindow";
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { ExternalLink, Loader2 } from "lucide-react";
-import type { GitHubAppWizardState } from "@paperclipai/shared";
+import { AlertCircle, ExternalLink, Loader2 } from "lucide-react";
+import type { GitHubAppWizardState, GitHubVerificationCheck } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { chatEndpointsApi } from "@/api/chatEndpoints";
 import { githubChatApi } from "@/api/githubChat";
@@ -44,6 +44,49 @@ export function gitHubAppManifestAction(
   )
     throw new Error("GitHub returned an invalid registration address");
   return url.toString();
+}
+
+function safeGitHubAppUrl(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  try {
+    const url = new URL(value);
+    if (
+      url.origin !== "https://github.com" ||
+      url.username ||
+      url.password ||
+      url.hash ||
+      !(
+        /^\/(?:settings|organizations\/[A-Za-z0-9-]+?\/settings)\/installations\/[1-9][0-9]*$/.test(
+          url.pathname,
+        ) || /^\/apps\/[a-z0-9-]+\/installations\/new$/.test(url.pathname)
+      )
+    ) {
+      return undefined;
+    }
+    return url.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+function verifyIssueHeading(checks: GitHubVerificationCheck[]): string {
+  if (checks.length !== 1) return "Action needed to finish GitHub setup";
+  switch (checks[0]!.code) {
+    case "no_installation_repositories":
+      return "No repositories granted on GitHub";
+    case "no_enabled_repositories":
+      return "No repositories enabled in Paperclip";
+    case "installation_suspended":
+      return "GitHub App installation is suspended";
+    case "installation_missing":
+      return "GitHub App installation is missing";
+    case "permissions_missing":
+      return "GitHub App permissions need approval";
+    case "repositories_inaccessible":
+      return "GitHub denied access to selected repositories";
+    default:
+      return checks[0]!.label;
+  }
 }
 function GitHubAppManifestForm({
   registration, onSaveExit, disabled, autoSubmit, onSubmit,
@@ -124,12 +167,22 @@ export function GitHubChatSetup() {
     queryKey: ["github-wizard", resume],
     queryFn: () => githubChatApi.advance(resume!),
     enabled: !!bot && !existing && !identityOnly,
-    refetchInterval: (query) =>
-      ["connected", "create", "identity", "enrollment", "recovery"].includes(
-        query.state.data?.state ?? "",
-      )
-        ? false
-        : 5000,
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      if (!data) return 5000;
+      if (data.state === "install") return 5000;
+      if (data.state === "verify") {
+        const failed = data.verification?.checks.filter((check) => !check.ok) ?? [];
+        const waitingOnly =
+          failed.length === 0 ||
+          failed.every(
+            (check) =>
+              check.code === "webhook_pending" || check.key === "webhook",
+          );
+        return waitingOnly ? 5000 : false;
+      }
+      return false;
+    },
   });
   const progressView = useQueryView(progress);
   const accounts = useQuery({
@@ -182,6 +235,50 @@ export function GitHubChatSetup() {
     state.verification?.checks.some(
       (check) => !check.ok && ["webhook", "delivery"].includes(check.key),
     );
+  const failedVerifyChecks =
+    state?.state === "verify"
+      ? (state.verification?.checks.filter(
+          (check) =>
+            !check.ok &&
+            !(
+              deliveryVerifiedWhileChecking &&
+              ["webhook", "delivery"].includes(check.key)
+            ),
+        ) ?? [])
+      : [];
+  const waitingForWebhook =
+    state?.state === "verify" &&
+    (deliveryVerifiedWhileChecking ||
+      (failedVerifyChecks.length > 0 &&
+        failedVerifyChecks.every(
+          (check) =>
+            check.code === "webhook_pending" || check.key === "webhook",
+        )));
+  const hasVerifyIssues =
+    state?.state === "verify" &&
+    !waitingForWebhook &&
+    failedVerifyChecks.length > 0;
+  const checkingVerify =
+    state?.state === "verify" &&
+    (busy || (progress.isFetching && !waitingForWebhook));
+  const verifyGitHubManagementUrl = safeGitHubAppUrl(
+    state?.managementUrl ?? bot?.setup?.github?.managementUrl,
+  );
+  const verifyGitHubInstallUrl = safeGitHubAppUrl(
+    state?.installationUrl ?? bot?.setup?.github?.installationUrl,
+  );
+  const needsInstallationOnly = failedVerifyChecks.some(
+    (check) => check.code === "installation_missing",
+  );
+  const verifyGitHubUrl = needsInstallationOnly
+    ? (verifyGitHubInstallUrl ?? verifyGitHubManagementUrl)
+    : (verifyGitHubManagementUrl ?? verifyGitHubInstallUrl);
+  const hasRepositoryIssue = failedVerifyChecks.some(
+    (check) => check.key === "repositories",
+  );
+  const hasPaperclipEnableIssue = failedVerifyChecks.some(
+    (check) => check.code === "no_enabled_repositories",
+  );
   const existingIdentityMethod =
     identityOnly || state?.identityMethod === "existing_connection";
   const connected = state?.state === "connected" && !existing;
@@ -268,11 +365,12 @@ export function GitHubChatSetup() {
     label?: string,
     action?: () => Promise<void>,
     disabled = false,
+    loading = false,
   ) => (
     <SetupWizardFooter onSaveExit={exit} disabled={busy}>
       {label && action && (
-        <Button disabled={busy || disabled} onClick={() => void run(action)}>
-          {busy && <Loader2 className="mr-2 size-4 animate-spin" />}
+        <Button disabled={busy || disabled || loading} onClick={() => void run(action)}>
+          {(busy || loading) && <Loader2 className="mr-2 size-4 animate-spin" />}
           {label}
         </Button>
       )}
@@ -584,29 +682,125 @@ export function GitHubChatSetup() {
         </>
       ) : state?.state === "verify" ? (
         <>
-          <p role="status" className="text-sm text-muted-foreground">
-            {deliveryVerifiedWhileChecking
-              ? "GitHub delivery verified. Checking App and repository access…"
-              : state.message ?? "Checking GitHub access…"}
-          </p>
-          {state.verification?.checks
-            .filter(
-              (check) =>
-                !check.ok &&
-                !(deliveryVerifiedWhileChecking && ["webhook", "delivery"].includes(check.key)),
-            )
-            .map((check) => (
-              <p key={check.key} className="text-sm">
-                {check.detail}
+          {checkingVerify ? (
+            <p
+              role="status"
+              className="flex items-center gap-2 text-sm text-muted-foreground"
+            >
+              <Loader2 className="size-4 shrink-0 animate-spin" />
+              Checking GitHub access…
+            </p>
+          ) : hasVerifyIssues ? (
+            <div
+              role="alert"
+              className="space-y-3 rounded-md border border-destructive/30 bg-destructive/5 p-4"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="mt-0.5 size-4 shrink-0 text-destructive" />
+                <div className="min-w-0 space-y-2">
+                  <p className="text-sm font-medium text-foreground">
+                    {verifyIssueHeading(failedVerifyChecks)}
+                  </p>
+                  <div className="space-y-2">
+                    {failedVerifyChecks.map((check) => (
+                      <div key={check.key} className="space-y-0.5 text-sm">
+                        {failedVerifyChecks.length > 1 && (
+                          <p className="font-medium text-foreground">
+                            {check.label}
+                          </p>
+                        )}
+                        <p className="text-muted-foreground">{check.detail}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pl-6">
+                {hasPaperclipEnableIssue ? (
+                  <>
+                    <Link
+                      className="text-sm font-medium underline underline-offset-4"
+                      to={`/apps/chat/${bot.id}/access`}
+                    >
+                      Open Access settings
+                    </Link>
+                    {verifyGitHubUrl && (
+                      <a
+                        className="inline-flex items-center gap-1 text-sm text-muted-foreground underline underline-offset-4 hover:text-foreground"
+                        href={verifyGitHubUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        {needsInstallationOnly
+                          ? "Install App on GitHub"
+                          : "Manage GitHub App installation"}
+                        <ExternalLink className="size-3.5" />
+                      </a>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {verifyGitHubUrl && (
+                      <a
+                        className="inline-flex items-center gap-1 text-sm font-medium underline underline-offset-4"
+                        href={verifyGitHubUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        {needsInstallationOnly
+                          ? "Install App on GitHub"
+                          : "Manage GitHub App installation"}
+                        <ExternalLink className="size-3.5" />
+                      </a>
+                    )}
+                    {hasRepositoryIssue && (
+                      <Link
+                        className="text-sm text-muted-foreground underline underline-offset-4 hover:text-foreground"
+                        to={`/apps/chat/${bot.id}/access`}
+                      >
+                        Access settings
+                      </Link>
+                    )}
+                  </>
+                )}
+                <Link
+                  className="text-sm text-muted-foreground underline underline-offset-4 hover:text-foreground"
+                  to={`/apps/chat/${bot.id}/settings`}
+                >
+                  Connection settings
+                </Link>
+              </div>
+            </div>
+          ) : (
+            <>
+              <p
+                role="status"
+                className="flex items-center gap-2 text-sm text-muted-foreground"
+              >
+                <Loader2 className="size-4 shrink-0 animate-spin" />
+                {deliveryVerifiedWhileChecking
+                  ? "GitHub delivery verified. Checking App and repository access…"
+                  : state.message ?? "Checking GitHub access…"}
               </p>
-            ))}
-          <Link
-            className="text-sm underline"
-            to={`/apps/chat/${bot.id}/settings`}
-          >
-            Connection settings
-          </Link>
-          {footer("Try again", refresh)}
+              {failedVerifyChecks.map((check) => (
+                <p key={check.key} className="text-sm text-muted-foreground">
+                  {check.detail}
+                </p>
+              ))}
+              <Link
+                className="text-sm underline underline-offset-4"
+                to={`/apps/chat/${bot.id}/settings`}
+              >
+                Connection settings
+              </Link>
+            </>
+          )}
+          {footer(
+            checkingVerify ? "Checking…" : "Try again",
+            refresh,
+            false,
+            checkingVerify,
+          )}
         </>
       ) : (
         <>
