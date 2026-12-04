@@ -356,7 +356,6 @@ describePostgres("saved intents while another run's accounting is pending", () =
     expect(deliveries(later.id)).toHaveLength(1);
   }, 180_000);
 
-  /** A message posted while the company is paused, saved for the pause lift. */
   async function savePausedMessage(f: Awaited<ReturnType<typeof seedHeldComment>>) {
     await db.update(heartbeatRuns).set({ costAccountingPending: false }).where(eq(heartbeatRuns.id, f.pendingRunId));
     await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, f.wakeId));
@@ -384,8 +383,6 @@ describePostgres("saved intents while another run's accounting is pending", () =
     _paperclipWakeContext: { ...(payload._paperclipWakeContext as Record<string, unknown>), executionStage },
   });
 
-  // The resumed receipt's saved stage is judged under the issue lock at
-  // admission: one that has moved on is not delivered with the message.
   it.each([
     ["has moved on", null, false],
     ["is still current", "stage-1", true],
@@ -407,8 +404,6 @@ describePostgres("saved intents while another run's accounting is pending", () =
     }
   }, 180_000);
 
-  // Another saved wake that shows a comment reason but also carries a stage
-  // is not adopted by comment ID into the resumed message's run.
   it("does not fold another saved wake's stage into a resumed paused message", async () => {
     const f = await seedHeldComment();
     const { comment } = await savePausedMessage(f);

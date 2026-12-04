@@ -182,10 +182,6 @@ async function runReleaseDrain(
       continue;
     }
 
-    // A wake that carries an execution stage is checked against the issue row read under this lock. Every candidate
-    // is checked, not only the one a caller asked to resume, so a stale one is
-    // never promoted ahead of, or instead of, a current one. A stale part that
-    // shares the wake with other work is removed before promotion (below).
     const stageFreshness = decideExecutionWakeFreshness({ wake: candidate, issue });
     if (stageFreshness === "stale") {
       await ports.transaction.cancelDeferredWake({
@@ -283,11 +279,6 @@ async function runReleaseDrain(
       liveNonSelfCommentIdsLength: liveness.liveNonSelfCommentIds.length,
       liveCommentIdsDiffer,
       containedSelfAuthoredComment: liveness.containedSelfAuthoredComment,
-      // The row's flag reads the merged wake reason, which a comment merged
-      // last turns into a comment reason. A stage the issue still expects, or
-      // a carried run liveness continuation (not judged, as unmerged it would
-      // not be), is independent work all the same, so a deleted or
-      // already-delivered comment only drops the comment, not that work.
       preservesIndependentContinuation: candidate.preservesIndependentContinuation ||
         carriesCurrentExecutionStage({ wake: candidate, issue }) ||
         carriesRunLivenessContinuation(candidate.deferredContextSeed),
@@ -311,8 +302,6 @@ async function runReleaseDrain(
     }
 
     let workingCandidate = candidate;
-    // The payload as stored on the row, to tell an in-memory rewrite below
-    // from what the stranded-queue scan will read if the wake stays deferred.
     let storedPayload = candidate.payload;
     if (commentAction.kind === "normalize") {
       const normalized = await ports.transaction.normalizeDeferredWakeCommentIds({
@@ -328,8 +317,6 @@ async function runReleaseDrain(
     }
 
     if (stageFreshness === "stale_part") {
-      // Judge again after the comment rewrite: if nothing but the stale part
-      // is left, the wake is cancelled like any other stale wake.
       if (decideExecutionWakeFreshness({ wake: workingCandidate, issue }) === "stale") {
         await ports.transaction.cancelDeferredWake({
           companyId: run.companyId,
@@ -356,10 +343,6 @@ async function runReleaseDrain(
     }
 
     if (wakeOutcome.kind === "defer_agent_pause") {
-      // The wake stays deferred until the agent resumes. Store the context
-      // rewritten above (stale stage removed, reason given back), so the
-      // stranded-queue scan selects it by what it now carries: a wake left
-      // under a comment reason with no comments would never be revisited.
       if (workingCandidate.payload !== storedPayload) {
         const stored = await ports.transaction.normalizeDeferredWakeCommentIds({
           companyId: run.companyId,

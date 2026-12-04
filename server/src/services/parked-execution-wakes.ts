@@ -16,14 +16,6 @@ const wakeReasonSql = sql`${payload}#>>'{_paperclipWakeContext,wakeReason}'`;
 const savedStageIdSql = sql`coalesce(${payload}#>>'{executionStage,stageId}', ${payload}#>>'{_paperclipWakeContext,executionStage,stageId}')`;
 const reasonList = (reasons: readonly string[]) => sql.join(reasons.map(reason => sql`${reason}`), sql`, `);
 
-/**
- * A deferred wake that is only an execution-stage wake (with its saved stage):
- * no queued comments, no interaction or interaction continuation, no resume
- * intent, no other wake reason. Rows with other work keep their existing
- * selection and handling; the release drain still removes a stale stage from
- * them. System continuations (`run_liveness_continuation`,
- * `issue_continuation_needed`) are not selected.
- */
 export const parkedExecutionWakePayloadSql = sql`(${wakeReasonSql} in (${reasonList(EXECUTION_STAGE_WAKE_REASONS)})
   and ${savedStageIdSql} is not null
   and coalesce(jsonb_array_length(case when jsonb_typeof(${payload}#>'{_paperclipWakeContext,wakeCommentIds}') = 'array'
@@ -33,7 +25,6 @@ export const parkedExecutionWakePayloadSql = sql`(${wakeReasonSql} in (${reasonL
   and not jsonb_exists_any(coalesce(${payload}->'_paperclipWakeContext', '{}'::jsonb),
     array[${reasonList(INTERACTION_CONTINUATION_CONTEXT_KEYS)}]::text[]))`;
 
-/** Row versions the scan reads with each wake, for `cancelStaleParkedWake`. */
 export const parkedWakeRowVersionSql = {
   wake: sql<string>`${agentWakeupRequests}.xmin::text`,
   issue: sql<string>`${issues}.xmin::text`,
@@ -41,13 +32,6 @@ export const parkedWakeRowVersionSql = {
 
 type ParkedWakeVersions = { wakeId: string; wakeVersion: string; issueId: string; issueVersion: string; now: Date };
 
-/**
- * Writes a deferred wake only if neither the wake row nor its issue row
- * changed since the caller read them (same `xmin`). A merge into the wake or
- * any issue update, such as a new stage transition, changes the version, so
- * the write is skipped and the next pass, or the release drain under the
- * issue lock, decides again.
- */
 async function writeParkedWakeIfUnchanged(
   db: Pick<Db, "update">,
   input: ParkedWakeVersions,
@@ -66,24 +50,17 @@ async function writeParkedWakeIfUnchanged(
   return rows.length > 0;
 }
 
-/** Cancels a stale parked wake, guarded as `writeParkedWakeIfUnchanged`. */
 export function cancelStaleParkedWake(db: Pick<Db, "update">, input: ParkedWakeVersions): Promise<boolean> {
   return writeParkedWakeIfUnchanged(db, input, { status: "cancelled", error: STALE_EXECUTION_WAKE_REASON, finishedAt: input.now });
 }
 
 export const QUEUED_MESSAGES_DELIVERED_ERROR = "Queued messages were already delivered to a completed run";
 
-/**
- * Cancels a saved wake whose queued comments a completed run already received,
- * guarded as `writeParkedWakeIfUnchanged` (used when that decision judged a
- * saved stage against the issue row).
- */
 export function cancelDeliveredParkedWake(db: Pick<Db, "update">, input: ParkedWakeVersions): Promise<boolean> {
   return writeParkedWakeIfUnchanged(db, input,
     { status: "cancelled", error: QUEUED_MESSAGES_DELIVERED_ERROR, finishedAt: input.now });
 }
 
-/** Stores a rewritten payload on a deferred wake, guarded as `writeParkedWakeIfUnchanged`. */
 export function storeParkedWakePayload(
   db: Pick<Db, "update">,
   input: ParkedWakeVersions & { payload: Record<string, unknown> },
@@ -91,16 +68,6 @@ export function storeParkedWakePayload(
   return writeParkedWakeIfUnchanged(db, input, { payload: input.payload });
 }
 
-/**
- * The pause-lifted pass, before it resumes a saved message: every saved wake
- * of the agent on the task drops the comments a completed run already
- * received, by the release drain's rules (`settleWakeAfterDeliveredComments`).
- * Each write is guarded by the wake and issue row versions read here, so a
- * decision made on an older wake never overwrites work merged into it, or an
- * issue change, after the read. Returns false if a write was skipped: the
- * caller then leaves the task to its next pass, because the wake it resumes
- * adopts every saved message and would deliver the received comments again.
- */
 export async function settleSavedWakesAfterDelivery(
   db: Pick<Db, "select" | "update">,
   input: { companyId: string; agentId: string; issueId: string;
@@ -132,26 +99,13 @@ export async function settleSavedWakesAfterDelivery(
   return settledAll;
 }
 
-/**
- * Whether admission may adopt a deferred wake only by its queued comment IDs
- * into the run it starts (the wake is then marked coalesced). Any work the
- * run would not receive keeps the wake deferred for its own delivery.
- */
 export function adoptableAsQueuedCommentsOnly(wake: { idempotencyKey: string | null; reason: string | null; payload: unknown }) {
   const deferredPayload = parseObject(wake.payload);
   const deferredContext = parseObject(deferredPayload._paperclipWakeContext);
-  // Dedicated interaction wakes carry their own source and session
-  // contract. ID-only adoption must not erase that continuation.
   return (
-    // Durable chat work must keep its receipt, actor, source, and
-    // session contract through normal promotion and authorization.
     !wake.idempotencyKey?.startsWith("chat-inbound:") &&
     !isInteractionResolutionWakePayload(deferredPayload) &&
     !hasInteractionContinuationWakeContext(deferredContext) &&
-    // A comment merged into a stage wake or a run liveness continuation
-    // leaves a comment reason on the row. Adopting only its comment IDs would
-    // drop that work, so the wake stays deferred, with its comments, for the
-    // release drain to judge.
     !carriesWorkBeyondQueuedComments(deferredPayload) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(deferredContext.wakeReason ?? wake.reason)) &&
     queuedCommentIdsFromWakePayload(wake.payload).length > 0

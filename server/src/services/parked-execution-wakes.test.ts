@@ -71,12 +71,6 @@ describe("cancelStaleParkedWake", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Stranded-queue scan and pause-lifted pass, without a database. Merged rows
-// are built with the real context merge the admission path uses; the scan's
-// selection is a mirror of the SQL in heartbeat/queue.ts (join, where, order
-// by updatedAt, limit 50), not the SQL itself.
-// ---------------------------------------------------------------------------
 
 const reviewer = "reviewer-agent";
 const stageOf = (stageId: string) => ({ stageId, stageType: "review", wakeRole: "reviewer" });
@@ -102,10 +96,6 @@ const commentArrival = (commentId = "c1"): Arrival => ({
   context: { issueId: "issue-1", wakeReason: "issue_commented", source: "issue.comment", commentId, wakeCommentIds: [commentId] },
 });
 
-/**
- * The payload admission stores when each arrival in turn merges into the
- * deferred wake the earlier ones left (use-cases.ts, merge branch).
- */
 function merged(first: Arrival, ...later: Arrival[]): Record<string, unknown> {
   const result = later.reduce<Arrival>((existing, next) => ({
     payload: { ...existing.payload, ...next.payload, issueId: "issue-1" },
@@ -121,7 +111,6 @@ const commentIdsOf = (payload: Record<string, unknown>) => {
   return Array.isArray(ids) ? ids : [];
 };
 
-/** Mirror of `parkedExecutionWakePayloadSql`. */
 function parkedStagePredicate(payload: Record<string, unknown>) {
   const seed = seedOf(payload);
   const stageId = (payload.executionStage as { stageId?: string } | undefined)?.stageId ??
@@ -133,11 +122,6 @@ function parkedStagePredicate(payload: Record<string, unknown>) {
 
 type Row = { id: string; agentId: string; status: string; updatedAt: number; payload: Record<string, unknown> };
 
-/**
- * One stranded-queue pass, as heartbeat/queue.ts runs it: select (mirror),
- * decide with the real `decideParkedStageScan`, write, bump `updatedAt` for a
- * wake it goes on with. Returns the ids it went on with.
- */
 function scanPass(rows: Row[], issue: ReturnType<typeof reviewIssue>, now: number) {
   const selected = rows
     .filter(row => row.status === "deferred_issue_execution")
@@ -193,14 +177,10 @@ describe("stranded-queue scan: a stale stage merged with a run liveness continua
 
   it("reaches a current stage behind 60 stale mixed wakes in consecutive passes, without replaying or dropping work", () => {
     const rows: Row[] = [];
-    // Liveness first, stage merged last: the row shows the stage reason, so
-    // the scan selects it (60 > one page of 50).
     for (let i = 0; i < 60; i += 1) {
       rows.push({ id: `mixed-${i}`, agentId: reviewer, status: "deferred_issue_execution", updatedAt: i,
         payload: merged(livenessArrival(), stageArrival("stage-old")) });
     }
-    // Stage first, liveness merged last: shows the continuation reason, never
-    // selected (as on master), left untouched.
     const untouched = merged(stageArrival("stage-old"), livenessArrival());
     rows.push({ id: "liveness-last", agentId: reviewer, status: "deferred_issue_execution", updatedAt: 59.5, payload: untouched });
     for (let i = 0; i < 5; i += 1) {
@@ -219,7 +199,6 @@ describe("stranded-queue scan: a stale stage merged with a run liveness continua
     expect(mixed.every(row => seedOf(row.payload).wakeReason === "run_liveness_continuation" &&
       seedOf(row.payload).livenessContinuationSourceRunId === "run-0")).toBe(true);
     expect(rows.filter(row => row.id.startsWith("stale-")).every(row => row.status === "cancelled")).toBe(true);
-    // Stored once: no later pass selects them again.
     const before = mixed.map(row => row.updatedAt);
     scanPass(rows, issue, 3_000);
     expect(mixed.map(row => row.updatedAt)).toEqual(before);
@@ -251,7 +230,6 @@ describe("pause-lifted pass: comments a completed run already received", () => {
     expect(settled.judgedStage).toBe(true);
     expect(seedOf(settled.payload)).toMatchObject({ wakeReason: "execution_review_requested", executionStage: stageOf("stage-current") });
     expect(commentIdsOf(settled.payload)).toEqual([]);
-    // Stored under the stage reason, so the stranded-queue scan selects it.
     expect(parkedStagePredicate(settled.payload)).toBe(true);
   });
 
@@ -291,15 +269,7 @@ describe("pause-lifted pass: comments a completed run already received", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Pause-lifted entry. The pass settles the agent's saved wakes on the task
-// (settleSavedWakesAfterDelivery, run here against a fake db), then resumes
-// one through admission, which judges its saved stage under the issue lock
-// (withoutStaleStageOnResumedReceipt) and adopts other saved comment wakes
-// by ID only if they carry nothing else (adoptableAsQueuedCommentsOnly).
-// ---------------------------------------------------------------------------
 
-/** What admission builds from a saved receipt the pause-lifted pass resumes. */
 function resumedReceipt(stored: Record<string, unknown>) {
   const { _paperclipWakeContext: seed, ...payload } = stored;
   const { contextSnapshot } = enrichWakeContextSnapshot({ contextSnapshot: { ...(seed as Record<string, unknown>) },
@@ -370,7 +340,6 @@ describe("pause-lifted entry: another saved wake adopted by comment ID", () => {
 
 describe("pause-lifted entry: settling saved wakes against a concurrent merge", () => {
   type SavedRow = { id: string; agentId: string; reason: string; payload: Record<string, unknown> };
-  /** A db that returns the rows as read, and applies an update only while the row is at the version read. */
   function fakeDb(rows: SavedRow[], issueFacts: ReturnType<typeof reviewIssue>, changedAfterRead: Set<string>) {
     const writes: Array<{ id: string; set: Record<string, unknown>; where: { sql: string; params: unknown[] }; applied: boolean }> = [];
     const db = {
@@ -390,8 +359,6 @@ describe("pause-lifted entry: settling saved wakes against a concurrent merge", 
   const deliveredAll = async (ids: string[]) => new Set(ids);
 
   it("does not cancel a wake read as comment-only once a stage has merged into it", async () => {
-    // Read: only comment c1, which a completed run received. After the read
-    // a current stage merges into the row, which changes its version.
     const rows = [{ id: "wake-a", agentId: reviewer, reason: "issue_commented", payload: unmerged(commentArrival("c1")) }];
     const { db, writes } = fakeDb(rows, reviewIssue("stage-current"), new Set(["wake-a"]));
     const settled = await settleSavedWakesAfterDelivery(db, { companyId: "co", agentId: reviewer, issueId: "issue-1", deliveredCommentIds: deliveredAll });

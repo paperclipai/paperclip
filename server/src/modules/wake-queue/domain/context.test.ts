@@ -176,9 +176,6 @@ describe("deferredWakePreservesIndependentContinuation", () => {
     expect(preserves(null, { wakeReason: "execution_review_requested" })).toBe(true);
   });
 
-  // The row reads the reason merged last, so a stage wake with a comment
-  // merged after it reads as a comment wake here; the release drain adds the
-  // stage when it is still current (see carriesCurrentExecutionStage).
   it("reads a stage wake with a comment merged last as a comment wake", () => {
     expect(preserves(null, { wakeReason: "issue_commented", wakeCommentIds: ["c1"], executionStage: { stageId: "s1" } })).toBe(false);
   });

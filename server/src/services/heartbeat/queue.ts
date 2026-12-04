@@ -1915,13 +1915,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // Consumption is per comment. The wake adopts every saved message of
       // the task for this agent, so each receipt drops the comments a
       // completed run already received; a receipt left empty is consumed.
-      // Delivered comments take down only themselves, by the release drain's
-      // rules: a stage the issue still expects, a carried run liveness
-      // continuation or other independent work stays; a stale stage goes.
       const issueKeyId = String(wake.payload?.issueId);
-      // A skipped write leaves received comments on a saved wake: leave the
-      // task to the next pass (the deferred-receipt worker reloads saved
-      // waits every 30 s).
       if (!await settleSavedWakesAfterDelivery(db, { companyId: wake.companyId, agentId: wake.agentId, issueId: issueKeyId,
         deliveredCommentIds: commentIds => deliveredQueuedCommentIds(db, { companyId: wake.companyId, issueId: issueKeyId,
           agentId: wake.agentId, commentIds: commentIds.filter(isUuidLike) }) })) continue;
@@ -1950,8 +1944,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       issue: { id: issues.id, status: issues.status, assigneeAgentId: issues.assigneeAgentId, executionState: issues.executionState },
       wakeVersion: parkedWakeRowVersionSql.wake, issueVersion: parkedWakeRowVersionSql.issue })
       .from(agentWakeupRequests)
-      // A parked stage wake whose agent no longer owns the issue is also
-      // selected, so the freshness check below can retire it.
       .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
         sql`${issues.id}::text = ${agentWakeupRequests.payload}->>'issueId'`,
         or(eq(issues.assigneeAgentId, agentWakeupRequests.agentId),
@@ -1981,10 +1973,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const currentStage = decideExecutionWakeFreshness({ wake, issue }) === "current";
       const promotesOtherWork = dependencyWake || queuedCommentIdsFromWakePayload(wake.payload).length > 0 ||
         (!currentStage && await readQueuedInteractionResponse(db, wake.companyId, String(wake.payload?.issueId), wake.payload));
-      // Only a pre-filter: the release drain checks every candidate again
-      // against the issue row it reads under the issue lock. A stale stage is
-      // never left in place to hold the head of the next pass: it is
-      // cancelled, or removed from work this pass does not promote.
       const stageScan = decideParkedStageScan({ wake, issue }, Boolean(promotesOtherWork));
       if (stageScan.kind !== "none") {
         const guard = { wakeId: wake.id, wakeVersion, issueId: issue.id, issueVersion, now: new Date() };
@@ -3430,10 +3418,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
 
           if (executionWaitRequestId && payload) {
-            // A resumed saved receipt still carries the stage it was saved
-            // with. Judge it against the issue row locked above, as the release
-            // drain does: a stage that has moved on is removed, and the work
-            // that passed admission is delivered without the old instructions.
             const resumed = withoutStaleStageOnResumedReceipt({ agentId, payload, contextSnapshot: enrichedContextSnapshot }, issue);
             if (resumed.strippedStage) {
               payload = resumed.payload;

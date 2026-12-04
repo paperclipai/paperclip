@@ -986,8 +986,6 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
   });
 
   it("resumes a parked review wake even after another run of the same agent, reason and stage succeeded", async () => {
-    // Same agent, wake reason and stage, but a different wake: that run proves
-    // nothing about this wake, which was never promoted or merged.
     const { company, issue, reviewer, pending } = await parkedReviewWake();
     const startedAt = new Date(pending.requestedAt.getTime() + 1_000);
     const [other] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: reviewer.id, status: "succeeded",
@@ -1031,8 +1029,6 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
   });
 
   it("does not cancel or rewrite a saved wake for delivered comments when a stage merged into it after the read", async () => {
-    // The pause-lifted pass reads a wake that only holds a delivered comment;
-    // a current stage then merges into it. Neither guarded write may land.
     const { company, issue, reviewer } = await parkedReviewWake();
     const commentId = randomUUID();
     const [saved] = await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId: reviewer.id,
@@ -1067,7 +1063,6 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       }).returning();
       const deps = callbacks(db);
       await createHeartbeatQueue(db, deps).resumeQueuedRuns();
-      // Not selected by the scan and not judged: system continuations are out of scope.
       expect(await readWake(pending.id)).toMatchObject({ status: "deferred_issue_execution", runId: null });
       expect(deps.releaseIssueExecutionAndPromote).not.toHaveBeenCalled();
     });

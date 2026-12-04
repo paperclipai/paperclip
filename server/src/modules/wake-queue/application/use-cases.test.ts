@@ -865,8 +865,6 @@ function createFakeAdmissionHelpers(
   };
 }
 
-// Reads a deferred wake row the way the Postgres adapter's toDeferredWakeCandidate
-// does, with the same helpers, so the drain sees the flags a real row gives.
 function asAdapterReads(row: Pick<DeferredWakeCandidate, "id" | "reason" | "source" | "requestedByActorType"> & {
   payload: Record<string, unknown>;
 }): DeferredWakeCandidate {
@@ -910,7 +908,6 @@ describe("releaseIssueExecution: execution-stage wake freshness under the issue 
   function drain(queue: DeferredWakeCandidate[], issue: IssueSnapshot, opts: { agentPaused?: boolean } = {}) {
     const byId = new Map(queue.map(wake => [wake.id, wake]));
     const findNextDeferredWake = vi.fn(async () => queue.shift() ?? null);
-    // Rewrites the row like the adapter does and reads it back the same way.
     const normalizeDeferredWakeCommentIds = vi.fn(async (input: { wakeId: string; payload: Record<string, unknown>; liveCommentIds: string[] }) =>
       asAdapterReads({ ...byId.get(input.wakeId)!, payload: withQueuedCommentIdsInWakePayload(input.payload, input.liveCommentIds) }));
     const findInvokableAgent = vi.fn(async () => opts.agentPaused ? { ...AGENT, invokable: false, paused: true } : AGENT);
@@ -937,7 +934,6 @@ describe("releaseIssueExecution: execution-stage wake freshness under the issue 
   });
 
   it("uses the issue read under the lock when the stage moved after a scan picked the wake", async () => {
-    // The scan saw stage-current; by the time the lock is held the stage has moved on.
     const moved: IssueSnapshot = { ...REVIEW_ISSUE, executionState: { ...(REVIEW_ISSUE.executionState as object), currentStageId: "stage-next" } };
     const { transaction, run } = drain([stageWake("wake-picked", "stage-current")], moved);
 
@@ -1030,8 +1026,6 @@ describe("releaseIssueExecution: execution-stage wake freshness under the issue 
   }
   const OPEN_ISSUE: IssueSnapshot = { ...REVIEW_ISSUE, status: "in_progress", assigneeAgentId: "deferred-agent", executionState: null };
 
-  // System continuations are out of scope: the drain does not judge them,
-  // as on master. A liveness continuation is promoted whatever the issue state.
   it.each([
     ["open, owned, with no execution policy state", OPEN_ISSUE],
     ["blocked", { ...OPEN_ISSUE, status: "blocked" }],
@@ -1069,8 +1063,6 @@ describe("releaseIssueExecution: execution-stage wake freshness under the issue 
     expect(transaction.claimDeferredWakeForPromotion).toHaveBeenCalledWith(expect.objectContaining({ wakeId: "wake-continuation" }));
   });
 
-  // Merge two wakes through the real admission use case and the real context
-  // merge, read the merged row the way the adapter does, then drain it.
   describe("merged into one deferred wake, then drained under the lock", () => {
     const STAGE_OLD = { stageId: "stage-old", stageType: "review", wakeRole: "reviewer" };
     const STAGE_CURRENT = { stageId: "stage-current", stageType: "review", wakeRole: "reviewer" };
@@ -1094,7 +1086,6 @@ describe("releaseIssueExecution: execution-stage wake freshness under the issue 
       payload: { issueId: "issue-1", commentId: "c1", mutation: "comment" },
       contextSnapshot: { issueId: "issue-1", wakeReason: "issue_commented", source: "issue.comment", commentId: "c1", wakeCommentIds: ["c1"] },
     };
-    // What the comment-liveness read reports for the queued comment.
     const COMMENT: Record<"live" | "deleted" | "delivered",
       { liveNonSelfCommentIds: string[]; containedSelfAuthoredComment: boolean; deliveredCommentIds?: string[] }> = {
       live: { liveNonSelfCommentIds: ["c1"], containedSelfAuthoredComment: false },
@@ -1114,7 +1105,6 @@ describe("releaseIssueExecution: execution-stage wake freshness under the issue 
           })),
         }),
         writer,
-        // The real merge helper the heartbeat service passes in.
         helpers: createFakeAdmissionHelpers({ mergeCoalescedContextSnapshot }),
       });
       await admit(SCOPE, admissionInput({ agentId: "deferred-agent", source: second.source, triggerDetail: second.triggerDetail,
@@ -1123,7 +1113,6 @@ describe("releaseIssueExecution: execution-stage wake freshness under the issue 
       expect(writer.mergeIntoExistingDeferredWake).toHaveBeenCalledOnce();
       const mergedPayload = vi.mocked(writer.mergeIntoExistingDeferredWake).mock.calls[0]![1].mergedPayload as Record<string, unknown>;
       const mergedSeed = mergedPayload._paperclipWakeContext as Record<string, unknown>;
-      // The row keeps the first wake's source.
       const candidate = asAdapterReads({ id: "wake-merged", reason: "issue_execution_deferred", source: first.source,
         requestedByActorType: "agent", payload: mergedPayload });
       const drained = drain([candidate], opts.issue ?? REVIEW_ISSUE);
@@ -1164,7 +1153,7 @@ describe("releaseIssueExecution: execution-stage wake freshness under the issue 
         const { transaction, candidate } = await mergeThenDrain(first, second, { comment });
 
         if (first === commentArrival) expect(candidate.preservesIndependentContinuation).toBe(true);
-        else expect(candidate.preservesIndependentContinuation).toBe(false); // the row reads as a comment wake
+        else expect(candidate.preservesIndependentContinuation).toBe(false);
         expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
         expect(transaction.claimDeferredWakeForPromotion).toHaveBeenCalledWith(expect.objectContaining({ wakeId: "wake-merged" }));
         const { context } = promotedContext(transaction);
@@ -1180,8 +1169,6 @@ describe("releaseIssueExecution: execution-stage wake freshness under the issue 
         expect(transaction.claimDeferredWakeForPromotion).not.toHaveBeenCalled();
       });
 
-      // Not judged (out of scope), but independent work: the dead comment
-      // does not take it down, whichever wake was merged last.
       it.each(bothOrders(() => livenessArrival))("still promotes a carried liveness continuation, under its own reason (%s)", async (_label, order) => {
         const [first, second] = order();
         for (const issue of [LIVENESS_ISSUE, { ...LIVENESS_ISSUE, status: "blocked" }]) {
@@ -1191,8 +1178,6 @@ describe("releaseIssueExecution: execution-stage wake freshness under the issue 
           const { context, payload } = promotedContext(transaction);
           expect(context).toMatchObject({ wakeReason: "run_liveness_continuation", livenessContinuationSourceRunId: "run-0" });
           expect(context).not.toHaveProperty("wakeCommentIds");
-          // The restored reason drops the comment source; with the comment first,
-          // the merge already gave the continuation reason and the drain leaves it.
           if (first === livenessArrival) expect(context).not.toHaveProperty("source");
           expect(payload).toMatchObject({ instruction: "Take the next step." });
         }
@@ -1210,8 +1195,6 @@ describe("releaseIssueExecution: execution-stage wake freshness under the issue 
       }
     });
 
-    // The scan's selection of a deferred wake, as parkedExecutionWakePayloadSql
-    // and the queued-comment and interaction branches beside it read the row.
     function strandedScanSelects(payload: Record<string, unknown>) {
       const seed = (payload._paperclipWakeContext ?? {}) as Record<string, unknown>;
       const comments = Array.isArray(seed.wakeCommentIds) ? seed.wakeCommentIds : [];
@@ -1221,9 +1204,6 @@ describe("releaseIssueExecution: execution-stage wake freshness under the issue 
         seed.resumeIntent !== true && !hasInteractionContinuationWakeContext(seed);
     }
 
-    // The agent is paused when the lock holder finishes: the drain keeps the
-    // wake deferred. What it stores must bring the wake back once the agent
-    // resumes, with only the work that is still due.
     describe("kept deferred for a paused agent, then drained again", () => {
       async function pauseThenResume(first: Arrival, second: Arrival, comment: keyof typeof COMMENT, issue = REVIEW_ISSUE) {
         const writer = createFakeAdmissionWriter();
@@ -1248,7 +1228,6 @@ describe("releaseIssueExecution: execution-stage wake freshness under the issue 
         const paused = drain([row(mergedPayload)], issue, { agentPaused: true });
         vi.mocked(paused.transaction.getQueuedCommentLiveness).mockResolvedValue(COMMENT[comment]);
         const pausedResult = await paused.run();
-        // Every write to the row, in order; the last one is what stays stored.
         const writes = vi.mocked(paused.transaction.normalizeDeferredWakeCommentIds).mock.calls.map(([input]) =>
           withQueuedCommentIdsInWakePayload(input.payload, input.liveCommentIds));
         const stored = writes.at(-1) ?? mergedPayload;
