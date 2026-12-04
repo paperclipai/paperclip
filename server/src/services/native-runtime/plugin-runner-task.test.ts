@@ -1,12 +1,50 @@
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
+import WebSocket from "ws";
 import type { RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
 import { runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessLaunchSpec } from "../../vendor/paperclip-runner/index.js";
 import { createPluginRunnerTaskOwner } from "./plugin-runner-task.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 
+const sockets = vi.hoisted(() => ({ create: null as (() => unknown) | null }));
+vi.mock("ws", async importOriginal => {
+  const actual = await importOriginal<typeof import("ws")>();
+  const ActualWebSocket = actual.default;
+  return {
+    ...actual,
+    default: Object.assign(
+      function MockableWebSocket(this: unknown, ...args: ConstructorParameters<typeof ActualWebSocket>) {
+        if (sockets.create) return sockets.create();
+        return new ActualWebSocket(...args);
+      },
+      {
+        CONNECTING: ActualWebSocket.CONNECTING,
+        OPEN: ActualWebSocket.OPEN,
+        CLOSING: ActualWebSocket.CLOSING,
+        CLOSED: ActualWebSocket.CLOSED,
+      },
+    ),
+  };
+});
 const ingress = vi.hoisted(() => ({ connect: vi.fn() }));
 vi.mock("../../realtime/runner-prp-outbound.js", () => ({ connectRunnerPrpIngress: ingress.connect }));
+
+class FakeSocket extends EventEmitter {
+  readyState: number = WebSocket.CONNECTING;
+  send = vi.fn();
+  ping = vi.fn();
+  terminate = vi.fn(() => {
+    if (this.readyState === WebSocket.CLOSED) return;
+    this.readyState = WebSocket.CLOSED;
+    this.emit("close", 1006, Buffer.alloc(0));
+  });
+  close = vi.fn((code?: number) => {
+    if (this.readyState === WebSocket.CLOSED) return;
+    this.readyState = WebSocket.CLOSED;
+    this.emit("close", code ?? 1000, Buffer.alloc(0));
+  });
+}
 
 function launchSpec(): RunnerProcessLaunchSpec {
   return { command: "unused", args: [], cwd: "/unused", environment: {}, nativeRunner: {
@@ -465,12 +503,13 @@ describe("plugin native Runner ownership", () => {
     }
   });
 
-  it("confirms process exit on PRP reconnect when the sandbox Runner crashed mid-turn without failing on transient status errors", async () => {
+  it("confirms process exit on the first post-auth PRP redial when the sandbox Runner crashed mid-turn without failing on transient status errors", async () => {
+    const actualOutbound = await vi.importActual<typeof import("../../realtime/runner-prp-outbound.js")>("../../realtime/runner-prp-outbound.js");
     const { task } = provider();
     const perform = task.getMockImplementation()!;
-    let mode: "transient-error" | "crashed" = "transient-error";
+    let mode: "running" | "transient-error" | "crashed" = "running";
     task.mockImplementation(async operation => {
-      if (operation.kind === "status" && mode === "transient-error" && ready) {
+      if (operation.kind === "status" && mode === "transient-error") {
         throw new Error("Launcher restarting");
       }
       if (operation.kind === "status" && mode === "crashed") {
@@ -478,39 +517,117 @@ describe("plugin native Runner ownership", () => {
       }
       return perform(operation);
     });
-    let onStateChange: ((state: "connecting" | "authenticated" | "reconnecting" | "failed" | "closed") => void) | undefined;
-    let ready = false;
-    ingress.connect.mockReset().mockImplementation((options: any) => {
-      onStateChange = options.onStateChange;
-      return { ready: Promise.resolve(), failure: new Promise<never>(() => {}), quiesce: vi.fn(), close: async () => {} };
-    });
+    const createdSockets: FakeSocket[] = [];
+    sockets.create = () => {
+      const socket = new FakeSocket();
+      createdSockets.push(socket);
+      queueMicrotask(() => {
+        if (socket.readyState !== WebSocket.CONNECTING) return;
+        socket.readyState = WebSocket.OPEN;
+        socket.emit("open");
+      });
+      return socket;
+    };
+    let allowAuth = true;
+    const authority = {
+      connectionLeaseFailure: null,
+      attachWireConnection: vi.fn(() => {
+        const authenticated = allowAuth;
+        return { isAuthenticated: () => authenticated };
+      }),
+    };
+    const observedStates: string[] = [];
+    ingress.connect.mockReset().mockImplementation((options: any) =>
+      actualOutbound.connectRunnerPrpIngress({
+        ...options,
+        onStateChange: (state, detail) => {
+          observedStates.push(state);
+          options.onStateChange?.(state, detail);
+        },
+      }));
     const owner = createPluginRunnerTaskOwner({ taskId: "task", projectAuthCheckVersion: 1, task, projectIds: [], harness: "antigravity", pollMs: 1 });
     await prepare(owner, launchRequirements("antigravity"));
-    const registration = await owner.registration({} as never, "run");
+    const registration = await owner.registration(authority as never, "run");
     let unexpectedFailure: unknown = null;
     void registration.failure.catch(error => { unexpectedFailure = error; });
+    try {
+      const handle = owner.launcher(launchSpec());
+      registration.activate();
+      await registration.ready();
+      expect(observedStates).toEqual(["connecting", "authenticated"]);
+      const statusCallsAtReady = task.mock.calls.filter(([op]) => op.kind === "status").length;
+      expect(statusCallsAtReady).toBe(1);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(task.mock.calls.filter(([op]) => op.kind === "status")).toHaveLength(statusCallsAtReady);
+      const completed = vi.fn();
+      void handle.completion.then(completed);
+
+      // First post-auth disconnect: connectRunnerPrpIngress resets attempt=0 and emits "connecting".
+      mode = "transient-error";
+      createdSockets[0]!.terminate();
+      await vi.waitFor(() => {
+        expect(observedStates).toEqual(["connecting", "authenticated", "connecting", "authenticated"]);
+        expect(task.mock.calls.filter(([op]) => op.kind === "status")).toHaveLength(statusCallsAtReady + 1);
+      });
+      expect(unexpectedFailure).toBeNull();
+      expect(completed).not.toHaveBeenCalled();
+
+      // Second post-auth disconnect: proxy accepts the WS upgrade while the crashed Runner never authenticates.
+      // Only "connecting" is emitted (never "reconnecting"); the probe must still detect exitCode 137 immediately.
+      mode = "crashed";
+      allowAuth = false;
+      createdSockets[1]!.terminate();
+      await expect(handle.completion).resolves.toMatchObject({ code: 137 });
+      expect(observedStates).toEqual(["connecting", "authenticated", "connecting", "authenticated", "connecting"]);
+      expect(unexpectedFailure).toBeNull();
+      await registration.release();
+      await registration.checkpoint("unsettled");
+    } finally {
+      sockets.create = null;
+      await registration.release().catch(() => undefined);
+    }
+  });
+  it("sends Stop only once when an aborted execution context is later checkpointed", async () => {
+    const context = new NativeExecutionContext({ binding: { companyId: "company", agentId: "agent", runId: "run" } } as never, 1_000);
+    const { task } = provider();
+    ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+    const owner = createPluginRunnerTaskOwner({ taskId: "task", projectAuthCheckVersion: 1, task, projectIds: [], harness: "codex", pollMs: 1, executionContext: context });
+    await prepare(owner);
+    const registration = await owner.registration({} as never, "run");
     const handle = owner.launcher(launchSpec());
     registration.activate();
     await registration.ready();
-    ready = true;
-    const statusCallsAtReady = task.mock.calls.filter(([op]) => op.kind === "status").length;
-    await new Promise(resolve => setTimeout(resolve, 10));
-    expect(task.mock.calls.filter(([op]) => op.kind === "status")).toHaveLength(statusCallsAtReady);
-    const completed = vi.fn();
-    void handle.completion.then(completed);
-
-    onStateChange?.("reconnecting");
-    await new Promise(resolve => setTimeout(resolve, 10));
-    expect(task.mock.calls.filter(([op]) => op.kind === "status")).toHaveLength(statusCallsAtReady + 1);
-    expect(unexpectedFailure).toBeNull();
-    expect(completed).not.toHaveBeenCalled();
-
-    mode = "crashed";
-    onStateChange?.("reconnecting");
-    await expect(handle.completion).resolves.toMatchObject({ code: 137 });
-    expect(unexpectedFailure).toBeNull();
+    context.abort(new Error("operator Stop"));
     await registration.release();
     await registration.checkpoint("unsettled");
+    await handle.completion;
+    expect(task.mock.calls.filter(([op]) => op.kind === "stop")).toHaveLength(1);
+    context.finish();
+  });
+  it("confirms natural exit on quiesce for an adopted Runner even when the ingress handle omits quiesce", async () => {
+    const { task } = provider();
+    const perform = task.getMockImplementation()!;
+    let naturalExit = false;
+    task.mockImplementation(async op => op.kind === "status" && naturalExit
+      ? { kind: "status", taskId: "task", phase: "completed", exitCode: 0, executionStopped: true, sessionStateAvailable: true }
+      : perform(op));
+    ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task", task, projectIds: [], harness: "antigravity", projectAuthCheckVersion: 1,
+      accountIdentity: "account", adoptIdentity: requirements.identity, pollMs: 1,
+    });
+    await owner.driver.prepareLaunch!(launchRequirements("antigravity"), { configurationId: "saved", requirementsDigest: `sha256:${"a".repeat(64)}`, provider: {} });
+    expect(await owner.driver.adoptExistingRunner!.isAlive()).toBe(true);
+    const registration = await owner.registration({} as never, "run");
+    registration.activate();
+    await registration.ready();
+    registration.quiesce();
+    naturalExit = true;
+    await vi.waitFor(async () => expect(await owner.driver.adoptExistingRunner!.isAlive()).toBe(false));
+    expect(task.mock.calls.some(([op]) => op.kind === "stop")).toBe(false);
+    await registration.release();
+    await registration.checkpoint("settled");
+    expect(task.mock.calls.filter(([op]) => op.kind === "stop")).toHaveLength(1);
   });
   it("exposes connection failure before activation and forwards late recovery exhaustion", async () => {
     const { task } = provider();

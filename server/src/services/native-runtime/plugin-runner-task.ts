@@ -77,9 +77,9 @@ export function createPluginRunnerTaskOwner(input: {
   let preparedIdentity: DurableRecoveryIdentity | undefined = input.adoptIdentity ?? relaunchedTask;
   let launched = !!(input.adoptIdentity ?? relaunchedTask);
   let launchIdentity = input.adoptIdentity ?? relaunchedTask;
-  let launchedLifecycleMode: "per_turn" | "warm" | undefined;
   let stopRequested = false;
   let stopSent = false;
+  let stopRequestInFlight: Promise<void> | null = null;
   let stopInFlight: Promise<void> | null = null;
   let released = false;
   let submitted = launched;
@@ -110,6 +110,17 @@ export function createPluginRunnerTaskOwner(input: {
     return parseEnvironmentTaskResult(operation, taskId, await (phase
       ? measureRunPhase(phase, () => input.task(operation, { expectedTaskId: taskId })) : input.task(operation, { expectedTaskId: taskId })));
   };
+  const sendStopOnce = (): Promise<void> => {
+    if (stopSent) return Promise.resolve();
+    stopRequestInFlight ??= call({ kind: "stop" })
+      .then(() => {
+        stopSent = true;
+      })
+      .finally(() => {
+        stopRequestInFlight = null;
+      });
+    return stopRequestInFlight;
+  };
   let removeStartupAbort = () => {};
   const bindStartupAbort = () => {
     removeStartupAbort();
@@ -118,7 +129,7 @@ export function createPluginRunnerTaskOwner(input: {
     const abort = () => {
       if (input.executionContext !== context || !context.active) return;
       stopRequested = true;
-      void call({ kind: "stop" }).catch(rejectFailure);
+      void sendStopOnce().catch(rejectFailure);
     };
     context.signal.addEventListener("abort", abort, { once: true });
     removeStartupAbort = () => context.signal.removeEventListener("abort", abort);
@@ -190,31 +201,42 @@ export function createPluginRunnerTaskOwner(input: {
     }
     return state;
   };
+  const probeStatusOnce = async (shouldRecord = () => true) => {
+    if (stoppedState) return stoppedState;
+    try {
+      const state = await call({ kind: "status" });
+      if (state.kind === "status" && shouldRecord()) return recordStatusState(state);
+    } catch { /* A failed read is not proof that execution stopped. */ }
+    return stoppedState;
+  };
   const readStatus = async (deadline = Date.now() + 15_000) => {
     for (;;) {
-      if (stoppedState) return stoppedState;
-      try {
-        const state = await call({ kind: "status" });
-        if (state.kind === "status") return recordStatusState(state);
-      } catch { /* A failed read is not proof that execution stopped. */ }
+      const state = await probeStatusOnce();
+      if (state) return state;
       if (Date.now() >= deadline) throw new Error("Plugin Runner status unavailable; reconcile the saved task");
       await delay(pollMs);
     }
   };
+  const pollUntilStopped = async (deadline: number, shouldContinue = () => true) => {
+    let observedStatus = Boolean(stoppedState);
+    while (!stoppedState && shouldContinue()) {
+      const state = await probeStatusOnce(shouldContinue);
+      if (state) observedStatus = true;
+      if (state?.executionStopped === true) return { stopped: true, observedStatus };
+      if (!shouldContinue() || Date.now() >= deadline) break;
+      await delay(pollMs);
+    }
+    return { stopped: Boolean(stoppedState), observedStatus };
+  };
   const stopAndConfirm = () => {
     if (stopSent && stoppedState?.executionStopped === true) return Promise.resolve();
     stopInFlight ??= (async () => {
-      if (!stopSent) {
-        await call({ kind: "stop" });
-        stopSent = true;
-      }
-      const deadline = Date.now() + 15_000;
-      do {
-        const state = await readStatus(deadline);
-        if (state.executionStopped === true) return;
-        await delay(pollMs);
-      } while (Date.now() < deadline);
-      throw new Error("Plugin Runner termination is unconfirmed; retain the lease for cleanup");
+      await sendStopOnce();
+      const { stopped, observedStatus } = await pollUntilStopped(Date.now() + 15_000);
+      if (stopped) return;
+      throw new Error(observedStatus
+        ? "Plugin Runner termination is unconfirmed; retain the lease for cleanup"
+        : "Plugin Runner status unavailable; reconcile the saved task");
     })().finally(() => {
       stopInFlight = null;
     });
@@ -237,7 +259,6 @@ export function createPluginRunnerTaskOwner(input: {
       ...resumeLaunchFields(),
       runner: { runId: native.identity.runId, turnId: native.identity.turnId, itemId: native.identity.itemId } });
     launchIdentity = native.identity;
-    launchedLifecycleMode = native.lifecyclePolicy?.mode;
     configuredEnvironmentDelivered = "configuredEnvironment" in operation;
     const child: RunnerProcessHandle["child"] = { exitCode: null, signalCode: null,
       kill: () => { stopRequested = true; if (!stoppedState && !detached) void stopAndConfirm().catch(rejectFailure); return true; } };
@@ -309,7 +330,6 @@ export function createPluginRunnerTaskOwner(input: {
       },
     });
     launchIdentity = native.identity;
-    launchedLifecycleMode = native.lifecyclePolicy?.mode;
     launched = true;
     configuredEnvironmentDelivered = "configuredEnvironment" in operation;
     const child: RunnerProcessHandle["child"] = { exitCode: null, signalCode: null,
@@ -408,21 +428,21 @@ export function createPluginRunnerTaskOwner(input: {
           if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
           await activeOutbound?.close();
           if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
+          let authenticatedOnce = false;
           let reconnectStatusCheckInFlight = false;
+          const canRecord = () => !released && !registrationReleased && !detached && generation === registrationGeneration;
           outbound = connectRunnerPrpIngress({
             authority,
             endpoint: ingress,
             onStateChange: state => {
-              if (state !== "reconnecting" || reconnectStatusCheckInFlight || stoppedState || stopRequested || released || registrationReleased || detached || generation !== registrationGeneration) return;
+              if (state === "authenticated") {
+                authenticatedOnce = true;
+                return;
+              }
+              const isReconnectAttempt = state === "reconnecting" || (state === "connecting" && authenticatedOnce);
+              if (!isReconnectAttempt || reconnectStatusCheckInFlight || stoppedState || stopRequested || !canRecord()) return;
               reconnectStatusCheckInFlight = true;
-              void call({ kind: "status" })
-                .then(result => {
-                  if (result.kind === "status" && !released && !registrationReleased && !detached && generation === registrationGeneration) {
-                    recordStatusState(result);
-                  }
-                })
-                .catch(() => { /* Transient Launcher status failure is not proof of Runner termination; let PRP reconnect continue. */ })
-                .finally(() => { reconnectStatusCheckInFlight = false; });
+              void probeStatusOnce(canRecord).finally(() => { reconnectStatusCheckInFlight = false; });
             },
           });
           activeOutbound = outbound;
@@ -455,21 +475,12 @@ export function createPluginRunnerTaskOwner(input: {
       },
       // The Runner is about to exit (its close suspend completed), as on release.
       quiesce: () => {
-        outbound?.quiesce();
-        if (launchedLifecycleMode !== "per_turn" || !submitted || stoppedState || stopRequested || released || registrationReleased || detached) return;
-        quiesceExitProbe ??= (async () => {
-          const deadline = Date.now() + 15_000;
-          while (!stoppedState && !stopRequested && !released && !registrationReleased && !detached && generation === registrationGeneration && Date.now() < deadline) {
-            try {
-              const result = await call({ kind: "status" });
-              if (result.kind === "status" && recordStatusState(result).executionStopped === true) return;
-            } catch {
-              // Close checkpoint will stop and reconcile if status is temporarily unreachable.
-            }
-            if (stoppedState || stopRequested || released || registrationReleased || detached || Date.now() >= deadline) return;
-            await delay(pollMs);
-          }
-        })().finally(() => { quiesceExitProbe = null; });
+        outbound?.quiesce?.();
+        const canProbe = () => submitted && !stopRequested && !released && !registrationReleased && !detached && generation === registrationGeneration;
+        if (stoppedState || !canProbe()) return;
+        quiesceExitProbe ??= pollUntilStopped(Date.now() + 15_000, canProbe).then(() => undefined).finally(() => {
+          quiesceExitProbe = null;
+        });
       },
       release: async (reason?: "detach") => {
         registrationReleased = true;
@@ -499,7 +510,7 @@ export function createPluginRunnerTaskOwner(input: {
         release: async (identity: DurableRecoveryIdentity) => {
           requireReleaseResume();
           const outbound = activeOutbound;
-          outbound?.quiesce();
+          outbound?.quiesce?.();
           await release(identity);
           await outbound?.close();
           if (activeOutbound === outbound) activeOutbound = null;
