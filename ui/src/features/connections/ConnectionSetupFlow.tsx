@@ -46,6 +46,7 @@ import {
   Search,
   UserRound,
   UsersRound,
+  X,
 } from "lucide-react";
 import type {
   AppDefinition,
@@ -93,7 +94,9 @@ import { toolsApi } from "@/api/tools";
 import { agentsApi } from "@/api/agents";
 import { appCopyFor, credentialFieldLabel } from "@/lib/app-gallery-copy";
 import { JsonSchemaForm, validateJsonSchemaForm, type JsonSchemaNode } from "@/components/JsonSchemaForm";
-import { AgentMultiSelect, type AgentMultiSelectOption } from "@/components/AgentMultiSelect";
+import { partitionCredentialAgents } from "./credential-access-badges";
+import { AgentIdentityChipContent, agentIdentityChipClass } from "@/components/agents/AgentIdentityChip";
+import { AgentMultiSelect, AgentSelect, type AgentMultiSelectOption } from "@/components/AgentMultiSelect";
 import { describeError, errorStatus } from "@/api/errors";
 import { InlineBanner } from "@/components/InlineBanner";
 import { useQueryView } from "@/components/QueryView";
@@ -4684,19 +4687,45 @@ export function ConnectionAccessDefaults({
 }) {
   const [open, setOpen] = useState(false);
   const expanded = open || forceOpen;
+  const { installChoice, installAgentIds } = accessProps;
+  const { selected, available } = useMemo(
+    () => partitionCredentialAgents(flat && installChoice === "specific" ? agents ?? [] : [], installAgentIds),
+    [flat, agents, installAgentIds, installChoice],
+  );
+  const editable = !disabled && !accessProps.lockedAgentId && !accessProps.preserveAgentAccess && accessProps.grantKind !== "agent";
+  const ownerLabel = accessProps.grantKind === "organization" ? "Organization" : "You";
+
   return (
     <Collapsible open={expanded} onOpenChange={setOpen} className={flat ? "w-full" : "mt-6 rounded-lg border border-border bg-muted/30 px-4 py-3"}>
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <p className="text-sm text-muted-foreground">{sentence}</p>
+      <div className={cn("flex justify-between gap-x-3 gap-y-1", flat ? "items-baseline" : "flex-wrap items-baseline")}>
+        <p className={cn("min-w-0 text-muted-foreground", flat ? "text-xs" : "text-sm")}>{sentence}</p>
         <CollapsibleTrigger asChild><Button
           type="button"
           variant="link"
-          className="h-auto p-0 text-xs font-semibold underline underline-offset-2"
+          className="ml-auto h-auto shrink-0 p-0 text-xs font-semibold underline underline-offset-2"
           disabled={disabled}
         >
           {expanded && !forceOpen ? "Done" : "Change"}
         </Button></CollapsibleTrigger>
       </div>
+      {flat && <div className="mt-2 flex flex-wrap items-center gap-1.5" role="group" aria-label="Credential access">
+        <span className={cn(agentIdentityChipClass, "h-7")}>
+          {accessProps.grantKind === "organization" ? <UsersRound className="size-4" /> : <UserRound className="size-4" />}
+          {ownerLabel}
+        </span>
+        {installChoice === "all" && <span className={cn(agentIdentityChipClass, "h-7")}><Bot className="size-4" />Any agent</span>}
+        {selected.map(agent => <span key={agent.id} className={cn(agentIdentityChipClass, "h-7")}>
+          <AgentIdentityChipContent agent={agent} />
+          {editable && <button type="button" aria-label={`Remove ${agent.name}`} className="shrink-0 rounded-sm p-0.5 text-muted-foreground hover:text-foreground" onClick={() => {
+            const next = new Set(installAgentIds);
+            next.delete(agent.id);
+            accessProps.setInstallAgentIds(next);
+          }}><X className="size-3" /></button>}
+        </span>)}
+        {editable && installChoice === "specific" && <AgentSelect addChip agents={available} value="" disabled={!available.length}
+          triggerClassName="size-7 justify-center rounded-md border-dashed bg-transparent p-0 text-muted-foreground"
+          onChange={id => accessProps.setInstallAgentIds(new Set(installAgentIds).add(id))} />}
+      </div>}
       {(notice ?? []).map((reason) => (
         <p key={reason} className="mt-2 text-xs text-muted-foreground">{reason}</p>
       ))}

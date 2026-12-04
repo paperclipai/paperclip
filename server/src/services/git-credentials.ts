@@ -278,6 +278,7 @@ export function createGitRemoteAuthProvider(
     heartbeatRunId?: string | null;
     responsibleUserId?: string | null;
     agentId?: string | null;
+    purpose?: "workspace_prepare";
   },
   deps?: {
     secrets?: GitCredentialSecretsDeps;
@@ -333,10 +334,23 @@ export function createGitRemoteAuthProvider(
         eq(heartbeatRuns.id, context.heartbeatRunId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, context.agentId),
       ));
       if (run?.contextId) {
-        const { resolveGitHubOperationCredentials } = await import("./github-operation-credentials.js");
-        const result = await resolveGitHubOperationCredentials(db, {
-          companyId, runId: context.heartbeatRunId, agentId: context.agentId,
-        });
+        const {
+          resolveGitHubOperationCredentials,
+          resolveGitHubWorkspacePrepareCredentials,
+        } = await import("./github-operation-credentials.js");
+        const result =
+          context.purpose === "workspace_prepare"
+            ? await resolveGitHubWorkspacePrepareCredentials(db, {
+                companyId,
+                runId: context.heartbeatRunId,
+                agentId: context.agentId,
+                remoteUrl,
+              })
+            : await resolveGitHubOperationCredentials(db, {
+                companyId,
+                runId: context.heartbeatRunId,
+                agentId: context.agentId,
+              });
         if (result.status === "absent") {
           const credential = await resolveCredential();
           return credential ? buildGitAuthInvocation(credential) : null;

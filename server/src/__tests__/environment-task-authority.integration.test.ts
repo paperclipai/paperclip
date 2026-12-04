@@ -170,8 +170,7 @@ databaseSuite("environment task lease authority", () => {
     await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: runId,
       provider: "plugin:fixture:tasks", providerLeaseId: "tombstoned-task", status: "active", leasePolicy: "reuse_by_environment",
       metadata: { driver: "plugin", pluginId, pluginKey: pluginId, driverKey: "tasks", runnerTaskLease: true, runnerTaskReused: false,
-        runnerTaskDispatched: false, runnerTaskExecutionStopped: true, runnerTaskSessionRetained: retained,
-        runnerTaskSourceRecovery: { schema: "fixture" } } });
+        runnerTaskDispatched: false, runnerTaskExecutionStopped: true, runnerTaskSessionRetained: retained } });
     const calls: string[] = [];
     const workers = { getWorker: () => ({ supportedMethods: ["environmentTask", "environmentAcquireLease"] }),
       call: async (_plugin: string, method: string, params: any, _timeout?: number, _sink?: unknown, settled?: () => void) => {
@@ -196,7 +195,7 @@ databaseSuite("environment task lease authority", () => {
         expect(calls).toEqual(["status:tombstoned-task", "complete:tombstoned-task", "environmentAcquireLease", "describe:replacement-task"]);
         expect(lease.providerLeaseId).toBe("replacement-task");
         expect(lease.metadata).toMatchObject({ runnerTaskExecutionStopped: false, runnerTaskDispatched: false,
-          runnerTaskSessionRetained: false, runnerTaskSourceRecovery: { schema: "fixture" } });
+          runnerTaskSessionRetained: false });
       } else {
         expect(calls).toEqual(["describe:tombstoned-task"]);
         expect(lease.providerLeaseId).toBe("tombstoned-task");

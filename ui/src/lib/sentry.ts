@@ -63,6 +63,7 @@ import {
   readFetchWrapperState,
   startFetchRejectionDiagnostics,
 } from "./fetch-rejection-origin";
+import { readChunkLoadRecoveryOutcome } from "./chunk-load-recovery";
 import { isIntentionalAbortReason } from "./intentional-abort";
 import { readPluginModuleOrigin } from "./plugin-module-origins";
 
@@ -285,6 +286,10 @@ export function buildBrowserSentryInitOptions(
         // whose module holds the innermost such frame, never the URL.
         const pluginModule = readPluginModuleOrigin(event.exception?.values);
         if (pluginModule) event.tags.browser_plugin_module = pluginModule;
+        // A lazy chunk that failed to load normally reloads the page. Record
+        // which recovery step gave up, so a report shows why it still surfaced.
+        const chunkReload = readChunkLoadRecoveryOutcome(hint.originalException);
+        if (chunkReload) event.tags.browser_chunk_reload = chunkReload;
         if (isGlobalOnError(event)) {
           event.tags.browser_thrown_kind = classifyThrownValue(hint.originalException);
         }

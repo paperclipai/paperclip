@@ -21428,6 +21428,7 @@ export function issueRoutes(
         attachment = await svc.createAttachment({
           issueId,
           issueCommentId: parsedMeta.data.issueCommentId ?? null,
+          issueLevel: parsedMeta.data.issueLevel === true,
           provider: stored.provider,
           objectKey: stored.objectKey,
           contentType: stored.contentType,

@@ -18,7 +18,6 @@ import { pluginRegistryService } from "./plugin-registry.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { NativeExecutionContext } from "./native-runtime/native-execution-context.js";
-import { assertPluginTaskSourceAttachment, assertPluginTaskSourceRecovery } from "./native-runtime/plugin-task-source-recovery.js";
 import { pluginAgentRuntimeIdentity } from "./plugin-agent-runtime-state.js";
 import { runnerLaunchPreparationDigest, runnerLaunchRunDigest } from "../vendor/paperclip-runner/index.js";
 import { assertPluginTaskOwnershipDispatch, PluginTaskOwnershipPendingError, readyPortableTaskSource, reconcilePluginTaskAdmission } from "./plugin-task-ownership.js";
@@ -212,11 +211,6 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     }
     assertPluginTaskOwnershipDispatch(lease, operation);
   }
-  // A different launch identity is authorized by the saved consumer claim, never by the mismatch alone.
-  const sourceRecovery = run && ((operation.kind === "prepare" && operation.requirements.identity.runId !== run.id && metadata.runnerTaskSourceRecovery) ||
-      (operation.kind === "submit" && operation.runner.runId !== run.id && metadata.runnerTaskSourceRecovery))
-    ? await assertPluginTaskSourceRecovery(db, { companyId: input.companyId, leaseId: lease.id,
-      context: context instanceof NativeExecutionContext ? context : undefined, operation }) : undefined;
   const probe = metadata.runnerTaskProbe as { runId?: unknown; sessionId?: unknown; expiresAtMs?: unknown } | undefined;
   const activeProbe = lease.heartbeatRunId === null && lease.issueId === null && probe
     && typeof probe.runId === "string" && typeof probe.sessionId === "string"
@@ -265,14 +259,10 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   if ((operation.kind === "read_file" || operation.kind === "describe" || operation.kind === "prepare" || operation.kind === "submit" || (operation.kind === "connection" && !retainedConnection) || (operation.kind === "read_state" && metadata.runnerTaskExecutionStopped !== true && !retainedCheckpointRead) || operation.kind === "archive_state" || operation.kind === "check_project_auth" || operation.kind === "copilot_metadata") &&
       (metadata.runnerTaskRetiring === true || !environment || (!activeProbe && run?.status !== "running") || lease.status !== "active" || (lease.expiresAt && lease.expiresAt.getTime() <= Date.now()))) throw new Error("Plugin-provided Runner execution lease is not active");
   if (operation.kind === "copilot_metadata" && !activeProbe) throw new Error("Copilot metadata requires a private setup lease");
-  const sourceReference = metadata.runnerTaskSourceRecovery as { identity?: { runId?: unknown } } | undefined;
-  const sourceAttachment = operation.kind === "prepare" && prior && sourceReference?.identity?.runId === prior.runId
-    ? await assertPluginTaskSourceAttachment(db, { companyId: input.companyId, leaseId: lease.id,
-      context: context instanceof NativeExecutionContext ? context : undefined, operation }) : undefined;
-  const portableAttachment = prior && !sourceAttachment && metadata.runnerTaskReused !== true &&
+  const portableAttachment = prior && metadata.runnerTaskReused !== true &&
     metadata.portableTaskPredecessor !== undefined
     ? (await readyPortableTaskSource(db, input.companyId, lease.id, prior))?.taskId : undefined;
-  const warmAttachment = !!prior && (metadata.runnerTaskReused === true || !!sourceAttachment || !!portableAttachment) &&
+  const warmAttachment = !!prior && (metadata.runnerTaskReused === true || !!portableAttachment) &&
     (portableAttachment && !savedIdentity || matches(prior, savedIdentity) ||
       matches(prior, priorSaved) && operation.kind === "prepare" && matches(operation.requirements.identity, savedIdentity)) &&
     runner?.runnerId === prior.runnerInstanceId &&
@@ -284,12 +274,12 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         and coalesce(${environmentLeases.metadata}->>'portableTaskCheckpointUnavailable', 'false') != 'true'
         and ${environmentLeases.metadata}->'portableTaskPredecessor' = ${JSON.stringify(metadata.portableTaskPredecessor)}::jsonb`
     : undefined;
-  if (runner && !sourceRecovery && ((!checkpointIdentity || !resumeFrom) && !(ownCheckpoint && operation.kind !== "read_file") && runner.runId !== (activeProbe ? probe.runId : run?.id) || (!resumeFrom && runner.leaseId !== lease.id && !ownCheckpoint && !warmAttachment)
+  if (runner && ((!checkpointIdentity || !resumeFrom) && !(ownCheckpoint && operation.kind !== "read_file") && runner.runId !== (activeProbe ? probe.runId : run?.id) || (!resumeFrom && runner.leaseId !== lease.id && !ownCheckpoint && !warmAttachment)
     || (activeProbe && (runner.sessionId !== probe.sessionId || (launches && operation.projectIds.length > 0))))) {
     throw new Error("Plugin-provided Runner execution identity mismatch");
   }
   let stoppedSourceCheckpoint = false;
-  if (runner && resumeFrom && !sourceRecovery) {
+  if (runner && resumeFrom) {
     const inspectCheckpoint = operation.kind === "read_state";
     const sources = await db.select({ id: environmentLeases.id, runId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata }).from(environmentLeases).where(and(
       eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.provider, lease.provider!),
@@ -647,14 +637,6 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     }
     if (stoppedSourceCheckpoint && parsed.kind === "state" && isSettledReadyRunnerState(parsed.state)) {
       parsed.state = { ...parsed.state, lifecycle: "suspended" };
-    }
-    if (sourceRecovery && (operation.kind === "prepare" || operation.kind === "submit")) {
-      await assertPluginTaskSourceRecovery(db, { companyId: input.companyId, leaseId: lease.id,
-        context: context instanceof NativeExecutionContext ? context : undefined, operation });
-    }
-    if (sourceAttachment && operation.kind === "prepare") {
-      await assertPluginTaskSourceAttachment(db, { companyId: input.companyId, leaseId: lease.id,
-        context: context instanceof NativeExecutionContext ? context : undefined, operation });
     }
     if (portableCheckpoint && operation.kind === "read_state" || portableAttachment && operation.kind === "prepare") {
       const identity = operation.kind === "read_state" ? operation.identity : operation.priorIdentity;

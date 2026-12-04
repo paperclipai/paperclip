@@ -3589,8 +3589,15 @@
     {
       "idx": 514,
       "version": "7",
-      "when": 1796208566929,
-      "tag": "0514_thick_jack_murdock",
+      "when": 1796346310107,
+      "tag": "0514_lame_ricochet",
+      "breakpoints": true
+    },
+    {
+      "idx": 515,
+      "version": "7",
+      "when": 1796357766768,
+      "tag": "0515_silly_the_leader",
       "breakpoints": true
     }
   ]

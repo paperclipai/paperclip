@@ -126,6 +126,8 @@ completed tasks remain eligible. Opening a recent task moves its row to the top
 of Recents.
 
 Standard Recents also shows recent chats and projects.
+The Coordinator sidebar pins **Plugins** above **More** by default. Users can
+unpin it there and pin it again from **More**. The browser remembers their choice.
 Coordinator Recents lets you pin tasks, agent chats, and projects above More.
 The pin button appears on the current row or when a row is hovered or focused
 with the keyboard. Shortcuts share the saved order with pinned pages and stay
@@ -593,9 +595,12 @@ order per person and company. Old `/inbox/*` links redirect to their Tasks view.
 
 Archive is personal. Use it from Mine, Unread, or a task-table row to
 remove a task from your Mine and Unread views. All tasks and its status views
-still include archived tasks. Use Undo after archiving, or open **Archived**
-from the Views menu and restore a task. New replies from other people, mentions,
-and other inbox activity such as a new decision request can bring a task back.
+still include archived tasks. If you archive a task directly from Mine or
+Unread, press **U** there to undo the most recent archive. To restore a task
+archived from any view, open **Archived** from the Views menu and select
+**Restore**.
+New replies from other people, mentions, and other inbox activity such as a new
+decision request can bring a task back.
 
 ### Combined Inbox + Task List
 

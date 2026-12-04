@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { companies, createDb } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
+import { agents, companies, createDb } from "@paperclipai/db";
 import { createApp } from "../app.js";
 import { getDefaultCloudTrialInferenceController } from "../services/cloud-trial-inference.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -83,10 +84,18 @@ describePostgres("cloud inference internal proxy middleware order", () => {
   it("mounts /api/internal/cloud-inference before actorMiddleware so pctrial_ Bearer tokens are not rejected as agent tokens", async () => {
     await instanceSettingsService(db).updateExperimental({ enableCloudTrialInference: true });
     const companyId = randomUUID();
+    const agentId = randomUUID();
     await db.insert(companies).values({
       id: companyId,
       name: "Proxy Order Co",
       issuePrefix: "PO",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Starter Agent",
+      adapterType: "paperclip_runner",
+      runtimeConfig: { cloudTrialInference: true },
     });
 
     const app: App = await createApp(db, {
@@ -127,7 +136,7 @@ describePostgres("cloud inference internal proxy middleware order", () => {
       // 2. Valid active pctrial_ token proxies cleanly to upstream OpenRouter with server-held key
       const runtime = await getDefaultCloudTrialInferenceController().prepareCloudTrialRuntime(db, {
         companyId,
-        agentId: randomUUID(),
+        agentId,
         runId: randomUUID(),
         model: "openrouter/openai/gpt-6-luna",
       });
@@ -149,6 +158,21 @@ describePostgres("cloud inference internal proxy middleware order", () => {
         };
         expect(okBody.choices[0]?.message.content).toBe("Hello from starter proxy!");
         expect(seenUpstreamAuth).toBe("Bearer sk-or-v1-middleware-order-secret");
+
+        // 3. Once the agent is migrated off cloudTrialInference in DB, the old signed token fails closed (401)
+        await db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, agentId));
+        const migratedRes = await fetch(`${baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "openai/gpt-6-luna",
+            messages: [{ role: "user", content: "After migration" }],
+          }),
+        });
+        expect(migratedRes.status).toBe(401);
       } finally {
         await runtime.cleanup();
       }
