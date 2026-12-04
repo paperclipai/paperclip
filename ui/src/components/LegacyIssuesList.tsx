@@ -2017,7 +2017,8 @@ export function IssuesList({
         </p>
       )}
       {hierarchy.error ? <p className="text-sm text-destructive">Failed to load task hierarchy: {describeError(hierarchy.error).body}</p> : null}
-      {!isLoading && !error && !externalObjectFilterLoading && visibleListRowCount === 0 && viewState.viewMode === "list" && (
+      {!isLoading && !error && !externalObjectFilterLoading && visibleListRowCount === 0 && viewState.viewMode === "list"
+        && !hasMoreIssues && !isLoadingMoreIssues && !loadMoreIssuesError && !hierarchy.error && (
         <EmptyState
           icon={CircleDot}
           message="No tasks match the current filters or search."
