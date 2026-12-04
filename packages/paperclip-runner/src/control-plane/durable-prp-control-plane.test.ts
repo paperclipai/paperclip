@@ -108,9 +108,6 @@ function fillAndRetireCommandJournal(core: DurablePrpControlPlane): void {
 }
 
 it("keeps room to retire a session whose work filled the command journal", async () => {
-  // A long run can journal one semantic tool result per call until the work
-  // bound is reached. The next run must still be able to stop, drain, suspend
-  // and close that session, or every successor fails predecessor retirement.
   const root = mkdtempSync(resolve(tmpdir(), "runner-full-journal-retirement-"));
   const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
   let reopened: DurablePrpControlPlane | undefined;
@@ -123,6 +120,27 @@ it("keeps room to retire a session whose work filled the command journal", async
     expect(reopened.queueCommand("runner.suspend", {}, "command_retire_again").type).toBe("runner.suspend");
   } finally {
     await reopened?.stop();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("bounds the retirement reserve and leaves the journal unchanged when it is full", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-full-journal-reserve-bound-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  try {
+    fillAndRetireCommandJournal(core);
+    for (let index = 504; index < 563; index += 1) {
+      core.queueCommand("runner.suspend", {}, `command_retire_suspend_${index}`);
+    }
+    expect(core.store.state.commands).toHaveLength(563);
+    expect(core.queueCommand("session.close", {}, "command_retire_last").controllerSeq).toBe(564);
+    expect(core.store.state.commands).toHaveLength(564);
+    const before = JSON.stringify(core.store.state.commands);
+    expect(() => core.queueCommand("runner.suspend", {}, "command_retire_overflow")).toThrow("command_journal_full");
+    expect(() => core.queueCommand("session.snapshot")).toThrow("command_journal_full");
+    expect(JSON.stringify(core.store.state.commands)).toBe(before);
+  } finally {
     await core.stop();
     rmSync(root, { recursive: true, force: true });
   }

@@ -67,10 +67,6 @@ const maxFrameBytes = 1024 * 1024;
 const maxCommandBytes = Math.floor((maxFrameBytes - 4 * 1024) / 2);
 const RUN_ATTACH_ENVELOPE_BYTES = 32 * 1024;
 const maxCommands = 500;
-// Work commands (tool results, turns, reads) stop at maxCommands. A session
-// whose work fills that bound must still be stoppable and retirable by the
-// next run, so these commands keep a separate bounded reserve. Each close
-// attempt issues at most a stop, a drain and a few suspends.
 const retirementCommandTypes = new Set([
   "turn.stop", "runner.drain", "runner.suspend", "runner.shutdown", "session.close", "session.destroy", "run.cancel",
 ]);
