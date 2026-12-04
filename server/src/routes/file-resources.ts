@@ -900,9 +900,6 @@ export function fileResourceRoutes(db: Db, opts: {
             }),
           });
 
-          // res.attachment() encodes non-Latin-1 names (RFC 6266 filename*);
-          // Node rejects them in a raw header. Set it before Content-Type,
-          // which it would otherwise replace with an extension guess.
           res.attachment(safeAttachmentFilename(result.resource.title));
           res.setHeader("Content-Type", result.resource.contentType ?? "application/octet-stream");
           if (result.resource.byteSize != null) {
