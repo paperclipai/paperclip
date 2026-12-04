@@ -52,6 +52,30 @@ describe("textarea list editing", () => {
       { submitKey: "enter" },
     );
     expect(plain).toBeNull();
+
+    // Newline on a parent item with existing children inserts the new sibling
+    // after the descendant block so children stay attached to the original item.
+    const bulletParentWithChild = applyTextareaListKeyDown(
+      { value: "- parent\n  - child", selectionStart: 8, selectionEnd: 8 },
+      keyEvent("Enter", { shiftKey: true }),
+      { submitKey: "enter" },
+    );
+    expect(bulletParentWithChild).toEqual({
+      value: "- parent\n  - child\n- ",
+      selectionStart: 21,
+      selectionEnd: 21,
+    });
+
+    const orderedParentWithChild = applyTextareaListKeyDown(
+      { value: "1. parent\n   1. child\n2. next", selectionStart: 9, selectionEnd: 9 },
+      keyEvent("Enter", { shiftKey: true }),
+      { submitKey: "enter" },
+    );
+    expect(orderedParentWithChild).toEqual({
+      value: "1. parent\n   1. child\n2. \n3. next",
+      selectionStart: 25,
+      selectionEnd: 25,
+    });
   });
 
   it("dedents empty nested list items and exits empty top-level items on newline", () => {
@@ -412,6 +436,19 @@ describe("textarea list editing", () => {
       value: "- one\ntwo",
       selectionStart: 6,
       selectionEnd: 6,
+    });
+
+    // Backspace dedenting a nested ordered item renumbers both top-level and
+    // remaining nested siblings so CommonMark keeps the nested list valid.
+    const dedentOrdered = applyTextareaListKeyDown(
+      { value: "1. a\n   1. b\n   2. c", selectionStart: 11, selectionEnd: 11 },
+      keyEvent("Backspace"),
+      { submitKey: "enter" },
+    );
+    expect(dedentOrdered).toEqual({
+      value: "1. a\n2. b\n   1. c",
+      selectionStart: 8,
+      selectionEnd: 8,
     });
 
     // Backspace inside text content passes through untouched.

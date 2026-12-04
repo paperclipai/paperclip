@@ -626,7 +626,8 @@ export function applyTextareaListKeyDown(
       };
     }
 
-    // Non-empty list item: split at caret and add the next bullet/number.
+    // Non-empty list item: split at caret and add the next bullet/number after
+    // any existing descendant block so children stay attached to the original item.
     const beforeCaret = lineSpan.text.slice(0, startColumn);
     const endColumn = selectionEnd - lineSpan.start;
     const afterCaret = lineSpan.text.slice(endColumn);
@@ -635,24 +636,33 @@ export function applyTextareaListKeyDown(
         ? `${parsed.indent}${parsed.marker}${parsed.checkbox ? " [ ]" : ""}${parsed.space}`
         : `${parsed.indent}${parsed.number + 1}.${parsed.space}`;
 
+    const insertAfterIdx = findLastDescendantLine(
+      spans,
+      codeFlags,
+      startLineIdx,
+      parsed.indentWidth,
+    );
     const lines = spans.map((span) => span.text);
     const updatedCodeFlags = [...codeFlags];
-    lines.splice(startLineIdx, 1, beforeCaret, `${nextPrefix}${afterCaret}`);
-    updatedCodeFlags.splice(startLineIdx + 1, 0, false);
+    lines[startLineIdx] = beforeCaret;
+    lines.splice(insertAfterIdx + 1, 0, `${nextPrefix}${afterCaret}`);
+    updatedCodeFlags.splice(insertAfterIdx + 1, 0, false);
 
     if (parsed.kind === "ordered") {
       renumberFollowingOrderedSiblings(
         lines,
         updatedCodeFlags,
-        startLineIdx + 2,
+        insertAfterIdx + 2,
         parsed.indentWidth,
         parsed.number + 2,
       );
     }
 
-    const nextCursor = lineSpan.start + beforeCaret.length + 1 + nextPrefix.length;
+    const nextValue = lines.join("\n");
+    const nextSpans = getLineSpans(nextValue);
+    const nextCursor = nextSpans[insertAfterIdx + 1]!.start + nextPrefix.length;
     return {
-      value: lines.join("\n"),
+      value: nextValue,
       selectionStart: nextCursor,
       selectionEnd: nextCursor,
     };
@@ -798,37 +808,62 @@ export function applyTextareaListKeyDown(
       lineIdx,
       parsed.indentWidth,
     );
+    const affectedOrderedIndents = new Set<number>();
 
     if (parsed.indent.length > 0) {
       const { removedChars, removedCols } = dedentToAncestorLevel(spans, codeFlags, lineIdx, parsed);
       lines[lineIdx] = lineSpan.text.slice(removedChars);
+      if (parsed.kind === "ordered") {
+        affectedOrderedIndents.add(parsed.indentWidth);
+        affectedOrderedIndents.add(Math.max(0, parsed.indentWidth - removedCols));
+      }
       for (let i = lineIdx + 1; i <= expandedEndLine; i += 1) {
         const text = spans[i]!.text;
         if (text.trim() === "") continue;
+        const childParsed = parseNonCodeListLine(spans, codeFlags, i);
         const leadingWs = text.match(/^[ \t]*/)?.[0] ?? "";
         const childDedented = removeIndentColumns(leadingWs, removedCols);
         lines[i] = text.slice(childDedented.removedChars);
+        if (childParsed?.kind === "ordered") {
+          affectedOrderedIndents.add(childParsed.indentWidth);
+          affectedOrderedIndents.add(Math.max(0, childParsed.indentWidth - removedCols));
+        }
       }
-      const nextCursor = selectionStart - removedChars;
+      renumberOrderedListFrom(lines, codeFlags, lineIdx, expandedEndLine, affectedOrderedIndents);
+      const nextValue = lines.join("\n");
+      const nextSpans = getLineSpans(nextValue);
+      const nextParsed = parseListLine(nextSpans[lineIdx]!.text);
+      const nextCursor = nextSpans[lineIdx]!.start + (nextParsed?.prefixLength ?? 0);
       return {
-        value: lines.join("\n"),
+        value: nextValue,
         selectionStart: nextCursor,
         selectionEnd: nextCursor,
       };
     }
 
     lines[lineIdx] = lineSpan.text.slice(parsed.prefixLength);
+    if (parsed.kind === "ordered") {
+      affectedOrderedIndents.add(parsed.indentWidth);
+    }
     for (let i = lineIdx + 1; i <= expandedEndLine; i += 1) {
       const text = spans[i]!.text;
       if (text.trim() === "") continue;
+      const childParsed = parseNonCodeListLine(spans, codeFlags, i);
       const leadingWs = text.match(/^[ \t]*/)?.[0] ?? "";
       const childDedented = removeIndentColumns(leadingWs, parsed.markerWidth);
       lines[i] = text.slice(childDedented.removedChars);
+      if (childParsed?.kind === "ordered") {
+        affectedOrderedIndents.add(childParsed.indentWidth);
+        affectedOrderedIndents.add(Math.max(0, childParsed.indentWidth - parsed.markerWidth));
+      }
     }
+    renumberOrderedListFrom(lines, codeFlags, lineIdx, expandedEndLine, affectedOrderedIndents);
+    const nextValue = lines.join("\n");
+    const nextSpans = getLineSpans(nextValue);
     return {
-      value: lines.join("\n"),
-      selectionStart: lineSpan.start,
-      selectionEnd: lineSpan.start,
+      value: nextValue,
+      selectionStart: nextSpans[lineIdx]!.start,
+      selectionEnd: nextSpans[lineIdx]!.start,
     };
   }
 
