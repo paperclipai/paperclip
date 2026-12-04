@@ -145,6 +145,21 @@ describe("detectClaudeLoginRequired", () => {
       }).requiresLogin,
     ).toBe(false);
   });
+
+  it("does not classify a failed run whose stdout carries the word unauthorized from prompt text", () => {
+    const stdout = [
+      '{"type":"system","subtype":"init","session_id":"s1","model":"claude-sonnet"}',
+      '{"type":"user","message":{"content":[{"type":"tool_result","content":"The server rejects unknown or unauthorized recipients. Do not guess IDs."}]}}',
+      '{"type":"result","subtype":"success","is_error":false,"result":"Done."}',
+    ].join("\n");
+    expect(
+      detectClaudeLoginRequired({
+        parsed: parseClaudeStreamJson(stdout).resultJson,
+        stdout,
+        stderr: "",
+      }).requiresLogin,
+    ).toBe(false);
+  });
 });
 
 describe("isClaudeModelNotFoundError", () => {
