@@ -121,6 +121,26 @@ describe("recent task client mirror", () => {
     }
   });
 
+  it("does not retry a failed removal after a newer visit replaces it", async () => {
+    vi.useFakeTimers();
+    try {
+      recordRecentTask(issue("1"), "user-1", 10);
+      await vi.runAllTimersAsync();
+      api.remove.mockReset().mockRejectedValue(new Error("offline"));
+      removeRecentTask("company-1", "1", "user-1");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(api.remove).toHaveBeenCalledTimes(1);
+      // The person opens the task again during the retry wait.
+      recordRecentTask(issue("1"), "user-1", 20);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(api.remove).toHaveBeenCalledTimes(1);
+      expect(api.record).toHaveBeenLastCalledWith("company-1", { issueId: "1", touch: true });
+      expect(readRecentTasks(getRecentTasksStorageKey("company-1", "user-1"), "company-1").map(entry => entry.id)).toEqual(["1"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("imports only the newest browser storage version and deletes every old copy", async () => {
     const id = (n: number) => `${n}${n}${n}${n}${n}${n}${n}${n}-${n}${n}${n}${n}-4${n}${n}${n}-8${n}${n}${n}-${n}${n}${n}${n}${n}${n}${n}${n}${n}${n}${n}${n}`;
     const keys = ["paperclip.recentTasks.v3:company-1:user-1", "paperclip.recentTasks.v2:company-1:user-1", "paperclip.recentTasks:company-1:user-1"];

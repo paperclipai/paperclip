@@ -28,11 +28,20 @@ function requestResync(storageKey: string) {
   window.dispatchEvent(new CustomEvent<RecentTasksResyncDetail>(RECENT_TASKS_RESYNC_EVENT, { detail: { storageKey } }));
 }
 
-async function withRetry<T>(request: () => Promise<T>): Promise<T> {
+class SupersededChangeError extends Error {}
+
+/**
+ * Sends a change and retries it once. The retry only runs while the change is
+ * still the latest one for its task: a newer visit or removal replaces it, and
+ * an old write must never undo the newer one.
+ */
+async function withRetry<T>(request: () => Promise<T>, isCurrent: () => boolean): Promise<T> {
   try {
     return await request();
-  } catch {
+  } catch (error) {
+    if (!isCurrent()) throw error;
     await new Promise((resolve) => setTimeout(resolve, SAVE_RETRY_DELAY_MS));
+    if (!isCurrent()) throw new SupersededChangeError();
     return request();
   }
 }
@@ -214,7 +223,10 @@ function trackRecord(storageKey: string, companyId: string, issueId: string, rec
     writeRecentTasks(storageKey, scope.entries.map((entry) =>
       entry.id === issueId && entry.recordedAt !== serverAt ? { ...entry, recordedAt: serverAt } : entry));
   };
-  void withRetry(() => recentTasksApi.record(companyId, { issueId, touch })).then(
+  void withRetry(
+    () => recentTasksApi.record(companyId, { issueId, touch }),
+    () => scope.pendingRecords.get(issueId) === change,
+  ).then(
     (response) => settle(response?.entry ?? null, false),
     () => settle(null, true),
   );
@@ -338,7 +350,10 @@ export function removeRecentTask(companyId: string, issueId: string, userId: str
   const change: PendingChange = { recordedAt: 0, acknowledgedAfterFetch: null };
   scope.pendingRemovals.set(issueId, change);
   writeRecentTasks(storageKey, scope.entries.filter((entry) => entry.id !== issueId));
-  void withRetry(() => recentTasksApi.remove(companyId, issueId)).then(
+  void withRetry(
+    () => recentTasksApi.remove(companyId, issueId),
+    () => scope.pendingRemovals.get(issueId) === change,
+  ).then(
     () => { if (scope.pendingRemovals.get(issueId) === change) change.acknowledgedAfterFetch = scope.fetchCount; },
     () => {
       if (scope.pendingRemovals.get(issueId) !== change) return;
