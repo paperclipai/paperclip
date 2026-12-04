@@ -104,6 +104,38 @@ describe("update command", () => {
     expect(detectInstallMode(path.join(source, "cli", "src", "index.ts"), paths)).toBe("source");
   });
 
+  it.each([
+    ["lib/node_modules/paperclipai/dist/index.js", "global-npm"],
+    [".npm/_npx/abc/node_modules/paperclipai/dist/index.js", "npx"],
+    ["node_modules/.cache/npx/abc/node_modules/paperclipai/dist/index.js", "npx"],
+    ["source/cli/src/index.ts", "source"],
+    ["standalone/index.js", "unknown"],
+  ] as const)("detects %s through a bin symlink beneath an unrelated checkout", (target, mode) => {
+    const paths = resolveInstallStorePaths();
+    const entrypoint = path.join(root, target);
+    fs.mkdirSync(path.dirname(entrypoint), { recursive: true });
+    fs.writeFileSync(entrypoint, "");
+    fs.mkdirSync(path.join(root, "source", ".git"), { recursive: true });
+    const bin = path.join(root, "unrelated", "bin", "paperclipai");
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.mkdirSync(path.join(root, "unrelated", ".git"));
+    fs.symlinkSync(path.relative(path.dirname(bin), entrypoint), bin);
+    expect(detectInstallMode(bin, paths)).toBe(mode);
+  });
+
+  it.each([
+    ["lib/node_modules/paperclipai/dist/index.js", "global-npm"],
+    [".npm/_npx/abc/node_modules/paperclipai/dist/index.js", "npx"],
+  ] as const)("preserves install detection from the symlink path %s", (location, mode) => {
+    const entrypoint = path.join(root, "payload", "index.js");
+    fs.mkdirSync(path.dirname(entrypoint), { recursive: true });
+    fs.writeFileSync(entrypoint, "");
+    const executable = path.join(root, location);
+    fs.mkdirSync(path.dirname(executable), { recursive: true });
+    fs.symlinkSync(entrypoint, executable);
+    expect(detectInstallMode(executable, resolveInstallStorePaths())).toBe(mode);
+  });
+
   it("resolves channels and keeps pinned installs pinned by default", () => {
     const manifest = { channel: "pinned", version: "1.2.3" } as InstallManifest;
     expect(resolveUpdateRequest(manifest, {})).toEqual({ spec: "1.2.3", channel: "pinned", explicit: false });
