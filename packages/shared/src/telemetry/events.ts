@@ -16,16 +16,6 @@ function emitPrivateRef(client: TelemetryClient, value: string): string {
   return client.privateRefsHashed === false ? value : client.hashPrivateRef(value);
 }
 
-/**
- * Cloud-only task reference for lifecycle events. Cloud direct delivery
- * (`privateRefsHashed === false`) gets the raw task id so lifecycle emails can
- * deep-link to the task. Self-hosted/collector delivery gets no field at all —
- * not even a hash — so OSS installs send exactly what they sent before.
- */
-function cloudOnlyTaskRef(client: TelemetryClient, taskId: string | undefined): { task_id?: string } {
-  return taskId && client.privateRefsHashed === false ? { task_id: taskId } : {};
-}
-
 export function trackInstallStarted(client: TelemetryClient): void {
   client.track("install.started", {});
 }
@@ -213,13 +203,11 @@ export function trackTaskCompleted(
   dims: {
     completedByKind: RawDimension<EventDimensionsMap["task.completed"]["completed_by_kind"]>;
     isSubtask: boolean;
-    taskId?: string;
   },
 ): void {
   client.track("task.completed", {
     completed_by_kind: asEventDimension(dims.completedByKind),
     is_subtask: dims.isSubtask,
-    ...cloudOnlyTaskRef(client, dims.taskId),
   });
 }
 
@@ -228,13 +216,11 @@ export function trackTaskBlocked(
   dims: {
     blockedReason: RawDimension<EventDimensionsMap["task.blocked"]["blocked_reason"]>;
     blockedByKind: RawDimension<EventDimensionsMap["task.blocked"]["blocked_by_kind"]>;
-    taskId?: string;
   },
 ): void {
   client.track("task.blocked", {
     blocked_reason: asEventDimension(dims.blockedReason),
     blocked_by_kind: asEventDimension(dims.blockedByKind),
-    ...cloudOnlyTaskRef(client, dims.taskId),
   });
 }
 
@@ -243,13 +229,11 @@ export function trackPlanCreated(
   dims: {
     createdByKind: RawDimension<EventDimensionsMap["plan.created"]["created_by_kind"]>;
     atTaskCreation: boolean;
-    taskId?: string;
   },
 ): void {
   client.track("plan.created", {
     created_by_kind: asEventDimension(dims.createdByKind),
     at_task_creation: dims.atTaskCreation,
-    ...cloudOnlyTaskRef(client, dims.taskId),
   });
 }
 
@@ -272,14 +256,12 @@ export function trackArtifactCreated(
     artifactType: RawDimension<EventDimensionsMap["artifact.created"]["artifact_type"]>;
     provider: RawDimension<EventDimensionsMap["artifact.created"]["provider"]>;
     creationFlow: RawDimension<EventDimensionsMap["artifact.created"]["creation_flow"]>;
-    taskId?: string;
   },
 ): void {
   client.track("artifact.created", {
     artifact_type: asEventDimension(dims.artifactType),
     provider: asEventDimension(dims.provider),
     creation_flow: asEventDimension(dims.creationFlow),
-    ...cloudOnlyTaskRef(client, dims.taskId),
   });
 }
 
@@ -396,13 +378,11 @@ export function trackInteractionCreated(
   dims: {
     interactionKind: RawDimension<EventDimensionsMap["interaction.created"]["interaction_kind"]>;
     usedDeprecatedResolverPolicyAlias: boolean;
-    taskId?: string;
   },
 ): void {
   client.track("interaction.created", {
     interaction_kind: asEventDimension(dims.interactionKind),
     used_deprecated_resolver_policy_alias: dims.usedDeprecatedResolverPolicyAlias,
-    ...cloudOnlyTaskRef(client, dims.taskId),
   });
 }
 

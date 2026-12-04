@@ -9,7 +9,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { scopedTelemetryCompanyId, scopedTelemetryPerson } from "../telemetry-company-scope.js";
+import { scopedTelemetryCompanyId, scopedTelemetryPerson, scopedTelemetryTaskId } from "../telemetry-company-scope.js";
 
 const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
 const calls = vi.hoisted(() => [] as Array<{ event: string; dims: Record<string, unknown>; companyId: string | undefined }>);
@@ -26,7 +26,11 @@ vi.mock("../telemetry.js", () => ({
 vi.mock("@paperclipai/shared/telemetry", async () => {
   const actual = await vi.importActual<typeof import("@paperclipai/shared/telemetry")>("@paperclipai/shared/telemetry");
   const record = (event: string) => (_client: unknown, dims: Record<string, unknown>) => {
-    calls.push({ event, dims, companyId: scopedTelemetryCompanyId() });
+    // taskId is a Cloud-only context property, not a contract dimension. It is
+    // recorded next to the dimensions so emit-site tests can assert on it.
+    expect(dims).not.toHaveProperty("taskId");
+    const taskId = scopedTelemetryTaskId();
+    calls.push({ event, dims: { ...dims, ...(taskId ? { taskId } : {}) }, companyId: scopedTelemetryCompanyId() });
     people.push({ event, person: scopedTelemetryPerson() ?? null });
   };
   return {

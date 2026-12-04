@@ -1,10 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { TelemetryClient, type TelemetryTransport } from "./client.js";
+import { TelemetryClient } from "./client.js";
 import {
-  trackAgentTaskCompleted,
   trackAgentTaskRun,
   trackArtifactCreated,
-  trackInteractionCreated,
   trackModelConnected,
   trackPlanApproved,
   trackPlanCreated,
@@ -79,42 +77,6 @@ describe("product lifecycle telemetry helpers", () => {
       ["agent.task_run", { agent_id: "agent-1", state: "failed", failure_cause: "provider_limit" }],
       ["agent.task_run", { agent_id: "agent-1", state: "succeeded" }],
     ]);
-  });
-
-  it("emits task_id on the nudge events only on Cloud direct delivery (raw), never on the collector path", () => {
-    const taskId = "00000000-0000-4000-8000-0000000000a1";
-    const emitNudges = (client: TelemetryClient) => {
-      trackTaskCompleted(client, { completedByKind: "agent", isSubtask: false, taskId });
-      trackTaskBlocked(client, { blockedReason: "waiting_for_person", blockedByKind: "agent", taskId });
-      trackPlanCreated(client, { createdByKind: "agent", atTaskCreation: false, taskId });
-      trackArtifactCreated(client, { artifactType: "pull_request", provider: "github", creationFlow: "direct", taskId });
-      trackInteractionCreated(client, { interactionKind: "ask_user_questions", usedDeprecatedResolverPolicyAlias: false, taskId });
-    };
-    const eventNames = ["task.completed", "task.blocked", "plan.created", "artifact.created", "interaction.created"];
-
-    const collector = makeClient();
-    const collectorTrack = vi.spyOn(collector, "track");
-    emitNudges(collector);
-    expect(collectorTrack.mock.calls.map(([name]) => name)).toEqual(eventNames);
-    for (const [, dimensions] of collectorTrack.mock.calls) {
-      expect(dimensions).not.toHaveProperty("task_id");
-    }
-    // agent.task_completed keeps its existing hashed private ref on the collector path.
-    trackAgentTaskCompleted(collector, { agentRole: "engineer", agentId: "agent-1", adapterType: "claude_local", taskId });
-    expect(collectorTrack.mock.calls.at(-1)?.[1]).toMatchObject({ task_id: collector.hashPrivateRef(taskId) });
-
-    const transport: TelemetryTransport = {
-      hashesPrivateRefs: false,
-      captureEventContext: () => undefined,
-      send: async () => ({ kind: "ok" }),
-    };
-    const direct = new TelemetryClient({ enabled: true, endpoint: "http://localhost:9999/ingest" }, () => TEST_STATE, "0.0.0-test", () => 0.5, transport);
-    const directTrack = vi.spyOn(direct, "track");
-    emitNudges(direct);
-    expect(directTrack.mock.calls.map(([name]) => name)).toEqual(eventNames);
-    for (const [, dimensions] of directTrack.mock.calls) {
-      expect((dimensions as Record<string, unknown>).task_id).toBe(taskId);
-    }
   });
 
   it("sends a collector envelope with only the registered dimensions", async () => {

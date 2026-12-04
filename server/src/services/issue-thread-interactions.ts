@@ -62,7 +62,6 @@ import {
   toolOauthStates,
 } from "@paperclipai/db";
 import {
-  trackInteractionCreated,
   trackInteractionResolved,
 } from "@paperclipai/shared/telemetry";
 import type {
@@ -1857,30 +1856,28 @@ export async function emitInteractionCreatedTelemetry(
 ) {
   const telemetryClient = getTelemetryClient();
   if (!telemetryClient) return;
-  const interactionKind = telemetryInteractionKind(args.interactionKind);
+  // Only Cloud direct delivery attributes events to a person, so only it needs
+  // the task owner. Self-hosted installs make no extra read.
+  const task = telemetryClient.privateRefsHashed === false
+    ? await readTaskOwnerForTelemetry(db, issue)
+    : null;
+  emitInteractionCreatedAfterCommit({
+    companyId: issue.companyId,
+    taskId: issue.id,
+    task,
+    usedDeprecatedResolverPolicyAlias: args.usedDeprecatedResolverPolicyAlias,
+    interactionKind: telemetryInteractionKind(args.interactionKind),
+  });
+}
 
-  if (telemetryClient.privateRefsHashed !== false) {
-    // Self-hosted/collector delivery: unchanged event. No owner read, no
-    // person, no task reference.
-    try {
-      withTelemetryCompany(issue.companyId, () => trackInteractionCreated(telemetryClient, {
-        interactionKind,
-        usedDeprecatedResolverPolicyAlias: args.usedDeprecatedResolverPolicyAlias,
-      }));
-    } catch (error) {
-      console.error(
-        "[paperclip] Failed to emit interaction.created telemetry",
-        error,
-      );
-    }
-    return;
-  }
-
-  // Cloud direct delivery: attribute the event to the task's person and send
-  // the raw task id. Callers may hand us an open transaction, so run this
-  // best-effort read in its own (nested => savepoint) transaction; a failed
-  // telemetry read can never abort the caller's transaction.
-  const task = await db
+// Callers may hand us an open transaction. Run this best-effort read in its
+// own (nested => savepoint) transaction so a failed telemetry read can never
+// abort the caller's transaction and roll back the interaction.
+function readTaskOwnerForTelemetry(
+  db: Pick<Db, "transaction">,
+  issue: { id: string; companyId: string },
+) {
+  return db
     .transaction(async (read) => (await read
       .select({ createdByUserId: issues.createdByUserId, responsibleUserId: issues.responsibleUserId })
       .from(issues)
@@ -1890,13 +1887,6 @@ export async function emitInteractionCreatedTelemetry(
       logger.warn({ err, issueId: issue.id }, "failed to read task owner for interaction telemetry");
       return null;
     });
-  emitInteractionCreatedAfterCommit({
-    companyId: issue.companyId,
-    taskId: issue.id,
-    task,
-    usedDeprecatedResolverPolicyAlias: args.usedDeprecatedResolverPolicyAlias,
-    interactionKind,
-  });
 }
 
 async function emitResolvedInteractionsTelemetry(

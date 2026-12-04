@@ -95,18 +95,13 @@ credentials, tool arguments, and tool results stay out of those events.
 `interaction.created` records the interaction kind and whether the create
 request used a deprecated resolver-policy alias. It does not record the prompt,
 title, options, questions, target identifier, creator identifier, or resolver
-identifier.
-
-On Cloud direct delivery only, `interaction.created` also carries the raw
-`task_id` of the task the interaction is on (see "Task references" below) and
-is attributed to the task's person: the task creator, else its responsible
-user. The server reads those two user ids with a primary-key lookup in a nested
-transaction (a savepoint when the caller is already in a transaction), so a
-failed read only drops the person and never rolls back the interaction. The
-event is sent after the writing transaction commits. If the card names an
-explicit addressee, the event still goes to the task's person. Self-hosted
-installs skip that lookup and send the event exactly as before: no person and
-no `task_id`.
+identifier. It is sent after the writing transaction commits. On Cloud direct
+delivery only, it is attributed to the task's person (the task creator, else
+its responsible user) and carries the Cloud-only `task_id` (see "Cloud Direct
+Delivery"). Only that path reads the two user ids, with a primary-key lookup in
+a savepoint, so a failed read only drops the person and never rolls back the
+interaction. Self-hosted installs make no extra read, and their collector
+payload is unchanged.
 
 `interaction.resolved` records the low-cardinality interaction outcome defined
 in the generated contract. Its `legacy_inherited_restriction` dimension is
@@ -176,10 +171,9 @@ person attribution.
 
 `model.connected`, `task.created`, `task.completed`, `task.blocked`,
 `plan.created`, `plan.approved`, and `artifact.created` describe the main
-product path. Their dimensions are enums, booleans, and counts, plus the
-Cloud-only task reference described below. They never contain a task
-title, a document body, a plan step, a connection or account name, an email,
-a URL, a repository name, or an endpoint address.
+product path. Their dimensions are enums, booleans, and counts only. They never
+contain a task title, a document body, a plan step, a connection or account
+name, an email, a URL, a repository name, or an endpoint address.
 
 The server emits these events through
 `server/src/services/product-telemetry.ts`. Each emit site runs inside the
@@ -216,18 +210,6 @@ These rules keep one event per real change:
 - `artifact.created` is sent for a new task work product. A work product
   provider outside `paperclip`, `github`, `vercel`, and `s3` is sent as
   `custom`, so a private service name never leaves the installation.
-
-### Task references
-
-`task.completed`, `task.blocked`, `plan.created`, `artifact.created`, and
-`interaction.created` carry an optional `task_id` on Paperclip Cloud only, so a
-lifecycle email can link to the task. When the client uses Cloud direct
-delivery (`privateRefsHashed === false`), the helpers in `events.ts` add the raw
-task id for the Paperclip-operated PostHog project of that Cloud workspace.
-Self-hosted installs never send this field, not even as a hash: on the
-collector path the field is left out entirely, so these events are unchanged
-from before. This differs from `agent.task_completed`, which keeps its existing
-hashed private reference through `emitPrivateRef()`.
 
 The actor kind is `agent` when an agent acts, `user` when a person acts, and
 `system` when neither does.
@@ -316,6 +298,15 @@ exposes the `TelemetryTransport` seam on `TelemetryClient`:
   event carries `attributed_via`: `request`, `task_creator`, `task_assigner`,
   `run_owner`, or `none`. The collector path never reads this scope, so the
   self-hosted envelope does not change.
+- `task_id` is a Cloud-only direct property, like `stack_id`. It is not in the
+  generated contract and is never a dimension. The lifecycle emit sites for
+  `task.completed`, `task.blocked`, `plan.created`, `artifact.created`, and
+  `interaction.created` put the task's id in the same scope
+  (`withTelemetryActor({ companyId, person, taskId }, fn)`, through
+  `emitAfterCommit` in `server/src/services/product-telemetry.ts`).
+  `buildPostHogDirectEvent` adds it as the raw `task_id`, so a lifecycle email
+  can link to the task. The collector path never reads it, so self-hosted
+  installs send no `task_id`, not even a hash.
 
 Cloud is Paperclip's own service under the Cloud terms, so its events carry
 real identifiers: raw agent and task ids, the stack id, and the company and
@@ -324,7 +315,8 @@ deterministic event uuid, and enum fallback normalization stay the same as the
 collector path, so existing insights keep working. Request headers from the
 browser SDK only link an event to a browser session. They never set identity
 or grant access. Do not use this path to send fields that are not in the
-generated contract.
+generated contract, other than the Cloud-only context properties described
+above (`stack_id`, `company_id`, `user_id`, `attributed_via`, `task_id`).
 
 On each start, a Cloud server with direct delivery also sends one
 `cloud.workspace_started` event and a workspace `$groupidentify`, straight

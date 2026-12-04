@@ -28,8 +28,8 @@ import type { PostHogEventContext } from "./request-context.js";
  * existing insights keep working: same event names, metadata keys,
  * deterministic uuid, and enum fallback normalization. The intended Cloud
  * differences are real identifiers (distinct_id, agent_id, private refs) and
- * the added workspace properties (stack_id, company_id, user_id, environment,
- * $groups, $session_id, $window_id).
+ * the added workspace properties (stack_id, company_id, user_id, task_id,
+ * environment, $groups, $session_id, $window_id).
  */
 
 export const POSTHOG_WORKSPACE_GROUP_TYPE = "workspace";
@@ -232,6 +232,7 @@ export function buildPostHogDirectEvent(
       stack_id: config.stackId,
       ...(context?.companyId ? { company_id: context.companyId } : {}),
       ...(context?.userId ? { user_id: context.userId } : {}),
+      ...(context?.taskId ? { task_id: context.taskId } : {}),
       attributed_via: context?.userId ? (context.attributedVia ?? "request") : "none",
       ...(config.environment ? { environment: config.environment } : {}),
       ...cloudExperimentProperties(config.cloudTrialInferenceEnabled, config.onboardingVariant),

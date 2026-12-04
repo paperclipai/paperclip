@@ -37,12 +37,15 @@ function emitAfterCommit(
   personSources: TelemetryPersonSources,
   event: string,
   emit: (client: TelemetryClient) => void,
+  // Cloud-only: the PostHog direct sender adds it as `task_id`. It is not a
+  // contract dimension, so the self-hosted collector payload never carries it.
+  taskId?: string,
 ): void {
   const person = resolveTelemetryPerson(personSources);
   afterTransactionCommit(() => {
     try {
       const client = getTelemetryClient();
-      if (client) withTelemetryActor({ companyId, person }, () => emit(client));
+      if (client) withTelemetryActor({ companyId, person, taskId }, () => emit(client));
     } catch (err) {
       logger.warn({ err, event }, "failed to emit product telemetry");
     }
@@ -192,7 +195,7 @@ export function emitTaskStatusTransitionAfterCommit(input: {
   };
   if (input.nextStatus === "done") {
     emitAfterCommit(input.companyId, personSources, "task.completed", (client) =>
-      trackTaskCompleted(client, { completedByKind: actorKind, isSubtask: Boolean(input.parentId), taskId: input.taskId }));
+      trackTaskCompleted(client, { completedByKind: actorKind, isSubtask: Boolean(input.parentId) }), input.taskId);
   } else if (input.nextStatus === "blocked") {
     const blockedReason = taskBlockedReason({
       hasOpenBlockers: input.hasOpenBlockers,
@@ -200,7 +203,7 @@ export function emitTaskStatusTransitionAfterCommit(input: {
       actorKind,
     });
     emitAfterCommit(input.companyId, personSources, "task.blocked", (client) =>
-      trackTaskBlocked(client, { blockedReason, blockedByKind: actorKind, taskId: input.taskId }));
+      trackTaskBlocked(client, { blockedReason, blockedByKind: actorKind }), input.taskId);
   }
 }
 
@@ -249,7 +252,7 @@ export function emitPlanCreatedAfterCommit(input: {
     runOwnerUserId: input.createdByUserId,
   };
   emitAfterCommit(input.companyId, personSources, "plan.created", (client) =>
-    trackPlanCreated(client, { createdByKind, atTaskCreation: input.atTaskCreation, taskId: input.task.id }));
+    trackPlanCreated(client, { createdByKind, atTaskCreation: input.atTaskCreation }), input.task.id);
 }
 
 export function emitPlanApprovedAfterCommit(input: {
@@ -293,8 +296,7 @@ export function emitArtifactCreatedAfterCommit(input: {
       artifactType: input.type,
       provider: artifactTelemetryProvider(input.provider),
       creationFlow: input.creationFlow,
-      taskId: input.taskId,
-    }));
+    }), input.taskId);
 }
 
 export function emitInteractionCreatedAfterCommit(input: {
@@ -312,8 +314,7 @@ export function emitInteractionCreatedAfterCommit(input: {
     trackInteractionCreated(client, {
       interactionKind: input.interactionKind,
       usedDeprecatedResolverPolicyAlias: input.usedDeprecatedResolverPolicyAlias,
-      taskId: input.taskId,
-    }));
+    }), input.taskId);
 }
 
 export function emitModelConnectedAfterCommit(input: {

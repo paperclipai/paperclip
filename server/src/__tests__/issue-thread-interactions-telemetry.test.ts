@@ -20,7 +20,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { emitInteractionCreatedTelemetry, issueThreadInteractionService } from "../services/issue-thread-interactions.js";
-import { scopedTelemetryCompanyId, scopedTelemetryPerson } from "../telemetry-company-scope.js";
+import { scopedTelemetryCompanyId, scopedTelemetryPerson, scopedTelemetryTaskId } from "../telemetry-company-scope.js";
 
 const telemetryMocks = vi.hoisted(() => ({
   track: vi.fn(),
@@ -179,11 +179,12 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
     expect(scopesOf("interaction.created")).toEqual([companyId]);
   });
 
-  it("on Cloud direct delivery, attributes interaction.created to the task's person and carries the raw task id", async () => {
+  it("on Cloud direct delivery, attributes interaction.created to the task's person and scopes the raw task id", async () => {
     useCloudDirectClient();
     telemetryMocks.track.mockImplementation(() => ({
       companyId: scopedTelemetryCompanyId(),
       person: scopedTelemetryPerson() ?? null,
+      taskId: scopedTelemetryTaskId() ?? null,
     }));
     const createQuestion = (issue: { companyId: string; issueId: string }) =>
       interactionsSvc.create({ id: issue.issueId, companyId: issue.companyId }, {
@@ -205,16 +206,16 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
         : []);
     expect(created).toEqual([
       {
-        dimensions: { interaction_kind: "request_confirmation", used_deprecated_resolver_policy_alias: false, task_id: fromCreator.issueId },
-        scope: { companyId: fromCreator.companyId, person: { userId: "creator-1", attributedVia: "task_creator" } },
+        dimensions: { interaction_kind: "request_confirmation", used_deprecated_resolver_policy_alias: false },
+        scope: { companyId: fromCreator.companyId, person: { userId: "creator-1", attributedVia: "task_creator" }, taskId: fromCreator.issueId },
       },
       {
-        dimensions: { interaction_kind: "request_confirmation", used_deprecated_resolver_policy_alias: false, task_id: fromOwner.issueId },
-        scope: { companyId: fromOwner.companyId, person: { userId: "owner-1", attributedVia: "task_assigner" } },
+        dimensions: { interaction_kind: "request_confirmation", used_deprecated_resolver_policy_alias: false },
+        scope: { companyId: fromOwner.companyId, person: { userId: "owner-1", attributedVia: "task_assigner" }, taskId: fromOwner.issueId },
       },
       {
-        dimensions: { interaction_kind: "request_confirmation", used_deprecated_resolver_policy_alias: false, task_id: unowned.issueId },
-        scope: { companyId: unowned.companyId, person: null },
+        dimensions: { interaction_kind: "request_confirmation", used_deprecated_resolver_policy_alias: false },
+        scope: { companyId: unowned.companyId, person: null, taskId: unowned.issueId },
       },
     ]);
   });
