@@ -2710,15 +2710,6 @@ export async function commitNativeStatusDecision(input: {
         },
       );
     }
-    const assigneeAgentChanged = updated.assigneeAgentId !== issue.assigneeAgentId;
-    const assigneeUserChanged = updated.assigneeUserId !== issue.assigneeUserId;
-    const assigneeChanges: Record<string, { from: string | null; to: string | null }> = {};
-    if (assigneeAgentChanged) {
-      assigneeChanges.assigneeAgentId = { from: issue.assigneeAgentId, to: updated.assigneeAgentId };
-    }
-    if (assigneeUserChanged) {
-      assigneeChanges.assigneeUserId = { from: issue.assigneeUserId, to: updated.assigneeUserId };
-    }
     const { publication } = await persistActivity(tx as unknown as Db, {
       companyId: input.companyId,
       actorType: "system",
@@ -2739,20 +2730,40 @@ export async function commitNativeStatusDecision(input: {
         toStatus: input.decision.toStatus,
         reasonCode,
         effectCount: materialized.length,
-        ...(assigneeAgentChanged
+        ...(updated.assigneeAgentId !== issue.assigneeAgentId
           ? {
               previousAssigneeAgentId: issue.assigneeAgentId,
               assigneeAgentId: updated.assigneeAgentId,
             }
           : {}),
-        ...(assigneeUserChanged
+        ...(updated.assigneeUserId !== issue.assigneeUserId
           ? {
               previousAssigneeUserId: issue.assigneeUserId,
               assigneeUserId: updated.assigneeUserId,
             }
           : {}),
-        ...(Object.keys(assigneeChanges).length > 0
-          ? { changes: assigneeChanges }
+        ...(updated.assigneeAgentId !== issue.assigneeAgentId ||
+        updated.assigneeUserId !== issue.assigneeUserId
+          ? {
+              changes: {
+                ...(updated.assigneeAgentId !== issue.assigneeAgentId
+                  ? {
+                      assigneeAgentId: {
+                        from: issue.assigneeAgentId,
+                        to: updated.assigneeAgentId,
+                      },
+                    }
+                  : {}),
+                ...(updated.assigneeUserId !== issue.assigneeUserId
+                  ? {
+                      assigneeUserId: {
+                        from: issue.assigneeUserId,
+                        to: updated.assigneeUserId,
+                      },
+                    }
+                  : {}),
+              },
+            }
           : {}),
       },
     });
