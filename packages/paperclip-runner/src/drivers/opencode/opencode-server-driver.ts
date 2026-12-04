@@ -1,4 +1,5 @@
-import { isOpenRouterUrl, OPENROUTER_ATTRIBUTION_HEADERS } from "../openrouter-attribution.js";
+import { OPENROUTER_ATTRIBUTION_HEADERS } from "../openrouter-attribution.js";
+import { ensurePrivateDirectory, harnessStateSessionDirectoryName, isInside, prepareHarnessStateSessionRoot, resolveHarnessStateDirectory } from "../harness-state-directory.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { resolveCompletionContinuation } from "../completion-continuation.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -17,24 +18,35 @@ import {
 } from "node:fs/promises";
 import { createServer } from "node:net";
 import { constants as osConstants } from "node:os";
-import { Agent as HttpAgent, createServer as createHttpServer, request as requestHttp, type IncomingMessage } from "node:http";
-import { Agent as HttpsAgent, request as requestHttps } from "node:https";
-import { getCACertificates } from "node:tls";
-import { pipeline } from "node:stream/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { parseOpenCodeReasoningMode, type OpenCodeReasoningMode } from "./reasoning-mode.js";
-import { attributeUnsupportedToolMedia } from "./tool-media-attribution.js";
-import { createUpstreamServedTap, type UpstreamServed } from "./upstream-served.js";
+import { type UpstreamServed } from "./upstream-served.js";
 import { openCodeProviderFailure } from "./provider-failure.js";
+import {
+  startOpenCodeMemoryKillProbe,
+  type OpenCodeMemoryKillEvidence,
+  type OpenCodeMemoryKillProbe,
+  type OpenCodeMemoryKillProbePaths,
+} from "./memory-kill-evidence.js";
 import { createOpenCodeCompanyObservability } from "./company-observability.js";
+import {
+  type OpenCodeProviderTrafficEvidence,
+  type OpenCodeProviderTrafficMeter,
+} from "./provider-traffic.js";
 import { startOpenCodePerformanceDiagnostics } from "./performance-diagnostics.js";
 import { PROVIDER_PERFORMANCE_ENV } from "../../contracts/provider-performance.js";
 import { annotateOmittedProviderText, parseOpenCodeSseFrames } from "./sse-frames.js";
 import { githubCredentialEnvironment } from "../../github-credential-environment.js";
 import { configuredOpenCodeEnvironment } from "./environment.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, SECRET_ENVIRONMENT_KEYS, configuredSecretEnvironment } from "../../configured-environment.js";
-import { prepareOpenCodeOutputCustody, redactOpenCodeModelRequest } from "./output-custody.js";
+import { prepareOpenCodeOutputCustody } from "./output-custody.js";
+import {
+  OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS,
+  resolveOpenCodeProviderRoute,
+  startOpenCodeProviderProxy,
+} from "./provider-proxy.js";
+import { markOpenCodeConfigDependenciesInstalled } from "./config-dependencies.js";
 
 import {
   CODEX_SKILLLESS_BASE_INSTRUCTIONS,
@@ -65,6 +77,7 @@ import type {
 import {
   PAPERCLIP_QUESTION_SET_SCHEMA,
   PAPERCLIP_RUNTIME_REQUEST_SCHEMA_V2,
+  PROVIDER_ATTACH_REFUSED,
   harnessRuntimeInputExpiredOutcome,
   harnessRuntimeRequestOutcome,
   parseHarnessRuntimeRequestResolution,
@@ -209,6 +222,7 @@ export interface OpenCodeServerDriverOptions {
     afterExit?(): void;
   };
   runtimeDirectory: string;
+  harnessStateDirectory?: string;
   systemInstructions?: string;
   runtimeContext?: NativeRuntimeContextSnapshot | null;
   environment?: NodeJS.ProcessEnv;
@@ -224,6 +238,11 @@ export interface OpenCodeServerDriverOptions {
   }) => Promise<void>;
   /** Keep false when an outer supervisor already owns the process group. */
   isolateProcessGroup?: boolean;
+  /**
+   * Where to read kernel OOM evidence for a killed OpenCode server. Defaults
+   * to the host's cgroup v2 and proc mounts on Linux; false disables it.
+   */
+  memoryKillProbe?: OpenCodeMemoryKillProbePaths | false;
   onDiagnostic?: (message: string) => void;
   fetch?: typeof globalThis.fetch;
   now?: () => Date;
@@ -235,6 +254,8 @@ interface OpenCodeRuntime {
   version: string;
   permissionMode: "allow" | "ask" | "deny";
   process: ChildProcess;
+  memoryKillProbe: OpenCodeMemoryKillProbe | null;
+  providerTraffic: OpenCodeProviderTrafficMeter | null;
   bridge: OpenCodeMcpBridge;
   trace: ProviderTraceFileSink | null;
   sensitiveValues: readonly string[];
@@ -350,6 +371,14 @@ export class OpenCodeServerDriver implements HarnessDriver {
         recovered: false,
         reason: "persisted OpenCode session identity is incomplete",
       };
+    // The store lives where the session was opened. Reading another location
+    // would report a missing session while the conversation survives elsewhere.
+    if (snapshot.harnessStateDirectory !== this.#options.harnessStateDirectory)
+      return {
+        recovered: false,
+        reason: "persisted OpenCode session keeps its state in a different harness state directory",
+        failureClass: PROVIDER_ATTACH_REFUSED,
+      };
     try {
       const session = await this.#open(
         {
@@ -369,19 +398,23 @@ export class OpenCodeServerDriver implements HarnessDriver {
           this.#options.environment?.OPENROUTER_API_KEY,
           this.#options.environment?.PAPERCLIP_AI_PROVIDER_KEY,
           this.#options.environment?.PAPERCLIP_OPENROUTER_PROXY_TOKEN,
+          ...OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS.map(
+            (key) => this.#options.environment?.[key],
+          ),
         ]),
       };
     }
   }
 
   async #readWorkspace(normalizedSessionId: string): Promise<string> {
-    const raw = await readFile(
-      join(
-        sessionRoot(this.#options.runtimeDirectory, normalizedSessionId),
-        "workspace",
-      ),
-      "utf8",
-    );
+    const root = this.#options.harnessStateDirectory === undefined
+      ? sessionRoot(this.#options.runtimeDirectory, normalizedSessionId)
+      : join(
+        await resolveHarnessStateDirectory(this.#options.harnessStateDirectory),
+        "opencode",
+        harnessStateSessionDirectoryName(normalizedSessionId),
+      );
+    const raw = await readFile(join(root, "workspace"), "utf8");
     return raw.trim();
   }
 
@@ -395,8 +428,12 @@ export class OpenCodeServerDriver implements HarnessDriver {
       input.normalizedSessionId,
     );
     await mkdir(root, { recursive: true, mode: 0o700 });
-    await writeFile(join(root, "workspace"), `${cwd}\n`, { mode: 0o600 });
+    const harnessState = this.#options.harnessStateDirectory === undefined
+      ? undefined
+      : await prepareOpenCodeHarnessState(this.#options.harnessStateDirectory, input.normalizedSessionId, cwd);
+    await writeFile(join(harnessState?.root ?? root, "workspace"), `${cwd}\n`, { mode: 0o600 });
     await removeLegacyIsolatedHomes(root);
+    const dataHome = harnessState?.dataHome;
     const trace = await createProviderTraceFileSink({
       path: this.#options.environment?.PAPERCLIP_PROVIDER_TRACE_PATH,
       provider: "opencode",
@@ -411,6 +448,7 @@ export class OpenCodeServerDriver implements HarnessDriver {
         runtime = await startRuntime({
           options: this.#options,
           root,
+          ...(dataHome === undefined ? {} : { dataHome }),
           cwd,
           trace,
           onRejectedCall: (call, error) => session?.observeRejectedToolCall(call, error),
@@ -455,6 +493,9 @@ export class OpenCodeServerDriver implements HarnessDriver {
           normalizedSessionId: input.normalizedSessionId,
           providerSessionId,
           workingDirectory: cwd,
+          ...(this.#options.harnessStateDirectory === undefined
+            ? {}
+            : { harnessStateDirectory: this.#options.harnessStateDirectory }),
           runnerInstanceId:
             this.#options.runnerInstanceId ??
             `paperclip-opencode-${input.runId}`,
@@ -504,6 +545,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   readonly #normalizedSessionId: string;
   readonly #providerSessionId: string;
   readonly #workingDirectory: string;
+  readonly #harnessStateDirectory: string | undefined;
   readonly #runnerInstanceId: string;
   readonly #model: string;
   #taskEnvelope: CodexTaskEnvelope;
@@ -596,6 +638,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     normalizedSessionId: string;
     providerSessionId: string;
     workingDirectory: string;
+    harnessStateDirectory?: string;
     runnerInstanceId: string;
     model: string;
     conversationMode?: "task" | "prepared";
@@ -621,6 +664,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#normalizedSessionId = input.normalizedSessionId;
     this.#providerSessionId = input.providerSessionId;
     this.#workingDirectory = input.workingDirectory;
+    this.#harnessStateDirectory = input.harnessStateDirectory;
     this.#runnerInstanceId = input.runnerInstanceId;
     this.#model = input.model;
     this.#conversationMode = input.conversationMode ?? "task";
@@ -952,6 +996,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       this.#runtime,
       `/session/${encodeURIComponent(this.#providerSessionId)}/abort`,
       { method: "POST" },
+      5_000,
     );
   }
 
@@ -1165,6 +1210,9 @@ class OpenCodeHarnessSession implements HarnessSession {
       providerSessionId: this.#providerSessionId,
       runId: this.#runId,
       normalizedSessionId: this.#normalizedSessionId,
+      ...(this.#harnessStateDirectory === undefined
+        ? {}
+        : { harnessStateDirectory: this.#harnessStateDirectory }),
       activeTurnId: this.#activeTurnId,
       semanticResult:
         this.#result && this.#resultFingerprint && this.#resultTurnId
@@ -1714,7 +1762,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         if (attempts > 3) {
           await this.#completionSettlement;
           if (this.#closed) return;
-          const failure = await openCodeEventStreamFailure(error, this.#runtime.process);
+          const failure = await openCodeEventStreamFailure(error, this.#runtime.process, this.#runtime.memoryKillProbe, this.#runtime.providerTraffic);
           if (this.#closed) return;
           this.#emit("harness.diagnostic", {
             code: "opencode_sse_failed",
@@ -2526,130 +2574,10 @@ class OpenCodeHarnessSession implements HarnessSession {
   }
 }
 
-/** Retain the reusable gateway key in the runner; the harness gets a session-scoped capability. */
-async function startOpenCodeProviderProxy(baseUrl: string, key: string, model: string, environment: NodeJS.ProcessEnv, onServed?: (served: UpstreamServed | null) => void, secretValues: readonly string[] = []) {
-  const upstreamUrl = new URL(`${baseUrl.replace(/\/+$/, "")}/chat/completions`);
-  const token = randomBytes(32).toString("base64url");
-  // Agent-local settings keep one runtime's transport configuration out of other sessions.
-  const proxyEnv = {
-    HTTP_PROXY: environment.http_proxy ?? environment.HTTP_PROXY ?? environment.all_proxy ?? environment.ALL_PROXY,
-    HTTPS_PROXY: environment.https_proxy ?? environment.HTTPS_PROXY ?? environment.http_proxy ?? environment.HTTP_PROXY ?? environment.all_proxy ?? environment.ALL_PROXY,
-    NO_PROXY: environment.no_proxy ?? environment.NO_PROXY,
-  };
-  const ca = [...getCACertificates("default")];
-  if (environment.SSL_CERT_FILE) ca.push(await readFile(environment.SSL_CERT_FILE, "utf8"));
-  if (environment.SSL_CERT_DIR) {
-    for (const entry of await readdir(environment.SSL_CERT_DIR, { withFileTypes: true })) {
-      if (!entry.isDirectory()) {
-        const certificate = await readFile(join(environment.SSL_CERT_DIR, entry.name), "utf8");
-        if (certificate.includes("-----BEGIN CERTIFICATE-----")) ca.push(certificate);
-      }
-    }
-  }
-  const agent = upstreamUrl.protocol === "https:" ? new HttpsAgent({ proxyEnv, ca }) : new HttpAgent({ proxyEnv });
-  const controllers = new Set<AbortController>();
-  const server = createHttpServer((request, response) => {
-    const controller = new AbortController();
-    controllers.add(controller);
-    response.once("close", () => controller.abort());
-    void (async () => {
-      if (request.headers.authorization !== `Bearer ${token}`) {
-        response.writeHead(401).end();
-        return;
-      }
-      if (request.method !== "POST" || request.url !== "/v1/chat/completions") {
-        response.writeHead(404).end();
-        return;
-      }
-      const chunks: Buffer[] = [];
-      let bytes = 0;
-      for await (const chunk of request) {
-        bytes += chunk.length;
-        if (bytes > 16 * 1024 * 1024) {
-          response.writeHead(413).end();
-          return;
-        }
-        chunks.push(Buffer.from(chunk));
-      }
-      let body = Buffer.concat(chunks);
-      let payload: Record<string, unknown>;
-      try { payload = JSON.parse(body.toString("utf8")); }
-      catch { response.writeHead(400).end(); return; }
-      if (!payload || typeof payload !== "object" || payload.model !== model ||
-        ["models", "route", "plugins", "transforms"].some(field => Object.hasOwn(payload, field))) {
-        response.writeHead(400).end();
-        return;
-      }
-      // Keep OpenCode's unreadable-media notice attributed to the tool result
-      // instead of a synthetic user message the model mistakes for the person.
-      if (attributeUnsupportedToolMedia(payload)) body = Buffer.from(JSON.stringify(payload), "utf8");
-      // Defense in depth: no configured secret value leaves for the model.
-      if (secretValues.length > 0) {
-        const redacted = redactOpenCodeModelRequest(body, secretValues, payload);
-        if (redacted) body = redacted;
-      }
-      let served: UpstreamServed | null = null;
-      try {
-        const upstream = await new Promise<IncomingMessage>((resolve, reject) => {
-          const outgoing = (upstreamUrl.protocol === "https:" ? requestHttps : requestHttp)(upstreamUrl, {
-            method: "POST",
-            agent,
-            headers: { ...(isOpenRouterUrl(baseUrl) ? OPENROUTER_ATTRIBUTION_HEADERS : {}), "Content-Type": "application/json", "Content-Length": body.length, ...(key ? { Authorization: `Bearer ${key}` } : {}) },
-            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(600_000)]),
-          }, resolve);
-          outgoing.once("error", reject);
-          outgoing.end(body);
-        });
-        // Never forward authentication to a redirect destination.
-        const status = upstream.statusCode ?? 502;
-        if (status >= 300 && status < 400) {
-          upstream.destroy();
-          throw new Error("Provider redirects are not supported");
-        }
-        const headers: Record<string, string> = {};
-        for (const name of ["content-type", "content-encoding", "cache-control", "retry-after"]) {
-          const value = upstream.headers[name];
-          if (typeof value === "string") headers[name] = value;
-        }
-        response.writeHead(status, headers);
-        if (onServed && status >= 200 && status < 300) {
-          await pipeline(upstream, createUpstreamServedTap({ contentType: headers["content-type"], contentEncoding: headers["content-encoding"],
-            onServed: value => { served = value; } }), response);
-        } else await pipeline(upstream, response);
-      } finally {
-        try { onServed?.(served); } catch { /* Recording never affects the response. */ }
-      }
-    })().catch(() => {
-      if (!response.headersSent) response.writeHead(502).end("Provider request failed");
-      else response.destroy();
-    }).finally(() => controllers.delete(controller));
-  });
-  try {
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => { server.off("error", reject); resolve(); });
-    });
-  } catch (error) { agent.destroy(); throw error; }
-  const address = server.address();
-  if (!address || typeof address === "string") {
-    server.close();
-    agent.destroy();
-    throw new Error("Could not bind OpenCode provider proxy");
-  }
-  return {
-    baseURL: `http://127.0.0.1:${address.port}/v1`,
-    token,
-    close: async () => {
-      for (const controller of controllers) controller.abort();
-      agent.destroy();
-      await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); });
-    },
-  };
-}
-
 async function startRuntime(input: {
   options: OpenCodeServerDriverOptions;
   root: string;
+  dataHome?: string;
   cwd: string;
   trace: ProviderTraceFileSink | null;
   onRejectedCall?: OpenCodeMcpBridgeOptions["onRejectedCall"];
@@ -2667,13 +2595,16 @@ async function startRuntime(input: {
   const username = "paperclip";
   const authHeader = `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
   const configHome = join(input.root, "config");
-  const dataHome = join(input.root, "data");
+  const dataHome = input.dataHome ?? join(input.root, "data");
   const cacheHome = join(input.root, "cache");
   await Promise.all([
     mkdir(join(configHome, "opencode"), { recursive: true, mode: 0o700 }),
     mkdir(dataHome, { recursive: true, mode: 0o700 }),
     mkdir(cacheHome, { recursive: true, mode: 0o700 }),
   ]);
+  // Without this, OpenCode installs its plugin package with npm inside
+  // `opencode serve` at startup, which can fill the sandbox's memory.
+  await markOpenCodeConfigDependenciesInstalled(join(configHome, "opencode"));
   // HOME contains a read-only skill snapshot, whose destination must be fresh.
   // Keep OpenCode's XDG data stable for provider-session recovery while giving
   // every launch (including retries and recovery) a new isolated HOME.
@@ -2704,6 +2635,13 @@ async function startRuntime(input: {
   const identityValues = identityKey ? [identityKey, JSON.stringify(identityKey).slice(1, -1),
     ...identityKey.split(/\r?\n/).filter(line => line && !line.startsWith("-----"))] : [];
   const providerEnvironment = input.options.environment ?? process.env;
+  const [modelProvider, ...modelIdParts] = input.options.model.split("/");
+  const providerModelId = modelIdParts.join("/");
+  const providerRoute = resolveOpenCodeProviderRoute(
+    modelProvider,
+    input.options.environment,
+    providerEnvironment,
+  );
   const sensitiveValues = [
     ...identityValues,
     ...Object.entries(taskEnvironment).flatMap(([key, value]) =>
@@ -2714,6 +2652,8 @@ async function startRuntime(input: {
     providerEnvironment.OPENROUTER_API_KEY,
     providerEnvironment.PAPERCLIP_AI_PROVIDER_KEY,
     providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN,
+    providerRoute?.key,
+    ...OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS.map(key => input.options.environment?.[key]),
   ].filter((value): value is string => Boolean(value));
   input.trace?.addSensitiveValues(sensitiveValues);
   // Configured secrets must never reach OpenCode's captured tool output, its
@@ -2723,7 +2663,6 @@ async function startRuntime(input: {
     directory: join(isolatedHome, ".paperclip-output-custody"),
     // Shared by every session of this runtime so the wrapper is written once.
     binDirectory: join(resolve(input.options.runtimeDirectory), "output-custody"),
-    configDirectory: join(configHome, "opencode"),
     environment: sanitizedEnvironment(input.options.environment, {}),
     secrets: configuredSecretEnvironment(input.options.environment),
   }).catch(async error => {
@@ -2742,20 +2681,8 @@ async function startRuntime(input: {
     externalDirectories[`${root}/**`] = "allow";
   }
   if (instructionRoot) externalDirectories[`${instructionRoot}/**`] = "allow";
-  const [modelProvider, ...modelIdParts] = input.options.model.split("/");
-  const providerModelId = modelIdParts.join("/");
-  const providerRoute = modelProvider === "openrouter"
-    ? providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL
-      ? {
-          baseUrl: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL,
-          key: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN ?? "",
-        }
-      : { baseUrl: "https://openrouter.ai/api/v1", key: providerEnvironment.OPENROUTER_API_KEY ?? "" }
-    : modelProvider === "paperclip" && input.options.environment?.PAPERCLIP_AI_PROVIDER_URL
-      ? { baseUrl: input.options.environment.PAPERCLIP_AI_PROVIDER_URL, key: input.options.environment.PAPERCLIP_AI_PROVIDER_KEY ?? "" }
-      : null;
   const providerProxy = providerRoute
-    ? await startOpenCodeProviderProxy(providerRoute.baseUrl, providerRoute.key, providerModelId, providerEnvironment, input.onUpstreamServed, outputCustody?.values ?? []).catch(async error => {
+    ? await startOpenCodeProviderProxy(providerRoute, providerModelId, providerEnvironment, input.onUpstreamServed, outputCustody?.values ?? []).catch(async error => {
         await bridge.close().catch(() => {});
         await removeIsolatedHome(isolatedHome).catch(() => {});
         throw error;
@@ -2805,8 +2732,10 @@ async function startRuntime(input: {
         [modelProvider!]: {
           ...(modelProvider === "openrouter" ? { options: { headers: OPENROUTER_ATTRIBUTION_HEADERS } } : {}),
           ...(providerProxy ? {
-            npm: "@ai-sdk/openai-compatible",
-            name: modelProvider === "openrouter" ? "OpenRouter" : "Paperclip connection",
+            ...(providerRoute?.overrideOpenAiCompatible ? {
+              npm: "@ai-sdk/openai-compatible",
+              name: providerRoute.overrideOpenAiCompatible.name,
+            } : {}),
             options: {
               ...(modelProvider === "openrouter" ? { headers: OPENROUTER_ATTRIBUTION_HEADERS } : {}),
               baseURL: providerProxy.baseURL,
@@ -2939,6 +2868,15 @@ async function startRuntime(input: {
             : child.pid,
         startedAt: new Date().toISOString(),
       });
+    // Record the cgroup's OOM kill count before OpenCode can do any work, so a
+    // later SIGKILL can be attributed to the kernel's memory limit or not.
+    const memoryKillPaths = input.options.memoryKillProbe;
+    const memoryKillProbe = child.pid && memoryKillPaths !== false
+      && (memoryKillPaths !== undefined || globalThis.process.platform === "linux")
+      ? startOpenCodeMemoryKillProbe(child.pid, memoryKillPaths)
+      : null;
+    // The probe samples memory while OpenCode runs and keeps the last sample.
+    if (memoryKillProbe) child.once("exit", () => memoryKillProbe.stop());
     const baseUrl = `http://127.0.0.1:${port}`;
     const health = await waitForHealth(
       baseUrl,
@@ -2966,6 +2904,8 @@ async function startRuntime(input: {
       version,
       permissionMode: input.options.permissionMode ?? "allow",
       process: child,
+      memoryKillProbe,
+      providerTraffic: providerProxy?.traffic ?? null,
       bridge,
       trace: input.trace,
       sensitiveValues,
@@ -3127,8 +3067,9 @@ async function api(
   runtime: OpenCodeRuntime,
   path: string,
   init: RequestInit = {},
+  timeoutMs = 20_000,
 ): Promise<unknown> {
-  const timeout = AbortSignal.timeout(20_000);
+  const timeout = AbortSignal.timeout(timeoutMs);
   const signal = init.signal
     ? AbortSignal.any([init.signal, timeout])
     : timeout;
@@ -3438,6 +3379,24 @@ export function opencodeRuntimeSessionDirectoryName(
   return safe;
 }
 
+async function prepareOpenCodeHarnessState(
+  harnessStateDirectory: string,
+  normalizedSessionId: string,
+  cwd: string,
+): Promise<{ root: string; dataHome: string }> {
+  const directory = await resolveHarnessStateDirectory(harnessStateDirectory);
+  const workspace = await realpath(cwd);
+  if (directory === workspace || isInside(directory, workspace) || isInside(workspace, directory)) {
+    throw new Error("Harness state directory must not overlap the OpenCode workspace");
+  }
+  const { root } = await prepareHarnessStateSessionRoot(
+    directory,
+    "opencode",
+    harnessStateSessionDirectoryName(normalizedSessionId),
+  );
+  return { root, dataHome: await ensurePrivateDirectory(join(root, "data"), root, "Harness state") };
+}
+
 function sessionRoot(
   runtimeDirectory: string,
   normalizedSessionId: string,
@@ -3528,7 +3487,7 @@ function redact(
   }
   return redacted
     .replace(
-      /(OPENROUTER_API_KEY|authorization|password|token|secret)\s*[:=]\s*[^\s,}\]]+/gi,
+      /([A-Z0-9_]*API_KEY|authorization|password|token|secret)\s*[:=]\s*[^\s,}\]]+/gi,
       "$1=[REDACTED]",
     )
     .slice(0, 8_192);
@@ -3559,7 +3518,7 @@ async function waitForExit(
 }
 
 /** Closed vocabulary for a lost OpenCode event stream. Never provider text. */
-export interface OpenCodeEventStreamFailure {
+export interface OpenCodeEventStreamFailure extends Partial<OpenCodeMemoryKillEvidence>, Partial<OpenCodeProviderTrafficEvidence> {
   kind: "server_exited" | "connection_failed" | "http_error" | "stream_closed" | "stream_error";
   exitCode?: number;
   signal?: string;
@@ -3585,6 +3544,8 @@ function connectionErrorCode(error: unknown): string | undefined {
 async function openCodeEventStreamFailure(
   error: unknown,
   process: ChildProcess,
+  memoryKillProbe: OpenCodeMemoryKillProbe | null = null,
+  providerTraffic: OpenCodeProviderTrafficMeter | null = null,
 ): Promise<OpenCodeEventStreamFailure> {
   const connectionError = connectionErrorCode(error);
   // A refused or reset connection usually means `opencode serve` has died.
@@ -3596,6 +3557,10 @@ async function openCodeEventStreamFailure(
       ...(process.exitCode !== null ? { exitCode: process.exitCode } : {}),
       ...(process.signalCode !== null && process.signalCode in osConstants.signals ? { signal: process.signalCode } : {}),
       ...(connectionError ? { connectionError } : {}),
+      // Only a signal death can be a kernel OOM kill; say whether it was one.
+      ...(process.signalCode !== null ? memoryKillProbe?.evidence() ?? {} : {}),
+      // Model traffic through Runner's proxy, to tell a huge response or a request loop from OpenCode-side growth.
+      ...(process.signalCode !== null ? providerTraffic?.evidence() ?? {} : {}),
     };
   }
   const httpStatus = record(error).httpStatus;
@@ -3606,7 +3571,7 @@ async function openCodeEventStreamFailure(
   return { kind: "stream_error" };
 }
 
-export const openCodeServerDriverInternals = { parseSse, openCodeEventStreamFailure };
+export const openCodeServerDriverInternals = { parseSse, openCodeEventStreamFailure, startOpenCodeProviderProxy };
 
 class AsyncQueue<T> implements AsyncIterable<T> {
   #items: T[] = [];

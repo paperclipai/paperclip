@@ -37,6 +37,7 @@ import { accessApi } from "@/api/access";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
 import { installStateFrom, type InstallState } from "@/lib/tool-installs";
 import { useAuthorizationWindow } from "@/hooks/useAuthorizationWindow";
+import { useDedicatedAccountSharing } from "@/hooks/useDedicatedIdentityAgents";
 import { useGoogleWorkspaceServiceGate } from "@/features/connections/GoogleWorkspaceServices";
 import { connectionRemovalToast } from "@/features/connections/googleAccessRemoval";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -329,6 +330,8 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const access = permissionDraft?.access ?? savedAccess;
   const managesRemoteMcpAccess = isRemoteMcpConnectorMethod(connection?.config?.sourceTemplateKey, connection?.config?.connectionMethodKey);
   const agents = agentsQuery.data ?? [];
+  const dedicatedSharing = useDedicatedAccountSharing(connectionId, agentsQuery.data, grantsQuery.data?.dedicatedAgentIds,
+    (error) => pushToast({ title: "Couldn't share this account", body: describeError(error).body, tone: "error" }));
   const disconnectRemote = useMutation({
     mutationFn: () => toolsApi.archiveConnection(connectionId),
     onSuccess: (removed) => {
@@ -691,6 +694,9 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                 dedicatedAgent={managedIdentityGrant?.kind === "agent"
                   ? agents.find((agent) => agent.id === managedIdentityGrant.subjectAgentId) ?? null
                   : null}
+                sharedWithAgents={dedicatedSharing.identityAgents}
+                shareAgents={managedIdentityGrant?.kind === "agent" ? { agents: dedicatedSharing.shareableAgents, pending: dedicatedSharing.pending,
+                  onSave: (agentIds) => dedicatedSharing.share(managedIdentityGrant.id, agentIds) } : undefined}
                 grantsQuery={grantsQuery.data}
                 loading={grantsPending}
                 error={grantsView.kind === "error"}

@@ -147,14 +147,28 @@ recipient for a later draft must not change the response already starting.
 Runtime discovery must not replace the turn with a generic spinner or a
 "run started" receipt. Queued and running headers use the same spacing.
 
-A queued turn shows the same `Working` header and shimmering `Thinking` activity
-as a running turn, starting at message submission. Keep specific server holds,
-such as `Waiting for maintenance`, agent setup, or another open task of the same
-routine, visible during admission. Admission normally starts a run within seconds,
+A queued turn shows the same `Working` header as a running turn, with a
+shimmering `Getting ready` activity line, starting at message submission. Keep
+specific server holds, such as `Waiting for maintenance`, agent setup, or another
+open task of the same routine, visible during admission. Admission normally starts a run within seconds,
 so this startup feedback lasts at most 30 seconds: a turn still queued after that
 with no named hold says `Waiting to start`, without spinner or shimmer.
 A queued turn's hold is named once, in the turn header; the turn body adds no
 second line for it.
+Once the run is claimed and until its agent's turn starts, the
+current-activity slot names the run's startup stage. The claim continues
+`Getting ready` without a change, then the stage moves on to `Waking up`,
+`Preparing workspace`, `Restoring session`, `Connecting tools` or
+`Starting agent` (`Resuming session` when the provider resumed a saved
+session). The header keeps `Working`. A stage shimmers like `Thinking`, because
+work is in progress. Show a new stage only after it stays current for 300 ms, so
+a step too short to name never shows. Keep a shown stage for its reading time:
+50 ms per character, and at least 833 ms. When both times pass, show the
+latest stage; skip stages that came and went. When a task opens during startup,
+show its current stage at once: the stage can already be old, and `Thinking`
+would be wrong. The end of startup has no delay, but the last stage still stays
+for its reading time.
+`Thinking` begins when the agent's turn starts, and agent activity replaces it.
 A run that waits for one of its agent's concurrency slots is a hold too: show
 `Waiting for <agent> · N slots max · P of Q in line · Configure` (the shared
 `AgentQueueWait` component) with no spinner or elapsed timer, link Configure to the
@@ -762,9 +776,11 @@ Recents appears only when it contains entries, without an empty state.
 Task entries require the viewer's own participation under the Mine inbox rule,
 regardless of inbox archive state. Automated provenance, account ownership and
 read-only visits do not establish participation. A qualifying task's title and
-status stay current, but passive visits and background updates do not promote it
-above newer user activity. A first passive visit places a qualifying candidate
-below existing history. Readable subtasks remain contextual navigation under a
+status stay current, but clicking or passively visiting an existing entry and
+background updates do not promote it above newer user activity. A first passive
+visit seeds an unseen qualifying entry from its latest activity timestamp (or
+below existing history when unavailable) so newer items sort near the top
+without re-sorting on click. Readable subtasks remain contextual navigation under a
 qualifying parent.
 
 ### Reuse collection behavior as well as appearance

@@ -5,12 +5,15 @@ import { AgentAvatar } from "../AgentAvatar";
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type ChangeEvent,
   type ClipboardEvent as ReactClipboardEvent,
   type ReactNode,
 } from "react";
+import { useVisibleWelcomeEntry } from "@/lib/onboarding-chat";
+import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "./composer-surface";
 import { useComposerStop } from "@/hooks/useComposerStop";
@@ -63,7 +66,7 @@ import {
   type MarkdownEditorRef,
 } from "@/components/MarkdownEditor";
 import { nextWorkMode } from "@/lib/work-mode-meta";
-import { trackRecentAssignee, trackRecentAssigneeUser } from "@/lib/recent-assignees";
+import { trackRecentAssigneeSelection } from "@/lib/recent-assignees";
 import {
   InlineEntitySelector,
   type InlineEntityOption,
@@ -180,6 +183,7 @@ interface TaskChatComposerProps {
   onCancelQueuedEdit?: () => void;
   pause?: TaskComposerPause | null;
   takeover?: TaskChatComposerTakeover | null;
+  onWelcomeChoicesRevealed?: () => void;
   pendingTakeover?: {
     count: number;
     label?: string;
@@ -367,6 +371,7 @@ export function TaskChatComposer({
   onCancelQueuedEdit,
   pause = null,
   takeover = null,
+  onWelcomeChoicesRevealed,
   pendingTakeover = null,
   runnerGoalCapability = null,
   onRunnerGoalCommand,
@@ -658,11 +663,6 @@ export function TaskChatComposer({
   };
 
   function updatePendingAssignee(value: string | null) {
-    if (!creation && value && companyId) {
-      const selection = parseAssigneeValue(value);
-      if (selection?.assigneeAgentId) trackRecentAssignee(selection.assigneeAgentId, companyId);
-      if (selection?.assigneeUserId) trackRecentAssigneeUser(selection.assigneeUserId, companyId);
-    }
     setPendingAssignee(value);
     onPendingAssigneeChange?.(value);
   }
@@ -861,6 +861,13 @@ export function TaskChatComposer({
   const uploadPending = attachments.some((item) => item.status === "uploading");
   const uploadFailed = attachments.some((item) => item.status === "error");
   const takeoverVisible = Boolean(takeover && !pause);
+  const { element: takeoverElement, playing: revealChoices } = useVisibleWelcomeEntry<HTMLElement>(
+    Boolean(onWelcomeChoicesRevealed), takeoverVisible,
+  );
+  const reducedMotion = usePrefersReducedMotion();
+  useLayoutEffect(() => {
+    if (revealChoices && reducedMotion) onWelcomeChoicesRevealed?.();
+  }, [revealChoices, reducedMotion, onWelcomeChoicesRevealed]);
   const previousTakeoverVisibleRef = useRef(takeoverVisible);
   useEffect(() => {
     if (previousTakeoverVisibleRef.current && !takeoverVisible && !queuedEdit) {
@@ -1306,12 +1313,22 @@ export function TaskChatComposer({
       />
       {takeoverVisible && takeover ? (
         <section
+          data-testid="task-chat-composer-takeover"
           className={cn(
             "relative rounded-xl border border-border bg-card p-(--sz-18px) shadow-sm",
-            mobile ? "overflow-visible" : "max-h-(--tc-interaction-card-max-h) overflow-y-auto scrollbar-auto-hide",
+            onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
+            "overflow-y-auto scrollbar-auto-hide",
+            mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h)",
           )}
+          ref={takeoverElement}
+          inert={Boolean(onWelcomeChoicesRevealed) && !revealChoices}
+          data-onboarding-choices-animation={onWelcomeChoicesRevealed ? "true" : undefined}
+          onAnimationEnd={event => {
+            if (revealChoices && event.target === event.currentTarget && document.visibilityState === "visible") {
+              onWelcomeChoicesRevealed?.();
+            }
+          }}
           aria-label={takeover.label}
-          data-testid="task-chat-composer-takeover"
         >
           <div
             className={cn(
@@ -1644,7 +1661,10 @@ export function TaskChatComposer({
                 noneLabel="No assignee"
                 searchPlaceholder="Search assignees…"
                 emptyMessage="No matches."
-                onChange={updatePendingAssignee}
+                onChange={(value) => {
+                  if (value && companyId) trackRecentAssigneeSelection(value, companyId);
+                  updatePendingAssignee(value);
+                }}
                 disabled={disabled}
                 triggerTestId="task-chat-composer-assignee"
                 className="h-8 gap-1.5 border-0 bg-transparent px-2.5 text-xs shadow-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-0"

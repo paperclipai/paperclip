@@ -485,7 +485,8 @@ describe("release candidate admission", () => {
     const producer = run(file, { status: "completed", conclusion: "success", ...change });
     const admission = file === "cloud-migrator-artifacts.yml" ? migratorAdmissionJob : sourceAdmissionJob;
     const f = { runs: { [file]: [producer] }, jobs: { [producer.id]: [job(producer, admission, "success"), job(producer, sourceVerificationJob)] },
-      current: {}, writes: [], calls: [], requested: new Set(), file, sha, admissionJob: admission };
+      current: {}, writes: [], calls: [], waits: [], requested: new Set(), file, sha, admissionJob: admission };
+    f.sleep = async ms => f.waits.push(ms);
     f.api = async path => {
       f.calls.push(path);
       const url = new URL(`https://api.github.com${path}`);
@@ -557,9 +558,47 @@ describe("release candidate admission", () => {
       f.total = total;
       await assert.rejects(releaseAdmitted(sha, f), /Incomplete/);
       assert.deepEqual(f.writes, []);
+      assert.deepEqual(f.waits, total === 1 ? [1_000, 2_000] : []);
+      assert.equal(f.calls.filter(path => path.includes("/runs?")).length, total === 1 ? 3 : 1);
     }
     await assert.rejects(releaseAdmitted(sha, { api: async () => { throw new Error("API unavailable"); } }), /unavailable/);
     await assert.rejects(releaseAdmitted("master", { api: () => assert.fail() }), /full source SHA/);
+  });
+
+  test("admission rereads inconsistent listings before selecting a current consumer", async () => {
+    for (const file of ["docker.yml", "release.yml"]) {
+      for (const total of [0, 2]) {
+        for (const changedAttempt of [false, true]) {
+          const f = fixture();
+          const active = run(file);
+          f.runs[file] = [active];
+          if (changedAttempt) f.current[active.id] = { ...active, run_attempt: 2 };
+          const api = f.api;
+          let reads = 0;
+          f.api = async path => {
+            const result = await api(path);
+            if (path.includes(`/workflows/${ids[file]}/runs?`) && ++reads < 3) return { ...result, total_count: total };
+            return result;
+          };
+          assert.equal(await releaseAdmitted(sha, f), !changedAttempt);
+          assert.equal(reads, 3);
+          assert.deepEqual(f.waits, [1_000, 2_000]);
+          assert.equal(f.calls.filter(path => path.endsWith(`/runs/${active.id}`)).length, 1);
+          assert.deepEqual(f.writes, []);
+        }
+      }
+    }
+  });
+
+  test("an inconsistent listing never admits its returned consumer", async () => {
+    const f = fixture();
+    const active = run("docker.yml");
+    f.runs["docker.yml"] = [active];
+    f.total = 2;
+    await assert.rejects(releaseAdmitted(sha, f), /Incomplete release workflow listing for docker\.yml \(1 returned, 2 expected\)/);
+    assert.deepEqual(f.waits, [1_000, 2_000]);
+    assert.equal(f.calls.filter(path => path.endsWith(`/runs/${active.id}`)).length, 0);
+    assert.deepEqual(f.writes, []);
   });
 
   test("a selected consumer restarts only a strictly deferred producer, once", async () => {

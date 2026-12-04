@@ -1,12 +1,50 @@
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
+import WebSocket from "ws";
 import type { RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
 import { runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessLaunchSpec } from "../../vendor/paperclip-runner/index.js";
 import { createPluginRunnerTaskOwner } from "./plugin-runner-task.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 
+const sockets = vi.hoisted(() => ({ create: null as (() => unknown) | null }));
+vi.mock("ws", async importOriginal => {
+  const actual = await importOriginal<typeof import("ws")>();
+  const ActualWebSocket = actual.default;
+  return {
+    ...actual,
+    default: Object.assign(
+      function MockableWebSocket(this: unknown, ...args: ConstructorParameters<typeof ActualWebSocket>) {
+        if (sockets.create) return sockets.create();
+        return new ActualWebSocket(...args);
+      },
+      {
+        CONNECTING: ActualWebSocket.CONNECTING,
+        OPEN: ActualWebSocket.OPEN,
+        CLOSING: ActualWebSocket.CLOSING,
+        CLOSED: ActualWebSocket.CLOSED,
+      },
+    ),
+  };
+});
 const ingress = vi.hoisted(() => ({ connect: vi.fn() }));
 vi.mock("../../realtime/runner-prp-outbound.js", () => ({ connectRunnerPrpIngress: ingress.connect }));
+
+class FakeSocket extends EventEmitter {
+  readyState: number = WebSocket.CONNECTING;
+  send = vi.fn();
+  ping = vi.fn();
+  terminate = vi.fn(() => {
+    if (this.readyState === WebSocket.CLOSED) return;
+    this.readyState = WebSocket.CLOSED;
+    this.emit("close", 1006, Buffer.alloc(0));
+  });
+  close = vi.fn((code?: number) => {
+    if (this.readyState === WebSocket.CLOSED) return;
+    this.readyState = WebSocket.CLOSED;
+    this.emit("close", code ?? 1000, Buffer.alloc(0));
+  });
+}
 
 function launchSpec(): RunnerProcessLaunchSpec {
   return { command: "unused", args: [], cwd: "/unused", environment: {}, nativeRunner: {
@@ -25,7 +63,9 @@ const requirements: RunnerProviderLaunchRequirements = {
   includeCollaborationModeInstructions: false,
 };
 function launchRequirements(harness: string): RunnerProviderLaunchRequirements {
-  return harness === "claude" ? { ...requirements, provider: "acpx", settings: { acpxAgent: "claude" } } : requirements;
+  return harness === "claude" || harness === "antigravity"
+    ? { ...requirements, provider: "acpx", settings: { acpxAgent: harness } }
+    : requirements;
 }
 async function prepare(owner: ReturnType<typeof createPluginRunnerTaskOwner>, current = requirements) {
   await owner.driver.prepareLaunch!(current);
@@ -59,21 +99,16 @@ describe("plugin native Runner ownership", () => {
 
   it("publishes current trusted recovery authority through warm owner rebind", () => {
     const { task } = provider();
-    const input = { taskId: "task", task, projectIds: [], harness: "codex", authorityRunId: "first-owner", codexSourceRecoveryVersion: 1 as const, adoptIdentity: requirements.identity };
+    const input = { taskId: "task", task, projectIds: [], harness: "codex", authorityRunId: "first-owner", adoptIdentity: requirements.identity };
     const owner = createPluginRunnerTaskOwner(input);
     expect(owner.driver.authorityRunId).toBe("first-owner");
-    expect(owner.driver.codexSourceRecoveryVersion).toBe(1);
-    owner.rebind({ ...input, authorityRunId: "next-owner", codexSourceRecoveryVersion: undefined });
+    owner.rebind({ ...input, authorityRunId: "next-owner" });
     expect(owner.driver.authorityRunId).toBe("next-owner");
-    expect(owner.driver.codexSourceRecoveryVersion).toBeUndefined();
   });
-  it.each(["capability", "source", "identity", "account", "provider", "adoption"])("refuses an unqualified predecessor preparation: %s", async mode => {
+  it.each(["codex", "claude"])("refuses to prepare a predecessor's %s launch", async harness => {
     const { task } = provider();
-    const owner = createPluginRunnerTaskOwner({ taskId: "task", task, projectIds: [], harness: mode === "provider" ? "claude" : "codex",
-      authorityRunId: "next", codexSourceRecoveryVersion: mode === "capability" ? undefined : 1,
-      resumeFrom: mode === "source" ? undefined : "source-task", priorIdentity: mode === "identity" ? undefined : requirements.identity,
-      accountIdentity: mode === "account" ? undefined : "selected-account", ...(mode === "adoption" ? { adoptIdentity: requirements.identity } : {}),
-    });
+    const owner = createPluginRunnerTaskOwner({ taskId: "task", task, projectIds: [], harness, authorityRunId: "next",
+      resumeFrom: "source-task", priorIdentity: requirements.identity, accountIdentity: "selected-account" });
     await expect(prepare(owner)).rejects.toThrow("source reconciliation unavailable");
     expect(task).not.toHaveBeenCalled();
   });
@@ -88,7 +123,7 @@ describe("plugin native Runner ownership", () => {
       expect(task.mock.calls.map(([operation]) => operation.kind)).toEqual(["check_project_auth"]);
     } finally { context.finish(); }
   });
-  it.each(["same-run", "suspended-predecessor"])("keeps ordinary %s preparation independent of predecessor capability", async mode => {
+  it.each(["same-run", "suspended-predecessor"])("keeps ordinary %s preparation", async mode => {
     const { task } = provider();
     const identity = mode === "same-run" ? requirements.identity : { ...requirements.identity, runId: "next" };
     const owner = createPluginRunnerTaskOwner({ taskId: "task", task, projectIds: [], harness: "codex", projectAuthCheckVersion: 1,
@@ -108,28 +143,6 @@ describe("plugin native Runner ownership", () => {
       await vi.waitFor(() => expect(task.mock.calls.some(([op]) => op.kind === "submit")).toBe(true));
       await prepare(owner);
       expect(task.mock.calls.map(([op]) => op).filter(op => op.kind === "prepare").at(-1)).toMatchObject({ resumeFrom: "source-task" });
-    } finally { await registration.release("detach"); }
-  });
-  it("prepares and submits exact A, then prepares B without copying or reconciling A again", async () => {
-    const { task } = provider();
-    const owner = createPluginRunnerTaskOwner({ taskId: "task", task, projectIds: [], harness: "codex", projectAuthCheckVersion: 1, pollMs: 1,
-      authorityRunId: "next", codexSourceRecoveryVersion: 1, resumeFrom: "source-task", priorIdentity: requirements.identity,
-      accountIdentity: "selected-account" });
-    await expect(prepare(owner, { ...requirements, identity: { ...requirements.identity, runId: "foreign" } })).rejects.toThrow("source reconciliation unavailable");
-    await prepare(owner);
-    const registration = await owner.registration({} as never, "run");
-    try {
-      owner.launcher(launchSpec());
-      await vi.waitFor(() => expect(task.mock.calls.some(([op]) => op.kind === "submit")).toBe(true));
-      const initial = task.mock.calls.map(([op]) => op).filter(op => ["prepare", "submit"].includes(op.kind));
-      expect(initial).toEqual([expect.objectContaining({ kind: "prepare", resumeFrom: "source-task", requirements: expect.objectContaining({ identity: requirements.identity }) }),
-        expect.objectContaining({ kind: "submit", resumeFrom: "source-task", runner: expect.objectContaining({ runId: "run", turnId: "turn", itemId: "item" }) })]);
-      await prepare(owner);
-      expect(task.mock.calls.map(([op]) => op).filter(op => op.kind === "prepare").at(-1)).toMatchObject({ resumeFrom: "source-task" });
-      await prepare(owner, { ...requirements, identity: { ...requirements.identity, runId: "next", turnId: "next-turn", itemId: "next-item" } });
-      const attached = task.mock.calls.map(([op]) => op).filter(op => op.kind === "prepare").at(-1);
-      expect(attached).toMatchObject({ priorIdentity: requirements.identity, requirements: { identity: { runId: "next" } } });
-      expect(attached).not.toHaveProperty("recoveryPurpose"); expect(attached).not.toHaveProperty("resumeFrom");
     } finally { await registration.release("detach"); }
   });
   it.each(["finish", "rebind"])("does not send startup Stop after the context %s", mode => {
@@ -334,7 +347,7 @@ describe("plugin native Runner ownership", () => {
           provider: mode === "wrong-provider" ? "anthropic" : op.provider } : perform(op));
     const owner = createPluginRunnerTaskOwner({ taskId: "task", task, projectIds: [], harness: "codex",
       projectAuthCheckVersion: mode === "unsupported" ? undefined : 1,
-      credentialIdentity: "revision", accountIdentity: "account", credential: { type: "codex-auth-json", authJson: '{"OPENAI_API_KEY":"never-transfer"}' } });
+      credentialIdentity: "revision", accountIdentity: "account", credential: { type: "auth-file", provider: "codex", content: '{"OPENAI_API_KEY":"never-transfer"}' } });
     await expect(prepare(owner)).rejects.toThrow(mode === "unsupported" ? "validation unavailable" : "conflicts");
     expect(() => owner.launcher(launchSpec())).toThrow("requires preparation");
     expect(JSON.stringify(task.mock.calls)).not.toContain("never-transfer");
@@ -349,7 +362,7 @@ describe("plugin native Runner ownership", () => {
   it("collects refreshed credentials after process termination and before releasing task grants", async () => {
     const { task } = provider();
     const perform = task.getMockImplementation()!;
-    const credential = { type: "codex-auth-json" as const, authJson: '{"OPENAI_API_KEY":"fixture-key"}' };
+    const credential = { type: "auth-file" as const, provider: "codex" as const, content: '{"OPENAI_API_KEY":"fixture-key"}' };
     let copied = false;
     task.mockImplementation(async operation => {
       if (operation.kind === "credentials") {
@@ -373,7 +386,7 @@ describe("plugin native Runner ownership", () => {
   it("retains grants when the credential handoff fails", async () => {
     const { task } = provider();
     const perform = task.getMockImplementation()!;
-    task.mockImplementation(async op => op.kind === "credentials" ? { kind: "credentials", taskId: "task", credential: { type: "codex-auth-json", authJson: "{}" } } : perform(op));
+    task.mockImplementation(async op => op.kind === "credentials" ? { kind: "credentials", taskId: "task", credential: { type: "auth-file", provider: "codex", content: "{}" } } : perform(op));
     ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
     const owner = createPluginRunnerTaskOwner({ taskId: "task", projectAuthCheckVersion: 1, task, projectIds: [], harness: "codex", accountIdentity: "account", pollMs: 1,
       onCredentials: async () => { throw new Error("credential handoff failed"); } });
@@ -385,10 +398,10 @@ describe("plugin native Runner ownership", () => {
     expect(task.mock.calls.some(([op]) => op.kind === "complete")).toBe(false);
   });
 
-  it.each([false, true])("records retained sessions after status failures (retry exhausted: %s)", async exhausted => {
+  it.each([false, true])("records retained sessions after startup status failures (retry exhausted: %s)", async exhausted => {
     const { task } = provider();
     const perform = task.getMockImplementation()!;
-    let failStatus = false;
+    let failStatus = true;
     let clock = Date.now();
     const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
     task.mockImplementation(async operation => {
@@ -409,11 +422,15 @@ describe("plugin native Runner ownership", () => {
     const handle = owner.launcher(launchSpec());
     const completed = vi.fn(); void handle.completion.then(completed);
     try {
-      registration.activate(); await registration.ready();
+      registration.activate();
+      if (exhausted) {
+        await expect(registration.ready()).rejects.toThrow("status unavailable");
+        await expect(registration.failure).rejects.toThrow("reconcile the saved task");
+      } else {
+        await registration.ready();
+        expect(failStatus).toBe(false);
+      }
       expect(handle.restart).toBeNull();
-      failStatus = true;
-      if (exhausted) await expect(registration.failure).rejects.toThrow("reconcile the saved task");
-      else await vi.waitFor(() => expect(failStatus).toBe(false));
       expect(completed).not.toHaveBeenCalled();
       await registration.release(); await registration.checkpoint("settled");
       await expect(handle.completion).resolves.toMatchObject({ code: 1 });
@@ -421,6 +438,196 @@ describe("plugin native Runner ownership", () => {
       expect(task.mock.calls.filter(([op]) => op.kind === "submit")).toHaveLength(1);
       expect(task.mock.calls.filter(([op]) => op.kind === "complete")).toHaveLength(1);
     } finally { now.mockRestore(); handle.child.kill(); }
+  });
+
+  it("does not poll Launcher status or fail an active per-turn task during a mid-turn status outage", async () => {
+    const { task } = provider();
+    const perform = task.getMockImplementation()!;
+    let failStatus = false;
+    let naturalExit = false;
+    let clock = Date.now();
+    const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    task.mockImplementation(async operation => {
+      if (operation.kind === "status") {
+        if (failStatus) {
+          clock += 16_000;
+          throw new Error("status connection lost during Launcher rollout");
+        }
+        if (naturalExit) {
+          return { kind: "status", taskId: "task", phase: "completed", exitCode: 0, executionStopped: true, sessionStateAvailable: true };
+        }
+      }
+      return perform(operation);
+    });
+    const quiesce = vi.fn();
+    const close = vi.fn(async () => {});
+    ingress.connect.mockReset().mockReturnValue({ ready: Promise.resolve(), failure: new Promise<never>(() => {}), quiesce, close });
+    const checkpoint = vi.fn(async () => {});
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectAuthCheckVersion: 1,
+      task,
+      projectIds: [],
+      harness: "antigravity",
+      onSessionRetained: checkpoint,
+      pollMs: 1,
+    });
+    await prepare(owner, launchRequirements("antigravity"));
+    const registration = await owner.registration({} as never, "run");
+    let unexpectedFailure: unknown = null;
+    void registration.failure.catch(error => { unexpectedFailure = error; });
+    const handle = owner.launcher(launchSpec());
+    try {
+      registration.activate();
+      await registration.ready();
+      const statusCallsAtReady = task.mock.calls.filter(([op]) => op.kind === "status").length;
+      failStatus = true;
+      await new Promise(resolve => setTimeout(resolve, 15));
+      expect(unexpectedFailure).toBeNull();
+      expect(task.mock.calls.filter(([op]) => op.kind === "status")).toHaveLength(statusCallsAtReady);
+
+      // Launcher recovers before the per-turn Runner commits its close suspend and exits.
+      failStatus = false;
+      naturalExit = true;
+      registration.quiesce();
+      expect(quiesce).toHaveBeenCalledOnce();
+      await expect(handle.completion).resolves.toMatchObject({ code: 0 });
+      await registration.release();
+      await registration.checkpoint("settled");
+      expect(unexpectedFailure).toBeNull();
+      expect(checkpoint).toHaveBeenCalledOnce();
+      expect(task.mock.calls.filter(([op]) => op.kind === "complete")).toHaveLength(1);
+    } finally {
+      now.mockRestore();
+      handle.child.kill();
+    }
+  });
+
+  it("confirms process exit on the first post-auth PRP redial when the sandbox Runner crashed mid-turn without failing on transient status errors", async () => {
+    const actualOutbound = await vi.importActual<typeof import("../../realtime/runner-prp-outbound.js")>("../../realtime/runner-prp-outbound.js");
+    const { task } = provider();
+    const perform = task.getMockImplementation()!;
+    let mode: "running" | "transient-error" | "crashed" = "running";
+    task.mockImplementation(async operation => {
+      if (operation.kind === "status" && mode === "transient-error") {
+        throw new Error("Launcher restarting");
+      }
+      if (operation.kind === "status" && mode === "crashed") {
+        return { kind: "status", taskId: "task", phase: "failed", exitCode: 137, executionStopped: true, sessionStateAvailable: false };
+      }
+      return perform(operation);
+    });
+    const createdSockets: FakeSocket[] = [];
+    sockets.create = () => {
+      const socket = new FakeSocket();
+      createdSockets.push(socket);
+      queueMicrotask(() => {
+        if (socket.readyState !== WebSocket.CONNECTING) return;
+        socket.readyState = WebSocket.OPEN;
+        socket.emit("open");
+      });
+      return socket;
+    };
+    let allowAuth = true;
+    const authority = {
+      connectionLeaseFailure: null,
+      attachWireConnection: vi.fn(() => {
+        const authenticated = allowAuth;
+        return { isAuthenticated: () => authenticated };
+      }),
+    };
+    const observedStates: string[] = [];
+    ingress.connect.mockReset().mockImplementation((options: any) =>
+      actualOutbound.connectRunnerPrpIngress({
+        ...options,
+        onStateChange: (state, detail) => {
+          observedStates.push(state);
+          options.onStateChange?.(state, detail);
+        },
+      }));
+    const owner = createPluginRunnerTaskOwner({ taskId: "task", projectAuthCheckVersion: 1, task, projectIds: [], harness: "antigravity", pollMs: 1 });
+    await prepare(owner, launchRequirements("antigravity"));
+    const registration = await owner.registration(authority as never, "run");
+    let unexpectedFailure: unknown = null;
+    void registration.failure.catch(error => { unexpectedFailure = error; });
+    try {
+      const handle = owner.launcher(launchSpec());
+      registration.activate();
+      await registration.ready();
+      expect(observedStates).toEqual(["connecting", "authenticated"]);
+      const statusCallsAtReady = task.mock.calls.filter(([op]) => op.kind === "status").length;
+      expect(statusCallsAtReady).toBe(1);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(task.mock.calls.filter(([op]) => op.kind === "status")).toHaveLength(statusCallsAtReady);
+      const completed = vi.fn();
+      void handle.completion.then(completed);
+
+      // First post-auth disconnect: connectRunnerPrpIngress resets attempt=0 and emits "connecting".
+      mode = "transient-error";
+      createdSockets[0]!.terminate();
+      await vi.waitFor(() => {
+        expect(observedStates).toEqual(["connecting", "authenticated", "connecting", "authenticated"]);
+        expect(task.mock.calls.filter(([op]) => op.kind === "status")).toHaveLength(statusCallsAtReady + 1);
+      });
+      expect(unexpectedFailure).toBeNull();
+      expect(completed).not.toHaveBeenCalled();
+
+      // Second post-auth disconnect: proxy accepts the WS upgrade while the crashed Runner never authenticates.
+      // Only "connecting" is emitted (never "reconnecting"); the probe must still detect exitCode 137 immediately.
+      mode = "crashed";
+      allowAuth = false;
+      createdSockets[1]!.terminate();
+      await expect(handle.completion).resolves.toMatchObject({ code: 137 });
+      expect(observedStates).toEqual(["connecting", "authenticated", "connecting", "authenticated", "connecting"]);
+      expect(unexpectedFailure).toBeNull();
+      await registration.release();
+      await registration.checkpoint("unsettled");
+    } finally {
+      sockets.create = null;
+      await registration.release().catch(() => undefined);
+    }
+  });
+  it("sends Stop only once when an aborted execution context is later checkpointed", async () => {
+    const context = new NativeExecutionContext({ binding: { companyId: "company", agentId: "agent", runId: "run" } } as never, 1_000);
+    const { task } = provider();
+    ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+    const owner = createPluginRunnerTaskOwner({ taskId: "task", projectAuthCheckVersion: 1, task, projectIds: [], harness: "codex", pollMs: 1, executionContext: context });
+    await prepare(owner);
+    const registration = await owner.registration({} as never, "run");
+    const handle = owner.launcher(launchSpec());
+    registration.activate();
+    await registration.ready();
+    context.abort(new Error("operator Stop"));
+    await registration.release();
+    await registration.checkpoint("unsettled");
+    await handle.completion;
+    expect(task.mock.calls.filter(([op]) => op.kind === "stop")).toHaveLength(1);
+    context.finish();
+  });
+  it("confirms natural exit on quiesce for an adopted Runner even when the ingress handle omits quiesce", async () => {
+    const { task } = provider();
+    const perform = task.getMockImplementation()!;
+    let naturalExit = false;
+    task.mockImplementation(async op => op.kind === "status" && naturalExit
+      ? { kind: "status", taskId: "task", phase: "completed", exitCode: 0, executionStopped: true, sessionStateAvailable: true }
+      : perform(op));
+    ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task", task, projectIds: [], harness: "antigravity", projectAuthCheckVersion: 1,
+      accountIdentity: "account", adoptIdentity: requirements.identity, pollMs: 1,
+    });
+    await owner.driver.prepareLaunch!(launchRequirements("antigravity"), { configurationId: "saved", requirementsDigest: `sha256:${"a".repeat(64)}`, provider: {} });
+    expect(await owner.driver.adoptExistingRunner!.isAlive()).toBe(true);
+    const registration = await owner.registration({} as never, "run");
+    registration.activate();
+    await registration.ready();
+    registration.quiesce();
+    naturalExit = true;
+    await vi.waitFor(async () => expect(await owner.driver.adoptExistingRunner!.isAlive()).toBe(false));
+    expect(task.mock.calls.some(([op]) => op.kind === "stop")).toBe(false);
+    await registration.release();
+    await registration.checkpoint("settled");
+    expect(task.mock.calls.filter(([op]) => op.kind === "stop")).toHaveLength(1);
   });
   it("exposes connection failure before activation and forwards late recovery exhaustion", async () => {
     const { task } = provider();

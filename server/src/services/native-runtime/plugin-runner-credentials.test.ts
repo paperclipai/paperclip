@@ -17,17 +17,17 @@ describe("plugin Runner selected credentials", () => {
     const directory = await home(auth);
     const transfer = await preparePluginRunnerCredentials({ provider: "codex", identity: "revision", accountIdentity: "account", home: directory, environment: {} });
     expect(transfer.accountIdentity).toBe("account");
-    expect(transfer.needsWriteback).toBe(true);
-    expect(transfer.credential).toEqual({ type: "codex-auth-json", authJson: JSON.stringify(auth) });
+    expect(transfer.writeback?.mode).toBe("live");
+    expect(transfer.credential).toEqual({ type: "auth-file", provider: "codex", content: JSON.stringify(auth) });
     const refreshed = { ...auth, tokens: { ...auth.tokens, refresh_token: "fixture-rotated" }, last_refresh: "2021-01-01T00:00:00Z" };
-    await transfer.onCredentials!({ type: "codex-auth-json", authJson: JSON.stringify(refreshed) });
+    await transfer.onCredentials!({ type: "auth-file", provider: "codex", content: JSON.stringify(refreshed) });
     expect(JSON.parse(await readFile(join(directory, "auth.json"), "utf8"))).toEqual(refreshed);
   });
   it("transfers a selected API key without requiring refresh authority", async () => {
     const directory = await home({ OPENAI_API_KEY: "fixture-key" });
     const transfer = await preparePluginRunnerCredentials({ provider: "codex", identity: "revision", accountIdentity: "account", home: directory, environment: {} });
-    expect(transfer.needsWriteback).toBe(false);
-    expect(transfer.credential).toEqual({ type: "codex-auth-json", authJson: JSON.stringify({ OPENAI_API_KEY: "fixture-key" }) });
+    expect(transfer.writeback).toBeUndefined();
+    expect(transfer.credential).toEqual({ type: "auth-file", provider: "codex", content: JSON.stringify({ OPENAI_API_KEY: "fixture-key" }) });
   });
   it("transfers only the selected Claude authentication variable", async () => {
     const transfer = await preparePluginRunnerCredentials({ provider: "claude", identity: "revision", environment: { CLAUDE_CODE_OAUTH_TOKEN: "fixture-oauth", HOME: "/controller/private", OTHER_SECRET: "fixture-unrelated" } });
@@ -61,7 +61,7 @@ describe("plugin Runner Google Antigravity credentials", () => {
         GOOGLE_GEMINI_BASE_URL: "https://router.example.test", GEMINI_HOME: "/controller/private/gemini", XAI_API_KEY: "fixture-xai",
         HOME: "/controller/private", OTHER_SECRET: "fixture-unrelated" } });
     expect(transfer).toEqual({ accountIdentity: "account", credential: { type: "provider-env", provider: "antigravity", environment: { GEMINI_API_KEY: "fixture-gemini" } } });
-    expect(transfer.needsWriteback).toBeUndefined();
+    expect(transfer.writeback).toBeUndefined();
     expect(transfer.onCredentials).toBeUndefined();
   });
   it.each([
@@ -72,9 +72,9 @@ describe("plugin Runner Google Antigravity credentials", () => {
     const directory = await googleHome(JSON.stringify({ ...JSON.parse(saved), access_token: "fixture-access", expiry: "2020-01-01T00:00:00Z", email: "alice@example.test" }));
     const transfer = await preparePluginRunnerCredentials({ provider: "antigravity", identity: "revision", accountIdentity: "account",
       home: directory, environment: blankManagedEnvironment });
-    expect(transfer).toEqual({ accountIdentity: "account", needsWriteback: true,
-      credential: { type: "provider-env", provider: "antigravity", environment: { PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: saved } } });
-    const delivered = transfer.credential!.type === "provider-env" ? transfer.credential!.environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET : "";
+    expect(transfer).toEqual({ accountIdentity: "account", writeback: { mode: "live", requiresGoogleGeneration: true },
+      credential: { type: "auth-file", provider: "antigravity", content: saved } });
+    const delivered = transfer.credential!.type === "auth-file" ? transfer.credential!.content : "";
     expect(delivered).not.toContain("fixture-access");
     expect(delivered).not.toContain("alice@example.test");
     expect(transfer.onCredentials).toBeUndefined();
@@ -84,7 +84,7 @@ describe("plugin Runner Google Antigravity credentials", () => {
     const transfer = await preparePluginRunnerCredentials({ provider: "antigravity", identity: "revision", home: directory,
       environment: { ...blankManagedEnvironment, GEMINI_API_KEY: "fixture-gemini" } });
     expect(transfer.credential).toEqual({ type: "provider-env", provider: "antigravity", environment: { GEMINI_API_KEY: "fixture-gemini" } });
-    expect(transfer.needsWriteback).toBeUndefined();
+    expect(transfer.writeback).toBeUndefined();
   });
   it.each([
     ["a sign-in supplied through the environment", { PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: "{\"refresh_token\":\"fixture-refresh\"}" }, "selected credential unavailable"],
@@ -123,12 +123,21 @@ describe("plugin Runner provider environment credentials", () => {
     ["grok", { XAI_API_KEY: "fixture-xai" }],
     ["copilot", { COPILOT_GITHUB_TOKEN: "fixture-copilot" }],
     ["opencode", { OPENROUTER_API_KEY: "fixture-openrouter" }],
+    ["opencode", { GEMINI_API_KEY: "fixture-gemini" }],
+    ["opencode", { GOOGLE_GENERATIVE_AI_API_KEY: "fixture-google-genai" }],
+    ["opencode", { GEMINI_API_KEY: "fixture-gemini", GOOGLE_GENERATIVE_AI_API_KEY: "fixture-gemini" }],
+    ["opencode", { OPENAI_API_KEY: "fixture-openai" }],
+    ["opencode", { ANTHROPIC_API_KEY: "fixture-anthropic" }],
+    ["opencode", { XAI_API_KEY: "fixture-xai" }],
+    ["opencode", { GROQ_API_KEY: "fixture-groq" }],
+    ["opencode", { OPENCODE_API_KEY: "fixture-opencode" }],
     ["opencode", { PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example.test/v1", PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
+    ["opencode", { PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1", PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture" }],
   ] as const)("transfers only the selected %s variables", async (provider, environment) => {
     const transfer = await preparePluginRunnerCredentials({ provider, identity: "revision", accountIdentity: "account",
       environment: { ...blanks, ...environment, OPENCODE_CONFIG_CONTENT: "{\"provider\":{}}" } });
     expect(transfer).toEqual({ accountIdentity: "account", credential: { type: "provider-env", provider, environment } });
-    expect(transfer.needsWriteback).toBeUndefined();
+    expect(transfer.writeback).toBeUndefined();
   });
   it("uses the credential revision as the account when no account identity is supplied", async () => {
     const transfer = await preparePluginRunnerCredentials({ provider: "copilot", identity: "revision", environment: { COPILOT_GITHUB_TOKEN: "fixture-copilot" } });
@@ -140,9 +149,20 @@ describe("plugin Runner provider environment credentials", () => {
     expect(transfer.githubBroker).toEqual({ url: "https://core.example.test", token: "runtime-capability" });
     expect(transfer.credential).toEqual({ type: "provider-env", provider: "grok", environment: { XAI_API_KEY: "fixture-xai" } });
   });
-  it("refuses a Grok subscription, which needs an auth file with refresh and writeback", async () => {
-    await expect(preparePluginRunnerCredentials({ provider: "grok", identity: "revision", home: "/controller/private/provider",
-      environment: blanks })).rejects.toThrow("Grok subscription login is not supported");
+  it("sends a Grok subscription as its saved sign-in file and requires the managed writeback", async () => {
+    const grokAuth = { "https://auth.x.ai::00000000-0000-4000-8000-000000000000": { key: "fixture-key", refresh_token: "fixture-refresh" } };
+    const directory = await home(grokAuth);
+    const transfer = await preparePluginRunnerCredentials({ provider: "grok", identity: "revision", accountIdentity: "account",
+      home: directory, environment: blanks });
+    expect(transfer).toEqual({ accountIdentity: "account", writeback: { mode: "live" },
+      credential: { type: "auth-file", provider: "grok", content: JSON.stringify(grokAuth) } });
+  });
+  it("refuses a Grok subscription without a usable sign-in file", async () => {
+    await expect(preparePluginRunnerCredentials({ provider: "grok", identity: "revision", environment: blanks }))
+      .rejects.toThrow("credential home unavailable");
+    const directory = await home({ "https://auth.x.ai::00000000-0000-4000-8000-000000000000": { key: "fixture-key" } });
+    await expect(preparePluginRunnerCredentials({ provider: "grok", identity: "revision", home: directory, environment: blanks }))
+      .rejects.toThrow("credential invalid");
   });
   it("refuses Grok provider routing that would redirect the key", async () => {
     await expect(preparePluginRunnerCredentials({ provider: "grok", identity: "revision",
@@ -154,11 +174,38 @@ describe("plugin Runner provider environment credentials", () => {
     ["opencode", { PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example.test/v1" }],
     ["opencode", { PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
     ["opencode", { OPENROUTER_API_KEY: "fixture-openrouter", PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example.test/v1", PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
+    ["opencode", { GEMINI_API_KEY: "fixture-gemini", OPENAI_API_KEY: "fixture-openai" }],
+    ["opencode", { PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1" }],
+    ["opencode", { PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture" }],
+    ["opencode", { OPENROUTER_API_KEY: "fixture-openrouter", PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1", PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture" }],
     ["opencode", { OPENROUTER_API_KEY: "fixture\0value" }],
   ] as const)("fails closed for an incomplete or ambiguous %s credential", async (provider, environment) => {
     const result = preparePluginRunnerCredentials({ provider, identity: "revision", environment: { ...blanks, ...environment } });
     await expect(result).rejects.toThrow("Plugin Runner selected credential unavailable");
     await result.catch((error: Error) => expect(error.message).not.toContain("fixture"));
+  });
+  it("transfers Cloud starter-trial OpenRouter proxy credentials for OpenCode even without a managed AI connection identity", async () => {
+    const transfer = await preparePluginRunnerCredentials({
+      provider: "opencode",
+      environment: {
+        ...blanks,
+        OPENROUTER_API_KEY: "",
+        PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1",
+        PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture_token",
+      },
+    });
+    expect(transfer).toEqual({
+      accountIdentity: "cloud-trial",
+      credential: {
+        type: "provider-env",
+        provider: "opencode",
+        environment: {
+          PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1",
+          PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture_token",
+        },
+      },
+    });
+    expect(transfer.writeback).toBeUndefined();
   });
 });
 

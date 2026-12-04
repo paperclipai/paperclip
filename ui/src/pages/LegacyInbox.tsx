@@ -14,6 +14,8 @@ import { ApiError } from "../api/client";
 import { dashboardApi } from "../api/dashboard";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { issuesApi } from "../api/issues";
+import { useIssueListPages } from "../hooks/useIssueListPages";
+import { TaskListPagination } from "../components/TaskListPagination";
 import { agentsApi } from "../api/agents";
 import { heartbeatsApi } from "../api/heartbeats";
 import { instanceSettingsApi } from "../api/instanceSettings";
@@ -862,23 +864,19 @@ export function Inbox() {
   const { data: issues, isLoading: isIssuesLoading, dataUpdatedAt: issuesUpdatedAt } = inboxIssuesQuery;
   const inboxIssuesView = useQueryView(inboxIssuesQuery);
   usePublishSharedQueryData(sharedInboxIssues, issues, issuesUpdatedAt);
+  const fetchMinePage = useCallback(async (offset: number, signal: AbortSignal) => await issuesApi.listCompact(selectedCompanyId!, {
+    touchedByUserId: "me", inboxArchivedByUserId: "me", status: INBOX_MINE_ISSUE_STATUS_FILTER,
+    includeRoutineExecutions: true, includeLiveDescendantSummary: true,
+    sortField: "updated", sortDir: "desc", limit: INBOX_ISSUE_LIST_LIMIT, offset,
+  }, { signal }) as Issue[], [selectedCompanyId]);
   const mineIssuesQuery = useQuery({
     queryKey: [...queryKeys.issues.listMineByMe(selectedCompanyId!), "compact", "with-routine-executions", "live-descendant-summary", INBOX_ISSUE_LIST_LIMIT] as const,
-    queryFn: () =>
-      issuesApi.listCompact(selectedCompanyId!, {
-        touchedByUserId: "me",
-        inboxArchivedByUserId: "me",
-        status: INBOX_MINE_ISSUE_STATUS_FILTER,
-        includeRoutineExecutions: true,
-        includeLiveDescendantSummary: true,
-        limit: INBOX_ISSUE_LIST_LIMIT,
-      }).then((rows) => rows as Issue[]),
+    queryFn: ({ signal }) => fetchMinePage(0, signal),
     enabled: !!selectedCompanyId,
     refetchOnWindowFocus: false,
     staleTime: INBOX_HOT_PATH_STALE_MS,
   });
   const {
-    data: mineIssuesRaw = [],
     isLoading: isMineIssuesLoading,
     dataUpdatedAt: mineIssuesUpdatedAt,
   } = mineIssuesQuery;
@@ -890,23 +888,25 @@ export function Inbox() {
     queryKey: mineIssuesQueryKey,
     enabled: !!selectedCompanyId,
   });
-  usePublishSharedQueryData(sharedMineIssues, mineIssuesRaw, mineIssuesUpdatedAt);
+  const minePages = useIssueListPages({ queryKey: mineIssuesQueryKey, query: mineIssuesQuery,
+    enabled: !!selectedCompanyId && tab === "mine", pageSize: INBOX_ISSUE_LIST_LIMIT,
+    fetchPage: fetchMinePage,
+  });
+  const { issues: mineIssuesRaw } = minePages;
+  usePublishSharedQueryData(sharedMineIssues, mineIssuesQuery.data, mineIssuesUpdatedAt);
+  const fetchTouchedPage = useCallback(async (offset: number, signal: AbortSignal) => await issuesApi.listCompact(selectedCompanyId!, {
+    touchedByUserId: "me", status: INBOX_MINE_ISSUE_STATUS_FILTER,
+    includeRoutineExecutions: true, includeLiveDescendantSummary: true,
+    sortField: "updated", sortDir: "desc", limit: INBOX_ISSUE_LIST_LIMIT, offset,
+  }, { signal }) as Issue[], [selectedCompanyId]);
   const touchedIssuesQuery = useQuery({
     queryKey: [...queryKeys.issues.listTouchedByMe(selectedCompanyId!), "compact", "with-routine-executions", "live-descendant-summary", INBOX_ISSUE_LIST_LIMIT] as const,
-    queryFn: () =>
-      issuesApi.listCompact(selectedCompanyId!, {
-        touchedByUserId: "me",
-        status: INBOX_MINE_ISSUE_STATUS_FILTER,
-        includeRoutineExecutions: true,
-        includeLiveDescendantSummary: true,
-        limit: INBOX_ISSUE_LIST_LIMIT,
-      }).then((rows) => rows as Issue[]),
+    queryFn: ({ signal }) => fetchTouchedPage(0, signal),
     enabled: !!selectedCompanyId,
     refetchOnWindowFocus: false,
     staleTime: INBOX_HOT_PATH_STALE_MS,
   });
   const {
-    data: touchedIssuesRaw = [],
     isLoading: isTouchedIssuesLoading,
     dataUpdatedAt: touchedIssuesUpdatedAt,
   } = touchedIssuesQuery;
@@ -918,7 +918,13 @@ export function Inbox() {
     queryKey: touchedIssuesQueryKey,
     enabled: !!selectedCompanyId,
   });
-  usePublishSharedQueryData(sharedTouchedIssues, touchedIssuesRaw, touchedIssuesUpdatedAt);
+  const touchedPages = useIssueListPages({ queryKey: touchedIssuesQueryKey, query: touchedIssuesQuery,
+    enabled: !!selectedCompanyId && tab !== "mine" && tab !== "blocked", pageSize: INBOX_ISSUE_LIST_LIMIT,
+    fetchPage: fetchTouchedPage,
+  });
+  const { issues: touchedIssuesRaw } = touchedPages;
+  const taskPages = tab === "mine" ? minePages : touchedPages;
+  usePublishSharedQueryData(sharedTouchedIssues, touchedIssuesQuery.data, touchedIssuesUpdatedAt);
 
   const heartbeatRunsQuery = useQuery({
     queryKey: [...queryKeys.heartbeats(selectedCompanyId!), "limit", INBOX_HEARTBEAT_RUN_LIMIT],
@@ -2318,6 +2324,8 @@ export function Inbox() {
         <div className="flex flex-wrap items-center justify-between gap-2">
         <Tabs value={tab} onValueChange={(value) => navigate(`/inbox/${value}`)}>
           <PageTabBar
+            value={tab}
+            onValueChange={(value) => navigate(`/inbox/${value}`)}
             items={[
               {
                 value: "mine",
@@ -2457,7 +2465,7 @@ export function Inbox() {
                 type="button"
                 variant="outline"
                 size="icon"
-                className={cn("hidden h-8 w-8 shrink-0 sm:inline-flex", nestingEnabled && "bg-accent")}
+                className={cn("inline-flex h-8 w-8 shrink-0", nestingEnabled && "bg-accent")}
                 onClick={toggleNesting}
                 title={nestingEnabled ? "Disable parent-child nesting" : "Enable parent-child nesting"}
               >
@@ -2726,7 +2734,8 @@ export function Inbox() {
                               <button
                                 type="button"
                                 data-slot="icon-button"
-                                className="hidden w-4 shrink-0 items-center justify-center sm:inline-flex"
+                                className="inline-flex w-4 shrink-0 items-center justify-center"
+                                aria-label={isExpanded ? "Collapse sub-tasks" : "Expand sub-tasks"}
                                 onClick={(event) => {
                                   event.preventDefault();
                                   event.stopPropagation();
@@ -2741,7 +2750,7 @@ export function Inbox() {
                               // collapse chevron. (The unread mark-read dot has
                               // its own reserved leading slot in IssueRow, to the
                               // left of this spacer.)
-                              <span className="hidden w-4 shrink-0 sm:block" />
+                              <span className="block w-4 shrink-0" />
                             )
                           ) : null}
                           <InboxIssueMetaLeading
@@ -3122,6 +3131,12 @@ export function Inbox() {
             </div>
           </div>
         </>
+      )}
+
+      {tab !== "blocked" && allLoaded && (tab !== "all" || showTouchedCategory) && (
+        <TaskListPagination hasMore={taskPages.hasMore} isLoadingMore={taskPages.isLoadingMore}
+          error={taskPages.loadMoreError} loadMore={taskPages.loadMore}
+          autoLoad={!searchQuery.trim() && countActiveIssueFilters(issueFilters, true) === 0} />
       )}
 
       {showAlertsSection && (
