@@ -10,17 +10,26 @@ import {
   asStringArray,
   buildInvocationEnvForLogs,
   buildPaperclipEnv,
+  buildRuntimeToolsEnv,
   ensurePathInEnv,
+  hydrateFreshSessionHandoff,
   isForbiddenConfigEnvKey,
+  isPaperclipRecoveryWakePayload,
   isPaperclipRuntimeEnvKey,
   joinPromptSections,
   parseObject,
   renderTemplate,
   resolveCommandForLogs,
-  runChildProcess,
   sanitizeInheritedPaperclipEnv,
+  selectInitialCommunicationGuidance,
+  selectPaperclipPromptSections,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
+  adapterExecutionTargetRemoteCwd,
+  runAdapterExecutionTargetProcess,
+} from "@paperclipai/adapter-utils/execution-target";
+import {
+  createAtomCodeJsonlParser,
   parseAtomCodeJsonl,
   describeAtomCodeFailure,
   isAtomCodeAuthRequired,
@@ -44,6 +53,9 @@ function sessionIdFromParams(params: Record<string, unknown> | null): string | n
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn, authToken } = ctx;
 
+  const previousSessionId = sessionIdFromParams(runtime.sessionParams);
+  const resumed = Boolean(previousSessionId);
+
   const promptTemplate = asString(
     config.promptTemplate,
     context.conversationMode === true
@@ -55,17 +67,41 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const provider = asString(config.provider, "").trim();
   const extraArgs = asStringArray(config.extraArgs);
 
+  // The assigned task, the wake message and the connection instructions all
+  // arrive in server-owned context sections: the identity template alone does
+  // not carry them, and `context.connectionInstructions` is a {text, digest}
+  // snapshot that a bare asString would drop.
+  await hydrateFreshSessionHandoff(ctx, { resumedSession: resumed });
+  const promptSections = selectPaperclipPromptSections(context, {
+    resumedSession: resumed,
+    includeCommunicationGuidance: false,
+  });
+  const sessionHandoffNote = asString(context.paperclipSessionHandoffMarkdown, "").trim();
+  // A resumed session already carries the identity template; re-sending it
+  // with every wake delta would only bloat the conversation.
+  const renderedTemplate =
+    (resumed && promptSections.wakePrompt.length > 0) ||
+    isPaperclipRecoveryWakePayload(context.paperclipWake)
+      ? ""
+      : renderTemplate(promptTemplate, {
+          agent: { id: agent.id, name: agent.name, companyId: agent.companyId },
+          ...context,
+        });
   const prompt = joinPromptSections([
-    renderTemplate(promptTemplate, {
-      agent: { id: agent.id, name: agent.name, companyId: agent.companyId },
-      ...context,
-    }),
-    asString(context.connectionInstructions, ""),
+    selectInitialCommunicationGuidance(context, { resumedSession: resumed }),
+    promptSections.wakePrompt,
+    promptSections.taskContextNote,
+    sessionHandoffNote,
+    renderedTemplate,
   ]);
 
   const envConfig = parseObject(config.env);
   const env: Record<string, string> = {
     ...buildPaperclipEnv(agent, ctx.agentIdentity),
+    // This adapter declares runtimeToolDelivery: "environment", so the
+    // runtime-tools URL and token must reach the child process — without
+    // them, connection search and access requests are dead on arrival.
+    ...buildRuntimeToolsEnv(ctx.runtimeTools),
   };
   for (const [key, value] of Object.entries(envConfig)) {
     if (typeof value !== "string") continue;
@@ -82,10 +118,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   env.CI = env.CI ?? "1";
   env.NO_COLOR = env.NO_COLOR ?? "1";
 
-  const cwd = asString(config.cwd, process.cwd());
+  // The task's workspace (project checkout or isolated worktree) wins over
+  // the configured default, so a run never edits files outside its selected
+  // workspace. A remote target runs in the target's own directory.
+  const workspaceCwd = asString(parseObject(context.paperclipWorkspace).cwd, "");
+  const configuredCwd = asString(config.cwd, "");
+  const cwd = workspaceCwd || configuredCwd || process.cwd();
+  const executionTarget = ctx.executionTarget ?? null;
+  const effectiveCwd = adapterExecutionTargetRemoteCwd(executionTarget, cwd);
   const timeoutSec = asNumber(config.timeoutSec, 0);
   const graceSec = asNumber(config.graceSec, 15);
-  const previousSessionId = sessionIdFromParams(runtime.sessionParams);
 
   // The flags a run uses, minus the prompt. Kept separately because the
   // prompt is a bare argument: filtering the real argv by value would also
@@ -112,7 +154,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     await onMeta({
       adapterType: "atomcode_local",
       command: resolvedCommand,
-      cwd,
+      cwd: effectiveCwd,
       commandArgs: loggedArgs,
       // The prompt can be long and is already in the run log; keep the meta
       // short by reporting its size rather than its text.
@@ -125,18 +167,40 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     });
   }
 
-  const proc = await runChildProcess(runId, command, args, {
-    cwd,
-    env,
-    timeoutSec,
-    graceSec,
-    onLog,
-    onSpawn,
-  });
+  // Parse while the run streams: the process buffer only retains the last
+  // 4 MiB, so a long turn could push `run.started` — and the session id it
+  // carries — out of the buffer before an end-of-run parse ever sees it.
+  const parser = createAtomCodeJsonlParser();
+  const proc = await runAdapterExecutionTargetProcess(
+    runId,
+    executionTarget,
+    command,
+    args,
+    {
+      cwd: effectiveCwd,
+      env,
+      timeoutSec,
+      graceSec,
+      onLog: async (stream, chunk) => {
+        if (stream === "stdout") parser.feed(chunk);
+        await onLog(stream, chunk);
+      },
+      onSpawn,
+    },
+  );
 
-  // Parsed once from the complete buffer: the server already records raw stdout
-  // for the transcript, so incremental parsing here would only duplicate it.
-  const parsed = parseAtomCodeJsonl(proc.stdout);
+  let parsed = parser.finish();
+  if (
+    !parsed.sessionId &&
+    !parsed.sawTurnCompleted &&
+    parsed.messages.length === 0 &&
+    proc.stdout
+  ) {
+    // Nothing reached the streaming parser (a transport that buffers instead
+    // of chunking); fall back to the retained tail. State is empty, so this
+    // cannot double-count records the stream already delivered.
+    parsed = parseAtomCodeJsonl(proc.stdout);
+  }
   const effectiveExitCode = parsed.exitCode ?? proc.exitCode;
   const failure = describeAtomCodeFailure(proc.stdout, proc.stderr);
   const authRequired = isAtomCodeAuthRequired(`${proc.stdout || ""}\n${proc.stderr || ""}`);
@@ -156,7 +220,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       // A timeout is not proof the session is unusable; keep it resumable.
       sessionId: parsed.sessionId ?? previousSessionId,
       sessionParams: parsed.sessionId
-        ? { sessionId: parsed.sessionId, cwd }
+        ? { sessionId: parsed.sessionId, cwd: effectiveCwd }
         : runtime.sessionParams,
       sessionDisplayId: parsed.sessionId ?? previousSessionId,
     };
@@ -177,7 +241,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     billingType: "unknown",
     sessionId: parsed.sessionId ?? previousSessionId,
     sessionParams: parsed.sessionId
-      ? { sessionId: parsed.sessionId, cwd }
+      ? { sessionId: parsed.sessionId, cwd: effectiveCwd }
       : runtime.sessionParams,
     sessionDisplayId: parsed.sessionId ?? previousSessionId,
     resultJson: {

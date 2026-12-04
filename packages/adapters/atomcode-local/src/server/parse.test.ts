@@ -135,12 +135,29 @@ describe("parseAtomCodeJsonl", () => {
   });
 
   it("carries state across incremental chunks", () => {
-    const parse = createAtomCodeJsonlParser();
-    parse(line({ type: "run.started", session_id: "s1", model: "m" }));
-    const afterSecondChunk = parse(line({ type: "message.delta", text: "hi" }));
+    const parser = createAtomCodeJsonlParser();
+    parser.feed(line({ type: "run.started", session_id: "s1", model: "m" }) + "\n");
+    const afterSecondChunk = parser.feed(line({ type: "message.delta", text: "hi" }) + "\n");
 
     expect(afterSecondChunk.sessionId).toBe("s1");
     expect(afterSecondChunk.messages).toEqual(["hi"]);
+  });
+
+  it("buffers a record split across chunk boundaries", () => {
+    const parser = createAtomCodeJsonlParser();
+    const full = line({ type: "run.started", session_id: "s-split" }) + "\n";
+    parser.feed(full.slice(0, 10));
+    const mid = parser.feed(full.slice(10));
+
+    expect(mid.sessionId).toBe("s-split");
+  });
+
+  it("flushes a final record without a trailing newline on finish", () => {
+    const parser = createAtomCodeJsonlParser();
+    parser.feed(line({ type: "message.delta", text: "tail" }));
+    const done = parser.finish();
+
+    expect(done.messages).toEqual(["tail"]);
   });
 });
 

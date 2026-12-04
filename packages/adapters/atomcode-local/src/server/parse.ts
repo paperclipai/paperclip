@@ -61,10 +61,20 @@ function textOf(content: unknown): string {
 }
 
 export function parseAtomCodeJsonl(stdout: string): ParsedAtomCodeOutput {
-  return createAtomCodeJsonlParser()(stdout);
+  const parser = createAtomCodeJsonlParser();
+  parser.feed(stdout);
+  return parser.finish();
 }
 
-/** Consume complete JSONL records once, retaining accounting state. */
+/**
+ * Consume JSONL records as they stream in, retaining accounting state.
+ *
+ * `feed` buffers a trailing partial line so a record split across stream
+ * chunks is not lost; `finish` flushes whatever remains (a final record
+ * without a trailing newline). The process stdout buffer only retains the
+ * last 4 MiB, so long turns must be parsed incrementally to keep the
+ * `run.started` record — and the session id it carries.
+ */
 export function createAtomCodeJsonlParser() {
   const result: ParsedAtomCodeOutput = {
     sessionId: null,
@@ -81,8 +91,10 @@ export function createAtomCodeJsonlParser() {
 
   const openTools = new Map<string, { toolUseId: string; toolName: string; args: unknown; result: string | null; isError: boolean }>();
 
-  return (stdout: string): ParsedAtomCodeOutput => {
-    for (const rawLine of stdout.split(/\r?\n/)) {
+  let pending = "";
+
+  const processText = (text: string): ParsedAtomCodeOutput => {
+    for (const rawLine of text.split(/\r?\n/)) {
       const line = rawLine.trim();
       if (!line) continue;
 
@@ -155,6 +167,23 @@ export function createAtomCodeJsonlParser() {
       }
     }
     return result;
+  };
+
+  return {
+    feed(chunk: string): ParsedAtomCodeOutput {
+      if (!chunk) return result;
+      pending += chunk;
+      const cut = pending.lastIndexOf("\n");
+      if (cut === -1) return result;
+      const complete = pending.slice(0, cut + 1);
+      pending = pending.slice(cut + 1);
+      return processText(complete);
+    },
+    finish(): ParsedAtomCodeOutput {
+      const remainder = pending;
+      pending = "";
+      return remainder.trim() ? processText(remainder) : result;
+    },
   };
 }
 

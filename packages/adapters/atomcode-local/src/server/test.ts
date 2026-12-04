@@ -99,9 +99,14 @@ export async function testEnvironment(
   }
 
   const env = normalizeEnv(config.env);
-  const runtimeEnv = normalizeEnv(
-    ensurePathInEnv({ ...sanitizeInheritedPaperclipEnv(process.env), ...env }),
-  );
+  // The Paperclip host's process.env is not what the agent sees on a remote
+  // target, and shipping it there would expose server secrets (DATABASE_URL,
+  // cloud credentials, …) to that target. Remote probes therefore carry only
+  // the adapter-configured env — the remote side has its own environment —
+  // while local probes keep the sanitized inherited env plus config.
+  const runtimeEnv = targetIsRemote
+    ? env
+    : normalizeEnv(ensurePathInEnv({ ...sanitizeInheritedPaperclipEnv(process.env), ...env }));
 
   const cwdInvalid = checks.some((check) => check.code === "atomcode_cwd_invalid");
   if (cwdInvalid) {
@@ -184,12 +189,35 @@ export async function testEnvironment(
           hint: "Run `atomcode login`, or configure a provider in ~/.atomcode/config.toml (or set ATOMCODE_API_KEY / ATOMCODE_BASE_URL).",
           detail,
         });
+      } else if (probe.signal) {
+        // A signal-killed process has a null exit code; reading that as 0
+        // would report a dead probe as a working provider.
+        checks.push({
+          code: "atomcode_hello_probe_failed",
+          level: "error",
+          message: `AtomCode hello probe was killed by signal ${probe.signal}.`,
+          hint: "Run the probe command manually to see the full error.",
+          detail,
+        });
       } else if ((parsed.exitCode ?? probe.exitCode ?? 0) !== 0) {
         checks.push({
           code: "atomcode_hello_probe_failed",
           level: "error",
           message: "AtomCode hello probe failed.",
           hint: "Run the probe command manually to see the full error.",
+          detail,
+        });
+      } else if (!parsed.sawTurnCompleted || parsed.messages.join("").trim().length === 0) {
+        // Exit 0 without a completed turn and an assistant reply is not proof
+        // the provider answered: usually the wrong binary ran, or the output
+        // format was not understood. Claiming "usable" here would send the
+        // operator to a broken setup.
+        checks.push({
+          code: "atomcode_hello_probe_incomplete",
+          level: "error",
+          message:
+            "AtomCode hello probe exited without a completed turn or assistant reply.",
+          hint: "Run `atomcode -p \"hello\" --output-format jsonl` manually in this working directory and check the events it emits.",
           detail,
         });
       } else {
