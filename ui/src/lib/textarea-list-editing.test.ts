@@ -76,6 +76,30 @@ describe("textarea list editing", () => {
       selectionStart: 25,
       selectionEnd: 25,
     });
+
+    // Caret at the start of a parent's content inserts an empty item above and keeps
+    // the parent item and its nested children together below.
+    const bulletStartOfParent = applyTextareaListKeyDown(
+      { value: "- parent\n  - child", selectionStart: 2, selectionEnd: 2 },
+      keyEvent("Enter", { shiftKey: true }),
+      { submitKey: "enter" },
+    );
+    expect(bulletStartOfParent).toEqual({
+      value: "- \n- parent\n  - child",
+      selectionStart: 5,
+      selectionEnd: 5,
+    });
+
+    const orderedStartOfParent = applyTextareaListKeyDown(
+      { value: "1. parent\n   1. child", selectionStart: 3, selectionEnd: 3 },
+      keyEvent("Enter", { shiftKey: true }),
+      { submitKey: "enter" },
+    );
+    expect(orderedStartOfParent).toEqual({
+      value: "1. \n2. parent\n   1. child",
+      selectionStart: 7,
+      selectionEnd: 7,
+    });
   });
 
   it("dedents empty nested list items and exits empty top-level items on newline", () => {
@@ -110,6 +134,18 @@ describe("textarea list editing", () => {
       value: "1. one\n2. two\n   1. child\n3. ",
       selectionStart: 29,
       selectionEnd: 29,
+    });
+
+    // Exiting an empty top-level parent promotes its nested children instead of leaving orphans.
+    const exitEmptyParent = applyTextareaListKeyDown(
+      { value: "- \n  - child", selectionStart: 2, selectionEnd: 2 },
+      keyEvent("Enter", { shiftKey: true }),
+      { submitKey: "enter" },
+    );
+    expect(exitEmptyParent).toEqual({
+      value: "\n- child",
+      selectionStart: 0,
+      selectionEnd: 0,
     });
   });
 
