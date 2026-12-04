@@ -11,6 +11,7 @@ const activity: DashboardRunActivityDay[] = [
 it("exposes reported run counts and failures in a disclosure table", () => {
   const html = renderToStaticMarkup(<RunActivityChart activity={activity} />);
   expect(html).toContain("<summary");
+  expect(html).toContain('role="region" aria-label="Run Activity (runs) data" tabindex="0"');
   expect(html).toContain('scope="col" class="p-1">Recovered');
   expect(html).toContain(">timeout: 1</td>");
   expect(html).toContain('>2026-02-10</th>');

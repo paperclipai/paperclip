@@ -79,7 +79,7 @@ function ChartDataTable({ title, columns, rows }: {
       <summary className="cursor-pointer text-muted-foreground">
         View data<span className="sr-only"> for {title}</span>
       </summary>
-      <div className="mt-2 overflow-x-auto">
+      <div className="mt-2 overflow-x-auto" role="region" aria-label={`${title} data`} tabIndex={0}>
         <table className="w-full text-left tabular-nums">
           <caption className="sr-only">{title}</caption>
           <thead>

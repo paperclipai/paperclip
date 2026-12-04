@@ -9,7 +9,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "@/lib/native-model-catalog";
 import { cn } from "@/lib/utils";
 import { useMobileEntityPickerViewportStyle } from "@/hooks/useMobileEntityPickerViewportStyle";
-import { getLastComposerEffort, rememberComposerEffort } from "@/lib/recent-composer-effort";
+import { confirmTaskEffortModel, getLastComposerEffort, readRecentTaskRunSettings, rememberComposerEffort, rememberTaskRunSettings } from "@/lib/recent-composer-effort";
 import { getCompanyRecentAssigneeSelectionIds, trackRecentAssigneeSelection } from "@/lib/recent-assignees";
 import { orderItemsBySelectedAndRecent } from "@/lib/recent-selections";
 import type { InlineEntityOption } from "@/components/InlineEntitySelector";
@@ -30,6 +30,7 @@ interface Props {
   agents: ReadonlyMap<string, Agent>;
   overrides?: IssueAssigneeAdapterOverrides | null;
   settings: ComposerRunSettings | null;
+  rememberTaskSettings?: boolean;
   onSettingsChange: (settings: ComposerRunSettings | null) => void;
   onAssigneeChange: (value: string) => void;
   /** Conversations keep their agent identity; only model/effort is editable here. */
@@ -93,7 +94,7 @@ function AnimatedBody({ children }: { children: ReactNode }) {
 
 export function ComposerRunSettingsPicker({
   companyId, assigneeValue, currentAssigneeValue, options, agents, overrides,
-  settings, onSettingsChange, onAssigneeChange, allowAssigneeChange = true, disabled = false, mobile: mobileProp, triggerRef, modelOptionsOverride, renderAssigneeIdentity,
+  settings, rememberTaskSettings = false, onSettingsChange, onAssigneeChange, allowAssigneeChange = true, disabled = false, mobile: mobileProp, triggerRef, modelOptionsOverride, renderAssigneeIdentity,
   initialOpen = false, initialView = "settings", initialModelSearch = "", initialAssigneeSearch = "",
 }: Props) {
   const [open, setOpen] = useState(initialOpen);
@@ -128,6 +129,14 @@ export function ComposerRunSettingsPicker({
   const poolId = binding?.mode === "router" ? binding.connectionId : undefined;
   const nativeCatalog = nativeTaskModelCatalogOptions(agent);
   const acpxAgent = agent?.adapterType === "paperclip_runner" && provider === "acpx" && typeof agent.adapterConfig.acpxAgent === "string" ? agent.adapterConfig.acpxAgent : undefined;
+  const preferenceScope = rememberTaskSettings && agent && modelSupported
+    ? JSON.stringify([companyId, agentId, agent.adapterType, provider, acpxAgent, poolId])
+    : null;
+  const hasTaskOverrides = Boolean(rememberTaskSettings && overrides);
+  const remembered = useMemo(
+    () => preferenceScope && !hasTaskOverrides ? readRecentTaskRunSettings(preferenceScope) : undefined,
+    [preferenceScope, hasTaskOverrides, settings],
+  );
   const nativeCatalogScope = JSON.stringify(nativeCatalog ?? null);
   const requestNativeModels = Boolean(nativeCatalog && open && view !== "agents" && !modelOptionsOverride);
   const { data: fetchedModels = [], isPending: modelsPending, refetch: refreshModels } = useQuery({
@@ -151,24 +160,43 @@ export function ComposerRunSettingsPicker({
   const base = assigneeValue === currentAssigneeValue
     ? readComposerRunSettings(overrides, agent?.adapterType)
     : DEFAULT_COMPOSER_RUN_SETTINGS;
-  const selected = settings ?? base;
+  const rememberedModel = remembered?.model ?? null;
+  const selected = settings ?? { ...base, model: rememberedModel ?? base.model };
   const configuredModel = composerDefaultModel(agent);
   const model = selected.model ?? configuredModel;
   const modelName = models.find((item) => item.id === model)?.label ?? model ?? "";
-  const choices = composerEfforts(agent, model, models.map((item) => item.id));
+  const catalogIds = models.map((item) => item.id);
+  const effortValidatedForModel = remembered?.effort && remembered.effortModel === model;
+  const knownEffortModels = effortValidatedForModel
+    ? [...catalogIds, model]
+    : catalogIds;
+  const choices = composerEfforts(agent, model, knownEffortModels);
   const effort = selected.effort && choices.includes(selected.effort) ? selected.effort : null;
   const effortIndex = effort ? choices.indexOf(effort) + 1 : 0;
   const effortLabel = effort ? EFFORT_LABELS[effort] ?? effort : "Default";
   const fastAvailable = composerFastAvailable(agent, model);
-  const effortChoicesKey = choices.join(",");
+  const preferredEffort = hasTaskOverrides ? undefined : remembered ? remembered.effort : getLastComposerEffort(companyId);
+  const restoredEffort = preferredEffort && choices.includes(preferredEffort) ? preferredEffort : null;
+  // A delayed result may fill in effort for the draft settings we supplied.
+  // Replacing those settings with a user edit or recovered draft cancels it.
+  const pendingEffort = useRef<{ scope: string; settings: ComposerRunSettings } | null>(null);
   useEffect(() => {
-    // Explicit drafts and task overrides take precedence over remembered effort.
-    if (settings !== null || base.effort || !modelSupported) return;
-    const remembered = getLastComposerEffort(companyId);
-    if (remembered && effortChoicesKey.split(",").includes(remembered)) {
-      onSettingsChange({ ...base, effort: remembered });
+    if (!modelSupported || hasTaskOverrides) return;
+    if (settings) {
+      const pending = pendingEffort.current;
+      if (!restoredEffort || pending?.settings !== settings || pending.scope !== preferenceScope) return;
+    } else if (base.effort || (!rememberedModel && !restoredEffort)) {
+      return;
     }
-  }, [companyId, agentId, model, modelSupported, settings, base.model, base.effort, base.fast, effortChoicesKey, onSettingsChange]);
+    if (preferenceScope && remembered && restoredEffort) {
+      confirmTaskEffortModel(preferenceScope, remembered, model);
+    }
+    const next = { model: selected.model, effort: restoredEffort, fast: selected.fast };
+    pendingEffort.current = preferenceScope && catalogPending && preferredEffort && !restoredEffort
+      ? { scope: preferenceScope, settings: next }
+      : null;
+    onSettingsChange(next);
+  }, [settings, modelSupported, hasTaskOverrides, base.effort, rememberedModel, restoredEffort, catalogPending, preferredEffort, preferenceScope, remembered, model, selected.model, selected.fast, onSettingsChange]);
   const changed = Boolean(selected.model || selected.effort || selected.fast);
   const assigneeOptions = useMemo(() => {
     if (!open || view !== "agents") return [];
@@ -222,16 +250,28 @@ export function ComposerRunSettingsPicker({
     setView("settings");
     setAssigneeSearch("");
   };
+  const saveSelection = (next: ComposerRunSettings, effortModel: string, effortPreference = next.effort) => {
+    if (preferenceScope) rememberTaskRunSettings(preferenceScope, next.model, effortPreference, effortModel);
+    onSettingsChange(next);
+  };
   const chooseModel = (value: string | null) => {
-    const nextChoices = composerEfforts(agent, value ?? configuredModel, models.map((item) => item.id));
-    const preferred = selected.effort ?? getLastComposerEffort(companyId);
-    onSettingsChange({ model: value, effort: preferred && nextChoices.includes(preferred) ? preferred : null, fast: false });
+    const effortModel = value ?? configuredModel;
+    const nextChoices = composerEfforts(agent, effortModel, knownEffortModels);
+    const preferred = selected.effort ?? preferredEffort;
+    const next = { model: value, effort: preferred && nextChoices.includes(preferred) ? preferred : null, fast: false };
+    if (preferenceScope && catalogPending && preferred && !nextChoices.length) {
+      const validatedEffortModel = choices.includes(preferred) ? model : remembered?.effortModel ?? "";
+      pendingEffort.current = { scope: preferenceScope, settings: next };
+      saveSelection(next, validatedEffortModel, preferred);
+    } else {
+      saveSelection(next, effortModel);
+    }
     setView("settings");
     setModelSearch("");
   };
   const reset = () => {
     rememberComposerEffort(companyId, null);
-    onSettingsChange(DEFAULT_COMPOSER_RUN_SETTINGS);
+    saveSelection(DEFAULT_COMPOSER_RUN_SETTINGS, configuredModel);
   };
   const closeButton = mobile ? <DialogClose asChild><button type="button" aria-label="Close picker" className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-accent"><X className="size-4" /></button></DialogClose> : null;
   const Trigger = mobile ? DialogTrigger : PopoverTrigger;
@@ -280,7 +320,7 @@ export function ComposerRunSettingsPicker({
           onChange={(event) => {
             const nextEffort = Number(event.target.value) === 0 ? null : choices[Number(event.target.value) - 1]!;
             rememberComposerEffort(companyId, nextEffort);
-            onSettingsChange({ ...selected, effort: nextEffort });
+            saveSelection({ ...selected, effort: nextEffort }, model);
           }}
           className="composer-run-effort-range mt-3 w-full" style={{ "--fill": `${effortIndex / choices.length * 100}%` } as CSSProperties} />
       </div> : null}
