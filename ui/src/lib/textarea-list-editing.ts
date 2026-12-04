@@ -487,7 +487,7 @@ function renumberOrderedListFrom(
       continue;
     }
     if (codeFlags[i]) {
-      if (i > endLine && measureLineIndentWidth(text) < minAffectedIndent) break;
+      if (i > endLine && measureLineIndentWidth(text) <= minAffectedIndent) break;
       continue;
     }
     const parsed = parseListLine(text);

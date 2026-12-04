@@ -413,6 +413,20 @@ describe("textarea list editing", () => {
       selectionStart: unclosedNestedFence.length + 3,
       selectionEnd: unclosedNestedFence.length + 3,
     });
+
+    // Renumbering stops at a separate top-level code block and does not alter
+    // an unrelated later ordered list's starting number.
+    const withSeparateCodeBlock = "1. a\n2. b\n\n~~~\ncode\n~~~\n\n42. answer";
+    const tabBeforeCode = applyTextareaListKeyDown(
+      { value: withSeparateCodeBlock, selectionStart: 9, selectionEnd: 9 },
+      keyEvent("Tab"),
+      { submitKey: "enter" },
+    );
+    expect(tabBeforeCode).toEqual({
+      value: "1. a\n   1. b\n\n~~~\ncode\n~~~\n\n42. answer",
+      selectionStart: 12,
+      selectionEnd: 12,
+    });
   });
 
   it("removes or dedents list markers cleanly on Backspace right after the marker", () => {
