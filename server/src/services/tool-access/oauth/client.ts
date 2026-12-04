@@ -233,8 +233,6 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
       required: true,
       maxLength: MAX_OAUTH_DCR_CLIENT_ID_LENGTH,
     })!;
-    // Some public-client registrars (including Ramp) return an empty secret
-    // instead of omitting it. For a public client that means no secret issued.
     const clientSecret =
       tokenEndpointAuthMethod === "none" && record.client_secret === ""
         ? null
