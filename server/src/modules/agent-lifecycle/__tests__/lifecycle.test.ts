@@ -1030,6 +1030,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("fences verification when the saved configuration changes", async () => {
     const lifecycle = createAgentLifecycle(db); const store = createLifecycleStore(db);
     const agent = await hire();
+    await db.update(agents).set({ lifecycleState: "verifying" }).where(eq(agents.id, agent.id));
     const claimed = (await store.claim(agent.id, "configuration-test", new Date()))!;
     await store.setRequiredPlugins(claimed, "configuration-test", []);
     await agentConfiguration(db).update(agent.id, { adapterConfig: { command: "echo" } });
@@ -1040,11 +1041,17 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("invalidates only changed execution configuration during setup", async () => {
     const lifecycle = createAgentLifecycle(db);
     const agent = await hire();
+    const preparing = await current(agent.id);
+    await lifecycle.updateConfiguration(agent.id, { adapterConfig: { command: "true" } });
+    expect(await current(agent.id)).toMatchObject({ lifecycleVersion: preparing.lifecycleVersion, lifecycleOperation: preparing.lifecycleOperation });
+    await db.update(agents).set({ lifecycleState: "verifying" }).where(eq(agents.id, agent.id));
     const before = await current(agent.id);
     await lifecycle.updateConfiguration(agent.id, { name: "Profile only" });
     await lifecycle.updateConfiguration(agent.id, { adapterConfig: before.adapterConfig });
     expect((await current(agent.id)).lifecycleVersion).toBe(before.lifecycleVersion);
-    await lifecycle.updateConfiguration(agent.id, { runtimeConfig: { heartbeat: { enabled: false } } });
+    await lifecycle.updateConfiguration(agent.id, { runtimeConfig: { heartbeat: { enabled: false, intervalSec: 60 } } });
+    expect((await current(agent.id)).lifecycleVersion).toBe(before.lifecycleVersion + 1);
+    await lifecycle.updateConfiguration(agent.id, { runtimeConfig: { heartbeat: { intervalSec: 60, enabled: false } } });
     expect((await current(agent.id)).lifecycleVersion).toBe(before.lifecycleVersion + 1);
     const work = worker();
     await work.process(agent.id);
@@ -1109,6 +1116,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
 
   it("rolls back configuration and verification invalidation in the binding transaction", async () => {
     const agent = await hire();
+    await db.update(agents).set({ lifecycleState: "verifying" }).where(eq(agents.id, agent.id));
     const before = await current(agent.id);
     await expect(updateAgentConfigurationInTransaction(db, agent.id, { name: "Uncommitted" }))
       .rejects.toThrow("requires a database transaction");

@@ -330,6 +330,31 @@ describe("Codex selected native account verification", () => {
       expect(await readFile(join(home, "account-store.json"), "utf8")).toBe(auth);
     } finally { await rm(home, { recursive: true, force: true }); }
   });
+  it.each(["valid", "invalid home"])("probes the native SSH user's login without reading controller credentials (%s)", async mode => {
+    vi.stubEnv("HOME", "/controller-only/home");
+    vi.stubEnv("CODEX_HOME", "/controller-only/codex");
+    vi.stubEnv("OPENAI_API_KEY", "fixture-controller-key");
+    const readCredential = vi.spyOn(localCredentialFile, "readLocalAiCredentialFile");
+    sshExecute.mockImplementation(async command => ({ exitCode: 0, timedOut: false, stderr: "", stdout: command.args?.includes("paperclip-remote-home") ? (mode === "valid" ? "/home/remote-user\n" : "relative-home\n") : "" }));
+    nativeProbe.mockImplementation(async input => {
+      expect(input.environment.HOME).toBe("/home/remote-user");
+      expect(input.environment.CODEX_HOME).toBeUndefined();
+      expect(input.environment.OPENAI_API_KEY).toBeUndefined();
+      expect(input.transportOptions.homeMode).toBe("preconfigured");
+      expect(input.transportOptions.sourceCodexHome).toBe("");
+      expect(input.onCodexCredentialRefresh).toBeUndefined();
+      await input.onCleanupConfirmed();
+      return receipt("codex", "gpt-6.1-sol");
+    });
+    const result = await testNativeRunnerAuthentication({ ...sshContext, config: { homeMode: "preconfigured", env: { CODEX_HOME: "/controller-only/configured-home" } } }, "codex", "gpt-6.1-sol");
+    expect(result.status).toBe(mode === "valid" ? "pass" : "fail");
+    expect(readCredential).not.toHaveBeenCalled();
+    if (mode === "valid") expect(nativeProbe).toHaveBeenCalledOnce();
+    else expect(nativeProbe).not.toHaveBeenCalled();
+    expect(sshExecute.mock.calls.some(([command]) => JSON.stringify(command).includes("controller-only"))).toBe(false);
+    readCredential.mockRestore();
+  });
+
   it.each(["linux-arm64", "linux-x64"])("uses task staging and the selected %s SSH daemon without a provider pack", async target => {
     const selectedBinary = `/fixture/bin/${target}/paperclip-runnerd`;
     selectedRemoteRunner.mockResolvedValue(selectedBinary);
@@ -431,6 +456,25 @@ describe("Codex selected native account verification", () => {
     expect(JSON.stringify(result)).not.toContain("bound-account");
     expect(nativeProbe).toHaveBeenCalledOnce();
     expect(execute).not.toHaveBeenCalled();
+  });
+  it.each(["local", "ssh"].flatMap(transport =>
+    ["model_unavailable", "authentication", "permission", "quota_exhausted"].map(category => [transport, category]),
+  ))("preserves structured %s probe failures for subscription recovery (%s)", async (transport, category) => {
+    const providerFailure = { schema: "paperclip.provider-failure.v1", provider: "codex", phase: "turn", category,
+      retryability: "requires_action", message: "private provider diagnostic bound-account" };
+    nativeProbe.mockImplementation(async input => {
+      await input.onCleanupConfirmed();
+      throw new Error("native probe failed", { cause: Object.assign(new Error(providerFailure.message), { providerFailure }) });
+    });
+    const selectedContext = transport === "ssh" ? sshContext : { companyId: "company", adapterType: "paperclip_runner", config: {} };
+    const result = await testNativeRunnerAuthentication({ ...selectedContext, config: { env: { OPENAI_API_KEY: "bound-account" } } }, "codex", "gpt-6.1-sol");
+    expect(result.status).toBe("fail");
+    expect(result.checks[0]).toMatchObject({ code: `runner_hello_probe_${category === "authentication" ? "auth_required" : category}`, level: "error" });
+    expect(result.checks.some(check => check.code === ADAPTER_AUTH_MISSING_CHECK_CODE)).toBe(category === "authentication");
+    expect(JSON.stringify(result)).not.toMatch(/private provider diagnostic|bound-account/);
+    expect(nativeProbe).toHaveBeenCalledOnce();
+    expect(transport === "ssh" ? selectedRemoteRunner : selectedRunner).toHaveBeenCalledOnce();
+    await expect(stat(nativeProbeRuntimeDirectories[0]!)).rejects.toMatchObject({ code: "ENOENT" });
   });
   it("names the ChatGPT retirement when the backend rejects a retired model", async () => {
     nativeProbe.mockRejectedValue(new Error(JSON.stringify({ type: "error", status: 400,

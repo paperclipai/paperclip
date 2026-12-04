@@ -1,6 +1,7 @@
 import { and, asc, eq, exists, inArray, sql } from "drizzle-orm";
 import { environmentLeases, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, type DurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
+import { nativeSha256 } from "./canonical.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -18,7 +19,7 @@ export async function readNativeSourceConsumers(tx: Transaction, companyId: stri
     sql`${nativeRunnerCheckpoints.material}->>'schema' like 'paperclip.native-runner-checkpoint-retirement.%'`)));
   return tx.select({ id: environmentLeases.id, metadata: environmentLeases.metadata, retired }).from(environmentLeases).where(and(
     eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId),
-    sql`${environmentLeases.metadata}->'runnerTaskSourceConsumer' is not null`));
+    sql`${environmentLeases.metadata}->'portableTaskSuccessor' is not null`));
 }
 
 /** Physical source consumption revokes the completed controller's late writer. */
@@ -30,20 +31,16 @@ export async function assertNativeSourceCheckpointConsumer(tx: Transaction, owne
   if (!rows.length) return;
   const deny = (): never => { throw new Error("native_runner_checkpoint_owner_lost"); };
   if (owner.runId === owner.authorityRunId || rows.length !== 1 || !checkpoint) return deny();
-  const source = rows[0]!, consumer = record(source.metadata?.runnerTaskSourceConsumer);
-  if (typeof consumer.leaseId !== "string" || consumer.runId !== owner.authorityRunId) return deny();
-  const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, owner.companyId),
-    eq(environmentLeases.id, consumer.leaseId)));
-  const recovery = record(lease?.metadata?.runnerTaskSourceRecovery);
+  const source = rows[0]!;
   const header = checkpoint.records.get("header");
   const identity = header ? inspectDurablePrpCheckpointHeader(header) : null;
-  const expected = record(recovery.identity);
-  if (!lease || lease.heartbeatRunId !== owner.authorityRunId || lease.status !== "active" || lease.releasedAt ||
-      lease.expiresAt && lease.expiresAt.getTime() <= Date.now() ||
-      recovery.schema !== "paperclip.runner.source-recovery.v1" || recovery.sourceLeaseId !== source.id ||
-      recovery.consumerLeaseId !== lease.id || recovery.consumerRunId !== owner.authorityRunId ||
-      typeof recovery.accountIdentity !== "string" || recovery.accountIdentity !== consumer.accountIdentity ||
-      recovery.controllerBootId !== owner.bootId || recovery.controllerGeneration !== owner.generation ||
-      ["runnerInstanceId", "environmentLeaseId", "runId", "normalizedSessionId", "turnId", "itemId"].some(key =>
-        typeof expected[key] !== "string" || expected[key] !== record(identity)[key] || expected[key] !== record(consumer.identity)[key])) return deny();
+  const portable = record(source.metadata?.portableTaskSuccessor);
+  if (typeof portable.targetLeaseId !== "string" || portable.sourceLeaseId !== source.id ||
+      !identity || nativeSha256(record(portable.operation).identity ?? null) !== nativeSha256(identity)) return deny();
+  const [target] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, owner.companyId),
+    eq(environmentLeases.id, portable.targetLeaseId)));
+  if (!target || target.heartbeatRunId !== owner.authorityRunId || target.status !== "active" || target.releasedAt ||
+      target.expiresAt && target.expiresAt.getTime() <= Date.now() ||
+      target.metadata?.portableTaskOwnershipReady !== true || target.metadata.portableTaskSuccessor !== undefined ||
+      nativeSha256(target.metadata.portableTaskPredecessor ?? null) !== nativeSha256(portable)) return deny();
 }

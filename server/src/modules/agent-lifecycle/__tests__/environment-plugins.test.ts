@@ -9,6 +9,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { configureAgentLifecycle, createAgentLifecycle, createAgentLifecycleEffects } from "../../../services/agent-lifecycle.js";
 import { createLifecycleDriver } from "../../../services/agent-lifecycle-driver.js";
+import { agentEnvironmentTestService } from "../../../services/agent-environment-test.js";
 import { agentService as agentConfiguration } from "../../../services/agents.js";
 import { assertAgentsReadyForEnvironmentChange } from "../../../services/plugin-environment-driver.js";
 import { createLifecycleStore } from "../adapters/postgres.js";
@@ -22,6 +23,8 @@ const support = await getEmbeddedPostgresTestSupport();
   let boundPluginId: string;
   let boundEnvironmentId: string;
   let otherEnvironmentId: string;
+  let siblingEnvironmentId: string;
+  let twinEnvironmentId: string;
   const workers: ReturnType<typeof configureAgentLifecycle>[] = [];
   const call = vi.fn(async (_id, _method, input) => ({ operationId: input.operationId, version: input.version, status: "complete" }));
 
@@ -33,13 +36,17 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.delete(plugins);
     await db.update(instanceSettings).set({ defaultEnvironmentId: null });
     companyId = randomUUID(); boundPluginId = randomUUID(); boundEnvironmentId = randomUUID(); otherEnvironmentId = randomUUID();
+    siblingEnvironmentId = randomUUID(); twinEnvironmentId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Environment plugins", issuePrefix: `E${companyId.slice(0, 7)}` });
     await db.insert(plugins).values({ id: boundPluginId, pluginKey: boundPluginId, packageName: "bound", version: "1.0.0", status: "ready",
       manifestJson: { agentLifecycle: true, capabilities: ["agents.lifecycle.manage", "environment.drivers.register"],
-        environmentDrivers: [{ driverKey: "tasks", requiresAgent: true, supportsTasks: true }] } as never });
+        environmentDrivers: [{ driverKey: "tasks", requiresAgent: true, supportsTasks: true },
+          { driverKey: "isolated", requiresAgent: true, supportsTasks: true }] } as never });
     await db.insert(environments).values([
       { id: boundEnvironmentId, name: `Bound ${boundEnvironmentId}`, driver: "plugin", status: "active", config: { pluginKey: boundPluginId, driverKey: "tasks", driverConfig: {} } },
       { id: otherEnvironmentId, name: `Other ${otherEnvironmentId}`, driver: "sandbox", status: "active", config: { provider: "fixture" } },
+      { id: siblingEnvironmentId, name: `Sibling ${siblingEnvironmentId}`, driver: "plugin", status: "active", config: { pluginKey: boundPluginId, driverKey: "isolated", driverConfig: {} } },
+      { id: twinEnvironmentId, name: `Twin ${twinEnvironmentId}`, driver: "plugin", status: "active", config: { pluginKey: boundPluginId, driverKey: "tasks", driverConfig: {} } },
     ]);
   });
 
@@ -242,6 +249,66 @@ const support = await getEmbeddedPostgresTestSupport();
     })).process(id);
     expect(await current(id)).toMatchObject({ lifecycleState: "verifying", status: "paused", lifecycleRequiredPluginIds: [boundPluginId] });
     expect((await current(id)).lifecycleError).toBeTruthy();
+  });
+
+  it("automatically re-prepares a ready agent that moves to another driver of the same plugin", async () => {
+    const id = await agent(boundEnvironmentId, { lifecycleRequiredPluginIds: [boundPluginId] });
+    const saved = await agentConfiguration(db).update(id, { defaultEnvironmentId: siblingEnvironmentId });
+    expect(saved).toMatchObject({ defaultEnvironmentId: siblingEnvironmentId, lifecycleState: "pausing", status: "paused" });
+    await worker().process(id);
+    expect(call.mock.calls.map(args => [args[2].phase, args[2].environmentDriverKey])).toEqual([
+      ["pausing", "isolated"], ["resuming", "isolated"], ["verifying", "isolated"]]);
+    expect(await current(id)).toMatchObject({ lifecycleState: "ready", status: "idle", lifecycleRequiredPluginIds: [boundPluginId] });
+  });
+
+  it("returns a verifying agent to preparing when it moves to another driver of the same plugin", async () => {
+    const id = await agent(boundEnvironmentId, { lifecycleState: "verifying", status: "paused", lifecycleRequiredPluginIds: [boundPluginId],
+      lifecycleOperation: { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0 } });
+    await agentConfiguration(db).update(id, { defaultEnvironmentId: siblingEnvironmentId });
+    expect((await current(id)).lifecycleState).toBe("preparing");
+    await worker().process(id);
+    expect(call.mock.calls.map(args => [args[2].phase, args[2].environmentDriverKey])).toContainEqual(["preparing", "isolated"]);
+  });
+
+  it("re-prepares an agent that returns to the plugin's environment through an environment it does not serve", async () => {
+    const id = await agent(otherEnvironmentId, { lifecycleRequiredPluginIds: [boundPluginId] });
+    expect(await agentConfiguration(db).update(id, { defaultEnvironmentId: siblingEnvironmentId })).toMatchObject({ lifecycleState: "pausing" });
+  });
+
+  it("keeps a ready agent ready when it moves between environments with the same driver", async () => {
+    const id = await agent(boundEnvironmentId, { lifecycleRequiredPluginIds: [boundPluginId] });
+    const before = await current(id);
+    await agentConfiguration(db).update(id, { defaultEnvironmentId: twinEnvironmentId });
+    expect(await current(id)).toMatchObject({ defaultEnvironmentId: twinEnvironmentId, lifecycleState: "ready",
+      lifecycleVersion: before.lifecycleVersion });
+  });
+
+  it("refuses an environment change that moves active agents to another driver of the same plugin", async () => {
+    const bound = { driver: "plugin", config: { pluginKey: boundPluginId, driverKey: "tasks" } };
+    const sibling = { driver: "plugin", config: { pluginKey: boundPluginId, driverKey: "isolated" } };
+    const users = { environmentId: boundEnvironmentId, inheritsDefault: false };
+    const id = await agent(boundEnvironmentId, { lifecycleRequiredPluginIds: [boundPluginId] });
+    await expect(assertAgentsReadyForEnvironmentChange(db, bound, sibling, users)).rejects.toThrow("need setup first");
+    await db.update(agents).set({ lifecycleState: "preparing", status: "paused" }).where(eq(agents.id, id));
+    await expect(assertAgentsReadyForEnvironmentChange(db, bound, sibling, users)).rejects.toThrow("need setup first");
+    await expect(assertAgentsReadyForEnvironmentChange(db, bound, bound, users)).resolves.toBeUndefined();
+    await db.update(agents).set({ lifecycleState: "paused", status: "paused" }).where(eq(agents.id, id));
+    await expect(assertAgentsReadyForEnvironmentChange(db, bound, sibling, users)).resolves.toBeUndefined();
+  });
+
+  it("tests an agent's connection only on the environment driver its plugin set it up for", async () => {
+    const id = await agent(boundEnvironmentId, { lifecycleRequiredPluginIds: [boundPluginId] });
+    const lease = vi.fn(async () => { throw new Error("Sandbox agent session storage is unavailable"); });
+    const setup = agentEnvironmentTestService(db, { call: lease, isRunning: () => true } as never);
+    const test = (environmentId: string) => setup.resolveAdapterTestExecutionContext({ companyId, agentId: id, environmentId, adapterType: "process" });
+    expect((await test(siblingEnvironmentId)).fallbackChecks).toMatchObject([{ code: "environment_agent_unsaved", level: "warn" }]);
+    expect(lease).not.toHaveBeenCalled();
+    expect((await test(twinEnvironmentId)).fallbackChecks).toMatchObject([{ code: "environment_lease_acquire_failed",
+      detail: expect.stringContaining("session storage is unavailable"), hint: expect.stringContaining("Pausing and resuming the agent") }]);
+    for (const lifecycleState of ["pausing", "resuming"] as const) {
+      await db.update(agents).set({ lifecycleState, status: "paused" }).where(eq(agents.id, id));
+      expect((await test(boundEnvironmentId)).fallbackChecks).toMatchObject([{ code: "environment_agent_preparing" }]);
+    }
   });
 
   it("lets a ready agent move when the plugin is selected, and keeps the selection when it leaves", async () => {
