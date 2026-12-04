@@ -11,7 +11,7 @@ import {
 // asks the user to log in. The detector matches them against any probe output
 // line, which includes the raw stdout and stderr. This scope is pre-existing.
 const CLAUDE_LOGIN_PROMPT_RE =
-  /(?:not\s+logged\s+in|please\s+log\s+in|please\s+run\s+(?:`?claude\s+login`?|\/login)|login\s+required|requires\s+login|unauthorized|authentication\s+required|invalid\s+api\s+key[\s\S]{0,120}(?:\/login|claude\s+login|log\s+in))/i;
+  /(?:not\s+logged\s+in|please\s+log\s+in|please\s+run\s+(?:`?claude\s+login`?|\/login)|login\s+required|requires\s+login|authentication\s+required|invalid\s+api\s+key[\s\S]{0,120}(?:\/login|claude\s+login|log\s+in))/i;
 
 // The token-failure markers. An assistant or model event can print these same
 // words as ordinary prose, so the detector matches them only against the parsed
@@ -256,12 +256,17 @@ export function detectClaudeLoginRequired(input: {
   stderr: string;
 }): { requiresLogin: boolean; loginUrl: string | null } {
   const parsed = input.parsed ?? null;
-  const resultText = asString(parsed?.result, "").trim();
+  const parsedFailed = parsed !== null && claudeResultIndicatesAuthFailure(parsed);
+  const terminalFields = parsedFailed
+    ? [asString(parsed.result, "").trim(), ...extractClaudeErrorMessages(parsed)]
+    : [];
 
-  // The legacy login-prompt markers keep their broad scope. They match against
-  // every output line, which includes the parsed result, the parsed errors, and
-  // the raw stdout and stderr.
-  const promptLines = [resultText, ...extractClaudeErrorMessages(parsed ?? {}), input.stdout, input.stderr]
+  const plainStdoutLines = input.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => Boolean(line) && parseJson(line) === null);
+
+  const promptLines = [...terminalFields, ...plainStdoutLines, input.stderr]
     .join("\n")
     .split(/\r?\n/)
     .map((line) => line.trim())
