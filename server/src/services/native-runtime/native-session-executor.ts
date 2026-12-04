@@ -6411,6 +6411,24 @@ async function priorRunParkedOnGovernedWait(db: Db, input: { companyId: string; 
   }
 }
 
+export const priorLeaseReleaseWait = { timeoutMs: 5_000, pollMs: 100 };
+
+function isPriorRemoteSandboxLeaseEnded(
+  lease: {
+    status: string;
+    releasedAt: Date | null;
+    cleanupStatus: string | null;
+    providerLeaseId: string | null;
+  },
+  currentProviderLeaseId?: string,
+): boolean {
+  return (lease.status === "released" || lease.status === "expired"
+    || (lease.status === "failed" && lease.cleanupStatus === "success"))
+    && lease.cleanupStatus !== "failed"
+    && lease.releasedAt !== null
+    && lease.providerLeaseId !== currentProviderLeaseId;
+}
+
 async function priorRemoteSandboxLeasesEnded(db: Db, input: {
   companyId: string; runId: string; currentProviderLeaseId?: string;
 }): Promise<boolean> {
@@ -6422,14 +6440,43 @@ async function priorRemoteSandboxLeasesEnded(db: Db, input: {
       providerLeaseId: environmentLeases.providerLeaseId,
     }).from(environmentLeases)
       .where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId)));
-    return leases.length > 0 && leases.every(lease =>
-      (lease.status === "released" || lease.status === "expired"
-        || (lease.status === "failed" && lease.cleanupStatus === "success"))
-      && lease.cleanupStatus !== "failed"
-      && lease.releasedAt !== null
-      && lease.providerLeaseId !== input.currentProviderLeaseId);
+    return leases.length > 0 && leases.every(lease => isPriorRemoteSandboxLeaseEnded(lease, input.currentProviderLeaseId));
   } catch {
     return false;
+  }
+}
+
+async function waitForPriorRemoteSandboxLeasesToEnd(db: Db, input: {
+  companyId: string; runId: string; currentProviderLeaseId?: string;
+}): Promise<boolean> {
+  if (priorLeaseReleaseWait.timeoutMs <= 0) return false;
+  const deadline = Date.now() + priorLeaseReleaseWait.timeoutMs;
+  const pollMs = Math.max(1, priorLeaseReleaseWait.pollMs);
+  for (;;) {
+    try {
+      const leases = await db.select({
+        status: environmentLeases.status,
+        releasedAt: environmentLeases.releasedAt,
+        cleanupStatus: environmentLeases.cleanupStatus,
+        providerLeaseId: environmentLeases.providerLeaseId,
+      }).from(environmentLeases)
+        .where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId)));
+      if (
+        leases.length === 0
+        || (input.currentProviderLeaseId !== undefined
+          && leases.some(lease => lease.providerLeaseId === input.currentProviderLeaseId))
+      ) {
+        return false;
+      }
+      if (leases.every(lease => isPriorRemoteSandboxLeaseEnded(lease, input.currentProviderLeaseId))) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) return false;
+    await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, remainingMs)));
   }
 }
 
@@ -6721,6 +6768,14 @@ async function migrateRunnerdStateRoot(input: {
           leaseOwner: input.bootstrapRetryLeaseOwner, preparedExecutionAdmission: input.preparedExecutionAdmission,
           localStateContents: readBoundedNativeFile(resolve(scoped, "control-plane", "control-plane-state.json"),
             8 * 1024 * 1024, "native_runner_checkpoint_invalid").toString("utf8") })) return;
+      if (!input.restartRecovery
+        && taskTarget?.kind === "remote" && taskTarget.transport === "sandbox" && taskTarget.runnerTask && taskTarget.leaseId
+        && identity.environmentLeaseId === taskTarget.leaseId
+        && runnerdAuthorityLifecycle(scoped, identity) === "absent") {
+        const result = environmentTaskResultSchema.parse(await taskTarget.runnerTask({ kind: "read_state", identity }));
+        if (result.kind !== "state") throw new Error("Plugin Runner checkpoint unavailable");
+        savePluginRunnerCheckpoint(scoped, result.state, identity);
+      }
       if (
         runnerdAuthorityLifecycleWithVerifiedBackup({
           root: scoped,
@@ -6748,7 +6803,20 @@ async function migrateRunnerdStateRoot(input: {
       let retirementRefusal = "";
       if (verification === "terminal_state_indeterminate" && !input.retainedWarmOwnerRunId
         && (!input.restartRecovery || input.restartRecovery.kind === "bootstrap_incomplete")) {
-        const retirement = await retireFinishedPerTurnRunnerdOwner({ ...input, root: scoped, identity, pluginCheckpointUnavailableConfirmed });
+        let retirement = await retireFinishedPerTurnRunnerdOwner({ ...input, root: scoped, identity, pluginCheckpointUnavailableConfirmed });
+        if (!retirement.retired && retirement.refused === "prior_lease_active" && typeof identity.runId === "string" && identity.runId) {
+          const leaseTarget = input.runnerExecutionTarget;
+          const currentProviderLeaseId = leaseTarget?.kind === "remote" && leaseTarget.transport === "sandbox"
+            ? leaseTarget.sandboxLeaseAcquisition?.providerLeaseId
+            : undefined;
+          if (await waitForPriorRemoteSandboxLeasesToEnd(input.db, {
+            companyId: input.execution.binding.companyId,
+            runId: identity.runId,
+            currentProviderLeaseId,
+          })) {
+            retirement = await retireFinishedPerTurnRunnerdOwner({ ...input, root: scoped, identity, pluginCheckpointUnavailableConfirmed });
+          }
+        }
         if (retirement.retired) {
           if (pluginCheckpointUnavailableConfirmed) input.onPluginCheckpointRetired?.();
           return;
@@ -6759,7 +6827,11 @@ async function migrateRunnerdStateRoot(input: {
         verification !== "verified" &&
         verification !== "retained_warm_runner"
       ) {
-        if (verification !== "active" && verification !== "unavailable") {
+        if (
+          verification !== "active"
+          && verification !== "unavailable"
+          && retirementRefusal !== "; retirement_refused=prior_lease_active"
+        ) {
           quarantineRunnerdStateRoot(
             scoped,
             verification === "scope_mismatch"
