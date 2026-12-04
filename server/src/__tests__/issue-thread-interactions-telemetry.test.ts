@@ -20,7 +20,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
-import { scopedTelemetryCompanyId } from "../telemetry-company-scope.js";
+import { scopedTelemetryCompanyId, scopedTelemetryPerson } from "../telemetry-company-scope.js";
 
 const telemetryMocks = vi.hoisted(() => ({
   track: vi.fn(),
@@ -167,8 +167,48 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
     expect(lastInteractionCreatedDimensions()).toEqual({
       interaction_kind: "request_confirmation",
       used_deprecated_resolver_policy_alias: true,
+      task_id: `hashed:${issueId}`,
     });
     expect(scopesOf("interaction.created")).toEqual([companyId]);
+  });
+
+  it("attributes interaction.created to the task's person and carries the task id", async () => {
+    telemetryMocks.track.mockImplementation(() => ({
+      companyId: scopedTelemetryCompanyId(),
+      person: scopedTelemetryPerson() ?? null,
+    }));
+    const createQuestion = (issue: { companyId: string; issueId: string }) =>
+      interactionsSvc.create({ id: issue.issueId, companyId: issue.companyId }, {
+        kind: "request_confirmation",
+        payload: { version: 1, prompt: "Proceed?" },
+      }, { userId: "local-board" });
+
+    const fromCreator = await seedIssue("Creator-owned task");
+    await db.update(issues).set({ createdByUserId: "creator-1", responsibleUserId: "owner-1" }).where(eq(issues.id, fromCreator.issueId));
+    const fromOwner = await seedIssue("Owner-only task");
+    await db.update(issues).set({ responsibleUserId: "owner-1" }).where(eq(issues.id, fromOwner.issueId));
+    const unowned = await seedIssue("Unowned task");
+
+    for (const issue of [fromCreator, fromOwner, unowned]) await createQuestion(issue);
+
+    const created = telemetryMocks.track.mock.calls.flatMap(([eventName, dimensions], index) =>
+      eventName === "interaction.created"
+        ? [{ dimensions, scope: telemetryMocks.track.mock.results[index]?.value }]
+        : []);
+    expect(created).toEqual([
+      {
+        dimensions: { interaction_kind: "request_confirmation", used_deprecated_resolver_policy_alias: false, task_id: `hashed:${fromCreator.issueId}` },
+        scope: { companyId: fromCreator.companyId, person: { userId: "creator-1", attributedVia: "task_creator" } },
+      },
+      {
+        dimensions: { interaction_kind: "request_confirmation", used_deprecated_resolver_policy_alias: false, task_id: `hashed:${fromOwner.issueId}` },
+        scope: { companyId: fromOwner.companyId, person: { userId: "owner-1", attributedVia: "task_assigner" } },
+      },
+      {
+        dimensions: { interaction_kind: "request_confirmation", used_deprecated_resolver_policy_alias: false, task_id: `hashed:${unowned.issueId}` },
+        scope: { companyId: unowned.companyId, person: null },
+      },
+    ]);
   });
 
   it("emits skipped resolution telemetry for composer Skip", async () => {

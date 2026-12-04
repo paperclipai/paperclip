@@ -9,6 +9,7 @@ import {
 } from "@paperclipai/shared";
 import {
   trackArtifactCreated,
+  trackInteractionCreated,
   trackModelConnected,
   trackPlanApproved,
   trackPlanCreated,
@@ -169,6 +170,7 @@ export function taskBlockedReason(input: {
 
 export function emitTaskStatusTransitionAfterCommit(input: {
   companyId: string;
+  taskId: string;
   previousStatus: string;
   nextStatus: string;
   parentId: string | null;
@@ -190,7 +192,7 @@ export function emitTaskStatusTransitionAfterCommit(input: {
   };
   if (input.nextStatus === "done") {
     emitAfterCommit(input.companyId, personSources, "task.completed", (client) =>
-      trackTaskCompleted(client, { completedByKind: actorKind, isSubtask: Boolean(input.parentId) }));
+      trackTaskCompleted(client, { completedByKind: actorKind, isSubtask: Boolean(input.parentId), taskId: input.taskId }));
   } else if (input.nextStatus === "blocked") {
     const blockedReason = taskBlockedReason({
       hasOpenBlockers: input.hasOpenBlockers,
@@ -198,7 +200,7 @@ export function emitTaskStatusTransitionAfterCommit(input: {
       actorKind,
     });
     emitAfterCommit(input.companyId, personSources, "task.blocked", (client) =>
-      trackTaskBlocked(client, { blockedReason, blockedByKind: actorKind }));
+      trackTaskBlocked(client, { blockedReason, blockedByKind: actorKind, taskId: input.taskId }));
   }
 }
 
@@ -218,6 +220,7 @@ export async function emitSystemTaskBlockedAfterCommit(
   if (previousStatus === "blocked") return;
   emitTaskStatusTransitionAfterCommit({
     companyId: task.companyId,
+    taskId: task.id,
     previousStatus,
     nextStatus: "blocked",
     parentId: task.parentId,
@@ -237,7 +240,7 @@ export function emitPlanCreatedAfterCommit(input: {
   createdByAgentId: string | null | undefined;
   createdByUserId: string | null | undefined;
   atTaskCreation: boolean;
-  task: { createdByUserId: string | null; responsibleUserId: string | null };
+  task: { id: string; createdByUserId: string | null; responsibleUserId: string | null };
 }): void {
   const createdByKind = telemetryActorKind({ agentId: input.createdByAgentId, userId: input.createdByUserId });
   const personSources = {
@@ -246,7 +249,7 @@ export function emitPlanCreatedAfterCommit(input: {
     runOwnerUserId: input.createdByUserId,
   };
   emitAfterCommit(input.companyId, personSources, "plan.created", (client) =>
-    trackPlanCreated(client, { createdByKind, atTaskCreation: input.atTaskCreation }));
+    trackPlanCreated(client, { createdByKind, atTaskCreation: input.atTaskCreation, taskId: input.task.id }));
 }
 
 export function emitPlanApprovedAfterCommit(input: {
@@ -276,6 +279,7 @@ export function emitArtifactCreatedAfterCommit(input: {
   type: string;
   provider: string;
   creationFlow: "direct" | "promotion" | "run_deliverable";
+  taskId: string;
   task: { createdByUserId: string | null; responsibleUserId: string | null } | null;
   runOwnerUserId: string | null | undefined;
 }): void {
@@ -289,6 +293,26 @@ export function emitArtifactCreatedAfterCommit(input: {
       artifactType: input.type,
       provider: artifactTelemetryProvider(input.provider),
       creationFlow: input.creationFlow,
+      taskId: input.taskId,
+    }));
+}
+
+export function emitInteractionCreatedAfterCommit(input: {
+  companyId: string;
+  taskId: string;
+  interactionKind: string;
+  usedDeprecatedResolverPolicyAlias: boolean;
+  task: { createdByUserId: string | null; responsibleUserId: string | null } | null;
+}): void {
+  const personSources = {
+    taskCreatedByUserId: input.task?.createdByUserId,
+    taskAssignedByUserId: input.task?.responsibleUserId,
+  };
+  emitAfterCommit(input.companyId, personSources, "interaction.created", (client) =>
+    trackInteractionCreated(client, {
+      interactionKind: input.interactionKind,
+      usedDeprecatedResolverPolicyAlias: input.usedDeprecatedResolverPolicyAlias,
+      taskId: input.taskId,
     }));
 }
 

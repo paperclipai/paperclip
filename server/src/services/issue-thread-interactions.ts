@@ -62,7 +62,6 @@ import {
   toolOauthStates,
 } from "@paperclipai/db";
 import {
-  trackInteractionCreated,
   trackInteractionResolved,
 } from "@paperclipai/shared/telemetry";
 import type {
@@ -156,7 +155,7 @@ import {
   publishCommittedBoardEvent,
 } from "./headless-common.js";
 import type { BoardEventView } from "@paperclipai/shared";
-import { emitPlanApprovedAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
+import { emitPlanApprovedAfterCommit, emitChatStartedIfFirstOwnerTurn, emitInteractionCreatedAfterCommit } from "./product-telemetry.js";
 import { authorizationService } from "./authorization.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { resolveDeploymentMode } from "../config-file.js";
@@ -1839,30 +1838,36 @@ async function emitInteractionResolvedTelemetry(
   }
 }
 
-function emitInteractionCreatedTelemetry({ companyId, ...args }: {
-  companyId: string;
-  interactionKind: IssueThreadInteractionKind;
-  usedDeprecatedResolverPolicyAlias: boolean;
-}) {
-  const telemetryClient = getTelemetryClient();
-  if (!telemetryClient) return;
-
-  try {
-    withTelemetryCompany(companyId, () => trackInteractionCreated(telemetryClient, {
-      ...args,
-      interactionKind:
-        args.interactionKind === "connection_intent" || args.interactionKind === "suggest_routine"
-          || args.interactionKind === "propose_responsibility_bar" || args.interactionKind === "propose_automation"
-          || args.interactionKind === "propose_dashboard_changes"
-          ? "other"
-          : args.interactionKind,
-    }));
-  } catch (error) {
-    console.error(
-      "[paperclip] Failed to emit interaction.created telemetry",
-      error,
-    );
-  }
+async function emitInteractionCreatedTelemetry(
+  db: Pick<Db, "select">,
+  { issue, ...args }: {
+    issue: { id: string; companyId: string };
+    interactionKind: IssueThreadInteractionKind;
+    usedDeprecatedResolverPolicyAlias: boolean;
+  },
+) {
+  if (!getTelemetryClient()) return;
+  const task = await db
+    .select({ createdByUserId: issues.createdByUserId, responsibleUserId: issues.responsibleUserId })
+    .from(issues)
+    .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
+    .then((rows) => rows[0] ?? null)
+    .catch((err: unknown) => {
+      logger.warn({ err, issueId: issue.id }, "failed to read task owner for interaction telemetry");
+      return null;
+    });
+  emitInteractionCreatedAfterCommit({
+    companyId: issue.companyId,
+    taskId: issue.id,
+    task,
+    usedDeprecatedResolverPolicyAlias: args.usedDeprecatedResolverPolicyAlias,
+    interactionKind:
+      args.interactionKind === "connection_intent" || args.interactionKind === "suggest_routine"
+        || args.interactionKind === "propose_responsibility_bar" || args.interactionKind === "propose_automation"
+        || args.interactionKind === "propose_dashboard_changes"
+        ? "other"
+        : args.interactionKind,
+  });
 }
 
 async function emitResolvedInteractionsTelemetry(
@@ -3624,8 +3629,8 @@ export function issueThreadInteractionService(
       });
 
       const interaction = hydrateInteraction(created) as ConnectionIntentInteraction;
-      if (inserted) emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      if (inserted) await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: "connection_intent",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -3817,8 +3822,8 @@ export function issueThreadInteractionService(
         await touchIssue(tx, issue.id, issue.companyId);
         return row!;
       });
-      emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: "suggest_routine",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -4144,8 +4149,8 @@ export function issueThreadInteractionService(
         await touchIssue(tx, issue.id, issue.companyId);
         return { row: row!, replacedIds: replaced.map((entry) => entry.id) };
       });
-      emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: "propose_responsibility_bar",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -4320,8 +4325,8 @@ export function issueThreadInteractionService(
         await touchIssue(tx, issue.id, issue.companyId);
         return { row: row!, replacedIds: replaced.map((entry) => entry.id) };
       });
-      emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: "propose_dashboard_changes",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -4496,8 +4501,8 @@ export function issueThreadInteractionService(
         await touchIssue(tx, issue.id, issue.companyId);
         return { row: row!, replacedIds: replaced.map((entry) => entry.id) };
       });
-      emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: "propose_automation",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -5724,8 +5729,8 @@ export function issueThreadInteractionService(
         );
       }
       const interaction = hydrateInteraction(created);
-      emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: interaction.kind,
         usedDeprecatedResolverPolicyAlias,
       });

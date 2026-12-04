@@ -324,7 +324,7 @@ export function workProductService(
               return null;
             });
           emitArtifactCreatedAfterCommit({ companyId, type: created.type, provider: created.provider, creationFlow: "direct",
-            task, runOwnerUserId: null });
+            taskId: issueId, task, runOwnerUserId: null });
         }
         return created;
       });

@@ -5,7 +5,7 @@ import path from "node:path";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { trackAgentTaskRun, trackCompanyImported, trackRoutineCreated, trackRoutineRun, trackPlanApproved, trackTaskBlocked, trackTaskCompleted, trackTaskCreated } from "@paperclipai/shared/telemetry";
+import { trackAgentTaskRun, trackArtifactCreated, trackCompanyImported, trackInteractionCreated, trackRoutineCreated, trackRoutineRun, trackPlanApproved, trackPlanCreated, trackTaskBlocked, trackTaskCompleted, trackTaskCreated, type TelemetryClient } from "@paperclipai/shared/telemetry";
 
 const hoisted = vi.hoisted(() => ({ instanceRoot: "", posthogNodeLoads: 0 }));
 
@@ -506,6 +506,51 @@ describe("server telemetry sender selection", () => {
     expect(unattributed.properties).toMatchObject({ company_id: "company-bg", attributed_via: "none", $process_person_profile: false });
     expect(posthog.captured.find((captured) => captured.event === "agent.task_run")!.properties)
       .toMatchObject({ failure_cause: "provider_limit", normalized_properties: [] });
+  });
+
+  const NUDGE_TASK_ID = "00000000-0000-4000-8000-0000000000a1";
+  const NUDGE_EVENTS = ["task.completed", "task.blocked", "plan.created", "artifact.created", "interaction.created"];
+
+  function emitNudgeEvents(client: TelemetryClient) {
+    trackTaskCompleted(client, { completedByKind: "agent", isSubtask: false, taskId: NUDGE_TASK_ID });
+    trackTaskBlocked(client, { blockedReason: "waiting_for_person", blockedByKind: "agent", taskId: NUDGE_TASK_ID });
+    trackPlanCreated(client, { createdByKind: "agent", atTaskCreation: false, taskId: NUDGE_TASK_ID });
+    trackArtifactCreated(client, { artifactType: "pull_request", provider: "github", creationFlow: "direct", taskId: NUDGE_TASK_ID });
+    trackInteractionCreated(client, { interactionKind: "ask_user_questions", usedDeprecatedResolverPolicyAlias: false, taskId: NUDGE_TASK_ID });
+  }
+
+  it("self-hosted: nudge events send only the hashed task id to the collector", async () => {
+    const client = initTelemetry({ enabled: true }, { env: {} })!;
+    const person = resolveTelemetryPerson({ taskCreatedByUserId: "user-creator" });
+    withTelemetryActor({ companyId: "company-bg", person }, () => emitNudgeEvents(client));
+    const hashed = client.hashPrivateRef(NUDGE_TASK_ID);
+    await shutdownTelemetry();
+
+    const body = String((fetchMock.mock.calls[0]![1] as RequestInit).body);
+    const events = JSON.parse(body).events.filter((event: { name: string }) => event.name !== "server.started");
+    expect(events.map((event: { name: string }) => event.name)).toEqual(NUDGE_EVENTS);
+    expect(hashed).toMatch(/^[0-9a-f]{16}$/);
+    for (const event of events as Array<{ dimensions: Record<string, unknown> }>) {
+      expect(event.dimensions.task_id).toBe(hashed);
+    }
+    expect(body).not.toContain(NUDGE_TASK_ID);
+    expect(body).not.toContain("user-creator");
+  });
+
+  it("Cloud: nudge events carry the raw task id and land on the task's person", async () => {
+    const posthog = fakePostHog();
+    const client = initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory })!;
+    const person = resolveTelemetryPerson({ taskCreatedByUserId: "user-creator" });
+    withTelemetryActor({ companyId: "company-bg", person }, () => emitNudgeEvents(client));
+    await shutdownTelemetry();
+
+    for (const event of NUDGE_EVENTS) {
+      const message = posthog.captured.find((captured) => captured.event === event)!;
+      expect(message.distinctId, event).toBe("user-creator");
+      expect(message.properties, event).toMatchObject({ task_id: NUDGE_TASK_ID, stack_id: "stack-123",
+        company_id: "company-bg", user_id: "user-creator", attributed_via: "task_creator" });
+      expect(message.properties, event).not.toHaveProperty("$process_person_profile");
+    }
   });
 
   it("Cloud: a live request's company wins over a background company scope", async () => {

@@ -12774,6 +12774,7 @@ export function issueService(db: Db) {
         const enteredBlocked = updated.status === "blocked" && receiptExisting.status !== "blocked";
         emitTaskStatusTransitionAfterCommit({
           companyId: updated.companyId,
+          taskId: updated.id,
           previousStatus: receiptExisting.status,
           nextStatus: updated.status,
           parentId: updated.parentId,
@@ -14888,7 +14889,7 @@ export function issueService(db: Db) {
           : [];
         if (artifactWorkProduct) {
           emitArtifactCreatedAfterCommit({ companyId: issue.companyId, type: "artifact", provider: "paperclip", creationFlow: "run_deliverable",
-            task: issue, runOwnerUserId: input.createdByUserId });
+            taskId: issue.id, task: issue, runOwnerUserId: input.createdByUserId });
         }
 
         if (

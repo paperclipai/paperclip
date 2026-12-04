@@ -36,6 +36,7 @@ export interface PaperclipArtifactCreatedDimensions {
 artifact_type: ("preview_url" | "runtime_service" | "pull_request" | "branch" | "commit" | "artifact" | "document" | "other")
 provider: ("paperclip" | "github" | "vercel" | "s3" | "custom" | "other")
 creation_flow: ("direct" | "promotion" | "run_deliverable" | "other")
+task_id?: string
 }
 
 export interface PaperclipCompanyImportedDimensions {
@@ -106,6 +107,7 @@ export interface PaperclipInstallStartedDimensions {
 export interface PaperclipInteractionCreatedDimensions {
 interaction_kind: ("suggest_tasks" | "ask_user_questions" | "request_confirmation" | "request_checkbox_confirmation" | "request_item_verdicts" | "other")
 used_deprecated_resolver_policy_alias: boolean
+task_id?: string
 }
 
 export interface PaperclipInteractionResolvedDimensions {
@@ -147,6 +149,7 @@ starts_execution: boolean
 export interface PaperclipPlanCreatedDimensions {
 created_by_kind: ("user" | "agent" | "system" | "other")
 at_task_creation: boolean
+task_id?: string
 }
 
 export interface PaperclipProjectCreatedDimensions {
@@ -174,11 +177,13 @@ skill_ref?: string
 export interface PaperclipTaskBlockedDimensions {
 blocked_reason: ("waiting_on_task" | "waiting_for_person" | "waiting_for_agent" | "needs_recovery" | "unspecified" | "other")
 blocked_by_kind: ("user" | "agent" | "system" | "other")
+task_id?: string
 }
 
 export interface PaperclipTaskCompletedDimensions {
 completed_by_kind: ("user" | "agent" | "system" | "other")
 is_subtask: boolean
+task_id?: string
 }
 
 export interface PaperclipTaskCreatedDimensions {
