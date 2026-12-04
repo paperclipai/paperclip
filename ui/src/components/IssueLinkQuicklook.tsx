@@ -8,14 +8,17 @@ import { createIssueDetailPath, withIssueDetailHeaderSeed } from "@/lib/issueDet
 import {
   getIssueDetailQueryOptions,
   ISSUE_DETAIL_STALE_TIME_MS,
-  prefetchIssueDetailForNavigation,
 } from "@/lib/issueDetailCache";
+import { ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS, useIssueNavigationPrefetch } from "@/hooks/useIssueNavigationPrefetch";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { StatusGlyph } from "@/components/StatusGlyph";
 import { ProjectTile } from "@/components/ProjectTile";
 import { useFlyoutAppearance } from "@/components/ui/flyout-appearance";
+import { ANALYTICS_MASK_CLASS, redactReplaySecrets, workContentClassForCompany } from "@/lib/analytics/privacy";
+import { useOptionalCompany } from "@/context/CompanyContext";
+import { markdownToPlainText } from "@/lib/markdown-plain-text";
 
 /* ------------------------------------------------------------------ */
 /*  Single-flight quicklook store                                      */
@@ -95,6 +98,8 @@ export function quicklookAlignOffset(align: "start" | "center" | "end" = "start"
 }
 
 export type IssueQuicklookIssue = Pick<Issue, "id" | "title" | "updatedAt"> & {
+  /** The task's company. Session replay shows the description only for the selected company's own task. */
+  companyId?: string | null;
   identifier?: string | null;
   status: string;
   priority: string;
@@ -106,17 +111,23 @@ export type IssueQuicklookIssue = Pick<Issue, "id" | "title" | "updatedAt"> & {
   originId?: string | null;
 };
 
+const SUMMARY_SOURCE_LIMIT = 2_048;
+
 function summarizeIssueDescription(description: string | null | undefined) {
   if (!description) return null;
-  const summary = description
-    .replace(/!\[[^\]]*]\([^)]+\)/g, " ")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/[#>*_`~-]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  const plain = markdownToPlainText(description.slice(0, SUMMARY_SOURCE_LIMIT));
 
-  if (!summary) return null;
-  return summary.length > 180 ? `${summary.slice(0, 177).trimEnd()}...` : summary;
+  if (!plain) return null;
+  const sourceCut = description.length > SUMMARY_SOURCE_LIMIT;
+  const cut = sourceCut || plain.length > 180;
+  return {
+    text: cut ? `${plain.slice(0, 177).trimEnd()}...` : plain,
+    // A cut can leave the start of a credential, too short to match its
+    // format. So a cut preview masks in session replay when its source was
+    // capped, or when the text before the cut holds anything the replay
+    // redaction masks.
+    maskInReplay: sourceCut || (cut && redactReplaySecrets(plain) !== plain),
+  };
 }
 
 /** "·" between facts in the quicklook's meta and status lines. */
@@ -171,7 +182,9 @@ export function IssueQuicklookCard({
   compact?: boolean;
 }) {
   const appearance = useFlyoutAppearance();
-  const description = useMemo(() => summarizeIssueDescription(issue.description), [issue.description]);
+  const selectedCompanyId = useOptionalCompany()?.selectedCompanyId;
+  const summary = useMemo(() => summarizeIssueDescription(issue.description), [issue.description]);
+  const description = summary?.text;
   const projectName = issue.project?.name;
 
   return (
@@ -211,7 +224,14 @@ export function IssueQuicklookCard({
       </RouterDom.Link>
 
       {description ? (
-        <p data-slot="task-preview-description" className="text-xs leading-5 text-muted-foreground [display:-webkit-box] [-webkit-box-orient:vertical] [-webkit-line-clamp:4] overflow-hidden">
+        <p data-slot="task-preview-description" className={cn("text-xs leading-5 text-muted-foreground [display:-webkit-box] [-webkit-box-orient:vertical] [-webkit-line-clamp:4] overflow-hidden", 
+          // A preview loads a task by id, so it can show another company's task
+          // than the selected one. Only the selected company's own task is work
+          // content in session replay; any other always masks.
+          summary?.maskInReplay
+            ? ANALYTICS_MASK_CLASS
+            : workContentClassForCompany(issue.companyId, selectedCompanyId),
+        )}>
           {description}
         </p>
       ) : null}
@@ -219,8 +239,7 @@ export function IssueQuicklookCard({
   );
 }
 
-/** How long a hover rests on a task link before its full chat history is warmed. */
-export const ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS = 120;
+export { ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS };
 
 export const IssueLinkQuicklook = React.forwardRef<
   HTMLAnchorElement,
@@ -366,26 +385,7 @@ export const IssueLinkQuicklook = React.forwardRef<
   });
 
   const detailPath = createIssueDetailPath(issuePathId);
-  // A pointer, a touch or keyboard focus that passes over a row warms only the
-  // issue and its recent comments. A hover or focus that rests on the link, a
-  // mouse or pen press, or a click also warms the rest of the chat's first
-  // frame, so the open renders from cache. A touch can start a scroll, so it
-  // warms the full set only on the click.
-  const historyPrefetchTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-  const cancelHistoryPrefetch = React.useCallback(() => {
-    if (historyPrefetchTimerRef.current) clearTimeout(historyPrefetchTimerRef.current);
-    historyPrefetchTimerRef.current = null;
-  }, []);
-  React.useEffect(() => cancelHistoryPrefetch, [cancelHistoryPrefetch]);
-  const handlePrefetch = React.useCallback((history = true) => {
-    if (history) cancelHistoryPrefetch();
-    void prefetchIssueDetailForNavigation(queryClient, issuePathId, { issue: issuePrefetch, history });
-  }, [cancelHistoryPrefetch, issuePathId, issuePrefetch, queryClient]);
-  const handleDwellPrefetch = React.useCallback(() => {
-    handlePrefetch(false);
-    cancelHistoryPrefetch();
-    historyPrefetchTimerRef.current = setTimeout(() => handlePrefetch(true), ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS);
-  }, [cancelHistoryPrefetch, handlePrefetch]);
+  const prefetchHandlers = useIssueNavigationPrefetch(issuePathId, issuePrefetch);
   const link = (
     <RouterDom.Link
       ref={setTriggerRef}
@@ -393,34 +393,34 @@ export const IssueLinkQuicklook = React.forwardRef<
       state={prefetchedState}
       className={className}
       onMouseEnter={(event) => {
-        handleDwellPrefetch();
+        prefetchHandlers.onMouseEnter(event);
         onMouseEnter?.(event);
       }}
       onMouseLeave={(event) => {
-        cancelHistoryPrefetch();
+        prefetchHandlers.onMouseLeave(event);
         onMouseLeave?.(event);
       }}
       onPointerDown={(event) => {
-        handlePrefetch(event.pointerType !== "touch" && event.button === 0);
+        prefetchHandlers.onPointerDown(event);
         onPointerDown?.(event);
       }}
       onFocus={(event) => {
-        handleDwellPrefetch();
+        prefetchHandlers.onFocus(event);
         openNow();
         onFocus?.(event);
       }}
       onBlur={(event) => {
-        cancelHistoryPrefetch();
+        prefetchHandlers.onBlur(event);
         // Let clicks inside the portaled quicklook content finish before closing.
         setTimeout(() => close(), 0);
         onBlur?.(event);
       }}
       onTouchStart={(event) => {
-        handlePrefetch(false);
+        prefetchHandlers.onTouchStart(event);
         onTouchStart?.(event);
       }}
       onClickCapture={(event) => {
-        handlePrefetch();
+        prefetchHandlers.onClickCapture(event);
         onClickCapture?.(event);
       }}
       onClick={(event) => {

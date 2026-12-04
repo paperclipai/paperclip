@@ -9,7 +9,7 @@ import {
   settleWakeAfterDeliveredComments,
   STALE_EXECUTION_WAKE_REASON,
 } from "../modules/wake-queue/index.js";
-import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
+import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 
 const payload = agentWakeupRequests.payload;
 const wakeReasonSql = sql`${payload}#>>'{_paperclipWakeContext,wakeReason}'`;
