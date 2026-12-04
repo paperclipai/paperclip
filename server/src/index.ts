@@ -2327,6 +2327,7 @@ async function startServerWithDatabaseTeardown(
       waitForHeartbeatSchedulerIdle: async () => {
         await preDrain.run("scheduler_idle", waitForHeartbeatSchedulerIdle);
       },
+      log: logger,
     });
     const skipHeartbeatDrain = heartbeatShutdown.hotRestart?.skipDrain === true;
     const selectiveDrainRunIds = heartbeatShutdown.hotRestart?.drainRunIds ?? null;

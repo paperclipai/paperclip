@@ -9,6 +9,12 @@ type ShutdownLogger = {
 
 export const PRE_DRAIN_SHUTDOWN_BUDGET_MS = 20_000;
 /**
+ * Upper bound on waiting for in-flight scheduler callbacks to settle before the
+ * hot-restart snapshot is captured. The snapshot must not depend on a callback
+ * that may never settle, because a missing snapshot loses every live run.
+ */
+export const SCHEDULER_IDLE_SHUTDOWN_TIMEOUT_MS = 5_000;
+/**
  * Shared deadline for the worker stops and application teardown that follow
  * the run drain. Each of these steps used to wait without a bound, so one
  * stalled stop kept an otherwise finished process alive until the platform's
@@ -369,6 +375,10 @@ export async function coordinateHeartbeatSchedulerShutdown<
   signal: "SIGINT" | "SIGTERM";
   prepareHotRestartShutdown: ((signal: "SIGINT" | "SIGTERM") => Promise<TPreparation>) | null;
   waitForHeartbeatSchedulerIdle: () => Promise<void>;
+  /** Bound for the quiesce; the snapshot is captured even when it expires. */
+  schedulerIdleTimeoutMs?: number;
+  now?: () => number;
+  log?: ShutdownLogger;
 }): Promise<{
   hotRestart: TPreparation | null;
   preparationError: unknown;
@@ -381,7 +391,19 @@ export async function coordinateHeartbeatSchedulerShutdown<
   // Quiesce any callback that was already in flight before querying running
   // rows for the shutdown snapshot, otherwise a late queue claim can create a
   // run that is absent from both the snapshot and the selective drain set.
-  await input.waitForHeartbeatSchedulerIdle();
+  //
+  // The quiesce is bounded. Waiting on it without a bound let one callback that
+  // never settled skip the snapshot entirely, which cost every live run: the
+  // next server had nothing to adopt and reported each one as lost. Adopting a
+  // row that is already finishing is recoverable, because the finalizer settles
+  // it; having no snapshot at all is not.
+  const waitedForSchedulerIdle = await waitForSchedulerIdleBounded({
+    signal: input.signal,
+    wait: input.waitForHeartbeatSchedulerIdle,
+    timeoutMs: input.schedulerIdleTimeoutMs ?? SCHEDULER_IDLE_SHUTDOWN_TIMEOUT_MS,
+    now: input.now,
+    log: input.log,
+  });
 
   if (input.prepareHotRestartShutdown) {
     try {
@@ -394,8 +416,59 @@ export async function coordinateHeartbeatSchedulerShutdown<
   return {
     hotRestart,
     preparationError,
-    waitedForSchedulerIdle: true,
+    waitedForSchedulerIdle,
   };
+}
+
+/**
+ * Waits for the scheduler to quiesce, for at most `timeoutMs`.
+ *
+ * Returns whether the scheduler actually went idle. An already-idle scheduler
+ * leaves no pending timer behind, so a caller under fake timers still observes
+ * the snapshot I/O when it starts rather than after an extra advance.
+ */
+async function waitForSchedulerIdleBounded(input: {
+  signal: "SIGINT" | "SIGTERM";
+  wait: () => Promise<void>;
+  timeoutMs: number;
+  now?: () => number;
+  log?: ShutdownLogger;
+}): Promise<boolean> {
+  const now = input.now ?? Date.now;
+  const startedAt = now();
+  const idle = input.wait();
+  let reachedIdle = false;
+  const settled = idle.then(() => { reachedIdle = true; });
+  await Promise.race([settled, Promise.resolve()]);
+  let timer: NodeJS.Timeout | null = null;
+  if (!reachedIdle) {
+    try {
+      await Promise.race([
+        settled,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.max(0, input.timeoutMs));
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  const fields = {
+    signal: input.signal,
+    step: "scheduler_idle",
+    durationMs: now() - startedAt,
+    timeoutMs: input.timeoutMs,
+  };
+  if (reachedIdle) {
+    input.log?.info(fields, "shutdown step completed");
+  } else {
+    input.log?.info(
+      fields,
+      "shutdown step timed out; snapshotting running rows without scheduler quiescence",
+    );
+  }
+  return reachedIdle;
 }
 
 export async function finishServiceShutdown(
