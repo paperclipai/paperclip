@@ -78,6 +78,7 @@ export function AgentObservabilitySettingsView(props: AgentObservabilitySettings
     && original.headerNames.length > 0 && !isSameOtlpOrigin(original.destination, { provider: "otlp", endpointBaseUrl: endpoint });
   const busy = saving || testing || removing;
   const providerChanged = !original || original.destination.provider !== provider;
+  const needsDestination = !original && (provider === "braintrust" ? !projectId.trim() || !apiKey.trim() : !endpoint.trim());
   function save(overrideEnabled?: boolean) {
     if (requireFreshHeaders && headers.some(row => !row.value)) {
       setValidation("Re-enter every header value for the new endpoint, or remove the header."); return;
@@ -134,10 +135,13 @@ export function AgentObservabilitySettingsView(props: AgentObservabilitySettings
         </>}
         <p className="text-xs text-muted-foreground">The agent harness receives these credentials. Use a key limited to telemetry ingestion.</p>
         <ToggleField label="Enable export" checked={enabled} onChange={setEnabled} hint="Applies to executions that start preparation after saving." />
+        {needsDestination && <p className="text-xs text-muted-foreground">
+          {provider === "braintrust" ? "Enter a Braintrust project ID and API key" : "Enter an OTLP base URL"} to set content capture preferences. Export stays off until you enable it and save.
+        </p>}
         <details><summary className="cursor-pointer text-sm font-medium">Content capture</summary>
-          <div className="space-y-3 pt-3">{captureLabels.map(row => <ToggleField key={row.key} label={row.label} checked={capture[row.key]} onChange={value => setCapture(current => ({ ...current, [row.key]: value }))} />)}
+          <fieldset disabled={needsDestination} className="space-y-3 pt-3">{captureLabels.map(row => <ToggleField key={row.key} label={row.label} checked={capture[row.key]} onChange={value => setCapture(current => ({ ...current, [row.key]: value }))} />)}
             <p className="text-xs text-muted-foreground">Native limits apply. Exported records can contain task content, including prompts and tool output. A collector can forward records to multiple services.</p>
-          </div>
+          </fieldset>
         </details>
       </fieldset>
       {(validation || error || hasConflict) && <p role="alert" className="text-sm text-destructive">{validation || error || "Another administrator changed these settings. Reload the saved settings to continue."}</p>}
@@ -149,7 +153,7 @@ export function AgentObservabilitySettingsView(props: AgentObservabilitySettings
       </div>}
       <div className="flex items-center justify-between gap-3">
         <Button type="button" variant="ghost" disabled={busy || !dirty} onClick={reset}>Cancel</Button>
-        <Button type="button" disabled={busy || !dirty || hasConflict} onClick={() => save()}>{saving ? "Saving…" : "Save changes"}</Button>
+        <Button type="button" disabled={busy || !dirty || hasConflict || needsDestination} onClick={() => save()}>{saving ? "Saving…" : "Save changes"}</Button>
       </div>
       {dirty && settings && <p className="text-xs text-muted-foreground">Save changes before testing.</p>}
       {settings && <div className="flex flex-wrap items-center gap-2">
