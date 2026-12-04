@@ -710,10 +710,6 @@ function preserveNativeExecutionObligationsSql(incoming: Record<string, unknown>
     ) else ${result} end`;
 }
 
-// Plugin lifecycle events for one run publish in call order. agent.run.started
-// can wait on a source comment read; a later event for the same run, such as a
-// cancel handled by another heartbeat service instance, queues behind it
-// instead of overtaking it. With nothing pending, events publish synchronously.
 const pendingRunPluginEvents = new Map<string, Promise<void>>();
 
 function publishRunPluginEventInOrder(runId: string, publish: () => void | Promise<void>): Promise<void> {
