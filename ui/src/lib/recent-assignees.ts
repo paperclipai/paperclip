@@ -33,6 +33,14 @@ export function getRecentAssigneeSelectionIds(companyId?: string): string[] {
   });
 }
 
+export function getCompanyRecentAssigneeSelectionIds(companyId: string): string[] {
+  const scopedRecents = getRecentAssigneeSelectionIds(companyId);
+  // Older history has no company key. Agent IDs identify their company;
+  // human IDs can belong to several companies and cannot be migrated safely.
+  return scopedRecents.length ? scopedRecents
+    : getRecentAssigneeSelectionIds().filter((value) => value.startsWith("agent:"));
+}
+
 export function trackRecentAssignee(agentId: string, companyId?: string): void {
   trackRecentSelectionId(STORAGE_KEY, agentSelectionId(agentId));
   if (companyId) trackRecentSelectionId(`${STORAGE_KEY}:${companyId}`, agentSelectionId(agentId));

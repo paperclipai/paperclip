@@ -20,6 +20,7 @@ import { instanceSettingsApi } from "@/api/instanceSettings";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { DRAFT_DEBOUNCE_MS } from "../../lib/composer-draft";
+import { trackRecentAssignee, trackRecentAssigneeUser } from "../../lib/recent-assignees";
 import {
   loadDraftAttachments,
   loadDraftSubmission,
@@ -2504,6 +2505,51 @@ describe("TaskChatComposer", () => {
     await flushAsync();
     flushSync(() => root!.render(view("agent:a1")));
     expect(trigger().textContent).toContain("Me");
+  });
+
+  it("puts five available recent assignees before the remaining agents and people", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const companyId = "company-1";
+    trackRecentAssigneeUser("older", companyId);
+    trackRecentAssignee("alpha", companyId);
+    trackRecentAssigneeUser("sam", companyId);
+    trackRecentAssignee("beta", companyId);
+    trackRecentAssignee("gamma", companyId);
+    trackRecentAssigneeUser("me", companyId);
+    trackRecentAssignee("removed", companyId);
+    trackRecentAssigneeUser("lee", "company-2");
+
+    const options = [
+      { id: "user:me", label: "Me" },
+      { id: "user:lee", label: "Lee" },
+      { id: "user:older", label: "Pat" },
+      { id: "user:sam", label: "Sam" },
+      { id: "agent:alpha", label: "Alpha" },
+      { id: "agent:beta", label: "Beta" },
+      { id: "agent:delta", label: "Delta" },
+      { id: "agent:gamma", label: "Gamma" },
+    ];
+    try {
+      render(<QueryClientProvider client={client}>
+        <TaskChatComposer onAdd={vi.fn()} workMode="standard" enableReassign companyId={companyId}
+          currentAssigneeValue="agent:delta" reassignOptions={options} modelAgents={new Map()} />
+      </QueryClientProvider>);
+      const trigger = container.querySelector<HTMLButtonElement>('[aria-label="Select assignee"]')!;
+      const rows = () => Array.from(document.querySelectorAll<HTMLButtonElement>('[aria-label="Assignees"] [role="option"]'));
+      const order = () => rows().map((row) => row.querySelector<HTMLElement>("[data-assignee-identity]")?.dataset.assigneeIdentity ?? row.textContent);
+
+      await act(async () => trigger.click());
+      expect(order()).toEqual(["user:me", "agent:gamma", "agent:beta", "user:sam", "agent:alpha", "agent:delta", "user:lee", "user:older", "No assignee"]);
+
+      await act(async () => rows().find((row) => row.querySelector('[data-assignee-identity="user:lee"]'))!.click());
+      await act(async () => trigger.click());
+      expect(order()).toEqual(["user:lee", "user:me", "agent:gamma", "agent:beta", "user:sam", "agent:alpha", "agent:delta", "user:older", "No assignee"]);
+    } finally {
+      render(<></>);
+      client.clear();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("shows human avatars in assignee options and after selection", async () => {
