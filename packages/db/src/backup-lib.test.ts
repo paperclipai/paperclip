@@ -2,8 +2,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import postgres from "postgres";
+
+// Count synchronous size probes of backup archives. Every call still goes to
+// the real implementation.
+const partialProbes = vi.hoisted(() => ({ count: 0 }));
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  const statSync = ((target: fs.PathLike, ...rest: unknown[]) => {
+    if (String(target).endsWith(".partial")) partialProbes.count++;
+    return (actual.statSync as (...args: unknown[]) => unknown)(target, ...rest);
+  }) as typeof actual.statSync;
+  return { ...actual, default: { ...actual, statSync }, statSync };
+});
 import { createBufferedTextFileWriter, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
 import { ensurePostgresDatabase } from "./client.js";
 import {
@@ -37,6 +49,19 @@ async function createSiblingDatabase(connectionString: string, databaseName: str
   const targetUrl = new URL(connectionString);
   targetUrl.pathname = `/${databaseName}`;
   return targetUrl.toString();
+}
+
+async function withPgDumpFixture(directory: string, script: string, run: () => Promise<void>): Promise<void> {
+  const executable = path.join(directory, "pg-dump-fixture");
+  fs.writeFileSync(executable, script, { mode: 0o700 });
+  const previous = process.env.PAPERCLIP_PG_DUMP_PATH;
+  process.env.PAPERCLIP_PG_DUMP_PATH = executable;
+  try {
+    await run();
+  } finally {
+    if (previous === undefined) delete process.env.PAPERCLIP_PG_DUMP_PATH;
+    else process.env.PAPERCLIP_PG_DUMP_PATH = previous;
+  }
 }
 
 afterEach(async () => {
@@ -76,11 +101,432 @@ describe("createBufferedTextFileWriter", () => {
 });
 
 describeEmbeddedPostgres("runDatabaseBackup", () => {
+  it("refuses to start when free space is below the configured reserve", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-preflight-");
+
+    await expect(runDatabaseBackup({
+      connectionString,
+      backupDir,
+      retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      backupEngine: "javascript",
+      freeSpaceBytes: async () => 1024,
+    })).rejects.toThrow(/Refusing to start backup/);
+    expect(fs.readdirSync(backupDir)).toEqual([]);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("streams JavaScript backups through gzip without a plain SQL file", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-streaming-");
+    const source = postgres(connectionString, { max: 1, onnotice: () => {} });
+    try {
+      await source.unsafe(`
+        CREATE TABLE streaming_fixture (id integer PRIMARY KEY, payload text NOT NULL);
+        INSERT INTO streaming_fixture VALUES (1, repeat('x', 65536));
+      `);
+    } finally {
+      await source.end();
+    }
+
+    const result = await runDatabaseBackup({
+      connectionString,
+      backupDir,
+      retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      backupEngine: "javascript",
+      freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+    });
+
+    const names = fs.readdirSync(backupDir);
+    expect(names).toEqual([path.basename(result.backupFile)]);
+    expect(names.some((name) => name.endsWith(".sql"))).toBe(false);
+    const sqlText = gunzipSync(fs.readFileSync(result.backupFile)).toString("utf8");
+    expect(sqlText).toContain("streaming_fixture");
+    expect(sqlText.trimEnd().endsWith("-- Paperclip database backup complete")).toBe(true);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("rejects a pg_dump archive without a completion trailer and keeps no partial file", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-trailer-");
+    const executable = path.join(backupDir, "pg-dump-fixture");
+    fs.writeFileSync(executable, "#!/bin/sh\nprintf 'SELECT 1;\\n'\n", { mode: 0o700 });
+    const previous = process.env.PAPERCLIP_PG_DUMP_PATH;
+    process.env.PAPERCLIP_PG_DUMP_PATH = executable;
+    try {
+      await expect(runDatabaseBackup({
+        connectionString,
+        backupDir,
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+        backupEngine: "pg_dump",
+        freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+      })).rejects.toThrow(/completion trailer is missing/);
+      expect(fs.readdirSync(backupDir).filter((name) => name.startsWith("paperclip-"))).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_PG_DUMP_PATH;
+      else process.env.PAPERCLIP_PG_DUMP_PATH = previous;
+    }
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("aborts a JavaScript backup when the archive exceeds maxOutputBytes", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-size-guard-");
+    const source = postgres(connectionString, { max: 1, onnotice: () => {} });
+    try {
+      await source.unsafe(`
+        CREATE TABLE size_guard_fixture (id integer PRIMARY KEY, payload text NOT NULL);
+        INSERT INTO size_guard_fixture SELECT g, repeat('x', 8192) FROM generate_series(1, 400) g;
+      `);
+    } finally {
+      await source.end();
+    }
+
+    await expect(runDatabaseBackup({
+      connectionString,
+      backupDir,
+      retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      backupEngine: "javascript",
+      maxOutputBytes: 0,
+      guardCheckIntervalMs: 5,
+      freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+    })).rejects.toThrow(/Database backup aborted/);
+    expect(fs.readdirSync(backupDir).filter((name) => name.startsWith("paperclip-"))).toEqual([]);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("rejects a pg_dump archive that passes maxOutputBytes before the first guard poll", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-fast-size-");
+    await withPgDumpFixture(
+      backupDir,
+      "#!/bin/sh\nprintf 'SELECT 1;\\n-- PostgreSQL database dump complete\\n'\n",
+      async () => {
+        await expect(runDatabaseBackup({
+          connectionString,
+          backupDir,
+          retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+          backupEngine: "pg_dump",
+          maxOutputBytes: 1,
+          guardCheckIntervalMs: 60_000,
+          freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+        })).rejects.toThrow(/Database backup aborted: archive reached/);
+      },
+    );
+    expect(fs.readdirSync(backupDir).filter((name) => name.startsWith("paperclip-"))).toEqual([]);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("rejects a JavaScript archive that passes maxOutputBytes only when gzip flushes", async () => {
+    const connectionString = await createTempDatabase();
+    const referenceDir = createTempDir("paperclip-db-final-size-reference-");
+    const backupDir = createTempDir("paperclip-db-final-size-");
+    const reference = await runDatabaseBackup({
+      connectionString,
+      backupDir: referenceDir,
+      retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      backupEngine: "javascript",
+      freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+    });
+
+    // The last deflate block and the 8-byte gzip trailer land only after the
+    // final in-stream check, so a limit just under the finished size is crossed
+    // only once gzip has flushed.
+    await expect(runDatabaseBackup({
+      connectionString,
+      backupDir,
+      retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      backupEngine: "javascript",
+      maxOutputBytes: reference.sizeBytes - 4,
+      guardCheckIntervalMs: 60_000,
+      freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+    })).rejects.toThrow(/Database backup aborted: archive reached/);
+    expect(fs.readdirSync(backupDir).filter((name) => name.startsWith("paperclip-"))).toEqual([]);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("cancels a JavaScript backup query blocked on a table lock when maxDurationSeconds elapses", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-lock-timeout-");
+    const holder = postgres(connectionString, { max: 1, onnotice: () => {} });
+    cleanups.push(() => holder.end({ timeout: 0 }));
+    await holder.unsafe(`
+      CREATE TABLE lock_fixture (id integer PRIMARY KEY);
+      INSERT INTO lock_fixture VALUES (1);
+    `);
+    const lockHolder = await holder.reserve();
+    try {
+      await lockHolder`BEGIN`;
+      await lockHolder`LOCK TABLE lock_fixture IN ACCESS EXCLUSIVE MODE`;
+
+      const startedAt = Date.now();
+      await expect(runDatabaseBackup({
+        connectionString,
+        backupDir,
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+        backupEngine: "javascript",
+        maxDurationSeconds: 1,
+        guardCheckIntervalMs: 20,
+        freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+      })).rejects.toThrow(/Database backup aborted after/);
+      expect(Date.now() - startedAt).toBeLessThan(15_000);
+      expect(fs.readdirSync(backupDir).filter((name) => name.startsWith("paperclip-"))).toEqual([]);
+
+      // The cancelled query must leave the lock queue now, not when the lock is released.
+      const observer = postgres(connectionString, { max: 1, onnotice: () => {} });
+      try {
+        let waiting = -1;
+        for (let attempt = 0; attempt < 50 && waiting !== 0; attempt++) {
+          const rows = await observer<{ n: number }[]>`
+            SELECT count(*)::int AS n FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock'
+          `;
+          waiting = rows[0]?.n ?? -1;
+          if (waiting !== 0) await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+        }
+        expect(waiting).toBe(0);
+      } finally {
+        await observer.end();
+      }
+    } finally {
+      await lockHolder`ROLLBACK`.catch(() => {});
+      lockHolder.release();
+    }
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("force-kills a pg_dump that ignores SIGTERM after a guard abort", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-sigkill-");
+    await withPgDumpFixture(
+      backupDir,
+      `#!${process.execPath}\n`
+        + "process.on('SIGTERM', () => {});\n"
+        + "setInterval(() => process.stdout.write('SELECT 1;\\n'), 50);\n",
+      async () => {
+        const startedAt = Date.now();
+        await expect(runDatabaseBackup({
+          connectionString,
+          backupDir,
+          retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+          backupEngine: "pg_dump",
+          maxDurationSeconds: 1,
+          guardCheckIntervalMs: 20,
+          freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+        })).rejects.toThrow(/Database backup aborted after/);
+        expect(Date.now() - startedAt).toBeLessThan(15_000);
+      },
+    );
+    expect(fs.readdirSync(backupDir).filter((name) => name.startsWith("paperclip-"))).toEqual([]);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("does not start a JavaScript re-dump in auto mode when publishing the pg_dump archive fails", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-publish-failure-");
+    await withPgDumpFixture(backupDir, "#!/bin/sh\nprintf 'SELECT 1;\\n'\n", async () => {
+      await expect(runDatabaseBackup({
+        connectionString,
+        backupDir,
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+        backupEngine: "auto",
+        freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+      })).rejects.toThrow(/completion trailer is missing/);
+    });
+    expect(fs.readdirSync(backupDir).filter((name) => name.startsWith("paperclip-"))).toEqual([]);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it.skipIf(process.getuid?.() === 0)(
+    "fails the backup instead of the process when the archive cannot be read back",
+    async () => {
+      const connectionString = await createTempDatabase();
+      const backupDir = createTempDir("paperclip-db-verify-read-error-");
+      // The archive stays writable through the open descriptor, but the
+      // verification read gets EACCES when it opens the file.
+      const script = [
+        "#!/bin/sh",
+        `while ! ls '${backupDir}'/paperclip-*.partial >/dev/null 2>&1; do sleep 0.05; done`,
+        `chmod 000 '${backupDir}'/paperclip-*.partial`,
+        "printf 'SELECT 1;\\n-- PostgreSQL database dump complete\\n'",
+        "",
+      ].join("\n");
+      await withPgDumpFixture(backupDir, script, async () => {
+        await expect(runDatabaseBackup({
+          connectionString,
+          backupDir,
+          retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+          backupEngine: "pg_dump",
+          freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+        })).rejects.toThrow(/Backup archive verification failed .*EACCES/);
+      });
+      expect(fs.readdirSync(backupDir).filter((name) => name.startsWith("paperclip-"))).toEqual([]);
+    },
+    EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  );
+
+  it("removes abandoned partial archives before the free-space check and keeps live ones", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-abandoned-partial-");
+    const hourMs = 60 * 60 * 1000;
+    const partial = (name: string, ageMs: number) => {
+      const file = path.join(backupDir, name);
+      fs.writeFileSync(file, Buffer.alloc(1024));
+      const writtenAt = new Date(Date.now() - ageMs);
+      fs.utimesSync(file, writtenAt, writtenAt);
+      return file;
+    };
+    // The owner's deadline is in the name. A partial with a passed deadline has
+    // no owner, whatever its age. A partial with a future deadline can wait on
+    // a lock without writes for longer than this caller's own limit.
+    const expired = partial(`paperclip-20200101-000000.sql.gz.until-${Date.now() - 2 * hourMs}.partial`, 2 * hourMs);
+    const live = partial(`paperclip-20200101-000001.sql.gz.until-${Date.now() + 2 * hourMs}.partial`, 2 * hourMs);
+    // Partials from builds that did not record a deadline expire after a day.
+    const legacyOld = partial("paperclip-20200101-000002.sql.gz.partial", 25 * hourMs);
+    const legacyRecent = partial("paperclip-20200101-000003.sql.gz.partial", 2 * hourMs);
+    const otherPrefix = partial(`other-20200101-000000.sql.gz.until-${Date.now() - 2 * hourMs}.partial`, 2 * hourMs);
+
+    const result = await runDatabaseBackup({
+      connectionString,
+      backupDir,
+      retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      backupEngine: "javascript",
+      maxDurationSeconds: 60,
+      // The abandoned archives are what leave too little room for a new dump.
+      freeSpaceBytes: async () => (
+        fs.existsSync(expired) || fs.existsSync(legacyOld) ? 1024 : 10 * 1024 * 1024 * 1024
+      ),
+    });
+
+    expect(fs.existsSync(expired)).toBe(false);
+    expect(fs.existsSync(legacyOld)).toBe(false);
+    expect(fs.existsSync(live)).toBe(true);
+    expect(fs.existsSync(legacyRecent)).toBe(true);
+    expect(fs.existsSync(otherPrefix)).toBe(true);
+    expect(fs.existsSync(result.backupFile)).toBe(true);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("does not delete the partial of a live backup that waits on a lock under a longer time limit", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-live-partial-");
+    const holder = postgres(connectionString, { max: 1, onnotice: () => {} });
+    cleanups.push(() => holder.end({ timeout: 0 }));
+    await holder.unsafe(`
+      CREATE TABLE live_partial_fixture (id integer PRIMARY KEY);
+      INSERT INTO live_partial_fixture VALUES (1);
+    `);
+    const lockHolder = await holder.reserve();
+    let owner: ReturnType<typeof runDatabaseBackup> | null = null;
+    try {
+      await lockHolder`BEGIN`;
+      await lockHolder`LOCK TABLE live_partial_fixture IN ACCESS EXCLUSIVE MODE`;
+
+      // A server backup with a 2 h limit blocks on the lock and stops writing.
+      owner = runDatabaseBackup({
+        connectionString,
+        backupDir,
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+        backupEngine: "javascript",
+        maxDurationSeconds: 7200,
+        freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+      });
+      owner.catch(() => {});
+      let ownerPartial: string | undefined;
+      for (let attempt = 0; attempt < 100 && !ownerPartial; attempt++) {
+        ownerPartial = fs.readdirSync(backupDir).find((name) => name.endsWith(".partial"));
+        if (!ownerPartial) await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+      }
+      expect(ownerPartial).toBeDefined();
+      const ownerPartialPath = path.join(backupDir, ownerPartial!);
+      // Simulate 80 minutes without a write: longer than the caller's limit
+      // (default 1 h) plus the grace period, but inside the owner's 2 h limit.
+      const lastWrite = new Date(Date.now() - 80 * 60 * 1000);
+      fs.utimesSync(ownerPartialPath, lastWrite, lastWrite);
+
+      // A CLI backup with the default limit starts during the wait.
+      await expect(runDatabaseBackup({
+        connectionString,
+        backupDir,
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+        backupEngine: "javascript",
+        maxDurationSeconds: 1,
+        guardCheckIntervalMs: 20,
+        freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+      })).rejects.toThrow(/Database backup aborted after/);
+      expect(fs.existsSync(ownerPartialPath)).toBe(true);
+    } finally {
+      await lockHolder`ROLLBACK`.catch(() => {});
+      lockHolder.release();
+    }
+
+    const result = await owner!;
+    expect(fs.existsSync(result.backupFile)).toBe(true);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("does not stat the archive for every emitted JavaScript backup line", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-size-probe-");
+    const rows = 20_000;
+    const source = postgres(connectionString, { max: 1, onnotice: () => {} });
+    try {
+      await source.unsafe(`
+        CREATE TABLE size_probe_fixture (id integer PRIMARY KEY);
+        INSERT INTO size_probe_fixture SELECT g FROM generate_series(1, ${rows}) g;
+      `);
+    } finally {
+      await source.end();
+    }
+
+    partialProbes.count = 0;
+    const result = await runDatabaseBackup({
+      connectionString,
+      backupDir,
+      retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      backupEngine: "javascript",
+      guardCheckIntervalMs: 60_000,
+      freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+    });
+
+    expect(fs.existsSync(result.backupFile)).toBe(true);
+    // Each row emits an INSERT and a statement breakpoint. The probe must be
+    // throttled, not run once per line.
+    expect(partialProbes.count).toBeGreaterThan(0);
+    expect(partialProbes.count).toBeLessThan(rows / 10);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("rejects a JavaScript archive that drops free space below the floor before the first guard poll", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-final-free-space-");
+    let probes = 0;
+    await expect(runDatabaseBackup({
+      connectionString,
+      backupDir,
+      retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      backupEngine: "javascript",
+      guardCheckIntervalMs: 60_000,
+      // The preflight sees enough room. The finished archive used it up.
+      freeSpaceBytes: async () => (probes++ === 0 ? 10 * 1024 * 1024 * 1024 : 1024),
+    })).rejects.toThrow(/Database backup aborted: only .* free/);
+    expect(fs.readdirSync(backupDir).filter((name) => name.startsWith("paperclip-"))).toEqual([]);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("rejects a pg_dump archive that drops free space below the floor before the first guard poll", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-final-free-space-pg-dump-");
+    let probes = 0;
+    await withPgDumpFixture(
+      backupDir,
+      "#!/bin/sh\nprintf 'SELECT 1;\\n-- PostgreSQL database dump complete\\n'\n",
+      async () => {
+        await expect(runDatabaseBackup({
+          connectionString,
+          backupDir,
+          retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+          backupEngine: "pg_dump",
+          guardCheckIntervalMs: 60_000,
+          freeSpaceBytes: async () => (probes++ === 0 ? 10 * 1024 * 1024 * 1024 : 1024),
+        })).rejects.toThrow(/Database backup aborted: only .* free/);
+      },
+    );
+    expect(fs.readdirSync(backupDir).filter((name) => name.startsWith("paperclip-"))).toEqual([]);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
   it("preserves a post-pg_dump verification error without falling back or pruning", async () => {
     const connectionString = await createTempDatabase();
     const backupDir = createTempDir("checkpoint-pg-dump-");
     const executable = path.join(backupDir, "pg-dump-fixture");
-    fs.writeFileSync(executable, "#!/bin/sh\nprintf 'SELECT 1;\\n'\n", { mode: 0o700 });
+    fs.writeFileSync(executable, "#!/bin/sh\nprintf 'SELECT 1;\\n-- PostgreSQL database dump complete\\n'\n", { mode: 0o700 });
     const history = path.join(backupDir, "paperclip-history.sql.gz");
     const historyBytes = gzipSync("SELECT 'history';");
     fs.writeFileSync(history, historyBytes);
@@ -95,7 +541,7 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
         retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
         verifyBeforePrune: async archive => {
           verified++;
-          expect(gunzipSync(fs.readFileSync(archive)).toString()).toBe("SELECT 1;\n");
+          expect(gunzipSync(fs.readFileSync(archive)).toString()).toBe("SELECT 1;\n-- PostgreSQL database dump complete\n");
           throw failure;
         },
       })).rejects.toBe(failure);

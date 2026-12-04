@@ -1,8 +1,8 @@
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
-import { open as openFile } from "node:fs/promises";
+import { open as openFile, rename as renameFile, statfs as statfsFile } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
 import postgres from "postgres";
@@ -29,6 +29,31 @@ export type RunDatabaseBackupOptions = {
   excludeTables?: string[];
   nullifyColumns?: Record<string, string[]>;
   backupEngine?: "auto" | "pg_dump" | "javascript";
+  /**
+   * Free-space preflight multiplier applied to the live database size.
+   * Defaults to 3 (env: PAPERCLIP_BACKUP_FREE_SPACE_MULTIPLIER).
+   */
+  minFreeSpaceMultiplier?: number;
+  /**
+   * Absolute free-space floor in bytes. Defaults to 1 GiB
+   * (env: PAPERCLIP_BACKUP_MIN_FREE_BYTES). Set a larger host policy value
+   * (for example 15 GiB) on hosts that share the disk with other workloads.
+   */
+  minFreeBytes?: number;
+  /**
+   * Maximum compressed archive size in bytes. The dump is aborted cleanly when
+   * it is exceeded. Defaults to 8 GiB (env: PAPERCLIP_BACKUP_MAX_BYTES).
+   */
+  maxOutputBytes?: number;
+  /**
+   * Maximum wall-clock duration in seconds. The dump is aborted cleanly when it
+   * is exceeded. Defaults to 3600 (env: PAPERCLIP_BACKUP_MAX_SECONDS).
+   */
+  maxDurationSeconds?: number;
+  /** Test seam for free-space probes. */
+  freeSpaceBytes?: (directory: string) => Promise<number | null>;
+  /** Test seam for the guard poll interval. Defaults to 5000 ms. */
+  guardCheckIntervalMs?: number;
   /** Optional durability gate. A rejected archive must not prune history. */
   verifyBeforePrune?: (backupFile: string) => Promise<void>;
 };
@@ -74,6 +99,27 @@ const DEFAULT_BACKUP_WRITE_BUFFER_BYTES = 1024 * 1024;
 const BACKUP_DATA_CURSOR_ROWS = 100;
 const BACKUP_CLI_STDERR_BYTES = 64 * 1024;
 const BACKUP_BREAKPOINT_DETECT_BYTES = 64 * 1024;
+const DEFAULT_BACKUP_FREE_SPACE_MULTIPLIER = 3;
+const DEFAULT_BACKUP_MIN_FREE_BYTES = 1024 * 1024 * 1024; // 1 GiB host safety floor
+const DEFAULT_BACKUP_MAX_BYTES = 8 * 1024 * 1024 * 1024; // 8 GiB compressed
+const DEFAULT_BACKUP_MAX_SECONDS = 60 * 60; // 1 hour
+const BACKUP_GUARD_CHECK_INTERVAL_MS = 5_000;
+const BACKUP_FORCE_KILL_GRACE_MS = 5_000;
+const BACKUP_SIZE_PROBE_INTERVAL_MS = 250;
+const ABANDONED_PARTIAL_GRACE_MS = 10 * 60 * 1000;
+const LEGACY_PARTIAL_STALE_MS = 24 * 60 * 60 * 1000;
+const PARTIAL_DEADLINE_PATTERN = /\.sql\.gz\.until-(\d+)\.partial$/;
+const BACKUP_VERIFY_TAIL_BYTES = 8 * 1024;
+const PG_DUMP_COMPLETION_MARKER = "-- PostgreSQL database dump complete";
+const PAPERCLIP_COMPLETION_MARKER = "-- Paperclip database backup complete";
+
+/** A guard failure (space, size, or time) must never trigger a retry/fallback. */
+export class BackupGuardError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BackupGuardError";
+  }
+}
 
 const STATEMENT_BREAKPOINT = "-- paperclip statement breakpoint 69f6f3f1-42fd-46a6-bf17-d1d85f8f3900";
 
@@ -187,6 +233,39 @@ function pruneOldBackups(backupDir: string, retention: BackupRetentionPolicy, fi
   }
 
   return toDelete.length;
+}
+
+/**
+ * Delete `.partial` archives left by a process that stopped mid-backup.
+ * Retention never matches them, so without this they accumulate until the
+ * free-space preflight refuses every new backup. Each partial carries its
+ * owner's deadline in its name, and the owner's watchdog stops it at that
+ * deadline. Only the owner's deadline can show that the owner has stopped:
+ * a live dump that waits on a lock writes nothing, and its limit can be longer
+ * than this caller's limit.
+ */
+function removeAbandonedPartialBackups(backupDir: string, filenamePrefix: string): number {
+  if (!existsSync(backupDir)) return 0;
+  const now = Date.now();
+  let removed = 0;
+  for (const name of readdirSync(backupDir)) {
+    if (!name.startsWith(`${filenamePrefix}-`)) continue;
+    const deadline = PARTIAL_DEADLINE_PATTERN.exec(name);
+    // A partial without a deadline comes from a build that did not record one.
+    if (!deadline && !name.endsWith(".sql.gz.partial")) continue;
+    const fullPath = resolve(backupDir, name);
+    try {
+      const abandoned = deadline
+        ? now > Number(deadline[1]) + ABANDONED_PARTIAL_GRACE_MS
+        : now - statSync(fullPath).mtimeMs > LEGACY_PARTIAL_STALE_MS;
+      if (!abandoned) continue;
+      unlinkSync(fullPath);
+      removed++;
+    } catch {
+      // Best effort: another process may have published or removed it.
+    }
+  }
+  return removed;
 }
 
 function formatBackupSize(sizeBytes: number): string {
@@ -324,10 +403,299 @@ async function waitForChildExit(child: ReturnType<typeof spawn>, label: string):
   }
 }
 
+function formatByteCount(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "unknown";
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KiB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)}MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)}GiB`;
+}
+
+function readPositiveEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function readNonNegativeEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+async function defaultFreeSpaceBytes(directory: string): Promise<number | null> {
+  try {
+    const stat = await statfsFile(directory, { bigint: true });
+    return Number(stat.bavail * stat.bsize);
+  } catch {
+    return null;
+  }
+}
+
+type BackupGuardConfig = {
+  minFreeSpaceMultiplier: number;
+  minFreeBytes: number;
+  maxOutputBytes: number;
+  maxDurationSeconds: number;
+  guardCheckIntervalMs: number;
+  freeSpaceBytes: (directory: string) => Promise<number | null>;
+};
+
+function resolveBackupGuardConfig(opts: RunDatabaseBackupOptions): BackupGuardConfig {
+  return {
+    minFreeSpaceMultiplier: opts.minFreeSpaceMultiplier
+      ?? readPositiveEnv("PAPERCLIP_BACKUP_FREE_SPACE_MULTIPLIER", DEFAULT_BACKUP_FREE_SPACE_MULTIPLIER),
+    minFreeBytes: opts.minFreeBytes
+      ?? readNonNegativeEnv("PAPERCLIP_BACKUP_MIN_FREE_BYTES", DEFAULT_BACKUP_MIN_FREE_BYTES),
+    maxOutputBytes: opts.maxOutputBytes
+      ?? readPositiveEnv("PAPERCLIP_BACKUP_MAX_BYTES", DEFAULT_BACKUP_MAX_BYTES),
+    maxDurationSeconds: opts.maxDurationSeconds
+      ?? readPositiveEnv("PAPERCLIP_BACKUP_MAX_SECONDS", DEFAULT_BACKUP_MAX_SECONDS),
+    guardCheckIntervalMs: Math.max(1, Math.trunc(opts.guardCheckIntervalMs ?? BACKUP_GUARD_CHECK_INTERVAL_MS)),
+    freeSpaceBytes: opts.freeSpaceBytes ?? defaultFreeSpaceBytes,
+  };
+}
+
+async function assertBackupHasFreeSpace(
+  sql: ReturnType<typeof postgres>,
+  backupDir: string,
+  guard: BackupGuardConfig,
+): Promise<void> {
+  const rows = await sql<{ bytes: number }[]>`
+    SELECT pg_database_size(current_database())::float8 AS bytes
+  `;
+  const databaseBytes = Math.max(0, Math.trunc(Number(rows[0]?.bytes ?? 0)));
+  const freeBytes = await guard.freeSpaceBytes(backupDir);
+  if (freeBytes === null) {
+    throw new BackupGuardError(
+      `Refusing to start backup: cannot determine free space in ${backupDir}. `,
+    );
+  }
+  const requiredBytes = Math.max(
+    Math.ceil(databaseBytes * guard.minFreeSpaceMultiplier),
+    guard.minFreeBytes,
+  );
+  if (freeBytes < requiredBytes) {
+    const floor = guard.minFreeBytes > 0 ? `, floor ${formatByteCount(guard.minFreeBytes)}` : "";
+    throw new BackupGuardError(
+      `Refusing to start backup: ${formatByteCount(freeBytes)} free in ${backupDir} is below the required `
+        + `${formatByteCount(requiredBytes)} (${guard.minFreeSpaceMultiplier}x database size `
+        + `${formatByteCount(databaseBytes)}${floor}). Free disk space before you retry.`,
+    );
+  }
+}
+
+function isDiskSpaceError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as Record<string, unknown>;
+  if (record.code === "ENOSPC") return true;
+  return /ENOSPC|no space left on device/i.test(typeof record.message === "string" ? record.message : "");
+}
+
+type BackupWatchdog = {
+  check(): void;
+  /** Measure the closed archive and free space before it is published. */
+  finalCheck(): Promise<void>;
+  stop(): void;
+};
+
+/**
+ * One bounded watchdog for both engines. It aborts the dump when the archive
+ * grows past its limit, when the wall-clock budget runs out, or when the host
+ * runs out of free space. The dump is published only after a clean stop.
+ * The budget starts at `startedAtMs`, the start of the whole backup, so a
+ * JavaScript fallback after pg_dump does not get a second budget and the
+ * deadline in the partial file name stays true.
+ */
+function createBackupWatchdog(opts: {
+  partialFile: string;
+  guard: BackupGuardConfig;
+  startedAtMs: number;
+  onAbort: (reason: BackupGuardError) => void;
+}): BackupWatchdog {
+  const { startedAtMs } = opts;
+  let abortReason: BackupGuardError | null = null;
+  let inspection: Promise<void> | null = null;
+  let lastSizeProbeAtMs = Number.NEGATIVE_INFINITY;
+
+  const abort = (reason: BackupGuardError) => {
+    if (abortReason) return;
+    abortReason = reason;
+    try {
+      opts.onAbort(reason);
+    } catch {
+      // The caller still observes the abort reason through check().
+    }
+  };
+
+  const timeoutError = (elapsedSeconds: number) => new BackupGuardError(
+    `Database backup aborted after ${Math.round(elapsedSeconds)}s `
+      + `(limit ${opts.guard.maxDurationSeconds}s).`,
+  );
+  const sizeError = (archiveBytes: number) => new BackupGuardError(
+    `Database backup aborted: archive reached ${formatByteCount(archiveBytes)} `
+      + `(limit ${formatByteCount(opts.guard.maxOutputBytes)}).`,
+  );
+
+  const freeSpaceError = (freeBytes: number) => new BackupGuardError(
+    `Database backup aborted: only ${formatByteCount(freeBytes)} free `
+      + `(floor ${formatByteCount(opts.guard.minFreeBytes)}).`,
+  );
+
+  const inspectSynchronousBounds = (forceSizeProbe: boolean) => {
+    const nowMs = Date.now();
+    const elapsedSeconds = (nowMs - startedAtMs) / 1000;
+    if (elapsedSeconds > opts.guard.maxDurationSeconds) {
+      const reason = timeoutError(elapsedSeconds);
+      abort(reason);
+      throw reason;
+    }
+    // The JavaScript engine calls check() for every emitted line. statSync is
+    // a synchronous disk call, so the hot path probes the size at most once
+    // per interval. Polls and the final check always probe.
+    if (!forceSizeProbe && nowMs - lastSizeProbeAtMs < BACKUP_SIZE_PROBE_INTERVAL_MS) return;
+    lastSizeProbeAtMs = nowMs;
+    let archiveBytes = 0;
+    try {
+      archiveBytes = statSync(opts.partialFile).size;
+    } catch {
+      // The archive does not exist yet.
+    }
+    if (archiveBytes > opts.guard.maxOutputBytes) {
+      const reason = sizeError(archiveBytes);
+      abort(reason);
+      throw reason;
+    }
+  };
+
+  const probeFreeSpace = async (): Promise<number | null> => {
+    try {
+      return await opts.guard.freeSpaceBytes(dirname(opts.partialFile));
+    } catch {
+      // An unknown free-space reading never stops a backup.
+      return null;
+    }
+  };
+
+  const inspect = async () => {
+    if (abortReason || inspection) return;
+    inspection = (async () => {
+      try {
+        inspectSynchronousBounds(true);
+        const freeBytes = await probeFreeSpace();
+        if (freeBytes !== null && freeBytes < opts.guard.minFreeBytes) {
+          abort(freeSpaceError(freeBytes));
+        }
+      } catch {
+        // A synchronous bound already recorded the abort reason.
+      }
+    })().finally(() => {
+      inspection = null;
+    });
+    await inspection;
+  };
+
+  const timer = setInterval(() => {
+    void inspect();
+  }, opts.guard.guardCheckIntervalMs);
+  timer.unref?.();
+
+  return {
+    check() {
+      if (abortReason) throw abortReason;
+      inspectSynchronousBounds(false);
+    },
+    async finalCheck() {
+      // A poll that still waits on its free-space probe can record an abort.
+      await inspection;
+      if (abortReason) throw abortReason;
+      // A dump that finishes between two polls was never measured at its
+      // final size, and its last writes can take free space below the floor.
+      inspectSynchronousBounds(true);
+      const freeBytes = await probeFreeSpace();
+      if (freeBytes !== null && freeBytes < opts.guard.minFreeBytes) {
+        const reason = freeSpaceError(freeBytes);
+        abort(reason);
+        throw reason;
+      }
+    },
+    stop() {
+      clearInterval(timer);
+    },
+  };
+}
+
+/**
+ * Verify the compressed archive end to end: gzip must decompress without an
+ * error (this also validates the CRC) and the final SQL must carry a completion
+ * trailer. A killed or truncated dump never reaches the published filename.
+ */
+async function verifyBackupArchive(partialFile: string): Promise<void> {
+  const raw = createReadStream(partialFile);
+  const gunzip = createGunzip();
+  // `pipe` does not forward source errors. An open or read failure (EACCES,
+  // EIO, EMFILE) would otherwise be an uncaught exception that stops the server.
+  raw.once("error", (error) => gunzip.destroy(error));
+  let tail = "";
+  try {
+    for await (const chunk of raw.pipe(gunzip)) {
+      tail += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      if (tail.length > BACKUP_VERIFY_TAIL_BYTES) {
+        tail = tail.slice(-BACKUP_VERIFY_TAIL_BYTES);
+      }
+    }
+  } catch (error) {
+    throw new Error(
+      `Backup archive verification failed for ${basename(partialFile)}: `
+        + `${error instanceof Error ? error.message : String(error)}`,
+    );
+  } finally {
+    raw.destroy();
+    gunzip.destroy();
+  }
+  if (!tail.includes(PG_DUMP_COMPLETION_MARKER) && !tail.includes(PAPERCLIP_COMPLETION_MARKER)) {
+    throw new Error(
+      `Backup archive verification failed for ${basename(partialFile)}: completion trailer is missing`,
+    );
+  }
+}
+
+/**
+ * Cancel the dump's in-flight statements from a side connection. Closing the
+ * client socket rejects the JavaScript await, but a backend that is waiting on
+ * a table lock does not notice the socket until the lock is granted.
+ */
+async function cancelBackendQueries(
+  connectionString: string,
+  connectTimeout: number,
+  backendPids: number[],
+): Promise<void> {
+  if (backendPids.length === 0) return;
+  const canceller = postgres(connectionString, { max: 1, connect_timeout: connectTimeout, onnotice: () => {} });
+  try {
+    for (const pid of backendPids) {
+      await canceller`SELECT pg_cancel_backend(${pid})`;
+    }
+  } catch {
+    // Best effort: the guard error is what the caller must see.
+  } finally {
+    await canceller.end({ timeout: 0 }).catch(() => {});
+  }
+}
+
+async function publishBackupArchive(partialFile: string, backupFile: string): Promise<void> {
+  await verifyBackupArchive(partialFile);
+  await renameFile(partialFile, backupFile);
+}
+
 async function runPgDumpBackup(opts: {
   connectionString: string;
-  backupFile: string;
+  partialFile: string;
   connectTimeout: number;
+  guard: BackupGuardConfig;
+  startedAtMs: number;
 }): Promise<void> {
   const pgDumpBin = process.env.PAPERCLIP_PG_DUMP_PATH || "pg_dump";
   const child = spawn(
@@ -353,10 +721,51 @@ async function runPgDumpBackup(opts: {
     throw new Error("pg_dump did not expose stdout");
   }
 
-  await Promise.all([
-    pipeline(child.stdout, createGzip(), createWriteStream(opts.backupFile)),
-    waitForChildExit(child, pgDumpBin),
-  ]);
+  // `child.killed` turns true as soon as a signal is sent, not when the child
+  // exits, so it cannot decide whether a SIGTERM was ignored.
+  let childExited = false;
+  child.once("exit", () => {
+    childExited = true;
+  });
+
+  let guardError: BackupGuardError | null = null;
+  const watchdog = createBackupWatchdog({
+    partialFile: opts.partialFile,
+    guard: opts.guard,
+    startedAtMs: opts.startedAtMs,
+    onAbort: (reason) => {
+      guardError = reason;
+      if (childExited) return;
+      child.kill("SIGTERM");
+      const forceKill = setTimeout(() => {
+        if (!childExited) child.kill("SIGKILL");
+      }, BACKUP_FORCE_KILL_GRACE_MS);
+      forceKill.unref?.();
+    },
+  });
+
+  const archiveWrite = pipeline(
+    child.stdout,
+    createGzip(),
+    createWriteStream(opts.partialFile),
+  );
+  // Observe the rejection immediately: an abort destroys the stream pair and
+  // the rejection must not surface as an unhandled rejection.
+  archiveWrite.catch(() => {});
+
+  try {
+    await Promise.all([archiveWrite, waitForChildExit(child, pgDumpBin)]);
+    // Check the closed archive and free space before the caller publishes it.
+    await watchdog.finalCheck();
+  } catch (error) {
+    if (!childExited) child.kill("SIGKILL");
+    await archiveWrite.catch(() => {});
+    throw guardError ?? error;
+  } finally {
+    watchdog.stop();
+  }
+
+  if (guardError) throw guardError;
 }
 
 async function restoreWithPsql(opts: RunDatabaseRestoreOptions, connectTimeout: number): Promise<void> {
@@ -449,23 +858,27 @@ async function* readRestoreStatements(backupFile: string): AsyncGenerator<string
   }
 }
 
-export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes = DEFAULT_BACKUP_WRITE_BUFFER_BYTES) {
-  const filePromise = openFile(filePath, "w");
-  const flushThreshold = Math.max(1, Math.trunc(maxBufferedBytes));
+type BufferedTextWriter = {
+  emit(line: string): void;
+  drain(): Promise<void>;
+  writeRaw(chunk: string | Buffer): Promise<void>;
+  close(): Promise<void>;
+  abort(): Promise<void>;
+};
+
+function createBufferedTextWriter(opts: {
+  writeChunk: (chunk: string | Buffer) => Promise<void>;
+  finish: () => Promise<void>;
+  abort: () => Promise<void>;
+  label: string;
+  maxBufferedBytes?: number;
+}): BufferedTextWriter {
+  const flushThreshold = Math.max(1, Math.trunc(opts.maxBufferedBytes ?? DEFAULT_BACKUP_WRITE_BUFFER_BYTES));
   let bufferedLines: string[] = [];
   let bufferedBytes = 0;
   let firstChunk = true;
   let closed = false;
   let pendingWrite = Promise.resolve();
-
-  const writeChunk = async (chunk: string | Buffer): Promise<void> => {
-    const file = await filePromise;
-    if (typeof chunk === "string") {
-      await file.write(chunk, null, "utf8");
-    } else {
-      await file.write(chunk);
-    }
-  };
 
   const flushBufferedLines = () => {
     if (bufferedLines.length === 0) return;
@@ -475,13 +888,13 @@ export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes 
     const chunkBody = linesToWrite.join("\n");
     const chunk = firstChunk ? chunkBody : `\n${chunkBody}`;
     firstChunk = false;
-    pendingWrite = pendingWrite.then(() => writeChunk(chunk));
+    pendingWrite = pendingWrite.then(() => opts.writeChunk(chunk));
   };
 
   return {
     emit(line: string) {
       if (closed) {
-        throw new Error(`Cannot write to closed backup file: ${filePath}`);
+        throw new Error(`Cannot write to closed backup output: ${opts.label}`);
       }
       bufferedLines.push(line);
       bufferedBytes += Buffer.byteLength(line, "utf8") + 1;
@@ -491,18 +904,18 @@ export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes 
     },
     async drain() {
       if (closed) {
-        throw new Error(`Cannot drain closed backup file: ${filePath}`);
+        throw new Error(`Cannot drain closed backup output: ${opts.label}`);
       }
       flushBufferedLines();
       await pendingWrite;
     },
     async writeRaw(chunk: string | Buffer) {
       if (closed) {
-        throw new Error(`Cannot write to closed backup file: ${filePath}`);
+        throw new Error(`Cannot write to closed backup output: ${opts.label}`);
       }
       flushBufferedLines();
       firstChunk = false;
-      pendingWrite = pendingWrite.then(() => writeChunk(chunk));
+      pendingWrite = pendingWrite.then(() => opts.writeChunk(chunk));
       await pendingWrite;
     },
     async close() {
@@ -510,8 +923,7 @@ export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes 
       closed = true;
       flushBufferedLines();
       await pendingWrite;
-      const file = await filePromise;
-      await file.close();
+      await opts.finish();
     },
     async abort() {
       if (closed) return;
@@ -519,6 +931,30 @@ export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes 
       bufferedLines = [];
       bufferedBytes = 0;
       await pendingWrite.catch(() => {});
+      await opts.abort().catch(() => {});
+    },
+  };
+}
+
+/** File-backed writer used by tests and by callers that need a plain SQL file. */
+export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes = DEFAULT_BACKUP_WRITE_BUFFER_BYTES) {
+  const filePromise = openFile(filePath, "w");
+  return createBufferedTextWriter({
+    label: filePath,
+    maxBufferedBytes,
+    writeChunk: async (chunk) => {
+      const file = await filePromise;
+      if (typeof chunk === "string") {
+        await file.write(chunk, null, "utf8");
+      } else {
+        await file.write(chunk);
+      }
+    },
+    finish: async () => {
+      const file = await filePromise;
+      await file.close();
+    },
+    abort: async () => {
       await filePromise.then((file) => file.close()).catch(() => {});
       if (existsSync(filePath)) {
         try {
@@ -528,7 +964,35 @@ export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes 
         }
       }
     },
-  };
+  });
+}
+
+/** Streaming writer: SQL is gzipped as it is produced; no plain .sql file exists. */
+function createBufferedGzipWriter(
+  gzipStream: ReturnType<typeof createGzip>,
+  label: string,
+  maxBufferedBytes = DEFAULT_BACKUP_WRITE_BUFFER_BYTES,
+): BufferedTextWriter {
+  return createBufferedTextWriter({
+    label,
+    maxBufferedBytes,
+    writeChunk: (chunk) => new Promise<void>((resolve, reject) => {
+      gzipStream.write(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk, (error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    }),
+    finish: () => new Promise<void>((resolve, reject) => {
+      gzipStream.once("error", reject);
+      gzipStream.end(() => {
+        gzipStream.off("error", reject);
+        resolve();
+      });
+    }),
+    abort: async () => {
+      gzipStream.destroy();
+    },
+  });
 }
 
 export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise<RunDatabaseBackupResult> {
@@ -551,25 +1015,46 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   // Initial and final sleep checks can run within the same second. A failed
   // second checkpoint must never overwrite the first verified recovery point.
   const checkpointSuffix = opts.verifyBeforePrune ? `-${randomUUID()}` : "";
-  const sqlFile = resolve(opts.backupDir, `${filenamePrefix}-${timestamp()}${checkpointSuffix}.sql`);
-  const backupFile = `${sqlFile}.gz`;
-  const writer = createBufferedTextFileWriter(sqlFile);
+  const backupFile = resolve(opts.backupDir, `${filenamePrefix}-${timestamp()}${checkpointSuffix}.sql.gz`);
+  const guard = resolveBackupGuardConfig(opts);
+  const startedAtMs = Date.now();
+  // Never write directly to the published filename. A killed dump leaves only
+  // a .partial file, which retention can identify without inspecting contents.
+  // The name carries this backup's deadline, so another backup can tell when
+  // the partial has no owner (see removeAbandonedPartialBackups).
+  const deadlineMs = startedAtMs + guard.maxDurationSeconds * 1000;
+  const partialFile = `${backupFile}.until-${deadlineMs}.partial`;
+  let writer: BufferedTextWriter | null = null;
+  let gzipPipeline: Promise<void> | null = null;
+  let watchdog: BackupWatchdog | null = null;
+  let jsAbortReason: BackupGuardError | null = null;
+  let jsQueryCancel: Promise<void> | null = null;
 
   try {
+    await sql`SELECT 1`;
+    removeAbandonedPartialBackups(opts.backupDir, filenamePrefix);
+    await assertBackupHasFreeSpace(sql, opts.backupDir, guard);
+
     if (backupEngine === "pg_dump" || (backupEngine === "auto" && canUsePgDump)) {
-      await sql`SELECT 1`;
       let dumped = false;
       try {
         await closeSql();
         await runPgDumpBackup({
           connectionString: opts.connectionString,
-          backupFile,
+          partialFile,
           connectTimeout,
+          guard,
+          startedAtMs,
         });
         dumped = true;
       } catch (error) {
-        if (existsSync(backupFile)) {
-          try { unlinkSync(backupFile); } catch { /* ignore */ }
+        if (existsSync(partialFile)) {
+          try { unlinkSync(partialFile); } catch { /* ignore */ }
+        }
+        // A guard abort or a full disk must never trigger the slower JavaScript
+        // retry: the correct action is to stop and keep the host responsive.
+        if (error instanceof BackupGuardError || isDiskSpaceError(error)) {
+          throw error;
         }
         if (backupEngine === "pg_dump") {
           throw error;
@@ -579,10 +1064,10 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         sqlClosed = false;
       }
       if (dumped) {
-        // Only an engine failure can select the JavaScript fallback. Once
-        // pg_dump succeeds, archive verification or persistence failures
-        // must retain their original error and must not reuse a closed writer.
-        await writer.abort();
+        // Publish outside the fallback catch: pg_dump already exported the
+        // database, so a verify or rename failure must surface as itself
+        // instead of starting a second full export through JavaScript.
+        await publishBackupArchive(partialFile, backupFile);
         const sizeBytes = statSync(backupFile).size;
         await opts.verifyBeforePrune?.(backupFile);
         const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
@@ -591,8 +1076,44 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     }
 
     await sql`SELECT 1`;
+    // Backends serving this dump. The watchdog cancels their statements on
+    // abort, so a query queued behind a table lock cannot outlast the limit.
+    const dumpBackendPids = new Set<number>();
+    const [mainBackend] = await sql<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+    if (mainBackend) dumpBackendPids.add(mainBackend.pid);
+    let activeCopySql: ReturnType<typeof postgres> | null = null;
 
-    const emit = (line: string) => writer.emit(line);
+    // JavaScript fallback: compress while producing SQL. The old path wrote a
+    // full plain .sql file first, which is what consumed 16.6 GB in 3 minutes.
+    const gzipStream = createGzip();
+    gzipPipeline = pipeline(gzipStream, createWriteStream(partialFile));
+    // Observe the rejection immediately so an abort does not surface as an
+    // unhandled rejection before the backup catch block awaits it.
+    gzipPipeline.catch(() => {});
+    const jsWriter = createBufferedGzipWriter(gzipStream, partialFile);
+    writer = jsWriter;
+    const jsWatchdog = createBackupWatchdog({
+      partialFile,
+      guard,
+      startedAtMs,
+      onAbort: (reason) => {
+        jsAbortReason = reason;
+        gzipStream.destroy();
+        const pids = [...dumpBackendPids];
+        // Closing the clients rejects the pending await now; the cancel stops
+        // the server-side statement now instead of when its lock is granted.
+        void sql.end({ timeout: 0 }).catch(() => {});
+        void activeCopySql?.end({ timeout: 0 }).catch(() => {});
+        jsQueryCancel = cancelBackendQueries(opts.connectionString, connectTimeout, pids);
+      },
+    });
+    watchdog = jsWatchdog;
+    const checkGuard = () => jsWatchdog.check();
+
+    const emit = (line: string) => {
+      checkGuard();
+      jsWriter.emit(line);
+    };
     const emitStatement = (statement: string) => {
       emit(statement);
       emit(STATEMENT_BREAKPOINT);
@@ -974,23 +1495,35 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       const colNames = cols.map((c) => `"${c.column_name}"`).join(", ");
 
       emit(`-- Data for: ${schema_name}.${tablename} (${count[0]!.n} rows)`);
+      checkGuard();
 
       const nullifiedColumns = nullifiedColumnsByTable.get(currentTableKey) ?? new Set<string>();
       if (effectiveBackupEngine !== "javascript" && nullifiedColumns.size === 0) {
         emit(`COPY ${qualifiedTableName} (${colNames}) FROM stdin;`);
-        await writer.writeRaw("\n");
+        await jsWriter.writeRaw("\n");
         const copySql = postgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+        activeCopySql = copySql;
+        let copyBackendPid: number | null = null;
         try {
+          const [copyBackend] = await copySql<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+          if (copyBackend) {
+            copyBackendPid = copyBackend.pid;
+            dumpBackendPids.add(copyBackendPid);
+          }
+          checkGuard();
           const copyStream = await copySql
             .unsafe(`COPY ${qualifiedTableName} (${colNames}) TO STDOUT`)
             .readable();
           for await (const chunk of copyStream) {
-            await writer.writeRaw(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+            checkGuard();
+            await jsWriter.writeRaw(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
           }
         } finally {
+          activeCopySql = null;
+          if (copyBackendPid !== null) dumpBackendPids.delete(copyBackendPid);
           await copySql.end();
         }
-        await writer.writeRaw("\\.\n");
+        await jsWriter.writeRaw("\\.\n");
         emitStatementBoundary();
         emit("");
         continue;
@@ -1006,13 +1539,14 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         .values()
         .cursor(BACKUP_DATA_CURSOR_ROWS) as AsyncIterable<unknown[][]>;
       for await (const rows of rowCursor) {
+        checkGuard();
         for (const row of rows) {
           const values = row.map((rawValue, index) =>
             formatSqlValue(rawValue, cols[index]?.column_name, nullifiedColumns, cols[index]?.data_type),
           );
           emitStatement(`INSERT INTO ${qualifiedTableName} (${colNames})${overrideIdentity ? " OVERRIDING SYSTEM VALUE" : ""} VALUES (${values.join(", ")});`);
         }
-        await writer.drain();
+        await jsWriter.drain();
       }
       emit("");
     }
@@ -1064,14 +1598,16 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
 
     emitStatement("COMMIT;");
     emit("");
+    emit(PAPERCLIP_COMPLETION_MARKER);
 
-    await writer.close();
-
-    // Compress the SQL file with gzip
-    const sqlReadStream = createReadStream(sqlFile);
-    const gzWriteStream = createWriteStream(backupFile);
-    await pipeline(sqlReadStream, createGzip(), gzWriteStream);
-    unlinkSync(sqlFile);
+    await jsWriter.close();
+    await gzipPipeline;
+    // gzip writes its last block and trailer on close, after the final
+    // in-stream check. Measure the finished archive and free space before it
+    // is published.
+    await jsWatchdog.finalCheck();
+    jsWatchdog.stop();
+    await publishBackupArchive(partialFile, backupFile);
 
     const sizeBytes = statSync(backupFile).size;
     await opts.verifyBeforePrune?.(backupFile);
@@ -1083,14 +1619,21 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       prunedCount,
     };
   } catch (error) {
-    await writer.abort();
+    await writer?.abort();
+    if (gzipPipeline) {
+      await gzipPipeline.catch(() => {});
+    }
+    watchdog?.stop();
+    await jsQueryCancel;
+    if (existsSync(partialFile)) {
+      try { unlinkSync(partialFile); } catch { /* ignore */ }
+    }
     if (existsSync(backupFile)) {
       try { unlinkSync(backupFile); } catch { /* ignore */ }
     }
-    if (existsSync(sqlFile)) {
-      try { unlinkSync(sqlFile); } catch { /* ignore */ }
-    }
-    throw error;
+    // A watchdog abort closes the dump's connections, so the pending query
+    // rejects with a connection error. Report the limit that fired instead.
+    throw jsAbortReason ?? error;
   } finally {
     await closeSql();
   }
