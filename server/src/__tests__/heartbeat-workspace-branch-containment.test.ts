@@ -1126,7 +1126,7 @@ describeEmbeddedPostgres("heartbeat workspace branch containment", () => {
     expect(await readFile(path.join(seeded.worktree, "retained.txt"), "utf8")).toBe("unexported original task edits\n");
   });
 
-  it("blocks projectless isolated git-worktree issues before dispatch", async () => {
+  async function seedProjectlessWorktreeIssue() {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const issueId = randomUUID();
@@ -1175,6 +1175,11 @@ describeEmbeddedPostgres("heartbeat workspace branch containment", () => {
         workspaceStrategy: { type: "git_worktree" },
       },
     });
+    return { companyId, agentId, issueId };
+  }
+
+  it("blocks projectless isolated git-worktree issues before dispatch", async () => {
+    const { companyId, agentId, issueId } = await seedProjectlessWorktreeIssue();
 
     const routineEvents: string[] = [];
     const unsubscribeRoutine = subscribeDatabaseWork(db, DELIVERY_QUEUES.routineExecutionStatus, event => routineEvents.push(event));
@@ -1256,6 +1261,30 @@ describeEmbeddedPostgres("heartbeat workspace branch containment", () => {
       hasResolvablePriorSessionWorkspace: false,
     });
   });
+
+  it("admits an issue wake when every pool connection is held by a wake transaction", async () => {
+    // Live 2026-12-04: ten concurrent wakes each held a pool connection inside
+    // the admission transaction and then read the task session on the pool, so
+    // all ten waited on each other inside Node. A one-connection pool is the
+    // single-wake version of that deadlock.
+    const { issueId, agentId } = await seedProjectlessWorktreeIssue();
+    const narrowDb = createDb(externalTestDatabaseUrl ?? tempDb!.connectionString, { maxConnections: 1 });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const outcome = await Promise.race([
+        // issue_assigned starts a fresh session and skips the task-session read.
+        heartbeatService(narrowDb).wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+          payload: { issueId }, contextSnapshot: { issueId, wakeReason: "issue_commented" } }).then(run => ({ run })),
+        new Promise<"deadlocked">(resolve => { timer = setTimeout(() => resolve("deadlocked"), 15_000); }),
+      ]);
+      expect(outcome).toEqual({ run: null });
+    } finally {
+      clearTimeout(timer);
+      await narrowDb.$client.end({ timeout: 1 });
+    }
+    const [issue] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+    expect(issue?.status).toBe("blocked");
+  }, 30_000);
 
   it.each([
     ["workspace-runtime fresh worktree reuse", "fresh_realize" as const, null],
