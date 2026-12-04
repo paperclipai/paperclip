@@ -509,12 +509,42 @@ export async function prepareRemoteRepository(input: {
   return value;
 }
 
-async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string) {
+/** How much the capture will read: the workspace size measured without reading file contents. */
+export type RemoteWorkspaceCaptureSize = { byteSize: number; entries: number; complete: boolean };
+
+// Lstat-only walk bound. A tree that cannot even be listed in this time is far
+// larger than the fixed capture budget covers.
+const CAPTURE_SIZE_WALK_BUDGET_MS = 15_000;
+
+/**
+ * The capture command's deadline. Capture reads and hashes every workspace byte
+ * more than once and copies the Git object store, so its cost grows with the
+ * workspace. Sandboxes have sustained about 13 MiB/s; this allows 4 MiB/s plus
+ * 1 ms per entry. Small workspaces keep the fixed 300 s budget, an unknown size
+ * keeps it too, and a size the walk could not finish gets the transfer ceiling.
+ */
+export function remoteWorkspaceCaptureTimeoutMs(size: RemoteWorkspaceCaptureSize | null) {
+  if (!size) return WORKSPACE_COMMAND_TIMEOUT_MS;
+  if (!size.complete) return MAX_SANDBOX_SYNC_TIMEOUT_MS;
+  return Math.min(MAX_SANDBOX_SYNC_TIMEOUT_MS, Math.max(WORKSPACE_COMMAND_TIMEOUT_MS,
+    60_000 + Math.ceil(size.byteSize / 1024 ** 2) * 250 + size.entries));
+}
+
+function parseCaptureSize(output: string): RemoteWorkspaceCaptureSize | null {
+  try {
+    const value = JSON.parse(output.trim()) as Partial<RemoteWorkspaceCaptureSize> | null;
+    if (!value || typeof value.complete !== "boolean" || !Number.isSafeInteger(value.byteSize) || value.byteSize! < 0
+      || !Number.isSafeInteger(value.entries) || value.entries! < 0) return null;
+    return { byteSize: value.byteSize!, entries: value.entries!, complete: value.complete };
+  } catch { return null; }
+}
+
+async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string, measure = false) {
   if (!/^[a-f0-9-]{36}$/.test(operationId)) throw new Error("remote_workspace_operation_identity_invalid");
   const directory = path.posix.join(remoteCwd, ".paperclip-runtime", "workspace-snapshots", operationId);
   const helper = path.posix.join(directory, "archive.cjs");
   const install = String.raw`const fs=require('node:fs/promises'),path=require('node:path');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}(async()=>{
-   const [root,dir,file,body]=process.argv.slice(1);let p='/';
+   const [root,dir,file,body,measure]=process.argv.slice(1);let p='/';
    for(const s of root.split('/').filter(Boolean)){p=path.join(p,s);await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe');}
    for(const s of path.relative(root,dir).split('/')){p=path.join(p,s);await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe');}
    const existing=await fs.lstat(file).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(existing&&(!existing.isFile()||existing.isSymbolicLink()))throw Error('unsafe');
@@ -522,10 +552,30 @@ async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: st
    // A failed write can leave partial bytes. Remove only the temporary file this run created.
    try{await fs.writeFile(temp,Buffer.from(body,'base64'),{mode:0o600,flag:'wx'});await fs.rename(temp,file);}
    catch(e){if(e?.code!=='EEXIST')await fs.rm(temp,{force:true}).catch(()=>{});throw e;}
+   // Size the capture deadline without reading contents or following links.
+   // Paperclip runtime state is never captured, nor is a reinstallable
+   // dependency tree that capture finds untracked (same markers). A failed walk
+   // reports no size. A restore installs the helper in the workspace parent and
+   // reads nothing there, so it does not walk.
+   if(measure!=='measure'){process.stdout.write('null');return;}
+   const deadline=Date.now()+${CAPTURE_SIZE_WALK_BUDGET_MS};
+   const marker=async p=>{const s=await fs.lstat(p).catch(()=>null);return Boolean(s?.isFile()&&!s.isSymbolicLink())};
+   const size=await(async()=>{let byteSize=0,entries=0;const pending=[root];
+    while(pending.length){const current=pending.pop();
+     for(const entry of await fs.readdir(current,{withFileTypes:true})){
+      if(current===root&&entry.name==='.paperclip-runtime')continue;
+      if(Date.now()>deadline)return {byteSize,entries,complete:false};
+      const next=path.join(current,entry.name);
+      if(entry.isDirectory()&&await marker(entry.name==='node_modules'?path.join(current,'package.json'):path.join(next,'pyvenv.cfg')))continue;
+      entries++;if(entry.isDirectory())pending.push(next);else if(entry.isFile())byteSize+=(await fs.lstat(next)).size;}}
+    return {byteSize,entries,complete:true};})().catch(()=>null);
+   process.stdout.write(JSON.stringify(size));
   })().catch(error=>{const detail=failureDetail(error),message=diskFull(error)?${JSON.stringify(REMOTE_WORKSPACE_SANDBOX_DISK_FULL)}
    :captureFailure(error)??'remote_workspace_capture_failed: stage=helper'+(detail?' '+detail:'');process.stderr.write(message);process.exitCode=1});`;
-  await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper, Buffer.from(remoteWorkspaceArchiveScript()).toString("base64")]);
-  return { directory, helper, archive: path.posix.join(directory, "workspace.pcws"), receipt: path.posix.join(directory, "receipt.json") };
+  const output = await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper, Buffer.from(remoteWorkspaceArchiveScript()).toString("base64"),
+    ...(measure ? ["measure"] : [])]);
+  return { directory, helper, archive: path.posix.join(directory, "workspace.pcws"), receipt: path.posix.join(directory, "receipt.json"),
+    size: parseCaptureSize(output) };
 }
 
 /** Only immutable operation staging is removed; working files are never a target. */
@@ -656,7 +706,7 @@ async function captureSandboxWorkspaceArchive(input: {
 }) {
   const timing = input.timing ?? {};
   const captureStarted = performance.now();
-  const staged = await installArchiveHelper(input.target, input.remoteCwd, input.operationId);
+  const staged = await installArchiveHelper(input.target, input.remoteCwd, input.operationId, true);
   // Publish the archive and receipt as one immutable directory. Concurrent
   // invocations own separate attempts; no invocation unlinks another's archive.
   const capture = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}(async()=>{
@@ -694,7 +744,8 @@ async function captureSandboxWorkspaceArchive(input: {
       +(own?' '+(helper?own.split(' ').map(field=>'helper_'+field).join(' '):own):'');
     })());process.exitCode=1;
   });`;
-  const { layout, ...receipt } = JSON.parse(await command(input.target, "capture", ["-e", capture, staged.helper, input.remoteCwd, staged.directory])) as {
+  const { layout, ...receipt } = JSON.parse(await command(input.target, "capture", ["-e", capture, staged.helper, input.remoteCwd, staged.directory],
+    undefined, remoteWorkspaceCaptureTimeoutMs(staged.size))) as {
     manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured";
   };
   if (!["legacy", "captured"].includes(layout) || !/^[a-f0-9]{64}$/.test(receipt.manifestDigest) || !/^[a-f0-9]{64}$/.test(receipt.sha256)
