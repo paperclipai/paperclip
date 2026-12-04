@@ -14,7 +14,7 @@ import { parseSwarmCommand, planSubmission, swarmRunSettingsRefusal } from "./co
 import { ComposerAddMenu } from "./ComposerAddMenu";
 import { QuestionForm } from "./QuestionForm";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Agent, HeartbeatRun, IssueAssigneeAdapterOverrides, IssueWorkMode } from "@paperclipai/shared";
+import type { ActivityEvent, Agent, HeartbeatRun, IssueAssigneeAdapterOverrides, IssueComment, IssueWorkMode } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
@@ -34,6 +34,8 @@ import { useAccountBoundMutation } from "../../hooks/useAccountBoundMutation";
 import { waitForStoppedRuns } from "../../lib/wait-for-stopped-runs";
 import { getLastComposerEffort } from "../../lib/recent-composer-effort";
 import type { ComposerRunSettings } from "./composer-run-settings";
+import { issuesApi } from "@/api/issues";
+import { recallableInput, sentTaskCommentIds, useTaskChatInputHistory } from "./useTaskChatInputHistory";
 
 // The session lookup never answers on its own; tests set the account directly.
 vi.mock("../../api/auth", async (importOriginal) => {
@@ -4269,5 +4271,87 @@ describe("composer Stop", () => {
     await flushAsync();
     expect(stopButton()).toBeNull();
     expect(sendButton().disabled).toBe(failed);
+  });
+});
+
+describe("task input history", () => {
+  const scope = { companyId: "company", issueId: "task", userId: "board-user" };
+
+  function comment(id: string, overrides: Partial<IssueComment> = {}): IssueComment {
+    return {
+      ...scope, id, body: id, origin: "comment", clientRequestId: `request-${id}`,
+      authorType: "user", authorUserId: scope.userId, authorAgentId: null,
+      presentation: null, metadata: null, createdAt: new Date(0), updatedAt: new Date(0),
+      ...overrides,
+    };
+  }
+
+  it("uses only attributed task input and removes original file attachments", () => {
+    const body = "Keep this text.\n\n[report](/api/attachments/file/content)\n![photo](/api/attachments/image/content)";
+    expect(recallableInput(comment("sent", { body }), scope)).toEqual({ id: "sent", body: "Keep this text." });
+    for (const override of [
+      { companyId: "other-company" },
+      { issueId: "other-task" },
+      { authorUserId: "different-user" },
+      { authorType: "agent" },
+      { authorType: "system" },
+      { createdByRunId: "run" },
+      { derivedAuthorAgentId: "agent" },
+      { onBehalfOfUserId: scope.userId },
+      { metadata: { version: 1, sourceChannel: "slack", sections: [] } },
+      { origin: "fast_response" },
+      { clientRequestId: null },
+      { deletedAt: new Date(0) },
+      { presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false } },
+    ] satisfies Partial<IssueComment>[]) {
+      expect(recallableInput(comment("ignored", override), scope)).toBeNull();
+    }
+  });
+
+  it("uses an original board activity receipt for a comment without a request ID", () => {
+    const old = comment("historic", { clientRequestId: null });
+    const activity: ActivityEvent = {
+      id: "activity", companyId: scope.companyId, entityId: scope.issueId, entityType: "issue",
+      action: "issue.comment_added", actorType: "user", actorId: scope.userId,
+      agentId: null, runId: null, createdAt: new Date(0), details: { commentId: old.id },
+    };
+    expect(recallableInput(old, scope, sentTaskCommentIds([activity], scope).has(old.id))?.id).toBe(old.id);
+    for (const override of [
+      { actorId: "different-user" },
+      { companyId: "other-company" },
+      { entityId: "other-task" },
+      { runId: "run" },
+      { actorType: "plugin", action: "issue.comment.created" },
+    ] satisfies Partial<ActivityEvent>[]) {
+      expect(recallableInput(old, scope, sentTaskCommentIds([{ ...activity, ...override }], scope).has(old.id))).toBeNull();
+    }
+  });
+
+  it("keeps cached comments behind the live queue until delivery and honors deletion", async () => {
+    const queued = comment("second", { createdAt: new Date(2) });
+    const sent = comment("first", { createdAt: new Date(1) });
+    const list = vi.spyOn(issuesApi, "listComments").mockResolvedValue([queued, sent]);
+    let history!: ReturnType<typeof useTaskChatInputHistory>;
+    function Probe({ queue, live }: { queue: ReadonlySet<string>; live: IssueComment[] }) {
+      history = useTaskChatInputHistory(scope, true, queue, live, null);
+      return null;
+    }
+    const move = (direction: "older" | "newer" | "cancel") => flushSync(() => history.move(direction, () => true));
+    try {
+      render(<Probe queue={new Set([queued.id])} live={[]} />);
+      move("older");
+      await vi.waitFor(() => expect(history.active?.id).toBe(sent.id));
+      move("cancel");
+      render(<Probe queue={new Set()} live={[]} />);
+      move("older");
+      expect(history.active?.id).toBe(queued.id);
+      move("cancel");
+      render(<Probe queue={new Set()} live={[{ ...queued, deletedAt: new Date(3) }]} />);
+      move("older");
+      expect(history.active?.id).toBe(sent.id);
+      expect(list).toHaveBeenCalledTimes(1);
+    } finally {
+      list.mockRestore();
+    }
   });
 });
