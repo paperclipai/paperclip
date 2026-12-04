@@ -114,6 +114,24 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
     expect(byTitle.get("manual-task")).toMatchObject({ isParticipantForMe: true, isRecentEligibleForMe: true });
   });
 
+  it("admits a routine task the viewer opened to Recents without Mine participation", async () => {
+    const f = await fixture();
+    const user = f.actor.userId!;
+    const rows = await ctx.db.insert(issues).values(["opened", "opened-by-other", "never-opened"].map(title => ({
+      companyId: f.companyId, title, originKind: "routine_execution", responsibleUserId: user,
+    }))).returning();
+    const id = (name: string) => rows.find(row => row.title === name)!.id;
+    await ctx.db.insert(issueReadStates).values([
+      { companyId: f.companyId, issueId: id("opened"), userId: user },
+      { companyId: f.companyId, issueId: id("opened-by-other"), userId: "other-user" },
+    ]);
+    const res = await request(app(f.actor)).get(url(f.companyId)).query({ ids: rows.map(row => row.id).join(","), navigation: "true" }).expect(200);
+    const byTitle = new Map(res.body.map((row: { title: string }) => [row.title, row]));
+    expect(byTitle.get("opened")).toMatchObject({ isParticipantForMe: false, isRecentEligibleForMe: true });
+    expect(byTitle.get("opened-by-other")).toMatchObject({ isParticipantForMe: false, isRecentEligibleForMe: false });
+    expect(byTitle.get("never-opened")).toMatchObject({ isParticipantForMe: false, isRecentEligibleForMe: false });
+  });
+
   it("matches the inbox unread predicate across participation, request, withdrawal and read histories", async () => {
     const f = await fixture();
     const user = f.actor.userId!;

@@ -26,7 +26,7 @@ const NO_PINNED_TASKS: readonly IssueSummary[] = [];
 /** Summary chunks in flight at once for a history longer than one request. */
 export const RECENT_TASK_SUMMARY_CONCURRENCY = 3;
 
-/** Recents admits participation and manual routine runs the viewer started. */
+/** Recents admits participation, tasks the viewer opened, and manual routine runs they started. */
 function recentEligibility(issue: IssueSummary) {
   return issue.isRecentEligibleForMe ?? issue.isParticipantForMe;
 }
@@ -141,8 +141,10 @@ export function useRecentTasks({
     const issue = confirmed.get(id);
     return issue ? [issue] : [];
   }), [confirmed, denied, pinnedTaskIds]);
-  // A visit is only a candidate. Neither imported provenance nor a persisted
-  // browser snapshot proves personal participation for the current account.
+  // A local entry is only a candidate. Neither imported provenance nor a
+  // persisted browser snapshot proves activity for the current account; the
+  // server confirms it (participation, a read state from opening it, or a
+  // manual routine run the viewer started).
   const refreshedEntries = useMemo(() => entries.flatMap((entry) => {
     const issue = confirmed.get(entry.id);
     if (!issue || recentEligibility(issue) !== true || issue.isArchivedForMe) return [];

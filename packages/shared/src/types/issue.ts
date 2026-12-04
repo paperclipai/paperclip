@@ -916,8 +916,8 @@ export type IssueSummary = Pick<
   /** Viewer participates under the Mine rule, regardless of inbox archive state. Navigation only. */
   isParticipantForMe?: boolean;
   /**
-   * Viewer participates, or started the manual routine run that created the
-   * task. Gates Recents without adding the task to Mine. Navigation only.
+   * Viewer participates, opened the task, or started the manual routine run
+   * that created it. Gates Recents without adding the task to Mine. Navigation only.
    */
   isRecentEligibleForMe?: boolean;
   isArchivedForMe?: boolean;

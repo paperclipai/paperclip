@@ -62,7 +62,7 @@ export async function listIssueNavigationState(
   // MATERIALIZED prevents PostgreSQL from repeating privacy and viewer facts
   // across the task-state and child-count branches of the final union.
   const rows = await db.execute<{
-    kind: string; id: string; unread: boolean; participant: boolean; started: boolean; archived: boolean; total: number; unread_count: number;
+    kind: string; id: string; unread: boolean; participant: boolean; recent_activity: boolean; archived: boolean; total: number; unread_count: number;
   }>(sql`
     with navigation_candidates as materialized (
       select ${issues.id}, ${issues.parentId}, ${issues.conversationAgentId},
@@ -124,9 +124,14 @@ export async function listIssueNavigationState(
       from navigation_facts as issues
     )
     select 'task' as kind, c.id, coalesce(s.unread, false) as unread, p.id is not null as participant,
-      exists (
-        -- The viewer started the routine run that created this task. This is
-        -- recent personal activity, but not Mine participation.
+      -- Recent personal activity that is not Mine participation: the viewer
+      -- opened the task (it has their read state), or started the manual
+      -- routine run that created it.
+      (exists (
+        select 1 from ${issueReadStates}
+        where ${issueReadStates.companyId} = ${companyId} and ${issueReadStates.issueId} = c.id
+          and ${issueReadStates.userId} = ${userId}
+      ) or exists (
         -- The linked-issue index bounds this lookup; the origin-run check keeps
         -- only the run that created the task, not later runs coalesced into it.
         select 1 from ${issues} join ${routineRuns}
@@ -135,7 +140,7 @@ export async function listIssueNavigationState(
         where ${issues.id} = c.id and ${issues.companyId} = ${companyId}
           and ${issues.createdByUserId} = ${userId} and ${issues.createdByAgentId} is null
           and ${routineRuns.source} = 'manual'
-      ) as started,
+      )) as recent_activity,
       c.archived, 0 as total, 0 as unread_count
       from navigation_candidates c left join navigation_state s on s.id = c.id
       left join navigation_participants p on p.id = c.id where c.id in (${requested})
@@ -148,7 +153,7 @@ export async function listIssueNavigationState(
   const children = new Map(rows.filter(row => row.kind === "children").map(row => [row.id, row]));
   return new Map(ids.map(id => [id, {
     isParticipantForMe: tasks.get(id)?.participant ?? false,
-    isRecentEligibleForMe: Boolean(tasks.get(id)?.participant || tasks.get(id)?.started),
+    isRecentEligibleForMe: Boolean(tasks.get(id)?.participant || tasks.get(id)?.recent_activity),
     isUnreadForMe: tasks.get(id)?.unread ?? false,
     isArchivedForMe: tasks.get(id)?.archived ?? false,
     subtaskCount: children.get(id)?.total ?? 0,
